@@ -349,6 +349,7 @@ fn resolve(key: Vec<u8>, window_pages: u16) -> ResolveRead {
         version: PublicVersionSelector::Current,
         range: None,
         window_pages,
+        lineage_aware: true,
     }
 }
 
@@ -437,6 +438,8 @@ fn ct_md_65_layout_tag_page_summary_and_plan_shapes() {
         content_type: vec![],
         user_metadata: vec![],
         tags: vec![],
+        lineage_ref: None,
+        lineage_sources: vec![],
     };
     assert!(lp.check_shape(2).is_ok());
     assert!(lp.check_shape(1).is_err(), "more pages than the window");

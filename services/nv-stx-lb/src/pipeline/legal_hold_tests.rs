@@ -124,7 +124,16 @@ fn run(
     tag: &str,
     reqs: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> (Vec<Answer>, Vec<px::MetadataTarget>, Arc<Double>) {
-    let d = Arc::new(world().serving_plan());
+    run_on(tag, world().serving_plan(), reqs)
+}
+
+/// [`run`] over the double `d` (S3.5 slice 3b-i: a derived version).
+fn run_on(
+    tag: &str,
+    d: Double,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<px::MetadataTarget>, Arc<Double>) {
+    let d = Arc::new(d);
     let seen: Seen = Arc::default();
     let (c, storage) = case(tag);
     let sc = hold_script(&storage, &d, Arc::clone(&seen));
@@ -268,4 +277,38 @@ fn ct_s3_50_a_legal_hold_is_refused_for_another_principal_a_restricted_key_or_a_
         a[4].code.name()
     );
     assert_eq!(seen.len(), 1, "only the owner's hold was dispatched");
+}
+
+/// S3.5 slice 3b-i (SEAM-16 INV-EXT-27; the 3a review MED): GetObjectLegalHold reads a derived version, so its sources
+/// are decided first. ALLOW: with sources the owner may read, the PUT and the GET are served, both dispatched. DENY:
+/// with one source the owner may not read, the GET is 403 naming no source and never dispatched; the PUT, which reads
+/// nothing of the version, is still served.
+#[test]
+fn s35_a_derived_versions_legal_hold_read_is_guarded() {
+    let reqs = || {
+        vec![
+            (hold_head(OWNER_KEY, SECRET, Some(ON)), ON.to_vec()),
+            (hold_head(OWNER_KEY, SECRET, None), Vec::new()),
+        ]
+    };
+    let (a, seen, _) = run_on("lin3-hold", lineage_world(readable_sources()), reqs());
+    for x in &a {
+        assert_eq!(
+            (x.response.status, x.stage),
+            (200, Stage::Served),
+            "ALLOW {:?}: got {:?}",
+            x.op,
+            x.code.name()
+        );
+    }
+    assert_eq!(seen.len(), 2, "both dispatched");
+    let (a, seen, _) = run_on("lin3-hold-deny", lineage_world(revoked_sources()), reqs());
+    assert_eq!(
+        (a[0].response.status, a[0].op),
+        (200, Some(S3OperationId::PutObjectLegalHold)),
+        "PRESERVE the PUT: got {:?}",
+        a[0].code.name()
+    );
+    assert_lineage_denied_quietly(&a[1], "a derived version's GetObjectLegalHold");
+    assert_eq!(seen.len(), 1, "only the PUT was dispatched");
 }

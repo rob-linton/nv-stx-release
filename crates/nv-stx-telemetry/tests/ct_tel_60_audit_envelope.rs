@@ -693,6 +693,16 @@ impl Flat {
                     );
                     f.s(&format!("{p}key_id"), &x.key_id);
                 }
+                Some(Details::MgtNamespaceSecurityProfileUpdated(x)) => {
+                    let p = f.m("details.mgt_namespace_security_profile_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_version"), x.from_version);
+                    f.u(&format!("{p}to_version"), x.to_version);
+                    f.u(&format!("{p}encryption_kind"), u64::from(x.encryption_kind));
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

@@ -21,8 +21,8 @@ use nv_stx_types::generation::{
     ProfileVersion, ProviderProfileGeneration,
 };
 use nv_stx_types::id::{
-    BucketId, EndpointId, InstanceId, InternalGenerationId, NamespaceId, NamespaceProfileId,
-    PrincipalId, UploadId,
+    BucketId, DerivedArtifactId, EndpointId, InstanceId, InternalGenerationId, NamespaceId,
+    NamespaceProfileId, PrincipalId, UploadId,
 };
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::profile::TrustClass;
@@ -47,6 +47,7 @@ use super::{
 };
 use super::{CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState};
 use super::{EntryVersion, VersionListing, VersionMarker};
+use super::{LINEAGE_SOURCES_MAX, LineageSource};
 use crate::records::folder_security::MAX_DESCRIPTOR_BYTES;
 use nv_stx_types::id::DescriptorId;
 
@@ -323,6 +324,8 @@ pub mod pb {
         pub range: Option<Vec<u8>>,
         #[prost(uint32, tag = "6")]
         pub window_pages: u32,
+        #[prost(bool, tag = "7")]
+        pub lineage_aware: bool,
     }
 
     impl core::fmt::Debug for ResolveReadRequest {
@@ -744,6 +747,36 @@ pub mod pb {
         pub user_metadata: Vec<UserMetadataEntry>,
         #[prost(message, repeated, tag = "16")]
         pub tags: Vec<Tag>,
+        #[prost(bytes = "vec", tag = "17")]
+        pub lineage_ref: Vec<u8>,
+        #[prost(message, repeated, tag = "18")]
+        pub lineage_sources: Vec<LineageSource>,
+    }
+
+    /// S3.5 slice 3b-i: `LineageSource`. The bucket name and key are customer data: `Debug` shows only their lengths.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    #[prost(skip_debug)]
+    pub struct LineageSource {
+        #[prost(bytes = "vec", tag = "1")]
+        pub bucket_id: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub key: Vec<u8>,
+        #[prost(string, tag = "3")]
+        pub version_id: String,
+        #[prost(bytes = "vec", tag = "4")]
+        pub bucket_name: Vec<u8>,
+    }
+
+    impl core::fmt::Debug for LineageSource {
+        // SEAM-03 INV-MD-34: a bucket name and a key are never rendered; only their lengths
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("LineageSource")
+                .field("bucket_id_len", &self.bucket_id.len())
+                .field("key_len", &self.key.len())
+                .field("version_id_len", &self.version_id.len())
+                .field("bucket_name_len", &self.bucket_name.len())
+                .finish()
+        }
     }
 
     impl core::fmt::Debug for LbReadPlan {
@@ -2030,6 +2063,7 @@ pub fn encode_resolve_read(r: &ResolveRead) -> Result<Vec<u8>, ShapeReject> {
         version: r.version.to_cbe_vec(),
         range: r.range.as_ref().map(Cbe::to_cbe_vec),
         window_pages: u32::from(r.window_pages),
+        lineage_aware: r.lineage_aware,
     }))
 }
 
@@ -2064,6 +2098,7 @@ pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
             .transpose()?,
         window_pages: u16::try_from(w.window_pages)
             .map_err(|_| reject(OP_RESOLVE, "window_pages outside 1..=16"))?,
+        lineage_aware: w.lineage_aware,
     };
     r.check_shape()?;
     Ok(r)
@@ -2186,7 +2221,52 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
                 value: t.value.clone(),
             })
             .collect(),
+        // S3.5 slice 3a: absent costs zero bytes, so an ordinary version's plan is byte-identical to before field 17
+        lineage_ref: p
+            .lineage_ref
+            .map(|l| l.as_bytes().to_vec())
+            .unwrap_or_default(),
+        // S3.5 slice 3b-i: none for an ordinary version, so its plan stays byte-identical to before field 18
+        lineage_sources: p
+            .lineage_sources
+            .iter()
+            .map(|s| pb::LineageSource {
+                bucket_id: s.bucket.as_bytes().to_vec(),
+                key: s.key.clone(),
+                version_id: s
+                    .version_id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
+                bucket_name: s.bucket_name.clone(),
+            })
+            .collect(),
     }))
+}
+
+/// One `LineageSource` from the wire (S3.5 slice 3b-i): a non-zero 16-byte bucket, a key and a bucket name in shape
+/// ([`LineageSource::check_shape`], run with the plan's), and a version ID that is empty (the current version) or the
+/// canonical SEAM-02 text of a public version ID, never read leniently.
+fn lineage_source_from_pb(s: pb::LineageSource) -> Result<LineageSource, ShapeReject> {
+    Ok(LineageSource {
+        bucket: id(
+            &s.bucket_id,
+            BucketId::from_bytes,
+            OP_RESOLVE,
+            "a lineage source's bucket_id is not a 16-byte non-zero id",
+        )?,
+        bucket_name: s.bucket_name,
+        key: s.key,
+        version_id: if s.version_id.is_empty() {
+            None
+        } else {
+            Some(
+                s.version_id
+                    .parse::<PublicVersionId>()
+                    .map_err(|_| reject(OP_RESOLVE, "a lineage source's version_id"))?,
+            )
+        },
+    })
 }
 
 /// Decodes an `LbReadPlan` and checks its §3.16 shape against the request's `window_pages`.
@@ -2210,6 +2290,10 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
     // SEAM-07 INV-S3-11: at most 10 tags before any is converted
     if w.tags.len() > crate::records::object_tags::MAX_TAGS {
         return Err(reject(OP_RESOLVE, "more than 10 tags"));
+    }
+    // SEAM-16 INV-EXT-27: S3.5 slice 3b-i, the 64-source bound holds before any source is converted
+    if w.lineage_sources.len() > LINEAGE_SOURCES_MAX {
+        return Err(reject(OP_RESOLVE, "more than 64 lineage sources"));
     }
     let p = LbReadPlan {
         plan: ReadPlanToken(w.plan),
@@ -2258,6 +2342,23 @@ pub fn decode_lb_read_plan(bytes: &[u8], window_pages: u16) -> Result<LbReadPlan
                 value: t.value,
             })
             .collect(),
+        // SEAM-03 INV-MD-38: S3.5 slice 3a, empty is an ordinary version; anything else is exactly one 16-byte non-zero
+        // DerivedArtifactId, never truncated, padded or read as absent
+        lineage_ref: if w.lineage_ref.is_empty() {
+            None
+        } else {
+            Some(id(
+                &w.lineage_ref,
+                DerivedArtifactId::from_bytes,
+                OP_RESOLVE,
+                "lineage_ref is not a 16-byte non-zero id",
+            )?)
+        },
+        lineage_sources: w
+            .lineage_sources
+            .into_iter()
+            .map(lineage_source_from_pb)
+            .collect::<Result<_, _>>()?,
     };
     p.check_shape(window_pages)?;
     Ok(p)

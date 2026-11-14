@@ -20,7 +20,8 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use nv_stx_telemetry::explain::{
-    HookRef, InlineChild, SPAN_SCHEMA, SourceRead, SpanLine, SpanService, explain,
+    HookRef, InlineChild, SPAN_LOSS_OP, SPAN_SCHEMA, SourceRead, SpanLine, SpanLoss, SpanService,
+    explain_with_losses,
 };
 use serde_json::Value;
 
@@ -151,16 +152,44 @@ pub(crate) fn parse_line(line: &str, want: &str) -> Result<Option<SpanLine>, ()>
         calls: n(&v, "calls"),
         failed: n(&v, "failed"),
         hook: ext,
+        policy_generation: n(&v, "policy_generation"),
+        quota: s(&v, "quota"),
         inline,
     }))
 }
 
-/// The lines of `want` in `svc`'s spool under `mount`, what was read of it, and the malformed lines skipped.
+/// The loss marker `line` is, if it is one (S2.10 b1: a span writer's `span.loss` line, which names no request).
+pub(crate) fn parse_loss(line: &str) -> Option<SpanLoss> {
+    // cheap test first: a spool holds thousands of span lines and a loss marker is rare
+    if !line.contains(SPAN_LOSS_OP) {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("schema").and_then(Value::as_str) != Some(SPAN_SCHEMA)
+        || v.get("op").and_then(Value::as_str) != Some(SPAN_LOSS_OP)
+    {
+        return None;
+    }
+    let first = n(&v, "start_unix_ns")?;
+    Some(SpanLoss {
+        svc: v
+            .get("svc")
+            .and_then(Value::as_str)
+            .and_then(SpanService::parse)?,
+        first_unix_ns: first,
+        last_unix_ns: first.saturating_add(n(&v, "duration_ns")?),
+        dropped: n(&v, "dropped")?,
+    })
+}
+
+/// The lines of `want` in `svc`'s spool under `mount` (and the spool's loss markers), what was read of it, and the
+/// malformed lines skipped.
 fn read_spool(
     mount: &Path,
     svc: SpanService,
     want: &str,
     out: &mut Vec<SpanLine>,
+    losses: &mut Vec<SpanLoss>,
 ) -> (SourceRead, u64) {
     let base = mount.join("nv-stx-spool").join(svc.name()).join(SPAN_FILE);
     let rotated = base.with_extension("jsonl.1");
@@ -176,6 +205,12 @@ fn read_spool(
             let Ok(line) = line else {
                 return (SourceRead::Unreadable, skipped);
             };
+            if let Some(g) = parse_loss(&line) {
+                if g.svc == svc {
+                    losses.push(g);
+                }
+                continue;
+            }
             match parse_line(&line, want) {
                 Ok(Some(l)) if l.svc == svc => out.push(l),
                 Ok(_) => {}
@@ -196,9 +231,10 @@ fn read_spool(
 /// Runs `e`.
 pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut lines = Vec::new();
+    let mut losses = Vec::new();
     let mut sources = Vec::new();
     for svc in SpanService::ALL {
-        let (read, skipped) = read_spool(&e.mount, svc, &e.request, &mut lines);
+        let (read, skipped) = read_spool(&e.mount, svc, &e.request, &mut lines, &mut losses);
         if skipped > 0 {
             let _ = writeln!(
                 err,
@@ -217,7 +253,7 @@ pub(crate) fn run(e: &Explain, out: &mut impl Write, err: &mut impl Write) -> u8
         );
         return EXIT_NOT_FOUND;
     }
-    let x = explain(&e.request, &lines, &sources);
+    let x = explain_with_losses(&e.request, &lines, &losses, &sources);
     let _ = writeln!(out, "{}", x.to_json());
     0
 }
@@ -512,6 +548,148 @@ mod tests {
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["publication"], "ambiguous");
         assert_eq!(v["coverage"]["complete"], true);
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S2.10 b1: a storage loss marker whose window overlaps the request is a `spans_dropped` gap (never complete),
+    /// one outside it is not; a one-sync publication line (after the lb's answer) confirms the publication.
+    #[test]
+    fn a_loss_marker_in_the_window_is_a_gap_and_a_one_sync_publish_confirms() {
+        let marker = |start: u64| {
+            SpanLoss {
+                svc: SpanService::Storage,
+                first_unix_ns: start,
+                last_unix_ns: start + 50,
+                dropped: 3,
+            }
+            .line()
+        };
+        let m = mount("loss");
+        write(
+            &m,
+            "lb",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n",
+                lb_root("PutObject", "200"),
+                lb_child("exec.dispatch", 150)
+            ),
+        );
+        // the publication starts after the lb's answer (100 + 900): a one-sync commit on the publisher thread
+        let storage = format!(
+            "{}\n{}\n{}\n",
+            storage_dispatch(),
+            storage_child("cp014.write", 300, 0),
+            storage_child("cp019.publish", 1500, 0)
+        );
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!("{storage}{}\n", marker(10_000)),
+        );
+        let e = parse_argv(&[
+            "development",
+            "explain",
+            "--request",
+            RQ,
+            "--mount",
+            m.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&e, &mut out, &mut err), 0);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["coverage"]["complete"], true, "{v}");
+        assert_eq!(v["publication"], "confirmed");
+        // the same spool with a marker inside the request's window
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!("{storage}{}\n", marker(400)),
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&e, &mut out, &mut err), 0);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["coverage"]["complete"], false);
+        assert_eq!(v["coverage"]["missing"][0]["svc"], "storage");
+        assert_eq!(v["coverage"]["missing"][0]["reason"], "spans_dropped");
+        assert!(
+            String::from_utf8(err).unwrap().is_empty(),
+            "a marker is not a malformed line"
+        );
+        let _ = std::fs::remove_dir_all(&m);
+    }
+
+    /// S2.10 c: the attributes the writers append (`SpanAttr::push_json`, the one form both services use) reach the
+    /// explanation, and a Dispatch answered `OUTCOME_UNKNOWN` makes the PUT `ambiguous`.
+    #[test]
+    fn authz_generation_quota_and_an_outcome_unknown_dispatch() {
+        use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
+        let with = |line: String, a: SpanAttr| {
+            let mut l = line;
+            l.pop();
+            a.push_json(&mut l);
+            l.push('}');
+            l
+        };
+        let m = mount("attrs");
+        write(
+            &m,
+            "lb",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n",
+                lb_root("PutObject", "500"),
+                with(lb_child("lb.authz", 120), SpanAttr::PolicyGeneration(42)),
+                lb_child("exec.dispatch", 150)
+            ),
+        );
+        write(
+            &m,
+            "storage",
+            "span.v1.jsonl",
+            &format!(
+                "{}\n{}\n{}\n",
+                storage_dispatch().replace("\"status\":\"OK\"", "\"status\":\"OUTCOME_UNKNOWN\""),
+                with(
+                    storage_child("exec.admit", 210, 0),
+                    SpanAttr::PolicyGeneration(42)
+                ),
+                with(
+                    storage_child("kernel.quota.reserve", 220, 0),
+                    SpanAttr::Quota(QuotaOutcome::Unlimited)
+                )
+            ),
+        );
+        let e = parse_argv(&[
+            "development",
+            "explain",
+            "--request",
+            RQ,
+            "--mount",
+            m.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&e, &mut out, &mut err), 0);
+        assert!(String::from_utf8(err).unwrap().is_empty());
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        let step = |op: &str| {
+            v["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["op"] == op)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(step("lb.authz")["policy_generation"], 42);
+        assert_eq!(step("exec.admit")["policy_generation"], 42);
+        assert_eq!(step("kernel.quota.reserve")["quota"], "unlimited");
+        assert_eq!(step("kernel.quota.reserve")["kind"], "quota");
+        assert_eq!(v["publication"], "ambiguous", "{v}");
         let _ = std::fs::remove_dir_all(&m);
     }
 }

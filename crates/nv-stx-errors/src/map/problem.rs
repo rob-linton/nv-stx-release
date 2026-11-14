@@ -95,6 +95,43 @@ pub struct ProblemReconcile {
     pub id: String,
 }
 
+impl ProblemReconcile {
+    /// The one rendering of an idempotency reference (nv-stx's SEAM-20 ruling, 13 November 2026): kind `idempotency`,
+    /// `id` the key's 8-byte fingerprint (`idempotency::key_fingerprint`) as 16 lowercase hex characters. Never the
+    /// key itself.
+    #[must_use]
+    pub fn idempotency(key_fingerprint: &[u8; 8]) -> Self {
+        use core::fmt::Write as _;
+        let mut id = String::with_capacity(16);
+        for b in key_fingerprint {
+            let _ = write!(id, "{b:02x}");
+        }
+        Self {
+            kind: ProblemReconcileKind::Idempotency,
+            id,
+        }
+    }
+
+    /// The fingerprint an idempotency reference names, read back; `None` for another kind or any `id` that is not
+    /// exactly 16 lowercase hex characters.
+    #[must_use]
+    pub fn idempotency_fingerprint(&self) -> Option<[u8; 8]> {
+        let b = self.id.as_bytes();
+        if self.kind != ProblemReconcileKind::Idempotency
+            || b.len() != 16
+            || !b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let mut out = [0u8; 8];
+        let (pairs, _) = b.as_chunks::<2>();
+        for (o, pair) in out.iter_mut().zip(pairs) {
+            *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+        }
+        Some(out)
+    }
+}
+
 /// The `reconcile.kind` vocabulary (SEAM-20 §3.21). `commit` is operator audience only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -477,6 +514,38 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
+
+    /// The idempotency reference's one rendering: 16 lowercase hex characters of the fingerprint, read back to the
+    /// same bytes, serialised as `{"kind": "idempotency", "id": ...}`. DENY: another kind, upper case, a wrong length or
+    /// a non-hex character reads back as nothing.
+    #[test]
+    fn the_idempotency_reference_round_trips_as_lowercase_hex() {
+        let fp = [0xd5, 0xd1, 0x6b, 0x18, 0x94, 0x6e, 0x48, 0x7c];
+        let r = ProblemReconcile::idempotency(&fp);
+        assert_eq!(r.id, "d5d16b18946e487c");
+        assert_eq!(r.idempotency_fingerprint(), Some(fp));
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({"kind": "idempotency", "id": "d5d16b18946e487c"})
+        );
+        let zero = ProblemReconcile::idempotency(&[0; 8]);
+        assert_eq!(zero.id, "0000000000000000");
+        assert_eq!(zero.idempotency_fingerprint(), Some([0; 8]));
+        for (kind, id) in [
+            (ProblemReconcileKind::Operation, "d5d16b18946e487c"),
+            (ProblemReconcileKind::Idempotency, "D5D16B18946E487C"),
+            (ProblemReconcileKind::Idempotency, "d5d16b18946e48"),
+            (ProblemReconcileKind::Idempotency, "d5d16b18946e487c00"),
+            (ProblemReconcileKind::Idempotency, "d5d16b18946e487g"),
+            (ProblemReconcileKind::Idempotency, "+5d16b18946e487c"),
+        ] {
+            let r = ProblemReconcile {
+                kind,
+                id: id.into(),
+            };
+            assert_eq!(r.idempotency_fingerprint(), None, "{kind:?} {id}");
+        }
+    }
 
     /// The SEAM-20 §3.21 example, copied from the seam document (the `schema_digest` ellipsis kept as written).
     const SEAM20_EXAMPLE: &str = r#"{

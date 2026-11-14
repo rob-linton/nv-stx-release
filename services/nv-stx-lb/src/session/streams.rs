@@ -693,6 +693,20 @@ pub(crate) fn serve(
     r: Live,
     stop: impl Future<Output = ()>,
 ) -> (Client, impl Future<Output = Held>) {
+    serve_draining(r, stop, std::future::pending())
+}
+
+/// [`serve`], also draining on `drain` (WP-D3-17 L2a review M1, a session replaced make-before-break): once `drain`
+/// resolves to a deadline, the session waits until no caller holds it (the pool and the META client hold its
+/// successor, so it takes no new request) and no stream is open, then sends its GOAWAY (no open streams: it closes `OK`)
+/// and ends [`Held::Stopped`]. Its open streams run to their own ends meanwhile, however long, never cut by a timer;
+/// the deadline (the old decision's `not_after`, after which storage refuses its dispatches) bounds the drain, as
+/// `stop` does: GOAWAY, and every stream still open ends [`Ending::Lost`].
+pub(crate) fn serve_draining(
+    r: Live,
+    stop: impl Future<Output = ()>,
+    drain: impl Future<Output = tokio::time::Instant>,
+) -> (Client, impl Future<Output = Held>) {
     let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
     let client = Client {
         commands,
@@ -700,12 +714,14 @@ pub(crate) fn serve(
         request_cap: r.request_cap(),
         credit_batch: nv_stx_rpc::machine::credit_batch(r.negotiated.limits.initial_event_credits),
     };
-    (client, run(r, queue, stop))
+    (client, run(r, queue, stop, drain))
 }
 
 /// What woke the task.
 enum Wake {
     Stop,
+    /// The drain began (`serve_draining`), bounded by this deadline.
+    Drain(tokio::time::Instant),
     Command(Option<Command>),
     Frame(Rx),
     Tick,
@@ -714,12 +730,26 @@ enum Wake {
 /// The routes of the lb's open streams, by id.
 type Routes = HashMap<u64, mpsc::Sender<Item>>;
 
+/// Sends the session's GOAWAY (`DRAIN`) when it is Ready or already draining.
+async fn goaway(conn: &mut Conn) {
+    let phase = conn.session.phase();
+    if phase == Phase::Ready || phase == Phase::Draining {
+        let now = conn.now();
+        let goaway = conn.session.start_drain(GoAwayReason::Drain, now);
+        let _ = conn.run_actions(goaway).await;
+    }
+}
+
 async fn run(
     mut r: Live,
     mut queue: mpsc::Receiver<Command>,
     stop: impl Future<Output = ()>,
+    drain: impl Future<Output = tokio::time::Instant>,
 ) -> Held {
     let mut stop = std::pin::pin!(stop);
+    let mut drain = std::pin::pin!(drain);
+    // WP-D3-17 L2a review M1: set once the drain began, its bound (the replaced session's decision's not_after)
+    let mut drain_until: Option<tokio::time::Instant> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut routes = Routes::new();
@@ -732,21 +762,47 @@ async fn run(
         .saturating_add(1);
     loop {
         // only cancel-safe waits here; the step below always runs to completion
+        let bound = drain_until;
+        let until = async move {
+            match bound {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         let wake = tokio::select! {
             () = &mut stop => Wake::Stop,
+            at = &mut drain, if drain_until.is_none() => Wake::Drain(at),
+            // the drain's bound: as a stop (SEAM-13 INV-ID-09: never served past the old decision's not_after)
+            () = until => Wake::Stop,
             c = queue.recv(), if callers => Wake::Command(c),
             p = r.conn.sock.recv() => Wake::Frame(p),
             _ = tick.tick() => Wake::Tick,
         };
         let step = match wake {
             Wake::Stop => {
-                let phase = r.conn.session.phase();
-                if phase == Phase::Ready || phase == Phase::Draining {
-                    let now = r.conn.now();
-                    let goaway = r.conn.session.start_drain(GoAwayReason::Drain, now);
-                    let _ = r.conn.run_actions(goaway).await;
+                if drain_until.is_some() && !routes.is_empty() {
+                    tracing::warn!(
+                        open = routes.len(),
+                        "lb: a replaced storage session reached its decision's not_after with streams open; GOAWAY, \
+                         and they end as lost"
+                    );
                 }
+                goaway(&mut r.conn).await;
                 return Held::Stopped;
+            }
+            Wake::Drain(at) => {
+                drain_until = Some(at);
+                tracing::info!(
+                    open = routes.len(),
+                    bound_ms = u64::try_from(
+                        at.saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis()
+                    )
+                    .unwrap_or(u64::MAX),
+                    "lb: a replaced storage session drains: it takes no new request, its open streams run to their \
+                     ends, then GOAWAY"
+                );
+                Ok(())
             }
             Wake::Command(None) => {
                 // every handle is gone; the session is still held until it is lost or stopped
@@ -785,6 +841,18 @@ async fn run(
         if let Err(e) = step {
             // every route is dropped with the task: each open stream's caller sees Ending::Lost
             return Held::Lost(e);
+        }
+        // WP-D3-17 L2a review M1: drained once no caller can open another stream on it (a request between its
+        // ReserveCredits and its Dispatch still holds a handle) and every stream has ended; the GOAWAY then finds no
+        // open stream and the session closes OK
+        if drain_until.is_some()
+            && !callers
+            && routes.is_empty()
+            && r.conn.session.open_streams().is_empty()
+        {
+            tracing::info!("lb: a replaced storage session drained; GOAWAY");
+            goaway(&mut r.conn).await;
+            return Held::Stopped;
         }
     }
 }
@@ -969,7 +1037,8 @@ async fn open(
         return Ok(Err(OpenError::TooLarge));
     };
     // SEAM-08 INV-RPC-28: (S4.7) the stream's RESPONSE bound is chosen from this REQUEST's service and method (only a
-    // META ReadPolicyState answer may pass 64 KiB), so the machine checks each RESPONSE from its header alone. The lb
+    // META ReadPolicyState answer and, S3.5 slice 3b-i, a ResolveRead plan may pass 64 KiB), so the machine checks each
+    // RESPONSE from its header alone. The lb
     // encodes every envelope itself; one that is not a field sequence is refused unsent, as an oversized one
     let Some((service, method)) = nv_stx_rpc::exec::request_kind(envelope) else {
         return Ok(Err(OpenError::TooLarge));

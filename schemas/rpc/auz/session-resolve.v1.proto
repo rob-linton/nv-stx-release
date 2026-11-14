@@ -1,0 +1,69 @@
+// x-nv-stx-seam: SEAM-14
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-14 §3.7 / SEAM-17 §3.2.1: the result body of the host-internal dispatch operation `internal.auz.session_resolve`
+// (S1.18 cluster session verifier, step 4), carried to nv-stx-storage's Authorization role over the SCC pair
+// `ProductDispatch`/`ProductDispatchResult`, beside `internal.auz.evaluate`. Only the agent's own (host) origin may
+// name it. The agent's `agent.mgmt.cluster` verifier (`nv_stx_auth::cluster_session::verify_cluster_access`) asks it
+// once per request; nothing caches the answer.
+//
+// Request: `DispatchRequest.body` is exactly the 32-byte SHA-256 of the presented access token (never the token text);
+// any other length is refused (`ERR_MALFORMED_MESSAGE`). There is no request message.
+//
+// Result: `DispatchResponse` status 200 with `body` = a `SessionResolveResult`. A store failure, or a storage instance
+// with no verified cluster identity, is a problem document instead (`AUZ_DEPENDENCY_UNAVAILABLE`, 503), never
+// `NOT_FOUND`; a storage instance with no qualified time answers `AUZ_TIME_UNTRUSTED` (503) before any read. Every miss
+// (no session indexed under the hash, a row that fails its checks, a principal not Active at the session's generation)
+// is the one `NOT_FOUND` encoding: at one instant, byte for byte the same for every miss.
+//
+// Time (XO ruling TT-A1; SEAM-14 OD-AUZ-05): both outcomes carry `time`, storage's qualified time (SEAM-06 T2
+// Evaluator), read once before the lookup and independent of the token, the principal and the outcome. The agent has
+// no wall clock: it judges the session at `time.upper_ms` plus its own monotonic time elapsed since it sent the
+// request, and only for the request this answer is for. An answer without `time` (an older storage), a `quality` other
+// than 1, or an interval wider than 2 x 5 s (R-A's error bound) is answered 503 `AUZ_TIME_UNTRUSTED`.
+//
+// The hand-written prost mirror is `nv_stx_auth::cluster_session::wire` (no build.rs, no protoc). Field numbers are
+// never reused.
+syntax = "proto3";
+
+package nvstx.auz.v1;
+
+enum SessionResolveOutcome {
+  SESSION_RESOLVE_OUTCOME_UNSPECIFIED = 0; // refused at decode: an empty body is never an answer
+  SESSION_RESOLVE_OUTCOME_FOUND = 1;
+  SESSION_RESOLVE_OUTCOME_NOT_FOUND = 2;   // every other field absent but `time`
+}
+
+message SessionResolveResult {
+  SessionResolveOutcome outcome = 1;
+  ClusterSessionWire session = 2;          // FOUND only
+  // The Principal `0x04` row's state_generation while it is Active; 0 = no standing (absent, Suspended or Deleted).
+  uint64 standing_state_generation = 3;    // FOUND only
+  bytes cluster_id = 4;                    // FOUND only: 16 B, the cluster storage's verified catalog names
+  QualifiedTimeWire time = 5;              // FOUND and NOT_FOUND; absent = no trusted time (503 at the agent)
+}
+
+// Storage's `QualifiedNow` for one answer: the true time lies in [lower_ms, upper_ms].
+message QualifiedTimeWire {
+  uint64 lower_ms = 1;                     // Unix ms
+  uint64 upper_ms = 2;                     // Unix ms, non-zero, >= lower_ms
+  uint32 quality = 3;                      // nv-stx-locks TimeQuality code: 1 Qualified, 3 TestClock (never accepted)
+}
+
+// The `0x28` Session row's fields the verifier reads (SEAM-14 §3.7; nv_stx_auth::cluster_session::ClusterSessionView).
+message ClusterSessionWire {
+  bytes session_id = 1;                    // 16 B CredentialId
+  bytes principal_id = 2;                  // 16 B PrincipalId
+  bytes cluster_id = 3;                    // 16 B: the row's own authority and audience cluster
+  uint32 aal = 4;                          // 1..=3
+  uint32 factors = 5;                      // <= 0xFFFF
+  uint64 auth_time_ms = 6;                 // Unix ms, > 0
+  uint64 principal_state_generation = 7;   // >= 1, the 0x04 row's state_generation at issue
+  bytes access_hash = 8;                   // 32 B SHA-256 of the current access token
+  uint64 access_expires_at_ms = 9;
+  uint64 idle_expires_at_ms = 10;
+  uint64 absolute_expires_at_ms = 11;
+  uint32 state = 12;                       // 1 active, 2 revoked, 3 expired
+  uint32 revoke_reason = 13;               // 0 unless revoked; then 1 logout, 2 administrative, 3 refresh reuse
+  uint32 restriction = 14;                 // 0 (none) only; anything else is refused
+}

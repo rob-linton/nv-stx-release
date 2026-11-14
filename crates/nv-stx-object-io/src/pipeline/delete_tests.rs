@@ -114,6 +114,7 @@ fn delete_full(
             now_ns: 1_762_000_000_000_000_000,
             withdraw,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning,
             marker_generation: marker.map(generation),
         },
@@ -220,6 +221,7 @@ fn ids_of(c: CommitId) -> WithdrawalIds {
     WithdrawalIds {
         audit_event_id: AuditEventId::from_bytes(x(0x5A)).unwrap(),
         outbox_event_id: OutboxEventId::from_bytes(x(0xA5)).unwrap(),
+        wake: None,
     }
 }
 
@@ -536,6 +538,7 @@ fn withdraw_only(
             key: &key,
             withdraw,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             now_ns: 1_762_000_000_000_000_000,
         },
     ))
@@ -760,6 +763,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             key: &key,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             now_ns: 1,
         },
     ));
@@ -776,6 +780,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             now_ns: 1,
             withdraw: &w,
             withdraw_ids: &ids,
+            withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
             removed_event_id: None,
@@ -1253,6 +1258,7 @@ fn delete_named(
             marker_generation: Some(generation(MARKER)),
             withdraw: &[],
             withdraw_ids: &[],
+            withdraw_chunks: &[],
         },
     ))
 }
@@ -1435,6 +1441,61 @@ fn a_named_delete_removes_the_versions_tags_row() {
     assert!(
         read::<ObjectTags>(&md, &ctx, &tags_key(GEN_A)).is_some(),
         "A's tag row stays"
+    );
+}
+
+/// S3.5 slice 2, condition 5 (SEAM-16 §3.17): every DELETE that removes a derived version removes its DerivedArtifact
+/// 0x17 row in the same commit, so no lineage row outlives its version: the key DELETE of an unversioned bucket, and a
+/// named DELETE (`versionId=null` with no provider, and `Id` in an Enabled bucket). PRESERVE: a DELETE of another
+/// version of the key (in M1 a source's own DELETE is never blocked by a lineage that names it) commits and leaves the
+/// derived version and its row alone.
+#[test]
+fn s35_a_delete_of_a_derived_version_removes_its_lineage_row_in_the_same_commit() {
+    use crate::pipeline::publication::tests::{has_lineage_row, make_derived};
+    let ctx = context();
+    // the key DELETE (unversioned)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    make_derived(&md, &ctx, GEN_A);
+    assert!(has_lineage_row(&md, &ctx, GEN_A));
+    let commits = md.0.lock().unwrap().commits;
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+    assert!(
+        !has_lineage_row(&md, &ctx, GEN_A),
+        "the lineage row went with it"
+    );
+
+    // a named DELETE, versionId=null (no provider)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    make_derived(&md, &ctx, GEN_A);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(!has_lineage_row(&md, &ctx, GEN_A));
+
+    // a named DELETE by Id in an Enabled bucket
+    let p = Aws { attachment: false };
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    make_derived(&md, &ctx, GEN_B);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert!(!has_lineage_row(&md, &ctx, GEN_B));
+
+    // PRESERVE: another version's DELETE leaves the derived version and its row alone
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    make_derived(&md, &ctx, GEN_A);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert!(
+        has_lineage_row(&md, &ctx, GEN_A),
+        "another version's DELETE keeps it"
     );
 }
 
@@ -2212,4 +2273,116 @@ fn governance_retention_weakens_only_with_permission_and_header() {
     seed_bucket(&md, &ctx, Versioning::Suspended);
     let e = set_ret(&md, Some(g), PUT_ONLY, true).unwrap_err();
     assert_eq!(e.code(), lk::LK_OBJECT_LOCK_NOT_ENABLED);
+}
+
+/// q79 C8c (nv-stx's SEAM-05 ruling (b)): a withdrawn given-up Complete wakes its upload's reclaim gate in the
+/// withdrawal's own transaction: one `gc.handoff` `CompletionRemoved` naming the upload and the Complete's generation,
+/// under the ID the caller minted, in both DELETE arms (the key DELETE and the blind withdraw-only DELETE). DENY: a
+/// given-up PUT's withdrawal (no upload) emits no wake, and a settled commit (its marker exists) is not withdrawn and
+/// wakes nothing.
+#[test]
+fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawal_wakes_nothing() {
+    use nv_stx_metadata::outbox::EventClass;
+    let upload = nv_stx_types::id::UploadId::from_bytes([0x5E; 16]).unwrap();
+    let wake_id = OutboxEventId::from_bytes([0x5F; 16]).unwrap();
+    let w = [given_up(0xE1, GEN_B), given_up(0xE2, 0x33)];
+    let mut ids = ids_for(&w);
+    ids[1].wake = Some((upload, wake_id));
+    let want = Handoff::CompletionRemoved {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: w[1].1,
+        upload,
+    };
+    let wakes = |md: &Mem, ctx: &RequestContext| -> Vec<Handoff> {
+        events_of(md, ctx, EventClass::GcHandoff)
+            .into_iter()
+            .filter_map(|(_, _, b)| Handoff::decode(&b))
+            .filter(|h| matches!(h, Handoff::CompletionRemoved { .. }))
+            .collect()
+    };
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    // the key DELETE
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(GEN_A),
+            commit_id: CommitId::from_bytes(DELETE_COMMIT).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &[],
+            versioning: None,
+            marker_generation: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        wakes(&md, &ctx),
+        vec![want.clone()],
+        "key DELETE: one wake, the Complete's"
+    );
+    // a second DELETE re-listing the settled commits withdraws and wakes nothing more
+    put(&md, &ctx, 0x37, 0x42);
+    block_on(delete_current(
+        &md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(0x37),
+            commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_001,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &[],
+            versioning: None,
+            marker_generation: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(wakes(&md, &ctx).len(), 1, "a settled commit wakes nothing");
+    // the blind DELETE
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let done = block_on(withdraw_given_up_only(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &[],
+            now_ns: 1_762_000_000_000_000_000,
+        },
+    ))
+    .unwrap();
+    assert_eq!(done.withdrawn, vec![w[0].0, w[1].0]);
+    assert_eq!(
+        wakes(&md, &ctx),
+        vec![want],
+        "blind DELETE: one wake, the Complete's"
+    );
+    // DENY: PUT withdrawals only
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    withdraw_only(&md, &ctx, bucket_ctx().bucket, &w).unwrap();
+    assert!(
+        wakes(&md, &ctx).is_empty(),
+        "a PUT's withdrawal wakes nothing"
+    );
 }

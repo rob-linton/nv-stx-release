@@ -138,11 +138,15 @@ pub(crate) fn open_spool(
 
 /// Starts the S1 writer over the spool on `mount` (`None`: no pool, so the spool is unavailable). A spool that does not
 /// open is one WARN and a writer that counts; a writer thread that cannot start is one ERROR and no writer.
+///
+/// Also returns the spool's boot (the producer counter `boot-seq`, SEAM-19 §3.9), the `boot_epoch` every live audit
+/// source of this process names (KMS 2e (ii-a2), nv-stx3's SEAM-18 ruling of 13 November 2026); `None` when the spool
+/// did not open, so no boot epoch is known and the T1 producers that need one refuse.
 pub(crate) fn start(
     mount: Option<&Path>,
     producers: &Path,
     node: [u8; 16],
-) -> Option<Arc<S1Audit>> {
+) -> (Option<Arc<S1Audit>>, Option<u32>) {
     let spool = match mount.map(|m| open_spool(m, producers, node, SPOOL_BUDGET_BYTES)) {
         Some(Ok(s)) => {
             tracing::info!(boot = s.boot(), "audit S1: the node spool is open");
@@ -162,13 +166,16 @@ pub(crate) fn start(
             None
         }
     };
-    match S1Audit::start(spool, node, super::entropy::OsEntropy::new(), wall_ns) {
+    // a boot of 0 is never a boot epoch (SEAM-18 `LiveSource.boot_epoch` >= 1)
+    let boot = spool.as_ref().map(Spool::boot).filter(|b| *b >= 1);
+    let writer = match S1Audit::start(spool, node, super::entropy::OsEntropy::new(), wall_ns) {
         Ok(w) => Some(Arc::new(w)),
         Err(e) => {
             tracing::error!(error = %e, "audit S1: the writer thread did not start; refusals are not recorded");
             None
         }
-    }
+    };
+    (writer, boot)
 }
 
 /// The `rpc.request.rejected` occurrence an answered exec request stands for, if its answer was a verified peer's

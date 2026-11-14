@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
+/// start's admission step.
+#[cfg(feature = "provider-cp-018")]
+pub(crate) fn config_with_cp018(tag: &str, release: Option<&str>) -> StorageConfig {
+    let mut v = values(tag);
+    if let Some(r) = release {
+        v["authz"] = json!({ "cp018_provider": r });
+    }
+    parse_t(&file(v, ROLE)).expect("a valid configuration")
+}
+
 fn refused(v: Value) -> StorageConfigError {
     parse_t(&file(v, ROLE)).expect_err("refused")
 }
@@ -1235,6 +1246,42 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
+/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"; ruling q118): `idle_trim_after_s` is 60 (on)
+/// when absent, so a start without it trims once after each 60 s idle period. ALLOW: 0 (off), 1, 30 and the bound 3600
+/// load as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped
+/// or read as the default.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
+    let d = parse_t(&file(values("itrim-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        (d.idle_trim_after_s, DEFAULT_IDLE_TRIM_AFTER_S),
+        (60, 60),
+        "the idle trim must default on at 60 s (q118)"
+    );
+    for ok in [0u32, 1, 30, MAX_IDLE_TRIM_AFTER_S] {
+        let mut v = values("itrim-set");
+        v[IDLE_TRIM_AFTER_S_KEY] = json!(ok);
+        let c = parse_t(&file(v, ROLE)).expect("idle_trim_after_s loads");
+        assert_eq!(c.idle_trim_after_s, ok);
+    }
+    let mut v = values("itrim-over");
+    v[IDLE_TRIM_AFTER_S_KEY] = json!(MAX_IDLE_TRIM_AFTER_S + 1);
+    assert!(
+        matches!(
+            refused(v),
+            StorageConfigError::Field { key, .. } if key == IDLE_TRIM_AFTER_S_KEY
+        ),
+        "3601 must be refused with the key's name"
+    );
+    // (a fraction never reaches the parse: the effective config's canonical JSON has integers only)
+    for bad in [json!(-1), json!(1u64 << 32), json!("30"), json!(true)] {
+        let mut v = values("itrim-bad");
+        v[IDLE_TRIM_AFTER_S_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -1351,6 +1398,56 @@ fn s627c_data_write_direct_is_on_by_default() {
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("wd-bad");
         v[DATA_WRITE_DIRECT_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
+/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
+/// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
+    use nv_stx_object_io::pipeline::engine::EngineLimits;
+    let d = parse_t(&file(values("sg-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        d.direct_min_object_bytes,
+        EngineLimits::DEFAULT.direct_min_object_bytes
+    );
+    let measured: u64 = if cfg!(target_arch = "x86_64") {
+        134_217_728
+    } else {
+        0
+    };
+    assert_eq!(
+        d.direct_min_object_bytes, measured,
+        "absent reads back the measured per-arch default"
+    );
+    for n in [0u64, 4 << 20, 64 << 20, 1 << 30, 5 << 30] {
+        let mut v = values("sg-set");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("the size gate loads");
+        assert_eq!(c.direct_min_object_bytes, n);
+        assert_eq!(
+            (c.data_io.write_direct, c.data_io.direct_min_bytes),
+            (d.data_io.write_direct, d.data_io.direct_min_bytes),
+            "the per-record keys keep their values"
+        );
+    }
+    for bad in [1u64, (4 << 20) - 1, (5 << 30) + 1, u64::MAX] {
+        let mut v = values("sg-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_object_bytes`: 0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)"
+        );
+    }
+    for bad in [json!(-1), json!("64MiB"), json!(true)] {
+        let mut v = values("sg-type-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = bad;
         let _ = refused(v);
     }
 }
@@ -1533,9 +1630,59 @@ fn s42_the_bed_build_takes_the_cp018_provider_release() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
-/// 78). PRESERVE: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S1.17 (WP-D0-17), ALLOW and PRESERVE: a product build with CP-018 linked (`default`, `generic`: no
+/// `bed-config-source`) takes `authz.cp018_provider` with the bed's key, parser and meaning; the oracle is the bed test's
+/// above. Absent admits no provider (`None`). DENY: the same malformed values and an unknown key in the table are
+/// refused at load (exit 78), never read as "no provider".
+#[cfg(all(feature = "provider-cp-018", not(feature = "bed-config-source")))]
+#[test]
+fn s117_a_product_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("p-cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("p-cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("p-cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("p-cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without CP-018 linked (S1.17: before it, every build without `bed-config-source`)
+/// has nothing to admit and refuses `[authz]` as an unknown key (exit 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "provider-cp-018"))]
 #[test]
 fn s42_authz_is_refused_outside_a_bed_config_source_build() {
     let mut v = values("no-authz");
@@ -2093,6 +2240,28 @@ fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
             parse_t(&file(x, ROLE))
                 .expect("valid")
                 .object_meta_one_sync_multi_record,
+            v
+        );
+    }
+}
+
+/// q79 C10 (design note 2): `object_meta_one_sync_chained` is ON when absent and off only for an explicit `false`.
+#[cfg(feature = "data-path")]
+#[test]
+fn c10_chained_one_sync_key_is_on_when_absent() {
+    let absent = parse_t(&file(values("chained-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_chained, "on by default");
+    assert!(
+        absent.object_meta_one_sync_multi_record,
+        "multi-record unchanged"
+    );
+    for (tag, v) in [("chained-on", true), ("chained-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_CHAINED_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_chained,
             v
         );
     }
