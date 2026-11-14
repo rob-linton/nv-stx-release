@@ -46,6 +46,8 @@
 //! (KMS 2e (ii-a2); nv-stx5's ruling B of 14 November 2026) it also makes the owner check's two administrative point
 //! gets, each pinned to one exact key built from the verified scope: its own tenant's TenantRecord `0x01` and its own
 //! actor's Principal `0x04` under that tenant. No other administrative family or key, no range read, no write.
+//! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
+//! `namespace.key-admin` grant; no write or delete of them.
 //!
 //! (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4)
 //! [`ScopePurpose::ClusterSessionRead`] is read-only and exact: point gets of the administrative CredentialHashIndex
@@ -71,6 +73,7 @@ use crate::authority::{
 use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
 use crate::records::outbox::OutboxConsumer;
+use crate::records::role_binding::FAMILY_NAMESPACE_ROLE_BINDING;
 
 /// What a typed operation does to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +177,8 @@ pub fn family_admitted(
         ScopePurpose::NamespaceProfileAdmin => matches!(
             (family, op),
             (FAMILY_NAMESPACE_SECURITY_PROFILE, Get | Scan | Put)
+                // (S4.7) the namespace's own role bindings, read only: a member's namespace.key-admin grant
+                | (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan)
                 | (FAMILY_IDEMPOTENCY, Get | Put)
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
@@ -312,6 +317,9 @@ impl ScopeGate {
             .unwrap_or_default();
         let ok = match family {
             FAMILY_NAMESPACE_SECURITY_PROFILE => true,
+            // SEAM-03 INV-MD-02: (S4.7) any of this namespace's role bindings, for the update's grant check; `admit`
+            // refuses every write of them
+            FAMILY_NAMESPACE_ROLE_BINDING => true,
             // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) only the scope's own actor's idempotency records
             FAMILY_IDEMPOTENCY => self
                 .profile_idem
