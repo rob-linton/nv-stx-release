@@ -96,7 +96,7 @@ pub(crate) trait RouteHandler: Send + Sync {
 /// (role `backup`) and only inside a `namespaces.backups.verify` dispatch; `0x0101` `metadata.dispatch` for every other
 /// dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
-    // SEAM-16 INV-EXT-80 (the B3a plan item 2): the repository read exists only for CP-005's open verify
+    // SEAM-16 INV-EXT-80: the repository read exists only for CP-005's open verify (the B3a plan item 2)
     if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUPS_VERIFY {
         &[dispatch::METHOD_REPOSITORY_GET]
     } else {

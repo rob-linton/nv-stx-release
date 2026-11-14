@@ -109,7 +109,7 @@ fn create_input(request: &DispatchRequest, development: bool) -> Result<CreateIn
         return Err(bak::BAK_DESTINATION_NOT_QUALIFIED);
     }
     let bucket = BucketName::new(&body.destination.bucket).map_err(|_| mgt::MGT_FIELD_INVALID)?;
-    // SEAM-24 §3.9.1: the card's own mode decides a loopback, never a request field (the grant ID is not yet minted;
+    // (SEAM-24 §3.9.1) the card's own mode decides a loopback, never a request field (the grant ID is not yet minted;
     // the check reads no ID)
     let probe = DestinationProfile::development_loopback_v1(
         EgressGrantId::from_bytes([1; 16]).map_err(|_| err::ERR_INTERNAL)?,

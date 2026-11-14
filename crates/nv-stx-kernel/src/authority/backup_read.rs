@@ -82,7 +82,7 @@ fn owner_ok(principal: &PrincipalContext, scope: &NamespaceScope) -> bool {
     if matches!(principal.authority, AuthorityScope::Node(_)) {
         return false;
     }
-    // SEAM-14 R1: the verified owner only; never a node, a provider's service identity or an extension job
+    // nv-stx7's R1 (SEAM-14): the verified owner only; never a node, a provider's service identity or an extension job
     if matches!(
         principal.kind,
         PrincipalKind::NodeMaintenance
@@ -143,7 +143,7 @@ pub fn mint_backup_read_context(
     if accepted.policy_generation() != Some(ns.policy_generation) {
         return Err(DomainError::StaleGeneration);
     }
-    // SEAM-14 R4: the guard set the read is bound to
+    // nv-stx7's R4 (SEAM-14): the guard set the read is bound to
     let guards = accepted.guards();
     let has = |k: &PolicyGuardKey| guards.pairs().any(|(g, _)| g == k);
     if guards

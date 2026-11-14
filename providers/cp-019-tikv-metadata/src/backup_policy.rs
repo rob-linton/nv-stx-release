@@ -202,7 +202,7 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
     txn.put_if_revision(&dest_key, &destination, None)?;
     txn.put_if_revision(&BackupPolicyKey { policy: policy_id }, &policy, None)?;
     // SEAM-18 INV-TEL-02: the create's two T1 audit rows commit with it or not at all (SEAM-17 §3.6 "Storage";
-    // SEAM-24 §3.19: the policy created, the destination granted)
+    // and SEAM-24 §3.19: the policy created, the destination granted)
     let PolicyAuditDrafts {
         policy: (draft, audit_event_id),
         destination: granted,
