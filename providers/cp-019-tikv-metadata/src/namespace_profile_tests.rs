@@ -992,3 +992,7 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
     }
     assert_denied(&mem, GEN, "256 rows reach the scan bound");
 }
+
+// S4.7 slice 5: the root's role-binding create and revoke (purpose 26), on these fixtures
+#[path = "role_binding_admin_tests.rs"]
+mod role_binding_admin;
