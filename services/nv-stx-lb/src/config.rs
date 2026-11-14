@@ -88,13 +88,24 @@ pub(crate) struct Values {
     /// reserve-time decline cached, then one alternate) works either way.
     #[serde(default)]
     put_local_preference: Option<bool>,
-    /// E4b, S5.6 (every build since S5.6): the storage nodes' 0x0021 sockets, absolute, one per node; absent means the
-    /// one registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
+    /// E4b, S5.6 (every build since S5.6): the storage nodes, one per node: a 0x0021 socket (`unix:/abs/path`, or the
+    /// bare absolute path) or, S5.6-3a, a `storage.rpc` (0x0020) address `tcp://host:port`; absent means the one
+    /// registry socket under `runtime_dir`. Each gets `exec_sessions` sessions.
+    ///
+    /// `tcp://` targets are opt-in. On each such session (slice 1c) the lb admits storage only if its verified service
+    /// decision carries key 39, the SEAM-11 instance of its admitted (node, role) (absent: `ID_ADMISSION_MISSING`), and
+    /// its HELLO_ACK asserts exactly that instance (another: `ID_ROLE_MISMATCH`); it routes by the decision's instance,
+    /// so one admitted node cannot take another's instance.
     #[serde(default)]
-    storage_targets: Option<Vec<PathBuf>>,
-    /// WP-D0-17 task 1 (bed only, with CP-018 linked): which namespace authorization selection this lb's linked CP-018
-    /// answers to. Absent: no provider is admitted, and a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    storage_targets: Option<Vec<String>>,
+    /// SEAM-08 §3.15 `transport.fallback_profile` (default none; an explicit named profile only). S5.6-3a: a `tcp://`
+    /// storage target needs `compat-only`: its payload rides inline in nvrpc frames, declared, never a silent fallback.
+    #[serde(default)]
+    transport: Option<TransportValues>,
+    /// WP-D0-17 task 1 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace
+    /// authorization selection this lb's linked CP-018 answers to. Absent: no provider is admitted, and a namespace that
+    /// selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<Authz>,
     /// RDMA R2 (bed only, with the cuObject provider linked; DEVELOPMENT-ONLY): the RDMA device the lb answers a GET
@@ -220,9 +231,9 @@ struct CuObject {
 }
 
 /// WP-D0-17 task 1: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits,
-/// as the bed source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide. A
-/// stand-in for SEAM-16 package admission, which replaces it.
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+/// as the bed source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select
+/// for CP-018 to decide. A stand-in for SEAM-16 package admission, which replaces it.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Authz {
@@ -421,6 +432,125 @@ struct LbS3 {
     /// Absent: `serve::gate::DEFAULT_PER_SOURCE` (4,096).
     #[serde(default)]
     max_connections_per_source: Option<u32>,
+}
+
+/// SEAM-08 §3.15 `[transport]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransportValues {
+    #[serde(default)]
+    fallback_profile: Option<String>,
+}
+
+/// The one profile `transport.fallback_profile` may name (SEAM-09 `compat-only`): payload inline in nvrpc frames.
+pub(crate) const COMPAT_PROFILE: &str = "compat-only";
+/// The key that declares it.
+pub(crate) const FALLBACK_PROFILE_KEY: &str = "transport.fallback_profile";
+
+/// The host of a `tcp://` storage target: an IP literal, or a DNS name (LDH labels), lowercased.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TcpHost {
+    Ip(IpAddr),
+    Name(String),
+}
+
+impl core::fmt::Display for TcpHost {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            TcpHost::Ip(IpAddr::V6(a)) => write!(f, "[{a}]"),
+            TcpHost::Ip(a) => write!(f, "{a}"),
+            TcpHost::Name(n) => f.write_str(n),
+        }
+    }
+}
+
+/// One storage target (S5.6-3a): the 0x0021 socket of a storage process on this machine, or the `storage.rpc`
+/// (0x0020) address of one on another. A `tcp://` target carries the address only: which node must answer there is
+/// never configured; it is the node of the admission decision storage proves at HELLO_ACK.
+///
+/// `tcp://` targets are opt-in. Slice 1c binds the instance a `tcp://` peer asserts at HELLO_ACK to its verified
+/// decision's key 39 (absent: `ID_ADMISSION_MISSING`; another instance: `ID_ROLE_MISMATCH`), and the lb routes by the
+/// decision's instance, so an admitted storage node cannot impersonate another's instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StorageTarget {
+    Unix(PathBuf),
+    Tcp { host: TcpHost, port: u16 },
+}
+
+impl StorageTarget {
+    /// Parses one `storage_targets` entry: `unix:/abs/path`, a bare absolute path, or `tcp://host:port` (`host` an IPv4
+    /// literal, a bracketed IPv6 literal or a DNS name; `port` 1-65535 and never 7451, `storage.xfer.compat`).
+    ///
+    /// # Errors
+    /// The rule broken.
+    pub(crate) fn parse(s: &str) -> Result<StorageTarget, &'static str> {
+        if let Some(rest) = s.strip_prefix("tcp://") {
+            return parse_tcp(rest);
+        }
+        let path = s.strip_prefix("unix:").unwrap_or(s);
+        let p = PathBuf::from(path);
+        if !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir) {
+            return Err(
+                "each must be unix:/abs/path, an absolute path with no `..`, or tcp://host:port",
+            );
+        }
+        Ok(StorageTarget::Unix(p))
+    }
+
+    /// The target as the session's inputs name it in logs: the socket path, or `tcp://host:port`.
+    pub(crate) fn label(&self) -> PathBuf {
+        match self {
+            StorageTarget::Unix(p) => p.clone(),
+            StorageTarget::Tcp { host, port } => PathBuf::from(format!("tcp://{host}:{port}")),
+        }
+    }
+}
+
+/// `host:port` of a `tcp://` target: no user, path, query or fragment.
+fn parse_tcp(rest: &str) -> Result<StorageTarget, &'static str> {
+    const BAD_HOST: &str = "a tcp:// host must be an IP literal or a DNS name";
+    const BAD_PORT: &str = "a tcp:// port must be 1-65535";
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let (h, p) = v6.split_once("]:").ok_or(BAD_HOST)?;
+        let a: std::net::Ipv6Addr = h.parse().map_err(|_| BAD_HOST)?;
+        (TcpHost::Ip(IpAddr::V6(a)), p)
+    } else {
+        let (h, p) = rest.rsplit_once(':').ok_or(BAD_PORT)?;
+        let host = match h.parse::<std::net::Ipv4Addr>() {
+            Ok(a) => TcpHost::Ip(IpAddr::V4(a)),
+            Err(_) if is_dns_name(h) => TcpHost::Name(h.to_ascii_lowercase()),
+            Err(_) => return Err(BAD_HOST),
+        };
+        (host, p)
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BAD_PORT);
+    }
+    let port: u16 = port.parse().map_err(|_| BAD_PORT)?;
+    if port == 0 {
+        return Err(BAD_PORT);
+    }
+    if port == 7451 {
+        return Err("tcp:// port 7451 is storage.xfer.compat (SEAM-12 0x0023), never storage.rpc");
+    }
+    if matches!(host, TcpHost::Ip(ip) if ip.is_unspecified() || ip.is_multicast()) {
+        return Err(BAD_HOST);
+    }
+    Ok(StorageTarget::Tcp { host, port })
+}
+
+/// A DNS name of LDH labels (1-63 bytes each, no leading or trailing hyphen), at most 253 bytes, not all digits.
+fn is_dns_name(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 /// The highest `net.listeners.lb_s3.max_connections_per_source`: the listener's aggregate connection cap (SEAM-07
@@ -719,10 +849,12 @@ pub(crate) struct LbConfig {
     pub(crate) lbs_per_storage: u32,
     /// S6.27: the `md5_workers` key, 1..=16; `None`: the pool sizes itself from the CPUs (`pipeline::md5x::workers_for`).
     pub(crate) md5_workers: Option<usize>,
-    /// E4b, S5.6: the `storage_targets` sockets; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
-    pub(crate) storage_targets: Vec<PathBuf>,
+    /// E4b, S5.6: the `storage_targets`; empty means the one registry socket ([`LbConfig::storage_rpc_socket`]).
+    pub(crate) storage_targets: Vec<StorageTarget>,
+    /// S5.6-3a: `transport.fallback_profile = "compat-only"` is declared (required by a `tcp://` target).
+    pub(crate) compat_profile: bool,
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
@@ -746,10 +878,20 @@ impl LbConfig {
         self.runtime_dir.join(self.storage_rpc_rel)
     }
 
-    /// E4b: every storage target's 0x0021 socket: `storage_targets`, or the one registry socket.
+    /// E4b: every storage target's 0x0021 socket: `storage_targets`, or the one registry socket (S5.6-3a: a `tcp://`
+    /// target by its label, [`StorageTarget::label`]).
+    #[cfg(test)]
     pub(crate) fn storage_rpc_sockets(&self) -> Vec<PathBuf> {
+        self.storage_rpc_targets()
+            .iter()
+            .map(StorageTarget::label)
+            .collect()
+    }
+
+    /// S5.6-3a: every storage target, in configured order: `storage_targets`, or the one registry socket.
+    pub(crate) fn storage_rpc_targets(&self) -> Vec<StorageTarget> {
         if self.storage_targets.is_empty() {
-            vec![self.storage_rpc_socket()]
+            vec![StorageTarget::Unix(self.storage_rpc_socket())]
         } else {
             self.storage_targets.clone()
         }
@@ -1060,11 +1202,12 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             if t.is_empty() || t.len() > MAX_STORAGE_TARGETS {
                 return Err(field(K, "must list 1-4 sockets"));
             }
-            if t.iter().any(|p| {
-                !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir)
-            }) {
-                return Err(field(K, "each must be an absolute path with no `..`"));
-            }
+            let t = t
+                .iter()
+                .map(|s| StorageTarget::parse(s))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|rule| field(K, rule))?;
+            // compared parsed, so `unix:/x` and `/x` (or one host in two cases) are one target
             if t.iter()
                 .enumerate()
                 .any(|(i, p)| t.iter().skip(i + 1).any(|q| q == p))
@@ -1074,6 +1217,31 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             t
         }
     };
+    let compat_profile = match v
+        .transport
+        .as_ref()
+        .and_then(|t| t.fallback_profile.as_deref())
+    {
+        None => false,
+        Some(COMPAT_PROFILE) => true,
+        Some(_) => {
+            return Err(field(
+                FALLBACK_PROFILE_KEY,
+                "must be compat-only (the one profile a tcp:// storage target runs)",
+            ));
+        }
+    };
+    // XO ruling Q1: a TCP session's payload is inline under a declared profile, never a silent fallback
+    if !compat_profile
+        && storage_targets
+            .iter()
+            .any(|t| matches!(t, StorageTarget::Tcp { .. }))
+    {
+        return Err(field(
+            FALLBACK_PROFILE_KEY,
+            "a tcp:// storage target needs transport.fallback_profile = \"compat-only\"",
+        ));
+    }
     #[cfg(not(feature = "bed-file-identity"))]
     let exec_sessions = default_exec_sessions();
     // S6.29-AIS-L1 option C: off unless the file turns it on (measure first)
@@ -1090,7 +1258,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         Some(Ok(n)) if (1..=MAX_MD5_WORKERS).contains(&n) => Some(n),
         Some(_) => return Err(field("md5_workers", "must be 1-16")),
     };
-    #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: refused at load when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -1165,7 +1334,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         lbs_per_storage,
         md5_workers,
         storage_targets,
-        #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+        compat_profile,
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
         cuobject,
@@ -1214,7 +1384,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 }
 
 /// 128 lowercase hex digits as a DM-CBE `ProviderRef` (two 16-byte IDs, never all-zero, then a 32-byte digest).
-#[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let (a, b) = (s.get(..64)?, s.get(64..)?);

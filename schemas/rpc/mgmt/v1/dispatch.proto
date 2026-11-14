@@ -1,0 +1,127 @@
+// x-nv-stx-seam: SEAM-17
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-17 §3.2.1: the bodies of contract family `nv-stx.mgmt-handler.v1`, DispatchRequest and DispatchResponse. The same
+// encoding travels in nvpv/1 DISPATCH / DISPATCH_RESULT (provider processes) and, in ordered fragments, in the SCC
+// pair ProductDispatch / ProductDispatchResult (handlers linked into a role service; service-control.proto).
+//
+// First slice (KMS 2e (ii-a1), field numbers confirmed by the SEAM-17 owners, 13 November 2026). Field numbers follow
+// §3.2.1's struct order and are fixed. A field this slice does not fill is left undeclared, with a comment naming it:
+// it is defined by the slice that first fills it, at that number, and the number is never given to anything else.
+// None of them is `reserved` (that would mean retired).
+//
+// Field rules (a violation is refused as a protocol violation of that one dispatch):
+// - `request_id` is the SEAM-02 RequestId (kind 0x0016): exactly 16 raw bytes, not all zero.
+// - `operation` is an OperationName of the handler's ProviderRole (§3.2 spelling: lowercase dot-separated segments,
+//   underscores, no hyphen), at most 128 bytes; an operation the handler does not serve is refused.
+// - `target_chain` lists the parsed path scopes outermost first; `ScopeRef.kind` 0 (unspecified) is refused and `id` is
+//   16 raw bytes, not all zero.
+// - `if_match` is set only when the request carried If-Match (proto3 `optional`: absent and 0 differ).
+// - `body` is the request's JSON bytes, at most the route's request bound (default 1 MiB).
+// - `deadline_unix_ms` is not 0.
+// - `authority` (3), when set: kind 1 node, 2 cluster or 3 console (SEAM-02 AuthorityScope wire value), `id` 16 bytes
+//   not all zero. Set by the agent on a route's dispatch to its handler only; an inner hop leaves it unset.
+// - `principal` (4), when set: every SEAM-02 PrincipalContext field; IDs 16 bytes not all zero, `kind` 1..=6,
+//   `home_tenant_id` empty (system) or a tenant ID, `credential_generation` not 0, `authority` required and equal to
+//   the request's `authority` when both are set.
+// - `idempotency` (9), when set: `key_fingerprint` exactly 8 bytes (SEAM-20 key fingerprint, never the key) and
+//   `binding_digest` exactly 32 bytes, not all zero.
+// - 4 and 9 are filled by the agent from the authenticated route; on an inner hop the agent copies them from the open
+//   dispatch, and a handler that sets either itself is refused (the provider adds no authority).
+// - `DispatchResponse.status` is 100..=599. `audit_ref` (6) binds a route's committed 2xx (INV-MGT-12): the route's final
+//   response carries it, as the encoded SEAM-18 AuditRef (at most 128 bytes; empty = none). A handler answering an
+//   inner hop of a route (CP-019's Metadata answer to the agent forwarding for CP-023) may omit it; on that hop the
+//   agent does not apply the 2xx-needs-audit_ref check, and its size, part and deadline bounds still apply. When the
+//   inner hop commits the route's mutation (CP-019 writing it in its own transaction), its answer carries the
+//   AuditRef of the audit row that transaction wrote, and the handler passes it through unchanged.
+//
+// The Rust mirror is `nv_stx_mgmt_api::dispatch`, hand-written from this file and held to it by the golden fixtures in
+// `schemas/rpc/fixtures/mgmt-dispatch/v1/` (laid by `tools/fixture-ref/mgmt_dispatch.py`).
+syntax = "proto3";
+
+package nvstx.mgmt.dispatch.v1;
+
+// One dispatched management request, host -> handler.
+message DispatchRequest {
+  bytes request_id = 1;
+  string operation = 2;
+  AuthorityScope authority = 3;
+  PrincipalContext principal = 4;
+  repeated ScopeRef target_chain = 5;
+  // 6 = path_params, 7 = query: defined by the slice that first fills them; numbers fixed, never reused.
+  optional uint64 if_match = 8;
+  IdempotencyBinding idempotency = 9;
+  bytes body = 10;
+  uint64 deadline_unix_ms = 11;
+  // 12 = trace (TraceContext), 13 = development_epoch: defined by the slice that first fills them; numbers fixed,
+  // never reused.
+}
+
+// One parsed path scope.
+message ScopeRef {
+  ScopeKind kind = 1;
+  bytes id = 2;
+}
+
+// The kind of a ScopeRef.
+enum ScopeKind {
+  SCOPE_KIND_UNSPECIFIED = 0;
+  SCOPE_KIND_TENANT = 1;
+  SCOPE_KIND_NAMESPACE = 2;
+}
+
+// An authority (SEAM-02 AuthorityScope).
+message AuthorityScope {
+  AuthorityKind kind = 1;
+  bytes id = 2;
+}
+
+// The kind of an AuthorityScope (SEAM-02 AuthorityScope::wire_value).
+enum AuthorityKind {
+  AUTHORITY_KIND_UNSPECIFIED = 0;
+  AUTHORITY_KIND_NODE = 1;
+  AUTHORITY_KIND_CLUSTER = 2;
+  AUTHORITY_KIND_CONSOLE = 3;
+}
+
+// The caller (SEAM-02 PrincipalContext, every field).
+message PrincipalContext {
+  bytes principal_id = 1;
+  PrincipalKind kind = 2;
+  bytes home_tenant_id = 3;
+  bytes credential_id = 4;
+  uint64 credential_generation = 5;
+  AuthorityScope authority = 6;
+}
+
+// SEAM-02 PrincipalKind, same codes.
+enum PrincipalKind {
+  PRINCIPAL_KIND_UNSPECIFIED = 0;
+  PRINCIPAL_KIND_LOCAL_USER = 1;
+  PRINCIPAL_KIND_SERVICE_ACCOUNT = 2;
+  PRINCIPAL_KIND_MAPPED_EXTERNAL = 3;
+  PRINCIPAL_KIND_SERVICE_IDENTITY = 4;
+  PRINCIPAL_KIND_NODE_MAINTENANCE = 5;
+  PRINCIPAL_KIND_EXTENSION_JOB = 6;
+}
+
+// The route's idempotency binding (§3.6): the SEAM-20 key fingerprint and binding digest, never the key.
+message IdempotencyBinding {
+  bytes key_fingerprint = 1;
+  bytes binding_digest = 2;
+  // The SEAM-18 idempotency_digest: SHA-256(principal_id (16 bytes) || Idempotency-Key bytes), exactly 32 bytes when
+  // present, else the request is refused. Computed by the agent at intake and filled by the agent on the route dispatch
+  // and the inner hop; a handler setting it is refused. Copied verbatim into the audit event's field 15; never a
+  // deduplication key or an authority input (deduplication stays on binding_digest).
+  bytes actor_key_digest = 3;
+}
+
+// The handler's answer, handler -> host.
+message DispatchResponse {
+  uint32 status = 1;
+  bytes body = 2;
+  optional uint64 etag_revision = 3;
+  // 4 = location, 5 = operation_id: defined by the slice that first fills them; numbers fixed, never reused.
+  bytes audit_ref = 6;
+  // 7 = warnings: defined by the slice that first fills it; number fixed, never reused.
+}

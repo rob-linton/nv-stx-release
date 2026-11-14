@@ -47,6 +47,7 @@ use std::num::NonZeroU64;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use nv_stx_encoded_store::store::WriteIo;
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
 use rustix::fs::{Advice, AtFlags, Mode, OFlags, StatxFlags, fadvise, fstat, openat2, statx};
@@ -104,6 +105,10 @@ pub struct DataIo {
     /// S6.27 c) (`data_write_direct`): records of at least `direct_min_bytes` written `O_DIRECT` ([`write_direct_at`]);
     /// on by default (13 November 2026).
     pub write_direct: bool,
+    /// DIAGNOSTIC (S6.28 P1, XO GO of 13 November 2026: a measurement switch, not a lever): `false` keeps every new
+    /// lane's zero-ahead off ([`crate::zero_ahead`]), for the on/off A/B on the card. On by default; nothing else
+    /// changes (a record's own `fdatasync` still precedes its receipt either way).
+    pub zero_ahead: bool,
 }
 
 impl Default for DataIo {
@@ -116,6 +121,7 @@ impl Default for DataIo {
             write_dontneed: true,
             direct_min_bytes: DEFAULT_DIRECT_MIN_BYTES,
             write_direct: true,
+            zero_ahead: true,
         }
     }
 }
@@ -234,12 +240,17 @@ impl PoolIo {
         }
     }
 
-    /// S6.27 c): whether a record of `stored` payload bytes is to be written `O_DIRECT` (the key on, at least the
-    /// threshold, the pool not latched); its span must still be page-aligned ([`direct_aligned`]).
-    pub(crate) fn writes_direct(&self, stored: u64) -> bool {
-        self.cfg.write_direct
-            && stored >= self.cfg.direct_min_bytes
-            && !self.write_refused.load(Ordering::Acquire)
+    /// S6.27 c): whether a record of `stored` payload bytes is to be written `O_DIRECT`: its batch's hint chooses
+    /// (S6.29 q121: [`WriteIo::Pool`] is the key, `Direct` on, `Buffered` off), then at least the threshold and the pool
+    /// not latched; its span must still be page-aligned ([`direct_aligned`]). A `Direct` hint below the threshold, on
+    /// a latched pool or on an unaligned span writes buffered, never an error (SEAM-04 owner's condition 1).
+    pub(crate) fn writes_direct(&self, stored: u64, hint: WriteIo) -> bool {
+        let on = match hint {
+            WriteIo::Pool => self.cfg.write_direct,
+            WriteIo::Direct => true,
+            WriteIo::Buffered => false,
+        };
+        on && stored >= self.cfg.direct_min_bytes && !self.write_refused.load(Ordering::Acquire)
     }
 
     /// S6.27 c): latches the pool to buffered writes; the first latch logs the one WARN.
@@ -784,6 +795,7 @@ mod tests {
                 write_dontneed: false,
                 direct_min_bytes: 8192,
                 write_direct: false,
+                zero_ahead: true,
             },
             [0xD1; 16],
         );

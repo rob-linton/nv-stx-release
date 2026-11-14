@@ -1,0 +1,622 @@
+//! The bodies of contract family `nv-stx.mgmt-handler.v1` (SEAM-17 §3.2.1): [`DispatchRequest`] and
+//! [`DispatchResponse`], first slice (KMS 2e (ii-a1); field numbers confirmed by the SEAM-17 owners, 13 November 2026).
+//!
+//! - **Schema.** `schemas/rpc/mgmt/v1/dispatch.proto` (package `nvstx.mgmt.dispatch.v1`). The prost mirrors are
+//!   hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-dispatch/v1/`, laid by
+//!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_80_dispatch_bodies.rs`; the
+//!   CT-MGT-80 row is owed to the daily docs PR).
+//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-5, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
+//!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
+//!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
+//!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
+//! - **Who fills 3, 4 and 9.** The agent, on the route's dispatch to its handler. On an inner hop (the agent forwarding
+//!   a handler's `metadata.dispatch` REQUEST to CP-019) the agent copies 4 and 9 from the open dispatch and leaves 3
+//!   unset; a handler that sets 4 or 9 itself is refused (the provider adds no authority).
+//! - **Checks.** [`decode_request`] and [`decode_response`] refuse an oversize encoding before decoding, then every
+//!   field rule of the schema header. A refusal fails that one dispatch.
+//!
+//! No I/O.
+
+use core::fmt;
+
+use prost::Message as _;
+
+/// `RequestId` length (SEAM-02 kind 0x0016, raw).
+pub const REQUEST_ID_LEN: usize = 16;
+/// Longest `operation`, in bytes.
+pub const MAX_OPERATION_BYTES: usize = 128;
+/// Largest request `body`: the default route request bound, 1 MiB (§3.3).
+pub const MAX_REQUEST_BODY_BYTES: usize = 1 << 20;
+/// Largest encoded `DispatchRequest`: the request bound plus 64 KiB for the other fields (§3.2.1 rule 2).
+pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
+/// Largest encoded `DispatchResponse`: the 4 MiB response cap plus 64 KiB (§3.2.1 rule 2).
+pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
+/// Longest `target_chain`.
+pub const MAX_TARGET_CHAIN: usize = 8;
+/// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
+pub const MAX_AUDIT_REF_BYTES: usize = 128;
+/// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
+/// alone bounds it.
+pub const DEADLINE_NO_WALL_CLOCK: u64 = u64::MAX;
+
+/// One dispatched management request, host → handler (`nvstx.mgmt.dispatch.v1.DispatchRequest`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct DispatchRequest {
+    /// SEAM-02 `RequestId`: 16 raw bytes, not all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// The `OperationName` (§3.2 spelling).
+    #[prost(string, tag = "2")]
+    pub operation: String,
+    /// The authority of the listener that accepted the route (agent → handler only; an inner hop leaves it unset).
+    #[prost(message, optional, tag = "3")]
+    pub authority: Option<AuthorityScope>,
+    /// The caller, as the authentication broker derived it (SEAM-14), never from the body. The agent fills it on the
+    /// route's dispatch and copies it onto an inner hop it forwards for that dispatch; a handler never sets it.
+    #[prost(message, optional, tag = "4")]
+    pub principal: Option<PrincipalContext>,
+    /// The parsed path scopes, outermost first.
+    #[prost(message, repeated, tag = "5")]
+    pub target_chain: Vec<ScopeRef>,
+    /// The request's `If-Match` revision, when it carried one.
+    #[prost(uint64, optional, tag = "8")]
+    pub if_match: Option<u64>,
+    /// The route's idempotency binding (§3.6), when the route takes an `Idempotency-Key`: filled by the agent like
+    /// `principal`.
+    #[prost(message, optional, tag = "9")]
+    pub idempotency: Option<IdempotencyBinding>,
+    /// The request's JSON body.
+    #[prost(bytes = "vec", tag = "10")]
+    pub body: Vec<u8>,
+    /// The deadline, Unix milliseconds; not 0. [`DEADLINE_NO_WALL_CLOCK`] (`u64::MAX`) is the sentinel of a caller with
+    /// no wall clock (the agent's `internal.auz.session_resolve`, XO ruling TT-A1): no special case anywhere, since every
+    /// handler clamps any deadline to its own `now + cap` (storage's 5 s), and the caller bounds the wait on its own
+    /// monotonic clock (the agent's 4 s).
+    #[prost(uint64, tag = "11")]
+    pub deadline_unix_ms: u64,
+}
+
+impl fmt::Debug for DispatchRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchRequest")
+            .field("operation", &self.operation)
+            .field("authority", &self.authority)
+            .field("principal", &self.principal)
+            .field("target_chain", &self.target_chain)
+            .field("if_match", &self.if_match)
+            .field("idempotency", &self.idempotency)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One parsed path scope (`nvstx.mgmt.dispatch.v1.ScopeRef`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ScopeRef {
+    /// [`ScopeKind`] as its wire value; 0 is refused.
+    #[prost(enumeration = "ScopeKind", tag = "1")]
+    pub kind: i32,
+    /// The scope's 16-byte ID, not all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+}
+
+/// An authority (`nvstx.mgmt.dispatch.v1.AuthorityScope`; SEAM-02 `AuthorityScope`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct AuthorityScope {
+    /// [`AuthorityKind`] as its wire value (SEAM-02 `AuthorityScope::wire_value`); 0 is refused.
+    #[prost(enumeration = "AuthorityKind", tag = "1")]
+    pub kind: i32,
+    /// The node, cluster or console ID: 16 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub id: Vec<u8>,
+}
+
+/// `nvstx.mgmt.dispatch.v1.AuthorityKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum AuthorityKind {
+    /// 0: refused.
+    Unspecified = 0,
+    /// A node.
+    Node = 1,
+    /// A cluster.
+    Cluster = 2,
+    /// A console.
+    Console = 3,
+}
+
+/// The caller (`nvstx.mgmt.dispatch.v1.PrincipalContext`): every field of SEAM-02 `PrincipalContext`.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PrincipalContext {
+    /// The `PrincipalId`: 16 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "1")]
+    pub principal_id: Vec<u8>,
+    /// [`PrincipalKind`] as its wire value (SEAM-02 `PrincipalKind`'s DM-CBE code); 0 is refused.
+    #[prost(enumeration = "PrincipalKind", tag = "2")]
+    pub kind: i32,
+    /// The home tenant's ID (16 bytes, not all zero), or empty for a system principal.
+    #[prost(bytes = "vec", tag = "3")]
+    pub home_tenant_id: Vec<u8>,
+    /// The credential's `CredentialId`: 16 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "4")]
+    pub credential_id: Vec<u8>,
+    /// The credential's `CredentialGeneration`: not 0.
+    #[prost(uint64, tag = "5")]
+    pub credential_generation: u64,
+    /// The authority the principal's session belongs to; required, and equal to the request's `authority` when both
+    /// are set.
+    #[prost(message, optional, tag = "6")]
+    pub authority: Option<AuthorityScope>,
+}
+
+/// `nvstx.mgmt.dispatch.v1.PrincipalKind`: SEAM-02 `PrincipalKind`, same codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PrincipalKind {
+    /// 0: refused.
+    Unspecified = 0,
+    /// `LocalUser`.
+    LocalUser = 1,
+    /// `ServiceAccount`.
+    ServiceAccount = 2,
+    /// `MappedExternal`.
+    MappedExternal = 3,
+    /// `ServiceIdentity`.
+    ServiceIdentity = 4,
+    /// `NodeMaintenance`.
+    NodeMaintenance = 5,
+    /// `ExtensionJob`.
+    ExtensionJob = 6,
+}
+
+/// The route's idempotency binding (`nvstx.mgmt.dispatch.v1.IdempotencyBinding`; §3.6, SEAM-20 §3.16). Never the
+/// `Idempotency-Key` itself: its fingerprint, and the binding digest the record compares.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct IdempotencyBinding {
+    /// SEAM-20 `key_fingerprint`: exactly 8 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_fingerprint: Vec<u8>,
+    /// SEAM-20 `binding_digest`: exactly 32 bytes, not all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub binding_digest: Vec<u8>,
+    /// SEAM-18 `idempotency_digest`, SHA-256(principal_id ‖ Idempotency-Key): empty, or exactly 32 bytes. Filled by
+    /// the agent only; copied into the audit event verbatim, never a deduplication key or an authority input.
+    #[prost(bytes = "vec", tag = "3")]
+    pub actor_key_digest: Vec<u8>,
+}
+
+impl AuthorityScope {
+    /// The wire form of `a`.
+    #[must_use]
+    pub fn from_domain(a: &nv_stx_types::principal::AuthorityScope) -> Self {
+        use nv_stx_types::principal::AuthorityScope as A;
+        let (kind, id) = match a {
+            A::Node(n) => (AuthorityKind::Node, *n.as_bytes()),
+            A::Cluster(c) => (AuthorityKind::Cluster, *c.as_bytes()),
+            A::Console(c) => (AuthorityKind::Console, *c.as_bytes()),
+        };
+        Self {
+            kind: kind as i32,
+            id: id.to_vec(),
+        }
+    }
+
+    /// The SEAM-02 value, or `None` for a kind of 0 or unknown, or a malformed ID.
+    #[must_use]
+    pub fn to_domain(&self) -> Option<nv_stx_types::principal::AuthorityScope> {
+        use nv_stx_types::id::{ClusterId, ConsoleId, NodeId};
+        use nv_stx_types::principal::AuthorityScope as A;
+        let id = <[u8; 16]>::try_from(self.id.as_slice()).ok()?;
+        match AuthorityKind::try_from(self.kind).ok()? {
+            AuthorityKind::Node => NodeId::from_bytes(id).ok().map(A::Node),
+            AuthorityKind::Cluster => ClusterId::from_bytes(id).ok().map(A::Cluster),
+            AuthorityKind::Console => ConsoleId::from_bytes(id).ok().map(A::Console),
+            AuthorityKind::Unspecified => None,
+        }
+    }
+}
+
+impl PrincipalContext {
+    /// The wire form of `p`.
+    #[must_use]
+    pub fn from_domain(p: &nv_stx_types::principal::PrincipalContext) -> Self {
+        use nv_stx_types::principal::{PrincipalHome, PrincipalKind as K};
+        let kind = match p.kind {
+            K::LocalUser => PrincipalKind::LocalUser,
+            K::ServiceAccount => PrincipalKind::ServiceAccount,
+            K::MappedExternal => PrincipalKind::MappedExternal,
+            K::ServiceIdentity => PrincipalKind::ServiceIdentity,
+            K::NodeMaintenance => PrincipalKind::NodeMaintenance,
+            K::ExtensionJob => PrincipalKind::ExtensionJob,
+        };
+        Self {
+            principal_id: p.principal.as_bytes().to_vec(),
+            kind: kind as i32,
+            home_tenant_id: match p.home {
+                PrincipalHome::System => Vec::new(),
+                PrincipalHome::Tenant(t) => t.as_bytes().to_vec(),
+            },
+            credential_id: p.credential.id.as_bytes().to_vec(),
+            credential_generation: p.credential.generation.get(),
+            authority: Some(AuthorityScope::from_domain(&p.authority)),
+        }
+    }
+
+    /// The SEAM-02 value, or `None` when any field breaks its rule.
+    #[must_use]
+    pub fn to_domain(&self) -> Option<nv_stx_types::principal::PrincipalContext> {
+        use nv_stx_types::generation::CredentialGeneration;
+        use nv_stx_types::id::{CredentialId, PrincipalId, TenantId};
+        use nv_stx_types::principal::{CredentialRef, PrincipalHome, PrincipalKind as K};
+        let id16 = |b: &[u8]| <[u8; 16]>::try_from(b).ok();
+        let kind = match PrincipalKind::try_from(self.kind).ok()? {
+            PrincipalKind::LocalUser => K::LocalUser,
+            PrincipalKind::ServiceAccount => K::ServiceAccount,
+            PrincipalKind::MappedExternal => K::MappedExternal,
+            PrincipalKind::ServiceIdentity => K::ServiceIdentity,
+            PrincipalKind::NodeMaintenance => K::NodeMaintenance,
+            PrincipalKind::ExtensionJob => K::ExtensionJob,
+            PrincipalKind::Unspecified => return None,
+        };
+        let home = if self.home_tenant_id.is_empty() {
+            PrincipalHome::System
+        } else {
+            PrincipalHome::Tenant(TenantId::from_bytes(id16(&self.home_tenant_id)?).ok()?)
+        };
+        Some(nv_stx_types::principal::PrincipalContext {
+            principal: PrincipalId::from_bytes(id16(&self.principal_id)?).ok()?,
+            kind,
+            home,
+            credential: CredentialRef {
+                id: CredentialId::from_bytes(id16(&self.credential_id)?).ok()?,
+                generation: CredentialGeneration::new(self.credential_generation)?,
+            },
+            authority: self.authority.as_ref()?.to_domain()?,
+        })
+    }
+}
+
+impl IdempotencyBinding {
+    /// The 8-byte key fingerprint, or `None` when the binding breaks a rule.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<[u8; 8]> {
+        let fp = <[u8; 8]>::try_from(self.key_fingerprint.as_slice()).ok()?;
+        (self.binding_digest.len() == 32 && self.binding_digest.iter().any(|b| *b != 0))
+            .then_some(fp)
+    }
+
+    /// `actor_key_digest` is absent or exactly 32 bytes.
+    #[must_use]
+    pub fn actor_key_digest_ok(&self) -> bool {
+        matches!(self.actor_key_digest.len(), 0 | 32)
+    }
+
+    /// The 32-byte `actor_key_digest` when present and well formed.
+    #[must_use]
+    pub fn actor_key_digest(&self) -> Option<[u8; 32]> {
+        <[u8; 32]>::try_from(self.actor_key_digest.as_slice()).ok()
+    }
+}
+
+/// `nvstx.mgmt.dispatch.v1.ScopeKind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ScopeKind {
+    /// 0: refused.
+    Unspecified = 0,
+    /// A tenant (`tn_`).
+    Tenant = 1,
+    /// A namespace (`ns_`).
+    Namespace = 2,
+}
+
+/// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct DispatchResponse {
+    /// HTTP status, 100..=599.
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// JSON resource, page or problem document.
+    #[prost(bytes = "vec", tag = "2")]
+    pub body: Vec<u8>,
+    /// The resource's revision for the `ETag`, when it has one.
+    #[prost(uint64, optional, tag = "3")]
+    pub etag_revision: Option<u64>,
+    /// The encoded SEAM-18 `AuditRef` of the audit record the mutation committed (INV-MGT-12), at most
+    /// [`MAX_AUDIT_REF_BYTES`]; empty when there is none. Checked where the route answers ([`check_route_audit`]).
+    #[prost(bytes = "vec", tag = "6")]
+    pub audit_ref: Vec<u8>,
+}
+
+impl fmt::Debug for DispatchResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DispatchResponse")
+            .field("status", &self.status)
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .field("etag_revision", &self.etag_revision)
+            .field(
+                "audit_ref",
+                &format_args!("<{} bytes>", self.audit_ref.len()),
+            )
+            .finish()
+    }
+}
+
+/// Why a dispatch body was refused. Carries no body byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchRefusal {
+    /// The encoding exceeds its bound; nothing was decoded.
+    Oversize {
+        /// The encoding's length.
+        len: usize,
+        /// The bound.
+        max: usize,
+    },
+    /// The bytes are not a valid encoding.
+    Malformed,
+    /// `request_id` is not 16 bytes, or is all zero.
+    RequestId,
+    /// `operation` is empty, too long or not §3.2 spelling.
+    Operation,
+    /// A `target_chain` entry has kind 0 or unknown, or a malformed ID, or the chain is too long.
+    TargetChain,
+    /// `body` exceeds [`MAX_REQUEST_BODY_BYTES`].
+    BodyTooLarge,
+    /// `deadline_unix_ms` is 0.
+    Deadline,
+    /// `status` is outside 100..=599.
+    Status,
+    /// `authority` has kind 0 or unknown, or a malformed ID.
+    Authority,
+    /// `principal` breaks a field rule, or its authority differs from the request's.
+    Principal,
+    /// `idempotency` has a fingerprint other than 8 bytes, or a digest other than 32 bytes or all zero.
+    Idempotency,
+    /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
+    AuditRef,
+}
+
+impl fmt::Display for DispatchRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oversize { len, max } => write!(f, "dispatch body of {len} bytes exceeds {max}"),
+            Self::Malformed => f.write_str("dispatch body is not a valid encoding"),
+            Self::RequestId => f.write_str("dispatch request_id is malformed"),
+            Self::Operation => f.write_str("dispatch operation is malformed"),
+            Self::TargetChain => f.write_str("dispatch target_chain is malformed"),
+            Self::BodyTooLarge => write!(f, "dispatch body exceeds {MAX_REQUEST_BODY_BYTES} bytes"),
+            Self::Deadline => f.write_str("dispatch deadline is 0"),
+            Self::Status => f.write_str("dispatch status is outside 100..=599"),
+            Self::Authority => f.write_str("dispatch authority is malformed"),
+            Self::Principal => f.write_str("dispatch principal is malformed"),
+            Self::Idempotency => f.write_str("dispatch idempotency binding is malformed"),
+            Self::AuditRef => write!(f, "dispatch audit_ref exceeds {MAX_AUDIT_REF_BYTES} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for DispatchRefusal {}
+
+/// Whether `s` is a §3.2 operation name: 2 or more dot-separated segments of `[a-z0-9_]`, each non-empty, at most
+/// [`MAX_OPERATION_BYTES`] bytes in all.
+#[must_use]
+pub fn is_operation_name(s: &str) -> bool {
+    s.len() <= MAX_OPERATION_BYTES
+        && s.split('.').count() >= 2
+        && s.split('.').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+fn id_ok(id: &[u8]) -> bool {
+    id.len() == REQUEST_ID_LEN && id.iter().any(|b| *b != 0)
+}
+
+/// Checks every field rule of a request (the schema header).
+///
+/// # Errors
+/// The first rule broken, in field order.
+pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
+    if !id_ok(&r.request_id) {
+        return Err(DispatchRefusal::RequestId);
+    }
+    if !is_operation_name(&r.operation) {
+        return Err(DispatchRefusal::Operation);
+    }
+    if let Some(a) = &r.authority
+        && a.to_domain().is_none()
+    {
+        return Err(DispatchRefusal::Authority);
+    }
+    if let Some(p) = &r.principal
+        && (p.to_domain().is_none()
+            || r.authority
+                .as_ref()
+                .is_some_and(|a| p.authority.as_ref() != Some(a)))
+    {
+        return Err(DispatchRefusal::Principal);
+    }
+    let scope_ok = |s: &ScopeRef| {
+        matches!(
+            ScopeKind::try_from(s.kind),
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace)
+        ) && id_ok(&s.id)
+    };
+    if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
+        return Err(DispatchRefusal::TargetChain);
+    }
+    if r.idempotency
+        .as_ref()
+        .is_some_and(|i| i.fingerprint().is_none() || !i.actor_key_digest_ok())
+    {
+        return Err(DispatchRefusal::Idempotency);
+    }
+    if r.body.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(DispatchRefusal::BodyTooLarge);
+    }
+    if r.deadline_unix_ms == 0 {
+        return Err(DispatchRefusal::Deadline);
+    }
+    Ok(())
+}
+
+/// Decodes and checks an encoded request; an encoding over [`MAX_REQUEST_ENCODED_BYTES`] is refused before decoding.
+///
+/// # Errors
+/// [`DispatchRefusal::Oversize`], [`DispatchRefusal::Malformed`] or the first [`check_request`] rule broken.
+pub fn decode_request(encoded: &[u8]) -> Result<DispatchRequest, DispatchRefusal> {
+    if encoded.len() > MAX_REQUEST_ENCODED_BYTES {
+        return Err(DispatchRefusal::Oversize {
+            len: encoded.len(),
+            max: MAX_REQUEST_ENCODED_BYTES,
+        });
+    }
+    let r = DispatchRequest::decode(encoded).map_err(|_| DispatchRefusal::Malformed)?;
+    check_request(&r)?;
+    Ok(r)
+}
+
+/// The answer refusing one dispatch with `code`: its SEAM-20 §3.21 problem document (`application/problem+json`), status
+/// from the registry (the code's approved override, else its kind's), for request `request_id`, with no revision.
+/// `None` for an unregistered code, or one whose effect needs a reconcile reference (INV-ERR-13): a refusal here never
+/// claims an effect it cannot name.
+#[must_use]
+pub fn problem_response(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+) -> Option<DispatchResponse> {
+    problem_response_reconciled(code, request_id, None)
+}
+
+/// [`problem_response`] with the `reconcile` reference the handler chose: required for a code whose effect is
+/// `unknown` (INV-ERR-13; for example `MD_AMBIGUOUS_COMMIT` with its `Commit` identity). A `Commit` reference is
+/// operator-only: the route that answers a tenant caller removes it (`Problem::for_tenant_caller`).
+#[must_use]
+pub fn problem_response_reconciled(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
+) -> Option<DispatchResponse> {
+    use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
+    let entry = nv_stx_errors::registry::lookup(code)?;
+    let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
+    let kind = entry.kind().public_code();
+    let status = http_status_for(entry);
+    let p = Problem {
+        type_uri: format!("urn:nv-stx:problem:{kind}"),
+        title: entry.kind().title().to_owned(),
+        status,
+        code: kind.to_owned(),
+        // SEAM-20 INV-ERR-06: a concealed rejection never names itself
+        detail_code: (!CONCEALED_CODES.contains(&entry.name())).then(|| entry.name().to_owned()),
+        detail: entry.message().to_owned(),
+        request_id: rid.to_text(),
+        retry: ProblemRetry {
+            class: entry.retry(),
+            after_ms: None,
+        },
+        effect: entry.effect(),
+        reconcile,
+        operation_id: None,
+        field_errors: Vec::new(),
+        params: None,
+        guard: None,
+        origin: None,
+        vendor: None,
+    };
+    p.check().ok()?;
+    Some(DispatchResponse {
+        status: u32::from(status),
+        body: serde_json::to_vec(&p).ok()?,
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    })
+}
+
+/// Decodes and checks an encoded response; an encoding over [`MAX_RESPONSE_ENCODED_BYTES`] is refused before decoding.
+/// The 2xx-needs-`audit_ref` rule (INV-MGT-12) binds a route's final response, checked where the route answers; it is
+/// not applied here, so an inner hop's answer (CP-019 to the agent forwarding for CP-023) may omit `audit_ref`.
+///
+/// # Errors
+/// [`DispatchRefusal::Oversize`], [`DispatchRefusal::Malformed`] or [`DispatchRefusal::Status`].
+pub fn decode_response(encoded: &[u8]) -> Result<DispatchResponse, DispatchRefusal> {
+    if encoded.len() > MAX_RESPONSE_ENCODED_BYTES {
+        return Err(DispatchRefusal::Oversize {
+            len: encoded.len(),
+            max: MAX_RESPONSE_ENCODED_BYTES,
+        });
+    }
+    let r = DispatchResponse::decode(encoded).map_err(|_| DispatchRefusal::Malformed)?;
+    if !(100..=599).contains(&r.status) {
+        return Err(DispatchRefusal::Status);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(DispatchRefusal::AuditRef);
+    }
+    Ok(r)
+}
+
+/// Why a route's committed answer cannot be returned as a success (INV-MGT-12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuditRefusal {
+    /// No `audit_ref`.
+    Missing,
+    /// The bytes are not a SEAM-18 `AuditRef`, or one without its stream, a 16-byte event ID or a position.
+    Malformed,
+    /// Not a T1 (in-transaction outbox) reference at an outbox position.
+    Tier,
+    /// The reference's stream is not the route's namespace.
+    Scope,
+}
+
+/// The INV-MGT-12 check of a namespace route's committed 2xx (SEAM-17 §3.2.1 host checks; nv-stx's and nv-stx3's
+/// rulings of 13 November 2026 for `PATCH /v1/namespaces/{namespace_id}/security-profile`): the answer carries a SEAM-18
+/// `AuditRef` of tier T1, at an outbox position, whose stream scope is `Namespace` with exactly `tenant` and
+/// `namespace`. The audit is written by CP-019 in the mutation's own transaction, so a route that commits without one,
+/// or with another tier's or another namespace's, answers `ERR_OUTCOME_UNKNOWN` (it committed, unaudited as far as the
+/// caller can tell), never the 2xx. A non-2xx answer is not checked.
+///
+/// # Errors
+/// The first rule broken.
+pub fn check_route_audit(
+    r: &DispatchResponse,
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+) -> Result<(), AuditRefusal> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, ScopeKind as TelScope, StreamKind, audit_ref::Position,
+    };
+    if !(200..300).contains(&r.status) {
+        return Ok(());
+    }
+    if r.audit_ref.is_empty() {
+        return Err(AuditRefusal::Missing);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditRefusal::Malformed);
+    }
+    let a = AuditRef::decode(r.audit_ref.as_slice()).map_err(|_| AuditRefusal::Malformed)?;
+    let (Some(stream), true, Some(position)) = (&a.stream, id_ok(&a.event_id), &a.position) else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if stream.stream_kind != StreamKind::T1 as i32 || !matches!(position, Position::Outbox(_)) {
+        return Err(AuditRefusal::Tier);
+    }
+    let Some(scope) = &stream.scope else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if scope.kind != TelScope::Namespace as i32
+        || scope.tenant_id.as_slice() != tenant
+        || scope.namespace_id.as_slice() != namespace
+    {
+        return Err(AuditRefusal::Scope);
+    }
+    Ok(())
+}

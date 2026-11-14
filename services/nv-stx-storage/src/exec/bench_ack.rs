@@ -48,13 +48,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
-use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_errors::{Effect, NvStxError, err, io};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_object_io::pipeline::engine::PutRequest;
+use nv_stx_object_io::pipeline::gc_handoff::AnsweredChunks;
 use nv_stx_object_io::pipeline::multipart::{
     CompleteFate, OrderedComplete, PartCommitRequest, PartFate, PartOutcome,
 };
-use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::publication::{ChunkIds, PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_types::NamespaceScope;
@@ -301,10 +302,20 @@ pub(crate) struct BenchAck {
     groups: Grouper,
     /// S6.28 L1: whether [`Grouper`] is used at all (`object_meta_group_publication`; off by default).
     group_publication: std::sync::atomic::AtomicBool,
+    /// E5b tail run (bed only): the hold file ([`BenchAck::set_publication_hold`]); unset holds nothing.
+    #[cfg(feature = "bed-config-source")]
+    hold_file: std::sync::OnceLock<std::path::PathBuf>,
     /// q79 slice 3: whether a PutObject of 2..=16 records is held one-sync (`object_meta_one_sync_multi_record`, set at
     /// start; the process default before that is off).
     multi_record: std::sync::atomic::AtomicBool,
+    /// q79 C4: whether a PutObject of more than 16 records is held one-sync as a chain (`object_meta_one_sync_chained`,
+    /// set at start; off until the start's replay reads v6 carriers, C5, review HIGH on C4).
+    chained: std::sync::atomic::AtomicBool,
 }
+
+/// E5b tail run: how often a held publication looks at its hold file again.
+#[cfg(feature = "bed-config-source")]
+const HOLD_POLL: Duration = Duration::from_millis(20);
 
 /// One background publication's whole run on a publisher thread ([`BenchPut::start`]'s body).
 type PublishTask = Box<dyn FnOnce() + Send>;
@@ -437,6 +448,8 @@ impl Grouper {
             && ack.settles().is_some()
             && job.part.is_none()
             && job.complete.is_none()
+            // q79 C4: a chunked job stages its chunks in transactions of their own: never in a group
+            && job.chunks.is_empty()
     }
 
     /// Whether `a` and `b` may share a group transaction: one scope (INV-MD-04), distinct keys and distinct outbox
@@ -694,6 +707,38 @@ impl BenchAck {
         }
     }
 
+    /// E5b tail run (XO ruling 3, 12 November 2026; `metadata.bench_publication_hold_file`, bed builds only): while
+    /// `file` exists, every answered PUT's background publication waits before it starts ([`BenchAck::hold`]). Set
+    /// once at start; one WARN when set.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_publication_hold(&self, file: Option<std::path::PathBuf>) {
+        let Some(file) = file else { return };
+        tracing::warn!(
+            key = crate::config::BENCH_PUBLICATION_HOLD_FILE_KEY,
+            file = %file.display(),
+            "BENCH HOLD: while this file exists, answered PUTs' background publications wait (a bed's power-cut test \
+             of the start-up replay; never in a product build)"
+        );
+        let _ = self.hold_file.set(file);
+    }
+
+    /// E5b tail run: waits while the hold file exists (one WARN per held publication); returns at once when no file
+    /// is set or it is absent. `true` when it waited. A product build (no `bed-config-source`) never waits.
+    pub(crate) fn hold(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(f) = self.hold_file.get()
+            && f.exists()
+        {
+            tracing::warn!(file = %f.display(), "BENCH HOLD: an answered PUT's publication waits for the hold file");
+            while f.exists() {
+                std::thread::sleep(HOLD_POLL);
+            }
+            tracing::warn!(file = %f.display(), "BENCH HOLD: the hold file is gone; the publication goes on");
+            return true;
+        }
+        false
+    }
+
     /// q79 slice 3: turns multi-record one-sync on or off (`object_meta_one_sync_multi_record`, read at start; on by
     /// default since slice 4); one WARN when on.
     pub(crate) fn set_multi_record(&self, on: bool) {
@@ -710,6 +755,24 @@ impl BenchAck {
     /// q79 slice 3: whether the start turned multi-record one-sync on (with one-sync itself).
     pub(crate) fn multi_record(&self) -> bool {
         self.one_sync() && self.multi_record.load(Ordering::Relaxed)
+    }
+
+    /// q79 C4: turns chained one-sync on or off (`object_meta_one_sync_chained`, read at start; ON by default since C10);
+    /// one WARN when on.
+    pub(crate) fn set_chained(&self, on: bool) {
+        self.chained.store(on, Ordering::Relaxed);
+        if on {
+            tracing::warn!(
+                key = crate::config::OBJECT_META_ONE_SYNC_CHAINED_KEY,
+                "q79: a PutObject or UploadPart of more than 16 records is answered one-sync as a chain (OBJECT_META v6); \
+                 the start's replay walks each unpublished chain and publishes it whole"
+            );
+        }
+    }
+
+    /// q79 C4: whether the start turned chained one-sync on (with multi-record one-sync).
+    pub(crate) fn chained(&self) -> bool {
+        self.multi_record() && self.chained.load(Ordering::Relaxed)
     }
 }
 
@@ -1049,6 +1112,7 @@ impl BenchAck {
         let seq = s.next;
         s.next = s.next.wrapping_add(1);
         s.total = s.total.saturating_add(1);
+        super::reserve_prof::places(true, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         let floor = s.seen_tso;
         s.lwm_floors.insert(seq, floor);
         s.buckets.entry(bucket).or_default().insert(seq);
@@ -1124,6 +1188,7 @@ impl BenchAck {
             s.buckets.remove(&t.bucket);
         }
         s.total = s.total.saturating_sub(1);
+        super::reserve_prof::places(false, s.total); // measurement-only (NV_STX_PROF_RESERVE)
         s.lwm_floors.remove(&t.seq);
         #[cfg(feature = "bed-config-source")]
         s.floors.remove(&t.seq);
@@ -1938,6 +2003,27 @@ pub(crate) fn cross_node_barrier_within(
     }
 }
 
+/// q79 C10 (XO must-fix (1)): whether every one of the bed's `holders` storage nodes advertises CP-017's cross-node
+/// barrier in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). `false`
+/// without a window of this node's own, or on a product start, which keeps none (fail closed: two-sync).
+pub(crate) fn holders_advertise_barrier(
+    ack: &BenchAck,
+    scope: &nv_stx_types::NamespaceScope,
+    holders: usize,
+) -> bool {
+    #[cfg(feature = "bed-config-source")]
+    {
+        ack.window
+            .get()
+            .is_some_and(|w| w.holders_advertise(scope, holders))
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    {
+        let _ = (ack, scope, holders);
+        false
+    }
+}
+
 /// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
 /// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
 /// window row read). `own` is this node's service identity, never its window: a node with no window of its own
@@ -2009,6 +2095,13 @@ pub(crate) struct Job {
     pub(crate) audit_event_id: AuditEventId,
     pub(crate) outbox_event_id: OutboxEventId,
     pub(crate) handoff_event_id: OutboxEventId,
+    /// q79 C4: a chained body's chunk identities (minted at admit, named by its link records and its v6 carrier):
+    /// published chunked and answered (CP-017 retires its chunks only under its `Abandoned` marker), never in a group.
+    /// Empty for every other job.
+    pub(crate) chunks: Vec<ChunkIds>,
+    /// q79 C4: the `gc.handoff` event ID of a chained body's first chunk transaction (`Some` exactly when `chunks` is
+    /// not empty).
+    pub(crate) staged_event_id: Option<OutboxEventId>,
     /// q87 MP1: `Some` for an early-answered UploadPart, whose publication is the order-ruled part commit
     /// (`multipart::commit_part_ordered`), never a version.
     pub(crate) part: Option<JobPart>,
@@ -2071,6 +2164,19 @@ pub(crate) trait BgPublish: Send + Sync {
         ctx: &RequestContext,
         put: &PutRequest,
         commit_id: CommitId,
+    ) -> Result<Reconciled, NvStxError>;
+
+    /// q79 C4: [`Publish::reconcile_chunked`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The reconcile's.
+    fn reconcile_chunked_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &AnsweredChunks,
     ) -> Result<Reconciled, NvStxError>;
 
     /// Option (A): [`Publish::marker`], run to its end on `rt`.
@@ -2174,6 +2280,17 @@ impl<P: Publish + Send + Sync> BgPublish for P {
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError> {
         rt.block_on(self.reconcile(ctx, put, commit_id))
+    }
+
+    fn reconcile_chunked_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+        chunks: &AnsweredChunks,
+    ) -> Result<Reconciled, NvStxError> {
+        rt.block_on(self.reconcile_chunked(ctx, put, commit_id, chunks))
     }
 
     fn marker_on(
@@ -2674,7 +2791,18 @@ pub(crate) fn publish_job(
         Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
         // SEAM-05 INV-IO-21: an ambiguous background commit is settled by its CommitId through the marker, never replayed
         Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
-            match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
+            // q79 C4 (C3b condition 2): a chained body's withdrawal hands its chunks to CP-017 in the same transaction
+            let settled = if job.chunks.is_empty() {
+                publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id)
+            } else {
+                match answered_chunks(job) {
+                    Some(c) => {
+                        publisher.reconcile_chunked_on(rt, &job.ctx, &job.put, job.commit_id, &c)
+                    }
+                    None => Err(NvStxError::builder(err::ERR_INTERNAL).build()),
+                }
+            };
+            match settled {
                 Ok(Reconciled::Committed {
                     version_commit,
                     generation,
@@ -2700,12 +2828,17 @@ fn commit_part_job(
     part: &JobPart,
 ) -> Result<(), NvStxError> {
     // the part is never a version and carries no head-age guard (`HeadOlderThan`): its own request, unguarded
+    // q79 C8b: a chained part (more than 16 records) stages its chain's chunks as leaf pages of its one manifest, each
+    // under its chunk's commit identity (minted at admit, carried in its CHUNK_LINK); its chunk manifests are unused,
+    // and the part request names no chunk
+    let leaves: Vec<CommitId> = job.chunks.iter().map(|c| c.commit_id).collect();
     let unguarded = PublishRequest {
         put: &job.put,
+        chunks: &[],
         ..staged.clone()
     };
     let req = PartCommitRequest {
-        leaves: &[],
+        leaves: &leaves,
         staged: &unguarded,
         upload_id: part.upload_id,
         part_number: part.part_number,
@@ -2779,6 +2912,22 @@ fn complete_job(
     Ok(())
 }
 
+/// q79 C4: a chained job's chunks as the writer of its `Abandoned` marker hands them to CP-017, under a kernel-minted
+/// event ID; `None` with no receipt or on an entropy failure (never a substitute ID, SEAM-02 INV-DM-24).
+fn answered_chunks(job: &Job) -> Option<AnsweredChunks> {
+    use nv_stx_kernel::ids::{self, Storage};
+    use nv_stx_types::id::OutboxEventKind;
+    Some(AnsweredChunks {
+        commit: job.commit_id,
+        lease: job.ready.receipts().first()?.staging_lease_id,
+        chunks: job.chunks.iter().map(|c| c.manifest_id).collect(),
+        event_id: ids::mint::<Storage, OutboxEventKind>(&mut super::entropy::OsEntropy::new())
+            .ok()?,
+        time_ns: job.committed_at_ns,
+        part: None,
+    })
+}
+
 /// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
 fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
     PublishRequest {
@@ -2788,8 +2937,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
         receipts: job.ready.receipts(),
-        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark; eligible PUTs are
-        // never chunked (`PutExec::early_eligible`)
+        // S6.21 (q79): a small PUT is published inline, its held record being only the commit mark (q79 C4: a chained
+        // body is never inline)
         inline: job.ready.inline(),
         // S4.6 slice 2a: the bound provider decides as for a two-sync PUT; a bucket that became versioned since the
         // ack fails closed rather than taking the unversioned row
@@ -2803,11 +2952,12 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         placement_generation: job.placement_generation,
         // R6: an in-process admission commits as AdmittedLocal (never refused: the PUT was answered)
         quota: job.quota,
-        chunks: &[],
+        chunks: &job.chunks,
         audit_event_id: job.audit_event_id,
         outbox_event_id: job.outbox_event_id,
         handoff_event_id: job.handoff_event_id,
-        staged_event_id: None,
+        staged_event_id: job.staged_event_id,
+        answered: true,
         // the publisher with an object.committed feed names it (`MdPublisher`)
         committed_event_id: None,
         // S6.25 item 1(b): the publisher with metering on names it (`MdPublisher`, which `MdBackground` is)
@@ -2820,6 +2970,7 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
         ec: None,
+        release: None,
     }
 }
 
@@ -2963,6 +3114,8 @@ impl BenchPut {
         let publisher = Arc::clone(&self.publisher);
         let live = self.live.clone();
         let rt = self.rt.clone();
+        // S2.10 b1: the Dispatch's publication parent (on its thread, here), so the commit below records its span line
+        let span = super::spans::publish_parent();
         // S6.28 L0: on a reused publisher thread ([`PublisherPool`]), still one thread per publication while it runs
         let spawned = self.ack.pool.run(Box::new(move || {
                 // SEAM-05 INV-IO-23: the records stay referenced-in-flight until this publication ends, never orphans
@@ -2974,8 +3127,14 @@ impl BenchPut {
                 let Ok((answered, job, pending)) = rx.recv() else {
                     return;
                 };
+                // E5b tail run (bed builds only): an answered PUT, its publication held while the hold file exists
+                pending.ack.hold();
                 pending.ack.wait_turn(&pending.ticket);
                 let job: Arc<Job> = Arc::from(job);
+                let (span_start, span_t0) = (
+                    span.as_ref().map(|_| super::spans::now_unix_ns()),
+                    Instant::now(),
+                );
                 // S6.28 L1: at the front of its key's queue, the job may publish in a group transaction; given back,
                 // it takes the single path below
                 let grouped = Grouper::eligible(&pending.ack, &job)
@@ -2987,6 +3146,19 @@ impl BenchPut {
                 } else {
                     publish_answered(&*publisher, &rt, &job, &pending.ack)
                 };
+                if let (Some(s), Some(start)) = (&span, span_start) {
+                    let op = if grouped {
+                        "cp019.publish_group"
+                    } else if job.part.is_some() {
+                        "cp019.commit_part"
+                    } else if job.complete.is_some() {
+                        "cp019.complete_ordered"
+                    } else {
+                        "cp019.publish"
+                    };
+                    let took = u64::try_from(span_t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    s.record(op, start, took, published.is_ok());
+                }
                 match published {
                     Ok(()) => {
                         // S6.23 (q81): visible on every node from now on

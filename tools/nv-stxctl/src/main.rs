@@ -24,6 +24,8 @@ mod console;
 mod core;
 mod core_update;
 mod development;
+// WP-D1-10 task 4 (S2.10 a1): `development explain`, a request's causal explanation from the span spools
+mod explain;
 mod local;
 mod profile;
 // WP-D1-18 slice 1a: `recovery policy set|show` over agent.mgmt.local
@@ -64,6 +66,10 @@ fn main() -> ExitCode {
             &mut stdout,
             &mut stderr,
         ));
+    }
+    // WP-D1-10 task 4 (S2.10 a1): `development explain`, read-only from the local span spools
+    if let Some(argv) = argv.as_deref().filter(|a| explain::is_explain(a)) {
+        return ExitCode::from(explain::cli(argv, &mut stdout, &mut stderr));
     }
     // S1.8 task 2: `development enable|disable|status`, the local sockets only
     if let Some(argv) = argv.as_deref().filter(|a| development::is_development(a)) {

@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nv-stx.invalid/schemas/telemetry/causal-explanation.v1.schema.json",
+  "x-nv-stx-seam": "SEAM-18",
+  "x-nv-stx-seam-version": "1.0",
+  "title": "nv-stx causal explanation of one request (nv-stx.causal-explanation.v1), SEAM-18 §3.14",
+  "description": "The explanation of one S3 request built from its lb and storage span lines (nv-stx.span.v1) by nv_stx_telemetry::explain (WP-D1-10 task 4). Steps follow the causal edges (each root, then its children depth-first, siblings by start time); a GET root's inline classes are steps with start_unix_ns null; a span whose parent is absent is listed after the tree and reported as an unlinked gap. coverage.complete is true only when missing is empty. publication is confirmed when every publication step answered OK, ambiguous when one failed or a storage Dispatch answered OUTCOME_UNKNOWN, uncommitted only for a write whose lb steps were recorded without a dispatch and of which storage's spool holds nothing, else null (a write with no publication span adds a storage publication_unrecorded gap). kind is null for a span SEAM-18 §3.14 gives no kind. No field carries an object key, bucket, principal, credential or payload byte (SEAM-18 INV-TEL-07, INV-TEL-09).",
+  "type": "object",
+  "required": ["schema", "request_id", "trace_id", "coverage", "steps", "publication", "final_response", "instrumentation"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "nv-stx.causal-explanation.v1" },
+    "request_id": { "type": "string" },
+    "trace_id": { "type": ["string", "null"] },
+    "coverage": {
+      "type": "object",
+      "required": ["complete", "missing"],
+      "additionalProperties": false,
+      "properties": {
+        "complete": { "type": "boolean" },
+        "missing": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["svc", "reason"],
+            "additionalProperties": false,
+            "properties": {
+              "svc": { "$ref": "#/$defs/svc" },
+              "reason": { "enum": ["source_missing", "source_unreadable", "no_spans", "unlinked", "publication_unrecorded", "spans_dropped"] }
+            }
+          }
+        }
+      }
+    },
+    "steps": { "type": "array", "items": { "$ref": "#/$defs/step" } },
+    "publication": { "enum": ["uncommitted", "ambiguous", "confirmed", null] },
+    "final_response": {
+      "type": ["object", "null"],
+      "required": ["op", "http_status", "code"],
+      "additionalProperties": false,
+      "properties": {
+        "op": { "type": "string" },
+        "http_status": { "type": "string" },
+        "code": { "type": ["string", "null"] }
+      }
+    },
+    "instrumentation": {
+      "type": "object",
+      "required": ["sampling", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "sampling": { "const": "all" },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["svc", "state"],
+            "additionalProperties": false,
+            "properties": {
+              "svc": { "$ref": "#/$defs/svc" },
+              "state": { "enum": ["read", "missing", "unreadable"] }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "svc": { "enum": ["lb", "storage"] },
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "step": {
+      "type": "object",
+      "required": ["svc", "op", "kind", "span_id", "parent_span_id", "depth", "start_unix_ns", "duration_ns", "status", "code", "calls", "failed", "hook", "policy_generation", "quota"],
+      "additionalProperties": false,
+      "properties": {
+        "svc": { "$ref": "#/$defs/svc" },
+        "op": { "type": "string" },
+        "kind": { "enum": ["authn", "authz", "hook", "persistence", "publication", "device_completion", "quota", null] },
+        "span_id": { "type": ["string", "null"] },
+        "parent_span_id": { "type": "string" },
+        "depth": { "type": "integer", "minimum": 0, "maximum": 17 },
+        "start_unix_ns": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "duration_ns": { "$ref": "#/$defs/u64" },
+        "status": { "type": "string" },
+        "code": { "type": ["string", "null"] },
+        "calls": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "failed": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "hook": {
+          "type": ["object", "null"],
+          "required": ["hook", "package_digest", "mode", "outcome"],
+          "additionalProperties": false,
+          "properties": {
+            "hook": { "type": "string" },
+            "package_digest": { "type": "string" },
+            "mode": { "type": "string" },
+            "outcome": { "type": "string" }
+          }
+        },
+        "policy_generation": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "quota": { "enum": ["unlimited", "reserved", "admitted_local", "refused", null] }
+      }
+    }
+  }
+}

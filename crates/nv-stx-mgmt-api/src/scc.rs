@@ -13,6 +13,8 @@
 //! - **KMS relay.** [`may_relay_kms_admin`]: the agent relays `KmsAdmin` only to a KMS role that offered
 //!   [`CAP_KMS_ADMIN_V1`]. [`relay_kms_admin`] is the agent's whole session for one request over an
 //!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
+//! - **Host dispatch.** [`product_dispatch`] is the agent's own `ProductDispatch` of one `DispatchRequest` to a linked
+//!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -20,6 +22,15 @@ use core::fmt;
 
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
+
+mod host_dispatch;
+pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, product_dispatch};
+mod product;
+pub use product::{
+    Assembled, CAP_MGMT_HANDLER_PREFIX, DispatchAssembler, HandlerRole, HandlerSet,
+    MAX_FRAGMENT_BYTES, MAX_OPEN_DISPATCHES, PartRefusal, Refused, split_dispatch,
+    split_dispatch_result,
+};
 
 /// SCC protocol major this build speaks; a `Hello`/`HelloAck` with another major is refused (SEAM-17 §5).
 pub const SCC_PROTOCOL_MAJOR: u32 = 1;
@@ -42,11 +53,11 @@ pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScMessage {
     /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
-    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6")]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 5 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 7 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
     /// Agent → role.
@@ -61,6 +72,164 @@ pub enum ScBody {
     /// nv-stx-kms → agent.
     #[prost(message, tag = "4")]
     KmsAdminResult(KmsAdminResult),
+    /// Agent → role: one fragment of an encoded `DispatchRequest` (§3.2.1).
+    #[prost(message, tag = "5")]
+    ProductDispatch(ProductDispatch),
+    /// Role → agent: one fragment of an encoded `DispatchResponse` (§3.2.1).
+    #[prost(message, tag = "6")]
+    ProductDispatchResult(ProductDispatchResult),
+}
+
+/// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the
+/// fragment's length only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct ProductDispatch {
+    /// The SEAM-02 `RequestId`: 16 raw bytes, not all zero, equal to `DispatchRequest.request_id`, the same in every part.
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// The `ProviderRole` wire name ([`HandlerRole::wire`]).
+    #[prost(string, tag = "2")]
+    pub role: String,
+    /// The fragment's index, from 0, with no gap or repeat.
+    #[prost(uint32, tag = "3")]
+    pub part: u32,
+    /// Set on the final fragment.
+    #[prost(bool, tag = "4")]
+    pub last: bool,
+    /// The bytes of this fragment.
+    #[prost(bytes = "vec", tag = "5")]
+    pub fragment: Vec<u8>,
+    /// Who caused the dispatch; set only by the agent, never from the body. Required ([`check_origin`]).
+    #[prost(message, optional, tag = "6")]
+    pub origin: Option<DispatchOrigin>,
+}
+
+impl fmt::Debug for ProductDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProductDispatch")
+            .field("role", &self.role)
+            .field("part", &self.part)
+            .field("last", &self.last)
+            .field("fragment", &format_args!("<{} bytes>", self.fragment.len()))
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `DispatchOrigin`: who caused a `ProductDispatch` (SEAM-17 owners' ruling, 13 November 2026).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct DispatchOrigin {
+    /// `None` when unset, which [`check_origin`] refuses.
+    #[prost(oneof = "OriginFrom", tags = "1, 2")]
+    pub from: Option<OriginFrom>,
+}
+
+/// `DispatchOrigin.from`.
+#[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+pub enum OriginFrom {
+    /// The agent's own dispatch.
+    #[prost(message, tag = "1")]
+    Host(HostOrigin),
+    /// A forwarded provider `REQUEST`.
+    #[prost(message, tag = "2")]
+    Provider(ProviderOrigin),
+}
+
+/// The agent's own dispatch.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct HostOrigin {}
+
+/// A forwarded provider `REQUEST`: the host method's code, the admitted provider instance and its release digest.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ProviderOrigin {
+    /// The host method's code (`0x0101` `metadata.dispatch`, SEAM-16 §3.19.5).
+    #[prost(uint32, tag = "1")]
+    pub provider_code: u32,
+    /// The admitted provider instance, for example `cp-023`.
+    #[prost(string, tag = "2")]
+    pub provider: String,
+    /// The admitted release digest: 32 bytes, not all zero. Logged, never an allowlist key.
+    #[prost(bytes = "vec", tag = "3")]
+    pub release_digest: Vec<u8>,
+}
+
+/// SEAM-16 §3.19.5 host method `metadata.dispatch` (#2224): the `provider_code` of a forwarded CP-023 `REQUEST`.
+pub const HOST_METHOD_METADATA_DISPATCH: u32 = 0x0101;
+/// Longest `ProviderOrigin.provider`, in bytes.
+pub const MAX_PROVIDER_NAME_BYTES: usize = 64;
+
+/// A checked origin: the agent's own, or a provider's `(provider_code, provider)` with its digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The agent's own dispatch.
+    Host,
+    /// A forwarded provider `REQUEST`.
+    Provider {
+        /// The host method's code.
+        code: u32,
+        /// The provider instance.
+        provider: String,
+        /// The admitted release digest (logged only).
+        release_digest: [u8; 32],
+    },
+}
+
+/// Checks a dispatch's origin (SEAM-17 owners' ruling): present, `from` set, and a provider origin well formed.
+///
+/// # Errors
+/// [`SccRefusal::OriginMissing`] when absent or `from` is unset; [`SccRefusal::OriginMalformed`] for a provider origin
+/// with code 0, an empty, too long or non-printable name, or a digest that is not 32 non-zero bytes.
+pub fn check_origin(origin: Option<&DispatchOrigin>) -> Result<Origin, SccRefusal> {
+    match origin.and_then(|o| o.from.as_ref()) {
+        None => Err(SccRefusal::OriginMissing),
+        Some(OriginFrom::Host(_)) => Ok(Origin::Host),
+        Some(OriginFrom::Provider(p)) => {
+            let name_ok = !p.provider.is_empty()
+                && p.provider.len() <= MAX_PROVIDER_NAME_BYTES
+                && p.provider.bytes().all(|b| b.is_ascii_graphic());
+            let digest = <[u8; ARTIFACT_DIGEST_LEN]>::try_from(p.release_digest.as_slice())
+                .ok()
+                .filter(|d| !all_zero(d));
+            match digest {
+                Some(release_digest) if p.provider_code != 0 && name_ok => Ok(Origin::Provider {
+                    code: p.provider_code,
+                    provider: p.provider.clone(),
+                    release_digest,
+                }),
+                _ => Err(SccRefusal::OriginMalformed),
+            }
+        }
+    }
+}
+
+/// One fragment of an encoded [`crate::dispatch::DispatchResponse`], role → agent (§3.2.1 rule 1). `Debug` prints the
+/// fragment's length only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct ProductDispatchResult {
+    /// The request's `RequestId`, as in its [`ProductDispatch`].
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: Vec<u8>,
+    /// The fragment's index, from 0, with no gap or repeat.
+    #[prost(uint32, tag = "2")]
+    pub part: u32,
+    /// Set on the final fragment.
+    #[prost(bool, tag = "3")]
+    pub last: bool,
+    /// The bytes of this fragment.
+    #[prost(bytes = "vec", tag = "4")]
+    pub fragment: Vec<u8>,
+}
+
+impl fmt::Debug for ProductDispatchResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProductDispatchResult")
+            .field("part", &self.part)
+            .field("last", &self.last)
+            .field("fragment", &format_args!("<{} bytes>", self.fragment.len()))
+            .finish_non_exhaustive()
+    }
 }
 
 /// Session start, agent → role.
@@ -218,6 +387,10 @@ pub enum SccRefusal {
     ReleaseVersionMalformed,
     /// `capabilities` has too many entries, or an entry is empty, too long or not printable ASCII without spaces.
     CapabilitiesMalformed,
+    /// A `ProductDispatch` without an origin, or with `from` unset.
+    OriginMissing,
+    /// A provider origin with code 0, a malformed name or a malformed digest.
+    OriginMalformed,
 }
 
 impl fmt::Display for SccRefusal {
@@ -242,6 +415,8 @@ impl fmt::Display for SccRefusal {
             Self::DigestMalformed => f.write_str("HelloAck loaded_artifact_digest is malformed"),
             Self::ReleaseVersionMalformed => f.write_str("HelloAck release_version is malformed"),
             Self::CapabilitiesMalformed => f.write_str("HelloAck capabilities are malformed"),
+            Self::OriginMissing => f.write_str("ProductDispatch has no origin"),
+            Self::OriginMalformed => f.write_str("ProductDispatch origin is malformed"),
         }
     }
 }
@@ -294,6 +469,7 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
 pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
+    handlers: HandlerSet,
 }
 
 impl CheckedHelloAck {
@@ -363,7 +539,16 @@ pub fn check_hello_ack(
     Ok(CheckedHelloAck {
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+        handlers: HandlerSet::offered(&ack.capabilities),
     })
+}
+
+/// Whether the agent may send `ProductDispatch` for `handler` to the role behind `ack` (SEAM-17 §3.2.1): only to the
+/// role service that links that handler (CP-018/CP-019 in storage, CP-021 in lb) and only when it offered
+/// `mgmt-handler.v1:<role>`. Like [`may_relay_kms_admin`] it takes only a [`CheckedHelloAck`].
+#[must_use]
+pub fn may_product_dispatch(ack: &CheckedHelloAck, handler: HandlerRole) -> bool {
+    ack.role == handler.service() && ack.handlers.contains(handler)
 }
 
 /// Whether the agent may relay `KmsAdmin` to the role behind `ack`: only a KMS role that offered exactly

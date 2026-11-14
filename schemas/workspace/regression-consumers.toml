@@ -26,6 +26,15 @@ packages = ["nv-stx-cp-008-derived-output"]
 path     = "plugins/cp-008-derived-output"
 rerun    = "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-cp-008-derived-output"
 
+# CP-007 hosted: the real CP-007 worker built from plugins/ and served by storage's supervised gate (WP-D2-08 slice 1).
+# A hook, nvwk/1 or receipt change on the host side reaches it through nv-stx-storage's closure (WP-D2-13 task 1).
+[[consumer]]
+id       = "cp-007-hosted"
+kind     = "suite"
+packages = ["nv-stx-storage"]
+path     = "services/nv-stx-storage/src/exec/tests.rs"
+rerun    = "cargo test -p nv-stx-storage --features dev-worker s3_8_cp007_validates_put_metadata_through_the_supervised_worker"
+
 [[consumer]]
 id       = "pdk-probe"
 kind     = "plugin"
@@ -40,3 +49,12 @@ kind     = "scenario"
 packages = ["nv-stx-lb", "nv-stx-storage"]
 path     = "tests/scenarios/s3/put-get-head-delete/scenario.toml"
 rerun    = "nv-stx-scenarios scenario run tests/scenarios/s3/put-get-head-delete/scenario.toml --endpoint <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir>"
+
+# Two tenants x two namespaces, the same bucket and key: each reads only its own bytes, a credential on the other
+# namespace's endpoint is refused, a delete in one leaves the other (WP-D3-01 task 3); it needs a bed or the card.
+[[consumer]]
+id       = "s3-two-namespace-isolation"
+kind     = "scenario"
+packages = ["nv-stx-lb", "nv-stx-storage"]
+path     = "tests/scenarios/s3/two-namespace-isolation/scenario.toml"
+rerun    = "nv-stx-scenarios scenario run tests/scenarios/s3/two-namespace-isolation/scenario.toml --actor a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,<bucket> --ca <ca.pem> --out <dir>"

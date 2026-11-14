@@ -68,9 +68,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 #[cfg(feature = "bed-file-identity")]
 use crate::admission;
 use crate::admission::{Identity, PEER_AUDIENCE, SERVICE_KEY_NAME};
-use crate::config::{LbConfig, Topology, UidView, process_uids};
-#[cfg(feature = "bed-file-identity")]
-use crate::config::{LbConfigError, field};
+use crate::config::{LbConfig, LbConfigError, Topology, UidView, field, process_uids};
 
 /// The start budget (plan §0, M6): connecting and the whole handshake together. A constant, not a SEAM-19 tunable (no
 /// key is defined for it): the role unit sets no `TimeoutStartSec`, so systemd's default bounds the start from outside,
@@ -149,6 +147,11 @@ pub(crate) struct Inputs {
     topology: Topology,
     /// Who storage must be.
     peer: PeerRule,
+    /// S5.6-3a: a `tcp://` target's dial (`path` is then its label); `None` for an `rpc.sock` target.
+    tcp: Option<tls::TcpTarget>,
+    /// S5.6-3a: the svc-plane CA certificates, DER, the `storage.rpc` TLS check verifies storage's chain to (the same
+    /// certificates as `anchors`).
+    svc_anchors: Vec<CertificateDer<'static>>,
 }
 
 impl core::fmt::Debug for Inputs {
@@ -164,19 +167,53 @@ impl core::fmt::Debug for Inputs {
 
 impl Inputs {
     /// Reads the trust bundle (a regular file, no symlink, at most 64 KiB, PEM certificates, each a trust anchor), once
-    /// for each storage target (E4b: [`LbConfig::storage_rpc_sockets`], in configured order).
+    /// for each storage target (E4b: [`LbConfig::storage_rpc_targets`], in configured order).
     ///
     /// # Errors
     /// A field refusal of `identity.files.trust_bundle`.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) fn load_targets(cfg: &LbConfig) -> Result<Vec<Inputs>, LbConfigError> {
-        cfg.storage_rpc_sockets()
-            .into_iter()
-            .map(|path| Inputs::read(path, &cfg.identity.trust_bundle, cfg.topology.clone()))
+        cfg.storage_rpc_targets()
+            .iter()
+            .map(|t| {
+                Inputs::read(t.label(), &cfg.identity.trust_bundle, cfg.topology.clone())
+                    .and_then(|i| i.with_target(t, cfg))
+            })
             .collect()
     }
 
-    /// A product build's inputs (S1.23), one per storage target (S5.6: [`LbConfig::storage_rpc_sockets`], in configured
+    /// S5.6-3a: the dial of a `tcp://` target under [`tls::storage_egress_policy`] (production's in a product build; the
+    /// bed's loopback allowance only in a `bed-file-identity` build), none for an `rpc.sock` one.
+    fn with_target(
+        mut self,
+        t: &crate::config::StorageTarget,
+        cfg: &LbConfig,
+    ) -> Result<Inputs, LbConfigError> {
+        if let crate::config::StorageTarget::Tcp { host, port } = t {
+            let enabled_by = nv_stx_types::generation::ConfigGeneration::new(cfg.generation)
+                .ok_or(field("generation", "must be non-zero"))?;
+            self.tcp = Some(tls::TcpTarget {
+                host: host.clone(),
+                port: *port,
+                enabled_by,
+                policy: tls::storage_egress_policy(),
+            });
+        }
+        Ok(self)
+    }
+
+    /// S5.6-3a: the svc-plane CA certificates (DER) of a product start's verified bundle, for a `tcp://` target's TLS
+    /// check.
+    #[cfg(not(feature = "bed-file-identity"))]
+    pub(crate) fn with_svc_anchors(mut self, certs: &[Vec<u8>]) -> Inputs {
+        self.svc_anchors = certs
+            .iter()
+            .map(|c| CertificateDer::from(c.clone()))
+            .collect();
+        self
+    }
+
+    /// A product build's inputs (S1.23), one per storage target (S5.6: [`LbConfig::storage_rpc_targets`], in configured
     /// order): the svc-plane anchors of the verified bundle and the `nvstx-storage` uid the start resolved, both checked
     /// at load, the same for every target.
     #[cfg(not(feature = "bed-file-identity"))]
@@ -185,13 +222,20 @@ impl Inputs {
         anchors: &[TrustAnchor<'static>],
         storage_uid: u32,
     ) -> Vec<Inputs> {
-        cfg.storage_rpc_sockets()
-            .into_iter()
-            .map(|path| Inputs {
-                path,
-                anchors: anchors.to_vec(),
-                topology: cfg.topology.clone(),
-                peer: PeerRule::Account { uid: storage_uid },
+        cfg.storage_rpc_targets()
+            .iter()
+            .filter_map(|t| {
+                Inputs {
+                    path: t.label(),
+                    anchors: anchors.to_vec(),
+                    topology: cfg.topology.clone(),
+                    peer: PeerRule::Account { uid: storage_uid },
+                    tcp: None,
+                    svc_anchors: Vec::new(),
+                }
+                .with_target(t, cfg)
+                // the config's generation is non-zero (the effective config refuses 0), so this never drops one
+                .ok()
             })
             .collect()
     }
@@ -207,12 +251,11 @@ impl Inputs {
         let (f, _) = admission::open_regular(trust_bundle, K)?;
         let pem = admission::read_bounded(f, TRUST_BUNDLE_CAP, K, "larger than 65536 bytes")?;
         // the file's shape first, so a refusal names what is wrong with it
-        let mut certs = 0usize;
+        let mut svc_anchors = Vec::new();
         for c in CertificateDer::pem_slice_iter(&pem) {
-            c.map_err(|_| field(K, "not a PEM certificate bundle"))?;
-            certs = certs.saturating_add(1);
+            svc_anchors.push(c.map_err(|_| field(K, "not a PEM certificate bundle"))?);
         }
-        if certs == 0 {
+        if svc_anchors.is_empty() {
             return Err(field(K, "holds no certificate"));
         }
         // SEAM-13 INV-ID-57: the anchors storage's chain is verified to are SEAM-13's own reading of the bundle, the one
@@ -224,6 +267,8 @@ impl Inputs {
             anchors,
             topology,
             peer: PeerRule::SameUid,
+            tcp: None,
+            svc_anchors,
         })
     }
 }
@@ -1239,10 +1284,17 @@ impl SessionKind {
     }
 }
 
+/// The AF_UNIX offer of [`local_hello_for`]: bit 19 as the relay knob says.
+#[cfg(test)]
+pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
+    local_hello_for(kind, relay::offered())
+}
+
 /// The lb's own HELLO offer for a `kind` session, fixed in code (agreed with storage, #576): `CORE_V1` required, and
 /// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
-/// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`.
-pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
+/// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`. Bit 19 is offered on an exec session only when
+/// `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
+fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -1262,7 +1314,7 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         // OD-RPC-15 (b): with storage offering bit 12 too, a Dispatch reserves its own credit (no ReserveCredits trip)
         .with(Feature::EXEC_RESERVE_INLINE);
     // operator q44 R-E: an exec session offers bit 19 unless NVSTX_IPC_RELAY=0, and binds its GET relay pool after Ready
-    if kind == SessionKind::Exec && relay::offered() {
+    if kind == SessionKind::Exec && relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
     // D36 (c): an exec session posts a PutObject's first windows with its Dispatch when storage offers bit 20 and a cap
@@ -1303,6 +1355,8 @@ struct VerifiedStorage {
     admission_id: [u8; 16],
     admission_generation: u64,
     not_after_ms: u64,
+    /// Key 39 of its verified decision (S5.6-3a slice 1c): the instance it admits, if any.
+    decision_instance: Option<[u8; 16]>,
     /// What the lb's capability issuer needs of its holder (P5-3d-3), all verified here.
     facts: StorageFacts,
 }
@@ -1310,12 +1364,13 @@ struct VerifiedStorage {
 /// Storage as the session verified it at HELLO_ACK, kept on [`Ready`] for P5-3d-3's capability holder (SEAM-14 §3.15:
 /// the holder's `InstanceRef`, `AdmissionRef` and the inputs of `device_context_digest`). The decision's values come
 /// from the verified decision (§3.10 keys 7, 30 and 33), never from the HELLO_ACK message; the `AdmissionRef` is the
-/// HELLO_ACK's only after it was checked to name that decision. The `InstanceRef` is the HELLO_ACK's: storage's proof
-/// binds only its instance generation (in the transcript's acceptor endpoint), not `InstanceRef.id` (#652 review,
-/// nv-stx7).
+/// HELLO_ACK's only after it was checked to name that decision. On a Unix session the `InstanceRef` is the HELLO_ACK's:
+/// storage's proof binds only its instance generation (in the transcript's acceptor endpoint), not `InstanceRef.id`
+/// (#652 review, nv-stx7). On a TCP session (S5.6-3a slice 1c) its id is the verified decision's key 39, which the
+/// HELLO_ACK's must equal ([`bind_decision_instance`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StorageFacts {
-    /// Storage's instance, from its validated HELLO_ACK.
+    /// Storage's instance: over TCP the decision's key 39; over a Unix socket its validated HELLO_ACK's.
     pub(crate) instance: InstanceRef,
     /// Storage's `admission_ref`, equal to its verified decision (id, generation, node) and role `Storage`.
     pub(crate) admission_ref: AdmissionRef,
@@ -1410,6 +1465,63 @@ fn verify_storage(
     anchors: &[TrustAnchor<'_>],
     now: (u64, UnixTime),
 ) -> Result<VerifiedStorage, IdRefusal> {
+    verify_storage_with(ack, &ack.hello.service_cert_chain, me, anchors, now)
+}
+
+/// S5.6-3a: over mTLS storage's TLS leaf must name, in its identity URI, the node of its verified decision and, in its
+/// admission URI, that decision's admission (the admitted record names the node; no configuration does).
+fn mtls_names_decision(chain: &[Vec<u8>], s: &VerifiedStorage) -> Result<(), IdRefusal> {
+    let refused = (
+        "storage's TLS leaf does not name the node and admission of its decision",
+        registered(IdCode::AdmissionMissing),
+    );
+    let leaf = chain.first().ok_or(refused)?;
+    let uri = nv_stx_identity::names::svc_uri_of(leaf).map_err(|_| refused)?;
+    let admission = nv_stx_identity::names::admission_uri_of(leaf).map_err(|_| refused)?;
+    if uri.node().as_bytes() != &s.endpoint.node_id
+        || uri.role() != ServiceRole::Storage
+        || admission.as_bytes() != &s.admission_id
+    {
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// S5.6-3a slice 1c (SEAM-13 decision key 39; nv-stx7's terms, XO ruling of 13 November 2026), on a TCP session only,
+/// after the kind-2 verify: storage's verified decision must admit an instance, the HELLO_ACK's `instance.id` must be
+/// that instance, and the session routes by the decision's value, never by the one the peer asserts. Key absent:
+/// `ID_ADMISSION_MISSING`; another instance (a node asserting another node's instance): `ID_ROLE_MISMATCH`.
+fn bind_decision_instance(mut s: VerifiedStorage) -> Result<VerifiedStorage, IdRefusal> {
+    let Some(admitted) = s.decision_instance else {
+        return Err((
+            "storage's decision admits no instance (key 39), required over TCP",
+            registered(IdCode::AdmissionMissing),
+        ));
+    };
+    if s.facts.instance.id.as_bytes() != &admitted {
+        return Err((
+            "storage's HELLO_ACK instance is not the instance its decision admits",
+            id_codes::ID_ROLE_MISMATCH,
+        ));
+    }
+    // SEAM-13 INV-ID-55: the routed instance comes from the verified decision, never from the message
+    s.facts.instance.id = nv_stx_types::id::InstanceId::from_bytes(admitted).map_err(|_| {
+        (
+            "storage's decision names no instance",
+            registered(IdCode::AdmissionMissing),
+        )
+    })?;
+    Ok(s)
+}
+
+/// [`verify_storage`] over `chain`: the HELLO_ACK's (a Unix session) or the TLS session's (mTLS).
+fn verify_storage_with(
+    ack: &ValidHelloAck,
+    chain: &[Vec<u8>],
+    me: &Identity,
+    anchors: &[TrustAnchor<'_>],
+    now: (u64, UnixTime),
+) -> Result<VerifiedStorage, IdRefusal> {
     let h = &ack.hello;
     // SEAM-13 INV-ID-56: both sides of a session run on one bundle generation (the bed's 1, or the product bundle's);
     // the chain below is judged against that bundle only, so another generation is refused, never taken from the
@@ -1420,8 +1532,7 @@ fn verify_storage(
             registered(IdCode::CertChainInvalid),
         ));
     }
-    let (spki, v) =
-        verify_storage_credentials(me, anchors, &h.service_cert_chain, &h.admission_result, now)?;
+    let (spki, v) = verify_storage_credentials(me, anchors, chain, &h.admission_result, now)?;
     let svc = v.decision.service.as_ref().ok_or((
         "storage's decision is not a service decision",
         registered(IdCode::AdmissionMissing),
@@ -1480,6 +1591,7 @@ fn verify_storage(
         admission_id: c.admission_id,
         admission_generation: c.generation,
         not_after_ms: c.not_after_ms,
+        decision_instance: svc.instance_id,
     })
 }
 
@@ -1533,9 +1645,89 @@ fn check_peer(cred: PeerCred, uids: UidView, rule: PeerRule) -> Result<u32, Sess
     u32::try_from(cred.pid).map_err(|_| SessionError::PeerCred("the peer's pid"))
 }
 
+/// The transport one session runs over (S5.6-3a): the `rpc.sock` packets ([`Sock`], unchanged) or a `storage.rpc`
+/// TLS stream cut into frames ([`tls::TlsSock`]). Each method is the one the session called on [`Sock`].
+enum Link {
+    Seq(Sock),
+    Tls(tls::TlsSock),
+}
+
+impl From<Sock> for Link {
+    fn from(s: Sock) -> Link {
+        Link::Seq(s)
+    }
+}
+
+impl Link {
+    async fn recv(&mut self) -> Rx {
+        match self {
+            Link::Seq(s) => s.recv().await,
+            Link::Tls(t) => t.recv().await,
+        }
+    }
+
+    async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
+        match self {
+            Link::Seq(s) => s.send(packet).await,
+            Link::Tls(t) => t.send(packet).await,
+        }
+    }
+
+    fn set_buf_len(&self, n: usize) {
+        match self {
+            Link::Seq(s) => s.set_buf_len(n),
+            Link::Tls(t) => t.set_buf_len(n),
+        }
+    }
+
+    /// [`Sock::arm_poll`]; a TLS session's reader task already waits on the socket, so it has no window to open.
+    fn arm_poll(&self) {
+        if let Link::Seq(s) = self {
+            s.arm_poll();
+        }
+    }
+
+    /// [`Sock::arm_tail`]; nothing on a TLS session, as [`Link::arm_poll`].
+    fn arm_tail(&self) {
+        if let Link::Seq(s) = self {
+            s.arm_tail();
+        }
+    }
+
+    fn progress(&self) -> u64 {
+        match self {
+            Link::Seq(s) => s.progress(),
+            Link::Tls(t) => t.progress(),
+        }
+    }
+
+    fn pool(&self) -> &Arc<RecvPool> {
+        match self {
+            Link::Seq(s) => &s.pool,
+            Link::Tls(t) => t.pool(),
+        }
+    }
+
+    /// The `storage.rpc` session, if this is one.
+    fn tls(&self) -> Option<&tls::TlsSock> {
+        match self {
+            Link::Seq(_) => None,
+            Link::Tls(t) => Some(t),
+        }
+    }
+
+    /// The `rpc.sock` session's socket, if this is one (the relay pool's fd travels only over AF_UNIX).
+    fn seq(&self) -> Option<&Sock> {
+        match self {
+            Link::Seq(s) => Some(s),
+            Link::Tls(_) => None,
+        }
+    }
+}
+
 /// One connection's session state.
 struct Conn {
-    sock: Sock,
+    sock: Link,
     session: Session,
     started: Instant,
     /// The frame being processed (wiped after use, and when replaced or dropped).
@@ -1588,9 +1780,9 @@ fn buffer_len(limits: DecodeLimits) -> usize {
 }
 
 impl Conn {
-    fn new(sock: Sock, session: Session) -> Conn {
+    fn new(sock: impl Into<Link>, session: Session) -> Conn {
         Conn {
-            sock,
+            sock: sock.into(),
             session,
             started: Instant::now(),
             buf: Zeroizing::new(Vec::new()),
@@ -1622,7 +1814,7 @@ impl Conn {
         let mut old = std::mem::replace(&mut self.buf, p);
         let mut v = std::mem::take(&mut *old);
         v.as_mut_slice().zeroize();
-        self.sock.pool.give(v);
+        self.sock.pool().give(v);
     }
 
     /// Wipes the first `n` bytes of the receive buffer (SEAM-08 INV-RPC-19; the owed META-4 A2).
@@ -1881,7 +2073,10 @@ impl Drop for Conn {
     /// reads the last frame, then EOF); the socket's drop then discards what storage still sends (bounded) until
     /// storage closes, and closes it ([`Sock`]'s `Drop`). The frame buffer is wiped.
     fn drop(&mut self) {
-        let _ = rustix::net::shutdown(self.sock.inner(), rustix::net::Shutdown::Write);
+        // a TLS session's write side is shut when its write half drops
+        if let Link::Seq(s) = &self.sock {
+            let _ = rustix::net::shutdown(s.inner(), rustix::net::Shutdown::Write);
+        }
         self.buf.zeroize();
     }
 }
@@ -1957,11 +2152,10 @@ pub(crate) struct ExecPeer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hop {
     /// An AF_UNIX `SOCK_SEQPACKET` session, whose peer is a process on this kernel (its credentials checked at
-    /// connect). Every session the lb opens today is one.
+    /// connect).
     SameMachine,
-    /// A session to another machine (the RDMA relay, a remote transport). No such session exists yet; the window
-    /// checks for it are in place for when one does.
-    #[cfg_attr(any(not(test), not(feature = "provider-cp-021")), allow(dead_code))]
+    /// A session to another machine: a `storage.rpc` TCP + mTLS session (S5.6-3a), and later the RDMA relay. It keeps
+    /// every window check.
     CrossMachine,
 }
 
@@ -2037,6 +2231,11 @@ impl Ready {
             own_admission,
             relay,
         } = self;
+        let hop = if conn.sock.tls().is_some() {
+            Hop::CrossMachine
+        } else {
+            Hop::SameMachine
+        };
         let early_windows = if negotiated.features.contains(Feature::EXEC_EARLY_WINDOWS) {
             storage.early_cap
         } else {
@@ -2050,8 +2249,8 @@ impl Ready {
                 storage,
                 own,
                 own_admission,
-                // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
-                hop: Hop::SameMachine,
+                // an AF_UNIX session's peer is on this machine; a storage.rpc mTLS session's may not be (S5.6-3a)
+                hop,
                 relay,
                 early_windows,
             },
@@ -2066,8 +2265,9 @@ impl Ready {
     reason = "read by WP-D0-16 P5-3d-3's capability holder; asserted by the session tests"
 )]
 impl Ready {
-    /// Storage's `InstanceRef`, from its validated HELLO_ACK. The proof's transcript covers the instance generation; the
-    /// instance id is what the authenticated peer asserts there, not a value the proof itself binds.
+    /// Storage's `InstanceRef`. Over TCP (S5.6-3a slice 1c) its id is the verified decision's key 39, which the
+    /// HELLO_ACK's had to equal; over a Unix socket it is what the authenticated peer asserts in its HELLO_ACK (the
+    /// proof's transcript covers only the instance generation).
     pub(crate) fn storage_instance(&self) -> InstanceRef {
         self.storage.instance
     }
@@ -2142,6 +2342,57 @@ async fn connect_until(
     }
 }
 
+/// How the session reached storage (S5.6-3a): `rpc.sock`, with storage's kernel-reported credentials, or `storage.rpc`
+/// over mTLS, whose TLS session ([`Link::tls`]) gives storage's chain and both exporters.
+#[derive(Clone, Copy)]
+enum Channel {
+    Uds { cred: PeerCred, peer_pid: u32 },
+    Mtls,
+}
+
+/// The `storage.rpc` client configuration (SEAM-12 `tls.service`): the lb's admitted svc leaf and key-store key, and
+/// storage judged by nv-stx-identity's `ServicePeerServerVerifier` under the lb's svc anchors, trust domain, cluster
+/// and admission members, role `storage` only.
+fn storage_rpc_client(
+    me: &Identity,
+    inputs: &Inputs,
+) -> Result<Arc<rustls::ClientConfig>, SessionError> {
+    use nv_stx_identity::service_peer::{
+        DEFAULT_MAX_STALENESS_MS, NVRPC_ALPN, ServicePeerPolicy, ServicePeerServerVerifier,
+        service_peer_client_config,
+    };
+    let local = |w| SessionError::Local(w);
+    let key = nv_stx_identity::tls::mgmt::KeyStoreTlsKey::new(
+        Arc::clone(&me.service_key),
+        SERVICE_KEY_NAME,
+    )
+    .map_err(|_| local("the lb's TLS key"))?;
+    let leaf = Arc::new(rustls::sign::CertifiedKey::new(
+        me.service_cert_chain.clone(),
+        Arc::new(key),
+    ));
+    let cluster = nv_stx_types::id::ClusterId::from_bytes(me.peers.cluster_id)
+        .map_err(|_| local("the lb's cluster id"))?;
+    let members = me.peers.member_keys();
+    let policy = ServicePeerPolicy::new(
+        &me.peers.trust_domain,
+        cluster,
+        cluster,
+        inputs.svc_anchors.clone(),
+        &members,
+        vec![(ServiceRole::Storage, None)],
+        DEFAULT_MAX_STALENESS_MS,
+    )
+    .map_err(|_| local("the storage.rpc peer policy"))?;
+    service_peer_client_config(
+        leaf,
+        Arc::new(ServicePeerServerVerifier::new(Arc::new(policy))),
+        NVRPC_ALPN,
+    )
+    .map(Arc::new)
+    .map_err(|_| local("the storage.rpc TLS configuration"))
+}
+
 /// The lb's own credentials as `SO_PEERCRED` reports them to storage (effective ids, the process id): its transport
 /// binding is computed from them (SEAM-13 §3.14).
 fn own_cred() -> Result<(u32, u32, u32), SessionError> {
@@ -2179,22 +2430,34 @@ pub(crate) async fn establish_as(
     let deadline = tokio::time::Instant::now()
         .checked_add(p.budget)
         .ok_or(SessionError::Local("start budget"))?;
-    let sock = connect_until(&inputs.path, deadline).await?;
-    let cred = sock
-        .inner()
-        .peer_cred()
-        .map_err(|_| SessionError::PeerCred("SO_PEERCRED unreadable"))?;
-    // the uid is judged before a single byte is sent
-    let peer_pid = check_peer(cred, p.uids, inputs.peer)?;
-    let mut conn = Conn::new(sock, Session::new(Side::Initiator, p.session, 0));
-    conn.send_cap = send_cap(conn.sock.inner(), kind);
+    let (mut conn, channel) = match &inputs.tcp {
+        None => {
+            let sock = connect_until(&inputs.path, deadline).await?;
+            let cred = sock
+                .inner()
+                .peer_cred()
+                .map_err(|_| SessionError::PeerCred("SO_PEERCRED unreadable"))?;
+            // the uid is judged before a single byte is sent
+            let peer_pid = check_peer(cred, p.uids, inputs.peer)?;
+            let mut conn = Conn::new(sock, Session::new(Side::Initiator, p.session, 0));
+            if let Link::Seq(s) = &conn.sock {
+                conn.send_cap = send_cap(s.inner(), kind);
+            }
+            (conn, Channel::Uds { cred, peer_pid })
+        }
+        // S5.6-3a: storage.rpc over TCP; storage is judged by its svc leaf at the TLS handshake and by its admission
+        // decision at HELLO_ACK, never by its address
+        Some(t) => {
+            let cfg = storage_rpc_client(me, inputs)?;
+            let sock = tls::connect(t, cfg, deadline, buffer_len(DecodeLimits::PRE_HELLO)).await?;
+            let mut conn = Conn::new(Link::Tls(sock), Session::new(Side::Initiator, p.session, 0));
+            // a stream carries any frame up to the hard cap in one send
+            conn.send_cap = HARD_MAX_FRAME_BODY;
+            (conn, Channel::Mtls)
+        }
+    };
     conn.size_buffer();
-    match tokio::time::timeout_at(
-        deadline,
-        handshake(&mut conn, me, inputs, cred, peer_pid, kind),
-    )
-    .await
-    {
+    match tokio::time::timeout_at(deadline, handshake(&mut conn, me, inputs, channel, kind)).await {
         Err(_) => Err(SessionError::Timeout),
         Ok(Err(e)) => Err(e),
         Ok(Ok(hs)) => {
@@ -2296,8 +2559,11 @@ async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, Sessio
     packet.extend_from_slice(&header.encode());
     packet.extend_from_slice(&body);
     // the session's first exec packet, on an empty socket: a full one is a refusal, never a wait
-    match conn
-        .sock
+    // bit 19 is never offered on a storage.rpc session (S5.6-3a), so a relay bind there is a local bug
+    let seq = conn.sock.seq().ok_or(SessionError::Local(
+        "BindRelayPool on a session without AF_UNIX",
+    ))?;
+    match seq
         .inner()
         .try_send_vectored_with_fd(&[std::io::IoSlice::new(&packet)], pool.fd())
     {
@@ -2406,11 +2672,16 @@ async fn handshake(
     conn: &mut Conn,
     me: &Identity,
     inputs: &Inputs,
-    cred: PeerCred,
-    peer_pid: u32,
+    channel: Channel,
     kind: SessionKind,
 ) -> Result<Handshake, SessionError> {
-    let ours = local_hello(kind).ok_or(SessionError::Local("the lb's feature offer"))?;
+    let mtls = matches!(channel, Channel::Mtls);
+    if mtls != conn.sock.tls().is_some() {
+        return Err(SessionError::Local("the session's channel"));
+    }
+    // S5.6-3a: a TCP session never offers bit 19 (the relay pool is a local descriptor)
+    let ours = local_hello_for(kind, !mtls && relay::offered())
+        .ok_or(SessionError::Local("the lb's feature offer"))?;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; hello::NONCE_LEN];
     let mut instance_id = [0u8; 16];
@@ -2427,11 +2698,26 @@ async fn handshake(
         generation: nv_stx_types::generation::InstanceGeneration::new(BED_INSTANCE_GENERATION)
             .ok_or(SessionError::Local("the lb's instance generation"))?,
     };
-    let share = CapKeyShare::generate().map_err(|_| SessionError::Local("cap_key_share"))?;
-    let our_share = share.public_share();
+    // an mTLS session carries no key share (the TLS exporter gives the key) and no chain (SEAM-08 §3.6)
+    let share = if mtls {
+        None
+    } else {
+        Some(CapKeyShare::generate().map_err(|_| SessionError::Local("cap_key_share"))?)
+    };
+    let our_share: Vec<u8> = share
+        .as_ref()
+        .map(|s| s.public_share().to_vec())
+        .unwrap_or_default();
 
     // step 3: HELLO
-    let body = build_hello(me, inputs, &ours, nonce, instance_id, &our_share).encode_to_vec();
+    let mut hello = build_hello(me, inputs, &ours, nonce, instance_id, &our_share);
+    if mtls {
+        hello.service_cert_chain = Vec::new();
+        // S5.6-3a (XO ruling Q1): the payload rides inline in nvrpc frames under the declared compat profile, which
+        // names no SEAM-09 transport kind
+        hello.payload_transports = Vec::new();
+    }
+    let body = hello.encode_to_vec();
     let len = u32::try_from(body.len()).map_err(|_| SessionError::Local("HELLO size"))?;
     let header = FrameHeader::new(FrameType::Hello, 0, 0, len, DecodeLimits::PRE_HELLO)
         .map_err(|_| SessionError::Local("HELLO size"))?;
@@ -2452,16 +2738,33 @@ async fn handshake(
         Ok(r) => r,
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
-    let ack = match hello::validate_hello_ack(raw, Transport::Uds, ServiceRole::Lb) {
+    let transport = if mtls {
+        Transport::Mtls
+    } else {
+        Transport::Uds
+    };
+    let ack = match hello::validate_hello_ack(raw, transport, ServiceRole::Lb) {
         Ok(a) => a,
         Err(e) => return Err(conn.refuse_hello(e).await),
     };
     let now = identity_clock(me)?;
-    let storage = match verify_storage(&ack, me, &inputs.anchors, now) {
+    // S5.6-3a: over mTLS storage's chain is the one its TLS handshake proved, and its leaf's identity and admission
+    // URIs must name the node and admission of its verified decision: the expected node is the admitted record's,
+    // never a configured pin; then (slice 1c) its asserted instance must be its decision's key 39. A Unix session is
+    // unchanged.
+    let verified = match conn.sock.tls() {
+        None => verify_storage(&ack, me, &inputs.anchors, now),
+        Some(t) => verify_storage_with(&ack, t.peer_chain(), me, &inputs.anchors, now)
+            .and_then(|s| mtls_names_decision(t.peer_chain(), &s).map(|()| s))
+            .and_then(bind_decision_instance),
+    };
+    let storage = match verified {
         Ok(s) => s,
         Err(r) => return Err(conn.refuse_identity(r).await),
     };
-    let shares_digest =
+    let shares_digest = if mtls {
+        peer_binding::MTLS_CAP_KEY_SHARES_DIGEST
+    } else {
         match peer_binding::cap_key_shares_digest(&our_share, &ack.hello.cap_key_share) {
             Some(d) => d,
             None => {
@@ -2472,10 +2775,22 @@ async fn handshake(
                     ))
                     .await);
             }
-        };
+        }
+    };
     let path = inputs.path.as_os_str().as_bytes();
+    let (binding_transport, storage_binding) = match (channel, conn.sock.tls()) {
+        // SEAM-13 INV-ID-55: storage signed over its own credentials; the lb reads them from SO_PEERCRED of this socket
+        // and the configured path, never from the message
+        (Channel::Uds { cred, peer_pid }, None) => (
+            BindingTransport::UnixSeqpacket,
+            peer_binding::unix_transport_binding(path, cred.uid, cred.gid, peer_pid),
+        ),
+        // this TLS session's EXPORTER-nv-stx-peer-binding-v1, the same at both ends (SEAM-13 §3.14)
+        (Channel::Mtls, Some(t)) => (BindingTransport::Mtls, t.binding()),
+        _ => return Err(SessionError::Local("the session's channel")),
+    };
     let storage_fields = TranscriptFields {
-        transport: BindingTransport::UnixSeqpacket,
+        transport: binding_transport,
         initiator: Endpoint {
             node_id: *me.admission_ref.service.node.as_bytes(),
             role: ServiceRole::Lb.code(),
@@ -2484,9 +2799,7 @@ async fn handshake(
         acceptor: storage.endpoint,
         initiator_nonce: nonce,
         acceptor_nonce: ack.hello.nonce,
-        // SEAM-13 INV-ID-55: storage signed over its own credentials; the lb reads them from SO_PEERCRED of this socket
-        // and the configured path, never from the message
-        transport_binding: peer_binding::unix_transport_binding(path, cred.uid, cred.gid, peer_pid),
+        transport_binding: storage_binding,
         cap_key_shares_digest: shares_digest,
     };
     // SEAM-13 INV-ID-55: the transcript is rebuilt with storage's side (Acceptor) and this session's trust-bundle
@@ -2522,15 +2835,24 @@ async fn handshake(
     };
     // SEAM-14 OD-AUZ-04: the §3.15.1 Unix-domain key (default (a)), derived before HELLO_FINISH; a refused share is
     // never a Ready session
-    let cap_key = match SessionCapKey::derive_uds(
-        share,
-        &ack.hello.cap_key_share,
-        &nonce,
-        &ack.hello.nonce,
-        ack.cap_key_id.get(),
-    ) {
-        Ok(k) => k,
-        Err(_) => {
+    // S5.6-3a, SEAM-14 §3.15: over mTLS the key is the TLS exporter EXPORTER-nv-stx-capability-v1 over both nonces
+    let derived = match (share, conn.sock.tls()) {
+        (Some(share), None) => SessionCapKey::derive_uds(
+            share,
+            &ack.hello.cap_key_share,
+            &nonce,
+            &ack.hello.nonce,
+            ack.cap_key_id.get(),
+        )
+        .ok(),
+        (None, Some(t)) => t
+            .capability_exporter(&nonce, &ack.hello.nonce)
+            .map(|x| SessionCapKey::from_tls_exporter(x, ack.cap_key_id.get())),
+        _ => None,
+    };
+    let cap_key = match derived {
+        Some(k) => k,
+        None => {
             return Err(conn
                 .refuse_identity((
                     "storage's cap_key_share is refused",
@@ -2541,9 +2863,14 @@ async fn handshake(
     };
 
     // step 5: HELLO_FINISH with the lb's own proof over its own credentials
-    let (uid, gid, pid) = own_cred()?;
+    let own_binding = if mtls {
+        storage_binding
+    } else {
+        let (uid, gid, pid) = own_cred()?;
+        peer_binding::unix_transport_binding(path, uid, gid, pid)
+    };
     let own_fields = TranscriptFields {
-        transport_binding: peer_binding::unix_transport_binding(path, uid, gid, pid),
+        transport_binding: own_binding,
         ..storage_fields
     };
     let proof = peer_binding::sign_proof(
@@ -2629,9 +2956,11 @@ pub(crate) fn serve(
 pub(crate) fn serve_exec(
     r: Ready,
     stop: impl Future<Output = ()>,
+    drain: impl Future<Output = tokio::time::Instant>,
 ) -> (streams::Client, ExecPeer, impl Future<Output = Held>) {
     let (live, exec) = r.split();
-    let (client, task) = streams::serve(live, stop);
+    // WP-D3-17 L2a review M1: `drain` (a session replaced on a refreshed decision) drains it to empty, bounded
+    let (client, task) = streams::serve_draining(live, stop, drain);
     (client, exec, task)
 }
 
@@ -2645,6 +2974,8 @@ pub(crate) fn serve_exec(
 )]
 pub(crate) mod relay;
 pub(crate) mod streams;
+/// S5.6-3a slice 1a: `storage.rpc` over TCP and `tls.service` mTLS.
+pub(crate) mod tls;
 
 /// Test support for every build's tests (S1.23): a current-thread runtime and the send-buffer stand-in.
 #[cfg(test)]
@@ -2656,8 +2987,8 @@ pub(crate) mod harness {
         pub(crate) static SNDBUF_SET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
 
-    /// A current-thread runtime with every driver.
-    #[cfg(any(feature = "provider-cp-021", feature = "bed-file-identity"))]
+    /// A current-thread runtime with every driver. Every test build has a user: `product_tests::storage_rpc` (S5.6-3a
+    /// slice 1a, every build without `bed-file-identity`, the zero-provider one included) or the bed's `tests`.
     #[allow(clippy::expect_used, reason = "test harness")]
     pub(crate) fn rt() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()

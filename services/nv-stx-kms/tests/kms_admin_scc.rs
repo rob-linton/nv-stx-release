@@ -99,6 +99,7 @@ const REVOKED: Genesis = Genesis {
     store: true,
     revoke_v1: true,
     software: false,
+    pool: false,
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -590,7 +591,7 @@ impl Bed {
             expected_kms_uri: dev_svc_uri(self.root.trust_domain(), &self.node(), ServiceRole::Kms)
                 .unwrap(),
             chain: vec![self.signer_leaf.clone().into()],
-            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())),
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.signer_pkcs8.clone())).into(),
             io_timeout: Duration::from_secs(10),
             call_deadline_ms: 5_000,
         }

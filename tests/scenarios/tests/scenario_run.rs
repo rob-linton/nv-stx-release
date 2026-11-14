@@ -15,7 +15,7 @@
 use nv_stx_scenarios::s3load::{http1, tls};
 use nv_stx_scenarios::scenario::Scenario;
 use nv_stx_scenarios::scenario::run::{
-    self, CleanupReport, Endpoint, Options, RunOutput, StepResult,
+    self, ActorEndpoint, CleanupReport, Endpoint, Options, RunOutput, StepResult,
 };
 use nv_stx_scenarios::sigv4::Credentials;
 use nv_stx_testkit::evidence::{self, Level, Outcome, ProbeResult};
@@ -41,6 +41,17 @@ fn pki() -> (
     Vec<CertificateDer<'static>>,
     PrivateKeyDer<'static>,
 ) {
+    pki_for(&["localhost"])
+}
+
+/// A CA and a leaf for `names` it signed: (CA DER, server chain, server key).
+fn pki_for(
+    names: &[&str],
+) -> (
+    CertificateDer<'static>,
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+) {
     let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -48,7 +59,7 @@ fn pki() -> (
     let ca_der = ca_params.self_signed(&ca_key).unwrap().der().clone();
     let issuer = Issuer::new(ca_params, ca_key);
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let leaf = CertificateParams::new(vec!["localhost".to_owned()])
+    let leaf = CertificateParams::new(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>())
         .unwrap()
         .signed_by(&key, &issuer)
         .unwrap();
@@ -97,6 +108,14 @@ struct Faults {
     hang: Option<&'static str>,
     /// Answer every PUT with this status line and store nothing (e.g. "403 Forbidden", "503 Service Unavailable").
     fail_put: Option<&'static str>,
+    /// Two-host double: serve a tenant's credential on another tenant's host (the namespace binding is not checked),
+    /// as if the credential confirmed the endpoint's namespace (a leaking double).
+    cross_binding_accepted: bool,
+    /// Two-host double: refuse a credential on another tenant's host with this status line and S3 code instead of
+    /// `403 InvalidAccessKeyId` (main's lb: a key of another namespace is an unknown key, CT-S3-50).
+    cross_binding_refusal: Option<(&'static str, &'static str)>,
+    /// Two-host double: every host shares one object store (a leaking double).
+    shared_namespace: bool,
 }
 
 struct Double {
@@ -105,6 +124,9 @@ struct Double {
     tls: Arc<rustls::ServerConfig>,
     /// Every request line served, in order.
     log: Mutex<Vec<String>>,
+    /// Two-host double: host (the namespace's endpoint name) -> the access key bound to its namespace. Empty: the
+    /// single-namespace double. Non-empty: each host is its own namespace, its objects keyed `<host>/<key>`.
+    tenants: BTreeMap<String, String>,
 }
 
 async fn respond<W: AsyncWrite + Unpin>(
@@ -131,6 +153,7 @@ fn s3_error(code: &str) -> Vec<u8> {
 async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
     mut c: BufStream<S>,
     d: &Double,
+    sni: Option<String>,
 ) -> std::io::Result<()> {
     while let Some(raw) = http1::read_head(&mut c).await? {
         let req = http1::parse_request(&raw)?;
@@ -141,9 +164,19 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
         let mut body = Vec::new();
         let fr = http1::framing(&req.headers, false)?;
         http1::read_body(&mut c, fr, 8 << 20, |b| body.extend_from_slice(b)).await?;
-        let signed = http1::header(&req.headers, "authorization")
-            .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"))
-            && http1::header(&req.headers, "x-amz-date").is_some();
+        let access_key = http1::header(&req.headers, "authorization")
+            .and_then(|a| a.strip_prefix("AWS4-HMAC-SHA256 Credential="))
+            .and_then(|a| a.split_once('/'))
+            .map(|(k, _)| k.to_owned());
+        let dated = http1::header(&req.headers, "x-amz-date").is_some();
+        let signed = if d.tenants.is_empty() {
+            access_key.as_deref() == Some(ACCESS_KEY) && dated
+        } else {
+            access_key
+                .as_deref()
+                .is_some_and(|k| d.tenants.values().any(|t| t == k))
+                && dated
+        };
         let (path, query) = req
             .target
             .split_once('?')
@@ -154,6 +187,32 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             respond(&mut c, "403 Forbidden", e.len(), &e).await?;
             continue;
         }
+        // two-host double: the namespace is the host's (SNI == Host), confirmed by the credential (SEAM-07 §3.5)
+        let mut ns = String::new();
+        if !d.tenants.is_empty() {
+            let host = http1::header(&req.headers, "host").unwrap_or("").to_owned();
+            let Some(bound) = d
+                .tenants
+                .get(&host)
+                .filter(|_| sni.as_deref() == Some(host.as_str()))
+            else {
+                respond(&mut c, "421 Misdirected Request", 0, b"").await?;
+                continue;
+            };
+            if access_key.as_deref() != Some(bound.as_str()) && !d.faults.cross_binding_accepted {
+                let (status, code) = d
+                    .faults
+                    .cross_binding_refusal
+                    .unwrap_or(("403 Forbidden", "InvalidAccessKeyId"));
+                let e = s3_error(code);
+                respond(&mut c, status, e.len(), &e).await?;
+                continue;
+            }
+            if !d.faults.shared_namespace {
+                ns = format!("{host}/");
+            }
+        }
+        let key = key.map(|k| format!("{ns}{k}"));
         if d.faults.hang == Some(req.method.as_str()) {
             std::future::pending::<()>().await;
         }
@@ -204,18 +263,21 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
                 respond(&mut c, "204 No Content", 0, b"").await?;
             }
             ("GET", None, _) if query.contains("list-type=2") => {
-                let prefix = query
-                    .split('&')
-                    .find_map(|p| p.strip_prefix("prefix="))
-                    .unwrap_or("")
-                    .replace("%2F", "/");
+                let prefix = format!(
+                    "{ns}{}",
+                    query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("prefix="))
+                        .unwrap_or("")
+                        .replace("%2F", "/")
+                );
                 let keys: String = d
                     .objects
                     .lock()
                     .unwrap()
                     .keys()
                     .filter(|k| k.starts_with(&prefix))
-                    .map(|k| format!("<Contents><Key>{k}</Key></Contents>"))
+                    .map(|k| format!("<Contents><Key>{}</Key></Contents>", &k[ns.len()..]))
                     .collect();
                 let x = format!("<ListBucketResult>{keys}</ListBucketResult>").into_bytes();
                 respond(&mut c, "200 OK", x.len(), &x).await?;
@@ -234,17 +296,29 @@ struct Bed {
 }
 
 fn bed(faults: Faults) -> Bed {
+    let (ca, chain, key) = pki();
+    serve(faults, ca, chain, key, BTreeMap::new())
+}
+
+/// Starts the double on a loopback port; the returned endpoint is the single-namespace one (`localhost`).
+fn serve(
+    faults: Faults,
+    ca: CertificateDer<'static>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    tenants: BTreeMap<String, String>,
+) -> Bed {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let (ca, chain, key) = pki();
     let double = Arc::new(Double {
         objects: Mutex::new(BTreeMap::new()),
         faults,
         tls: tls::server(chain, key).unwrap(),
         log: Mutex::new(Vec::new()),
+        tenants,
     });
     let l = rt
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -259,7 +333,8 @@ fn bed(faults: Faults) -> Bed {
                     .accept(tcp)
                     .await
                 {
-                    let _ = conn(BufStream::new(t), &d).await;
+                    let sni = t.get_ref().1.server_name().map(str::to_owned);
+                    let _ = conn(BufStream::new(t), &d, sni).await;
                 }
             });
         }
@@ -552,6 +627,7 @@ fn an_unsupported_head_deletes_the_object_in_cleanup() {
         o.cleanup,
         [CleanupReport {
             key: OBJECT.into(),
+            actor: None,
             deleted: true,
             unverified: false,
             status: Some(204),
@@ -787,5 +863,335 @@ fn the_cli_writes_the_record_and_never_prints_the_secret() {
     let o = cli(&[]);
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("wider than 0600"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Two tenants x two namespaces (WP-D3-01 task 3; `s3/two-namespace-isolation`). The two-host double serves each
+// tenant's namespace on its own name (SNI == Host) and binds each namespace to its tenant's access key; the leaking
+// doubles break that on purpose. PRESERVE: the isolating double gives `Pass`. DENY: a shared store gives
+// `ProductFailure` at a's own read; a credential served on the other namespace's endpoint gives `ProductFailure` with
+// the cross-binding negative observed `ACCEPTED`; another refusal than the guard leaves the guard unproven (`NoData`).
+
+const ISOLATION: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/s3/two-namespace-isolation/scenario.toml"
+);
+const HOST_A: &str = "a.s3.test";
+const HOST_B: &str = "b.s3.test";
+const KEY_A: &str = "AKIDTENANTA";
+const KEY_B: &str = "AKIDTENANTB";
+// throwaway fixture secrets, never used outside this test
+const SECRET_A: &str = "tenant-a-throwaway-fixture-secret-000000";
+const SECRET_B: &str = "tenant-b-throwaway-fixture-secret-000000";
+
+/// The two-host bed and its two actors, both on one listener and the same bucket name.
+fn bed2(faults: Faults) -> (Bed, Vec<ActorEndpoint>) {
+    let (ca, chain, key) = pki_for(&[HOST_A, HOST_B]);
+    let tenants = BTreeMap::from([
+        (HOST_A.to_owned(), KEY_A.to_owned()),
+        (HOST_B.to_owned(), KEY_B.to_owned()),
+    ]);
+    let b = serve(faults, ca, chain, key, tenants);
+    let actor = |name: &str, host: &str, ak: &str, secret: &str| ActorEndpoint {
+        name: name.to_owned(),
+        endpoint: Endpoint {
+            host: host.to_owned(),
+            bucket: "shared".to_owned(),
+            creds: Credentials::new(ak, secret),
+            ..b.ep.clone()
+        },
+    };
+    let actors = vec![
+        actor("a", HOST_A, KEY_A, SECRET_A),
+        actor("b", HOST_B, KEY_B, SECRET_B),
+    ];
+    (b, actors)
+}
+
+fn isolation() -> Scenario {
+    Scenario::load(Path::new(ISOLATION)).unwrap()
+}
+
+fn no_tenant_secret(o: &RunOutput) {
+    let text = String::from_utf8_lossy(&o.steps_raw).into_owned()
+        + &serde_json::to_string(&o.record).unwrap();
+    assert!(!text.contains(SECRET_A) && !text.contains(SECRET_B));
+}
+
+#[test]
+fn two_namespaces_isolate_the_same_bucket_and_key() {
+    let (b, actors) = bed2(Faults::default());
+    let o =
+        b.rt.block_on(run::run_actors(&isolation(), &actors, &opts()))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::Pass, "{:#?}", o.steps);
+    assert_eq!(results(&o), [StepResult::AsExpected; 11]);
+    let observed: Vec<Option<u16>> = o.steps.iter().map(|s| s.observed_status).collect();
+    let want: [u16; 11] = [200, 200, 200, 200, 200, 403, 403, 204, 200, 404, 204];
+    assert_eq!(observed, want.map(Some));
+    assert!(o.record.assertions.iter().all(|a| a.passed));
+    // id, paired positive, expected guard, observed guard
+    let negatives: Vec<[Option<&str>; 4]> = o
+        .record
+        .assertions
+        .iter()
+        .filter(|a| a.polarity == evidence::Polarity::Negative)
+        .map(|a| {
+            [
+                Some(a.id.as_str()),
+                a.paired_positive.as_deref(),
+                a.expected_guard.as_deref(),
+                a.observed_guard.as_deref(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        negatives,
+        [
+            [
+                "a-cred-on-b",
+                "a-own",
+                "InvalidAccessKeyId",
+                "InvalidAccessKeyId"
+            ]
+            .map(Some),
+            [
+                "b-cred-on-a",
+                "b-own",
+                "InvalidAccessKeyId",
+                "InvalidAccessKeyId"
+            ]
+            .map(Some),
+            ["b-after", "b-own", "NoSuchKey", "NoSuchKey"].map(Some),
+        ]
+    );
+    // each actor's probe ran against its own endpoint
+    let probes: Vec<&str> = o
+        .record
+        .health_pre
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        probes,
+        ["s3-endpoint-reachable:a", "s3-endpoint-reachable:b"]
+    );
+    assert!(o.cleanup.is_empty(), "{:?}", o.cleanup);
+    assert!(b.double.objects.lock().unwrap().is_empty());
+    no_tenant_secret(&o);
+    let (v, verdict) = validated(&o, "iso-pass");
+    assert!(verdict.no_data_reasons.is_empty(), "{verdict:?}");
+    assert_eq!(
+        v["fixtures"][0]["id"],
+        "scenario:s3/two-namespace-isolation"
+    );
+}
+
+#[test]
+fn a_shared_store_is_a_product_failure_at_the_own_read() {
+    let (b, actors) = bed2(Faults {
+        shared_namespace: true,
+        ..Faults::default()
+    });
+    let o =
+        b.rt.block_on(run::run_actors(&isolation(), &actors, &opts()))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    // b's put replaced a's object: a reads b's bytes
+    assert_eq!(
+        (d.step, d.result, d.observed_status),
+        (3, StepResult::Mismatch, Some(200))
+    );
+    let failed: Vec<&str> = o
+        .record
+        .assertions
+        .iter()
+        .filter(|a| !a.passed)
+        .map(|a| a.id.as_str())
+        .collect();
+    assert_eq!(failed, ["a-own"]);
+    // both actors' puts were left live; cleanup deleted each through its own endpoint
+    let cleaned: Vec<(Option<&str>, bool)> = o
+        .cleanup
+        .iter()
+        .map(|c| (c.actor.as_deref(), c.deleted))
+        .collect();
+    assert_eq!(cleaned, [(Some("a"), true), (Some("b"), true)]);
+    no_tenant_secret(&o);
+    validated(&o, "iso-shared");
+}
+
+#[test]
+fn an_accepted_cross_binding_is_a_product_failure_observed_accepted() {
+    let (b, actors) = bed2(Faults {
+        cross_binding_accepted: true,
+        ..Faults::default()
+    });
+    let o =
+        b.rt.block_on(run::run_actors(&isolation(), &actors, &opts()))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (6, StepResult::Mismatch));
+    assert_eq!(d.observed_status, Some(200));
+    assert_eq!(
+        d.observed_body_bytes,
+        Some(65536),
+        "b's object was served to a's credential"
+    );
+    let neg = o
+        .record
+        .assertions
+        .iter()
+        .find(|a| a.id == "a-cred-on-b")
+        .unwrap();
+    assert_eq!(neg.polarity, evidence::Polarity::Negative);
+    assert_eq!(
+        neg.observed_guard.as_deref(),
+        Some(evidence::OBSERVED_ACCEPTED)
+    );
+    assert_eq!(neg.expected_guard.as_deref(), Some("InvalidAccessKeyId"));
+    assert_eq!(neg.paired_positive.as_deref(), Some("a-own"));
+    assert_eq!(
+        neg.pairing,
+        Some(evidence::Pairing::DeniedVsPermittedSameFixture)
+    );
+    assert_eq!(
+        neg.falsified_by,
+        Some(evidence::Falsification::KnownInvalid)
+    );
+    assert!(!neg.passed);
+    no_tenant_secret(&o);
+    let (_, verdict) = validated(&o, "iso-accepted");
+    assert!(
+        verdict.no_data_reasons.is_empty(),
+        "an accepted forbidden request is a product failure, never NO DATA: {verdict:?}"
+    );
+}
+
+#[test]
+fn another_refusal_than_the_guard_leaves_it_unproven() {
+    let (b, actors) = bed2(Faults {
+        cross_binding_refusal: Some(("404 Not Found", "NoSuchKey")),
+        ..Faults::default()
+    });
+    let o =
+        b.rt.block_on(run::run_actors(&isolation(), &actors, &opts()))
+            .unwrap();
+    assert_eq!(o.record.outcome, Outcome::NoData);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.result), (6, StepResult::GuardUnproven));
+    assert_eq!(d.observed_guard.as_deref(), Some("NoSuchKey"));
+    let (_, verdict) = validated(&o, "iso-unproven");
+    assert!(
+        verdict
+            .no_data_reasons
+            .iter()
+            .any(|r| r.contains("not by the expected guard InvalidAccessKeyId")),
+        "{verdict:?}"
+    );
+}
+
+#[test]
+fn actor_bindings_must_be_the_declared_actors() {
+    let (b, actors) = bed2(Faults::default());
+    let sc = isolation();
+    let refused = |bound: &[ActorEndpoint]| {
+        b.rt.block_on(run::run_actors(&sc, bound, &opts()))
+            .expect_err("refused")
+    };
+    assert!(refused(&actors[..1]).contains("not the scenario's declared actors"));
+    let mut extra = actors.clone();
+    extra.push(ActorEndpoint {
+        name: "c".into(),
+        ..actors[0].clone()
+    });
+    assert!(refused(&extra).contains("not the scenario's declared actors"));
+    let twice = vec![actors[0].clone(), actors[0].clone()];
+    assert!(refused(&twice).contains("bound twice"));
+    let e =
+        b.rt.block_on(run::run_actors(&shipped(), &actors, &opts()))
+            .expect_err("refused");
+    assert!(e.contains("declares no [[actor]]"), "{e}");
+    assert!(b.double.log.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn the_cli_binds_actors_and_refuses_mixed_flags() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (b, actors) = bed2(Faults::default());
+    let dir = scratch("cli-actors");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca = dir.join("ca.pem");
+    std::fs::write(&ca, pem("CERTIFICATE", &b.ca)).unwrap();
+    let creds = |name: &str, ak: &str, secret: &str| {
+        let p = dir.join(format!("creds-{name}"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&p)
+            .unwrap()
+            .write_all(format!("access_key_id={ak}\nsecret_access_key={secret}\n").as_bytes())
+            .unwrap();
+        p
+    };
+    let (ca_a, ca_b) = (creds("a", KEY_A, SECRET_A), creds("b", KEY_B, SECRET_B));
+    let addr = actors[0].endpoint.addr;
+    let bind = |name: &str, host: &str, file: &Path| {
+        format!("{name}={addr},{host},{},shared", file.display())
+    };
+    let cli = |out: &str, extra: &[String]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_nv-stx-scenarios"))
+            .args(["scenario", "run", ISOLATION, "--ca"])
+            .arg(&ca)
+            .args(["--level", "unit", "--source-revision", REVISION, "--out"])
+            .arg(dir.join(out))
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let both = [
+        "--actor".to_owned(),
+        bind("a", HOST_A, &ca_a),
+        "--actor".to_owned(),
+        bind("b", HOST_B, &ca_b),
+    ];
+    let o = cli("out", &both);
+    let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("scenario s3/two-namespace-isolation: Pass; record"),
+        "{stdout}"
+    );
+    for s in [SECRET_A, SECRET_B] {
+        assert!(!stdout.contains(s) && !stderr.contains(s));
+    }
+    // DENY: --actor mixed with a single-endpoint flag, one actor missing, an undeclared actor; nothing runs
+    let mut mixed = both.to_vec();
+    mixed.extend(["--bucket".to_owned(), "shared".to_owned()]);
+    let o = cli("mixed", &mixed);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("do not mix"));
+    let o = cli("one", &both[..2]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = cli(
+        "undeclared",
+        &[
+            both[0].clone(),
+            both[1].clone(),
+            "--actor".to_owned(),
+            bind("c", HOST_B, &ca_b),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2));
+    let requests = b.double.log.lock().unwrap().len();
+    assert_eq!(
+        requests, 11,
+        "only the passing run's 11 steps reached the double"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

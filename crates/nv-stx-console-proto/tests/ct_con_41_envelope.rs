@@ -1125,3 +1125,91 @@ mod workspace_reset {
         }
     }
 }
+
+// ---- S2.13 WP-D1-13: dev.faults.disarm
+
+mod fault_disarm {
+    use std::num::NonZeroU32;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_FAULTS_DISARM_OP, DevFaultDisarm, DevFaultDisarmed, FaultDisarmState, console_op_group,
+    };
+    use nv_stx_dcbor::DValue;
+
+    fn map(e: Vec<(u64, DValue)>) -> Vec<u8> {
+        nv_stx_dcbor::encode(&DValue::Map(
+            e.into_iter().map(|(k, v)| (DValue::Uint(k), v)).collect(),
+        ))
+        .unwrap()
+    }
+
+    /// ALLOW: the op carries group `dev`; both bodies encode to the reference map byte for byte (written from the
+    /// section comment's key table, never through the encoder) and round trip, every state at both `seq` bounds.
+    #[test]
+    fn disarm_bodies_encode_to_the_reference_and_round_trip() {
+        assert_eq!(
+            console_op_group(DEV_FAULTS_DISARM_OP),
+            Some(ActionGroup::Dev)
+        );
+        for seq in [1, u32::MAX] {
+            let d = DevFaultDisarm {
+                seq: NonZeroU32::new(seq).unwrap(),
+                critical_keys: Vec::new(),
+            };
+            let want = map(vec![(1, DValue::Uint(u64::from(seq)))]);
+            assert_eq!(d.encode().unwrap(), want, "seq {seq}");
+            assert_eq!(DevFaultDisarm::decode(&want).unwrap(), d);
+        }
+        for (state, code, hits) in [
+            (FaultDisarmState::Disarmed, 1, 3),
+            (FaultDisarmState::Ended, 2, 1_000_000),
+            (FaultDisarmState::Absent, 3, 0),
+        ] {
+            let a = DevFaultDisarmed {
+                state,
+                hits,
+                critical_keys: Vec::new(),
+            };
+            let want = map(vec![(1, DValue::Uint(code)), (2, DValue::Uint(hits))]);
+            assert_eq!(a.encode().unwrap(), want, "{state:?}");
+            assert_eq!(DevFaultDisarmed::decode(&want).unwrap(), a);
+        }
+    }
+
+    /// DENY: a `seq` of 0 or above `u32::MAX`, a missing or text `seq`, an unknown critical key; an unknown state, a
+    /// missing key, hits on an absent entry (both directions) are refused.
+    #[test]
+    fn disarm_bodies_out_of_form_are_refused() {
+        for bad in [
+            map(vec![(1, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(u64::from(u32::MAX) + 1))]),
+            map(vec![]),
+            map(vec![(1, DValue::Text("1".to_owned()))]),
+            map(vec![
+                (0, DValue::Array(vec![DValue::Uint(2)])),
+                (1, DValue::Uint(1)),
+            ]),
+        ] {
+            assert!(DevFaultDisarm::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        for bad in [
+            map(vec![(1, DValue::Uint(0)), (2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(4)), (2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(1))]),
+            map(vec![(2, DValue::Uint(0))]),
+            map(vec![(1, DValue::Uint(3)), (2, DValue::Uint(1))]),
+        ] {
+            assert!(DevFaultDisarmed::decode(&bad).is_err(), "{bad:02x?}");
+        }
+        assert!(
+            DevFaultDisarmed {
+                state: FaultDisarmState::Absent,
+                hits: 1,
+                critical_keys: Vec::new(),
+            }
+            .encode()
+            .is_err()
+        );
+    }
+}

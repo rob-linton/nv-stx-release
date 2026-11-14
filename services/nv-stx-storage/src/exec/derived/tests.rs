@@ -376,7 +376,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
     };
     let keys = KeyProviderHandle::Absent;
     assert_eq!(
-        admit_job(&service(), &source, &ext(), keys, fresh(1, suite), rid).unwrap_err(),
+        admit_job(&service(), &source, &ext(), &keys, fresh(1, suite), rid).unwrap_err(),
         PublishFailure::Refused(err::ERR_FEATURE_NOT_INSTALLED)
     );
     assert_eq!(
@@ -384,7 +384,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
             &service(),
             &source,
             &ext(),
-            keys,
+            &keys,
             fresh(2, EncryptionSummary::None),
             rid
         )
@@ -395,7 +395,7 @@ fn deny_an_encrypted_bucket_before_any_write_and_allow_a_raw_one() {
         &service(),
         &source,
         &ext(),
-        keys,
+        &keys,
         fresh(1, EncryptionSummary::None),
         rid,
     )

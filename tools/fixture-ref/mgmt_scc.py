@@ -87,6 +87,32 @@ def kms_admin_result(result):
     return f_msg(4, f_bytes(1, result))
 
 
+RID = bytes(range(0x41, 0x51))         # request_id: 0x41..0x50, an obviously fake fixed pattern
+
+
+CP023_DIGEST = bytes([0xC2] * 32)      # the forwarding provider's admitted release digest (fake fixed pattern)
+
+
+def origin_provider(code=0x0101, provider=b"cp-023", digest=CP023_DIGEST):
+    """DispatchOrigin { provider = 2 { provider_code = 1, provider = 2, release_digest = 3 } }."""
+    return f_msg(2, f_varint(1, code) + f_bytes(2, provider) + f_bytes(3, digest))
+
+
+def origin_host():
+    """DispatchOrigin { host = 1 {} }: an empty message field, written because it is set."""
+    return f_msg(1, b"")
+
+
+def product_dispatch(role=b"metadata", part=0, last=True, fragment=b"\x0a\x10" + RID, rid=RID, origin=None):
+    o = origin_provider() if origin is None else origin
+    return f_msg(5, f_bytes(1, rid) + f_bytes(2, role) + f_varint(3, part) + f_varint(4, 1 if last else 0)
+                 + f_bytes(5, fragment) + (f_msg(6, o) if o != b"-" else b""))
+
+
+def product_dispatch_result(part=0, last=True, fragment=b"\x08\xc8\x01", rid=RID):
+    return f_msg(6, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, 1 if last else 0) + f_bytes(4, fragment))
+
+
 CASES = [
     # name, op, expect, why, bytes
     ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
@@ -97,8 +123,18 @@ CASES = [
     ("kms-admin", "packet", "ok", "KmsAdmin carrying 5 opaque bytes", kms_admin(b"\x0a\x03abc")),
     ("kms-admin-empty", "packet", "ok", "KmsAdmin with an empty request (opaque; the KMS decides)", kms_admin(b"")),
     ("kms-admin-result", "packet", "ok", "KmsAdminResult carrying 4 opaque bytes", kms_admin_result(b"\x10\x01\x18\x02")),
+    ("product-dispatch", "packet", "ok",
+     "ProductDispatch metadata, part 0 (omitted), last, 18 fragment bytes, provider origin 0x0101 cp-023",
+     product_dispatch()),
+    ("product-dispatch-middle", "packet", "ok", "ProductDispatch metadata, part 2, not last, 3 fragment bytes, host origin",
+     product_dispatch(part=2, last=False, fragment=b"abc", origin=origin_host())),
+    ("product-dispatch-no-origin", "packet", "ok",
+     "ProductDispatch without an origin decodes; check_origin refuses it (the Rust test)",
+     product_dispatch(origin=b"-")),
+    ("product-dispatch-result", "packet", "ok", "ProductDispatchResult part 1, last, a status-200 fragment",
+     product_dispatch_result(part=1)),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
-    ("packet-unknown-tag", "packet", "reject", "only tag 5, unknown to v1: no body", f_msg(5, b"\x08\x01")),
+    ("packet-unknown-tag", "packet", "reject", "only tag 7, unknown to this version: no body", f_msg(7, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
      key(1, 2) + varint(5) + b"\x08\x01"),
     ("packet-wrong-wire-type", "packet", "reject", "tag 1 with the varint wire type", key(1, 0) + varint(1)),

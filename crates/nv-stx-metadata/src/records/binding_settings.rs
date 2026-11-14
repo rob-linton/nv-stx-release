@@ -19,6 +19,10 @@ use crate::error::MdCodecError;
 /// SEAM-02 §3.12 `compact_code` of `md.binding-settings`: the value header's `required_caps` names it exactly when the
 /// body carries `settings`.
 pub const BINDING_SETTINGS_CAP: u16 = 0x0004;
+/// SEAM-02 §3.12 `compact_code` of `md.lineage` (minimum version 1, semantics MD): the value header's `required_caps`
+/// names it exactly when an ObjectVersion body carries field 24 `lineage_ref` (S3.5 slice 2, [`check_lineage_caps`]).
+// SEAM-03 INV-MD-39: SEAM-02 §3.12 md.lineage 0x0005 (owner ruling 14 Nov 2026, row pending in the daily docs PR)
+pub const LINEAGE_CAP: u16 = 0x0005;
 /// The shortest settings value: `{}`.
 pub const MIN_SETTINGS_LEN: usize = 2;
 /// The longest settings value (16 KiB, inside the 64 KiB value bound).
@@ -90,6 +94,25 @@ pub fn check_caps(required_caps: &[u16], has_settings: Option<bool>) -> Result<(
         (false, None | Some(false)) | (true, Some(true)) => Ok(()),
         (true, _) => Err(bad("md.binding-settings required without settings")),
         (false, Some(true)) => Err(bad("settings without md.binding-settings")),
+    }
+}
+
+/// S3.5 slice 2 (SEAM-03 INV-MD-39): the header names [`LINEAGE_CAP`] exactly when the body is an ObjectVersion that
+/// carries field 24 `lineage_ref`. `has_lineage` is `None` for a body of another schema. Both mismatches are refused:
+/// the capability without the field, and the field without the capability (a reader that predates the field would
+/// otherwise serve a derived version as an ordinary one).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` when the capability and the field disagree.
+pub fn check_lineage_caps(
+    required_caps: &[u16],
+    has_lineage: Option<bool>,
+) -> Result<(), MdCodecError> {
+    let cap = required_caps.contains(&LINEAGE_CAP);
+    match (cap, has_lineage) {
+        (false, None | Some(false)) | (true, Some(true)) => Ok(()),
+        (true, _) => Err(bad("md.lineage required without lineage_ref")),
+        (false, Some(true)) => Err(bad("lineage_ref without md.lineage")),
     }
 }
 
@@ -486,5 +509,33 @@ mod tests {
         assert!(check_caps(&[], Some(true)).is_err());
         assert!(check_caps(&[BINDING_SETTINGS_CAP], Some(false)).is_err());
         assert!(check_caps(&[BINDING_SETTINGS_CAP], None).is_err());
+    }
+
+    /// S3.5 slice 2: `md.lineage` goes with ObjectVersion field 24 and with nothing else. Both refusals: the capability
+    /// without the field (and on another schema), and the field without the capability.
+    #[test]
+    fn s35_lineage_capability_iff_lineage_ref() {
+        assert_eq!(LINEAGE_CAP, 0x0005);
+        check_lineage_caps(&[], None).unwrap();
+        check_lineage_caps(&[], Some(false)).unwrap();
+        check_lineage_caps(&[LINEAGE_CAP], Some(true)).unwrap();
+        // a binding's own capability is not this rule's
+        check_lineage_caps(&[BINDING_SETTINGS_CAP], Some(false)).unwrap();
+        assert!(
+            check_lineage_caps(&[], Some(true)).is_err(),
+            "field without cap"
+        );
+        assert!(
+            check_lineage_caps(&[BINDING_SETTINGS_CAP], Some(true)).is_err(),
+            "field without cap"
+        );
+        assert!(
+            check_lineage_caps(&[LINEAGE_CAP], Some(false)).is_err(),
+            "cap without field"
+        );
+        assert!(
+            check_lineage_caps(&[LINEAGE_CAP], None).is_err(),
+            "cap on another schema"
+        );
     }
 }

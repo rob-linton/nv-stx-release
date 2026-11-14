@@ -1527,3 +1527,167 @@ impl core::fmt::Debug for ClusterBootstrapGrant {
             .finish_non_exhaustive()
     }
 }
+
+/// (KMS slice 2e (ii-a1); SEAM-03 owner nv-stx5's ruling of 13 November 2026) A storage instance's authority to write
+/// one namespace's next NamespaceSecurityProfile `0xC0` version for a `metadata.namespace_security_profile.update`
+/// dispatch that CP-023 forwarded over the supervisor channel. It is NOT a [`RequestContext`] and names no principal:
+/// the origin of a dispatch attests who caused it and grants nothing, so no principal's authority is made from it. The
+/// actor is [`NamespaceProfileGrant::minted_by`], the storage instance. The fields are private and the one constructor
+/// takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it from its live view only
+/// (`nv_stx_kernel::authority::mint_namespace_profile_grant`, kernel feature `namespace-profile-mint`), after storage's
+/// supervisor endpoint checked the peer, the origin and the operation.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_namespace_profile`). Its `Debug` prints the namespace only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{NamespaceProfileGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &NamespaceProfileGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::NamespaceProfileGrant;
+/// let _ = NamespaceProfileGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::NamespaceProfileGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::NamespaceProfileGrant>();
+/// fn ns(g: &nv_stx_types::context::NamespaceProfileGrant) -> nv_stx_types::NamespaceScope { g.scope() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct NamespaceProfileGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl NamespaceProfileGrant {
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            namespace_epoch,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for NamespaceProfileGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NamespaceProfileGrant")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
+/// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
+/// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,
+/// the Session `0x28` row it names, and that session's Principal `0x04` row. It is NOT a [`RequestContext`], names no
+/// principal, tenant or namespace and grants no write; its actor is [`ClusterSessionReadGrant::minted_by`], the storage
+/// instance. The kernel mints it from its live view only (`nv_stx_kernel::authority::mint_cluster_session_read_grant`,
+/// kernel feature `cluster-session-mint`), for a dispatch whose origin storage's supervisor endpoint checked (the agent
+/// role, after the HelloAck instance-token match); it lives no longer than the dispatch and is never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_cluster_session_read`). Its `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{ClusterSessionReadGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &ClusterSessionReadGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::ClusterSessionReadGrant;
+/// let _ = ClusterSessionReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::ClusterSessionReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::ClusterSessionReadGrant>();
+/// fn by(g: &nv_stx_types::context::ClusterSessionReadGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct ClusterSessionReadGrant {
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl ClusterSessionReadGrant {
+    /// The kernel's constructor; `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The storage instance that minted it: the actor of the read (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for ClusterSessionReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ClusterSessionReadGrant")
+            .finish_non_exhaustive()
+    }
+}

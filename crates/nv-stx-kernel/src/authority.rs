@@ -46,7 +46,9 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
-pub use nv_stx_types::context::{OutboxScanGrant, OutboxScanPass};
+pub use nv_stx_types::context::{
+    ClusterSessionReadGrant, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
+};
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
 // SEAM-02 INV-DM-32: the token is the seal of the kernel-only constructors
@@ -1246,7 +1248,12 @@ pub fn mint_recovery_context(
 
 /// The storage-instance checks every outbox-scan step starts with: `local` is a storage instance whose admission
 /// names it, admitted now at that admission (also the first-tenant bootstrap grant's check, P9 9b-2).
-#[cfg(any(feature = "outbox-scan-mint", feature = "bootstrap-mint"))]
+#[cfg(any(
+    feature = "outbox-scan-mint",
+    feature = "bootstrap-mint",
+    feature = "namespace-profile-mint",
+    feature = "cluster-session-mint"
+))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
     local: &LocalService,
@@ -1292,6 +1299,88 @@ pub fn mint_outbox_scan_grant(
             deadline,
         },
     ))
+}
+
+/// The longest a [`NamespaceProfileGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 3):
+/// [`mint_namespace_profile_grant`] cuts a later deadline to this.
+#[cfg(feature = "namespace-profile-mint")]
+pub const NAMESPACE_PROFILE_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// KMS slice 2e (ii-a1) (SEAM-03 owner nv-stx5's ruling of 13 November 2026; kernel feature `namespace-profile-mint`,
+/// enabled only by nv-stx-storage's CP-019 build): the [`NamespaceProfileGrant`] one forwarded
+/// `metadata.namespace_security_profile.update` dispatch writes its namespace's next `0xC0` version under
+/// (`MetadataScope::for_namespace_profile`). Its caller, storage's supervisor endpoint, mints only after the peer is
+/// the agent, the dispatch's origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's
+/// allowlist. Every value comes from the live view; the caller names only the namespace, and the deadline is the
+/// dispatch's own (never later). The grant names no principal; its actor is this storage instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view, owned by another tenant or not `Active` (the view keys by
+///   tenant and namespace and answers only an active one).
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else (nv-stx5's ruling)
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_namespace_profile_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<NamespaceProfileGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: (nv-stx5's condition 3) the grant lives no longer than the dispatch, and never more than
+    // NAMESPACE_PROFILE_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(NamespaceProfileGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`ClusterSessionReadGrant`] lives, whatever deadline its dispatch carries (nv-stx5's condition 1;
+/// nv-stx7's SEAM-14 bound of at most 5 s for the resolve): [`mint_cluster_session_read_grant`] cuts a later deadline
+/// to this.
+#[cfg(feature = "cluster-session-mint")]
+pub const CLUSTER_SESSION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// S1.18 cluster session verifier, step 3 (SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4; kernel
+/// feature `cluster-session-mint`, granted to nv-stx-storage alone): the [`ClusterSessionReadGrant`] one
+/// `internal.auz.session_resolve` dispatch reads its three administrative rows under
+/// (`MetadataScope::for_cluster_session_read`). Its caller, storage's supervisor endpoint, mints only for a dispatch
+/// from the agent role after the HelloAck instance-token match (condition 1; the kernel cannot see the origin), once per
+/// dispatch, and never caches or reuses it. The grant names no principal, tenant or namespace; its actor is this
+/// storage instance, admitted now.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, or it holds no
+///   live admission.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else (nv-stx5's ruling)
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_cluster_session_read_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<ClusterSessionReadGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: (nv-stx5's condition 1) the grant lives no longer than the dispatch, and never more than
+    // CLUSTER_SESSION_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, CLUSTER_SESSION_GRANT_MAX));
+    Ok(ClusterSessionReadGrant::mint(&SEAL, local.issuer, deadline))
 }
 
 /// S6.25 (F) (SEAM-14 ruling item 2 and condition 1): re-check `grant` against the live view before ONE page. It passes
@@ -2620,6 +2709,142 @@ mod tests {
             );
             // PRESERVE on the same fixtures
             assert!(mint_outbox_scan_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// KMS 2e (ii-a1) ALLOW: an admitted storage instance mints a namespace-profile grant for an Active namespace of
+        /// the named tenant; the epoch is the live view's, the minter this instance, and no principal is named.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_an_admitted_storage_instance_mints_a_namespace_profile_grant() {
+            let l = storage_live();
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(
+                g.namespace_epoch(),
+                l.namespaces.get(&ns(2)).unwrap().namespace_epoch
+            );
+            assert_eq!(g.minted_by(), local().issuer);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
+        }
+
+        /// KMS 2e (ii-a1) DENY (nv-stx5's conditions 1-3): a non-storage role, a storage instance not admitted now, a
+        /// stale admission, an unknown namespace, another tenant's namespace (the live view keys by both, so it answers
+        /// nothing; concealed as `ScopeMismatch`) and a spent deadline are each refused.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_a_namespace_profile_grant_is_refused_outside_its_conditions() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, scope, d| {
+                mint_namespace_profile_grant(live, local, scope, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), ns(9), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([7; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                refused(&l, &local(), other_tenant, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), ns(2), spent),
+                DomainError::StaleGeneration
+            );
+            // PRESERVE on the same fixtures
+            assert!(mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).is_ok());
+        }
+
+        /// KMS 2e (ii-a1) DENY (nv-stx5's ask (b), the 10 s cap at the mint): a dispatch deadline a minute away mints a
+        /// grant that is spent once NAMESPACE_PROFILE_GRANT_MAX has passed, so its writes are refused from then on.
+        /// ALLOW: a deadline inside the cap is the grant's own, unchanged.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn kms2e_a_namespace_profile_grant_never_outlives_the_cap() {
+            let l = storage_live();
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), far).unwrap();
+            let after = Instant::now();
+            assert!(g.deadline().expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            assert!(
+                !g.deadline()
+                    .expired(before + NAMESPACE_PROFILE_GRANT_MAX / 2)
+            );
+            assert!(!far.expired(after + NAMESPACE_PROFILE_GRANT_MAX));
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_namespace_profile_grant(&l, &local(), ns(2), near).unwrap();
+            assert_eq!(g.deadline(), near);
+        }
+
+        /// S1.18 step 3 (nv-stx5's conditions 1 and 4). DENY: an lb instance (admitted or not), a storage instance with
+        /// no live admission, one at a stale admission, and a spent deadline are each refused; a deadline a minute away
+        /// is cut to CLUSTER_SESSION_GRANT_MAX. ALLOW: an admitted storage instance mints a grant whose actor is itself
+        /// and whose deadline inside the cap is the dispatch's own.
+        #[cfg(feature = "cluster-session-mint")]
+        #[test]
+        fn s118_a_cluster_session_read_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, d| {
+                mint_cluster_session_read_grant(live, local, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), deadline()),
+                DomainError::StaleGeneration
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(refused(&l, &local(), spent), DomainError::StaleGeneration);
+            // the cap
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_cluster_session_read_grant(&l, &local(), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_cluster_session_read_grant(&l, &local(), near).unwrap();
+            assert_eq!(g.deadline(), near);
+            assert_eq!(g.minted_by(), local().issuer);
         }
 
         /// S6.25 (F) DENY (e): a grant is refused at revalidation once the namespace epoch or the policy generation

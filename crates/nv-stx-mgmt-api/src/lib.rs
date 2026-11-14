@@ -22,6 +22,8 @@ pub mod console;
 pub mod dev;
 /// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
 pub mod discovery;
+/// The `nv-stx.mgmt-handler.v1` dispatch bodies (SEAM-17 §3.2.1): `DispatchRequest` and `DispatchResponse`.
+pub mod dispatch;
 /// The node's administrative event stream (SEAM-17 §3.12 Evidence row): `GET /v1/events`, `text/event-stream`.
 pub mod events;
 pub mod footprint;

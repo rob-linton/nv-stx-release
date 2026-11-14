@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
+/// start's admission step.
+#[cfg(feature = "provider-cp-018")]
+pub(crate) fn config_with_cp018(tag: &str, release: Option<&str>) -> StorageConfig {
+    let mut v = values(tag);
+    if let Some(r) = release {
+        v["authz"] = json!({ "cp018_provider": r });
+    }
+    parse_t(&file(v, ROLE)).expect("a valid configuration")
+}
+
 fn refused(v: Value) -> StorageConfigError {
     parse_t(&file(v, ROLE)).expect_err("refused")
 }
@@ -927,6 +938,46 @@ fn s627_bed_stripe_is_refused_outside_a_bed_config_source_build() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// E5b tail run, DENY half (XO ruling 3, 12 November 2026): a build without `bed-config-source` (default, `generic`)
+/// refuses `[metadata] bench_publication_hold_file` as an unknown key (exit 78), so a product config can never hold a
+/// publication. PRESERVE: the same values without the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn e5b_bench_publication_hold_file_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-hold-ok"), ROLE)).is_ok());
+}
+
+/// E5b tail run, ALLOW half: a `bed-config-source` build takes an absolute hold file path; absent is `None` (nothing
+/// held); a relative path is refused, never read as absent.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5b_the_bed_build_takes_an_absolute_bench_publication_hold_file() {
+    let mut v = values("hold");
+    v["metadata"]["bench_publication_hold_file"] = json!("/run/nvstx-bed/publication-hold");
+    assert_eq!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        Some(PathBuf::from("/run/nvstx-bed/publication-hold"))
+    );
+    assert_eq!(
+        parse_t(&file(values("hold-absent"), ROLE))
+            .expect("valid")
+            .bench_publication_hold_file,
+        None
+    );
+    let mut v = values("hold-relative");
+    v["metadata"]["bench_publication_hold_file"] = json!("run/publication-hold");
+    let e = parse_t(&file(v, ROLE)).expect_err("a relative path");
+    assert!(
+        e.to_string().contains(BENCH_PUBLICATION_HOLD_FILE_KEY),
+        "{e}"
+    );
+}
+
 /// S6.27 drive write variant, bed build: `record` and `batch` load, absent is `batch` (the product default), and any
 /// other word is refused rather than read as the default.
 #[cfg(feature = "bed-config-source")]
@@ -1195,6 +1246,42 @@ fn s627_put_zero_copy_defaults_on_for_x86_64_only() {
     }
 }
 
+/// S6.27 (operator decision q116, 13 November 2026, "idle malloc_trim"; ruling q118): `idle_trim_after_s` is 60 (on)
+/// when absent, so a start without it trims once after each 60 s idle period. ALLOW: 0 (off), 1, 30 and the bound 3600
+/// load as given. DENY: 3601, a negative number, 2^32, a string and a boolean refuse the start (exit 78), never clamped
+/// or read as the default.
+#[cfg(feature = "data-path")]
+#[test]
+fn s627_idle_trim_after_s_is_on_at_60_s_by_default_and_bounded() {
+    let d = parse_t(&file(values("itrim-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        (d.idle_trim_after_s, DEFAULT_IDLE_TRIM_AFTER_S),
+        (60, 60),
+        "the idle trim must default on at 60 s (q118)"
+    );
+    for ok in [0u32, 1, 30, MAX_IDLE_TRIM_AFTER_S] {
+        let mut v = values("itrim-set");
+        v[IDLE_TRIM_AFTER_S_KEY] = json!(ok);
+        let c = parse_t(&file(v, ROLE)).expect("idle_trim_after_s loads");
+        assert_eq!(c.idle_trim_after_s, ok);
+    }
+    let mut v = values("itrim-over");
+    v[IDLE_TRIM_AFTER_S_KEY] = json!(MAX_IDLE_TRIM_AFTER_S + 1);
+    assert!(
+        matches!(
+            refused(v),
+            StorageConfigError::Field { key, .. } if key == IDLE_TRIM_AFTER_S_KEY
+        ),
+        "3601 must be refused with the key's name"
+    );
+    // (a fraction never reaches the parse: the effective config's canonical JSON has integers only)
+    for bad in [json!(-1), json!(1u64 << 32), json!("30"), json!(true)] {
+        let mut v = values("itrim-bad");
+        v[IDLE_TRIM_AFTER_S_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.29 (XO-approved design): the three data I/O keys. Absent: `buffered` reads, write advice on, 1 MiB (CP-014's
 /// default since Rob's correction of 13 November 2026: "bypass page cache" meant PUTs, not GETs). ALLOW: every
 /// read-mode word, both booleans (an explicit `false` turns the default off) and both threshold bounds load as given.
@@ -1315,6 +1402,81 @@ fn s627c_data_write_direct_is_on_by_default() {
     }
 }
 
+/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
+/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
+/// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
+    use nv_stx_object_io::pipeline::engine::EngineLimits;
+    let d = parse_t(&file(values("sg-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        d.direct_min_object_bytes,
+        EngineLimits::DEFAULT.direct_min_object_bytes
+    );
+    let measured: u64 = if cfg!(target_arch = "x86_64") {
+        134_217_728
+    } else {
+        0
+    };
+    assert_eq!(
+        d.direct_min_object_bytes, measured,
+        "absent reads back the measured per-arch default"
+    );
+    for n in [0u64, 4 << 20, 64 << 20, 1 << 30, 5 << 30] {
+        let mut v = values("sg-set");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("the size gate loads");
+        assert_eq!(c.direct_min_object_bytes, n);
+        assert_eq!(
+            (c.data_io.write_direct, c.data_io.direct_min_bytes),
+            (d.data_io.write_direct, d.data_io.direct_min_bytes),
+            "the per-record keys keep their values"
+        );
+    }
+    for bad in [1u64, (4 << 20) - 1, (5 << 30) + 1, u64::MAX] {
+        let mut v = values("sg-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_object_bytes`: 0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)"
+        );
+    }
+    for bad in [json!(-1), json!("64MiB"), json!(true)] {
+        let mut v = values("sg-type-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
+/// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
+/// typed value refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn s628_data_zero_ahead_off_is_off_by_default() {
+    let d = parse_t(&file(values("za-default"), ROLE)).expect("the default config starts");
+    assert!(d.data_io.zero_ahead, "zero-ahead must stay on by default");
+    for off in [true, false] {
+        let mut v = values("za-set");
+        v["data_zero_ahead_off"] = json!(off);
+        let c = parse_t(&file(v, ROLE)).expect("data_zero_ahead_off loads");
+        assert_eq!(c.data_io.zero_ahead, !off);
+        assert_eq!(
+            c.data_io.write_direct, d.data_io.write_direct,
+            "write_direct keeps its default"
+        );
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let mut v = values("za-bad");
+        v["data_zero_ahead_off"] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
@@ -1430,9 +1592,59 @@ fn s42_the_bed_build_takes_the_cp018_provider_release() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
-/// 78). PRESERVE: the same values without it load.
-#[cfg(not(feature = "bed-config-source"))]
+/// S1.17 (WP-D0-17), ALLOW and PRESERVE: a product build with CP-018 linked (`default`, `generic`: no
+/// `bed-config-source`) takes `authz.cp018_provider` with the bed's key, parser and meaning; the oracle is the bed test's
+/// above. Absent admits no provider (`None`). DENY: the same malformed values and an unknown key in the table are
+/// refused at load (exit 78), never read as "no provider".
+#[cfg(all(feature = "provider-cp-018", not(feature = "bed-config-source")))]
+#[test]
+fn s117_a_product_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("p-cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("p-cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("p-cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("p-cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without CP-018 linked (S1.17: before it, every build without `bed-config-source`)
+/// has nothing to admit and refuses `[authz]` as an unknown key (exit 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "provider-cp-018"))]
 #[test]
 fn s42_authz_is_refused_outside_a_bed_config_source_build() {
     let mut v = values("no-authz");
@@ -1995,6 +2207,28 @@ fn multi_record_one_sync_key_is_on_when_absent_and_off_only_when_false() {
     }
 }
 
+/// q79 C10 (design note 2): `object_meta_one_sync_chained` is ON when absent and off only for an explicit `false`.
+#[cfg(feature = "data-path")]
+#[test]
+fn c10_chained_one_sync_key_is_on_when_absent() {
+    let absent = parse_t(&file(values("chained-absent"), ROLE)).expect("valid");
+    assert!(absent.object_meta_one_sync_chained, "on by default");
+    assert!(
+        absent.object_meta_one_sync_multi_record,
+        "multi-record unchanged"
+    );
+    for (tag, v) in [("chained-on", true), ("chained-off", false)] {
+        let mut x = values(tag);
+        x[OBJECT_META_ONE_SYNC_CHAINED_KEY] = json!(v);
+        assert_eq!(
+            parse_t(&file(x, ROLE))
+                .expect("valid")
+                .object_meta_one_sync_chained,
+            v
+        );
+    }
+}
+
 /// S4.12 slice 1: `ec_layout` is OFF when absent. ALLOW: "4+2" with six pool roots and `drive_writers = true` loads as
 /// k 4, m 2. DENY (exit 78, never clamped): a malformed value, k or m of 0, k + m over 16, `drive_writers` off, fewer
 /// pool roots than k + m.
@@ -2033,4 +2267,210 @@ fn s412_ec_layout_is_off_by_default_and_checked_against_the_pools() {
             other => panic!("case {i}: {other:?}"),
         }
     }
+}
+
+/// S5.6-3a slice 1a, ALLOW: `[net]` with the declared compat profile gives the TCP `storage.rpc` listener (the
+/// registry port unless overridden); a config without `[net]` has none, as before (PRESERVE).
+#[test]
+fn net_with_the_declared_profile_gives_the_storage_rpc_listener() {
+    let none = parse_t(&file(values("tcp-none"), ROLE)).expect("valid");
+    assert_eq!(none.rpc_tcp, None);
+    assert!(!none.compat_profile);
+    let mut v = values("tcp-ok");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    let c = parse_t(&file(v.clone(), ROLE)).expect("valid");
+    let t = c.rpc_tcp.expect("the listener");
+    assert_eq!(t.interface.as_str(), "eth1");
+    assert_eq!(
+        t.address,
+        "10.0.0.5".parse::<std::net::IpAddr>().expect("ip")
+    );
+    assert_eq!(t.port, None);
+    assert!(c.compat_profile);
+    v["net"]["listeners"] = json!({ "storage_rpc": { "port": 17450 } });
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(c.rpc_tcp.expect("listener").port, Some(17450));
+}
+
+/// S5.6-3a slice 1a, DENY (XO ruling Q1, SEAM-08 `transport.fallback_profile`): `[net]` without the declared profile,
+/// another profile name, port 0, port 7451 (`storage.xfer.compat`), a host name or wildcard text for the address, and
+/// an unknown key are each refused (exit 78).
+#[test]
+fn net_is_refused_without_the_profile_or_with_a_bad_address_or_port() {
+    let net = json!({ "control": { "interface": "eth1", "address": "10.0.0.5" } });
+    let cases: Vec<(Value, Option<Value>, &str)> = vec![
+        (net.clone(), None, FALLBACK_PROFILE_KEY),
+        (
+            net.clone(),
+            Some(json!({ "fallback_profile": "generic" })),
+            FALLBACK_PROFILE_KEY,
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 0 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "10.0.0.5" },
+                    "listeners": { "storage_rpc": { "port": 7451 } } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.listeners.storage_rpc.port",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "storage-1.example" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+        (
+            json!({ "control": { "interface": "eth1", "address": "*" } }),
+            Some(json!({ "fallback_profile": "compat-only" })),
+            "net.control.address",
+        ),
+    ];
+    for (i, (n, t, want)) in cases.into_iter().enumerate() {
+        let mut v = values(&format!("tcp-deny-{i}"));
+        v["net"] = n;
+        if let Some(t) = t {
+            v["transport"] = t;
+        }
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, want, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    let mut v = values("tcp-deny-unknown");
+    v["net"] = json!({ "control": { "interface": "eth1", "address": "10.0.0.5", "pin": "x" } });
+    v["transport"] = json!({ "fallback_profile": "compat-only" });
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}
+
+/// A §3.12 identity URI with `role` for the `[kms]` tests.
+#[cfg(feature = "data-path")]
+fn kms_uri(role: &str) -> String {
+    format!(
+        "nvstx://dev-bed/{}/node/{}/role/{role}",
+        nv_stx_types::id::ClusterId::from_bytes([0x11; 16])
+            .expect("cluster")
+            .to_text(),
+        nv_stx_types::id::NodeId::from_bytes([0x22; 16])
+            .expect("node")
+            .to_text()
+    )
+}
+
+/// A complete `[kms]` table.
+#[cfg(feature = "data-path")]
+fn kms_table() -> Value {
+    json!({
+        "socket": "/run/nv-stx/kms/local.sock",
+        "pinned_root": "/etc/nvstx-bed/kms-root.pem",
+        "expected_kms_uri": kms_uri("kms"),
+        "io_timeout_ms": 5000,
+        "call_deadline_ms": 2000
+    })
+}
+
+/// WP-M0-20 task 4c, `[kms]` (keys: SEAM-15 §3.9). ALLOW: absent is `None` (the provider stays `Absent`, as before);
+/// all five keys load as written. DENY (exit 78): every partial table (each key left out in turn, and an empty
+/// table), a relative or `..` path, a URI outside the §3.12 grammar or naming another role or a qualifier, a timeout or
+/// deadline of 0 or over 60000, and an unknown key.
+#[cfg(feature = "data-path")]
+#[test]
+fn kms_table_is_all_or_none_and_refuses_malformed_values() {
+    let none = parse_t(&file(values("kms-none"), ROLE)).expect("no [kms] starts");
+    assert_eq!(none.kms, None);
+    let mut v = values("kms-ok");
+    v[KMS_KEY] = kms_table();
+    let c = parse_t(&file(v, ROLE)).expect("a complete [kms] loads");
+    assert_eq!(
+        c.kms,
+        Some(KmsConfig {
+            socket: PathBuf::from("/run/nv-stx/kms/local.sock"),
+            pinned_root: PathBuf::from("/etc/nvstx-bed/kms-root.pem"),
+            expected_kms_uri: kms_uri("kms"),
+            io_timeout: std::time::Duration::from_millis(5000),
+            call_deadline_ms: 2000,
+        })
+    );
+    // partial: each key left out in turn, then the empty table
+    let keys = [
+        "socket",
+        "pinned_root",
+        "expected_kms_uri",
+        "io_timeout_ms",
+        "call_deadline_ms",
+    ];
+    let mut partial: Vec<Value> = keys
+        .iter()
+        .map(|k| {
+            let mut t = kms_table();
+            t.as_object_mut().expect("table").remove(*k);
+            t
+        })
+        .collect();
+    partial.push(json!({}));
+    for (i, t) in partial.into_iter().enumerate() {
+        let mut v = values(&format!("kms-partial-{i}"));
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, rule } => {
+                assert_eq!(key, KMS_KEY, "partial case {i}");
+                assert!(rule.contains("set together"), "partial case {i}: {rule}");
+            }
+            other => panic!("partial case {i}: {other:?}"),
+        }
+    }
+    // malformed values, each refused under its own key
+    for (i, (k, value, refused_key)) in [
+        ("socket", json!("run/kms/local.sock"), "kms.socket"),
+        ("socket", json!("/run/nv-stx/../kms.sock"), "kms.socket"),
+        ("pinned_root", json!("kms-root.pem"), "kms.pinned_root"),
+        (
+            "pinned_root",
+            json!("/etc/./kms-root.pem"),
+            "kms.pinned_root",
+        ),
+        (
+            "expected_kms_uri",
+            json!("https://kms.local"),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(kms_uri("storage")),
+            "kms.expected_kms_uri",
+        ),
+        (
+            "expected_kms_uri",
+            json!(format!("{}/q/x1", kms_uri("kms"))),
+            "kms.expected_kms_uri",
+        ),
+        ("io_timeout_ms", json!(0), "kms.io_timeout_ms"),
+        ("io_timeout_ms", json!(60_001), "kms.io_timeout_ms"),
+        ("call_deadline_ms", json!(0), "kms.call_deadline_ms"),
+        ("call_deadline_ms", json!(60_001), "kms.call_deadline_ms"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut v = values(&format!("kms-bad-{i}"));
+        let mut t = kms_table();
+        t[k] = value;
+        v[KMS_KEY] = t;
+        match refused(v) {
+            StorageConfigError::Field { key, .. } => assert_eq!(key, refused_key, "case {i}"),
+            other => panic!("case {i}: {other:?}"),
+        }
+    }
+    // an unknown key in the table: the values shape is refused (SEAM-19 INV-DEP-41)
+    let mut v = values("kms-unknown");
+    let mut t = kms_table();
+    t["client_key"] = json!("/etc/nvstx-bed/storage.key");
+    v[KMS_KEY] = t;
+    assert!(
+        matches!(refused(v), StorageConfigError::Effective(_)),
+        "an unknown [kms] key is refused"
+    );
 }

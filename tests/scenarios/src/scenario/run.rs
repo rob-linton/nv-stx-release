@@ -18,9 +18,21 @@
 //!     assertion;
 //! - every step as expected: `Pass`.
 //!
-//! Each run step is one positive assertion `step-<n>-<op>`. An `Unsupported` or unreachable step records no assertion,
-//! because the testkit rules forbid a failed assertion on those outcomes; the per-step detail of every step, run or
-//! not, is in the raw result `steps.json.raw` the record lists.
+//! Each run step is one positive assertion `step-<n>-<op>` (or its `id`). An `Unsupported` or unreachable step records
+//! no assertion, because the testkit rules forbid a failed assertion on those outcomes; the per-step detail of every
+//! step, run or not, is in the raw result `steps.json.raw` the record lists.
+//!
+//! A step with `negative` is one negative assertion (SEAM-01 INV-WS-25, -26): its pairing, the paired step's assertion
+//! ID, `expected_guard` = its `guard` and `observed_guard` = the answer's S3 error `<Code>` (else its
+//! `x-nv-stx-error-code`). Any 2xx answer is [`OBSERVED_ACCEPTED`]: the forbidden request succeeded, a failed assertion
+//! and `ProductFailure`, never NO DATA (an empty-bodied 2xx, a DELETE's 204, is a success of the forbidden request too).
+//! The expected status with the expected guard passes; the expected guard with another status fails
+//! (`ProductFailure`); another code, none, or no answer leaves the guard unproven, which the testkit rules make
+//! `NoData` ([`StepResult::GuardUnproven`]).
+//!
+//! Actors (`[[actor]]`, [`run_actors`]): each actor is bound to its own endpoint and credentials. A step is sent to its
+//! `via` actor's endpoint (address, SNI/Host, bucket) signed with its own actor's credentials; the probes run once per
+//! distinct endpoint (address and name); cleanup sends each left key's `DELETE` the way its `put` went.
 //!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
@@ -31,12 +43,15 @@
 //! for it; the record pins that file in `raw_results`). Cleanup is recorded, never judged: it adds no assertion and
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
-use super::{BodyExpect, Op, Probe, Scenario, object_index};
+use super::{
+    BodyExpect, NegativeFalsification, NegativePairing, Op, Probe, Scenario, object_index_for,
+};
 use crate::s3load::{data as gen_data, driver::amz_date, http1};
 use crate::sigv4::{Credentials, Payload, Request, SigningParams, UriMode, sign};
 use nv_stx_testkit::evidence::{
-    AssertionRecord, BlobRef, FixtureRef, HealthProbe, Level, NodeRef, Outcome, Polarity,
-    ProbeRecord, ProbeResult, Purpose, RUN_RECORD, RunRecord, Timestamps,
+    AssertionRecord, BlobRef, Falsification, FixtureRef, HealthProbe, Level, NodeRef,
+    OBSERVED_ACCEPTED, Outcome, Pairing, Polarity, ProbeRecord, ProbeResult, Purpose, RUN_RECORD,
+    RunRecord, Timestamps,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -73,6 +88,39 @@ pub struct Endpoint {
     pub creds: Credentials,
 }
 
+/// A declared `[[actor]]` bound to its endpoint and credentials (`--actor`).
+#[derive(Clone)]
+pub struct ActorEndpoint {
+    pub name: String,
+    pub endpoint: Endpoint,
+}
+
+/// Refuses actor bindings that are not exactly the scenario's declared actors, each once.
+pub fn check_actors<'a>(
+    sc: &Scenario,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut bound = std::collections::BTreeSet::new();
+    for n in names {
+        if !bound.insert(n) {
+            return Err(format!("actor `{n}` is bound twice"));
+        }
+    }
+    let declared: std::collections::BTreeSet<&str> =
+        sc.actors.iter().map(|a| a.name.as_str()).collect();
+    if declared.is_empty() {
+        return Err(
+            "the scenario declares no [[actor]]: run it with the single-endpoint flags".to_owned(),
+        );
+    }
+    if bound != declared {
+        return Err(format!(
+            "the bound actors {bound:?} are not the scenario's declared actors {declared:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// What the record says about where the run happened, which the driver cannot observe itself.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -99,6 +147,9 @@ pub enum StepResult {
     NotReached,
     /// The exchange broke after the TLS session was up.
     Broken,
+    /// A negative step was refused, but not by its expected guard (another error code, or none): the guard is
+    /// unproven, so the run is `NoData` (SEAM-01 INV-WS-25).
+    GuardUnproven,
     /// Not run: a probe or an earlier step stopped the run.
     NotRun,
 }
@@ -116,12 +167,28 @@ pub struct StepReport {
     pub observed_body_bytes: Option<u64>,
     pub result: StepResult,
     pub detail: Option<String>,
+    /// The step's actor and, when another, the actor whose endpoint carried it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The step's assertion ID when the scenario names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// A negative step's guard, and the guard its answer showed ([`OBSERVED_ACCEPTED`] for a 2xx).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_guard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_guard: Option<String>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanupReport {
     pub key: String,
+    /// The actor whose `put` left the key, when `[[actor]]` is declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
     /// The `DELETE` answered 2xx.
     pub deleted: bool,
     /// The key's `put` had an ambiguous outcome (5xx, a broken exchange or a timeout): it is recorded as left,
@@ -202,19 +269,30 @@ impl HealthProbe for S3EndpointReachable<'_> {
     }
 }
 
-async fn probes(sc: &Scenario, ep: &Endpoint, timeout: Duration) -> Vec<ProbeRecord> {
+/// Runs every probe against each endpoint in `eps`: (actor name, endpoint), the name `None` for the implicit actor.
+/// An actor's probe is recorded as `<probe>:<actor>`.
+async fn probes(
+    sc: &Scenario,
+    eps: &[(Option<&str>, &Endpoint)],
+    timeout: Duration,
+) -> Vec<ProbeRecord> {
     let mut out = Vec::new();
-    for p in &sc.health.probes {
-        let probe = match p {
-            Probe::S3EndpointReachable => S3EndpointReachable {
-                endpoint: ep,
-                timeout,
-            },
-        };
-        out.push(ProbeRecord {
-            name: probe.name().to_owned(),
-            result: probe.probe().await,
-        });
+    for (actor, ep) in eps {
+        for p in &sc.health.probes {
+            let probe = match p {
+                Probe::S3EndpointReachable => S3EndpointReachable {
+                    endpoint: ep,
+                    timeout,
+                },
+            };
+            out.push(ProbeRecord {
+                name: match actor {
+                    None => probe.name().to_owned(),
+                    Some(a) => format!("{}:{a}", probe.name()),
+                },
+                result: probe.probe().await,
+            });
+        }
     }
     out
 }
@@ -276,6 +354,8 @@ struct Answer {
     body_sha256: [u8; 32],
     /// The answer is an S3 `NotImplemented` error document.
     not_implemented: bool,
+    /// A non-2xx answer's S3 error `<Code>`, else its `x-nv-stx-error-code` header.
+    code: Option<String>,
 }
 
 /// Why a step got no answer.
@@ -284,10 +364,10 @@ enum Fault {
     Broken(String),
 }
 
-/// One step's exchange on a fresh connection.
+/// One step's exchange on a fresh connection. `body` is the PUT body's (seed, [`object_index_for`]).
 async fn exchange(
     ep: &Endpoint,
-    seed: u64,
+    body: (u64, u64),
     op: Op,
     key: &str,
     size: Option<u64>,
@@ -303,7 +383,7 @@ async fn exchange(
             )));
         }
     };
-    tokio::time::timeout(timeout, talk(&mut c, ep, seed, op, key, size, want_len))
+    tokio::time::timeout(timeout, talk(&mut c, ep, body, op, key, size, want_len))
         .await
         .map_err(|_| Fault::Broken(format!("no complete answer within {timeout:?}")))?
         .map_err(Fault::Broken)
@@ -312,7 +392,7 @@ async fn exchange(
 async fn talk(
     c: &mut Conn,
     ep: &Endpoint,
-    seed: u64,
+    (seed, i): (u64, u64),
     op: Op,
     key: &str,
     size: Option<u64>,
@@ -335,7 +415,6 @@ async fn talk(
     let (first, headers) = request_head(ep, method, obj, &query, body_len)?;
     http1::write_head(c, &first, &headers).await.map_err(e)?;
     if let Some(n) = body_len {
-        let i = object_index(key);
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(n).unwrap_or(BLOCK))];
         let mut off = 0u64;
         while off < n {
@@ -367,11 +446,22 @@ async fn talk(
     body_sha256.copy_from_slice(ctx.finish().as_ref());
     let not_implemented =
         r.status >= 300 && String::from_utf8_lossy(&kept).contains("<Code>NotImplemented</Code>");
+    let code = if (200..300).contains(&r.status) {
+        None
+    } else {
+        let text = String::from_utf8_lossy(&kept);
+        text.split_once("<Code>")
+            .and_then(|(_, rest)| rest.split_once("</Code>"))
+            .map(|(c, _)| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .or_else(|| http1::header(&r.headers, "x-nv-stx-error-code").map(str::to_owned))
+    };
     Ok(Answer {
         status: r.status,
         body_bytes,
         body_sha256,
         not_implemented,
+        code,
     })
 }
 
@@ -408,6 +498,57 @@ fn judge(
     }
 }
 
+/// Judges a negative step's answer: (result, detail, observed guard). See the module docs.
+fn judge_negative(
+    expected_status: u16,
+    guard: &str,
+    a: &Answer,
+) -> (StepResult, Option<String>, Option<String>) {
+    if (200..300).contains(&a.status) {
+        return (
+            StepResult::Mismatch,
+            Some(format!(
+                "answered {} with {} body bytes: the forbidden request was accepted, expected {expected_status} \
+                 {guard}",
+                a.status, a.body_bytes
+            )),
+            Some(OBSERVED_ACCEPTED.to_owned()),
+        );
+    }
+    if a.status != expected_status && (a.status == 501 || a.not_implemented) {
+        return (
+            StepResult::Unsupported,
+            Some(format!(
+                "answered {} NotImplemented, expected {expected_status}",
+                a.status
+            )),
+            a.code.clone(),
+        );
+    }
+    match a.code.as_deref() {
+        Some(c) if c == guard && a.status == expected_status => {
+            (StepResult::AsExpected, None, a.code.clone())
+        }
+        Some(c) if c == guard => (
+            StepResult::Mismatch,
+            Some(format!(
+                "status {} {c}, expected {expected_status}",
+                a.status
+            )),
+            a.code.clone(),
+        ),
+        other => (
+            StepResult::GuardUnproven,
+            Some(format!(
+                "status {} refused by {}, not by the expected guard {guard}",
+                a.status,
+                other.unwrap_or("no error code")
+            )),
+            a.code.clone(),
+        ),
+    }
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` for `t`, from [`amz_date`]'s `YYYYMMDDTHHMMSSZ`.
 fn utc(t: SystemTime) -> String {
     let d = amz_date(t);
@@ -422,12 +563,51 @@ fn utc(t: SystemTime) -> String {
     )
 }
 
-/// Runs `sc` against `ep` and builds its record. Never fails: every problem is a recorded outcome.
+/// Runs `sc`, a scenario without `[[actor]]`, against `ep` and builds its record. Never fails: every problem is a
+/// recorded outcome. A scenario with `[[actor]]` runs through [`run_actors`] (the CLI refuses the mix).
 pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
+    run_bound(sc, &[(None, ep.clone())], opts).await
+}
+
+/// Runs `sc` with each declared `[[actor]]` bound to its endpoint and credentials. Refuses, before any request,
+/// bindings that are not exactly the scenario's actors ([`check_actors`]); otherwise never fails, like [`run`].
+pub async fn run_actors(
+    sc: &Scenario,
+    actors: &[ActorEndpoint],
+    opts: &Options,
+) -> Result<RunOutput, String> {
+    check_actors(sc, actors.iter().map(|a| a.name.as_str()))?;
+    let bound: Vec<(Option<&str>, Endpoint)> = actors
+        .iter()
+        .map(|a| (Some(a.name.as_str()), a.endpoint.clone()))
+        .collect();
+    Ok(run_bound(sc, &bound, opts).await)
+}
+
+/// The run over `bound`: (actor name, endpoint), one `(None, ep)` entry for the implicit actor.
+async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Options) -> RunOutput {
+    // a step's actor's binding; the implicit actor (no name) has the only one
+    let idx = |name: Option<&str>| bound.iter().position(|(n, _)| *n == name).unwrap_or(0);
+    let name = |i: usize| bound[i].0.map(str::to_owned);
+    // a request of actor `a` carried by actor `v`'s endpoint: v's address, name, TLS and bucket, a's credentials
+    let endpoint = |a: usize, v: usize| Endpoint {
+        creds: bound[a].1.creds.clone(),
+        ..bound[v].1.clone()
+    };
+    // the probes run once per distinct endpoint (address and name)
+    let mut probed: Vec<(Option<&str>, &Endpoint)> = Vec::new();
+    for (n, ep) in bound {
+        if !probed
+            .iter()
+            .any(|(_, p)| p.addr == ep.addr && p.host == ep.host)
+        {
+            probed.push((*n, ep));
+        }
+    }
     #[allow(clippy::disallowed_methods)]
     // the driver clock of the record (per SEAM-01 §3.20 `driver_clock`)
     let started = SystemTime::now();
-    let health_pre = probes(sc, ep, opts.step_timeout).await;
+    let health_pre = probes(sc, &probed, opts.step_timeout).await;
     let pre_ok = health_pre
         .iter()
         .all(|p| matches!(p.result, ProbeResult::Healthy {}));
@@ -445,24 +625,33 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
             observed_body_bytes: None,
             result: StepResult::NotRun,
             detail: None,
+            actor: s.actor.clone(),
+            via: s.via.clone().filter(|v| Some(v) != s.actor.as_ref()),
+            id: s.id.clone(),
+            expected_guard: s.negative.as_ref().map(|n| n.guard.clone()),
+            observed_guard: None,
         })
         .collect();
-    // keys a 2xx `put` created and no 2xx `delete` has removed, in first-`put` order: cleanup deletes these
-    let mut live: Vec<String> = Vec::new();
-    // keys a sent `put` with an ambiguous outcome may have created: recorded as left, unverified, never deleted
-    let mut unverified: Vec<String> = Vec::new();
+    // (actor, endpoint actor, key) a 2xx `put` created and no 2xx `delete` through the same endpoint has removed, in
+    // first-`put` order: cleanup deletes these
+    let mut live: Vec<(usize, usize, String)> = Vec::new();
+    // what a sent `put` with an ambiguous outcome may have created: recorded as left, unverified, never deleted
+    let mut unverified: Vec<(usize, usize, String)> = Vec::new();
     if pre_ok {
         for (i, s) in sc.steps.iter().enumerate() {
+            let (ai, vi) = (idx(s.actor.as_deref()), idx(s.endpoint_actor()));
+            let ep = endpoint(ai, vi);
+            let oi = object_index_for(s.actor.as_deref(), &s.key);
             let want_body = match s.expected_body() {
                 Some(BodyExpect::SameAsPut) => sc
                     .put_size_before(i, &s.key)
-                    .map(|n| (n, gen_data::sha256(sc.seed, object_index(&s.key), n))),
+                    .map(|n| (n, gen_data::sha256(sc.seed, oi, n))),
                 None => None,
             };
             let r = &mut steps[i];
             match exchange(
-                ep,
-                sc.seed,
+                &ep,
+                (sc.seed, oi),
                 s.op,
                 &s.key,
                 s.size,
@@ -472,7 +661,15 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
             .await
             {
                 Ok(a) => {
-                    let (result, detail) = judge(r.expected_status, want_body, &a);
+                    let (result, detail) = match &s.negative {
+                        None => judge(r.expected_status, want_body, &a),
+                        Some(neg) => {
+                            let (result, detail, observed) =
+                                judge_negative(r.expected_status, &neg.guard, &a);
+                            r.observed_guard = observed;
+                            (result, detail)
+                        }
+                    };
                     r.observed_status = Some(a.status);
                     r.observed_body_bytes = Some(a.body_bytes);
                     r.result = result;
@@ -487,12 +684,14 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
                     r.detail = Some(d);
                 }
             }
+            // a key's object lives in the namespace of the endpoint that carried its `put`
+            let here = |(_, v, k): &(usize, usize, String)| *v == vi && *k == s.key;
             match (s.op, r.observed_status) {
                 // a 2xx `put` wrote the object: this run owns it, so cleanup may delete it
                 (Op::Put, Some(st)) if (200..300).contains(&st) => {
-                    unverified.retain(|k| k != &s.key);
-                    if !live.contains(&s.key) {
-                        live.push(s.key.clone());
+                    unverified.retain(|e| !here(e));
+                    if !live.iter().any(here) {
+                        live.push((ai, vi, s.key.clone()));
                     }
                 }
                 // a definite 4xx wrote nothing: an object already at that key is not this run's (XO-raised HIGH)
@@ -500,13 +699,13 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
                 // sent, with an ambiguous outcome (5xx, another status, a broken exchange or a timeout): the object
                 // may or may not exist, and if it does it may not be this run's, so it is recorded, never deleted
                 (Op::Put, _) if r.result != StepResult::NotReached => {
-                    if !live.contains(&s.key) && !unverified.contains(&s.key) {
-                        unverified.push(s.key.clone());
+                    if !live.iter().any(here) && !unverified.iter().any(here) {
+                        unverified.push((ai, vi, s.key.clone()));
                     }
                 }
                 (Op::Delete, Some(st)) if (200..300).contains(&st) => {
-                    live.retain(|k| k != &s.key);
-                    unverified.retain(|k| k != &s.key);
+                    live.retain(|e| !here(e));
+                    unverified.retain(|e| !here(e));
                 }
                 _ => {}
             }
@@ -517,9 +716,10 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
     }
     // best effort and bounded, recorded and never judged: see the module docs
     let mut cleanup = Vec::with_capacity(live.len() + unverified.len());
-    for key in unverified {
+    for (ai, _, key) in unverified {
         cleanup.push(CleanupReport {
             key,
+            actor: name(ai),
             deleted: false,
             unverified: true,
             status: None,
@@ -529,34 +729,48 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
             ),
         });
     }
-    for key in live {
-        let report =
-            match exchange(ep, sc.seed, Op::Delete, &key, None, None, opts.step_timeout).await {
-                Ok(a) if (200..300).contains(&a.status) => CleanupReport {
-                    key,
-                    deleted: true,
-                    unverified: false,
-                    status: Some(a.status),
-                    detail: None,
-                },
-                Ok(a) => CleanupReport {
-                    key,
-                    deleted: false,
-                    unverified: false,
-                    status: Some(a.status),
-                    detail: Some(format!("DELETE answered {}", a.status)),
-                },
-                Err(Fault::NotReached(d) | Fault::Broken(d)) => CleanupReport {
-                    key,
-                    deleted: false,
-                    unverified: false,
-                    status: None,
-                    detail: Some(d),
-                },
-            };
+    for (ai, vi, key) in live {
+        let actor = name(ai);
+        let ep = endpoint(ai, vi);
+        let report = match exchange(
+            &ep,
+            (sc.seed, 0),
+            Op::Delete,
+            &key,
+            None,
+            None,
+            opts.step_timeout,
+        )
+        .await
+        {
+            Ok(a) if (200..300).contains(&a.status) => CleanupReport {
+                key,
+                actor,
+                deleted: true,
+                unverified: false,
+                status: Some(a.status),
+                detail: None,
+            },
+            Ok(a) => CleanupReport {
+                key,
+                actor,
+                deleted: false,
+                unverified: false,
+                status: Some(a.status),
+                detail: Some(format!("DELETE answered {}", a.status)),
+            },
+            Err(Fault::NotReached(d) | Fault::Broken(d)) => CleanupReport {
+                key,
+                actor,
+                deleted: false,
+                unverified: false,
+                status: None,
+                detail: Some(d),
+            },
+        };
         cleanup.push(report);
     }
-    let health_post = probes(sc, ep, opts.step_timeout).await;
+    let health_post = probes(sc, &probed, opts.step_timeout).await;
     #[allow(clippy::disallowed_methods)] // the driver clock of the record
     let ended = SystemTime::now();
     let post_ok = health_post
@@ -573,6 +787,10 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
         match stop.map(|s| (s.result, s)) {
             None => (Outcome::Pass, None),
             Some((StepResult::Unsupported, _)) => (Outcome::Unsupported, None),
+            // a negative step whose guard was not shown (another code, none, or no answer): the testkit's NoData
+            // reasons (SEAM-01 INV-WS-25), never a product verdict
+            Some((StepResult::GuardUnproven, _)) => (Outcome::NoData, None),
+            Some((StepResult::Broken, s)) if s.expected_guard.is_some() => (Outcome::NoData, None),
             Some((StepResult::NotReached, s)) => (
                 Outcome::HarnessFailure,
                 Some(format!(
@@ -588,32 +806,66 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
     };
     let assertions = steps
         .iter()
-        .filter_map(|s| {
-            let passed = match s.result {
+        .zip(&sc.steps)
+        .filter_map(|(r, s)| {
+            let passed = match r.result {
                 StepResult::AsExpected => true,
-                StepResult::Mismatch | StepResult::Broken => false,
+                StepResult::Mismatch | StepResult::Broken | StepResult::GuardUnproven => false,
                 StepResult::Unsupported | StepResult::NotReached | StepResult::NotRun => {
                     return None;
                 }
             };
-            Some(AssertionRecord {
-                id: format!("step-{}-{}", s.step, s.op),
-                polarity: Polarity::Positive,
-                pairing: None,
-                paired_positive: None,
-                expected_guard: None,
-                observed_guard: None,
-                falsified_by: None,
-                passed,
+            let id = s.assertion_id(r.step);
+            Some(match &s.negative {
+                None => AssertionRecord {
+                    id,
+                    polarity: Polarity::Positive,
+                    pairing: None,
+                    paired_positive: None,
+                    expected_guard: None,
+                    observed_guard: None,
+                    falsified_by: None,
+                    passed,
+                },
+                Some(neg) => AssertionRecord {
+                    id,
+                    polarity: Polarity::Negative,
+                    pairing: Some(match neg.pairing {
+                        NegativePairing::DeniedVsPermittedSameFixture => {
+                            Pairing::DeniedVsPermittedSameFixture
+                        }
+                    }),
+                    // the paired step's `id` is its assertion ID (`Step::assertion_id`)
+                    paired_positive: Some(neg.paired_positive.clone()),
+                    expected_guard: Some(neg.guard.clone()),
+                    observed_guard: r.observed_guard.clone(),
+                    falsified_by: Some(match neg.falsified_by {
+                        NegativeFalsification::KnownInvalid => Falsification::KnownInvalid,
+                        NegativeFalsification::DeliberateOmission => {
+                            Falsification::DeliberateOmission
+                        }
+                    }),
+                    passed,
+                },
             })
         })
         .collect();
     let run_id = format!("{}.{}.{}", sc.code, sc.name, amz_date(started));
+    // the endpoint by role only: its address or name may be a lab IP, which evidence never carries
+    let endpoint_raw = match bound {
+        [(None, ep)] => serde_json::json!({ "bucket": ep.bucket, "region": ep.region }),
+        _ => serde_json::json!({
+            "region": bound.first().map(|(_, ep)| ep.region.as_str()),
+            "actors": bound
+                .iter()
+                .map(|(n, ep)| serde_json::json!({ "name": n, "bucket": ep.bucket }))
+                .collect::<Vec<_>>(),
+        }),
+    };
     let raw = serde_json::json!({
         "kind": "nv-stx-scenarios.steps",
         "scenario": { "code": sc.code, "name": sc.name, "seed": sc.seed, "purpose": sc.purpose },
-        // the endpoint by role only: its address or name may be a lab IP, which evidence never carries
-        "endpoint": { "bucket": ep.bucket, "region": ep.region },
+        "endpoint": endpoint_raw,
         "steps": steps,
         "cleanup": cleanup,
     });

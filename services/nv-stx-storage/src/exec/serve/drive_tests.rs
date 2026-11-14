@@ -206,6 +206,7 @@ const SMALL: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: 0,
+    direct_min_object_bytes: 0,
 };
 
 /// Two PUT sessions of three records each over ONE pool, written concurrently on one current-thread task; through the
@@ -528,6 +529,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -536,6 +538,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             writer: None,
             quota: None,
             ec: None,
+            release: None,
         },
     )
     .await
@@ -986,4 +989,463 @@ async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_reco
             );
         }
     }
+}
+
+/// q79 slice 5 (design note 1 step 5, E2): the fault injected into one crash case of
+/// [`q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent`].
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[derive(Clone, Copy, Debug)]
+enum E2Fault {
+    /// `pf.lane.fdatasync` armed on pool `.0` (0 or 1) for its next shared fdatasync.
+    Sync(usize),
+    /// `pf.lane.torn_tail` armed on pool `.0`: its next batch's last record is written half, with no trailer.
+    Torn(usize),
+    /// The process stops before the step: nothing fails, nothing more is written.
+    Crash,
+}
+
+/// What one E2 crash case left on its pools, read back after the "restart".
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[derive(Debug, PartialEq, Eq)]
+enum E2Left {
+    /// No OBJECT_META carrier on either pool: the object is absent.
+    Absent,
+    /// One carrier, whose earlier records all check (`serve::read_earlier`) and whose body, joined in object order,
+    /// is the body that was PUT.
+    Whole,
+}
+
+/// One E2 crash case: an 8 MiB one-sync PutObject (records of `rs` bytes, the last one held) striped over two fresh
+/// real CP-014 pools, with `fault` injected before step `step` (0..8: the eight 1 MiB writes; 8: the deferred finish;
+/// 9: the carrier write; 10: none). Every store is then dropped (the crash: nothing was published), both pools are
+/// reopened from disk and scanned for carriers, and a carrier found is read back with the replay's own reader
+/// (`serve::read_earlier`: every earlier record whole, its SHA-256 equal to its entry) and joined to the body. Returns
+/// whether the PUT was answered (its carrier write returned a receipt), whether it failed before writing its carrier,
+/// whether the armed point fired, and what the pools hold.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+async fn e2_case(
+    case: u16,
+    rs: usize,
+    step: usize,
+    fault: E2Fault,
+    body: &[u8],
+) -> (bool, bool, bool, E2Left) {
+    e2_case_with(case, rs, step, fault, body, None, false).await
+}
+
+/// [`e2_case`], with the body held as a chain under `chunks` (q79 C6: OBJECT_META v6, every chunk's link record written
+/// before the next chunk's records) when `Some`; read back after the restart with the replay's own chain walk.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+async fn e2_case_with(
+    case: u16,
+    rs: usize,
+    step: usize,
+    fault: E2Fault,
+    body: &[u8],
+    chunks: Option<Vec<nv_stx_object_io::pipeline::publication::ChunkIds>>,
+    part: bool,
+) -> (bool, bool, bool, E2Left) {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    use nv_stx_format::object_meta::{
+        MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
+    };
+    let chained = chunks.is_some();
+    let ids = Arc::new(SegIds(AtomicU64::new(0)));
+    let [hi, lo] = case.to_be_bytes();
+    let pool = |k: u8| {
+        let mut id = [0xE2; 16];
+        id[0] = 0x90 + k;
+        id[1] = hi;
+        id[2] = lo;
+        id
+    };
+    let (p0, a0, p1, a1) = (pool(0), pool(2), pool(1), pool(3));
+    let (root0, s0) = real_pool(&format!("q79e2-{case}-0"), p0, a0, &ids);
+    let (root1, s1) = real_pool(&format!("q79e2-{case}-1"), p1, a1, &ids);
+    let pools = vec![
+        PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        },
+        PoolData {
+            id: p1,
+            allocations: vec![allocation(a1)],
+            placement: None,
+        },
+    ];
+    let armed = match fault {
+        E2Fault::Sync(k) => Some(([p0, p1][k], Failpoint::Fdatasync)),
+        E2Fault::Torn(k) => Some(([p0, p1][k], Failpoint::TornTail)),
+        E2Fault::Crash => None,
+    };
+    let ctx = ctx();
+    let carrier_id = RecordId::from_bytes([0xE9; 16]).unwrap();
+    // the PUT, owning every store it writes through: the crash drops them all at its end
+    let (answered, failed_early) = {
+        let set = Arc::new(DriveSet::new(vec![s0, s1], DriveConfig::GENERIC).unwrap());
+        for p in &pools {
+            for a in &p.allocations {
+                set.bind_allocation(a.id, p.id).unwrap();
+            }
+        }
+        let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+        let home = scopes[0].1.clone();
+        let req = put_req(body.len() as u64, b"q79-e2");
+        let limits = EngineLimits {
+            record_size: rs as u64,
+            ..EngineLimits::DEFAULT
+        };
+        let mut s = PutSession::begin(
+            &ctx,
+            &*set,
+            home,
+            &req,
+            &limits,
+            StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            s.set_stripe(&ctx, drive_plan(&*set, scopes, 0, DEFAULT_STRIPE))
+                .unwrap()
+        );
+        match chunks {
+            Some(c) => assert!(s.defer_chained(c), "a chained body holds its tail"),
+            None => assert!(s.defer_last_record(), "an 8 MiB body holds its last record"),
+        }
+        // arms the fault before `at`; `false`: the process stops there instead
+        let inject = |at: usize| {
+            if at != step {
+                return true;
+            }
+            match armed {
+                Some((p, f)) => {
+                    failpoints::arm(p, f, 1);
+                    true
+                }
+                None => false,
+            }
+        };
+        let mut rids = Ids(0xE0, 0);
+        let mut out = (false, true);
+        'put: {
+            for (k, w) in body.chunks(1 << 20).enumerate() {
+                if !inject(k) || s.write(w, &mut rids).await.is_err() {
+                    break 'put;
+                }
+            }
+            if !inject(8) {
+                break 'put;
+            }
+            let Ok((mut ready, Some(held))) = s.finish_deferred() else {
+                break 'put;
+            };
+            // a chained body's v6 lists only its final chunk's earlier records (as `put`'s `object_meta_value`)
+            let chain = held.chain().cloned();
+            let start = chain.as_ref().map_or(0, |c| (c.chunks as usize - 1) * 16);
+            let earlier: Vec<MetaEarlierRecord> = ready.receipts()[start..]
+                .iter()
+                .zip(held.earlier_sha256())
+                .map(|(r, sha256)| MetaEarlierRecord {
+                    record_id: *r.record_id.as_bytes(),
+                    locator: r.locator,
+                    sha256: *sha256,
+                })
+                .collect();
+            let meta = ObjectMetaV1 {
+                bucket: *req.bucket.as_bytes(),
+                generation: *req.generation.as_bytes(),
+                commit_id: [0x62; 16],
+                manifest_id: [0x72; 16],
+                policy_generation: 1,
+                placement_generation: 1,
+                committed_at_ns: 1,
+                logical_length: ready.logical_length(),
+                sha256: *ready.sha256(),
+                etag: b"\"e\"".to_vec(),
+                key: req.key.as_bytes().to_vec(),
+                content_type: Vec::new(),
+                principal: vec![0x16; 59],
+                user_metadata: Vec::new(),
+                tags: Vec::new(),
+                records: Vec::new(),
+                carrier_is_object: false,
+                audit: Some(MetaAudit {
+                    request_id: [0x25; 16],
+                    audit_event_id: [0x26; 16],
+                }),
+                // q79 C8b: an UploadPart's v6 carrier (the chain writer is the same)
+                part: part.then(|| MetaPart {
+                    upload_id: [0x55; 16],
+                    part_number: 3,
+                    checksum_alg: 0,
+                    checksum: Vec::new(),
+                }),
+                complete: None,
+                earlier,
+                chain: chain.map(|c| MetaChain {
+                    chunks: c.chunks,
+                    final_commit_id: *c.final_ids.commit_id.as_bytes(),
+                    final_manifest_id: *c.final_ids.manifest_id.as_bytes(),
+                    prev: c.prev,
+                }),
+            };
+            if !inject(9) {
+                break 'put;
+            }
+            // from here the carrier may be on disk: the PUT no longer failed "before its carrier"
+            out.1 = false;
+            if let Ok(r) = held.write(carrier_id, Some(meta.encode().unwrap())).await {
+                ready.push_deferred_receipt(r).unwrap();
+                out.0 = true;
+            }
+        }
+        out
+    };
+    let fired = armed.is_some_and(|(p, f)| failpoints::remaining(p, f) == 0);
+    if let Some((p, _)) = armed {
+        failpoints::disarm(p);
+    }
+    // the restart: both pools reopened from disk
+    let stores = [
+        (
+            open_store(&root0.0, p0, &ids, 1 << 26),
+            store_scope_only(&pools[0], &ctx),
+        ),
+        (
+            open_store(&root1.0, p1, &ids, 1 << 26),
+            store_scope_only(&pools[1], &ctx),
+        ),
+    ];
+    let mut found = Vec::new();
+    for (st, read) in &stores {
+        found.extend(st.scan_object_meta_blocking(read).unwrap());
+    }
+    assert!(found.len() <= 1, "case {case}: {found:?}");
+    let Some((m, carrier)) = found.pop() else {
+        return (answered, failed_early, fired, E2Left::Absent);
+    };
+    assert_eq!(carrier.record_id, carrier_id, "case {case}");
+    // the replay's own reader: every earlier record on whichever pool its locator names, whole, with its own digest
+    let node: Vec<(&XfsStore, &[Allocation])> = stores
+        .iter()
+        .zip(&pools)
+        .map(|((st, _), p)| (st, p.allocations.as_slice()))
+        .collect();
+    assert_eq!(m.chain.is_some(), chained, "case {case}");
+    assert_eq!(m.part.is_some(), part, "case {case}: the part section");
+    let earlier = match &m.chain {
+        // the replay's own chain walk: every link record and every chunk's earlier records, each checked
+        Some(chain) => {
+            crate::exec::bench_replay::walk_chain(
+                chain,
+                &m.earlier,
+                |e| super::read_link(&node, CAP, e, &carrier),
+                |es| super::read_earlier(&node, CAP, es, &carrier),
+            )
+            .unwrap_or_else(|e| panic!("case {case}: a v6 carrier whose chain fails: {e:?}"))
+            .0
+        }
+        None => super::read_earlier(&node, CAP, &m.earlier, &carrier)
+            .unwrap_or_else(|e| panic!("case {case}: a carrier whose earlier records fail: {e:?}")),
+    };
+    let domain = ctx.bucket().unwrap().encryption.security_domain;
+    let mut rebuilt = Vec::new();
+    for r in earlier.iter().chain(std::iter::once(&carrier)) {
+        let (st, read) = stores
+            .iter()
+            .find(|(st, _)| st.config().pool_id == r.locator.pool_id)
+            .unwrap();
+        let mut buf = vec![0u8; 2 * rs];
+        let rec = st
+            .read_record(
+                read,
+                ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .await
+            .unwrap();
+        rebuilt.extend_from_slice(rec.payload);
+    }
+    assert!(
+        rebuilt == body,
+        "case {case}: a carrier over a short or wrong body ({} of {} bytes)",
+        rebuilt.len(),
+        body.len()
+    );
+    (answered, failed_early, fired, E2Left::Whole)
+}
+
+/// q79 slice 5 (design note 1 step 5, E2; operator ruling q117: recovery from the data blocks alone). An 8 MiB one-sync
+/// PutObject is crashed at every record and fdatasync boundary, at the product's record size (4 MiB: one earlier record
+/// and the carrier) and at 1 MiB (seven earlier records in several batches on each of two pools). Before each of its
+/// ten steps, CP-014's `pf.lane.fdatasync` or `pf.lane.torn_tail` is armed on one of the two real pools, or the process
+/// just stops. After every case the pools, reopened from disk, hold the object either whole (the replay's own reader
+/// checks every earlier record, and the records joined are the body) or not at all, never a short body. A PUT that was
+/// answered is always whole; one that failed before writing its carrier is always absent. The oracle is the body
+/// itself and a Python `hashlib` digest of it.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent() {
+    /// `hashlib.sha256(bytes(((i % 251) ^ (i >> 20)) & 0xff for i in range(8 << 20)))`
+    const SHA_ALL: &str = "b4099d13545ce6a46251ef46fb9a206b67734f89bd9ef224cc373315a2314e08";
+    let body: Vec<u8> = (0..8usize << 20)
+        .map(|i| ((i % 251) ^ (i >> 20)) as u8)
+        .collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(hex(digest.as_ref()), SHA_ALL, "harness: the body");
+    let faults = [
+        E2Fault::Sync(0),
+        E2Fault::Sync(1),
+        E2Fault::Torn(0),
+        E2Fault::Torn(1),
+        E2Fault::Crash,
+    ];
+    let mut case = 0u16;
+    for rs in [4usize << 20, 1 << 20] {
+        // the clean run: answered and whole
+        case += 1;
+        let (answered, _, _, left) = e2_case(case, rs, 10, E2Fault::Crash, &body).await;
+        assert!(answered && left == E2Left::Whole, "rs {rs}: the clean PUT");
+        let (mut synced, mut torn, mut absent, mut whole, mut unknown) = (0, 0, 0, 0, 0);
+        for step in 0..10 {
+            for fault in faults {
+                case += 1;
+                let (answered, failed_early, fired, left) =
+                    e2_case(case, rs, step, fault, &body).await;
+                let at = format!("case {case}: rs {rs}, {fault:?} before step {step}");
+                if answered {
+                    assert_eq!(left, E2Left::Whole, "{at}: an answered PUT is whole");
+                }
+                if failed_early {
+                    assert_eq!(left, E2Left::Absent, "{at}: no carrier was written");
+                }
+                if !answered && !failed_early {
+                    // the carrier write failed: an outcome-unknown answer, either state but never short
+                    unknown += 1;
+                }
+                match (fault, fired) {
+                    (E2Fault::Sync(_), true) => synced += 1,
+                    (E2Fault::Torn(_), true) => torn += 1,
+                    _ => {}
+                }
+                match left {
+                    E2Left::Absent => absent += 1,
+                    E2Left::Whole => whole += 1,
+                }
+            }
+        }
+        assert!(
+            synced > 0 && torn > 0,
+            "rs {rs}: both points fired ({synced} fdatasync, {torn} torn)"
+        );
+        assert!(
+            absent > 0 && whole > 0 && unknown > 0,
+            "rs {rs}: absent {absent}, whole {whole}, carrier write failed {unknown}"
+        );
+    }
+}
+
+/// q79 C6 (design note 2, E2 for chained bodies; operator ruling q117: recovery from the data blocks alone). The same
+/// 8 MiB body as [`q79_e2_every_record_and_fdatasync_boundary_of_an_8_mib_put_leaves_it_whole_or_absent`] in 64 KiB
+/// records is a chained one-sync PutObject: 128 records in eight chunks of 16, each chunk closed by its link record
+/// (CHUNK_LINK) before the next chunk's records, the final record carrying OBJECT_META v6. Each 1 MiB step is exactly
+/// one chunk, so a fault armed before step k strikes chunk k's first data batch (its fdatasync or a torn write), then
+/// the deferred finish and the carrier write. A chained body rides the stream lane, so every record lands on the home
+/// pool (pool 0): the pool-1 faults never fire and run as clean PUTs, and no fault strikes a link record's own write or
+/// fdatasync (C6 review MED-1/MED-2; the multi-pool chained run is C9's bed E4/E5). After every case the pools,
+/// reopened from disk, hold the object whole (the replay's own chain walk checks every link and record, and the
+/// records joined are the body) or not at all, never a short body; an answered PUT is always whole, one that failed
+/// before its carrier always absent. The oracle is the body and a Python `hashlib` digest of it.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q79_c6_every_chunk_boundary_of_a_chained_8_mib_put_leaves_it_whole_or_absent() {
+    e2_chained_sweep(1000, false).await;
+}
+
+/// q79 C8b (design note 2, C8's E2): the same chained 8 MiB body as
+/// [`q79_c6_every_chunk_boundary_of_a_chained_8_mib_put_leaves_it_whole_or_absent`] held as a chained one-sync
+/// UploadPart (its v6 carrier carries the part section): a fault at every chunk boundary leaves it whole or absent, never
+/// short, an answered part always whole, one that failed before its carrier always absent.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c8b_every_chunk_boundary_of_a_chained_8_mib_part_leaves_it_whole_or_absent() {
+    // case numbers past the chained PUT's, so no two cases share a pool directory
+    e2_chained_sweep(2000, true).await;
+}
+
+/// The chained E2 sweep (q79 C6, and C8b's part with `part`): the clean case, then every fault before every step.
+#[cfg(all(feature = "data-path", feature = "failpoints-pf"))]
+async fn e2_chained_sweep(first_case: u16, part: bool) {
+    use nv_stx_object_io::pipeline::publication::ChunkIds;
+    /// `hashlib.sha256(bytes(((i % 251) ^ (i >> 20)) & 0xff for i in range(8 << 20)))`
+    const SHA_ALL: &str = "b4099d13545ce6a46251ef46fb9a206b67734f89bd9ef224cc373315a2314e08";
+    let body: Vec<u8> = (0..8usize << 20)
+        .map(|i| ((i % 251) ^ (i >> 20)) as u8)
+        .collect();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &body);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    assert_eq!(hex(digest.as_ref()), SHA_ALL, "harness: the body");
+    let ids = || -> Vec<ChunkIds> {
+        (0..8u8)
+            .map(|k| ChunkIds {
+                commit_id: nv_stx_types::id::CommitId::from_bytes([0xC0 + k; 16]).unwrap(),
+                manifest_id: nv_stx_types::id::ManifestId::from_bytes([0xD0 + k; 16]).unwrap(),
+            })
+            .collect()
+    };
+    let rs = 64usize << 10;
+    let faults = [
+        E2Fault::Sync(0),
+        E2Fault::Sync(1),
+        E2Fault::Torn(0),
+        E2Fault::Torn(1),
+        E2Fault::Crash,
+    ];
+    // case numbers past the 8 MiB test's, so no two cases share a pool directory
+    let mut case = first_case;
+    let (answered, _, _, left) =
+        e2_case_with(case, rs, 10, E2Fault::Crash, &body, Some(ids()), part).await;
+    assert!(answered && left == E2Left::Whole, "the clean chained PUT");
+    let (mut synced, mut torn, mut absent, mut whole, mut unknown) = (0, 0, 0, 0, 0);
+    for step in 0..10 {
+        for fault in faults {
+            case += 1;
+            let (answered, failed_early, fired, left) =
+                e2_case_with(case, rs, step, fault, &body, Some(ids()), part).await;
+            let at = format!("case {case}: chained, {fault:?} before step {step}");
+            if answered {
+                assert_eq!(left, E2Left::Whole, "{at}: an answered PUT is whole");
+            }
+            if failed_early {
+                assert_eq!(left, E2Left::Absent, "{at}: no carrier was written");
+            }
+            if !answered && !failed_early {
+                unknown += 1;
+            }
+            match (fault, fired) {
+                (E2Fault::Sync(_), true) => synced += 1,
+                (E2Fault::Torn(_), true) => torn += 1,
+                _ => {}
+            }
+            match left {
+                E2Left::Absent => absent += 1,
+                E2Left::Whole => whole += 1,
+            }
+        }
+    }
+    assert!(
+        synced > 0 && torn > 0,
+        "both points fired ({synced} fdatasync, {torn} torn)"
+    );
+    assert!(
+        absent > 0 && whole > 0,
+        "absent {absent}, whole {whole}, carrier write failed {unknown}"
+    );
 }

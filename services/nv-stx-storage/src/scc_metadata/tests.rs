@@ -1,0 +1,1095 @@
+//! The SCC metadata session, packet by packet (module docs "Session", "Before any handler"): each refusal is a deny test
+//! paired with the allowed case, and the handler is shown never to run for a refused dispatch.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Mutex;
+
+use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef, decode_response};
+use nv_stx_mgmt_api::scc::{
+    DispatchOrigin, Hello, HostOrigin, OriginFrom, ProductDispatch, ProviderOrigin,
+    check_hello_ack, encode_packet, may_product_dispatch, split_dispatch,
+};
+
+use super::*;
+
+const RID: [u8; 16] = [0x41; 16];
+
+fn sref(kind: ScopeKind, b: u8) -> ScopeRef {
+    ScopeRef {
+        kind: kind as i32,
+        id: vec![b; 16],
+    }
+}
+
+/// The product handler's scope: exactly `[tenant, namespace]` (ALLOW); any other chain is refused (DENY).
+#[test]
+fn chain_scope_takes_exactly_tenant_then_namespace() {
+    let s = chain_scope(&[sref(ScopeKind::Tenant, 1), sref(ScopeKind::Namespace, 2)]).unwrap();
+    assert_eq!(s.tenant.as_bytes(), &[1; 16]);
+    assert_eq!(s.namespace.as_bytes(), &[2; 16]);
+    for bad in [
+        vec![],
+        vec![sref(ScopeKind::Tenant, 1)],
+        vec![sref(ScopeKind::Namespace, 2), sref(ScopeKind::Tenant, 1)],
+        vec![sref(ScopeKind::Tenant, 1), sref(ScopeKind::Tenant, 2)],
+        vec![
+            sref(ScopeKind::Tenant, 1),
+            sref(ScopeKind::Namespace, 2),
+            sref(ScopeKind::Namespace, 3),
+        ],
+        vec![sref(ScopeKind::Tenant, 1), sref(ScopeKind::Namespace, 0)],
+    ] {
+        assert!(chain_scope(&bad).is_none(), "{bad:?}");
+    }
+}
+
+fn clock(
+    realtime_ms: i128,
+    status: i32,
+) -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
+    Ok(nv_stx_kernel_clock::KernelClockReading {
+        realtime_ns: realtime_ms * 1_000_000,
+        state: 0,
+        status,
+        max_error_us: 0,
+        est_error_us: 0,
+    })
+}
+
+/// The grant's deadline: the dispatch's own, at most `MAX_UPDATE` away, judged only on a synchronised kernel clock.
+#[test]
+fn deadline_is_the_dispatchs_bounded_and_needs_a_synchronised_clock() {
+    let now = 1_800_000_000_000i128;
+    // ALLOW: 2 s left, and a far deadline capped at MAX_UPDATE
+    assert!(deadline_of(1_800_000_002_000, clock(now, 0)).is_ok());
+    let far = deadline_of(1_900_000_000_000, clock(now, 0)).unwrap();
+    assert!(!far.expired(std::time::Instant::now() + MAX_UPDATE - Duration::from_millis(100)));
+    assert!(far.expired(std::time::Instant::now() + MAX_UPDATE + Duration::from_millis(100)));
+    // DENY: passed or exactly now; an unsynchronised or unreadable clock
+    assert_eq!(
+        deadline_of(1_799_999_999_000, clock(now, 0)).unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        deadline_of(1_800_000_000_000, clock(now, 0)).unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        deadline_of(
+            1_800_000_002_000,
+            clock(now, nv_stx_kernel_clock::STA_UNSYNC)
+        )
+        .unwrap_err(),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+    assert_eq!(
+        deadline_of(1_800_000_002_000, Err(std::io::Error::other("no adjtimex"))).unwrap_err(),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+}
+
+/// A request ID not used before in this test binary (a completed or refused ID stays closed on its session).
+fn fresh() -> [u8; 16] {
+    static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x50);
+    [NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); 16]
+}
+
+/// [`send`] under a fresh request ID, the same in the parts and the request.
+fn send_new(
+    s: &mut Session<'_, Recorder>,
+    role: HandlerRole,
+    origin: &DispatchOrigin,
+    op: &str,
+) -> DispatchResponse {
+    let id = fresh();
+    send(s, id, role, origin, &request(op, id))
+}
+
+fn token() -> InstanceToken {
+    InstanceToken::from_wire(&(1u8..=32).collect::<Vec<_>>()).unwrap()
+}
+
+fn launch() -> SccLaunch {
+    SccLaunch::new(token(), [0xd1; 32])
+}
+
+/// Records each call it answers.
+#[derive(Default)]
+struct Recorder {
+    calls: Mutex<Vec<(Origin, String)>>,
+}
+
+impl MetadataHandler for Recorder {
+    fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((origin.clone(), request.operation.clone()));
+        DispatchResponse {
+            status: 200,
+            body: b"{\"ok\":true}".to_vec(),
+            etag_revision: Some(2),
+            audit_ref: Vec::new(),
+        }
+    }
+}
+
+impl Recorder {
+    fn count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+fn provider(code: u32, name: &str) -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Provider(ProviderOrigin {
+            provider_code: code,
+            provider: name.into(),
+            release_digest: vec![0xc2; 32],
+        })),
+    }
+}
+
+fn cp023() -> DispatchOrigin {
+    provider(HOST_METHOD_METADATA_DISPATCH, "cp-023")
+}
+
+fn host() -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Host(HostOrigin {})),
+    }
+}
+
+fn request(op: &str, rid: [u8; 16]) -> DispatchRequest {
+    DispatchRequest {
+        request_id: rid.to_vec(),
+        operation: op.into(),
+        target_chain: vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: vec![0x61; 16],
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: vec![0x81; 16],
+            },
+        ],
+        if_match: Some(1),
+        body: b"{}".to_vec(),
+        deadline_unix_ms: 1,
+        ..Default::default()
+    }
+}
+
+fn packet(b: ScBody) -> Vec<u8> {
+    encode_packet(b).unwrap()
+}
+
+fn opened<'a>(l: &'a SccLaunch, h: &'a Recorder) -> Session<'a, Recorder> {
+    let mut s = Session::new(l, h);
+    match s.on_packet(&packet(ScBody::Hello(Hello::current()))) {
+        Next::Answer(a) => assert!(matches!(a.as_slice(), [ScBody::HelloAck(_)])),
+        other => panic!("{other:?}"),
+    }
+    s
+}
+
+/// Feeds a whole dispatch and returns the decoded answer (all result parts reassembled).
+fn send(
+    s: &mut Session<'_, Recorder>,
+    rid: [u8; 16],
+    role: HandlerRole,
+    origin: &DispatchOrigin,
+    req: &DispatchRequest,
+) -> DispatchResponse {
+    let mut out = Vec::new();
+    for p in split_dispatch(&rid, role, origin, &req.encode_to_vec()) {
+        match s.on_packet(&packet(p)) {
+            Next::Answer(a) => out.extend(a),
+            other => panic!("{other:?}"),
+        }
+    }
+    answer(&out)
+}
+
+fn answer(out: &[ScBody]) -> DispatchResponse {
+    let mut enc = Vec::new();
+    for (i, b) in out.iter().enumerate() {
+        let ScBody::ProductDispatchResult(r) = b else {
+            panic!("not a result: {b:?}")
+        };
+        assert_eq!(r.part as usize, i);
+        assert_eq!(r.last, i + 1 == out.len());
+        enc.extend_from_slice(&r.fragment);
+    }
+    decode_response(&enc).unwrap()
+}
+
+fn detail_code(r: &DispatchResponse) -> String {
+    let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    p["detail_code"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn hello_ack_offers_the_metadata_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = Session::new(&l, &h);
+    let Next::Answer(a) = s.on_packet(&packet(ScBody::Hello(Hello::current()))) else {
+        panic!("closed")
+    };
+    let [ScBody::HelloAck(ack)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    // The agent's own checks accept it as the storage role it launched, offering exactly the metadata handler and (S1.18
+    // step 4) the authorization handler, which serves `internal.auz.session_resolve` alone (`scc_session` tests).
+    let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
+    assert!(may_product_dispatch(&checked, HandlerRole::Metadata));
+    assert!(may_product_dispatch(&checked, HandlerRole::Authorization));
+    assert!(!may_product_dispatch(&checked, HandlerRole::S3Adapter));
+    // Deny: an agent that launched another role, or holds another launch's token, refuses this ack.
+    assert!(check_hello_ack(&token(), Role::Kms, ack).is_err());
+    assert!(check_hello_ack(&InstanceToken::generate().unwrap(), Role::Storage, ack).is_err());
+}
+
+#[test]
+fn session_order_is_enforced() {
+    let (l, h) = (launch(), Recorder::default());
+    // Deny: a dispatch before Hello closes the session unanswered, and nothing runs.
+    let mut s = Session::new(&l, &h);
+    let first = split_dispatch(
+        &RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID).encode_to_vec(),
+    );
+    assert!(matches!(
+        s.on_packet(&packet(first[0].clone())),
+        Next::Close(_)
+    ));
+    // Deny: a second Hello, a role-to-agent message and an undecodable packet close it.
+    let mut s = opened(&l, &h);
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::Hello(Hello::current()))),
+        Next::Close(_)
+    ));
+    let mut s = opened(&l, &h);
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::HelloAck(l.hello_ack()))),
+        Next::Close(_)
+    ));
+    let mut s = opened(&l, &h);
+    assert!(matches!(s.on_packet(&[0xff, 0xff]), Next::Close(_)));
+    // Deny: a Hello of another protocol major.
+    let mut s = Session::new(&l, &h);
+    let major_two = Hello {
+        protocol_major: 2,
+        protocol_minor: 0,
+    };
+    assert!(matches!(
+        s.on_packet(&packet(ScBody::Hello(major_two))),
+        Next::Close(_)
+    ));
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn allow_cp023_profile_update_reaches_the_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.etag_revision, Some(2));
+    let calls = h.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        matches!(&calls[0].0, Origin::Provider { code: 0x0101, provider, .. } if provider == "cp-023")
+    );
+    assert_eq!(calls[0].1, OP_PROFILE_UPDATE);
+}
+
+#[test]
+fn deny_cp023_naming_another_operation() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for op in [
+        "metadata.namespace.delete",
+        "metadata.bucket.create",
+        "metadata.namespace_security_profile.read",
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &cp023(), op);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{op}"
+        );
+    }
+    assert_eq!(h.count(), 0);
+    // Allow: the same session still serves the allowlisted operation.
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp023(), OP_PROFILE_UPDATE);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
+#[test]
+fn deny_other_origins_for_the_profile_update() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    // Another provider, cp-023 under another host method, and the agent's own dispatch: none is on the allowlist.
+    for o in [
+        provider(0x0101, "cp-020"),
+        provider(0x0102, "cp-023"),
+        host(),
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &o, OP_PROFILE_UPDATE);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{o:?}"
+        );
+    }
+    assert_eq!(h.count(), 0);
+    // The digest is never the key: cp-023 with another release digest is still cp-023.
+    let mut other = cp023();
+    if let Some(OriginFrom::Provider(p)) = &mut other.from {
+        p.release_digest = vec![0x07; 32];
+    }
+    assert_eq!(
+        send_new(&mut s, HandlerRole::Metadata, &other, OP_PROFILE_UPDATE).status,
+        200
+    );
+}
+
+#[test]
+fn deny_absent_or_unset_origin_before_any_handler() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for origin in [None, Some(DispatchOrigin { from: None })] {
+        let id = fresh();
+        let enc = request(OP_PROFILE_UPDATE, id).encode_to_vec();
+        let p = ScBody::ProductDispatch(ProductDispatch {
+            request_id: id.to_vec(),
+            role: "metadata".into(),
+            part: 0,
+            last: true,
+            fragment: enc.clone(),
+            origin,
+        });
+        let Next::Answer(out) = s.on_packet(&packet(p)) else {
+            panic!("closed")
+        };
+        let r = answer(&out);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    }
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_a_request_id_other_than_the_parts() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, [0x42; 16]),
+    );
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_roles_storage_does_not_answer_here() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let r = send_new(
+        &mut s,
+        HandlerRole::Authorization,
+        &cp023(),
+        OP_PROFILE_UPDATE,
+    );
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (501, "ERR_UNSUPPORTED")
+    );
+    let r = send_new(&mut s, HandlerRole::S3Adapter, &cp023(), OP_PROFILE_UPDATE);
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn deny_a_malformed_body() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let mut req = request(OP_PROFILE_UPDATE, RID);
+    req.deadline_unix_ms = 0;
+    let r = send(&mut s, RID, HandlerRole::Metadata, &cp023(), &req);
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+}
+
+#[test]
+fn a_refused_part_fails_only_its_dispatch() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    // A big request in two parts, its second part repeated as a third: the repeat fails that request alone.
+    let mut big = request(OP_PROFILE_UPDATE, RID);
+    big.body = vec![b' '; scc::MAX_FRAGMENT_BYTES + 10];
+    let parts = split_dispatch(&RID, HandlerRole::Metadata, &cp023(), &big.encode_to_vec());
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        s.on_packet(&packet(parts[0].clone())),
+        Next::Answer(Vec::new())
+    );
+    let ScBody::ProductDispatch(mut wrong) = parts[1].clone() else {
+        panic!()
+    };
+    wrong.part = 5;
+    let Next::Answer(out) = s.on_packet(&packet(ScBody::ProductDispatch(wrong))) else {
+        panic!("closed")
+    };
+    assert_eq!(detail_code(&answer(&out)), "ERR_MALFORMED_MESSAGE");
+    // A header that changes between parts is refused too.
+    let rid2 = [0x43; 16];
+    let mut big2 = big.clone();
+    big2.request_id = rid2.to_vec();
+    let parts = split_dispatch(
+        &rid2,
+        HandlerRole::Metadata,
+        &cp023(),
+        &big2.encode_to_vec(),
+    );
+    assert_eq!(
+        s.on_packet(&packet(parts[0].clone())),
+        Next::Answer(Vec::new())
+    );
+    let ScBody::ProductDispatch(mut changed) = parts[1].clone() else {
+        panic!()
+    };
+    changed.origin = Some(host());
+    let Next::Answer(out) = s.on_packet(&packet(ScBody::ProductDispatch(changed))) else {
+        panic!("closed")
+    };
+    assert_eq!(detail_code(&answer(&out)), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+    // Allow: the session continues, and the same large request under a fresh ID reassembles and is answered.
+    let rid3 = [0x44; 16];
+    big.request_id = rid3.to_vec();
+    let r = send(&mut s, rid3, HandlerRole::Metadata, &cp023(), &big);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
+#[test]
+fn allowlist_is_deny_by_default() {
+    let cp = Origin::Provider {
+        code: HOST_METHOD_METADATA_DISPATCH,
+        provider: "cp-023".into(),
+        release_digest: [0xc2; 32],
+    };
+    assert!(allowed(&cp, OP_PROFILE_UPDATE));
+    assert!(!allowed(&cp, ""));
+    assert!(!allowed(
+        &cp,
+        "metadata.namespace_security_profile.update.x"
+    ));
+    assert!(!allowed(&Origin::Host, OP_PROFILE_UPDATE));
+}
+
+/// The structural oracle of `engines::tests::the_data_readiness_never_leaves_the_process_yet`'s one exemption (XO
+/// ruling, 13 November 2026): this channel is `ProductDispatch(Metadata)` only, so every packet the session ever
+/// sends, on every path (open, allow, each deny, a refused part, a dropped part, a close), is a `HelloAck` or a
+/// `ProductDispatchResult`. Nothing it sends can carry the data readiness.
+#[test]
+fn the_scc_session_sends_only_hello_ack_and_dispatch_results() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut sent: Vec<ScBody> = Vec::new();
+    let mut feed = |s: &mut Session<'_, Recorder>, p: Vec<u8>| {
+        if let Next::Answer(a) = s.on_packet(&p) {
+            sent.extend(a);
+        }
+    };
+    let dispatch_of = |rid: [u8; 16], role: HandlerRole, origin: &DispatchOrigin, op: &str| {
+        split_dispatch(&rid, role, origin, &request(op, rid).encode_to_vec())
+    };
+    let mut s = Session::new(&l, &h);
+    feed(&mut s, packet(ScBody::Hello(Hello::current())));
+    // allow
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &cp023(), OP_PROFILE_UPDATE) {
+        feed(&mut s, packet(p));
+    }
+    // deny: another operation, a host origin, another role
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &cp023(), "metadata.other") {
+        feed(&mut s, packet(p));
+    }
+    for p in dispatch_of(fresh(), HandlerRole::Metadata, &host(), OP_PROFILE_UPDATE) {
+        feed(&mut s, packet(p));
+    }
+    for p in dispatch_of(
+        fresh(),
+        HandlerRole::Authorization,
+        &cp023(),
+        OP_PROFILE_UPDATE,
+    ) {
+        feed(&mut s, packet(p));
+    }
+    // a refused part (a repeat) and a part with a malformed request ID (dropped, nothing to answer)
+    let rid = fresh();
+    let mut big = request(OP_PROFILE_UPDATE, rid);
+    big.body = vec![b' '; scc::MAX_FRAGMENT_BYTES + 10];
+    let parts = split_dispatch(&rid, HandlerRole::Metadata, &cp023(), &big.encode_to_vec());
+    feed(&mut s, packet(parts[0].clone()));
+    feed(&mut s, packet(parts[0].clone()));
+    let ScBody::ProductDispatch(mut short) = parts[0].clone() else {
+        panic!()
+    };
+    short.request_id = vec![1, 2, 3];
+    feed(&mut s, packet(ScBody::ProductDispatch(short)));
+    // a close: a message the role does not accept
+    feed(&mut s, packet(ScBody::HelloAck(l.hello_ack())));
+    // harness: the oracle saw both kinds it allows, or it proves nothing
+    assert!(sent.iter().any(|b| matches!(b, ScBody::HelloAck(_))));
+    assert!(
+        sent.iter()
+            .filter(|b| matches!(b, ScBody::ProductDispatchResult(_)))
+            .count()
+            >= 5,
+        "{sent:?}"
+    );
+    for b in &sent {
+        assert!(
+            matches!(b, ScBody::HelloAck(_) | ScBody::ProductDispatchResult(_)),
+            "the metadata channel sent {b:?}"
+        );
+    }
+}
+
+fn grant_local() -> nv_stx_kernel::authority::LocalService {
+    use nv_stx_types::context::AdmissionRef;
+    use nv_stx_types::generation::AdmissionGeneration;
+    use nv_stx_types::id::{AdmissionId, NodeId};
+    use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes([0x1E; 16]).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    nv_stx_kernel::authority::LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: AdmissionId::from_bytes([0x1F; 16]).unwrap(),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+fn grant_scope() -> nv_stx_types::NamespaceScope {
+    nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    }
+}
+
+/// The live view of an admitted instance and an Active namespace (`grant_scope`).
+fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
+    use nv_stx_types::context::StorageFormatVersion;
+    use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration, ProfileVersion};
+    use nv_stx_types::id::NamespaceProfileId;
+    use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+    let local = grant_local();
+    ProfileLive {
+        local,
+        admission: Some(local.admission),
+        scope: grant_scope(),
+        namespace: (scope == grant_scope()).then(|| nv_stx_kernel::authority::LiveNamespace {
+            profile: NamespaceProfileRef {
+                profile_id: NamespaceProfileId::from_bytes([0x09; 16]).unwrap(),
+                profile_version: ProfileVersion::new(3).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(5).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(4).unwrap(),
+        }),
+    }
+}
+
+/// KMS 2e (ii-a1), nv-stx5's ask (b), at the mint storage runs (`grant_for`). DENY: an unsynchronised or unreadable
+/// kernel clock and a passed deadline are refused before the live view is read (no CP-019 read happens), and a
+/// deadline a minute away mints a grant spent after the 10 s cap. ALLOW: a synchronised clock and a near deadline mint
+/// a grant for the namespace; an unknown namespace is concealed.
+#[test]
+fn the_grant_needs_a_synchronised_clock_and_lives_at_most_the_cap() {
+    let now = 1_800_000_000_000i128;
+    let reads = std::cell::Cell::new(0u32);
+    let live = |s: nv_stx_types::NamespaceScope| -> Result<ProfileLive, ErrorCode> {
+        reads.set(reads.get() + 1);
+        Ok(admitted_live(s))
+    };
+    let local = grant_local();
+    // DENY: the clock, before any read
+    for clock_now in [
+        clock(now, nv_stx_kernel_clock::STA_UNSYNC),
+        Err(std::io::Error::other("no adjtimex")),
+    ] {
+        assert_eq!(
+            grant_for(grant_scope(), 1_800_000_002_000, clock_now, live, &local).unwrap_err(),
+            err::ERR_DEPENDENCY_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        grant_for(
+            grant_scope(),
+            1_799_999_999_000,
+            clock(now, 0),
+            live,
+            &local
+        )
+        .unwrap_err(),
+        err::ERR_DEADLINE_EXCEEDED
+    );
+    assert_eq!(
+        reads.get(),
+        0,
+        "a refused clock or deadline read the live view"
+    );
+    // DENY: the cap; a minute's budget is spent after 10 s
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_060_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert!(g.deadline().expired(
+        std::time::Instant::now() + nv_stx_kernel::authority::NAMESPACE_PROFILE_GRANT_MAX
+    ));
+    // ALLOW: 2 s, for the namespace asked; an unknown namespace is concealed
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_002_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert_eq!(g.scope(), grant_scope());
+    assert!(!g.deadline().expired(std::time::Instant::now()));
+    let other = nv_stx_types::NamespaceScope {
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x82; 16]).unwrap(),
+        ..grant_scope()
+    };
+    assert_eq!(
+        grant_for(other, 1_800_000_002_000, clock(now, 0), live, &local).unwrap_err(),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert_eq!(reads.get(), 3);
+}
+
+// KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
+// CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
+
+const PRINCIPAL: [u8; 16] = [0x5a; 16];
+const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+
+/// A profile update as CP-023 sends it: `[tenant, namespace]`, If-Match 1, explicit none, fields 4 and 9 filled.
+fn profile_request() -> DispatchRequest {
+    use nv_stx_metadata::records::namespace_security_profile::{
+        ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
+    };
+    let mut r = request(OP_PROFILE_UPDATE, RID);
+    r.body = EncryptionDefaultBody {
+        kind: ENCRYPTION_KIND_NONE,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    r.principal = Some(dispatch::PrincipalContext {
+        principal_id: PRINCIPAL.to_vec(),
+        kind: dispatch::PrincipalKind::LocalUser as i32,
+        home_tenant_id: vec![0x61; 16],
+        credential_id: vec![0x6c; 16],
+        credential_generation: 3,
+        authority: Some(dispatch::AuthorityScope {
+            kind: dispatch::AuthorityKind::Cluster as i32,
+            id: vec![0x0c; 16],
+        }),
+    });
+    r.idempotency = Some(dispatch::IdempotencyBinding {
+        key_fingerprint: FP.to_vec(),
+        binding_digest: vec![0xd1; 32],
+        actor_key_digest: vec![0xa7; 32],
+    });
+    r
+}
+
+/// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
+/// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each
+/// `ERR_MALFORMED_MESSAGE` before any grant, read or write (`update_input` runs ahead of `grant_for`).
+#[test]
+fn kms2e_ii_a2_a_profile_update_needs_its_principal_and_idempotency_binding() {
+    let i = update_input(&profile_request()).unwrap();
+    assert_eq!(i.scope, grant_scope());
+    assert_eq!(i.if_match, 1);
+    assert_eq!(
+        i.caller,
+        Caller {
+            principal: nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap(),
+            fingerprint: FP,
+            digest: [0xd1; 32],
+            actor_key_digest: Some([0xa7; 32]),
+        }
+    );
+    // ALLOW: actor_key_digest is optional (absent: the event's idempotency_digest stays unset)
+    let mut r = profile_request();
+    r.idempotency.as_mut().unwrap().actor_key_digest = vec![];
+    assert_eq!(update_input(&r).unwrap().caller.actor_key_digest, None);
+    let deny: [(&str, Mutation); 9] = [
+        ("no principal", |r| r.principal = None),
+        ("no idempotency", |r| r.idempotency = None),
+        ("principal kind unset", |r| {
+            r.principal.as_mut().unwrap().kind = dispatch::PrincipalKind::Unspecified as i32;
+        }),
+        ("principal id short", |r| {
+            r.principal.as_mut().unwrap().principal_id = vec![0x5a; 15];
+        }),
+        ("fingerprint 7 bytes", |r| {
+            r.idempotency.as_mut().unwrap().key_fingerprint = FP[..7].to_vec();
+        }),
+        ("digest 31 bytes", |r| {
+            r.idempotency.as_mut().unwrap().binding_digest = vec![0xd1; 31];
+        }),
+        ("digest all zero", |r| {
+            r.idempotency.as_mut().unwrap().binding_digest = vec![0; 32];
+        }),
+        ("actor_key_digest 31 bytes", |r| {
+            r.idempotency.as_mut().unwrap().actor_key_digest = vec![0xa7; 31];
+        }),
+        ("actor_key_digest 33 bytes", |r| {
+            r.idempotency.as_mut().unwrap().actor_key_digest = vec![0xa7; 33];
+        }),
+    ];
+    for (why, f) in deny {
+        let mut r = profile_request();
+        f(&mut r);
+        assert_eq!(
+            update_input(&r).err(),
+            Some(err::ERR_MALFORMED_MESSAGE),
+            "{why}"
+        );
+    }
+    // the other refusals keep their codes
+    let mut r = profile_request();
+    r.if_match = None;
+    assert_eq!(update_input(&r).err(), Some(err::ERR_PRECONDITION_REQUIRED));
+    let mut r = profile_request();
+    r.body = b"{}".to_vec();
+    assert_eq!(update_input(&r).err(), Some(err::ERR_MALFORMED_MESSAGE));
+}
+
+/// One change to a request.
+type Mutation = fn(&mut DispatchRequest);
+
+fn profile_event() -> ProfileEvent {
+    ProfileEvent {
+        event_id: [0xae; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xe1; 16]).unwrap(),
+        commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+        policy_generation: 5,
+        node: [0x1e; 16],
+        boot_epoch: 2,
+        scope: grant_scope(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        encryption_kind: 1,
+        key_fingerprint: FP,
+        idempotency_digest: Some([0xa7; 32]),
+    }
+}
+
+/// The T1 row CP-019 commits: an `audit.required` draft in partition 0, under the scope's CommitId, carrying a
+/// `mgt.namespace.security_profile_updated` event the SEAM-18 codec accepts, in this namespace's T1 stream, the
+/// dispatch's principal as actor and the key's fingerprint (never the key) in its details. DENY: a skipped version is
+/// refused by the codec, so the closure fails and nothing commits (CP-019's `a_refused_audit_commits_nothing`).
+#[test]
+fn kms2e_ii_a2_the_audit_draft_carries_this_namespaces_t1_event() {
+    use nv_stx_telemetry::audit::proto::{
+        actor::Actor, audit_details::Details, audit_source::Source,
+    };
+    let (draft, event_id) = profile_event().draft(1, 2).unwrap();
+    assert_eq!(event_id, [0xae; 16]);
+    assert_eq!(
+        draft.class,
+        nv_stx_metadata::outbox::EventClass::AuditRequired
+    );
+    assert_eq!(draft.partition, 0);
+    assert_eq!(draft.policy_generation, 5);
+    // no TraceContext reaches this path: neither the draft nor the event carries a trace ID (nv-stx3's ruling (b))
+    assert_eq!(draft.trace_id, None);
+    assert_eq!(draft.commit_id.map(|c| *c.as_bytes()), Some([0x77; 16]));
+    assert_eq!(*draft.event_id.as_bytes(), [0xe1; 16]);
+    let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+    assert_eq!(
+        d.kind().to_string(),
+        "mgt.namespace.security_profile_updated"
+    );
+    let ev = d.event();
+    assert_eq!(ev.event_id, [0xae; 16]);
+    assert_eq!(ev.action, 93);
+    assert_eq!(ev.request_id, RID);
+    assert!(ev.trace_id.is_empty());
+    // field 15: the dispatch's actor_key_digest verbatim (rulings (c), (d))
+    assert_eq!(ev.idempotency_digest, [0xa7; 32]);
+    let stream = ev.stream.as_ref().unwrap();
+    assert_eq!(stream.partition, [0, 0]);
+    let scope = stream.scope.as_ref().unwrap();
+    assert_eq!(
+        (scope.tenant_id.as_slice(), scope.namespace_id.as_slice()),
+        (&[0x61; 16][..], &[0x81; 16][..])
+    );
+    let Some(Actor::Principal(p)) = ev.actor.as_ref().and_then(|a| a.actor.as_ref()) else {
+        panic!("actor {:?}", ev.actor)
+    };
+    assert_eq!(p.principal_id, PRINCIPAL);
+    let Some(Source::Live(s)) = ev.source.as_ref().and_then(|s| s.source.as_ref()) else {
+        panic!("source")
+    };
+    assert_eq!(
+        (s.node_id.as_slice(), s.service.as_str()),
+        (&[0x1e; 16][..], "storage")
+    );
+    // the S1 spool's boot, never 0 (ruling (a))
+    assert_eq!(s.boot_epoch, 2);
+    let Some(Details::MgtNamespaceSecurityProfileUpdated(m)) =
+        ev.details.as_ref().and_then(|x| x.details.as_ref())
+    else {
+        panic!("details")
+    };
+    assert_eq!((m.from_version, m.to_version, m.encryption_kind), (1, 2, 1));
+    assert_eq!(m.key_fingerprint, FP);
+    // the first version of a namespace without one: 0 -> 1
+    assert!(profile_event().draft(0, 1).is_ok());
+    // no actor_key_digest: field 15 unset
+    let (d0, _) = ProfileEvent {
+        idempotency_digest: None,
+        ..profile_event()
+    }
+    .draft(1, 2)
+    .unwrap();
+    let d0 = nv_stx_telemetry::audit::decode(&d0.data).unwrap();
+    assert!(d0.event().idempotency_digest.is_empty());
+    // DENY: the codec refuses a skipped version; the closure's refusal commits nothing
+    assert_eq!(
+        profile_event().draft(1, 3).unwrap_err().code(),
+        err::ERR_INTERNAL
+    );
+}
+
+/// The XO's required check at the storage end: the 2xx a commit (or its replay) answers carries an AuditRef CP-023's
+/// `check_route_audit` accepts for this namespace, and refuses for another namespace or tenant.
+#[test]
+fn kms2e_ii_a2_the_2xx_audit_ref_passes_cp023s_check_for_this_namespace_only() {
+    let u = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated {
+        version: 2,
+        audit: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 9,
+        },
+        audit_event_id: [0xae; 16],
+        replayed: false,
+    };
+    let r = DispatchResponse {
+        status: 200,
+        body: Vec::new(),
+        etag_revision: Some(2),
+        audit_ref: profile_audit_ref(grant_scope(), &u),
+    };
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x61; 16], &[0x81; 16]),
+        Ok(())
+    );
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x61; 16], &[0x82; 16]),
+        Err(dispatch::AuditRefusal::Scope)
+    );
+    assert_eq!(
+        dispatch::check_route_audit(&r, &[0x62; 16], &[0x81; 16]),
+        Err(dispatch::AuditRefusal::Scope)
+    );
+    // a replay answers the same reference
+    let replay = profile_audit_ref(grant_scope(), &{
+        let mut v = u;
+        v.replayed = true;
+        v
+    });
+    assert_eq!(replay, r.audit_ref);
+}
+
+/// The route's constants are the registry's (SEAM-17 generated route table), not storage's own copy.
+#[test]
+fn kms2e_ii_a2_profile_operation_and_action_are_the_registrys() {
+    let row = nv_stx_mgmt_api::generated::routes::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == PROFILE_OPERATION)
+        .unwrap();
+    assert_eq!(row.audit_code.map(u32::from), Some(PROFILE_ACTION));
+}
+
+/// XO condition 1 (ruling (a), DENY): with no S1 spool (`None`) or a boot of 0, `admit_update` (the step
+/// `ProductHandler::update` runs before it mints an ID or touches CP-019) refuses `ERR_DEPENDENCY_UNAVAILABLE`, which
+/// `update` renders as a 503 problem; the kernel clock, the live view (CP-019's namespace read) and so the grant and
+/// any transaction are never reached: zero reads of each. ALLOW (non-vacuity): the same request with boot 3 reads the
+/// clock once and the live view once and is granted, naming boot 3.
+#[test]
+fn kms2e_ii_a2_no_spool_or_boot_0_refuses_the_update_503_before_any_read() {
+    let now = 1_800_000_000_000i128;
+    let mut req = profile_request();
+    req.deadline_unix_ms = 1_800_000_002_000;
+    let clocks = std::cell::Cell::new(0u32);
+    let reads = std::cell::Cell::new(0u32);
+    let read_clock = || {
+        clocks.set(clocks.get() + 1);
+        clock(now, 0)
+    };
+    let live = |s: nv_stx_types::NamespaceScope| -> Result<ProfileLive, ErrorCode> {
+        reads.set(reads.get() + 1);
+        Ok(admitted_live(s))
+    };
+    let local = grant_local();
+    for boot in [None, Some(0)] {
+        let refused = admit_update(&req, boot, read_clock, live, &local)
+            .err()
+            .unwrap_or_else(|| panic!("boot {boot:?} was admitted"));
+        assert_eq!(refused, err::ERR_DEPENDENCY_UNAVAILABLE, "boot {boot:?}");
+        let r = dispatch::problem_response(refused, &RID).unwrap();
+        assert_eq!(r.status, 503, "boot {boot:?}");
+        assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
+        assert!(r.audit_ref.is_empty() && r.etag_revision.is_none());
+    }
+    assert_eq!((clocks.get(), reads.get()), (0, 0));
+    // ALLOW: a real boot reaches the clock and the live view once each and is granted
+    let a = admit_update(&req, Some(3), read_clock, live, &local).unwrap();
+    assert_eq!(a.boot_epoch, 3);
+    assert_eq!(a.grant.scope(), grant_scope());
+    assert_eq!((clocks.get(), reads.get()), (1, 1));
+}
+
+/// XO condition 2 (ruling (a), ALLOW): a real boot (3) lands in the T1 row. The admitted update's event is built by
+/// `ProfileEvent::of` exactly as `update` builds it, its outbox draft's data decodes with the SEAM-18 codec, and
+/// `source.live` names boot epoch 3, this node and service `storage`; field 13 (trace_id) is empty, field 12 is the
+/// dispatch's request ID, and the draft carries no trace ID.
+#[test]
+fn kms2e_ii_a2_a_real_boot_lands_in_the_t1_row() {
+    use nv_stx_telemetry::audit::proto::audit_source::Source;
+    let mut req = profile_request();
+    req.deadline_unix_ms = 1_800_000_002_000;
+    let local = grant_local();
+    let a = admit_update(
+        &req,
+        Some(3),
+        || clock(1_800_000_000_000, 0),
+        |s| Ok(admitted_live(s)),
+        &local,
+    )
+    .unwrap();
+    let event = ProfileEvent::of(
+        &a.input,
+        a.boot_epoch,
+        &local,
+        5,
+        (
+            nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+            [0xae; 16],
+            nv_stx_types::id::OutboxEventId::from_bytes([0xe1; 16]).unwrap(),
+        ),
+        RID,
+        1_800_000_000_000_000_000,
+    );
+    let (draft, _) = event.draft(1, 2).unwrap();
+    assert_eq!(draft.trace_id, None);
+    let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
+    let ev = d.event();
+    let Some(Source::Live(s)) = ev.source.as_ref().and_then(|s| s.source.as_ref()) else {
+        panic!("source {:?}", ev.source)
+    };
+    assert_eq!(s.boot_epoch, 3);
+    assert_eq!(s.node_id, local.issuer.node.as_bytes().to_vec());
+    assert_eq!(s.service, "storage");
+    assert!(ev.trace_id.is_empty());
+    assert_eq!(ev.request_id, RID);
+}
+
+fn updated(replayed: bool) -> nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated {
+    nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileUpdated {
+        version: 2,
+        audit: nv_stx_metadata::authority::OutboxPosition {
+            partition: 0,
+            commit_order: 9,
+        },
+        audit_event_id: [0xae; 16],
+        replayed,
+    }
+}
+
+fn problem(r: &DispatchResponse) -> serde_json::Value {
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+/// nv-stx5's riders (g) and (h) at storage's answer. A replay's answer is byte-identical to the first one's (status,
+/// body, ETag and the rebuilt AuditRef). DENY: the concurrent loser's `MD_CONFLICT` (two first requests under one key,
+/// the second losing the 0x0B insert) is answered as the registry renders it, retryable (`overloaded`, retry class
+/// `backoff`, effect `none`): never a 2xx and never `ERR_IDEMPOTENCY_KEY_REUSED`; CP-023 passes any non-200 through.
+#[test]
+fn kms2e_ii_a2_a_replay_answers_byte_identically_and_a_concurrent_loser_may_retry() {
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let first = profile_answer(Ok(updated(false)), grant_scope(), &RID, commit);
+    let replay = profile_answer(Ok(updated(true)), grant_scope(), &RID, commit);
+    assert_eq!(first.status, 200);
+    assert_eq!(replay, first);
+    assert_eq!(
+        dispatch::check_route_audit(&replay, &[0x61; 16], &[0x81; 16]),
+        Ok(())
+    );
+    let lost = profile_answer(
+        Err(nv_stx_errors::NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build()),
+        grant_scope(),
+        &RID,
+        commit,
+    );
+    assert!(!(200..300).contains(&lost.status), "{}", lost.status);
+    assert!(lost.audit_ref.is_empty());
+    let p = problem(&lost);
+    assert_eq!(p["detail_code"], "MD_CONFLICT");
+    assert_eq!(p["code"], "overloaded");
+    assert_eq!(p["retry"]["class"], "backoff");
+    assert_eq!(p["effect"], "none");
+    let entry = nv_stx_errors::registry::lookup(nv_stx_errors::md::MD_CONFLICT).unwrap();
+    assert_eq!(
+        lost.status,
+        u32::from(nv_stx_errors::map::problem::http_status_for(entry))
+    );
+    // PRESERVE: a changed request under the same key is the 409
+    let reused = profile_answer(
+        Err(nv_stx_errors::NvStxError::builder(err::ERR_IDEMPOTENCY_KEY_REUSED).build()),
+        grant_scope(),
+        &RID,
+        commit,
+    );
+    assert_eq!(reused.status, 409);
+    assert_eq!(
+        problem(&reused)["detail_code"],
+        "ERR_IDEMPOTENCY_KEY_REUSED"
+    );
+}

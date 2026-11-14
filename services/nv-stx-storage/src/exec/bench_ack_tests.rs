@@ -1474,3 +1474,45 @@ fn ruling_b_one_sync_puts_issued_out_of_stamp_order_publish_in_stamp_order() {
     ack.finish(&second);
     ack.finish(&other);
 }
+
+/// E5b tail run (XO ruling 3, 12 November 2026), the product half: with no hold file set (every product build, which
+/// has no setter and refuses the key, and a bed start without the key) a publication never waits.
+#[test]
+fn e5b_no_hold_file_never_holds_a_publication() {
+    let ack = BenchAck::default();
+    let t0 = Instant::now();
+    assert!(!ack.hold());
+    assert!(t0.elapsed() < Duration::from_secs(1));
+}
+
+/// E5b tail run, bed half: a set hold file holds a publication while it exists (DENY: no return while it is there)
+/// and lets it go once it is removed; a set file that is absent holds nothing (PRESERVE).
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn e5b_a_hold_file_holds_a_publication_while_it_exists() {
+    let dir = std::env::temp_dir().join(format!("nvstx-e5b-hold-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("publication-hold");
+    let _ = std::fs::remove_file(&file);
+    let ack = Arc::new(BenchAck::default());
+    ack.set_publication_hold(Some(file.clone()));
+    // PRESERVE: set but absent, nothing waits
+    assert!(!ack.hold());
+    std::fs::write(&file, b"").unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let h = {
+        let (ack, done) = (Arc::clone(&ack), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let held = ack.hold();
+            done.store(true, Ordering::SeqCst);
+            held
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    // DENY: the file is there, the publication has not gone on
+    assert!(!done.load(Ordering::SeqCst));
+    std::fs::remove_file(&file).unwrap();
+    assert!(h.join().unwrap(), "it waited, then went on");
+    assert!(done.load(Ordering::SeqCst));
+    let _ = std::fs::remove_dir(&dir);
+}

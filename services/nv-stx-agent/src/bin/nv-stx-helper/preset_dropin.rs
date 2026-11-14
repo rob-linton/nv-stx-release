@@ -1,0 +1,89 @@
+//! `install_unit`: the preset drop-in half of SEAM-19 §3.6 `InstallUnit` (S1.4 (a); §3.5 "rendered limits come from a
+//! drop-in, never from edits to the unit"; §3.8 "Render outputs" (1)).
+//!
+//! After `drain-queue`'s shared steps and the persisted-epoch check (`DEP_MODE_EPOCH_STALE`, as for `install_release`):
+//! 1. the unit must be the `.service` of a row of the compiled provider-unit table
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS`, the units `UnitControl` controls; any other unit is refused;
+//! 2. the values must pass [`PresetDropIn::check`] (the parser already ran it; the authority re-checks), and an
+//!    `allowed_cpus` list must lie within the node's online CPUs (`/sys/devices/system/cpu/online`, read beneath the
+//!    root; unreadable is refused, never a pass);
+//! 3. the helper renders the text itself ([`PresetDropIn::render`], the one renderer) and writes
+//!    `/usr/local/lib/systemd/system/<row's service>.d/50-nv-stx-preset.conf` with `UnitControl`'s writer (root 0644,
+//!    temporary name, `fsync`, rename, directory `fsync`, every directory root-owned and not group- or
+//!    other-writable): the path is built from the compiled row and [`PRESET_DROPIN`], never from the request;
+//! 4. `systemctl daemon-reload`. A running service is not restarted: the limits bind at its next start, which the agent
+//!    asks for after this request.
+
+use nv_stx_config::bootstrap::{INTERIM_PROVIDER_UNITS, InterimProviderUnit};
+use nv_stx_config::helper::UnitName;
+use nv_stx_config::placement::parse_cpu_list;
+use nv_stx_config::preset::{PRESET_DROPIN, PresetDropIn};
+
+use crate::fsview::{self, Kind};
+use crate::queue::{Refusal, errno};
+use crate::unit_control::{Call, Host, Systemctl, ran, write_dropin_named};
+
+/// The node's online CPUs, relative to `/`.
+const ONLINE_CPUS_REL: &str = "sys/devices/system/cpu/online";
+
+/// The most bytes read from it.
+const MAX_ONLINE_BYTES: u64 = 4096;
+
+/// The compiled row whose service `unit` is, or the refusal naming it.
+fn row_of(unit: &UnitName) -> Result<&'static InterimProviderUnit, Refusal> {
+    // SEAM-19 INV-DEP-34: only a unit of the compiled provider-unit table, never a unit the request invents
+    INTERIM_PROVIDER_UNITS
+        .iter()
+        .find(|r| r.service == unit.as_str())
+        .ok_or_else(|| {
+            Refusal::refused(format!(
+                "unit {} is not the service of a compiled provider-unit row, so it is not a unit the helper writes a preset drop-in for",
+                unit.as_str()
+            ))
+        })
+}
+
+/// The node's online CPUs, read beneath the root.
+fn online_cpus(h: &Host) -> Result<Vec<usize>, Refusal> {
+    let shown = format!("/{ONLINE_CPUS_REL}");
+    let fd = fsview::open_file(&h.root, ONLINE_CPUS_REL).map_err(|e| errno(&shown, e))?;
+    let m = fsview::meta(&fd).map_err(|e| errno(&shown, e))?;
+    if m.kind != Kind::Regular || m.uid != h.root_uid {
+        return Err(Refusal::refused(format!(
+            "{shown} is not a root-owned regular file"
+        )));
+    }
+    let b = fsview::read_bounded(fd, MAX_ONLINE_BYTES).map_err(|e| errno(&shown, e))?;
+    let t =
+        std::str::from_utf8(&b).map_err(|_| Refusal::refused(format!("{shown} is not text")))?;
+    parse_cpu_list(t.strip_suffix('\n').unwrap_or(t))
+        .map_err(|_| Refusal::refused(format!("{shown} is not a CPU list")))
+}
+
+/// Writes `unit`'s preset drop-in and reloads systemd (module doc).
+pub(crate) fn install_unit(
+    h: &Host,
+    unit: &UnitName,
+    dropin: &PresetDropIn,
+    sys: &mut dyn Systemctl,
+) -> Result<String, Refusal> {
+    let row = row_of(unit)?;
+    dropin
+        .check()
+        .map_err(|rule| Refusal::refused(format!("the drop-in values break a rule: {rule}")))?;
+    if let Some(cpus) = &dropin.allowed_cpus {
+        let online = online_cpus(h)?;
+        // SEAM-19 INV-DEP-27: a unit is never pinned to a CPU the node does not have
+        if let Some(c) = cpus.cpus().iter().find(|c| !online.contains(c)) {
+            return Err(Refusal::refused(format!(
+                "allowed_cpus names CPU {c}, which is not online on this node"
+            )));
+        }
+    }
+    write_dropin_named(h, row.service, PRESET_DROPIN, &dropin.render())?;
+    ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
+    Ok(format!(
+        "{}.d/{PRESET_DROPIN} written for preset {}; systemd reloaded",
+        row.service, dropin.preset
+    ))
+}

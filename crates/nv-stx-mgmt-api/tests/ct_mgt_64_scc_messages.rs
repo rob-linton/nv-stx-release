@@ -26,8 +26,10 @@ use std::path::PathBuf;
 
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
-    CAP_KMS_ADMIN_V1, Hello, HelloAck, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Role, ScBody,
-    ScMessage, SccRefusal, check_hello, check_hello_ack, decode_packet, encode_packet,
+    CAP_KMS_ADMIN_V1, DispatchOrigin, HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck,
+    HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, ProductDispatch,
+    ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal, check_hello,
+    check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
     may_relay_kms_admin,
 };
 use prost::Message as _;
@@ -123,7 +125,56 @@ fn expected_body(name: &str) -> ScBody {
         "kms-admin-result" => ScBody::KmsAdminResult(KmsAdminResult {
             result: vec![0x10, 0x01, 0x18, 0x02],
         }),
+        "product-dispatch" => ScBody::ProductDispatch(dispatch(Some(provider_origin()))),
+        "product-dispatch-middle" => ScBody::ProductDispatch(ProductDispatch {
+            part: 2,
+            last: false,
+            fragment: b"abc".to_vec(),
+            ..dispatch(Some(host_origin()))
+        }),
+        "product-dispatch-no-origin" => ScBody::ProductDispatch(dispatch(None)),
+        "product-dispatch-result" => ScBody::ProductDispatchResult(ProductDispatchResult {
+            request_id: rid(),
+            part: 1,
+            last: true,
+            fragment: vec![0x08, 0xc8, 0x01],
+        }),
         other => panic!("no expected value for ok case {other}"),
+    }
+}
+
+/// The reference's request ID: bytes 0x41..=0x50 (an obviously fake fixed pattern).
+fn rid() -> Vec<u8> {
+    (0x41u8..=0x50).collect()
+}
+
+fn provider_origin() -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Provider(ProviderOrigin {
+            provider_code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: vec![0xc2; 32],
+        })),
+    }
+}
+
+fn host_origin() -> DispatchOrigin {
+    DispatchOrigin {
+        from: Some(OriginFrom::Host(HostOrigin {})),
+    }
+}
+
+/// `ProductDispatch` metadata, part 0, last, carrying a fragment that opens a `DispatchRequest` with the request ID.
+fn dispatch(origin: Option<DispatchOrigin>) -> ProductDispatch {
+    let mut fragment = vec![0x0a, 0x10];
+    fragment.extend(rid());
+    ProductDispatch {
+        request_id: rid(),
+        role: "metadata".into(),
+        part: 0,
+        last: true,
+        fragment,
+        origin,
     }
 }
 
@@ -157,7 +208,7 @@ fn ct_mgt_64_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
-    assert_eq!(count("packet", true), 7);
+    assert_eq!(count("packet", true), 11);
     assert_eq!(count("packet", false), 4);
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
@@ -304,8 +355,8 @@ fn ct_mgt_64_hello_major_check() {
 #[test]
 fn ct_mgt_64_deny_empty_envelope() {
     assert_eq!(decode_packet(&[]), Err(SccRefusal::EmptyEnvelope));
-    // An envelope whose only field is a tag this version does not define.
-    let unknown = [0x2a, 0x02, 0x08, 0x01];
+    // An envelope whose only field is a tag this version does not define (7, length-delimited).
+    let unknown = [0x3a, 0x02, 0x08, 0x01];
     assert_eq!(decode_packet(&unknown), Err(SccRefusal::EmptyEnvelope));
     assert_eq!(
         decode_packet(&ScMessage { body: None }.encode_to_vec()),
@@ -470,4 +521,97 @@ fn ct_mgt_64_debug_redacts_token_and_payloads() {
         assert!(d.contains("<18 bytes>"), "{d}");
         assert!(!d.contains("SHARE") && !d.contains("83, 72"), "{d}");
     }
+}
+
+#[test]
+fn ct_mgt_64_origin_of_each_fixture() {
+    let all = cases();
+    let origin_of = |name: &str| {
+        let c = all.iter().find(|c| c.name == name).expect(name);
+        let ScBody::ProductDispatch(d) = decode_packet(&c.bytes).unwrap() else {
+            panic!("{name}: not a ProductDispatch")
+        };
+        check_origin(d.origin.as_ref())
+    };
+    // Allow: a forwarded cp-023 REQUEST and the agent's own dispatch.
+    assert_eq!(
+        origin_of("product-dispatch"),
+        Ok(Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        })
+    );
+    assert_eq!(origin_of("product-dispatch-middle"), Ok(Origin::Host));
+    // Deny: the wire decodes without an origin, and the check refuses it before any handler runs.
+    assert_eq!(
+        origin_of("product-dispatch-no-origin"),
+        Err(SccRefusal::OriginMissing)
+    );
+}
+
+#[test]
+fn ct_mgt_64_origin_deny_malformed_allow_well_formed() {
+    // Deny: an origin with `from` unset is as absent as no origin.
+    assert_eq!(
+        check_origin(Some(&DispatchOrigin { from: None })),
+        Err(SccRefusal::OriginMissing)
+    );
+    assert_eq!(check_origin(None), Err(SccRefusal::OriginMissing));
+    let with = |code: u32, name: &str, digest: Vec<u8>| DispatchOrigin {
+        from: Some(OriginFrom::Provider(ProviderOrigin {
+            provider_code: code,
+            provider: name.into(),
+            release_digest: digest,
+        })),
+    };
+    let long = "p".repeat(65);
+    for (why, o) in [
+        ("code 0", with(0, "cp-023", vec![0xc2; 32])),
+        ("empty name", with(0x0101, "", vec![0xc2; 32])),
+        ("65-byte name", with(0x0101, &long, vec![0xc2; 32])),
+        ("name with a space", with(0x0101, "cp 023", vec![0xc2; 32])),
+        ("31-byte digest", with(0x0101, "cp-023", vec![0xc2; 31])),
+        ("33-byte digest", with(0x0101, "cp-023", vec![0xc2; 33])),
+        ("zero digest", with(0x0101, "cp-023", vec![0; 32])),
+    ] {
+        assert_eq!(
+            check_origin(Some(&o)),
+            Err(SccRefusal::OriginMalformed),
+            "{why}"
+        );
+    }
+    // Allow: a 64-byte name and any non-zero code are well formed; the handler's allowlist decides what they may name.
+    let edge = "p".repeat(64);
+    assert!(matches!(
+        check_origin(Some(&with(0x0102, &edge, vec![0x01; 32]))),
+        Ok(Origin::Provider { code: 0x0102, .. })
+    ));
+}
+
+#[test]
+fn ct_mgt_64_product_dispatch_only_to_an_offering_role() {
+    let storage = |caps: &[&str]| {
+        check_hello_ack(&expected_token(), Role::Storage, &ack(Role::Storage, caps))
+            .expect("ack accepted")
+    };
+    // Allow: storage offered mgmt-handler.v1:metadata.
+    let offered = storage(&["mgmt-handler.v1:metadata"]);
+    assert!(may_product_dispatch(&offered, HandlerRole::Metadata));
+    // Deny: a role it did not offer, a role another service answers, and no offer at all.
+    assert!(!may_product_dispatch(&offered, HandlerRole::Authorization));
+    assert!(!may_product_dispatch(&offered, HandlerRole::S3Adapter));
+    assert!(!may_product_dispatch(&storage(&[]), HandlerRole::Metadata));
+    // Deny: an lb that claims a storage handler; the role's service decides, not the capability string alone.
+    let lb = check_hello_ack(
+        &expected_token(),
+        Role::Lb,
+        &ack(
+            Role::Lb,
+            &["mgmt-handler.v1:metadata", "mgmt-handler.v1:s3_adapter"],
+        ),
+    )
+    .expect("ack accepted");
+    assert!(!may_product_dispatch(&lb, HandlerRole::Metadata));
+    assert!(may_product_dispatch(&lb, HandlerRole::S3Adapter));
 }

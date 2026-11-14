@@ -234,6 +234,11 @@ impl Verifier {
 
     /// `serve` on `listen`, with the member key in `dir` (drawn at the first start, read at a restart).
     fn spawn(&self, listen: &str) -> (Proc, Run) {
+        self.spawn_with(listen, &[])
+    }
+
+    /// [`Verifier::spawn`] with `extra` arguments.
+    fn spawn_with(&self, listen: &str, extra: &[&str]) -> (Proc, Run) {
         let run_file = self.dir.0.join("serve.run");
         let _ = std::fs::remove_file(&run_file);
         let mut p = Proc(
@@ -249,6 +254,7 @@ impl Verifier {
                 .arg("--member-key")
                 .arg(self.dir.0.join("member.key"))
                 .args(["--heartbeat-ms", "200"])
+                .args(extra)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(
@@ -266,17 +272,9 @@ impl Verifier {
     }
 }
 
-/// The relay over the agent's feed client against `run`, fresh while the feed is at most `staleness_ms` old, and the
-/// CP-023 leaf it admits.
-fn relay_against(
-    v: &Verifier,
-    run: &Run,
-    b: &Bed,
-    rec: &Arc<Recorder>,
-    staleness_ms: u64,
-) -> (Arc<KmsRelay>, Arc<CertifiedKey>) {
-    // The cluster's signed bundle (test provisioning): the verifier's domain and cluster, its development root and the
-    // bed CA as the svc plane, its member key as the one feed signer.
+/// `[identity.store]` for the cluster's signed bundle (test provisioning): the verifier's domain and cluster, its
+/// development root and the bed CA as the svc plane, its member key as the one admission and feed signer.
+fn signed_store(v: &Verifier, run: &Run, b: &Bed) -> IdentityStore {
     let member =
         b.ca.issue_for_point(
             "verifier member",
@@ -311,26 +309,39 @@ fn relay_against(
     let (bytes, pin) = sign_bundle(&content).unwrap();
     let path = v.dir.0.join("bundle.cbor");
     std::fs::write(&path, bytes).unwrap();
-    let (trust, bundle) = source::load_trust(
-        &IdentityStore {
-            root_spki_sha256: pin,
-            trust_bundle: path,
-        },
-        0,
-    )
-    .unwrap();
+    IdentityStore {
+        root_spki_sha256: pin,
+        trust_bundle: path,
+    }
+}
+
+/// `[identity.feed]` naming `v`'s one member at `run`.
+fn feed_of(v: &Verifier, run: &Run) -> IdentityFeed {
+    IdentityFeed {
+        voters: vec![FeedVoter {
+            member_id: run.member_id,
+            node: v.vnode,
+            addr: run.addr,
+        }],
+        cluster_id: run.feed_cluster,
+        max_staleness_s: 120,
+        max_clock_skew_s: 300,
+    }
+}
+
+/// The relay over the agent's feed client against `run`, fresh while the feed is at most `staleness_ms` old, and the
+/// CP-023 leaf it admits.
+fn relay_against(
+    v: &Verifier,
+    run: &Run,
+    b: &Bed,
+    rec: &Arc<Recorder>,
+    staleness_ms: u64,
+) -> (Arc<KmsRelay>, Arc<CertifiedKey>) {
+    let (trust, bundle) = source::load_trust(&signed_store(v, run, b), 0).unwrap();
     // The agent's feed client, presenting its MK certificate, against the live verifier.
     let held = source::start_feed(
-        &IdentityFeed {
-            voters: vec![FeedVoter {
-                member_id: run.member_id,
-                node: v.vnode,
-                addr: run.addr,
-            }],
-            cluster_id: run.feed_cluster,
-            max_staleness_s: 120,
-            max_clock_skew_s: 300,
-        },
+        &feed_of(v, run),
         &bundle,
         &b.id.keys,
         b.id.certified.cert[1].as_ref(),
@@ -468,3 +479,7 @@ fn s4_17_e2e_a_verifier_restart_reopens_the_relay_within_the_retry_interval() {
         "back at 200 after {took:?}"
     );
 }
+
+/// WP-D3-17 L1: the device attestation loop against the same real verifier.
+mod attest;
+mod service;

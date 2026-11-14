@@ -186,6 +186,23 @@ impl<'a> GatherWrite<'a> {
     }
 }
 
+/// S6.29 (Rob's ruling q121, "ship whatever is fastest"; SEAM-04 owner's OK, 13 November 2026): how a batch's record
+/// bytes reach the file. Advisory only: it chooses the descriptor a write goes through and nothing else; the bytes,
+/// offsets, framing and receipts are the same in every variant, and the covering `fdatasync` still precedes every
+/// receipt (INV-PF-11). A store that cannot honour it writes as [`WriteIo::Pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteIo {
+    /// The pool's own setting (CP-014: `data_write_direct`); every internal writer and every caller that does not
+    /// choose.
+    #[default]
+    Pool,
+    /// Large records `O_DIRECT` where the store's other conditions allow it (CP-014: at least `data_direct_min_bytes`,
+    /// page-aligned, the pool not latched to buffered); otherwise buffered, never an error.
+    Direct,
+    /// Every record through the page cache.
+    Buffered,
+}
+
 /// S6.27: a [`WriteBatch`] of [`GatherWrite`]s.
 #[derive(Clone, Copy, Debug)]
 pub struct GatherBatch<'a> {
@@ -194,6 +211,8 @@ pub struct GatherBatch<'a> {
     pub records: &'a [GatherWrite<'a>],
     /// As [`WriteBatch::stream`].
     pub stream: Option<StagingLeaseId>,
+    /// As [`WriteBatch::io`].
+    pub io: WriteIo,
 }
 
 /// §3.21 `WriteBatch`.
@@ -206,6 +225,9 @@ pub struct WriteBatch<'a> {
     /// lease), so the stream's segments hold only its records and [`EncodedStore::release_stream`] can reclaim them
     /// whole. Every record must carry this lease. `None` is the shared lane.
     pub stream: Option<StagingLeaseId>,
+    /// S6.29 q121: the batch's write path ([`WriteIo`]); one hint for the whole batch, which is one writer's (one PUT's)
+    /// records. A store never writes a batch's records under another batch's hint.
+    pub io: WriteIo,
 }
 
 /// (0.14) One segment a stream wrote, named exactly as its receipts' locators name it: the kernel's RECLAIM scope
@@ -435,6 +457,7 @@ pub trait EncodedStore: Send + Sync + 'static {
                     media: batch.media,
                     records: &records,
                     stream: batch.stream,
+                    io: batch.io,
                 },
             )
             .await
