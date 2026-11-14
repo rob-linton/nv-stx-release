@@ -206,6 +206,7 @@ const SMALL: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: 0,
+    direct_min_object_bytes: 0,
 };
 
 /// Two PUT sessions of three records each over ONE pool, written concurrently on one current-thread task; through the
