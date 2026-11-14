@@ -149,6 +149,24 @@ pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 2] = [
     ),
 ];
 
+/// The supplementary groups each [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] account may join, as `(instance, groups)`, in
+/// the same order (SEAM-19 §3.4 accounts table: `nvstx-cp023` joins `nvstx-mdadmin` only to reach the CP-019 broker
+/// socket; `nvstx-authnreference` joins none). The ceiling `nv-stx-helper` holds a release's `sysusers.d` fragment to
+/// (`core_layout::parse_release_sysusers`).
+pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 2] = [
+    ("cp-023", &["nvstx-mdadmin"]),
+    (INTERIM_AUTHN_REF_INSTANCE, &[]),
+];
+
+/// The groups [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] lists for exactly `instance`, or `None`.
+#[must_use]
+pub fn interim_provider_account_groups(instance: &str) -> Option<&'static [&'static str]> {
+    INTERIM_PROVIDER_ACCOUNT_GROUPS
+        .iter()
+        .find(|(i, _)| *i == instance)
+        .map(|&(_, g)| g)
+}
+
 /// The reference `AuthenticationProvider`'s instance (WP-D3-07 slice 4c).
 pub const INTERIM_AUTHN_REF_INSTANCE: &str = "authn-reference";
 
