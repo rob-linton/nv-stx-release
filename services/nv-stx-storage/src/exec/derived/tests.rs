@@ -247,6 +247,39 @@ fn deny_every_grant_that_does_not_cover_the_output_and_allow_one_that_does() {
     );
 }
 
+/// PD's `max-replicas` as a test fixes it.
+struct Pd(Option<u64>);
+
+impl crate::ec::PdReplicas for Pd {
+    fn max_replicas(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// Rob q125 interim (XO, 14 November 2026, #2413): under an EC layout a derived output (inline only) publishes only
+/// when PD keeps at least m + 1 replicas of its version row. DENY: under 4+2 with PD's count unknown (production's
+/// reader today), 1 or 2, the output is refused ERR_UNSUPPORTED, never published with less than the layout's
+/// tolerance. ALLOW: PD 3 (= m + 1) or more stays inline as before.
+#[test]
+fn q125_a_derived_output_under_ec_publishes_inline_only_when_pd_keeps_m_plus_1_replicas() {
+    let m = 2;
+    for have in [None, Some(1), Some(2)] {
+        assert_eq!(
+            ec_inline_covered(m, &Pd(have)),
+            Err(PublishFailure::Refused(err::ERR_UNSUPPORTED)),
+            "PD {have:?} under 4+2"
+        );
+    }
+    assert_eq!(
+        ec_inline_covered(m, &crate::ec::UnreadPdReplicas),
+        Err(PublishFailure::Refused(err::ERR_UNSUPPORTED)),
+        "production's reader reports unknown"
+    );
+    for have in [3, 5] {
+        assert_eq!(ec_inline_covered(m, &Pd(Some(have))), Ok(()), "PD {have}");
+    }
+}
+
 /// The revocation point is the attempt (SEAM-14, nv-stx7): the grant is checked at the attempt's own time, on the row
 /// that attempt read. ALLOW: a grant expiring at 5 000 ms admits an attempt at 4 999. DENY: the same grant refuses an
 /// attempt at 5 000 (expired between the job's start and its publication), and the same job refuses once the row it

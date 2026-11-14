@@ -89,6 +89,14 @@ pub(crate) fn parse_layout(
     if m < 1 {
         return Err("m must be at least 1 (a layout with no parity protects nothing)");
     }
+    // Rob q125 (#2413 review M1): a body that is not coded is stored as m + 1 copies, one placement each in one
+    // RecordDirectory entry, which holds at most MAX_PLACEMENTS (SEAM-03 record-directory.v1 `placements` 1..=8). A
+    // larger m could never publish its copies, so it is refused at config load, before any write (fail closed)
+    if usize::from(m) >= nv_stx_metadata::records::record_directory::MAX_PLACEMENTS {
+        return Err(
+            "m must be at most 7 (a body that is not coded is stored as m + 1 copies, at most 8 placements)",
+        );
+    }
     let n = k.saturating_add(m);
     if n > MAX_EC_MEMBERS {
         return Err("k + m must be at most 16");
