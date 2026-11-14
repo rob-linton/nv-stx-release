@@ -25,6 +25,8 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 use crate::mgmt::local;
 
+/// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
+mod cluster;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).

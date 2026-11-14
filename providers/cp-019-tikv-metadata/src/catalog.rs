@@ -33,7 +33,7 @@ use core::num::NonZeroU64;
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::trust::{VerifiedTrustBundle, verify_catalog};
 use nv_stx_types::generation::EndpointGeneration;
-use nv_stx_types::id::{EndpointId, NodeId, PrincipalId};
+use nv_stx_types::id::{ClusterId, EndpointId, NodeId, PrincipalId};
 use nv_stx_types::topology::InstanceRef;
 use nv_stx_types::{NamespaceScope, ServiceInstanceRef};
 
@@ -304,6 +304,14 @@ impl ProductStandIns {
             Self::None => None,
             Self::Catalog(c) => Some(c),
         }
+    }
+
+    /// (S1.18 verifier step 4) The cluster the verified catalog names (bound to the trust bundle's cluster at load), the
+    /// one a cluster session's audience is checked against; `None` without a catalog, and a cluster session lookup then
+    /// fails closed (`cluster_session::resolve`).
+    #[must_use]
+    pub fn cluster(&self) -> Option<ClusterId> {
+        self.catalog().map(Catalog::cluster)
     }
 }
 

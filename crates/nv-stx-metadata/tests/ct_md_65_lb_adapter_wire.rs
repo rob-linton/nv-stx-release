@@ -41,12 +41,12 @@ use nv_stx_types::generation::{
     LimitsGeneration, NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
     ProviderProfileGeneration,
 };
-use nv_stx_types::id::DescriptorId;
 use nv_stx_types::id::{
     BucketEncryptionProfileId, BucketId, CredentialId, EndpointId, InstanceId,
     InternalGenerationId, NamespaceId, NamespaceProfileId, PackageId, PrincipalId, ReleaseId,
     SecurityDomainId, TenantId,
 };
+use nv_stx_types::id::{DerivedArtifactId, DescriptorId};
 use nv_stx_types::principal::{PrincipalHome, PrincipalKind};
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::profile::TrustClass;
@@ -370,6 +370,7 @@ fn resolve_read(id_range: bool) -> ResolveRead {
         },
         range: id_range.then(|| ByteRange::new(0, 100).unwrap()),
         window_pages: if id_range { 16 } else { 4 },
+        lineage_aware: false,
     }
 }
 
@@ -448,7 +449,14 @@ fn lb_read_plan(delete_marker: bool) -> LbReadPlan {
         // S4.6: an untagged version, so the golden bytes are unchanged (field 16 costs zero bytes when empty); the
         // tagged round trip is ct_md_65_lb_read_plan_size's worst case
         tags: vec![],
+        // S3.5 slice 3a: an ordinary version; `lb-read-plan-lineage` sets it
+        lineage_ref: None,
     }
+}
+
+/// S3.5 slice 3a: the reference's `LINEAGE` link (16 bytes of 0x51).
+fn lineage() -> DerivedArtifactId {
+    DerivedArtifactId::from_bytes([0x51; 16]).unwrap()
 }
 
 /// The golden two-bucket answer, built here independently of the reference: `logs-2026` (bucket 0x42, owner 0x5A) and
@@ -695,23 +703,17 @@ fn run(c: &Case) -> Result<(), String> {
         }
         "resolve-read" => {
             let v = decode_resolve_read(&c.bytes).map_err(e)?;
-            assert_eq!(
-                v,
-                resolve_read(c.name == "resolve-read-id-range"),
-                "{}",
-                c.name
-            );
+            let mut want = resolve_read(c.name == "resolve-read-id-range");
+            want.lineage_aware = c.name == "resolve-read-lineage-aware";
+            assert_eq!(v, want, "{}", c.name);
             assert_eq!(encode_resolve_read(&v).unwrap(), c.bytes, "{}", c.name);
         }
         "lb-read-plan" => {
             let window: u16 = c.ctx.parse().unwrap();
             let v = decode_lb_read_plan(&c.bytes, window).map_err(e)?;
-            assert_eq!(
-                v,
-                lb_read_plan(c.name == "lb-read-plan-delete-marker"),
-                "{}",
-                c.name
-            );
+            let mut want = lb_read_plan(c.name == "lb-read-plan-delete-marker");
+            want.lineage_ref = (c.name == "lb-read-plan-lineage").then(lineage);
+            assert_eq!(v, want, "{}", c.name);
             assert_eq!(
                 encode_lb_read_plan(&v, window).unwrap(),
                 c.bytes,
@@ -784,7 +786,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // S4.7 (the folder half, request fields 6-7 and answer fields 8-10) adds five ok cases (a request and four
     // answers: gate open with and without an absent ancestor, none present, gate closed) and 33 rejects (11 rp-* chain
     // rules of shape (B), pa-folder*, pa-caller*)
-    assert_eq!((ok.len(), bad.len()), (35, 175), "case set changed");
+    // S3.5 slice 3a adds two ok cases (resolve-read-lineage-aware, lb-read-plan-lineage) and four rejects
+    // (pl-lineage-ref-15, -17, -zero, pl-delete-marker-with-lineage)
+    assert_eq!((ok.len(), bad.len()), (37, 179), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -977,6 +981,50 @@ fn ct_md_65_lb_adapter_wire_golden() {
 /// answer fields 8-10, taken out of the very same bytes, each one decodes (an answer against the same request with its
 /// chain removed too), so no other rule refused it. And the chain the Rust side computes for the reference's key is
 /// exactly the reference's (`request_for` builds it with `FolderChain::of`).
+/// S3.5 slice 3a, the plan's field 17 against the independent reference (`tools/fixture-ref/md_lb_adapter.py`), never
+/// against the writer.
+/// - PRESERVE: the ordinary object's `lb-read-plan` bytes decode with no lineage link and re-encode to themselves, and
+///   the lineage case is exactly those bytes followed by field 17 (tag `8a 01`, length 16, the link), so field 17 moved
+///   no earlier byte. The ResolveRead request likewise only gains field 7 (`38 01`) at its end.
+/// - DENY (strict decode): field 17 of 15 or 17 bytes, all zero, or on a delete marker is refused with its own reason.
+#[test]
+fn s35_lineage_ref_leaves_the_ordinary_plan_unchanged_and_decodes_strictly() {
+    let all = cases();
+    let by = |n: &str| all.iter().find(|c| c.name == n).unwrap().bytes.clone();
+    let plain = by("lb-read-plan");
+    let p = decode_lb_read_plan(&plain, 4).unwrap();
+    assert_eq!(p.lineage_ref, None);
+    assert_eq!(encode_lb_read_plan(&p, 4).unwrap(), plain);
+    let mut field_17 = vec![0x8a, 0x01, 16];
+    field_17.extend([0x51; 16]);
+    assert_eq!(by("lb-read-plan-lineage"), [plain, field_17].concat());
+    assert_eq!(
+        by("resolve-read-lineage-aware"),
+        [by("resolve-read"), vec![0x38, 0x01]].concat()
+    );
+    for (name, why) in [
+        (
+            "pl-lineage-ref-15",
+            "lineage_ref is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-lineage-ref-17",
+            "lineage_ref is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-lineage-ref-zero",
+            "lineage_ref is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-delete-marker-with-lineage",
+            "a delete marker with lineage_ref",
+        ),
+    ] {
+        let e = decode_lb_read_plan(&by(name), 4).unwrap_err();
+        assert_eq!(e.why, why, "{name}");
+    }
+}
+
 #[test]
 fn ct_md_65_s47_folder_rejects_are_refused_for_their_folder_fields() {
     use nv_stx_metadata::lb_adapter::wire::pb;

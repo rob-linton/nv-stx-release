@@ -22,9 +22,19 @@
 //! (the store refuses a stale entry). A grant exists only once its lease record is committed in the store; a record
 //! that does not commit refuses the grant. A refusal writes nothing.
 //!
-//! **Decision only.** No key is generated or released: the genesis policy admits only `prewrapped-pool`, so a grant
-//! carries no material and its frame never sets `SECRET_BODY`. Nothing is committed through consensus and no K1 audit
-//! record is written: `audit_ref` names the entry's audit index.
+//! 4. (WP-M0-20 task 4c slice 2a) `REQUEST` `IssueDekBatch` → the same decision for a `DekBatch` proposal (SEAM-22
+//!    §3.10 "Pool batches"): decided first with no key operation, then the batch is generated and wrapped through
+//!    CP-022 under the exact current version (`aes256-kwp-ctx-v1`, the KEK opened from its `Software` form under the
+//!    namespace's NRK), decided again with its `wrapped_digest`, its pool lease recorded, and only then sent: a
+//!    `LeaseGrant` whose material is the `DekBatch`, in a `SECRET_BODY` frame;
+//! 5. `REQUEST` `UnwrapDeks` → the whole-entry rows and per-item checks of SEAM-22 §3.10 "Remote unwrap"; each granted
+//!    item is unwrapped through CP-022 under the KMS's own version record and derived `WrapContext v1`, and the answer
+//!    carries one DEK or status per item (`SECRET_BODY` when a DEK is carried). Nothing is written for it.
+//!
+//! **Material.** An `AcquireLease` grant carries none (the genesis policy admits only `prewrapped-pool`). Pool DEKs
+//! leave only as above; every DEK the server holds sits in a locked slot until it is copied into a wiped frame buffer.
+//! Nothing is committed through consensus and no K1 audit record is written: `audit_ref` names the entry's audit
+//! index.
 //!
 //! **Admission.** The session's admission ID, generation, admitted role and admission expiry are the verified
 //! decision's ([`crate::client_admission`]); the session must also name a node and instance the store assigns to its
@@ -47,28 +57,31 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{NegotiatedSecurity, PeerAuthAlg, TlsProfile, verify_negotiated};
 use nv_stx_kms_core::policy::{
     AuditIndex, AuditReserveTier, DenyDetail, DenyRow, KeyVersionState, LeaseDecision, LeaseKind,
-    LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, decide_lease,
+    LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, UnwrapItem, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
 use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
+use nv_stx_kms_proto::envelope::WrappedDek;
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
 };
+use nv_stx_kms_proto::keyref::KeyVersion;
 use nv_stx_kms_proto::lease_types::{
-    AuthClass, AuthorityStamp, KeyTransportReport, KeyTransportReportParts, KxClass, Separation,
-    TransportKind,
+    AuthClass, AuthorityStamp, KeySelector, KeyTransportReport, KeyTransportReportParts, KxClass,
+    Separation, TransportKind,
 };
 use nv_stx_kms_proto::messages::{
-    self as wire, Message, NODE_MODE_DEVELOPMENT, ProtocolVersion, VERSION_STATE_ACTIVE,
-    VERSION_STATE_DECRYPT_ONLY,
+    self as wire, MATERIAL_CHANNEL_ONLY, MAX_BATCH_HARD, MAX_UNWRAP_BATCH_HARD, Message,
+    NODE_MODE_DEVELOPMENT, ProtocolVersion, VERSION_STATE_ACTIVE, VERSION_STATE_DECRYPT_ONLY,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyStatus, KmsClientRole, ReleaseMode};
+use nv_stx_kms_proto::wrap_context::{WrapAlg, WrapContext, WrapContextFields};
 use nv_stx_locks::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_types::canon::Cbe;
 use nv_stx_types::generation::{InstanceGeneration, TimePolicyGeneration};
 use nv_stx_types::id::{
-    AdmissionId, InstanceId, KeyAuthorityId, KeyRequestId, KmsMemberId, LeaseId, NodeId,
+    AdmissionId, InstanceId, KeyAuthorityId, KeyId, KeyRequestId, KmsMemberId, LeaseId, NodeId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -97,11 +110,12 @@ const SIG_ECDSA_P384: u16 = 0x0503;
 const ORIGIN: &str = "nv-stx-kms";
 
 /// The session limits this server announces (`HelloAck.limits`, within the codec's bounds, SEAM-15 §3.24): requests
-/// are served one at a time, no batch method is carried, the lease TTL is the development policy's.
+/// are served one at a time; `IssueDekBatch` and `UnwrapDeks` up to the hard limits (the policy's `pool.max_batch`
+/// may refuse a smaller batch); the lease TTL is the development policy's.
 const LIMITS: wire::Limits = wire::Limits {
     max_inflight: 1,
-    max_batch: 1,
-    max_unwrap_batch: 1,
+    max_batch: MAX_BATCH_HARD,
+    max_unwrap_batch: MAX_UNWRAP_BATCH_HARD,
     max_ttl_ms: DEV_MAX_TTL_MS,
     max_body: DEFAULT_MAX_BODY,
 };
@@ -123,7 +137,8 @@ pub(crate) struct Authority {
     /// The last entry index applied, from the store's AuSK-authenticated `applied` stamp at open.
     pub(crate) applied: Mutex<u64>,
     /// Every `local-software` namespace's NRK, opened at unseal (kms-core keeps them in locked slots); lent only to
-    /// a rotation's CP-022 KEK generation ([`crate::admin`]).
+    /// CP-022 custody calls: a rotation's KEK generation ([`crate::admin`]) and the pool DEK issue and unwrap, which
+    /// open a version's KEK under it for the call.
     pub(crate) roots: NamespaceRoots,
 }
 
@@ -566,51 +581,44 @@ impl Session<'_> {
         Ok((ack, admitted))
     }
 
-    /// One `AcquireLease`: the decision over the store's view, as a `RESPONSE` body.
-    fn acquire(&self, a: &Admitted, req: &wire::Request, body: &[u8]) -> wire::Response {
-        match self.decide(a, req, body) {
+    /// One request (`AcquireLease`, `IssueDekBatch` or `UnwrapDeks`): the decision over the store's view, as a
+    /// `RESPONSE` body.
+    fn answer(&self, a: &Admitted, req: &wire::Request, body: &[u8]) -> wire::Response {
+        // a request names the session's own scope (SEAM-15 §3.12.1); the codec tied the key domain to it
+        if req.scope != a.scope {
+            return refusal(KeyStatus::NamespaceMismatch, None);
+        }
+        let (method, r) = match &req.body {
+            Some(wire::request::Body::AcquireLease(acq)) => {
+                ("AcquireLease", self.decide(a, req, acq, body))
+            }
+            Some(wire::request::Body::IssueDekBatch(b)) => {
+                ("IssueDekBatch", self.issue_dek_batch(a, req, b))
+            }
+            Some(wire::request::Body::UnwrapDeks(u)) => ("UnwrapDeks", self.unwrap_deks(a, req, u)),
+            None => return refusal(KeyStatus::ProtocolViolation, None),
+        };
+        match r {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!(error = %e, "AcquireLease answered KEY_UNAVAILABLE");
+                tracing::error!(method, error = %e, "request answered KEY_UNAVAILABLE");
                 refusal(KeyStatus::KeyUnavailable, None)
             }
         }
     }
 
-    fn decide(
+    /// The session facts of a request on this session (SEAM-22 §3.10 `SessionFacts`).
+    fn facts(
         &self,
         a: &Admitted,
-        req: &wire::Request,
-        body: &[u8],
-    ) -> Result<wire::Response, String> {
-        // a request names the session's own scope (SEAM-15 §3.12.1); the codec tied the key domain to it
-        if req.scope != a.scope {
-            return Ok(refusal(KeyStatus::NamespaceMismatch, None));
-        }
-        let Some(wire::request::Body::AcquireLease(acq)) = &req.body else {
-            return Ok(refusal(KeyStatus::ProtocolViolation, None));
-        };
-        let domain = acq.domain().map_err(|e| format!("domain: {e}"))?;
-        let selector = acq.selector().map_err(|e| format!("selector: {e}"))?;
-        let ops = u16::try_from(acq.ops)
-            .ok()
-            .and_then(KeyOps::from_bits)
-            .ok_or("ops")?;
-        let mode = u8::try_from(acq.mode)
-            .ok()
-            .and_then(ReleaseMode::from_code)
-            .ok_or("mode")?;
-        let request_id = <[u8; 16]>::try_from(req.request_id.as_slice())
-            .ok()
-            .and_then(|b| KeyRequestId::from_bytes(b).ok())
-            .ok_or("request_id")?;
-        let scope: NamespaceScope = *domain.scope();
-        let at = qualified_now(a.node)?;
+        scope: NamespaceScope,
+        at: &QualifiedNow,
+    ) -> Result<SessionFacts, String> {
         let until = at
             .upper()
             .checked_add_ms(DEV_FACTS_MS)
             .ok_or("development horizon out of range")?;
-        let session = SessionFacts {
+        Ok(SessionFacts {
             recipient: Recipient {
                 node_id: a.node,
                 admitted_role: a.admitted_role,
@@ -627,7 +635,30 @@ impl Session<'_> {
             admission_feed_generation: 1,
             scope,
             transport: a.report.clone(),
-        };
+        })
+    }
+
+    fn decide(
+        &self,
+        a: &Admitted,
+        req: &wire::Request,
+        acq: &wire::AcquireLease,
+        body: &[u8],
+    ) -> Result<wire::Response, String> {
+        let domain = acq.domain().map_err(|e| format!("domain: {e}"))?;
+        let selector = acq.selector().map_err(|e| format!("selector: {e}"))?;
+        let ops = u16::try_from(acq.ops)
+            .ok()
+            .and_then(KeyOps::from_bits)
+            .ok_or("ops")?;
+        let mode = u8::try_from(acq.mode)
+            .ok()
+            .and_then(ReleaseMode::from_code)
+            .ok_or("mode")?;
+        let request_id = request_id(req)?;
+        let scope: NamespaceScope = *domain.scope();
+        let at = qualified_now(a.node)?;
+        let session = self.facts(a, scope, &at)?;
         let body_digest: [u8; 32] = digest(&SHA256, body)
             .as_ref()
             .try_into()
@@ -706,6 +737,468 @@ impl Session<'_> {
                 Ok(refusal(status, Some(detail)))
             }
             other => Err(format!("an Acquire decided as {other:?}")),
+        }
+    }
+
+    /// One `IssueDekBatch` (SEAM-22 §3.10 "Pool batches"; SEAM-15 mode 2): the leader resolves the current version,
+    /// decides the batch once with no key operation (a refused requester causes none), then generates and wraps the
+    /// DEKs under that exact version through CP-022 and decides the proposal carrying their `wrapped_digest`; a grant
+    /// exists once its pool lease record commits, and only then do the DEKs leave, in a `SECRET_BODY` frame.
+    fn issue_dek_batch(
+        &self,
+        a: &Admitted,
+        req: &wire::Request,
+        b: &wire::IssueDekBatch,
+    ) -> Result<wire::Response, String> {
+        let domain = b.domain().map_err(|e| format!("domain: {e}"))?;
+        let (bep, suite_code, count) = (
+            b.bep().map_err(|e| format!("bep: {e}"))?,
+            b.suite().map_err(|e| format!("suite: {e}"))?,
+            b.count().map_err(|e| format!("count: {e}"))?,
+        );
+        let scope: NamespaceScope = *domain.scope();
+        let at = qualified_now(a.node)?;
+        let lease_id = LeaseId::from_bytes(random16()?).map_err(|e| format!("lease id: {e:?}"))?;
+        let mut applied = self
+            .auth
+            .applied
+            .lock()
+            .map_err(|_| "the entry lock is poisoned")?;
+        let index = applied.checked_add(1).ok_or("entry index overflow")?;
+        let ctx = self.auth.view_ctx(index, at);
+        let store = self.auth.store()?;
+        let view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
+        // the leader fixes the exact version before wrapping (a batch proposal is never CurrentForWrite); with no
+        // current version, a key ID that cannot exist reads as missing at row 6, so the earlier rows still refuse
+        // first, in table order
+        let version = view.current_version(&domain);
+        let selector = match version {
+            Some(v) => KeySelector::Exact {
+                key_id: *v.key.key_id(),
+                version: v.key.version(),
+            },
+            None => KeySelector::Exact {
+                key_id: KeyId::from_bytes(random16()?).map_err(|e| format!("key id: {e:?}"))?,
+                version: KeyVersion::new(1).map_err(|e| format!("version: {e:?}"))?,
+            },
+        };
+        let proposal = |wrapped_digest: [u8; 32]| -> Result<LeaseProposal, String> {
+            Ok(LeaseProposal {
+                request_id: request_id(req)?,
+                // IssueDekBatch is not idempotent (no RequestDedup row): the digest is the batch's, for audit
+                body_digest: wrapped_digest,
+                lease_id,
+                session: self.facts(a, scope, &at)?,
+                kind: LeaseKind::DekBatch {
+                    count,
+                    bep,
+                    suite_code,
+                    wrapped_digest,
+                },
+                domain,
+                selector,
+                ops: KeyOps::WRAP,
+                mode: ReleaseMode::PrewrappedPool,
+                // the pool lease takes the policy's longest TTL (row 9 clamps; the request carries none)
+                requested_ttl_ms: u32::MAX,
+                leader_received_at: at,
+            })
+        };
+        // SEAM-22 INV-KMS-05: first the pure decision with no key operation
+        match decide_lease(&view, &proposal([0u8; 32])?) {
+            LeaseDecision::Granted { .. } => {}
+            LeaseDecision::Denied(status, detail) => {
+                if let Some(fault) = view.fault() {
+                    tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
+                }
+                tracing::info!(status = status.name(), row = ?detail.row, "IssueDekBatch refused");
+                return Ok(refusal(status, Some(detail)));
+            }
+            other => return Err(format!("a DekBatch decided as {other:?}")),
+        }
+        let version = version.ok_or("a batch granted without a current version")?;
+        let profile = view
+            .bep(&scope, bep)
+            .ok_or("a batch granted without its BEP")?;
+        let record = view
+            .version_record(&scope, version.key.key_id(), version.key.version())
+            .map_err(|e| format!("version record: {e}"))?
+            .ok_or("a batch granted without its version record")?;
+        // SEAM-15 INV-KEY-14: the wrap context binds the scope, the BEP and its domain and suite, the purpose, the
+        // exact wrapping version and the construction
+        let wrap_ctx = WrapContext::new(WrapContextFields {
+            scope,
+            bep,
+            security_domain: Some(profile.security_domain),
+            purpose: domain.purpose(),
+            key_version: version.key.version(),
+            key_id: *version.key.key_id(),
+            suite_code,
+            suite_version: profile.suite_version,
+            wrap_alg: WrapAlg::Aes256KwpCtxV1,
+        })
+        .map_err(|e| format!("wrap context: {e:?}"))?;
+        let deks = match pool::issue(&self.auth.roots, &record, wrap_ctx, count) {
+            Ok(d) => d,
+            Err(status) => {
+                drop(view);
+                tracing::warn!(
+                    status = status.name(),
+                    "IssueDekBatch refused: custody could not issue the batch"
+                );
+                return Ok(refusal(status, None));
+            }
+        };
+        let mut items = Vec::with_capacity(deks.len());
+        let mut digest_input = Vec::with_capacity(2 + deks.len() * 64);
+        digest_input.extend_from_slice(&count.to_be_bytes());
+        for d in &deks {
+            let value = WrappedDek {
+                wrap_alg: WrapAlg::Aes256KwpCtxV1,
+                key_id: *version.key.key_id(),
+                key_version: version.key.version(),
+                wrapped: d.wrapped.to_vec(),
+                release_mode: ReleaseMode::PrewrappedPool,
+                sig_alg: None,
+                release_transport: None,
+            }
+            .to_bytes()
+            .map_err(|e| format!("wrapped dek: {e:?}"))?;
+            let len = u16::try_from(value.len()).map_err(|_| "wrapped dek length")?;
+            digest_input.extend_from_slice(&len.to_be_bytes());
+            digest_input.extend_from_slice(&value);
+            items.push(value);
+        }
+        // (SEAM-22 §3.10) wrapped_digest = SHA-256(count u16 ‖ for each item: length u16 ‖ wrapped_dek_value)
+        let wrapped_digest: [u8; 32] = digest(&SHA256, &digest_input)
+            .as_ref()
+            .try_into()
+            .map_err(|_| "digest length")?;
+        match decide_lease(&view, &proposal(wrapped_digest)?) {
+            LeaseDecision::Granted {
+                record,
+                renew_after_ms,
+            } => {
+                if record.pool.map(|p| p.wrapped_digest) != Some(wrapped_digest) {
+                    return Err("the pool record does not carry the batch digest".to_owned());
+                }
+                let version_state = view
+                    .version(&scope, *record.key.key_id(), record.key.version())
+                    .map(|v| v.state);
+                if let Some(fault) = view.fault() {
+                    return Err(format!("store read: {fault}"));
+                }
+                drop(view);
+                let mut grant = lease_grant(version_state, &record, renew_after_ms)?;
+                if let Err(e) = store.record_lease(&ctx.entry, &record) {
+                    drop(applied);
+                    let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
+                    tracing::error!(
+                        code = e.code().unwrap_or("-"),
+                        error = %e,
+                        status = status.name(),
+                        "IssueDekBatch refused: the pool lease record did not commit"
+                    );
+                    // the DEKs are dropped (their locked slots are wiped) and never sent
+                    return Ok(refusal(status, None));
+                }
+                *applied = index;
+                drop(applied);
+                // SEAM-15 INV-KEY-12: each DEK leaves its locked slot only into a wiped frame buffer
+                let mut batch = Vec::with_capacity(deks.len());
+                for (d, wrapped_dek_value) in deks.iter().zip(items) {
+                    let dek = d
+                        .dek
+                        .expose(wire::wiped_bytes)
+                        .ok_or("a DEK slot could not be read")?;
+                    batch.push(wire::DekItem {
+                        dek,
+                        wrapped_dek_value,
+                    });
+                }
+                grant.material = Some(wire::Material {
+                    kind: Some(wire::material::Kind::DekBatch(wire::DekBatch {
+                        items: batch,
+                    })),
+                    material_protection: MATERIAL_CHANNEL_ONLY,
+                });
+                // SEAM-15 INV-KEY-27: counts and versions only, never a key byte
+                tracing::info!(
+                    key_version = grant_version(&grant),
+                    count,
+                    ttl_ms = grant.ttl_ms,
+                    entry = index,
+                    "IssueDekBatch granted"
+                );
+                Ok(wire::Response {
+                    status: u32::from(KeyStatus::Ok.code()),
+                    error: None,
+                    body: Some(wire::response::Body::DekBatchGrant(grant)),
+                })
+            }
+            LeaseDecision::Denied(status, detail) => {
+                // the state cannot change between the two decisions (one entry, under the lock): defensive only
+                tracing::warn!(status = status.name(), row = ?detail.row, "IssueDekBatch refused on its batch");
+                Ok(refusal(status, Some(detail)))
+            }
+            other => Err(format!("a DekBatch decided as {other:?}")),
+        }
+    }
+
+    /// One `UnwrapDeks` (SEAM-22 §3.10 "Remote unwrap"): the whole-entry rows and the per-item checks decide over
+    /// the store's view; each granted item is unwrapped through CP-022 under the KMS's own version record and the
+    /// `WrapContext v1` the decision derived (never the client's key ID or context). Nothing is written: no lease
+    /// record exists for this kind, and no K1 store exists yet (module docs), so the entry index is not consumed.
+    fn unwrap_deks(
+        &self,
+        a: &Admitted,
+        req: &wire::Request,
+        u: &wire::UnwrapDeks,
+    ) -> Result<wire::Response, String> {
+        let domain = u.domain().map_err(|e| format!("domain: {e}"))?;
+        let mut items = Vec::with_capacity(u.items.len());
+        for i in &u.items {
+            let (bep, key_context, wrapped, record_id) =
+                i.parts().map_err(|e| format!("item: {e}"))?;
+            items.push(UnwrapItem {
+                bep,
+                key_context,
+                wrapped_dek_value: wrapped.to_vec(),
+                record_id,
+            });
+        }
+        let scope: NamespaceScope = *domain.scope();
+        let at = qualified_now(a.node)?;
+        let proposal = LeaseProposal {
+            request_id: request_id(req)?,
+            body_digest: [0u8; 32],
+            // not read for this kind
+            lease_id: LeaseId::from_bytes(random16()?).map_err(|e| format!("lease id: {e:?}"))?,
+            session: self.facts(a, scope, &at)?,
+            kind: LeaseKind::Unwrap {
+                items: items.clone(),
+            },
+            domain,
+            selector: KeySelector::CurrentForWrite,
+            ops: KeyOps::UNWRAP,
+            mode: ReleaseMode::PrewrappedPool,
+            requested_ttl_ms: 0,
+            leader_received_at: at,
+        };
+        let applied = *self
+            .auth
+            .applied
+            .lock()
+            .map_err(|_| "the entry lock is poisoned")?;
+        let index = applied.checked_add(1).ok_or("entry index overflow")?;
+        let store = self.auth.store()?;
+        let view = store
+            .view(self.auth.view_ctx(index, at))
+            .map_err(|e| format!("store view: {e}"))?;
+        let decided = match decide_lease(&view, &proposal) {
+            LeaseDecision::Unwrapped { items, .. } => items,
+            LeaseDecision::Denied(status, detail) => {
+                if let Some(fault) = view.fault() {
+                    tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
+                }
+                tracing::info!(status = status.name(), row = ?detail.row, "UnwrapDeks refused");
+                return Ok(refusal(status, Some(detail)));
+            }
+            other => return Err(format!("an Unwrap decided as {other:?}")),
+        };
+        let mut outcomes = Vec::with_capacity(decided.len());
+        let mut granted = 0u32;
+        for (item, outcome) in items.iter().zip(decided) {
+            let result = match outcome {
+                // the step is for audit and tests; the client receives the status only
+                Err(r) => Err(r.status),
+                Ok(grant) => view
+                    .version_record(&scope, grant.key.key_id(), grant.key.version())
+                    .map_err(|e| {
+                        tracing::error!(code = e.code().unwrap_or("-"), error = %e, "a store read failed");
+                        KeyStatus::KeyUnavailable
+                    })
+                    .and_then(|r| r.ok_or(KeyStatus::KeyUnavailable))
+                    .and_then(|record| {
+                        let wd = WrappedDek::from_bytes(&item.wrapped_dek_value)
+                            .map_err(|_| KeyStatus::EnvelopeInvalid)?;
+                        pool::unwrap(&self.auth.roots, &record, grant.wrap_context, &wd.wrapped)
+                    }),
+            };
+            outcomes.push(match result {
+                Ok(slot) => {
+                    granted = granted.saturating_add(1);
+                    // SEAM-15 INV-KEY-12: the DEK leaves its locked slot only into a wiped frame buffer
+                    let dek = slot
+                        .expose(wire::wiped_bytes)
+                        .ok_or("a DEK slot could not be read")?;
+                    wire::UnwrappedDek {
+                        outcome: Some(wire::unwrapped_dek::Outcome::Dek(dek)),
+                    }
+                }
+                Err(status) => wire::UnwrappedDek {
+                    outcome: Some(wire::unwrapped_dek::Outcome::Status(u32::from(
+                        status.code(),
+                    ))),
+                },
+            });
+        }
+        if let Some(fault) = view.fault() {
+            return Err(format!("store read: {fault}"));
+        }
+        // SEAM-15 INV-KEY-27: counts only, never a key byte
+        tracing::info!(
+            items = outcomes.len(),
+            granted,
+            entry = index,
+            "UnwrapDeks answered"
+        );
+        Ok(wire::Response {
+            status: u32::from(KeyStatus::Ok.code()),
+            error: None,
+            body: Some(wire::response::Body::UnwrappedDeks(
+                wire::UnwrapDeksResult { items: outcomes },
+            )),
+        })
+    }
+}
+
+/// The request's `KeyRequestId` (the codec checked it is 16 non-zero bytes).
+fn request_id(req: &wire::Request) -> Result<KeyRequestId, String> {
+    <[u8; 16]>::try_from(req.request_id.as_slice())
+        .ok()
+        .and_then(|b| KeyRequestId::from_bytes(b).ok())
+        .ok_or_else(|| "request_id".to_owned())
+}
+
+/// Pool DEKs through CP-022 custody (SEAM-22 §3.17 `IssuePoolDeks` / `UnwrapPoolDek`): the version's KEK is lent as
+/// its `Software` persistence form under the namespace's NRK, which the unsealed member holds in a locked slot; one
+/// custody session per call, bound to the version's namespace. A version with other material (a decision-only
+/// provider handle, a destroyed key) or wrapped under another NRK or construction releases nothing.
+mod pool {
+    use nv_stx_kms_core::custody::{PoolDek, SecretSlot, WrapContext};
+    use nv_stx_kms_core::state::records::KeyVersionRecord;
+    use nv_stx_kms_core::state::store::NamespaceRoots;
+    use nv_stx_kms_proto::registry::KeyStatus;
+
+    /// `count` pool DEKs wrapped under `record`'s KEK with `wrap_ctx`. A build without CP-022 has no custody to issue
+    /// them: `PROFILE_UNSUPPORTED`, never a key from elsewhere.
+    pub(super) fn issue(
+        roots: &NamespaceRoots,
+        record: &KeyVersionRecord,
+        wrap_ctx: WrapContext,
+        count: u16,
+    ) -> Result<Vec<PoolDek>, KeyStatus> {
+        #[cfg(feature = "provider-cp-022")]
+        {
+            imp::issue(roots, record, wrap_ctx, count)
+        }
+        #[cfg(not(feature = "provider-cp-022"))]
+        {
+            let _ = (roots, record, wrap_ctx, count);
+            Err(KeyStatus::ProfileUnsupported)
+        }
+    }
+
+    /// One pool DEK unwrapped under `record`'s KEK with `wrap_ctx`, into a locked slot.
+    pub(super) fn unwrap(
+        roots: &NamespaceRoots,
+        record: &KeyVersionRecord,
+        wrap_ctx: WrapContext,
+        wrapped: &[u8],
+    ) -> Result<SecretSlot, KeyStatus> {
+        #[cfg(feature = "provider-cp-022")]
+        {
+            imp::unwrap(roots, record, wrap_ctx, wrapped)
+        }
+        #[cfg(not(feature = "provider-cp-022"))]
+        {
+            let _ = (roots, record, wrap_ctx, wrapped);
+            Err(KeyStatus::ProfileUnsupported)
+        }
+    }
+
+    #[cfg(feature = "provider-cp-022")]
+    mod imp {
+        use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
+        use nv_stx_kms_core::custody::{
+            CustodyProviderId, KMS_KWP_CTX_V1, NamespaceSession, PoolDek, PoolKek,
+            ProviderCredentialRef, ProviderOperation, ProviderResult, SecretSlot, WrapContext,
+            kek_wrap_context,
+        };
+        use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
+        use nv_stx_kms_core::state::store::NamespaceRoots;
+        use nv_stx_kms_proto::registry::KeyStatus;
+
+        /// The custody provider ID of a pool session (in memory only; nothing persists it).
+        const POOL_SESSION_PROVIDER: [u8; 16] = *b"nvstx-kms-pool-1";
+
+        fn with_session<R>(
+            roots: &NamespaceRoots,
+            record: &KeyVersionRecord,
+            op: impl FnOnce(&mut NamespaceSession, PoolKek<'_>) -> Result<R, KeyStatus>,
+        ) -> Result<R, KeyStatus> {
+            let kek = record.key;
+            let scope = kek.domain().scope();
+            let (nrk, slot) = roots.nrk_slot(scope).ok_or(KeyStatus::KeyUnavailable)?;
+            let KeyMaterialRef::Software { blob } = &record.material else {
+                return Err(KeyStatus::KeyUnavailable);
+            };
+            if record.wrapped_under != Some(*nrk) || record.wrap_alg != KMS_KWP_CTX_V1 {
+                return Err(KeyStatus::KeyUnavailable);
+            }
+            let provider = LocalSoftwareProvider::new(
+                CustodyProviderId::from_bytes(POOL_SESSION_PROVIDER)
+                    .map_err(|_| KeyStatus::KeyUnavailable)?,
+            );
+            let mut session =
+                NamespaceSession::open(&provider, scope, &ProviderCredentialRef::None)
+                    .map_err(|e| e.key_status())?;
+            op(
+                &mut session,
+                PoolKek {
+                    kek,
+                    root: *nrk,
+                    nrk: slot,
+                    kek_blob: blob,
+                    kek_ctx: kek_wrap_context(&kek, nrk),
+                },
+            )
+        }
+
+        pub(super) fn issue(
+            roots: &NamespaceRoots,
+            record: &KeyVersionRecord,
+            wrap_ctx: WrapContext,
+            count: u16,
+        ) -> Result<Vec<PoolDek>, KeyStatus> {
+            with_session(roots, record, |s, k| {
+                match s.execute(ProviderOperation::IssuePoolDeks(k, wrap_ctx, count)) {
+                    Ok(ProviderResult::PoolDeks { deks, .. }) => Ok(deks),
+                    Ok(_) => Err(KeyStatus::KeyUnavailable),
+                    Err(e) => {
+                        // SEAM-22 INV-KMS-30: the custody error names no key byte
+                        tracing::warn!(error = %e, "pool batch: custody refused");
+                        Err(e.key_status())
+                    }
+                }
+            })
+        }
+
+        pub(super) fn unwrap(
+            roots: &NamespaceRoots,
+            record: &KeyVersionRecord,
+            wrap_ctx: WrapContext,
+            wrapped: &[u8],
+        ) -> Result<SecretSlot, KeyStatus> {
+            with_session(roots, record, |s, k| {
+                match s.execute(ProviderOperation::UnwrapPoolDek(k, wrap_ctx, wrapped)) {
+                    Ok(ProviderResult::Unwrapped { secret, .. }) => Ok(secret),
+                    Ok(_) => Err(KeyStatus::KeyUnavailable),
+                    // a tampered or foreign wrap does not authenticate: the item's ENVELOPE_INVALID
+                    Err(e) => Err(e.key_status()),
+                }
+            })
         }
     }
 }
@@ -908,7 +1401,7 @@ pub(crate) fn run(
             // each request opens a new, higher odd stream (the codec checked it is odd)
             Ok(Inbound::Frame(h, Message::Request(req), body)) if h.stream_id > last_stream => {
                 last_stream = h.stream_id;
-                let resp = s.acquire(&admitted, &req, &body);
+                let resp = s.answer(&admitted, &req, &body);
                 send(&mut tls, h.stream_id, &Message::Response(resp), max_body)?;
                 requests = requests.saturating_add(1);
             }

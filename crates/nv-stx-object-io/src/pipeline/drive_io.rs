@@ -14,7 +14,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{PfError, Representation, StoreScope};
+use nv_stx_encoded_store::store::{PfError, Representation, StoreScope, WriteIo};
 use nv_stx_format::desc::MediaClass;
 use nv_stx_format::record::{RecordKind, Tlv};
 use nv_stx_format::segment::LaneClass;
@@ -49,6 +49,8 @@ pub struct WriteJob {
     pub media: MediaClass,
     pub records: Vec<OwnedRecord>,
     pub stream: Option<StagingLeaseId>,
+    /// S6.29 q121: the batch's write path (`WriteBatch::io`); a job is one PUT's records, so one hint.
+    pub io: WriteIo,
 }
 
 /// A [`WriteJob`]'s outcome and its payloads, handed back in job order.

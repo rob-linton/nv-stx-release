@@ -12,7 +12,9 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks, WriteIo,
+};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
@@ -51,6 +53,8 @@ struct Written {
     write_calls: usize,
     gathered_calls: usize,
     parts: Vec<Vec<(usize, usize)>>,
+    /// S6.29 q121: the write hint of every stored batch, in order.
+    ios: Vec<WriteIo>,
 }
 
 impl Written {
@@ -81,6 +85,7 @@ impl EncodedStore for MemStore {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
         w.batches.push(batch.records.len());
+        w.ios.push(batch.io);
         let mut out = Vec::new();
         for r in batch.records {
             let n = w.payloads.len() as u64;
@@ -156,6 +161,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: batch.io,
             },
         )
         .await
@@ -177,6 +183,15 @@ mod zero_copy_tests;
 #[cfg(feature = "object-meta")]
 #[path = "put_defer_last_tests.rs"]
 mod defer_last_tests;
+
+// q79 C2: chunked bodies held as a chain (CHUNK_LINK link records, the final record held with the chain's tail)
+#[cfg(feature = "object-meta")]
+#[path = "put_chain_tests.rs"]
+mod chain_tests;
+
+// q79 C3: a chunked publication resumed under the same identities (skipped chunks, the Protected backstop)
+#[path = "put_resume_tests.rs"]
+mod resume_tests;
 
 struct Counter(u8);
 impl RecordIds for Counter {
@@ -202,6 +217,7 @@ const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+    direct_min_object_bytes: 0,
 };
 
 /// The FIPS 180-2 known answers.
@@ -548,6 +564,62 @@ fn preserve_a_put_without_gather_budget_writes_record_by_record() {
     assert_eq!(w.payloads.concat(), b);
 }
 
+/// S6.29 q121, the PUT size gate: every data batch a session writes carries the one hint its declared length selects
+/// ([`EngineLimits::write_io_for`]): `Pool` with the gate off, `Buffered` below the gate, `Direct` at it. This holds
+/// with gather budget (batches of four, four and two, through `write_records_gathered`) and without it (record by
+/// record), and [`PutSession::set_write_io`] replaces it for every later batch. The bytes and the batching are the
+/// ungated PUT's: the hint never changes what is written.
+#[test]
+fn s629_every_data_batch_of_a_put_carries_its_declared_lengths_hint() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let b = body(9 * 4096 + 7);
+    let n = b.len() as u64;
+    for (budget, batches) in [(&BUDGET, vec![4, 4, 2]), (&EMPTY, vec![1; 10])] {
+        for (gate, want) in [
+            (0, WriteIo::Pool),
+            (n + 1, WriteIo::Buffered),
+            (n, WriteIo::Direct),
+        ] {
+            let limits = EngineLimits {
+                direct_min_object_bytes: gate,
+                ..LIMITS
+            };
+            let st = MemStore::default();
+            let ctx = context();
+            let mut s =
+                PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), budget)
+                    .unwrap();
+            assert_eq!(s.write_io(), want, "gate {gate}");
+            let mut ids = Counter(0);
+            for w in b.chunks(5000) {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+            assert_eq!(s.finish().unwrap().receipts().len(), 10);
+            let w = st.0.lock().unwrap();
+            assert_eq!(w.batches, batches, "gate {gate}: the ungated batching");
+            assert_eq!(w.payloads.concat(), b, "gate {gate}");
+            assert!(
+                w.ios.iter().all(|io| *io == want),
+                "gate {gate}: every batch {want:?}: {:?}",
+                w.ios
+            );
+        }
+    }
+    // the caller's override (a part's own length) applies to every later batch
+    let st = MemStore::default();
+    let ctx = context();
+    let mut s =
+        PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &LIMITS, lease(), &EMPTY).unwrap();
+    s.set_write_io(WriteIo::Direct);
+    let mut ids = Counter(0);
+    for w in b.chunks(5000) {
+        block_on(s.write(w, &mut ids)).unwrap();
+    }
+    assert_eq!(s.finish().unwrap().receipts().len(), 10);
+    assert_eq!(st.0.lock().unwrap().ios, vec![WriteIo::Direct; 10]);
+}
+
 /// DENY (SEAM-05 INV-IO-01; SEAM-04 INV-PF-11): a failed batch, here failing on the second record it holds, fails
 /// the PUT: the window's write returns the store's error, and `finish` gives no `PutReady`, so there is no verdict and
 /// nothing to publish. Both the first batch (records 0-3) and the last, written inside the final window (records 8-9).
@@ -597,6 +669,7 @@ fn publish_req<'a>(
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -1251,6 +1324,7 @@ async fn preserve_complete_then_get_round_trip() {
         record_size: MIB,
         max_inline_records: 16,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
@@ -1322,6 +1396,7 @@ async fn preserve_complete_then_get_round_trip() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1565,6 +1640,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1739,6 +1815,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -1866,6 +1943,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1938,6 +2016,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -1986,6 +2065,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2088,6 +2168,7 @@ fn deny_chunk_identities_that_do_not_fit() {
                 staged_event_id: Some(
                     nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap(),
                 ),
+                answered: false,
                 ..publish_req(&ctx, &put, &ready, &v)
             },
         ))
@@ -2106,6 +2187,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2132,6 +2214,7 @@ fn deny_chunk_identities_that_do_not_fit() {
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            answered: false,
             committed_event_id: None,
             metering_event_id: None,
             gate: None,
@@ -2240,6 +2323,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        answered: false,
         committed_event_id: None,
         metering_event_id: None,
         gate: None,
@@ -2376,6 +2460,7 @@ fn an_overwrite_frees_the_old_inline_value() {
             )
             .unwrap(),
             staged_event_id: None,
+            answered: false,
             ..publish_req(&ctx, put, &ready, &v)
         };
         block_on(publish(&md, &req)).unwrap();

@@ -260,6 +260,8 @@ struct Obj {
     records: Vec<RecordDirectoryEntry>,
     /// B4: the version carries these bytes inline (then `page` is `None`).
     inline: Option<Vec<u8>>,
+    /// S3.5 slice 3a: ObjectVersion field 24 as stored (empty: an ordinary version).
+    lineage: Vec<u8>,
 }
 
 fn object(owner: NamespaceScope) -> Obj {
@@ -281,6 +283,7 @@ fn object(owner: NamespaceScope) -> Obj {
             directory(RECORD_2, &[0x5A], 2_048, ProtectionState::Protected),
         ],
         inline: None,
+        lineage: Vec::new(),
     }
 }
 
@@ -409,6 +412,7 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                     .map(|b| sha(b).to_vec())
                     .unwrap_or_default(),
                 inline_payload: o.inline.clone().unwrap_or_default(),
+                lineage_ref: o.lineage.clone(),
                 ..Default::default()
             },
         );
@@ -519,6 +523,7 @@ fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) ->
         version,
         range: None,
         window_pages: 1,
+        lineage_aware: false,
     }
 }
 
@@ -546,6 +551,53 @@ fn lb() -> ServiceInstanceRef {
         node: node(0x4C),
         role: ServiceRole::Lb,
     }
+}
+
+/// S3.5 slice 3a, security-relevant (SEAM-16 INV-EXT-27). The request names no purpose, so CP-019 decides on
+/// `lineage_aware` alone.
+/// DENY: a lineage version (ObjectVersion field 24) asked for by a lineage-unaware caller is `EXT_LINEAGE_DENIED` for
+/// the current and a named version alike, with nothing sealed.
+/// ALLOW: the same version asked for by an aware caller (the lb, which guards GET, HEAD and COPY source itself and sends
+/// this for its DELETE too) is planned with `lineage_ref` = field 24, so a DELETE of it is never blocked here.
+/// PRESERVE: an ordinary version is planned for an unaware caller as before, with no `lineage_ref`.
+#[test]
+fn s35_a_lineage_version_is_refused_unless_lineage_aware_and_planned_for_delete() {
+    let fx = fixture();
+    let link = [0x51; 16];
+    let derived = || {
+        let mut o = object(a());
+        o.lineage = link.to_vec();
+        o
+    };
+    for selector in [
+        PublicVersionSelector::Current,
+        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+    ] {
+        let ad = adapter(&fx, store_with(&[derived()]));
+        let mut r = req();
+        r.version = selector;
+        assert_eq!(
+            ask(&ad, &lb(), &r).map(|p| p.generation),
+            Err(nv_stx_errors::ext::EXT_LINEAGE_DENIED),
+            "DENY {selector:?}"
+        );
+        assert_eq!(
+            ad.sealer().counted_keys(),
+            0,
+            "nothing sealed: {selector:?}"
+        );
+        r.lineage_aware = true;
+        let p = ask(&ad, &lb(), &r).expect("ALLOW the aware caller's plan");
+        assert_eq!(
+            p.lineage_ref.map(|l| *l.as_bytes()),
+            Some(link),
+            "{selector:?}"
+        );
+        assert_eq!(p.kind, VersionKind::Object);
+    }
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let p = ask(&ad, &lb(), &req()).expect("PRESERVE an ordinary version, unaware caller");
+    assert_eq!(p.lineage_ref, None);
 }
 
 /// S4.6: ALLOW, the version's ObjectTags `0x15` row comes back as `LbReadPlan` field 16, in stored order, and an

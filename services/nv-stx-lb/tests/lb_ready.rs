@@ -100,6 +100,109 @@ enum Storage {
     /// so every connect is refused), as a stopped storage is. The report is the second session's.
     #[cfg(feature = "provider-cp-021")]
     AwayThenMeta(Arc<double::Double>, Duration),
+    /// WP-D3-17 L2: every session served like [`Storage::Meta`], concurrently (`acceptor::spawn_each`), and a fake
+    /// nv-stx-agent on the runtime directory serving the lb's decision on [`Rotation`]'s schedule.
+    #[cfg(feature = "provider-cp-021")]
+    Rotate(Arc<double::Double>, Rotation),
+}
+
+/// WP-D3-17 L2: the fake agent's schedule. Decision `k` (generation 8 + k) is issued `k * period_ms` after the agent
+/// starts and is valid for `life_ms`; the agent serves the newest one due, up to decision `last` (then it keeps serving
+/// that one: a revoked lb's renewals stop).
+#[cfg(feature = "provider-cp-021")]
+#[derive(Clone, Copy)]
+struct Rotation {
+    period_ms: u64,
+    life_ms: u64,
+    last: u64,
+}
+
+/// WP-D3-17 L2: a fake nv-stx-agent on `<run>/agent/svcadmit.sock` (the shared `svcadmit` codec), serving the bed lb's
+/// decisions on a [`Rotation`]: the bed member's development Lb decision bound to the lb's leaf. Gives every decision it
+/// served, by index, when stopped.
+#[cfg(feature = "provider-cp-021")]
+struct RotatingAgent {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<JoinHandle<Vec<Vec<u8>>>>,
+}
+
+#[cfg(feature = "provider-cp-021")]
+impl RotatingAgent {
+    fn spawn(
+        run: &std::path::Path,
+        member: fixtures::Member,
+        spki: [u8; 32],
+        plan: Rotation,
+    ) -> RotatingAgent {
+        use nv_stx_identity::svcadmit::{
+            AdmissionParams, Kind, MAX_REQUEST_BODY, ServiceDecisionReply, encode_frame,
+            read_frame, write_frame,
+        };
+        let path = run.join("agent/svcadmit.sock");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("harness: agent dir");
+        let _ = std::fs::remove_file(&path);
+        let listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("harness: agent socket");
+        listener.set_nonblocking(true).expect("non-blocking");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = Arc::clone(&stop);
+        let t0 = now_ms();
+        let handle = std::thread::spawn(move || {
+            let mut made: Vec<Vec<u8>> = Vec::new();
+            while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                c.set_nonblocking(false).expect("blocking");
+                c.set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
+                if read_frame(&mut c, &[Kind::AdmissionParamsRequest], MAX_REQUEST_BODY).is_err() {
+                    continue;
+                }
+                let node = nv_stx_types::id::NodeId::from_bytes([0x5A; 16]).expect("node");
+                let p = AdmissionParams::new(fixtures::TD, &node, &[0xDD; 16]);
+                write_frame(
+                    &mut c,
+                    &encode_frame(Kind::AdmissionParams, &p).expect("frame"),
+                )
+                .expect("write");
+                if read_frame(&mut c, &[Kind::ServicePop], MAX_REQUEST_BODY).is_err() {
+                    continue;
+                }
+                let k = ((now_ms() - t0) / plan.period_ms).min(plan.last);
+                while u64::try_from(made.len()).expect("len") <= k {
+                    let i = u64::try_from(made.len()).expect("len");
+                    let issued = t0 + i * plan.period_ms;
+                    let mut d = fixtures::lb_decision(spki, &member, issued);
+                    d.common.generation = 8 + i;
+                    d.common.not_after_ms = issued + plan.life_ms;
+                    made.push(member.sign(&d));
+                }
+                let reply = ServiceDecisionReply {
+                    decision: made[usize::try_from(k).expect("index")].clone(),
+                };
+                let _ = write_frame(
+                    &mut c,
+                    &encode_frame(Kind::ServiceDecision, &reply).expect("frame"),
+                );
+            }
+            made
+        });
+        RotatingAgent {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(mut self) -> Vec<Vec<u8>> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.handle
+            .take()
+            .expect("once")
+            .join()
+            .expect("harness: agent thread")
+    }
 }
 
 /// One bed: its files, config, notification socket and storage side.
@@ -112,6 +215,13 @@ struct Case {
     issuer: CertificateDer<'static>,
     storage: Option<JoinHandle<Report>>,
     watch: Option<nv_stx_transport::local_ipc::seqpacket::SeqpacketListener>,
+    /// WP-D3-17 L2 ([`Storage::Rotate`]): the concurrent acceptor and its stop, and the fake agent.
+    #[cfg(feature = "provider-cp-021")]
+    rotate: Option<(
+        JoinHandle<Vec<Report>>,
+        Arc<std::sync::atomic::AtomicBool>,
+        RotatingAgent,
+    )>,
 }
 
 fn now_ms() -> u64 {
@@ -192,6 +302,8 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
     #[cfg(not(feature = "provider-cp-021"))]
     let _ = endpoints;
     let sock = dir.join("run/storage/rpc.sock");
+    #[cfg(feature = "provider-cp-021")]
+    let mut rotate = None;
     let (storage, watch) = match storage {
         Storage::None => (None, None),
         Storage::Acceptor(fault, after) => {
@@ -235,6 +347,24 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
                 std::thread::spawn(move || both.join().expect("harness: the acceptor thread").1);
             (Some(second), None)
         }
+        #[cfg(feature = "provider-cp-021")]
+        Storage::Rotate(d, plan) => {
+            let make = move |st: &StorageId| {
+                let d = Arc::clone(&d);
+                let mut s = Script::meta(st, Vec::new());
+                s.policy_state = true;
+                s.responder = Some(Arc::new(move |seen: &acceptor::MetaSeen, _| {
+                    d.respond(seen.method, &seen.namespace, &seen.body)
+                }));
+                s
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let each = acceptor::spawn_each(&sock, st, make, 64, Arc::clone(&stop));
+            let spki = bed.service.spki_sha256;
+            let agent = RotatingAgent::spawn(&dir.join("run"), bed.member, spki, plan);
+            rotate = Some((each, stop, agent));
+            (None, None)
+        }
         Storage::Watch => {
             std::fs::create_dir_all(sock.parent().expect("parent")).expect("dir");
             let l = nv_stx_transport::local_ipc::seqpacket::SeqpacketListener::bind(&sock, 0o600)
@@ -273,6 +403,8 @@ fn case_with(tag: &str, storage: Storage, port: u16, endpoints: bool) -> Case {
         issuer,
         storage,
         watch,
+        #[cfg(feature = "provider-cp-021")]
+        rotate,
     }
 }
 
@@ -1422,4 +1554,174 @@ fn cp021_head_bucket_is_200_for_the_owner_403_for_another_404_for_none() {
     assert_eq!(d.calls(RESOLVE_READ), 0, "HeadBucket never reads an object");
     sigterm(&lb);
     assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+}
+
+/// WP-D3-17 L2: a storage double whose every `ResolveRead` is a miss (`IO_NOT_FOUND`): an authorized GET that reaches
+/// storage answers `404 NoSuchKey`.
+#[cfg(feature = "provider-cp-021")]
+fn l2_double() -> Arc<double::Double> {
+    use double::{Cred, CredState, Double};
+    let d = Arc::new(Double::new(
+        vec![Cred {
+            akid: OWNER_KEY.into(),
+            secret: SECRET.into(),
+            principal: OWNER,
+            namespace: NAMESPACE,
+            state: CredState::Active,
+        }],
+        vec![(NAMESPACE, b"own".to_vec(), OWNER)],
+    ));
+    d.resolve_codes
+        .lock()
+        .unwrap()
+        .extend([nv_stx_errors::io::IO_NOT_FOUND; 64]);
+    d
+}
+
+/// WP-D3-17 L2: one authorized GET through `c`'s lb: it reached storage (`404 NoSuchKey` from the double's miss).
+#[cfg(feature = "provider-cp-021")]
+fn l2_get_reaches_storage(c: &Case, when: &str) {
+    let got = exchange(
+        c,
+        ServerName::try_from(NAME).expect("name"),
+        &signed_get(SECRET),
+    );
+    let got = got.response.expect("a response then close_notify");
+    let (h, b) = split(&got);
+    assert!(
+        h.starts_with("HTTP/1.1 404 Not Found\r\n") && b.contains("<Code>NoSuchKey</Code>"),
+        "{when}: the GET reached storage: {h} {b}"
+    );
+}
+
+/// WP-D3-17 L2 ALLOW, make-before-break on the real binary (scaled TTLs: each decision lives 4 s and the fake agent
+/// issues a new one every 2 s, the agent's renewal at half the lifetime here, so the lb's poll every second sees it
+/// well before the old `not_after`). Across several TTLs: the start takes the agent's decision; each refreshed decision
+/// gets a new storage session whose HELLO carries exactly that decision, in order; every replaced session receives a
+/// GOAWAY (drained, then closed); an authorized GET every second keeps reaching storage (the dispatch moves to the new
+/// session); the lb never logs a lost session and stops cleanly. DENY pair: the next test.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn l2_the_lb_re_forms_its_session_on_each_refreshed_decision_and_keeps_serving() {
+    let d = l2_double();
+    let plan = Rotation {
+        period_ms: 2000,
+        life_ms: 4000,
+        last: u64::MAX,
+    };
+    let mut c = case(
+        "l2-rotate",
+        Storage::Rotate(Arc::clone(&d), plan),
+        free_port(),
+    );
+    let mut lb = c.spawn();
+    if unmapped_in("l2-rotate") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    // three TTLs (12 s): a GET every second, each through whichever session is current
+    let end = Instant::now() + Duration::from_secs(12);
+    let mut n = 0;
+    while Instant::now() < end {
+        l2_get_reaches_storage(&c, &format!("GET {n}"));
+        n += 1;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(
+        lb.0.try_wait().expect("try_wait").is_none(),
+        "the lb keeps running"
+    );
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+    let (each, stop, agent) = c.rotate.take().expect("rotation");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sessions = each.join().expect("harness: the acceptor thread");
+    let served = agent.stop();
+    let log = std::fs::read_to_string(c.dir.join("lb.stderr")).unwrap_or_default();
+    assert!(
+        sessions.len() >= 4,
+        "at least three re-forms in three TTLs: {} sessions; log tail: {}",
+        sessions.len(),
+        c.stderr_tail()
+    );
+    for (i, s) in sessions.iter().enumerate() {
+        assert!(
+            s.hello_seen && s.finish_verified == Some(true),
+            "session {i}: a whole handshake"
+        );
+        assert_eq!(
+            s.lb_admission_result, served[i],
+            "session {i}: its HELLO carries decision {i}, in order"
+        );
+        assert!(s.goaway, "session {i}: drained and closed with a GOAWAY");
+    }
+    assert!(
+        log.contains("the lb's service decision is the agent's"),
+        "the start took the agent's decision; {}",
+        c.stderr_tail()
+    );
+    assert!(
+        log.matches("re-formed on the refreshed service decision")
+            .count()
+            >= 3,
+        "{}",
+        c.stderr_tail()
+    );
+    assert!(
+        !log.contains("lost after READY"),
+        "no session was lost: {}",
+        c.stderr_tail()
+    );
+}
+
+/// WP-D3-17 L2 DENY, the lb side of a revoked card: the fake agent stops renewing after its first decision (as the
+/// agent does once the verifier refuses), and the lb never forms a session on a decision that is not current: one
+/// session in the whole run, on decision 0, which the lb keeps until storage refuses it (storage's per-dispatch
+/// `not_after` check is the storage side's test). ALLOW pair: the previous test.
+#[cfg(feature = "provider-cp-021")]
+#[test]
+fn l2_an_lb_whose_decision_stops_refreshing_forms_no_new_session() {
+    let d = l2_double();
+    let plan = Rotation {
+        period_ms: 1000,
+        life_ms: 3000,
+        last: 0,
+    };
+    let mut c = case(
+        "l2-stale",
+        Storage::Rotate(Arc::clone(&d), plan),
+        free_port(),
+    );
+    let mut lb = c.spawn();
+    if unmapped_in("l2-stale") {
+        return unmapped_branch(&c, &mut lb);
+    }
+    assert!(
+        c.ready(&mut lb, START_WAIT),
+        "READY=1 (exit: {:?})",
+        lb.0.try_wait()
+    );
+    l2_get_reaches_storage(&c, "before the decision expires");
+    // past two lifetimes: polls answered with the same decision only
+    std::thread::sleep(Duration::from_secs(6));
+    sigterm(&lb);
+    assert_eq!(exit(&mut lb, Duration::from_secs(10)), 0);
+    let (each, stop, agent) = c.rotate.take().expect("rotation");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sessions = each.join().expect("harness: the acceptor thread");
+    let served = agent.stop();
+    let log = std::fs::read_to_string(c.dir.join("lb.stderr")).unwrap_or_default();
+    assert_eq!(served.len(), 1, "harness: the agent never renewed");
+    assert_eq!(
+        sessions.len(),
+        1,
+        "DENY: no session re-formed without a refreshed decision; {}",
+        c.stderr_tail()
+    );
+    assert_eq!(sessions[0].lb_admission_result, served[0]);
+    assert!(!log.contains("re-formed on the refreshed service decision"));
 }
