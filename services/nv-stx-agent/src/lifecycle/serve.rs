@@ -928,15 +928,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
-                if let Some(t) = unit_control {
-                    let _ = t.join();
-                }
-                if let Some(l) = kms_launcher {
-                    drop(l.start());
-                }
-                if let Some(l) = storage_launcher {
-                    drop(l.start());
-                }
+                run_role_launches(
+                    unit_control,
+                    kms_launcher.map(|l| move || drop(l.start())),
+                    storage_launcher.map(|l| move || drop(l.start())),
+                );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
@@ -1324,6 +1320,34 @@ pub(crate) fn watchdog_alive(
             let _ = tx.send(());
         }));
         rx.recv_timeout(bound).is_ok()
+    }
+}
+
+/// The role launches of one agent start (KMS launch token slice (b); storage launch token, nv-stx3's option (B)): both
+/// wait for this start's provider `UnitControl` requests (`unit_control`, joined once), then the KMS launch runs on its
+/// own `kms-launch` thread and the storage launch on this one, so a slow or refused KMS launch (each helper request
+/// waits at most `kms_launch::RESULT_WAIT`, 60 s) never holds the storage launch back. A KMS thread that cannot be
+/// spawned launches no KMS (logged at error); the storage launch still runs.
+pub(crate) fn run_role_launches<K, S>(
+    unit_control: Option<std::thread::JoinHandle<()>>,
+    kms: Option<K>,
+    storage: Option<S>,
+) where
+    K: FnOnce() + Send + 'static,
+    S: FnOnce(),
+{
+    if let Some(t) = unit_control {
+        let _ = t.join();
+    }
+    if let Some(k) = kms
+        && let Err(e) = std::thread::Builder::new()
+            .name("kms-launch".into())
+            .spawn(k)
+    {
+        tracing::error!(error = %e, "kms launch: the launch thread did not start; nothing launched");
+    }
+    if let Some(s) = storage {
+        s();
     }
 }
 
