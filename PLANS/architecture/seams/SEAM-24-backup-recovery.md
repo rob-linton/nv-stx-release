@@ -659,6 +659,24 @@ All multi-byte integers big-endian [PROPOSED]:
 
 When `encryption_code = 0x0203` [PROPOSED]: a fresh 256-bit DEK per object, wrapped under the namespace `backup-wrap` intermediate key (SEAM-15 purpose `0x0006`, role `BackupWorker`); body split into 1 MiB frames, each AES-256-GCM with nonce `frame_index:u32 ‖ 8 zero bytes` (unique per DEK) and AAD `header bytes ‖ frame_index`. The wrapped DEK, key version and wrap algorithm sit in TLV `0x0001`. Wrap construction follows OD-KEY-02. [PROPOSED] The `backup-wrap` lease is held by nv-stx-storage under the `BackupWorker` role (SEAM-15 OD-KEY-19 recommends that this role runs in nv-stx-storage); the kernel wraps each per-object DEK and hands CP-005 only that DEK and its envelope through `RecoveryHost::backup_key`, scoped to the ticket. Whether CP-005 may hold plaintext per-object DEKs or the kernel must encrypt bodies itself is OD-BAK-21. [ARCH] Backup key hierarchies follow the KMS contract (MVP §10 L708) and backup encryption is a selected capability, not implicit (MVP §10 L649; CPD L55).
 
+**Container codec as built on main** (S4.18 task 3, #2362; `nv-stx-backup::container`, CT-BAK-01 golden against this table; the body codecs, the body AEAD and the signed trailer are later slices) [PROPOSED] (1.0, 15 November 2026). Each rule below is fail-closed, and where the table leaves a choice open, this is the choice the code makes:
+
+- **Decode order.** A reader checks the `object_sha256` trailer over every preceding byte first, so a corrupted object reads as nothing. Then it checks `magic`, `object_kind`, the format version and `header_len`, then `header_crc32c`, then the field rules. Fewer than 80 + 32 bytes is truncated.
+- **Format version.** `format_major` 1 and `format_minor` 0 only; no minor change is defined.
+- **One encoding per container.**
+  - `header_len` is exactly the header's content: the TLVs end at the CRC, with no padding.
+  - TLVs are strictly ascending by type, with no duplicate.
+  - A repeated encode of one container is byte-identical (INV-BAK-22).
+  - The writer refuses whatever a reader refuses, and refuses a header over 4,096 bytes.
+- **IDs.** `tenant_id`, `namespace_id` and `repository_id` (or `export_id`) are each never zero (INV-BAK-27).
+- **Flags.** Bit 1 (signed trailer) is refused until §3.11 defines the trailer's layout: such a container is never decoded without its signature. Every bit other than 0 and 1 is zero.
+- **Capabilities.** No `required_caps` code is registered yet, so any listed capability is unknown and refused (INV-BAK-09).
+- **TLVs.**
+  - `0x0001` `backup_dek_envelope` is present exactly when bit 0 is set.
+  - `0x0002` `part_mode` is one byte, 1 or 2, on kind 4 only.
+  - The confidential range `0x8000-0x8FFF` is refused by this baseline build, and so is any other type.
+- **SHA-256.** The caller supplies the SHA-256; the crate itself has no crypto dependency.
+
 #### 3.10.3 Segment, snapshot, inventory and data bodies
 
 | Kind | Body | Tag |
@@ -669,7 +687,7 @@ When `encryption_code = 0x0203` [PROPOSED]: a fresh 256-bit DEK per object, wrap
 | 6 DataRecord | The stored record bytes from encoded fetch (SEAM-04), unchanged | [ARCH] copy immutable chunks with transform descriptors and envelopes (MVP §14 L1005) |
 | 8 Seal | `CheckpointAcceptance` (protobuf) signed by the storage service identity | [PROPOSED] |
 
-Merkle roots [PROPOSED]: binary SHA-256 tree over the sorted leaf list, leaf = `SHA-256(0x00 ‖ entry)`, node = `SHA-256(0x01 ‖ left ‖ right)`, odd node promoted; empty root = `SHA-256("NXBK-empty")`.
+Merkle roots [PROPOSED]: binary SHA-256 tree over the sorted leaf list, leaf = `SHA-256(0x00 ‖ entry)`, node = `SHA-256(0x01 ‖ left ‖ right)`, odd node promoted to the next level unchanged; empty root = `SHA-256("NXBK-empty")`. As built (#2362, `container::merkle_root`): the leaves must be strictly ascending; an unsorted or duplicated list is refused, never sorted or deduplicated [PROPOSED] (1.0, 15 November 2026).
 
 #### 3.10.4 Repository thinning
 
