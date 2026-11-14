@@ -9,8 +9,9 @@
 //! - **Product realm (S1.17 task 4; SEAM-14 INV-AUZ-03, INV-AUZ-04).** A `Cluster` login is checked only by the
 //!   product realm. When that realm is missing or unavailable, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing
 //!   is written to the host journal, and the node accounts are never consulted. This host cannot issue a cluster
-//!   session, so a verified product login also gets 503 and never a `NodeMgmt` session. Every other route on a `Cluster`
-//!   listener gets the same 503.
+//!   session, so a verified product login also gets 503 and never a `NodeMgmt` session. Every other request on a
+//!   `Cluster` listener passes the cluster session check before routing ([`super::cluster_session`], S1.18), or gets
+//!   the same 503 on a host with no verifier attached.
 //! - **Login.** The throttle, one hash permit, then the verify (SEAM-14 §3.5.1). Every failure is one `AUZ_LOGIN_FAILED`
 //!   after one computation. A success issues an unrestricted `NodeMgmt` session (S4-14) whose factor is `password`.
 //! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
@@ -73,7 +74,7 @@ pub(crate) enum Authority {
     /// `agent.mgmt` (SEAM-12 0x0001): the node realm.
     Node,
     /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, which has no
-    /// login or session issuer on this host yet, so it fails closed.
+    /// login or session issuer on this host yet; its bearers are checked by [`super::cluster_session`].
     Cluster,
 }
 
@@ -559,12 +560,10 @@ async fn route<S: AsyncRead + Unpin>(
             Err(r) => Answer::Refused(r),
         };
     }
-    // SEAM-14 INV-AUZ-04: there is no cluster session verifier on this host, and a node token is no cluster credential
-    // KMS 2e (ii-a2): the cluster-only ProductDispatch rows too, fail closed. No route answers before authentication
-    // (SEAM-17 OD-MGT-27), so their planned answer waits for a cluster verifier; until then nothing on this listener,
-    // including a route's existence, is told to a caller this host cannot authenticate
+    // S1.18: every other request on agent.mgmt.cluster passes the cluster session check before any routing (SEAM-17
+    // OD-MGT-27: no route answers before authentication); a node token is no cluster credential (SEAM-14 INV-AUZ-04)
     if matches!(authority, Authority::Cluster) {
-        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        return cluster(s, head, host, request).await;
     }
     // WP-D3-07 slice 4b: the provider-mechanism login's two routes, the other entry points served without a session
     if head.method == "POST" && super::authn::is_route(&head.target) {
@@ -1689,18 +1688,91 @@ fn session_refusal(e: AuthError) -> ErrorCode {
     }
 }
 
+/// The token of the request's one `Authorization: Bearer` header; `None` for no header, several, or another scheme.
+fn bearer_text(headers: &Headers) -> Option<&str> {
+    // SEAM-14 INV-AUZ-14: only a management bearer token is a management credential; a SigV4 or any other scheme is
+    // refused like a missing one (CT-AUZ-12)
+    match headers.all("authorization").as_slice() {
+        [one] => match one.split_once(' ') {
+            Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.is_empty() => Some(t),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One request on `agent.mgmt.cluster` after its login route (S1.18; [`super::cluster_session`]): the cluster session
+/// check, then the route. A host without a verifier refuses everything 503 `AUZ_DEPENDENCY_UNAVAILABLE`, before
+/// anything is read.
+async fn cluster<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    host: &Arc<ClaimHost>,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    let Some(verifier) = host.cluster_verifier.clone() else {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    };
+    let presented = bearer_text(&head.headers).map(str::to_owned);
+    let rid = *request;
+    // the blocking pool logs to this request's subscriber, not only the global one
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let verified = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || verifier.verify(presented.as_deref(), &rid))
+    })
+    .await
+    .unwrap_or(Err(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+    let session = match verified {
+        Ok(v) => v,
+        // SEAM-14 OD-AUZ-05: an untrusted clock and an unreadable store are 503s, never a 401 that sends the client to
+        // log in again
+        Err(code) if super::cluster_session::is_unavailable(code) => {
+            return Answer::Refused(Refusal::problem(code));
+        }
+        Err(code) => return Answer::Unauthenticated(code),
+    };
+    cluster_route(s, head, &session).await
+}
+
+/// The route of a verified cluster session: a compiled registry row served at cluster authority only (SEAM-17
+/// INV-MGT-03, -05). Today's only one, the ProductDispatch `namespaces.security_profile.update`, answers planned (501)
+/// until the agent's dispatch to CP-023 fills dispatch fields 3, 4 and 9 from `_session` (pieces 4/5, after #2224).
+async fn cluster_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    _session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+) -> Answer {
+    let rq = match small(s, head).await {
+        Ok(rq) => rq,
+        Err(r) => return Answer::Refused(r),
+    };
+    let path = rq
+        .target
+        .split_once('?')
+        .map_or(rq.target.as_str(), |(p, _)| p);
+    // SEAM-17 INV-MGT-05: only a compiled registry row is served; SEAM-20 INV-ERR-06: none is the concealed not_found,
+    // for a verified caller only
+    let Some((row, _)) = route::resolve(&rq.method, path) else {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    };
+    // SEAM-17 INV-MGT-03: a row not served at cluster authority is misdirected, before any handler
+    if !row.authorities.cluster {
+        return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
+    }
+    // the roles column names node roles only, which never bind a cluster session. Both refuse it (SEAM-17 rulings,
+    // nv-stx, 13 and 14 November 2026): the route-registry generator rejects any row with cluster authority and roles,
+    // and this AUZ_DENIED stays as defence in depth
+    if !row.roles.is_empty() {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
+    }
+    // SEAM-17 INV-MGT-34: no cluster handler on this host yet, so planned (501), never a silent no-op
+    Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED))
+}
+
 /// The verified session of the request's one `Authorization: Bearer` header (also re-run by an event stream before
 /// each write, G1-R8).
 pub(super) fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorCode> {
-    // SEAM-14 INV-AUZ-14: only a management bearer token is a management credential; a SigV4 or any other scheme is
-    // refused like a missing one (CT-AUZ-12)
-    let token = match headers.all("authorization").as_slice() {
-        [one] => match one.split_once(' ') {
-            Some((scheme, t)) if scheme.eq_ignore_ascii_case("bearer") && !t.is_empty() => t,
-            _ => return Err(auz::AUZ_TOKEN_INVALID),
-        },
-        _ => return Err(auz::AUZ_TOKEN_INVALID),
-    };
+    let token = bearer_text(headers).ok_or(auz::AUZ_TOKEN_INVALID)?;
     let standing = |p| {
         host.store.active_account_of(p).map(|a| {
             a.map(|(_, generation, _)| PrincipalStanding {

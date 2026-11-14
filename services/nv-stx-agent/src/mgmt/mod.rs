@@ -10,6 +10,8 @@ pub(crate) mod audit_read;
 // WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
 pub(crate) mod authn;
 pub(crate) mod claim_audit;
+// S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
+pub(crate) mod cluster_session;
 pub(crate) mod console;
 pub(crate) mod console_audit;
 pub(crate) mod console_channel;
@@ -31,6 +33,8 @@ pub(crate) mod indexes;
 pub(crate) mod version_counts;
 // WP-D0-07 S1.7 PR-2: POST /v1/system/plugin-installations, SEAM-19 §3.17 steps 1-4 through the helper
 pub(crate) mod installations;
+// KMS launch token slice (b): the KMS card launches nv-stx-kms and holds each launch's instance token (SEAM-19 §3.7)
+pub(crate) mod kms_launch;
 // WP-M0-20 task 4c slice 2d: POST /v1/system/kms/admin-requests, the KMS card's SCC relay (SEAM-17 §3.21.3)
 pub(crate) mod kms_relay;
 pub(crate) mod listener;

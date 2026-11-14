@@ -256,6 +256,7 @@ fn resolve_absent() -> Vec<u8> {
         version: PublicVersionSelector::Current,
         range: None,
         window_pages: 1,
+        lineage_aware: true,
     })
     .unwrap()
 }

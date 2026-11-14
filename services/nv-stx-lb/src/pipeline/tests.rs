@@ -10991,6 +10991,10 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
     use prost::Message as _;
     let d = Arc::clone(d);
+    // S3.5 slice 3b-i: the version is a derived one, which storage reads only pinned (`get.rs` `lineage_check`): an
+    // unresolved read is refused EXT_LINEAGE_DENIED before Accepted, nothing posted
+    let lineage = d.plan_lineage;
+    let unpinned = move |read: &px::ReadTarget| lineage && read.generation.is_empty();
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.reserve_inline = true;
@@ -11013,7 +11017,7 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
             return Vec::new();
         };
         let n = event_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if moved == Some(n) {
+        if moved == Some(n) || unpinned(&read) {
             return Vec::new();
         }
         let generation = if read.generation.is_empty() {
@@ -11078,6 +11082,20 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
             };
             let (first, end) = served_of(&read);
             let n = answer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if unpinned(&read) {
+                return proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        NvStxError::builder(nv_stx_errors::ext::EXT_LINEAGE_DENIED)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec();
+            }
             if moved == Some(n) {
                 return proto::ResponseEnvelope {
                     status: nv_stx_rpc::status::RpcStatus::SourceMoved.to_wire(),
@@ -11116,9 +11134,15 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
 }
 
 /// S5.13: the bytes `[first, end)` of [`SERVED_BYTES`] the scripted worker serves for `read`: an unresolved read's
-/// `range_spec` resolved as the worker resolves it (`last` inclusive and clipped to the length; a suffix), else all.
+/// `range_spec` resolved as the worker resolves it (`last` inclusive and clipped to the length; a suffix), else (S3.5
+/// slice 3b-i) a resolved read's `range` clipped to the length, else all.
 fn served_of(read: &nv_stx_rpc::proto::exec::ReadTarget) -> (u64, u64) {
     let len = SERVED_BYTES.len() as u64;
+    if read.range_spec.is_none()
+        && let Some(r) = &read.range
+    {
+        return (r.start.min(len), r.end_exclusive.min(len));
+    }
     match read.range_spec {
         Some(nv_stx_rpc::proto::exec::RangeSpec {
             first: Some(first),
@@ -11161,7 +11185,17 @@ fn one_served_get(
     w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
     head: Vec<u8>,
 ) -> (Answer, Arc<Double>, Vec<u8>) {
-    let d = Arc::new(world().serving_plan());
+    one_served_get_on(tag, world().serving_plan(), w, head)
+}
+
+/// [`one_served_get`] over the double `d` (S3.5 slice 3a: a lineage or zero-length version).
+fn one_served_get_on(
+    tag: &str,
+    d: Double,
+    w: Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
+    head: Vec<u8>,
+) -> (Answer, Arc<Double>, Vec<u8>) {
+    let d = Arc::new(d);
     let (c, storage) = case(tag);
     let sc = get_serving_script(&storage, &d);
     let ((a, written), _, _) =
@@ -12232,4 +12266,500 @@ fn b3_a_full_reserve_never_refuses_a_request() {
     // B2: no producer, the same answer
     let (b, _) = one("p-meter-none", world(), signed("HEAD", "/own", &[]));
     assert_eq!((b.response.status, b.stage), (200, Stage::Served));
+}
+
+// ---- S3.5 slice 3a: lineage versions fail closed on every lb read path (SEAM-16 INV-EXT-27) -----------------------
+
+/// DENY the refusal: `EXT_LINEAGE_DENIED` rendered 403, with the S3 code `AccessDenied` where there is a body.
+fn assert_lineage_denied(a: &Answer, what: &str) {
+    assert_eq!(
+        (
+            a.response.status,
+            a.code == nv_stx_errors::ext::EXT_LINEAGE_DENIED
+        ),
+        (403, true),
+        "DENY {what}: got {:?}",
+        a.code.name()
+    );
+}
+
+/// HEAD. DENY: a lineage version's HEAD is 403 with no body (its plan's length, ETag and metadata never rendered).
+/// ALLOW: an ordinary version's HEAD is served. Both ResolveReads were lineage-aware.
+#[test]
+fn s35_a_lineage_versions_head_is_403_and_an_ordinary_head_is_served() {
+    let (a, d) = one(
+        "lin-head",
+        world().serving_lineage_plan(false),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_lineage_denied(&a, "a lineage version's HEAD");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(a.response.header("etag"), None, "nothing from the plan");
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    let (a, d) = one(
+        "lin-head-ok",
+        world().serving_plan(),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(&a, "ALLOW an ordinary HEAD");
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+}
+
+/// GET from the plan (`versionId=null` takes the resolved path). DENY: a lineage version's zero-length GET (answered
+/// from the plan alone, never reaching storage) and its GET with bytes are 403 `AccessDenied`, no object byte written.
+/// ALLOW: an ordinary zero-length GET is 200 with an empty body, and an ordinary GET is served its bytes.
+#[test]
+fn s35_a_lineage_versions_get_is_403_and_an_ordinary_get_is_served() {
+    let get = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            "versionId=null",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    for (empty, what) in [(true, "zero-length"), (false, "5-byte")] {
+        let d = world().serving_lineage_plan(empty);
+        let (a, _, written) = one_served_get_on("lin-get", d, w(), get());
+        assert_lineage_denied(&a, what);
+        assert_eq!(s3_code(&a), "AccessDenied", "{what}");
+        assert!(!written.ends_with(SERVED_BYTES), "{what}: no object byte");
+    }
+    let (a, _, _) = one_served_get_on("lin-get-empty-ok", world().serving_empty_plan(), w(), get());
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(a.response.body.is_empty());
+    let (a, _, written) = one_served_get_on("lin-get-ok", world().serving_plan(), w(), get());
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+}
+
+/// COPY source. DENY: a lineage source, zero-length or not, is 403 `AccessDenied` at its resolution, before any read.
+/// ALLOW: an ordinary source is authorized (this harness has no EXEC session, so it stops at 503 after the resolution).
+#[test]
+fn s35_a_lineage_copy_source_is_403_and_an_ordinary_source_is_authorized() {
+    for empty in [true, false] {
+        let (a, d) = one(
+            "lin-copy",
+            world().serving_lineage_plan(empty),
+            copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+        );
+        assert_lineage_denied(&a, "a lineage COPY source");
+        assert_refused(&a, 403, "AccessDenied", "a lineage COPY source");
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
+    let (a, _) = one(
+        "lin-copy-ok",
+        world().serving_plan(),
+        copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
+    );
+    assert_authorized(&a, "ALLOW an ordinary COPY source");
+}
+
+/// DELETE is not a read: a lineage version's key DELETE and its named-version DELETE are dispatched and answered 204,
+/// on a plan CP-019 gave because the lb asked lineage-aware.
+#[test]
+fn s35_a_lineage_versions_delete_is_not_blocked() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let q = format!("versionId={}", PublicVersionId::Versioned(t));
+    for head in [
+        signed("DELETE", "/own/k", &[]),
+        signed_query_at("DELETE", NAME, "/own/k", &q, &[], OWNER_KEY, SECRET, 0),
+    ] {
+        let d = Arc::new(world().serving_lineage_plan(false));
+        let deleted = Arc::default();
+        let a = exec_answers_with("lin-del", &d, None, true, &deleted, vec![head]);
+        assert_eq!(
+            (a[0].response.status, a[0].stage),
+            (204, Stage::Served),
+            "got {:?}",
+            a[0].code.name()
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
+}
+
+// ---- S3.5 slice 3b-i: the real lineage read guard (SEAM-16 INV-EXT-27) ------------------------------------------------
+
+/// The bucket the denied source sits in: in the caller's namespace, owned by another principal.
+const THEIRS: &[u8] = b"theirs";
+/// The denied source's key: never in any answer.
+const SECRET_SOURCE_KEY: &str = "hidden/src-raw.tif";
+
+/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`.
+fn lineage_source(
+    name: &[u8],
+    key: &str,
+    version: Option<nv_stx_types::version::PublicVersionId>,
+) -> nv_stx_metadata::lb_adapter::LineageSource {
+    nv_stx_metadata::lb_adapter::LineageSource {
+        bucket: nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, name)).unwrap(),
+        bucket_name: name.to_vec(),
+        key: key.as_bytes().to_vec(),
+        version_id: version,
+    }
+}
+
+/// A named version of a source (its generation's `Versioned` id).
+fn source_version() -> nv_stx_types::version::PublicVersionId {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    PublicVersionId::Versioned(VersionToken::of(
+        nv_stx_types::id::InternalGenerationId::from_bytes([0x43; 16]).unwrap(),
+    ))
+}
+
+/// [`world`] with bucket [`THEIRS`] (owned by [`OTHER`]), serving the derived version `/own/k` whose plan carries
+/// `sources`.
+fn lineage_world(sources: Vec<nv_stx_metadata::lb_adapter::LineageSource>) -> Double {
+    let mut d = world();
+    d.buckets.push((A, THEIRS.to_vec(), OTHER));
+    d.serving_lineage_sources(sources)
+}
+
+/// Two sources the owner may read: one current in `own`, one a named version in `own2`.
+fn readable_sources() -> Vec<nv_stx_metadata::lb_adapter::LineageSource> {
+    vec![
+        lineage_source(b"own", "src/a.jpg", None),
+        lineage_source(b"own2", "src/b.tif", Some(source_version())),
+    ]
+}
+
+/// [`readable_sources`] plus one in [`THEIRS`], which the owner may not read (its read revoked, or never granted).
+fn revoked_sources() -> Vec<nv_stx_metadata::lb_adapter::LineageSource> {
+    let mut s = readable_sources();
+    s.push(lineage_source(THEIRS, SECRET_SOURCE_KEY, None));
+    s
+}
+
+/// DENY, and the denial names no source: 403 `EXT_LINEAGE_DENIED` (`AccessDenied` where there is a body) whose wire
+/// bytes carry neither the denied source's bucket nor its key, nor any other source's.
+fn assert_lineage_denied_quietly(a: &Answer, what: &str) {
+    assert_lineage_denied(a, what);
+    let wire = String::from_utf8_lossy(&render::frame(&a.response, a.head_only, !a.keep_alive))
+        .into_owned();
+    for name in [
+        "theirs",
+        SECRET_SOURCE_KEY,
+        "hidden",
+        "src/a.jpg",
+        "src/b.tif",
+    ] {
+        assert!(
+            !wire.contains(name),
+            "DENY {what}: the answer names a source ({name}): {wire}"
+        );
+    }
+}
+
+/// GET. ALLOW: a derived version whose every source the owner may read is served its bytes, whole (the unresolved
+/// read storage refuses unpinned, then resolved, guarded and read pinned: one ResolveRead), by `versionId=null` (the
+/// resolved path), and as a range (206, the range's bytes only).
+/// DENY: one source the owner may not read makes each of those 403 with no object byte and no source named.
+#[test]
+fn s35_a_derived_get_is_served_only_when_every_source_is_readable() {
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let null = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            "versionId=null",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    // ALLOW: whole, the unresolved GET falling back to the guarded pinned read
+    let (a, d, written) = one_served_get_on(
+        "lin3-get",
+        lineage_world(readable_sources()),
+        w(),
+        signed("GET", "/own/k", &[]),
+    );
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES), "the version's bytes");
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        1,
+        "resolved once, then pinned"
+    );
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    // ALLOW: versionId=null (the resolved path)
+    let (a, _, written) = one_served_get_on(
+        "lin3-get-null",
+        lineage_world(readable_sources()),
+        w(),
+        null(),
+    );
+    assert_eq!(a.response.status, 200, "ALLOW null: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    // ALLOW: a range
+    let (a, _, written) = one_served_get_on(
+        "lin3-get-range",
+        lineage_world(readable_sources()),
+        w(),
+        signed("GET", "/own/k", &[("range", "bytes=1-3")]),
+    );
+    assert_eq!(a.response.status, 206, "ALLOW range: {:?}", a.code.name());
+    assert!(written.ends_with(&SERVED_BYTES[1..4]), "the range's bytes");
+    assert!(!written.ends_with(SERVED_BYTES));
+    // DENY: the same three with one source the owner may not read
+    for (tag, head) in [
+        ("lin3-get-deny", signed("GET", "/own/k", &[])),
+        ("lin3-get-null-deny", null()),
+        (
+            "lin3-get-range-deny",
+            signed("GET", "/own/k", &[("range", "bytes=1-3")]),
+        ),
+    ] {
+        let (a, _, written) = one_served_get_on(tag, lineage_world(revoked_sources()), w(), head);
+        assert_lineage_denied_quietly(&a, tag);
+        assert_eq!(s3_code(&a), "AccessDenied", "{tag}");
+        assert!(
+            !written.ends_with(SERVED_BYTES) && !written.ends_with(&SERVED_BYTES[1..4]),
+            "{tag}: no object byte"
+        );
+    }
+}
+
+/// HEAD. ALLOW: a derived version whose sources the owner may read is served its head. DENY: one source the owner may
+/// not read is 403 with no body and nothing from the plan; and a plan with `lineage_ref` and no source (CP-019 refused
+/// the lineage) is 403 too.
+#[test]
+fn s35_a_derived_head_is_served_only_when_every_source_is_readable() {
+    let (a, d) = one(
+        "lin3-head",
+        lineage_world(readable_sources()),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(&a, "ALLOW a derived HEAD with readable sources");
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    let (a, _) = one(
+        "lin3-head-deny",
+        lineage_world(revoked_sources()),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_lineage_denied_quietly(&a, "a derived HEAD with an unreadable source");
+    assert!(a.head_only && a.response.body.is_empty());
+    assert_eq!(a.response.header("etag"), None, "nothing from the plan");
+    // DENY: lineage_ref with no source
+    let (a, _) = one(
+        "lin3-head-none",
+        lineage_world(Vec::new()),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_lineage_denied_quietly(&a, "a derived HEAD with no source");
+}
+
+/// COPY source. ALLOW: a derived source whose own sources the owner may read is authorized (this harness has no EXEC
+/// session: 503 after the resolution). DENY: one unreadable source, or none at all, is 403 before any read, naming no
+/// source.
+#[test]
+fn s35_a_derived_copy_source_is_authorized_only_when_every_source_is_readable() {
+    let copy = || copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst");
+    let (a, _) = one("lin3-copy", lineage_world(readable_sources()), copy());
+    assert_authorized(&a, "ALLOW a derived COPY source with readable sources");
+    for (tag, sources) in [
+        ("lin3-copy-deny", revoked_sources()),
+        ("lin3-copy-none", Vec::new()),
+    ] {
+        let (a, _) = one(tag, lineage_world(sources), copy());
+        assert_lineage_denied_quietly(&a, tag);
+        assert_refused(&a, 403, "AccessDenied", tag);
+    }
+}
+
+/// Each source is decided as the caller's own direct read of it, with the caller's restriction: `GET_ONLY_KEY` (its
+/// grant restricted to bucket `own` and `s3:GetObject`) may read a derived version whose source is the current version
+/// of a key in `own` (ALLOW), but not one whose source is a named version there (`s3:GetObjectVersion`, DENY), nor
+/// one whose source sits in `own2` (outside its restriction, DENY).
+#[test]
+fn s35_a_source_is_decided_as_the_callers_own_get_object_version() {
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let get = || signed_at("GET", NAME, "/own/k", &[], GET_ONLY_KEY, SECRET, 0);
+    let (a, _, written) = one_served_get_on(
+        "lin3-gov-ok",
+        lineage_world(vec![lineage_source(b"own", "src/a.jpg", None)]),
+        w(),
+        get(),
+    );
+    assert_eq!(a.response.status, 200, "ALLOW: {:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    for (tag, source) in [
+        (
+            "lin3-gov-version",
+            lineage_source(b"own", "src/a.jpg", Some(source_version())),
+        ),
+        (
+            "lin3-gov-bucket",
+            lineage_source(b"own2", "src/a.jpg", None),
+        ),
+    ] {
+        let (a, _, _) = one_served_get_on(tag, lineage_world(vec![source]), w(), get());
+        assert_lineage_denied(&a, tag);
+    }
+}
+
+/// DENY: a source whose bucket name now names another bucket (the id the plan carries is not the one the name answers)
+/// is refused, though the caller owns the named bucket.
+#[test]
+fn s35_a_source_whose_bucket_name_moved_is_denied() {
+    let mut moved = lineage_source(b"own", "src/a.jpg", None);
+    moved.bucket = nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, b"own2")).unwrap();
+    let (a, _) = one(
+        "lin3-moved",
+        lineage_world(vec![moved]),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_lineage_denied(&a, "a source whose name moved");
+}
+
+/// GetObjectTagging reads the version: ALLOW with readable sources (200, its TagSet), DENY with an unreadable one or
+/// none (403, no TagSet, no source named).
+#[test]
+fn s35_a_derived_versions_tagging_is_guarded() {
+    let tagging = || signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
+    let (a, _) = one("lin3-tag", lineage_world(readable_sources()), tagging());
+    assert_eq!(
+        (a.response.status, a.op),
+        (200, Some(S3OperationId::GetObjectTagging)),
+        "ALLOW: {:?}",
+        a.code.name()
+    );
+    assert!(String::from_utf8_lossy(&a.response.body).contains("<TagSet>"));
+    for (tag, sources) in [
+        ("lin3-tag-deny", revoked_sources()),
+        ("lin3-tag-none", Vec::new()),
+    ] {
+        let (a, _) = one(tag, lineage_world(sources), tagging());
+        assert_lineage_denied_quietly(&a, tag);
+        assert!(!String::from_utf8_lossy(&a.response.body).contains("<TagSet>"));
+    }
+}
+
+/// DELETE is not a read: a derived version whose source the caller may not read is still deleted (204), by key and by
+/// named version.
+#[test]
+fn s35_a_derived_versions_delete_is_not_blocked_by_its_sources() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let q = format!("versionId={}", PublicVersionId::Versioned(t));
+    for head in [
+        signed("DELETE", "/own/k", &[]),
+        signed_query_at("DELETE", NAME, "/own/k", &q, &[], OWNER_KEY, SECRET, 0),
+    ] {
+        let d = Arc::new(lineage_world(revoked_sources()));
+        let deleted = Arc::default();
+        let a = exec_answers_with("lin3-del", &d, None, true, &deleted, vec![head]);
+        assert_eq!(
+            (a[0].response.status, a[0].stage),
+            (204, Stage::Served),
+            "got {:?}",
+            a[0].code.name()
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+    }
+}
+
+/// SEAM-03 owner's condition 2(i): a derived version whose source's row is gone. CP-019 then plans it with
+/// `lineage_ref` set and NO source (`lineage_sources` empty, `lb_adapter_resolve.rs` `lineage_sources`), which is this
+/// double's lineage plan with no source. DENY: its GET (unresolved, falling back to the guarded pinned read), its GET by
+/// `versionId=null`, its range GET, its HEAD, and its use as a CopyObject or UploadPartCopy source are each 403
+/// `EXT_LINEAGE_DENIED`, no object byte written (`lineage.rs` `guard_lineage`: no source is a refusal). PRESERVE: the
+/// same version's DELETE, by key and by named version, is dispatched and answered 204.
+#[test]
+fn s35_a_derived_version_whose_source_row_is_gone_is_unreadable_and_deletable() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let gone = || lineage_world(Vec::new());
+    let w = || Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let null = |extra: &[(&str, &str)]| {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/k",
+            "versionId=null",
+            extra,
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    for (tag, head) in [
+        ("lin3-gone-get", signed("GET", "/own/k", &[])),
+        ("lin3-gone-get-null", null(&[])),
+        (
+            "lin3-gone-get-range",
+            signed("GET", "/own/k", &[("range", "bytes=1-3")]),
+        ),
+        ("lin3-gone-get-null-range", null(&[("range", "bytes=1-3")])),
+    ] {
+        let (a, d, written) = one_served_get_on(tag, gone(), w(), head);
+        assert_lineage_denied_quietly(&a, tag);
+        assert_eq!(s3_code(&a), "AccessDenied", "{tag}");
+        assert!(
+            !written.ends_with(SERVED_BYTES) && !written.ends_with(&SERVED_BYTES[1..4]),
+            "{tag}: no object byte"
+        );
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true], "{tag}");
+    }
+    let (a, _) = answers(
+        "lin3-gone-reads",
+        gone(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, signed("HEAD", "/own/k", &[])),
+            (NAME, copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst")),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/k", "/own/dst", Some("bytes=1-3")),
+            ),
+        ],
+    );
+    for (x, what) in a.iter().zip([
+        "HEAD",
+        "CopyObject source",
+        "UploadPartCopy source",
+        "UploadPartCopy source range",
+    ]) {
+        assert_lineage_denied_quietly(x, what);
+    }
+    assert!(a[0].head_only && a[0].response.body.is_empty());
+    for x in &a[1..] {
+        assert_eq!(s3_code(x), "AccessDenied");
+    }
+    assert_eq!(a[2].op, Some(S3OperationId::UploadPartCopy));
+    // PRESERVE: the DELETE, by key and by named version
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let q = format!("versionId={}", PublicVersionId::Versioned(t));
+    for head in [
+        signed("DELETE", "/own/k", &[]),
+        signed_query_at("DELETE", NAME, "/own/k", &q, &[], OWNER_KEY, SECRET, 0),
+    ] {
+        let d = Arc::new(gone());
+        let deleted = Arc::default();
+        let a = exec_answers_with("lin3-gone-del", &d, None, true, &deleted, vec![head]);
+        assert_eq!(
+            (a[0].response.status, a[0].stage),
+            (204, Stage::Served),
+            "PRESERVE the DELETE: got {:?}",
+            a[0].code.name()
+        );
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+        assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+    }
 }

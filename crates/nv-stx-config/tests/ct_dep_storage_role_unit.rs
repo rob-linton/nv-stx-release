@@ -164,6 +164,27 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     assert_eq!(service_value(&unit, "UMask"), "0077");
 }
 
+/// q121: the one root step of the storage unit is the helper's `pool-readahead`, with no argument (no path or value
+/// reaches a root process from the unit text) and the `-` prefix (a refusal never blocks the start). No other
+/// `ExecStartPre=`, `ExecStartPost=` or `ExecStart=` line runs with `+` (full privileges).
+#[test]
+fn q121_the_storage_units_only_root_step_is_pool_readahead_without_argument() {
+    let unit = unit_lines(&read(UNIT), false);
+    assert_eq!(
+        tokens(&unit, "Service", "ExecStartPre"),
+        ["-+/usr/lib/nv-stx/core/bin/nv-stx-helper", "pool-readahead"]
+    );
+    for (s, k, v) in &unit {
+        if k.starts_with("Exec") && k != "ExecStartPre" {
+            assert!(
+                !v.trim_start_matches(['-', '@', ':'])
+                    .starts_with(['+', '!']),
+                "[{s}] {k}={v} runs privileged"
+            );
+        }
+    }
+}
+
 /// DENY: no capability, no root, no budget in the unit text (budgets come only from the rendered preset drop-in, §3.8),
 /// no Delegate= (workers are their own units, D-9), no [Install] (a role unit starts where the role is assigned), and
 /// none of the lines that would break storage's adjtimex time read or its card RDMA devices.
