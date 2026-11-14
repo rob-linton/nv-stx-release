@@ -511,10 +511,31 @@ fn grant_for<L: nv_stx_kernel::authority::LiveAuthority>(
     live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
     local: &nv_stx_kernel::authority::LocalService,
 ) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
+    grant_for_op(
+        nv_stx_types::context::NamespaceAdminOp::SecurityProfileUpdate,
+        scope,
+        deadline_unix_ms,
+        clock,
+        live,
+        local,
+    )
+}
+
+/// [`grant_for`] for the dispatch's allowlisted operation `op` (S4.7 slice 5): the grant carries it, and only that
+/// operation's metadata scope can be built from it.
+fn grant_for_op<L: nv_stx_kernel::authority::LiveAuthority>(
+    op: nv_stx_types::context::NamespaceAdminOp,
+    scope: nv_stx_types::NamespaceScope,
+    deadline_unix_ms: u64,
+    clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
     let deadline = deadline_of(deadline_unix_ms, clock)?;
     let live = live(scope)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
-    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline) {
+    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline, op)
+    {
         Ok(g) => Ok(g),
         Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
         Err(e) => {
@@ -1084,11 +1105,14 @@ impl ProductHandler {
             if_match,
             body,
         } = input;
-        let md_scope = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
+        // the grant was minted for this operation (`grant_for`), so this never refuses
+        let Ok(md_scope) = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
             grant,
             commit,
             caller.principal,
-        );
+        ) else {
+            return refuse(err::ERR_INTERNAL);
+        };
         let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
             actor: caller.principal,
             key_fingerprint: caller.fingerprint,

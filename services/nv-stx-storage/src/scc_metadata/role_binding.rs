@@ -21,7 +21,7 @@ use nv_stx_types::id::{PrincipalId, RoleBindingId, RoleId};
 
 use super::{
     Caller, DispatchRequest, DispatchResponse, ErrorCode, PROFILE_PARTITION, ProductHandler,
-    boot_epoch_of, caller_of, chain_scope, dispatch, err, grant_for, namespace_scope,
+    boot_epoch_of, caller_of, chain_scope, dispatch, err, grant_for_op, namespace_scope,
     profile_stream,
 };
 
@@ -308,7 +308,8 @@ impl ProductHandler {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE);
         };
         let policy = std::cell::Cell::new(None);
-        let grant = match grant_for(
+        let grant = match grant_for_op(
+            nv_stx_types::context::NamespaceAdminOp::RoleBindingWrite,
             input.scope,
             request.deadline_unix_ms,
             nv_stx_kernel_clock::read(),
@@ -344,6 +345,8 @@ impl ProductHandler {
             );
             return refuse(err::ERR_INTERNAL);
         };
+        // SEAM-03: (nv-stx5's ruling (2), interim) a create's binding ID is this CommitId (CP-019 role_binding_admin);
+        // the SEAM-01 [mint] follow-up for RoleBindingId is owed
         let (subject, binding) = match input.ask {
             Ask::Create { subject, .. } => (Some(subject), *commit.as_bytes()),
             Ask::Revoke { binding } => (None, *binding.as_bytes()),
@@ -364,12 +367,15 @@ impl ProductHandler {
             occurred_unix_ns: now,
             idempotency_digest: input.caller.actor_key_digest,
         };
-        let md_scope = nv_stx_metadata::authority::MetadataScope::for_role_binding_admin(
+        // the grant was minted for this operation (`grant_for_op`), so this never refuses
+        let Ok(md_scope) = nv_stx_metadata::authority::MetadataScope::for_role_binding_admin(
             grant,
             commit,
             input.caller.principal,
             subject,
-        );
+        ) else {
+            return refuse(err::ERR_INTERNAL);
+        };
         let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
             actor: input.caller.principal,
             key_fingerprint: input.caller.fingerprint,

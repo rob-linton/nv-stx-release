@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode,
-    OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceAdminOp, NamespaceProfileGrant,
+    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -868,12 +868,25 @@ impl MetadataScope {
     /// insert-if-absent) and the outbox partition 0 an `emit` writes ([`crate::scope_gate`]). `actor` is the
     /// dispatch's principal, which the agent derived from the authenticated session (SEAM-17 §3.2.1 field 4); it only
     /// narrows which `0x0B` rows the scope reaches, never what the grant admits.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (S4.7 slice 5: a role-binding grant).
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_namespace_profile(
         grant: NamespaceProfileGrant,
         commit: CommitId,
         actor: PrincipalId,
-    ) -> Self {
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3), 14 November 2026) a grant authorises its own operation only
+        if grant.op() != NamespaceAdminOp::SecurityProfileUpdate {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::namespace_admin(grant, commit, actor))
+    }
+
+    /// The scope both namespace-admin purposes start from: the grant's tenant, namespace, epoch and deadline,
+    /// self-marked with `commit`, acting as `actor`, purpose `NamespaceProfileAdmin`.
+    fn namespace_admin(grant: NamespaceProfileGrant, commit: CommitId, actor: PrincipalId) -> Self {
         let s = grant.scope();
         let mut scope = Self::build(
             ScopeParts {
@@ -898,6 +911,9 @@ impl MetadataScope {
     /// `commit` as its reconcile identity (self-marked), `actor` the dispatch's principal. `subject` is a create's
     /// subject, the one other Principal `0x04` row the scope may point-get (`None` for a revoke). What the store admits
     /// under it is [`crate::scope_gate`]'s (purpose 26).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (a security-profile update's).
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the
     // subject only narrows which 0x04 row is reachable
     pub fn for_role_binding_admin(
@@ -905,11 +921,15 @@ impl MetadataScope {
         commit: CommitId,
         actor: PrincipalId,
         subject: Option<PrincipalId>,
-    ) -> Self {
-        let mut scope = Self::for_namespace_profile(grant, commit, actor);
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3)) a profile grant never writes a role binding
+        if grant.op() != NamespaceAdminOp::RoleBindingWrite {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
         scope.purpose = ScopePurpose::RoleBindingAdmin;
         scope.binding_subject = subject;
-        scope
+        Ok(scope)
     }
 
     /// (S4.7 slice 5) A test `RoleBindingAdmin` scope that no kernel minted, as

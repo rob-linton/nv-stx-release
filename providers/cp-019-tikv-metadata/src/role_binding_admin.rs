@@ -303,9 +303,30 @@ async fn stage_create<T: BucketAdminTxn, F: ProfileAudit>(
     if !active {
         return Err(code(auz::AUZ_NOT_FOUND));
     }
-    // SEAM-03 INV-MD-16: the count reads every 0x43 row of the namespace, Revoked included, in this transaction. TiKV
-    // takes no predicate lock on a range read: two concurrent creates at the bound are serialised only because both
-    // write every NsPolicy stripe below, so never narrow that bump to one stripe
+    // SEAM-03 INV-MD-16: (nv-stx5's M1 ruling of 14 November 2026) the count below is read at the transaction's start
+    // timestamp, unlocked (TiKV takes no predicate lock on a range read), and a pessimistic lock lost to a later commit
+    // is retaken at a fresh for_update_ts without a conflict. So stripe 0 is read twice: at the start timestamp, then
+    // locked. Every binding write advances it, so if the two differ a write committed after this transaction began
+    // and the count may be stale: refused, retryable, before anything is written. Never narrow the bump to one stripe
+    let stripe0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    };
+    let at_start = txn
+        .get::<PolicyStripe>(&stripe0)
+        .await?
+        .map(|v| v.record.policy_generation);
+    let locked = txn
+        .get_for_update::<PolicyStripe>(&stripe0)
+        .await?
+        .map(|v| v.record.policy_generation);
+    if at_start != locked {
+        tracing::info!(
+            "role binding create: the namespace policy moved since this transaction began; retry"
+        );
+        return Err(code(md::MD_CONFLICT));
+    }
+    // the count reads every 0x43 row of the namespace, Revoked included, in this transaction
     let rows = txn
         .scan(
             &ScopedRange::<NamespaceRoleBinding>::family(),
@@ -319,6 +340,9 @@ async fn stage_create<T: BucketAdminTxn, F: ProfileAudit>(
         );
         return Err(code(md::MD_BOUND_EXCEEDED));
     }
+    // SEAM-03: (nv-stx5's ruling (2) of 14 November 2026, interim) the binding ID is the dispatch's CommitId bytes, a
+    // fresh CSPRNG Id128, stored as a RoleBindingId (kind 0x00D4); a replay recovers it from the 0x0B record. A SEAM-01
+    // [mint] follow-up making RoleBindingId kernel-issued is owed. Never look a binding up by CommitId anywhere else
     let binding =
         RoleBindingId::from_bytes(*commit.as_bytes()).map_err(|_| malformed("binding id"))?;
     let row = NamespaceRoleBinding {

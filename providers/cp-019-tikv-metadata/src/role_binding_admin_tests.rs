@@ -240,6 +240,57 @@ fn s47_5_deny_a_member_a_foreign_role_and_a_subject_not_active_in_the_tenant() {
     );
 }
 
+/// nv-stx5's M1 ruling: two creates at 254 rows, both begun before either commits (their unlocked reads see the same
+/// start-timestamp snapshot), the second taking its stripe-0 lock after the first committed. ALLOW: the first commits.
+/// DENY: the second is `MD_CONFLICT` (retryable) and writes nothing, though its own binding ID is free; the namespace
+/// holds 255 rows, and a retry is then refused at the bound.
+#[test]
+fn s47_5_a_create_racing_another_at_the_bound_conflicts_and_never_overfills() {
+    let mem = with_member();
+    for i in 0..254u8 {
+        let mut b = binding(
+            0,
+            Subject::PrincipalId(OTHER.to_vec()),
+            ROLE_NAMESPACE_ADMIN,
+            A,
+        );
+        b.binding_id = [[0xC0; 15].as_slice(), &[i]].concat();
+        plant_binding(&mem, A, &b);
+    }
+    // both transactions began here
+    mem.freeze();
+    create(&mem, OTHER, ROLE_NAMESPACE_ADMIN).unwrap();
+    let after_first = mem.snapshot();
+    let second = MetadataScope::for_test_role_binding_admin(
+        TenantId::from_bytes(TENANT).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        commit(0x79),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(),
+        Some(PrincipalId::from_bytes(OTHER).unwrap()),
+    );
+    let r = block_on(create_role_binding(
+        &mem,
+        &second,
+        role(ROLE_NAMESPACE_KEY_ADMIN),
+        &rb_idem("namespaces.role_bindings.create", 0xD4),
+        audit_of,
+    ));
+    assert_eq!(code(r), nv_stx_errors::md::MD_CONFLICT);
+    assert_eq!(mem.snapshot(), after_first, "the loser writes nothing");
+    mem.thaw();
+    assert_eq!(rows_of(&mem, 0x43), 255);
+    // the retry sees the committed count
+    let retry = block_on(create_role_binding(
+        &mem,
+        &second,
+        role(ROLE_NAMESPACE_KEY_ADMIN),
+        &rb_idem("namespaces.role_bindings.create", 0xD4),
+        audit_of,
+    ));
+    assert_eq!(code(retry), nv_stx_errors::md::MD_BOUND_EXCEEDED);
+}
+
 #[test]
 fn s47_5_the_bound_counts_every_row_revoked_included() {
     assert_eq!(BINDINGS_MAX, MAX_SCAN_READ - 1);
