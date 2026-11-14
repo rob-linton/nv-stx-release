@@ -755,6 +755,40 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
     );
     scope_violation(g.delete::<LimitsConfigDocument>(&own), "a delete");
     scope_violation(g.scan(0x09), "a scan");
+    // (S4.19 slice (c)) the usage read through the per-key checks a real transaction runs: ALLOW the own namespace's
+    // bucket record and counter by get, and its bucket records by range read; DENY another namespace's counter, a
+    // counter put and a counter range read
+    {
+        use crate::authority::{BucketRecordKey, UsageCounterShardKey};
+        use crate::records::policy_state::BucketRecord;
+        use crate::records::quota::UsageCounterShard;
+        use nv_stx_types::id::BucketId;
+        let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
+        let counter = UsageCounterShardKey {
+            bucket,
+            dimension: 0x0004,
+            shard: 0,
+        };
+        g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
+            .unwrap();
+        g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
+            .unwrap();
+        g.scan(0x03).unwrap();
+        let foreign = counter.encode(&scope(ScopePurpose::ObjectIo, 3)).unwrap();
+        scope_violation(
+            g.get::<UsageCounterShard>(&foreign),
+            "another namespace's counter",
+        );
+        scope_violation(
+            g.put(
+                &counter.encode(&s).unwrap(),
+                &UsageCounterShard::default(),
+                Some(None),
+            ),
+            "a counter put",
+        );
+        scope_violation(g.scan(0x61), "a counter range read");
+    }
     scope_violation(g.marker(&standalone()), "a marker row");
     scope_violation(g.unchecked(), "an unchecked op");
     scope_violation(refuse_grant_scope(&s), "a restricted purpose");

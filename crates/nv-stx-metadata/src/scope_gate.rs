@@ -385,7 +385,8 @@ impl ScopeGate {
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`: `key` (of `family`, already checked to be this scope's) is one
     /// the scope may name: any `0xC0` row (profile) or its target's or tenant's `0x09` document (limits, narrowed by
-    /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it.
+    /// [`Self::own_key`]); a `0x0B` row of its own actor; outbox partition 0's head, or an event in it; (limits only) a
+    /// `0x03` bucket record or `0x61` usage counter of its namespace.
     fn profile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !matches!(
             self.purpose,
@@ -412,6 +413,11 @@ impl ScopeGate {
             // (KMS 2e (ii-a2)) the owner check's two administrative rows, already pinned exactly by `own_key`
             FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL => {
                 self.profile_admin_key(family, key) == Some(true)
+            }
+            // SEAM-03 INV-MD-02: (S4.19 slice (c)) the usage read's own namespace's bucket records and counters, already
+            // pinned to the scope's namespace header by `own_key`; `family_admitted` keeps them read-only
+            FAMILY_BUCKET_RECORD | FAMILY_USAGE_COUNTER_SHARD => {
+                self.purpose == ScopePurpose::LimitsAdmin
             }
             _ => false,
         };
