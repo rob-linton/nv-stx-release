@@ -329,6 +329,72 @@ fn s421_quorum_loss_is_unavailable_with_its_own_code() {
     );
 }
 
+/// nv-stx5's condition 4 (owner conditions on PR/auz-evaluate): a namespace the catalog knows whose NsPolicy stripe 0
+/// row is absent is CONCEALED, byte for byte an unknown namespace, though the subject holds `namespace.admin` on it;
+/// never an allow at generation 0 and never "exists".
+#[test]
+fn s421_c4_an_absent_stripe_row_is_concealed_like_an_unknown_namespace() {
+    let rid = [0x78; 16];
+    let r = rq(rid, TENANT, NS_A, GEN);
+    // the catalog knows [TENANT, A] and the subject is bound on it, but no stripe row is stored
+    let (l, d) = (launch(), Deps::new());
+    d.known.lock().unwrap().push(scope_of(TENANT, NS_A));
+    d.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let absent = evaluate_as(&mut s, &host(), &r);
+    assert_eq!(answered(&absent, &r), Answer::Concealed);
+    // the same request where the catalog does not know the namespace at all
+    let (l2, d2) = (launch(), Deps::new());
+    d2.subject(Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    let mut s2 = opened(&l2, &d2);
+    let unknown = evaluate_as(&mut s2, &host(), &r);
+    assert_eq!(absent.body, unknown.body);
+    // PRESERVE: with the stripe row stored, the same binding allows
+    d.namespace(TENANT, NS_A);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+}
+
+/// nv-stx5's condition 3: the echoed generation is NsPolicy stripe 0's value at each evaluate's own read, never kept
+/// from an earlier dispatch on the same session: a bump between two evaluates is answered at once.
+#[test]
+fn s421_c3_the_echoed_generation_is_the_stripes_value_at_each_read() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY
+        }
+    );
+    // a writer bumps the namespace's stripes (every one, as role_binding_admin's bump_ns_policy does): stripe 0 moves
+    d.put_in(
+        &d.authz_scope(TENANT, NS_A),
+        &PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe: 0,
+        },
+        &PolicyStripe {
+            policy_generation: POLICY + 1,
+        },
+    );
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert_eq!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow {
+            policy_generation: POLICY + 1
+        }
+    );
+}
+
 #[test]
 fn s421_a_time_limited_binding_counts_only_on_qualified_time() {
     let not_after = |ms: u64| {

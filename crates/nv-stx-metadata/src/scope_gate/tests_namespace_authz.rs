@@ -155,6 +155,43 @@ fn s421_another_namespace_stripe_or_family_is_refused() {
     g.get::<NamespaceRoleBinding>(&binding_key(&s)).unwrap();
 }
 
+/// nv-stx5's condition 1 on purpose 28's NsPolicy `0x05` read (owner conditions on PR/auz-evaluate): only the own
+/// namespace's `StripeScope::Namespace` stripe 0, by point get. DENY: the own namespace's bucket stripe (stripe 0 of a
+/// `StripeScope::Bucket`), a range read of the stripe family, and a stripe put and delete. ALLOW on the same gate (one
+/// transaction's): the stripe-0 get beside the `0x43` range read.
+#[test]
+fn s421_c1_only_the_namespace_stripe_0_is_read_by_point_get() {
+    let s = authz(2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let bucket_stripe = PolicyStripeKey {
+        scope: StripeScope::Bucket(BucketId::from_bytes([0x0B; 16]).unwrap()),
+        stripe: 0,
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(
+        g.get::<PolicyStripe>(&bucket_stripe),
+        "a bucket stripe of the own namespace",
+    );
+    scope_violation(g.scan(0x05), "a range read of the stripe family");
+    scope_violation(g.scan_of::<PolicyStripe>(), "a typed stripe range read");
+    let bump = PolicyStripe {
+        policy_generation: 2,
+    };
+    scope_violation(g.put(&stripe_key(&s, 0), &bump, None), "stripe 0 put");
+    scope_violation(
+        g.put(&stripe_key(&s, 0), &bump, Some(Some(1))),
+        "stripe 0 compare-and-set",
+    );
+    scope_violation(
+        g.delete::<PolicyStripe>(&stripe_key(&s, 0)),
+        "stripe 0 delete",
+    );
+    // ALLOW: the 0x43 range read and the stripe-0 point get, both admitted by this one transaction's gate
+    g.scan_of::<NamespaceRoleBinding>().unwrap();
+    g.get::<PolicyStripe>(&stripe_key(&s, 0)).unwrap();
+}
+
 /// DENY (item 3): another principal's 0x04 is not even encodable under the scope, and a forged key of it (built under
 /// another subject's scope) is refused by the gate, as is the subject's row under another tenant's home. ALLOW: the
 /// subject's own row.

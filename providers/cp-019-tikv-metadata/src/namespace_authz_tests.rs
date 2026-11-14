@@ -166,6 +166,51 @@ fn s421_a_namespace_at_the_scan_bound_is_refused_never_truncated() {
     );
 }
 
+/// nv-stx5's conditions 1 and 3 (owner conditions on PR/auz-evaluate). ALLOW: the stripe-0 get and the `0x43` range
+/// read come from one transaction at one start timestamp: with the double's unlocked reads frozen at a snapshot, a stripe
+/// bump and a new binding committed after it are seen by neither read. The generation answered is the stripe's value at
+/// that snapshot, and the next read (a new transaction) sees the bumped value: nothing is cached across reads.
+#[test]
+fn s421_c1_c3_the_stripe_and_the_bindings_are_read_at_one_snapshot_and_never_cached() {
+    let mem = owned();
+    principal_row(&mem, Some(TENANT), SUBJECT, PRINCIPAL_ACTIVE, GEN);
+    plant_stripe0(&mem, A, 7);
+    plant_binding(&mem, A, &subject_binding(0x11, ROLE_NAMESPACE_ADMIN, A));
+    mem.freeze();
+    // committed after the evaluate transaction's start timestamp
+    plant_stripe0(&mem, A, 8);
+    plant_binding(&mem, A, &subject_binding(0x15, ROLE_NAMESPACE_KEY_ADMIN, A));
+    let begins = mem.begins();
+    let f = block_on(read_namespace_authz(&mem, &authz_scope(A, SUBJECT))).unwrap();
+    assert_eq!(mem.begins(), begins + 1, "one transaction");
+    assert_eq!(f.policy_generation, Some(7));
+    assert_eq!(f.bindings.len(), 1);
+    assert_eq!(f.bindings[0].binding_id, vec![0x11; 16]);
+    mem.thaw();
+    // condition 3: the next read is a new snapshot; the generation is the stripe's, read again, never kept
+    let f = block_on(read_namespace_authz(&mem, &authz_scope(A, SUBJECT))).unwrap();
+    assert_eq!(f.policy_generation, Some(8));
+    assert_eq!(f.bindings.len(), 2);
+}
+
+/// nv-stx5's condition 4: a stripe row that fails its read is the read's error, never absent and never generation 0
+/// (quorum loss through the whole evaluate path: storage's `s421_quorum_loss_is_unavailable_with_its_own_code`).
+#[test]
+fn s421_c4_a_stripe_that_does_not_decode_fails_the_read_never_absent() {
+    let mem = owned();
+    principal_row(&mem, Some(TENANT), SUBJECT, PRINCIPAL_ACTIVE, GEN);
+    plant_stripe0(&mem, A, 7);
+    // a stored stripe that does not decode fails the read; it never reads as absent or as generation 0
+    let key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&grant_scope(A))
+    .unwrap();
+    mem.insert_value(key, vec![0xFF; 3]);
+    assert!(block_on(read_namespace_authz(&mem, &authz_scope(A, SUBJECT))).is_err());
+}
+
 #[test]
 fn s421_any_other_purpose_is_refused_before_a_read() {
     let mem = owned();
