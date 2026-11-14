@@ -296,8 +296,10 @@ pub enum ScopePurpose {
     /// range reads inside that bucket's prefix, writes and deletes), a point get of exactly that bucket's BucketRecord
     /// `0x03`, its own actor's Idempotency `0x0B` rows (get, insert-if-absent) and outbox partition 0 (append only).
     /// Every other family, bucket, actor or partition, and any call past the deadline, is `MD_SCOPE_VIOLATION`
-    /// ([`crate::scope_gate`]).
-    BindingAdmin = 19,
+    /// ([`crate::scope_gate`]). 27, not 19: `LimitsAdmin` holds 19 and 23-26 are given out (BackupPolicyAdmin,
+    /// TenantCreate, RoleBindingRead, RoleBindingAdmin), SEAM-03 owner nv-stx5's allocation of 14 November 2026; no
+    /// purpose code is stored.
+    BindingAdmin = 27,
     /// (S1.18 (C) slice 1; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot) The T2
     /// administrative audit append in a mutator's transaction ([`MetadataScope::for_test_admin_audit`]; the product
     /// constructor arrives with the first wired mutator): an Administrative scope, a tenant's or the system's, that
