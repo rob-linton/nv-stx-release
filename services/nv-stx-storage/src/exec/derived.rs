@@ -487,12 +487,15 @@ pub(crate) fn owner_may_read(
 /// every source's snapshot ([`owner_may_read`] allowed on exactly these) of the kinds that have a stored record CP-019's
 /// commit re-reads locked: `NsPolicy` (stripe 0), each source's `BucketPolicy` and the owner's `PrincipalMirror`. The
 /// `TenantMirror` pair is not carried: it has no stored record (a bed stand-in, SEAM-03 OD-MD-29 item (3)), so nothing
-/// in the store can move it between the read and the commit. No `Folder` or `Credential` pair exists here
-/// ([`owner_may_read`] refuses a bucket that ever held a folder; the owner read binds no credential).
+/// in the store can move it between the read and the commit; it must be carried once the tenant mirror is a stored
+/// (signed-catalog) row. Any other kind (`Folder`, `Credential`, the administrative kinds) is refused, never dropped
+/// (key-on L1, nv-stx5's #2342 owner read): today none reaches here ([`owner_may_read`] refuses a bucket that ever held
+/// a folder; the owner read binds no credential), and CP-019's commit refuses such a set whole.
 ///
 /// # Errors
-/// `EXT_LINEAGE_DENIED` for a source with no snapshot (never reached after [`owner_may_read`]); `ERR_INTERNAL` for two
-/// snapshots naming one key at two generations (they come from one snapshot) or a set the type refuses.
+/// `EXT_LINEAGE_DENIED` for a source with no snapshot (never reached after [`owner_may_read`]); `ERR_FEATURE_DISABLED`
+/// for a pair of a kind the commit does not re-check; `ERR_INTERNAL` for two snapshots naming one key at two
+/// generations (they come from one snapshot) or a set the type refuses.
 pub(crate) fn owner_guards(
     facts: &OwnerReadFacts,
 ) -> Result<(PolicyGuardSet, [u8; 16]), PublishFailure> {
@@ -502,13 +505,25 @@ pub(crate) fn owner_guards(
             return Err(refused(ext::EXT_LINEAGE_DENIED));
         };
         for (k, g) in snapshot.guards.pairs() {
-            if !matches!(
-                k,
+            match k {
                 PolicyGuardKey::NsPolicy { .. }
-                    | PolicyGuardKey::BucketPolicy { .. }
-                    | PolicyGuardKey::PrincipalMirror { .. }
-            ) {
-                continue;
+                | PolicyGuardKey::BucketPolicy { .. }
+                | PolicyGuardKey::PrincipalMirror { .. } => {}
+                // SEAM-03 OD-MD-29 (3): a stand-in with no stored record; nothing in the store moves it
+                PolicyGuardKey::TenantMirror => continue,
+                // key-on L1: a kind the commit does not re-check is refused here, never silently dropped
+                PolicyGuardKey::Folder { .. }
+                | PolicyGuardKey::Credential { .. }
+                | PolicyGuardKey::SystemMirror
+                | PolicyGuardKey::Principal { .. }
+                | PolicyGuardKey::Tenant { .. }
+                | PolicyGuardKey::System => {
+                    tracing::warn!(
+                        kind = k.code(),
+                        "exec: the owner read's guards hold a kind the publication cannot re-check; refused"
+                    );
+                    return Err(refused(err::ERR_FEATURE_DISABLED));
+                }
             }
             match pairs.iter().find(|(seen, _)| seen == k) {
                 Some((_, seen)) if *seen == g => {}

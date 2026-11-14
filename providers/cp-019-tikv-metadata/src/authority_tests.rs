@@ -1816,3 +1816,68 @@ fn policy_guard_keys_lock_after_the_first_key_and_before_the_outbox_head() {
         "only the guard declared before is left for apply"
     );
 }
+
+/// (S3.5 key-on L2, nv-stx5's #2342 owner read) `LockedGuardReads` admits a point read only of its own namespace's
+/// PolicyStripe `0x05` family: the NsPolicy and bucket stripes and the principal mirror rows (allow). Another
+/// namespace's or tenant's stripe, another family of its own namespace, the bare prefix and a truncated key are
+/// `MD_SCOPE_VIOLATION` before the store is asked (deny). Its range read (`scan`) refuses with no condition, so it has no
+/// case here. The oracle is each record's own typed key builder, not the prefix the gate is built from.
+#[test]
+fn locked_guard_reads_admit_only_this_namespaces_policy_stripe_point_reads() {
+    use nv_stx_metadata::authority::{
+        OutboxPartitionHeadKey, PolicyStripeKey, PrincipalMirrorKey, StripeScope,
+    };
+    let s = scope(1, 2);
+    let gate = ScopeGate::new(&s).unwrap();
+    let (ns, header) = policy_guard_scope_of(&s).unwrap();
+    assert_eq!(ns.tenant, TenantId::from_bytes([1; 16]).unwrap());
+    assert_eq!(ns.namespace, NamespaceId::from_bytes([2; 16]).unwrap());
+    let photos = BucketId::from_bytes([0x30; 16]).unwrap();
+    let owner = PrincipalId::from_bytes([0x0F; 16]).unwrap();
+    let stripe = |sc: &MetadataScope, of: StripeScope, n: u16| {
+        PolicyStripeKey {
+            scope: of,
+            stripe: n,
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    for own in [
+        stripe(&s, StripeScope::Namespace, 0),
+        stripe(&s, StripeScope::Namespace, 7),
+        stripe(&s, StripeScope::Bucket(photos), 0),
+        PrincipalMirrorKey { principal: owner }.encode(&s).unwrap(),
+    ] {
+        assert_eq!(
+            admit_guard_key(&header, &gate, &own).map_err(|e| e.code()),
+            Ok(()),
+            "{own:?}"
+        );
+    }
+    let object = ObjectKey::from_wire_bytes(b"out/1").unwrap();
+    let ns0 = stripe(&s, StripeScope::Namespace, 0);
+    for foreign in [
+        stripe(&scope(1, 3), StripeScope::Namespace, 0),
+        stripe(&scope(9, 2), StripeScope::Bucket(photos), 0),
+        PrincipalMirrorKey { principal: owner }
+            .encode(&scope(1, 3))
+            .unwrap(),
+        ObjectHeadKey {
+            bucket: photos,
+            key: object,
+        }
+        .encode(&s)
+        .unwrap(),
+        OutboxPartitionHeadKey { partition: 0 }.encode(&s).unwrap(),
+        header.clone(),
+        header[..header.len() - 1].to_vec(),
+        Vec::new(),
+    ] {
+        assert_eq!(
+            admit_guard_key(&header, &gate, &foreign).map_err(|e| e.code()),
+            Err(md::MD_SCOPE_VIOLATION),
+            "{foreign:?} must be refused"
+        );
+    }
+    assert!(ns0.starts_with(&header), "the prefix is the builder's");
+}

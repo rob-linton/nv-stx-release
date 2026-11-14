@@ -1167,6 +1167,39 @@ fn s35_owner_guards_refuse_a_missing_snapshot_and_a_split_generation() {
     );
 }
 
+/// Key-on L1 (nv-stx5's #2342 owner read): a pair of a kind the publication cannot re-check (a folder, a credential)
+/// refuses the whole set `ERR_FEATURE_DISABLED`; it is never dropped. The same facts without it are carried (allow).
+#[test]
+fn s35_owner_guards_refuse_a_kind_the_commit_cannot_recheck() {
+    let src = [(bucket(), SOURCE_KEY, SOURCE_GENERATION)];
+    assert!(owner_guards(&allowing(&src)).is_ok(), "allow: no such kind");
+    let uncarried = [
+        PolicyGuardKey::Folder {
+            bucket: bucket(),
+            prefix: nv_stx_types::name::FolderPrefix::root(),
+        },
+        PolicyGuardKey::Credential {
+            credential: nv_stx_types::id::CredentialId::from_bytes([0x7C; 16]).unwrap(),
+        },
+    ];
+    for extra in uncarried {
+        let mut facts = allowing(&src);
+        let snapshot = facts.sources[0].snapshot.as_mut().unwrap();
+        let mut pairs: Vec<_> = snapshot
+            .guards
+            .pairs()
+            .map(|(k, g)| (k.clone(), g))
+            .collect();
+        pairs.push((extra.clone(), NonZeroU64::new(3).unwrap()));
+        snapshot.guards = PolicyGuardSet::new(pairs).unwrap();
+        assert_eq!(
+            owner_guards(&facts).map(|_| ()),
+            Err(PublishFailure::Refused(err::ERR_FEATURE_DISABLED)),
+            "{extra:?} must refuse, not be skipped"
+        );
+    }
+}
+
 /// The key-off tripwire (lineage off: nothing changes): a `StorageJob` declares no policy guards unless the writer gave
 /// it the owner read's set, which it does only with a lineage record (`publish`); with them, it declares exactly those.
 #[test]

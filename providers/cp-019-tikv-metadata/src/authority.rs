@@ -2763,15 +2763,43 @@ struct LockedGuardReads<'t, 'a> {
     header: Vec<u8>,
 }
 
+/// (S3.5 key-on item 7) The namespace `Guard::PolicyGuards` keys are built under, and the key prefix
+/// [`LockedGuardReads`] admits: `scope`'s namespace header and the PolicyStripe `0x05` family byte.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scope with no namespace.
+fn policy_guard_scope_of(scope: &MetadataScope) -> Result<(NamespaceScope, Vec<u8>), MdError> {
+    // SEAM-03 INV-MD-02: every guard key is built under this transaction's own namespace, never from the set
+    // (whose keys carry none)
+    let (Some(tenant), Some(namespace)) = (scope.tenant_id(), scope.namespace_id()) else {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    };
+    let mut header =
+        nv_stx_metadata::key::ScopeHeader::namespace(tenant.as_bytes(), namespace.as_bytes())
+            .map_err(MdError::from)?
+            .as_bytes()
+            .to_vec();
+    header.push(nv_stx_metadata::authority::FAMILY_POLICY_STRIPE);
+    Ok((NamespaceScope { tenant, namespace }, header))
+}
+
+/// (key-on L2) The one admission of a [`LockedGuardReads`] point read, before the store is asked: a key strictly longer
+/// than `header` (the namespace's PolicyStripe prefix, [`policy_guard_scope_of`]) that starts with it, and that the
+/// purpose's gate admits as a PolicyStripe get.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for any other key: another family, another namespace, the bare prefix.
+fn admit_guard_key(header: &[u8], gate: &ScopeGate, key: &[u8]) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: a point read of this namespace's PolicyStripe family only, through the purpose's gate
+    if key.len() <= header.len() || !key.starts_with(header) {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    gate.get::<nv_stx_metadata::records::publication::PolicyStripe>(key)
+}
+
 impl PolicySnapshot for LockedGuardReads<'_, '_> {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
-        // SEAM-03 INV-MD-02: a point read of this namespace's PolicyStripe family only, through the purpose's gate
-        if key.len() <= self.header.len() || !key.starts_with(&self.header) {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        }
-        self.txn
-            .gate
-            .get::<nv_stx_metadata::records::publication::PolicyStripe>(&key)?;
+        admit_guard_key(&self.header, &self.txn.gate, &key)?;
         self.txn.read_raw(key, true).await
     }
 
@@ -2851,19 +2879,7 @@ impl TikvTxn<'_> {
     /// (S3.5 key-on item 7) The namespace `Guard::PolicyGuards` keys are built under, and the key prefix
     /// [`LockedGuardReads`] admits (its PolicyStripe `0x05` family).
     fn policy_guard_scope(&self) -> Result<(NamespaceScope, Vec<u8>), MdError> {
-        // SEAM-03 INV-MD-02: every guard key is built under this transaction's own namespace, never from the set
-        // (whose keys carry none)
-        let (Some(tenant), Some(namespace)) = (self.scope.tenant_id(), self.scope.namespace_id())
-        else {
-            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
-        };
-        let mut header =
-            nv_stx_metadata::key::ScopeHeader::namespace(tenant.as_bytes(), namespace.as_bytes())
-                .map_err(MdError::from)?
-                .as_bytes()
-                .to_vec();
-        header.push(nv_stx_metadata::authority::FAMILY_POLICY_STRIPE);
-        Ok((NamespaceScope { tenant, namespace }, header))
+        policy_guard_scope_of(&self.scope)
     }
 
     /// The keys one `lock_ahead` request locks, in its order ([`ahead_order`]); once a request with a first key is
