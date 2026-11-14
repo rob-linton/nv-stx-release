@@ -1031,8 +1031,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication)
-    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). 2 and 3 = S2.7 task 3 slice 1's binding and tenant installation creates, CP-023's at
+    // cluster authority only, with the same two answers
+    assert_eq!(dispatch.len(), 3, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -3402,7 +3403,14 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         }
         if row_dependency(r.operation.0).is_some() {
             table.push(r);
-        } else if r.feature == "API-B29" {
+        } else if r.feature == "API-B29"
+            && !matches!(
+                r.class,
+                nv_stx_mgmt_api::route::RouteClass::ProductDispatch { .. }
+            )
+        {
+            // S2.7 task 3 slice 1's two creates are CP-023's cluster rows (ct_mgt_35 checks their answers), not
+            // this node host's
             others.push(r);
         }
     }
