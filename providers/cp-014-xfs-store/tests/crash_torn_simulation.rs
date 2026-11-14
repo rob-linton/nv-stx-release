@@ -271,6 +271,7 @@ fn put_with(
         media: MediaClass::Nvme,
         records: &rec,
         stream: None,
+        io: nv_stx_encoded_store::store::WriteIo::Pool,
     };
     let r = block_on(st.write_records(&scope(&OWNER), batch)).unwrap();
     (r.into_iter().next().unwrap(), m)

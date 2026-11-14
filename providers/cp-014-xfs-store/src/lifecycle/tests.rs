@@ -389,6 +389,7 @@ fn ct_pf_52_a_verified_pool_opens_locks_and_reads_back() {
             media: MediaClass::Nvme,
             records: &[rec],
             stream: None,
+            io: nv_stx_encoded_store::store::WriteIo::Pool,
         };
         block_on(pool.write_records(&scope(StoreOps::WRITE), w))
             .unwrap()

@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
     EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, Representation, ScannedRecord,
-    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
+    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
@@ -617,6 +617,7 @@ impl XfsStore {
                 media: batch.media,
                 records: &metas,
                 stream: batch.stream,
+                io: batch.io,
             },
             Some(&parts),
         )
@@ -632,6 +633,15 @@ impl XfsStore {
         if gathered.is_some_and(|g| g.len() != batch.records.len()) {
             return Err(mismatch());
         }
+        // S6.29 q121 (XO): a hinted batch is one PUT's records (one staging lease), so its hint is that PUT's and never
+        // another's; internal writers send `Pool`
+        debug_assert!(
+            batch.io == WriteIo::Pool
+                || batch.records.iter().all(
+                    |r| batch.records.first().map(|f| f.staging_lease) == Some(r.staging_lease)
+                ),
+            "a hinted write batch holds one PUT's records"
+        );
         let payload_len = |i: usize| match gathered {
             Some(g) => g
                 .get(i)
@@ -759,6 +769,9 @@ impl XfsStore {
             let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
+                // S6.29 q121: this batch's hint, set under the lane's lock for this one write (the lane takes it), so
+                // a batch's records are never written under another batch's hint (SEAM-04 owner's condition 2)
+                l.set_write_io(batch.io);
                 match writes.write(&mut l, self.reg.as_ref(), &mut lane_out) {
                     Ok(end) => {
                         let sync = l.sync();
