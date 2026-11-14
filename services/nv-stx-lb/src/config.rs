@@ -52,7 +52,8 @@ pub(crate) struct Values {
     placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
-    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    /// P3a: a product build's `[identity]` holds `[identity.store]` ([`StoreValues`]) and (WP-D3-17 L2b) `[identity.feed]`
+    /// with `identity.max_clock_skew_s`, never `identity.files`; absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
@@ -566,6 +567,15 @@ struct Identity {
     /// build. With `identity.files` it refuses (78).
     #[serde(default)]
     store: Option<StoreValues>,
+    /// WP-D3-17 L2b (as storage's; the XO's HIGH 2: every build): `[identity.feed]`, the verifier's revocation feed, in
+    /// nv-stx-config's one shape and validation (the SEAM-19 key owner's condition 1; it holds no bed-only key). Absent:
+    /// a `dev-*` trust domain starts with the advisory `revocation_feed_unconfigured`, any other refuses the start
+    /// (`session::configure_feed`).
+    #[serde(default)]
+    feed: Option<nv_stx_config::bootstrap::FeedValues>,
+    /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300), read only with `[identity.feed]`.
+    #[serde(default)]
+    max_clock_skew_s: Option<u64>,
 }
 
 /// `[identity.store]` as written.
@@ -826,6 +836,9 @@ pub(crate) struct LbConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
+    /// WP-D3-17 L2b (every build): `[identity.feed]` validated by nv-stx-config
+    /// ([`nv_stx_config::bootstrap::FeedValues`]); `None` when absent.
+    pub(crate) identity_feed: Option<nv_stx_config::bootstrap::IdentityFeed>,
     /// S1.23 P11: the signed metadata catalog of the endpoint directory (`[metadata]`); `None`: an empty directory.
     #[cfg(not(feature = "bed-file-identity"))]
     #[cfg_attr(
@@ -1132,6 +1145,23 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
         None => None,
     };
+    // WP-D3-17 L2b: one parser (the SEAM-19 key owner's condition 1); a threshold at or past TTL_MAX is refused here (3)
+    #[cfg(feature = "bed-file-identity")]
+    let identity_feed = v
+        .identity
+        .feed
+        .as_ref()
+        .map(|f| f.validate(v.identity.max_clock_skew_s))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
+    // WP-D3-17 L2b (the XO's HIGH 2): the same parser in a product build
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_feed = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.feed.as_ref().map(|f| f.validate(i.max_clock_skew_s)))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
     #[cfg(not(feature = "bed-file-identity"))]
     let identity_store = v
         .identity
@@ -1326,6 +1356,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
+        identity_feed,
         #[cfg(not(feature = "bed-file-identity"))]
         catalog,
         topology,
@@ -1411,5 +1442,6 @@ pub(crate) fn load(path: &Path) -> Result<LbConfig, LbConfigError> {
     parse(&bytes)
 }
 
+// WP-D3-17 L2b: the session's product tests parse their `[identity.feed]` here
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -56,6 +56,16 @@ use crate::engines::{Hosted, OpenDriver, Sources};
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
+/// The representation registry every pool store of this process writes and reads with: CP-014's raw baseline, and in
+/// a `provider-cp-011` build also AES-256-GCM v1, so a sealed record is written and read (WP-M0-20 4c slice 2b). A
+/// build without it refuses an encrypted record's codes (SEAM-04 INV-PF-04), as before.
+fn store_repr() -> Arc<dyn nv_stx_format::record::ReprRegistry + Send + Sync> {
+    #[cfg(feature = "provider-cp-011")]
+    return Arc::new(crate::cp011::Cp011Repr);
+    #[cfg(not(feature = "provider-cp-011"))]
+    Arc::new(nv_stx_cp_014_xfs_store::store::BaselineRepr)
+}
+
 /// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
 /// `RecordLargerThanSlot`, and the read window is 1 MiB. Derived, never retyped.
 pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
@@ -985,7 +995,6 @@ pub(crate) fn bed_opening(
 > {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
-    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
     let src = bed.source.source();
     let cluster = *src.cluster().as_bytes();
     // P7: the bed file's pool rows are the bed's registration source
@@ -997,7 +1006,7 @@ pub(crate) fn bed_opening(
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
-        repr: Arc::new(BaselineRepr),
+        repr: store_repr(),
         provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
         target_size_bytes: SEGMENT_TARGET_BYTES,
         first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
@@ -1072,7 +1081,6 @@ pub(crate) fn product_opening(
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
-    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
     // no product identity: the node is unknown, and IDs are never zero, so a row checked against it is `foreign-node`
     // (no catalog loads without one either, so every mount refuses first)
     const UNKNOWN: [u8; 16] = [0; 16];
@@ -1080,7 +1088,7 @@ pub(crate) fn product_opening(
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
-        repr: Arc::new(BaselineRepr),
+        repr: store_repr(),
         provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
         target_size_bytes: SEGMENT_TARGET_BYTES,
         first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
