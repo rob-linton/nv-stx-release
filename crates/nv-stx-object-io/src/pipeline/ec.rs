@@ -121,8 +121,6 @@ pub enum EcPlain {
     Session,
     /// The PUT is a multipart part, or the bench path's early answer would publish without the stripe.
     NotWholeObject,
-    /// No gather budget for the stripe's buffers.
-    NoBudget,
 }
 
 /// The engine limits of a PUT of `len` bytes written as one stripe of `k` data records: record size
@@ -148,6 +146,8 @@ pub fn ec_limits(len: u64, k: u8, limits: &EngineLimits) -> Result<EngineLimits,
     }
     Ok(EngineLimits {
         record_size: rs,
+        // EC data and parity fragments keep the pool's write path (SEAM-04 owner's condition 3)
+        direct_min_object_bytes: 0,
         ..*limits
     })
 }

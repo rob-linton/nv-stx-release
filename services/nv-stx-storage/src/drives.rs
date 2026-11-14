@@ -333,11 +333,14 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
                     staging_lease: r.staging_lease,
                 })
                 .collect();
+            // S6.29 q121: one job is one PUT's batch, written under that PUT's hint only (SEAM-04 owner's condition 2:
+            // the drive writer never merges jobs, so no two hints share a write)
             let batch = WriteBatch {
                 lane: job.lane,
                 media: job.media,
                 records: &records,
                 stream: job.stream,
+                io: job.io,
             };
             block_on(self.store.write_records(&job.scope, batch))
         }));
@@ -397,6 +400,7 @@ impl<P: EncodedStore + PoolIdOf> Drive<P> {
             media: job.media,
             records: &records,
             stream: job.stream,
+            io: job.io,
         };
         block_on(store.write_records_gathered(&job.scope, batch))
     }
@@ -582,6 +586,23 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
             .store
             .reclaim_dead_segment(scope, segment, dead)
             .await
+    }
+
+    // S4.3: forwarded to the allocation's pool, refused like a write once writes are stopped (a relocation writes)
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &nv_stx_encoded_store::store::RelocationPlan,
+    ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.relocate(scope, plan).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
     }
 }
 

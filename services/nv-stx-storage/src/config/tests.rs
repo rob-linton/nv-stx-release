@@ -387,6 +387,80 @@ fn a_production_build_refuses_the_file_identity() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// A product configuration (this build's valid values, `identity` as its `[identity]` table), parsed: the product
+/// tests' parse of `[identity.feed]` (WP-D3-17 L2b).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn product_config(
+    identity: Value,
+    topology: Value,
+) -> Result<StorageConfig, StorageConfigError> {
+    let mut v = values("product-feed");
+    v["identity"] = identity;
+    v["topology"] = topology;
+    parse_t(&file(v, ROLE))
+}
+
+/// `[identity.feed]` as the product tests write it: one voter (`member_id`, `node`), the cluster, the threshold.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn feed_values(member_id: [u8; 16], node: &str, cluster: [u8; 16]) -> Value {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    json!({
+        "voters": [{ "member_id": hex(&member_id), "node": node, "addr": "127.0.0.1:9" }],
+        "cluster_id": hex(&cluster),
+        "max_staleness_s": 120
+    })
+}
+
+/// WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's conditions 1 and (c)): a product build parses
+/// `[identity.feed]` with nv-stx-config's one parser and meaning. ALLOW: the table beside `[identity.store]` gives the
+/// voter, cluster and threshold (milliseconds) and the default skew; without it, none. DENY, one input each: a bed-only
+/// key beside it (`identity.files`) and a bed-only key inside it (`admission_signers`) are unknown keys; a threshold at
+/// TTL_MAX (259200 s) is refused by the shared validation, as in every service.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_production_build_parses_the_feed_with_the_one_parser() {
+    let node = NodeId::from_bytes([0x11; 16]).expect("node").to_text();
+    let feed = feed_values([0x4D; 16], &node, [0x5C; 16]);
+    let topology = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    // ALLOW
+    let c = product_config(
+        json!({ "store": store_values(), "feed": feed.clone() }),
+        topology.clone(),
+    )
+    .expect("valid");
+    let f = c.identity_feed.expect("the feed");
+    assert_eq!(f.voters.len(), 1);
+    assert_eq!(f.voters[0].member_id, [0x4D; 16]);
+    assert_eq!(f.voters[0].addr, "127.0.0.1:9".parse().expect("addr"));
+    assert_eq!(f.cluster_id, [0x5C; 16]);
+    assert_eq!(f.max_staleness_ms, 120_000);
+    // the default `identity.max_clock_skew_s` of SEAM-13 §3.25, 300 s
+    assert_eq!(f.max_skew_ms, 300_000);
+    let none = product_config(json!({ "store": store_values() }), topology.clone()).expect("valid");
+    assert!(none.identity_feed.is_none());
+    // DENY (c): no bed-only key or path leaks into the product parse
+    let beside = product_config(
+        json!({ "store": store_values(), "feed": feed.clone(), "files": { "service_key": "/k" } }),
+        topology.clone(),
+    )
+    .expect_err("identity.files");
+    assert_eq!(beside.rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut inside = feed.clone();
+    inside["admission_signers"] = json!("/etc/nvstx-bed/signers.cbor");
+    let inside = product_config(
+        json!({ "store": store_values(), "feed": inside }),
+        topology.clone(),
+    )
+    .expect_err("a bed key in the feed table");
+    assert_eq!(inside.rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY: the shared validation's bound (1-3600, and below TTL_MAX: the SEAM-19 key owner's condition 3)
+    let mut at_ttl = feed;
+    at_ttl["max_staleness_s"] = json!(259_200);
+    let at_ttl = product_config(json!({ "store": store_values(), "feed": at_ttl }), topology)
+        .expect_err("the threshold at TTL_MAX");
+    assert_eq!(at_ttl.rule(), "DEP_CONFIG_INVALID");
+}
+
 fn store_values() -> Value {
     json!({
         "root_spki_sha256": "ab".repeat(32),
@@ -1402,6 +1476,56 @@ fn s627c_data_write_direct_is_on_by_default() {
     }
 }
 
+/// S6.29 q121: `data_direct_min_object_bytes`, the PUT size gate. Absent is the engine's per-arch default, read back
+/// as the measured number (128 MiB on x86_64, off elsewhere; rwx4 counted). ALLOW: 0 (off), one record (4 MiB), 64 MiB, 1 GiB and S3's largest PUT (5 GiB) load as given, with the
+/// per-record keys unchanged. DENY: 1, one byte under 4 MiB, one byte over 5 GiB and `u64::MAX` refuse the start
+/// (exit 78), never clamped; a wrongly typed value is refused by the decoder.
+#[cfg(feature = "data-path")]
+#[test]
+fn s629_the_put_size_gate_key_loads_its_bounds_and_refuses_anything_else() {
+    use nv_stx_object_io::pipeline::engine::EngineLimits;
+    let d = parse_t(&file(values("sg-default"), ROLE)).expect("the default config starts");
+    assert_eq!(
+        d.direct_min_object_bytes,
+        EngineLimits::DEFAULT.direct_min_object_bytes
+    );
+    let measured: u64 = if cfg!(target_arch = "x86_64") {
+        134_217_728
+    } else {
+        0
+    };
+    assert_eq!(
+        d.direct_min_object_bytes, measured,
+        "absent reads back the measured per-arch default"
+    );
+    for n in [0u64, 4 << 20, 64 << 20, 1 << 30, 5 << 30] {
+        let mut v = values("sg-set");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(n);
+        let c = parse_t(&file(v, ROLE)).expect("the size gate loads");
+        assert_eq!(c.direct_min_object_bytes, n);
+        assert_eq!(
+            (c.data_io.write_direct, c.data_io.direct_min_bytes),
+            (d.data_io.write_direct, d.data_io.direct_min_bytes),
+            "the per-record keys keep their values"
+        );
+    }
+    for bad in [1u64, (4 << 20) - 1, (5 << 30) + 1, u64::MAX] {
+        let mut v = values("sg-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(
+            e.to_string(),
+            "`data_direct_min_object_bytes`: 0 (off) or 4194304 (4 MiB) to 5368709120 (5 GiB)"
+        );
+    }
+    for bad in [json!(-1), json!("64MiB"), json!(true)] {
+        let mut v = values("sg-type-bad");
+        v[DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// S6.28 P1 DIAGNOSTIC: `data_zero_ahead_off` is OFF when absent, so a start without it keeps zero-ahead on as today.
 /// ALLOW: `true` turns zero-ahead off and `false` keeps it on, with the other data I/O keys unchanged. DENY: a wrongly
 /// typed value refuses the start (exit 78), never read as either.
@@ -1423,6 +1547,44 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
     for bad in [json!("yes"), json!(1)] {
         let mut v = values("za-bad");
         v["data_zero_ahead_off"] = bad;
+        let _ = refused(v);
+    }
+}
+
+/// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
+/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
+/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+    use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
+    let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
+    let want = if cfg!(target_arch = "aarch64") {
+        ReadAdvice::Sequential
+    } else {
+        ReadAdvice::None
+    };
+    assert_eq!(d.data_io.read_advice, want);
+    for (word, advice) in [
+        ("none", ReadAdvice::None),
+        ("sequential", ReadAdvice::Sequential),
+    ] {
+        let mut v = values("ra-set");
+        v[DATA_READ_ADVICE_KEY] = json!(word);
+        let c = parse_t(&file(v, ROLE)).expect(word);
+        assert_eq!(c.data_io.read_advice, advice, "{word}");
+        assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
+    }
+    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+        let mut v = values("ra-bad");
+        v[DATA_READ_ADVICE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+    }
+    for bad in [json!(1), json!(true)] {
+        let mut v = values("ra-type-bad");
+        v[DATA_READ_ADVICE_KEY] = bad;
         let _ = refused(v);
     }
 }

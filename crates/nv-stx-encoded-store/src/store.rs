@@ -12,8 +12,8 @@
 //! segments of a stream whose publication never began (§3.7, §3.18 "Abandoned stream segments").
 //!
 //! Deferred by §3.21a and never stood in for:
-//! - `descriptor`, `verify`, `relocate`, the general `reclaim`, `seal_lanes`, `recover`, `inspect`, `capacity`, and
-//!   their ops;
+//! - `descriptor`, `verify`, the general `reclaim`, `seal_lanes`, `recover`, `inspect`, `capacity`, and their ops
+//!   (`relocate` exists since S4.3, WP-D3-03: [`EncodedStore::relocate`], one source segment per plan);
 //! - the rest of `PoolLifecycle` (its `open` subset is in `pool`, since 0.13) and `ProtectionProvider`;
 //! - the receipt's encoding;
 //! - the OD-PF-05 worker pool (v1's futures run their blocking I/O on the polling thread);
@@ -48,8 +48,11 @@ impl StoreOps {
     pub const READ: Self = Self(2);
     /// (0.14) Unlink exactly the named segments of an abandoned stream (§3.18 "Abandoned stream segments").
     pub const RECLAIM: Self = Self(4);
+    /// (S4.3, WP-D3-03 task 2) Copy named records of one segment, verified, into the scope's allocation (§3.18
+    /// relocation, [`EncodedStore::relocate`]). The copy also needs READ and WRITE.
+    pub const RELOCATE: Self = Self(8);
     /// The bits the subset defines.
-    const KNOWN: u8 = 0b111;
+    const KNOWN: u8 = 0b1111;
 
     /// Ops from raw bits, unchecked; [`StoreOps::check`] refuses a reserved bit.
     pub const fn from_bits(bits: u8) -> Self {
@@ -186,6 +189,23 @@ impl<'a> GatherWrite<'a> {
     }
 }
 
+/// S6.29 (Rob's ruling q121, "ship whatever is fastest"; SEAM-04 owner's OK, 13 November 2026): how a batch's record
+/// bytes reach the file. Advisory only: it chooses the descriptor a write goes through and nothing else; the bytes,
+/// offsets, framing and receipts are the same in every variant, and the covering `fdatasync` still precedes every
+/// receipt (INV-PF-11). A store that cannot honour it writes as [`WriteIo::Pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriteIo {
+    /// The pool's own setting (CP-014: `data_write_direct`); every internal writer and every caller that does not
+    /// choose.
+    #[default]
+    Pool,
+    /// Large records `O_DIRECT` where the store's other conditions allow it (CP-014: at least `data_direct_min_bytes`,
+    /// page-aligned, the pool not latched to buffered); otherwise buffered, never an error.
+    Direct,
+    /// Every record through the page cache.
+    Buffered,
+}
+
 /// S6.27: a [`WriteBatch`] of [`GatherWrite`]s.
 #[derive(Clone, Copy, Debug)]
 pub struct GatherBatch<'a> {
@@ -194,6 +214,8 @@ pub struct GatherBatch<'a> {
     pub records: &'a [GatherWrite<'a>],
     /// As [`WriteBatch::stream`].
     pub stream: Option<StagingLeaseId>,
+    /// As [`WriteBatch::io`].
+    pub io: WriteIo,
 }
 
 /// §3.21 `WriteBatch`.
@@ -206,6 +228,9 @@ pub struct WriteBatch<'a> {
     /// lease), so the stream's segments hold only its records and [`EncodedStore::release_stream`] can reclaim them
     /// whole. Every record must carry this lease. `None` is the shared lane.
     pub stream: Option<StagingLeaseId>,
+    /// S6.29 q121: the batch's write path ([`WriteIo`]); one hint for the whole batch, which is one writer's (one PUT's)
+    /// records. A store never writes a batch's records under another batch's hint.
+    pub io: WriteIo,
 }
 
 /// (0.14) One segment a stream wrote, named exactly as its receipts' locators name it: the kernel's RECLAIM scope
@@ -372,6 +397,40 @@ pub struct ScannedSegment {
     pub clean: bool,
 }
 
+/// The most records one [`EncodedStore::relocate`] call copies (one batch, one `fdatasync` per lane).
+pub const MAX_RELOCATE_RECORDS: usize = 1024;
+
+/// (S4.3, WP-D3-03 task 2) One record [`EncodedStore::relocate`] is to copy: its identity and where it lives now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelocateRecord {
+    pub record_id: RecordId,
+    pub security_domain: SecurityDomainId,
+    /// Must name the plan's source segment at its generation, in the scope's allocation.
+    pub locator: RecordLocatorV1,
+}
+
+/// (S4.3) §3.21 `RelocationPlan`, the v1 subset: live records of ONE source segment, named by the kernel after its
+/// §3.18 guards, copied to the scope's own allocation (relocation never crosses a namespace or security domain).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocationPlan {
+    /// The segment the records are copied out of, at the exact generation the kernel checked (INV-PF-21).
+    pub source: SegmentRef,
+    /// 1..=[`MAX_RELOCATE_RECORDS`], each record once.
+    pub records: Vec<RelocateRecord>,
+    /// The media of the target lane.
+    pub media: MediaClass,
+}
+
+/// (S4.3) One entry of §3.21 `RelocationReceipt`: a record copied, its old locator, and the durability receipt of
+/// the copy, issued only after the copy's covering `fdatasync` (INV-PF-11). The record ID, representation and every
+/// non-physical TLV are the source's (INV-PF-19).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocatedRecord {
+    pub record_id: RecordId,
+    pub from: RecordLocatorV1,
+    pub copy: DurabilityReceipt,
+}
+
 /// §3.21a `ReadRequest`: §3.21's form plus the record's security domain, which CP-014 checks on every open
 /// (INV-PF-07, INV-PF-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,6 +494,7 @@ pub trait EncodedStore: Send + Sync + 'static {
                     media: batch.media,
                     records: &records,
                     stream: batch.stream,
+                    io: batch.io,
                 },
             )
             .await
@@ -525,6 +585,23 @@ pub trait EncodedStore: Send + Sync + 'static {
         dead: &[RecordId],
     ) -> impl Future<Output = Result<(), PfError>> + Send {
         let _ = (scope, segment, dead);
+        async move { Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()) }
+    }
+
+    /// (S4.3, WP-D3-03 task 2; §3.18 relocation) Copies the records `plan` names out of `plan.source` into a
+    /// compaction lane of the scope's allocation, verbatim except physical fields: each source span is read and
+    /// verified before it is written, and record ID, representation, payload and every non-physical TLV are kept
+    /// (INV-PF-19). Copies go through buffers (INV-PF-08). Needs RELOCATE, READ and WRITE (with `writer_epoch`).
+    /// Answers one [`RelocatedRecord`] per planned record, in plan order, only after the copies' `fdatasync`. The
+    /// source is not touched: the kernel switches locators in metadata, then reclaims it under RECLAIM.
+    ///
+    /// The default is for stores with no segments: it refuses.
+    fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &RelocationPlan,
+    ) -> impl Future<Output = Result<Vec<RelocatedRecord>, PfError>> + Send {
+        let _ = (scope, plan);
         async move { Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()) }
     }
 }

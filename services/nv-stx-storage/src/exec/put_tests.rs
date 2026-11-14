@@ -276,6 +276,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         )
         .await
@@ -1700,6 +1701,7 @@ fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
             max_inline_records: EngineLimits::DEFAULT.max_inline_records,
             // the record path (B4's inline bodies are proven in object-io and `put_abc_inline_*`)
             inline_max: 0,
+            direct_min_object_bytes: 0,
         },
         Seq(0xC1),
         fx.at(1),
@@ -2306,6 +2308,36 @@ mod bed_rerun {
             stamp: crate::stamp::StampClock,
             pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            let store = MemStore::default();
+            serve_keyed(
+                script,
+                publisher,
+                bucket,
+                meters,
+                live,
+                stamp,
+                pre_publish,
+                &KeyProviderHandle::Absent,
+                &store,
+            )
+        }
+
+        /// [`serve_with`] with the host's key provider `keys`, writing into `store` (WP-M0-20 4c slice 2b).
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "serve_with's inputs and the two the key path adds"
+        )]
+        fn serve_keyed(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            stamp: crate::stamp::StampClock,
+            pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
+            keys: &KeyProviderHandle,
+            store: &MemStore,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2317,7 +2349,6 @@ mod bed_rerun {
                 claim.bucket = Some(b);
             }
             let mut fx = Fx::from(sp);
-            let store = MemStore::default();
             let g = reserve_write(&mut fx, A, 1);
             let mut env = put_with(A, &claim, v("token-put-stage-a"), GEN, Some(3), g);
             set_attempt(&mut env, 1);
@@ -2333,14 +2364,14 @@ mod bed_rerun {
                     lb: lb_peer(),
                     lb_admission: lb_service().admission,
                     reads: &reads,
-                    store: &store,
+                    store,
                     scope: store_scope(),
                     reclaim: None,
                     stripe: None,
                     ec: None,
                     publisher,
                     rt: rt.handle(),
-                    keys: &KeyProviderHandle::Absent,
+                    keys,
                     meters,
                     live,
                     // the record path: this test watches the records' staging lease
@@ -3012,12 +3043,87 @@ mod bed_rerun {
             let mut s = Script::default();
             three_byte_put(&mut s);
             let publisher = Pub::new(Then::Commit);
-            let (r, _) = serve_on(&mut s, &publisher, Some(b));
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                Some(b),
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &KeyProviderHandle::Absent,
+                &store,
+            );
             let f = r.unwrap_err();
             assert_eq!(f.error.code(), err::ERR_FEATURE_NOT_INSTALLED);
             assert_eq!(f.status, RpcStatus::Failed);
             assert!(s.sent.is_empty(), "{:?}", s.sent);
             assert_eq!(publisher.count(), 0);
+            // WP-M0-20 4c slice 2b: nothing reached the store either, in this build and in a `provider-cp-011` one
+            assert!(
+                store.written.lock().unwrap().is_empty(),
+                "a record was written"
+            );
+            assert_eq!(store.flat_calls(), 0);
+        }
+
+        /// WP-M0-20 4c slice 2b (SEAM-15 INV-KEY-03), DENY, `provider-cp-011` builds: a configured data-KMS whose
+        /// last connect failed refuses the same encrypted-bucket PUT with `ERR_DEPENDENCY_UNAVAILABLE` before
+        /// `Accepted`, nothing written or published (the UploadPart refusal is `cp011::tests`'s `sealer_for` case).
+        /// ALLOW: the same unavailable KMS still serves a raw bucket's PUT (no key call on the raw path, INV-KEY-01).
+        #[cfg(feature = "provider-cp-011")]
+        #[test]
+        fn deny_unavailable_kms_refuses_an_encrypted_bucket_put_and_serves_a_raw_one() {
+            let keys = crate::cp011::tests::unreachable_keys("put-deny");
+            let mut b = bucket_ctx(BUCKET);
+            b.encryption.mode = EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap();
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                Some(b),
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &keys,
+                &store,
+            );
+            let f = r.unwrap_err();
+            assert_eq!(f.error.code(), err::ERR_DEPENDENCY_UNAVAILABLE);
+            assert_eq!(f.status, RpcStatus::Failed);
+            assert!(s.sent.is_empty(), "{:?}", s.sent);
+            assert_eq!(publisher.count(), 0);
+            assert!(
+                store.written.lock().unwrap().is_empty(),
+                "a record was written"
+            );
+            // ALLOW: the raw path makes no key call, so the unavailable KMS does not stop it
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let store = MemStore::default();
+            let (r, _) = serve_keyed(
+                &mut s,
+                &publisher,
+                None,
+                &PutMeters::default(),
+                None,
+                crate::stamp::tests::ANY,
+                None,
+                &keys,
+                &store,
+            );
+            assert_eq!(committed_put(&r.unwrap()).etag, pv("etag-abc"));
+            assert_eq!(publisher.count(), 1);
         }
 
         /// PRESERVE, the arm end to end: `Accepted` carries the four grants and a `payload_bind` that
@@ -4485,6 +4591,7 @@ mod bed_rerun {
                             media: MediaClass::Nvme,
                             records: &rec,
                             stream: None,
+                            io: nv_stx_encoded_store::store::WriteIo::Pool,
                         },
                     ))
                     .unwrap();
@@ -8878,6 +8985,210 @@ mod bed_rerun {
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
                 assert_eq!(held.seen().len(), 1);
                 assert_eq!(sync.count(), 0);
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// The reserve under a sustained arrival against a drain this harness controls, tick by tick (no sleep, no
+            /// sealer thread): each tick `arrive` T1 events reach the reserve through the sealer's own `committed` hook
+            /// (one per publication, partition 0, the PUT's namespace), one real one-sync PUT is offered, then the drain
+            /// acks at most `drain` events through the hook a committed seal calls (`AuditReserve::sealed`). Budget 100
+            /// (mutation-floor from 90 `used`), no pending place at any verdict (each acked PUT's background publication
+            /// is waited for). Answers the tick of the first refusal, if any, and the reading then.
+            fn drain_vs_arrival(arrive: u64, drain: u64, ticks: u64) -> Option<(u64, u64)> {
+                use crate::exec::audit_reserve::ns_key;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let (ack, sealer) = reserved(Some(0));
+                sealer.reserve().set_budget(100);
+                let sync = Pub::new(Then::Commit);
+                let put = || {
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                };
+                // harness: one PUT at an empty reserve, acked one-sync, gives the namespace's kernel-minted context
+                let c = put().expect("harness: an empty reserve acks");
+                assert!(c.audit.clone().unwrap().required, "harness: one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let ctx = held.ctxs.lock().unwrap()[0].clone();
+                let ns = ns_key(&ctx);
+                assert_eq!(
+                    sealer.reserve().unsealed(ns),
+                    Some(0),
+                    "harness: known, empty"
+                );
+                let (mut arrived, mut acked) = (0u64, 0u64);
+                for tick in 0..ticks {
+                    for _ in 0..arrive {
+                        sealer.committed(&ctx, tid(BUCKET), 0);
+                    }
+                    arrived += arrive;
+                    let used = sealer.reserve().unsealed(ns).expect("known");
+                    assert_eq!(used, arrived - acked, "the reading is the unsealed count");
+                    match put() {
+                        Ok(c) => {
+                            assert!(c.audit.clone().unwrap().required, "acked one-sync");
+                            assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        }
+                        Err(f) => {
+                            assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                            assert_eq!(f.error.effect(), Effect::None);
+                            assert_eq!(ack.pending(tid(BUCKET)), 0, "no place left");
+                            // the refusal's kick queues partitions; it moves nothing (nothing drains faster)
+                            assert_eq!(sealer.reserve().unsealed(ns), Some(used));
+                            return Some((tick, used));
+                        }
+                    }
+                    acked = (acked + drain).min(arrived);
+                    sealer.reserve().sealed(ns, 0, acked);
+                    assert_eq!(sealer.reserve().unsealed(ns), Some(arrived - acked));
+                }
+                None
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// The reserve under a sustained arrival against the REAL sealer (its `run_once` over the in-memory metadata
+            /// double), on a paused tokio clock (virtual time: no wall sleep, deterministic). The sealer thread's loop
+            /// runs as a task: sleep `SEAL_TICK`, one pass, again. Every commit of the double takes `SEAL_TICK / 28` (the
+            /// metadata store's commit latency), so a sealer sealing one partition at a time commits at most 28 batches a
+            /// tick. Each tick, 32 audit events arrive, each in the next of the 256 outbox partitions (in the double's
+            /// outbox with their head rows, and through the sealer's own `committed` hook), one real one-sync PUT is
+            /// offered, and the clock moves one tick. Budget 100 (mutation-floor from 90 `used`), no pending place at
+            /// any verdict. Answers the tick and reading of the first refusal, if any, and the peak reading at a PUT.
+            fn sealer_vs_arrival(inflight: usize, ticks: u64) -> (Option<(u64, u64)>, u64) {
+                use crate::exec::audit_reserve::{PARTITIONS, ns_key};
+                use crate::exec::audit_sealer::run_tests::{Mem, Pace, scope};
+                use crate::exec::audit_sealer::{AuditSealer, SEAL_TICK};
+                const ARRIVE: u64 = 32;
+                const SINGLE_SEALER_CAPACITY: u32 = 28;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let sealer = Arc::new(
+                    AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY)
+                        .with_inflight(inflight),
+                );
+                sealer.reserve().set_budget(100);
+                sealer.reserve().preload(0);
+                let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                ack.set_sealer(Arc::clone(&sealer));
+                let sync = Pub::new(Then::Commit);
+                let put = || {
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                };
+                // harness: one PUT at an empty reserve, acked one-sync, gives the namespace's kernel-minted context
+                let c = put().expect("harness: an empty reserve acks");
+                assert!(c.audit.clone().unwrap().required, "harness: one-sync");
+                assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                let ctx = held.ctxs.lock().unwrap()[0].clone();
+                let ns = ns_key(&ctx);
+                assert_eq!(
+                    sealer.reserve().unsealed(ns),
+                    Some(0),
+                    "harness: known, empty"
+                );
+                let mem = Arc::new(Mem::default());
+                mem.set_pace(Pace {
+                    yields: false,
+                    commit_delay: Some(SEAL_TICK / SINGLE_SEALER_CAPACITY),
+                });
+                let md = scope(&ctx);
+                let sim = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .unwrap();
+                {
+                    let (sealer, mem) = (Arc::clone(&sealer), Arc::clone(&mem));
+                    sim.spawn(async move {
+                        loop {
+                            tokio::time::sleep(SEAL_TICK).await;
+                            sealer.run_once(&*mem).await;
+                        }
+                    });
+                }
+                let mut orders = vec![0u64; usize::from(PARTITIONS)];
+                let (mut next, mut peak) = (0u16, 0u64);
+                for tick in 0..ticks {
+                    for _ in 0..ARRIVE {
+                        let p = next;
+                        next = (next + 1) % PARTITIONS;
+                        orders[usize::from(p)] += 1;
+                        mem.publish_with_head(&md, p, orders[usize::from(p)]);
+                        sealer.committed(&ctx, tid(BUCKET), p);
+                    }
+                    let used = sealer.reserve().unsealed(ns).expect("known");
+                    peak = peak.max(used);
+                    match put() {
+                        Ok(c) => {
+                            assert!(c.audit.clone().unwrap().required, "acked one-sync");
+                            assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                        }
+                        Err(f) => {
+                            assert_eq!(f.error.code(), nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL);
+                            assert_eq!(f.error.effect(), Effect::None);
+                            assert_eq!(ack.pending(tid(BUCKET)), 0, "no place left");
+                            return (Some((tick, used)), peak);
+                        }
+                    }
+                    // one tick of the sealer's time
+                    sim.block_on(async { tokio::time::sleep(SEAL_TICK).await });
+                }
+                (None, peak)
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// The drain fix, replacing the reproduction of the c32 one-sync finding (offered 3,116 PUT/s, the one
+            /// sealer drained about 2.7k events/s, PUTs refused `TEL_AUDIT_RESERVE_FULL`). Same ratio, 32 events in a
+            /// tick against a single sealer's 28 commits a tick ([`sealer_vs_arrival`]), with the real sealer:
+            /// - positive control, the sealer before the fix (one partition at a time): the reading grows past
+            ///   mutation-floor within the 40 ticks and a one-sync PUT is refused (`Effect::None`), so this harness can
+            ///   refuse;
+            /// - the sealer as built (`SEAL_INFLIGHT` partitions at once): no one-sync PUT is refused over 40 ticks, and
+            ///   the reading at a PUT never passes two ticks' arrival (64: a pass every tick and a little, each sealing
+            ///   everything queued in one or two commit latencies).
+            #[test]
+            fn e3b3_one_sync_put_is_never_refused_at_32_to_28_when_partitions_seal_concurrently() {
+                use nv_stx_telemetry::audit::proto::ReserveTier;
+                use nv_stx_telemetry::audit::reserve::tier_of;
+                let (serial, _) = sealer_vs_arrival(1, 40);
+                let (tick, used) =
+                    serial.expect("positive control: one partition at a time falls behind");
+                assert!(
+                    matches!(
+                        tier_of(used, 100),
+                        ReserveTier::MutationFloor | ReserveTier::RecoveryFloor
+                    ),
+                    "refused at tick {tick} below the floors ({used})"
+                );
+                let (refused, peak) =
+                    sealer_vs_arrival(crate::exec::audit_sealer::SEAL_INFLIGHT, 40);
+                assert_eq!(refused, None, "a one-sync PUT was refused (peak {peak})");
+                assert!(peak <= 64, "the reading reached {peak}");
+            }
+
+            #[cfg(feature = "bed-config-source")]
+            /// The pair: with the drain at or above the arrival (32 in, 32 out; and 32 in, 40 out) the reading never
+            /// passes one tick's arrival, and no one-sync PUT is refused over the same 40 ticks.
+            #[test]
+            fn e3b3_one_sync_put_is_never_refused_when_the_drain_keeps_up_with_arrival() {
+                assert_eq!(drain_vs_arrival(32, 32, 40), None);
+                assert_eq!(drain_vs_arrival(32, 40, 40), None);
             }
 
             /// S6.20 E3b-3: a restarted node's live view of `ctx`'s namespace and bucket (its own admission), as the

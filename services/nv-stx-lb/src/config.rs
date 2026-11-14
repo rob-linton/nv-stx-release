@@ -52,7 +52,8 @@ pub(crate) struct Values {
     placement: nv_stx_config::placement::PlacementValues,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
-    /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
+    /// P3a: a product build's `[identity]` holds `[identity.store]` ([`StoreValues`]) and (WP-D3-17 L2b) `[identity.feed]`
+    /// with `identity.max_clock_skew_s`, never `identity.files`; absent, as before.
     #[cfg(not(feature = "bed-file-identity"))]
     #[serde(default)]
     identity: Option<Identity>,
@@ -359,9 +360,27 @@ pub(crate) const fn exec_sessions_sized(
     }
 }
 
-/// [`exec_sessions_sized`] for this build's profile.
+/// [`exec_sessions_sized`] for this build's profile: the build's ceiling (the const checks below and in `main`).
 pub(crate) const fn exec_sessions_for(lbs_per_storage: u32) -> Option<u32> {
     exec_sessions_sized(lbs_per_storage, STORAGE_MAX_SESSIONS, MAX_EXEC_SESSIONS)
+}
+
+/// Whether this lb runs a generic-host build on a big host (q114): exactly when [`default_exec_sessions`] chose the
+/// larger pool. nv-stx-storage sizes its sessions and GET pool by the same class (`pools::big_generic_host`, the same
+/// bounds), so storage holds 56 only where this is true and 40 everywhere else.
+pub(crate) fn big_generic_host() -> bool {
+    default_exec_sessions() == max_exec_sessions(true)
+}
+
+/// [`exec_sessions_sized`] for this host's class: storage's sessions and the exec pool's ceiling of a big generic host
+/// (56, 48) or of every smaller host and the card (40, 32), so every lb's share fits what its storage holds.
+pub(crate) fn exec_sessions_here(lbs_per_storage: u32) -> Option<u32> {
+    let big = big_generic_host();
+    exec_sessions_sized(
+        lbs_per_storage,
+        storage_max_sessions(big),
+        max_exec_sessions(big),
+    )
 }
 
 // the key's range is exactly the shares `exec_sessions_for` sizes, in both profiles
@@ -566,6 +585,15 @@ struct Identity {
     /// build. With `identity.files` it refuses (78).
     #[serde(default)]
     store: Option<StoreValues>,
+    /// WP-D3-17 L2b (as storage's; the XO's HIGH 2: every build): `[identity.feed]`, the verifier's revocation feed, in
+    /// nv-stx-config's one shape and validation (the SEAM-19 key owner's condition 1; it holds no bed-only key). Absent:
+    /// a `dev-*` trust domain starts with the advisory `revocation_feed_unconfigured`, any other refuses the start
+    /// (`session::configure_feed`).
+    #[serde(default)]
+    feed: Option<nv_stx_config::bootstrap::FeedValues>,
+    /// SEAM-13 §3.25 `identity.max_clock_skew_s` (default 300), read only with `[identity.feed]`.
+    #[serde(default)]
+    max_clock_skew_s: Option<u64>,
 }
 
 /// `[identity.store]` as written.
@@ -826,6 +854,9 @@ pub(crate) struct LbConfig {
     pub(crate) identity: IdentityFiles,
     /// P3a: the product identity source (`[identity.store]`); `None` when absent.
     pub(crate) identity_store: Option<IdentityStore>,
+    /// WP-D3-17 L2b (every build): `[identity.feed]` validated by nv-stx-config
+    /// ([`nv_stx_config::bootstrap::FeedValues`]); `None` when absent.
+    pub(crate) identity_feed: Option<nv_stx_config::bootstrap::IdentityFeed>,
     /// S1.23 P11: the signed metadata catalog of the endpoint directory (`[metadata]`); `None`: an empty directory.
     #[cfg(not(feature = "bed-file-identity"))]
     #[cfg_attr(
@@ -1132,6 +1163,23 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
         None => None,
     };
+    // WP-D3-17 L2b: one parser (the SEAM-19 key owner's condition 1); a threshold at or past TTL_MAX is refused here (3)
+    #[cfg(feature = "bed-file-identity")]
+    let identity_feed = v
+        .identity
+        .feed
+        .as_ref()
+        .map(|f| f.validate(v.identity.max_clock_skew_s))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
+    // WP-D3-17 L2b (the XO's HIGH 2): the same parser in a product build
+    #[cfg(not(feature = "bed-file-identity"))]
+    let identity_feed = v
+        .identity
+        .as_ref()
+        .and_then(|i| i.feed.as_ref().map(|f| f.validate(i.max_clock_skew_s)))
+        .transpose()
+        .map_err(|r| field(r.path, r.reason))?;
     #[cfg(not(feature = "bed-file-identity"))]
     let identity_store = v
         .identity
@@ -1249,7 +1297,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     // SEAM-08 INV-RPC-16: every lb on one storage within its share of storage's sessions, or the last to start is
     // closed at once (no wire signal) and cannot form its pool
     let lbs_per_storage = v.lbs_per_storage.unwrap_or(1);
-    let Some(share) = exec_sessions_for(lbs_per_storage) else {
+    let Some(share) = exec_sessions_here(lbs_per_storage) else {
         return Err(field("lbs_per_storage", LBS_PER_STORAGE_RANGE));
     };
     let exec_sessions = exec_sessions.min(share);
@@ -1326,6 +1374,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         #[cfg(feature = "bed-file-identity")]
         identity,
         identity_store,
+        identity_feed,
         #[cfg(not(feature = "bed-file-identity"))]
         catalog,
         topology,
@@ -1411,5 +1460,6 @@ pub(crate) fn load(path: &Path) -> Result<LbConfig, LbConfigError> {
     parse(&bytes)
 }
 
+// WP-D3-17 L2b: the session's product tests parse their `[identity.feed]` here
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -51,6 +51,9 @@ mod product_rings;
 // started beside the product exec server
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_metadata;
+// S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_session;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -93,9 +96,13 @@ mod ec;
 // WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
 #[cfg(feature = "data-path")]
 mod kms;
+// WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
+#[cfg(feature = "provider-cp-011")]
+mod cp011;
 mod serve;
-// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
-#[cfg(feature = "bed-config-source")]
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
+// build with a data path (the bed's metadata source and the product start alike)
+#[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
@@ -143,6 +150,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
+    #[cfg(feature = "data-path")]
+    exec::reserve_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
@@ -381,18 +391,45 @@ mod cli {
 /// test binary links this crate's graph with the same features. The startup step is not run here, because
 /// `tests::startup_installs_aws_lc_as_the_process_default` needs a process in which nothing was installed yet. The
 /// real binary's startup, run to exit, is `tests/ct_ffi_11_artifact.rs`.
+///
+/// The observation is process-wide, so it runs in a fresh process of this test binary that runs this test alone:
+/// another test of the binary sharing the process (a kms-client session's mlocked secret-mem arena, since #2328) is
+/// that test's state, not idle storage's. The parent re-runs this test by exact name and requires exactly one pass.
 #[cfg(all(test, target_os = "linux"))]
 mod ct_ffi_11 {
     use nv_stx_testkit::native_absence::observe_self;
 
+    /// Set in the child: this process runs only this test.
+    const CHILD: &str = "NVSTX_CT_FFI_11_CHILD";
+    const NAME: &str = "ct_ffi_11::ct_ffi_11_idle_storage_loads_no_native_code";
+
     #[test]
     fn ct_ffi_11_idle_storage_loads_no_native_code() {
-        let o = observe_self().unwrap();
+        if std::env::var_os(CHILD).is_some() {
+            let o = observe_self().unwrap();
+            assert!(
+                o.harness_healthy(),
+                "harness: NO DATA, /proc/self unreadable: {o:?}"
+            );
+            assert!(o.is_clean(), "idle storage holds native state: {o:?}");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            o.harness_healthy(),
-            "harness: NO DATA, /proc/self unreadable: {o:?}"
+            out.status.success(),
+            "the idle child failed:\n{stdout}\n{stderr}"
         );
-        assert!(o.is_clean(), "idle storage holds native state: {o:?}");
+        // never vacuous: the child ran exactly this one test, and it passed
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "harness: NO DATA, the child did not run exactly this test:\n{stdout}\n{stderr}"
+        );
     }
 }
 

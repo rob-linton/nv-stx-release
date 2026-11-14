@@ -307,7 +307,15 @@ impl XfsLifecycle {
         // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
         .with_segment_recycling(true)
         .with_data_io(self.data_io);
-        Ok(OpenPool { store, _lock: lock })
+        // OD-PF-16 (SEAM-04 §3.7): rolled lanes and lanes idle for 60 s are sealed off the PUT path
+        let store = Arc::new(store);
+        let sealer =
+            XfsStore::spawn_sealer(&store, crate::store::SEAL_SWEEP, crate::store::SEAL_IDLE)?;
+        Ok(OpenPool {
+            store,
+            _sealer: sealer,
+            _lock: lock,
+        })
     }
 }
 
@@ -362,9 +370,11 @@ impl PoolLifecycle for XfsLifecycle {
     }
 }
 
-/// An opened pool: the store, and the `LOCK` fd whose `flock` is released when this is dropped.
+/// An opened pool: the store, its sealer (OD-PF-16), and the `LOCK` fd whose `flock` is released when this is dropped.
+/// Fields drop in order: the sealer is stopped and joined before the lock is released.
 pub struct OpenPool {
-    store: XfsStore,
+    store: Arc<XfsStore>,
+    _sealer: crate::store::Sealer,
     _lock: OwnedFd,
 }
 
@@ -441,6 +451,15 @@ impl EncodedStore for OpenPool {
         dead: &[nv_stx_types::id::RecordId],
     ) -> Result<(), PfError> {
         self.store.reclaim_dead_segment(scope, segment, dead).await
+    }
+
+    // S4.3: forwarded, or the trait's default would refuse every relocation on an open pool
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &nv_stx_encoded_store::store::RelocationPlan,
+    ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
+        self.store.relocate(scope, plan).await
     }
 }
 

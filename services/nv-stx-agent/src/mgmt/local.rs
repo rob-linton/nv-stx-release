@@ -173,6 +173,12 @@ pub(crate) struct ClaimHost {
     /// The KMS relay behind `POST /v1/system/kms/admin-requests` (SEAM-17 §3.21.3); `None` off a KMS card, where the
     /// route is absent.
     pub(crate) kms_relay: Option<Arc<super::kms_relay::KmsRelay>>,
+    /// The cluster bearer check of `agent.mgmt.cluster` (S1.18); `None` until attached, and every request there is
+    /// refused 503 `AUZ_DEPENDENCY_UNAVAILABLE` before anything is read.
+    pub(crate) cluster_verifier: Option<Arc<super::cluster_session::ClusterVerifier>>,
+    /// The ProductDispatch routes of a verified cluster session (KMS 2e (ii-a2)): CP-023's session and storage's SCC;
+    /// `None` until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
+    pub(crate) cluster_dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -324,6 +330,8 @@ impl ClaimHost {
                 data_stack: None,
                 broker: None,
                 kms_relay: None,
+                cluster_verifier: None,
+                cluster_dispatch: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -541,6 +549,24 @@ impl ClaimHost {
     /// The KMS relay (SEAM-17 §3.21.3): `Some` only on a KMS card.
     pub(crate) fn with_kms_relay(mut self, relay: Option<Arc<super::kms_relay::KmsRelay>>) -> Self {
         self.kms_relay = relay;
+        self
+    }
+
+    /// The cluster bearer check of `agent.mgmt.cluster` (S1.18).
+    pub(crate) fn with_cluster_verifier(
+        mut self,
+        verifier: Option<Arc<super::cluster_session::ClusterVerifier>>,
+    ) -> Self {
+        self.cluster_verifier = verifier;
+        self
+    }
+
+    /// The dispatch of `agent.mgmt.cluster`'s ProductDispatch routes (KMS 2e (ii-a2)).
+    pub(crate) fn with_cluster_dispatch(
+        mut self,
+        dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
+    ) -> Self {
+        self.cluster_dispatch = dispatch;
         self
     }
 

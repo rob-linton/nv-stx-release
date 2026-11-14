@@ -2135,6 +2135,65 @@ fn deny_receipt_wiring_faults_publish_nothing() {
     }
 }
 
+/// WP-M0-20 4c slice 2b (SEAM-05 INV-IO-09, INV-IO-11). ALLOW: an encrypted bucket's records sealed under its suite
+/// (AES-256-GCM v1) publish. DENY, each before any transaction: one raw record in that encrypted bucket (an encrypted
+/// object is never partly plaintext), a record sealed under another suite than the bucket's, and a sealed record in a
+/// raw bucket.
+#[test]
+fn sealed_records_publish_only_into_an_encrypted_bucket_of_their_suite() {
+    use nv_stx_types::context::{EncryptionSummary, PayloadSuite};
+    let gcm = DmReprTag {
+        code: 0x0202,
+        version: 1,
+    };
+    let mut b = bucket_ctx();
+    b.encryption.mode = EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(gcm).unwrap(),
+    };
+    let encrypted = context_with(b, TrustClass::TrustedInfrastructure);
+    let sealed = |c: &mut Case| {
+        for r in &mut c.receipts {
+            r.representation.encryption = gcm;
+        }
+    };
+    // ALLOW
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10, 20]);
+    sealed(&mut c);
+    assert!(run(&md, &encrypted, &c).is_ok());
+    // DENY
+    type Fault = fn(&mut Case);
+    let faults: [(&str, Fault); 2] = [
+        ("one raw record", |c| {
+            c.receipts[1].representation.encryption = DmReprTag {
+                code: 0x0201,
+                version: 1,
+            }
+        }),
+        ("another suite", |c| {
+            c.receipts[0].representation.encryption = DmReprTag {
+                code: 0x0202,
+                version: 2,
+            }
+        }),
+    ];
+    for (name, fault) in faults {
+        let md = Mem::default();
+        let mut c = Case::new(0x11, 0x61, &[10, 20]);
+        sealed(&mut c);
+        fault(&mut c);
+        let e = run(&md, &encrypted, &c).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert_eq!(counts(&md), (0, 0, 0, 0), "{name}");
+    }
+    let md = Mem::default();
+    let mut c = Case::new(0x11, 0x61, &[10, 20]);
+    sealed(&mut c);
+    let e = run(&md, &context(), &c).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL, "sealed into a raw bucket");
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
 /// D4 DENY (CT-IO-03, G3 failing alone): `If-None-Match: *` over a current head, an `If-Match` that differs, and an
 /// `If-Match` over an absent head each give `IO_PRECONDITION_FAILED` after one begin and write nothing.
 #[test]

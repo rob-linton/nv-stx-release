@@ -16,8 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext,
+    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode,
+    OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -283,6 +283,13 @@ pub enum ScopePurpose {
     /// namespace's `0xC0` rows only, read by point get or range, written only insert-if-absent; every other family,
     /// overwrite and delete is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     NamespaceProfileAdmin = 17,
+    /// (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4) One
+    /// `internal.auz.session_resolve` dispatch's read-only lookup under a kernel-minted [`ClusterSessionReadGrant`]
+    /// ([`MetadataScope::for_cluster_session_read`]): exact-key point gets of the administrative CredentialHashIndex
+    /// `0x29` (system scope, credential kind 1), Session `0x28` (system scope) and Principal `0x04` (any administrative
+    /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    ClusterSessionRead = 18,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -774,6 +781,45 @@ impl MetadataScope {
         let mut s = Self::for_test_namespace_profile(tenant, namespace, commit, deadline);
         s.profile_actor = Some(actor);
         s
+    }
+
+    /// (S1.18 verifier step 3) A test `ClusterSessionRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_cluster_session_read`] builds one from a grant. `test-doubles` only, like
+    /// [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_session_read(deadline: Deadline) -> Self {
+        Self::cluster_session_read(deadline)
+    }
+
+    /// (S1.18 cluster session verifier, step 3; nv-stx5's SEAM-03 ruling of 13 November 2026, conditions 1-4) The
+    /// read-only `ClusterSessionRead` scope of a kernel-minted [`ClusterSessionReadGrant`] (consumed: one grant, one
+    /// dispatch): administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
+    /// grant's deadline (the dispatch's own, capped by the kernel), not self-marked (it writes nothing). The store admits
+    /// under it only exact-key point gets of the CredentialHashIndex `0x29`, Session `0x28` and Principal `0x04` rows
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_session_read(grant: ClusterSessionReadGrant) -> Self {
+        Self::cluster_session_read(grant.deadline())
+    }
+
+    fn cluster_session_read(deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: None,
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::ClusterSessionRead,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: None,
+            profile_actor: None,
+        }
     }
 
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
@@ -2178,6 +2224,233 @@ impl Record for crate::records::cluster_bootstrap::ClusterBootstrap {
             crate::records::cluster_bootstrap::CLUSTER_BOOTSTRAP_SCHEMA_VERSION,
         )?;
         Ok(bodies::decode_body(body)?)
+    }
+}
+
+/// (S1.18 verifier step 2) The administrative Principal family tag (§3.4.6 row `0x04`, tuple `principal_id`).
+pub const FAMILY_PRINCIPAL: u8 = 0x04;
+/// (S1.18 verifier step 2) The administrative Session family tag (§3.4.6 row `0x28`, tuple `session_id`).
+pub const FAMILY_SESSION: u8 = 0x28;
+/// (S1.18 verifier step 2) The administrative CredentialHashIndex family tag (§3.4.6 row `0x29`, tuple
+/// `credential_kind ‖ token_hash`).
+pub const FAMILY_CREDENTIAL_HASH_INDEX: u8 = 0x29;
+
+/// (KMS 2e (ii-a2)) The administrative TenantRecord family tag (§3.4.6 row `0x01`, empty tuple, tenant scope).
+pub const FAMILY_TENANT_RECORD: u8 = 0x01;
+
+/// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
+/// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
+fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
+    scope.purpose == ScopePurpose::NamespaceProfileAdmin
+        && scope.domain == DomainClass::Namespace
+        && scope.tenant.as_ref() == Some(tenant)
+        && scope.namespace.is_some()
+}
+
+/// TenantRecord `0x01` key: the tenant's administrative scope, family `0x01`, empty tuple, `01 20 01 ‖ tenant ‖ 01`.
+/// Only a `NamespaceProfileAdmin` scope of that same tenant builds it: the tenant comes from the verified scope, never
+/// from a request (nv-stx5's ruling B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantRecordKey {
+    pub tenant: TenantId,
+}
+
+impl RecordKey for TenantRecordKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row
+        if !profile_admin_of(scope, &self.tenant) {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*self.tenant.as_bytes()),
+            FAMILY_TENANT_RECORD,
+        )?
+        .finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_record::TenantRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::tenant_record::TENANT_RECORD_SCHEMA_VERSION;
+    type Key = TenantRecordKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, a tenant row is read only under its own tenant's key
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let tenant = TenantId::from_bytes(body_id16(&self.tenant_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("tenant_id"))?;
+        Ok(Some(TenantRecordKey { tenant }))
+    }
+}
+
+/// Only the `ClusterSessionRead` scope (administrative, no tenant or namespace) builds a cluster session key. The
+/// cluster session issuer's own purpose widens this when it lands.
+fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: (nv-stx5's ruling, condition 3) the read-only verifier scope alone names these rows; a namespace
+    // scope never builds an administrative key
+    if scope.purpose != ScopePurpose::ClusterSessionRead
+        || scope.domain != DomainClass::Administrative
+        || scope.tenant.is_some()
+        || scope.namespace.is_some()
+    {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    Ok(())
+}
+
+/// A 16-byte ID field of a cluster session body.
+fn body_id16(b: &[u8]) -> Result<[u8; 16], MdError> {
+    <[u8; 16]>::try_from(b)
+        .map_err(|_| MdCodecError::ValueMalformed("cluster session body id is not 16 bytes").into())
+}
+
+/// Session `0x28` key: system administrative scope, `01 20 00 28 ‖ session_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClusterSessionKey {
+    pub session_id: CredentialId,
+}
+
+impl RecordKey for ClusterSessionKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        cluster_session_scope(scope)?;
+        let mut k = KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_SESSION)?;
+        k.id(self.session_id.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+/// CredentialHashIndex `0x29` key: system administrative scope, `01 20 00 29 ‖ credential_kind ‖ 0x01 ‖ token_hash`.
+/// The hash is an index key and a credential: never logged (this type has no `Debug`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CredentialHashIndexKey {
+    pub credential_kind: u8,
+    pub token_hash: [u8; 32],
+}
+
+impl RecordKey for CredentialHashIndexKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        cluster_session_scope(scope)?;
+        let mut k =
+            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_CREDENTIAL_HASH_INDEX)?;
+        k.u8(self.credential_kind).digest_sha256(&self.token_hash);
+        Ok(k.finish()?)
+    }
+}
+
+/// Principal `0x04` key: under the principal's home, system (`home` `None`) or a tenant's administrative scope,
+/// `01 20 00 04 ‖ principal_id` or `01 20 01 ‖ tenant ‖ 04 ‖ principal_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalKey {
+    pub home: Option<TenantId>,
+    pub principal: PrincipalId,
+}
+
+impl RecordKey for PrincipalKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) a NamespaceProfileAdmin scope names exactly one Principal row: its own
+        // actor's, under its own tenant (a principal homed anywhere else is never read, so it never passes the check)
+        let own_actor = self
+            .home
+            .as_ref()
+            .is_some_and(|t| profile_admin_of(scope, t))
+            && scope.profile_actor() == Some(&self.principal);
+        if !own_actor {
+            cluster_session_scope(scope)?;
+        }
+        let admin = match self.home {
+            None => crate::key::AdminScope::System,
+            Some(t) => crate::key::AdminScope::Tenant(*t.as_bytes()),
+        };
+        let mut k = KeyBuf::administrative(admin, FAMILY_PRINCIPAL)?;
+        k.id(self.principal.as_bytes())?;
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::cluster_session::ClusterSessionRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_SESSION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::cluster_session::CLUSTER_SESSION_SCHEMA_VERSION;
+    type Key = ClusterSessionKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, a session row is read only under its own session_id
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let session_id = CredentialId::from_bytes(body_id16(&self.session_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("session_id"))?;
+        Ok(Some(ClusterSessionKey { session_id }))
+    }
+}
+
+impl Record for crate::records::cluster_session::CredentialHashIndexRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_CREDENTIAL_HASH_INDEX;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::cluster_session::CLUSTER_SESSION_SCHEMA_VERSION;
+    type Key = CredentialHashIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, an index row is read only under its own kind and hash
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let credential_kind = u8::try_from(self.credential_kind)
+            .map_err(|_| MdCodecError::ValueMalformed("credential_kind"))?;
+        let token_hash = <[u8; 32]>::try_from(self.token_hash.as_slice())
+            .map_err(|_| MdCodecError::ValueMalformed("token_hash"))?;
+        Ok(Some(CredentialHashIndexKey {
+            credential_kind,
+            token_hash,
+        }))
+    }
+}
+
+impl Record for crate::records::cluster_session::PrincipalRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_PRINCIPAL;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::cluster_session::CLUSTER_SESSION_SCHEMA_VERSION;
+    type Key = PrincipalKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // SEAM-03 INV-MD-05: R9, a principal row is read only under its own home scope and principal_id
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        let principal = PrincipalId::from_bytes(body_id16(&self.principal_id)?)
+            .map_err(|_| MdCodecError::ValueMalformed("principal_id"))?;
+        let home = if self.home_tenant_id.is_empty() {
+            None
+        } else {
+            Some(
+                TenantId::from_bytes(body_id16(&self.home_tenant_id)?)
+                    .map_err(|_| MdCodecError::ValueMalformed("home_tenant_id"))?,
+            )
+        };
+        Ok(Some(PrincipalKey { home, principal }))
     }
 }
 

@@ -372,6 +372,7 @@ fn a_put_whose_sync_fails_drops_its_lane_and_the_next_put_opens_a_fresh_segment(
                 media: MediaClass::Nvme,
                 records: &recs,
                 stream: None,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         ))
     };
@@ -497,6 +498,7 @@ fn every_fanned_out_lane_issues_a_receipt_only_after_its_own_covering_sync() {
                 media: MediaClass::Nvme,
                 records: &recs,
                 stream: None,
+                io: nv_stx_encoded_store::store::WriteIo::Pool,
             },
         ))
     };
@@ -543,5 +545,99 @@ fn every_fanned_out_lane_issues_a_receipt_only_after_its_own_covering_sync() {
         .unwrap();
         assert_eq!(back.payload, &p[..]);
     }
+    failpoints::disarm(o.pool_id);
+}
+
+/// S6.29 q121, the PUT size gate (XO's condition): a `WriteIo::Direct` batch keeps SEAM-04 INV-PF-11. `O_DIRECT`
+/// changes how the bytes reach the file, never when a receipt is issued. The pool's `data_write_direct` is off, so
+/// only the hint sends the record direct.
+/// - DENY: the batch's record is written `O_DIRECT` (counted) and its covering sync fails: the PUT is refused
+///   `PF_FLUSH_FAILED` with no receipt; the direct write alone never earns one.
+/// - ALLOW: the next `Direct` PUT is written `O_DIRECT` on a fresh lane, its receipt follows that lane's first covering
+///   sync, and it reads back.
+#[test]
+fn a_direct_hinted_batch_issues_no_receipt_before_its_covering_sync() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice, ReadMode};
+    use nv_stx_encoded_store::store::WriteIo;
+    let o = owner(0xD6);
+    let pool = Pool::new(&o);
+    let (st, sc) = store_on(&pool, &o);
+    let st = st.with_data_io(DataIo {
+        read_mode: ReadMode::Buffered,
+        write_dontneed: false,
+        direct_min_bytes: 65_536,
+        write_direct: false,
+        // no background zeroing: the only syncs are the ones this test counts
+        zero_ahead: false,
+        // q121: no reader advice; this test counts syncs, not reads
+        read_advice: ReadAdvice::None,
+    });
+    let rep = Representation {
+        representation_version: 1,
+        chunking: ReprTag {
+            code: CHUNKING_RAW,
+            version: 1,
+        },
+        checksum_code: CHECKSUM_CRC32C_BLOCKED,
+        compression: ReprTag {
+            code: COMPRESSION_NONE,
+            version: 1,
+        },
+        encryption: ReprTag {
+            code: ENCRYPTION_NONE,
+            version: 1,
+        },
+    };
+    let tlvs = [profile_context()];
+    let put = |id: u64, p: &[u8]| {
+        let recs = [nv_stx_encoded_store::store::RecordWrite {
+            record_id: RecordId::from_bytes(test_id(0xB4, id)).unwrap(),
+            kind: RecordKind::DataChunk,
+            security_domain: SecurityDomainId::from_bytes(o.security_domain_id).unwrap(),
+            representation: rep,
+            logical_length: p.len() as u64,
+            payload: p,
+            tlvs: &tlvs,
+            staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+        }];
+        block_on(st.write_records(
+            &sc,
+            WriteBatch {
+                lane: LaneClass::LargeSequential,
+                media: MediaClass::Nvme,
+                records: &recs,
+                stream: None,
+                io: WriteIo::Direct,
+            },
+        ))
+    };
+    let (pa, pb) = (pattern(9, 1 << 20), pattern(10, 1 << 20));
+    // DENY: written O_DIRECT, its sync fails: no receipt
+    failpoints::arm(o.pool_id, Failpoint::Fdatasync, 1);
+    let e = put(0, &pa).expect_err("a Direct batch whose sync failed has no receipt");
+    assert_eq!(e.code(), pf::PF_FLUSH_FAILED);
+    let s = st.data_io_stats();
+    assert!(
+        !s.direct_write_refused && s.direct_writes == 1,
+        "harness: the record went O_DIRECT before its failed sync: {s:?}"
+    );
+    // ALLOW: the next Direct PUT, on a fresh lane, after that lane's first covering sync
+    let r = put(1, &pb).unwrap();
+    assert_eq!(st.data_io_stats().direct_writes, 2);
+    assert_eq!(segments(&pool, &o), 2, "the failed lane was dropped");
+    assert_eq!(r[0].sync_seq, 1, "the fresh lane's first sync covers it");
+    let mut buf = vec![0u8; pb.len()];
+    let back = block_on(st.read_record(
+        &sc,
+        ReadRequest {
+            record_id: r[0].record_id,
+            security_domain: r[0].security_domain,
+            locator: r[0].locator,
+            range: None,
+        },
+        &mut buf,
+    ))
+    .unwrap();
+    assert_eq!(back.payload, &pb[..]);
     failpoints::disarm(o.pool_id);
 }

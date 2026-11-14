@@ -996,6 +996,18 @@ mod start_order {
         // 127.0.0.1 port 9 (discard): nothing listens on a CI host; plaintext is allowed for a loopback PD only
         cfg.pd_endpoints = vec!["127.0.0.1:9".parse().unwrap()];
         cfg.tikv_loopback_plaintext = true;
+        // WP-D3-17 L2b (the SEAM-19 key owner's condition (b)): a `prod` start needs `[identity.feed]`, parsed by the
+        // real parser: the world's one feed-sign member (node 0x11..) at a loopback port where nothing listens
+        cfg.identity_feed = crate::config::tests::product_config(
+            serde_json::json!({ "feed": crate::config::tests::feed_values(
+                MEMBER_ID,
+                &NodeId::from_bytes([0x11; 16]).unwrap().to_text(),
+                CLUSTER,
+            ) }),
+            serde_json::json!({ "site": "s1", "rack": "r1", "server": "storage-0" }),
+        )
+        .unwrap()
+        .identity_feed;
         cfg
     }
 
@@ -1070,6 +1082,7 @@ mod start_order {
                 store,
                 at_now,
                 account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ))
     }
@@ -1229,7 +1242,14 @@ mod start_order {
             .enable_all()
             .build()
             .unwrap()
-            .block_on(product_prestart(cfg, store, at_now, lb_account, agent))
+            .block_on(product_prestart(
+                cfg,
+                store,
+                at_now,
+                lb_account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
+                agent,
+            ))
     }
 
     /// WP-D3-17 L2, the XO's condition (a provisioned `admission_result` bypasses the agent's revocation-checked renewal,
@@ -1376,6 +1396,7 @@ mod start_order {
                 store,
                 at_now,
                 lb_account,
+                &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ));
         // the agent counts an exchange just after its answer is written: give its thread a bounded moment

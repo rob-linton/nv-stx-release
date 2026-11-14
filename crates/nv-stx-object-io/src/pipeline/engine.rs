@@ -6,7 +6,7 @@
 //! Admission binds every request to the kernel-minted `RequestContext`: the bucket a request names must be the
 //! context's bucket, so a request field can never move an operation into another bucket or namespace.
 
-use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+use nv_stx_encoded_store::store::{StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{ErrorCode, NvStxError, err, s3};
 use nv_stx_types::ByteRange;
 use nv_stx_types::context::RequestContext;
@@ -34,17 +34,49 @@ pub struct EngineLimits {
     /// B4: the largest whole PUT carried inline in its version (`PutSession::begin_object`), at most
     /// `nv_stx_metadata::value::INLINE_PAYLOAD_MAX`; 0 writes every body as records.
     pub inline_max: u64,
+    /// S6.29 q121 (Rob: "ship whatever is fastest"): the PUT size gate. A PUT (or part) whose declared length is at
+    /// least this many bytes writes its data records [`WriteIo::Direct`], a smaller one [`WriteIo::Buffered`]
+    /// ([`EngineLimits::write_io_for`]); 0 is the gate off, every PUT on the pool's own setting ([`WriteIo::Pool`]).
+    pub direct_min_object_bytes: u64,
 }
 
 impl EngineLimits {
     /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above), bodies up
-    /// to [`DEFAULT_INLINE_MAX`] inline.
+    /// to [`DEFAULT_INLINE_MAX`] inline, the size gate at [`DEFAULT_DIRECT_MIN_OBJECT_BYTES`].
     pub const DEFAULT: Self = Self {
         record_size: 4 << 20,
         max_inline_records: MAX_INLINE_RECORDS,
         inline_max: DEFAULT_INLINE_MAX,
+        direct_min_object_bytes: DEFAULT_DIRECT_MIN_OBJECT_BYTES,
     };
+
+    /// S6.29 q121: the write path of a PUT (or part) of `declared_len` bytes under the size gate.
+    #[must_use]
+    pub const fn write_io_for(&self, declared_len: u64) -> WriteIo {
+        if self.direct_min_object_bytes == 0 {
+            WriteIo::Pool
+        } else if declared_len >= self.direct_min_object_bytes {
+            WriteIo::Direct
+        } else {
+            WriteIo::Buffered
+        }
+    }
 }
+
+/// S6.29 q121 (Rob: "ship whatever is fastest"; XO ruling on the rwx4 counted read-out, 13 November 2026): the size
+/// gate's default per architecture, the smallest swept size where every PUT hinted `O_DIRECT` beat every PUT
+/// buffered beyond max(3 %, both arms' spreads) with no larger size slower. rwx4 counted, PUT c32, 4 instance-store
+/// drives, ABBA plus A/A, MinIO paired: x86_64 (i4i.16xlarge) even at 64 MiB (+1.4 %), direct faster from 128 MiB
+/// (+6.2 %) to 1 GiB (+5.9..+7.0 %), so 128 MiB; aarch64 (i4g.16xlarge) even at every size 64 MiB..1 GiB (within
+/// 0.6 %), so 0 (off: every PUT on the pool's `data_write_direct`). Every other architecture is unmeasured and off.
+#[cfg(target_arch = "x86_64")]
+pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 128 << 20;
+/// S6.29 q121: off on every architecture but x86_64 (see the x86_64 definition for the measurement).
+#[cfg(not(target_arch = "x86_64"))]
+pub const DEFAULT_DIRECT_MIN_OBJECT_BYTES: u64 = 0;
+
+/// S6.29 q121: the smallest non-zero size gate: one record (4 MiB), below which every PUT is one record.
+pub const MIN_DIRECT_MIN_OBJECT_BYTES: u64 = 4 << 20;
 
 /// B4: the default inline threshold, 16 KiB. The x86 bench sweep of 7 November 2026 (inline vs record path, same
 /// binary, 4/16/64 KiB × PUT/GET × c1/c32, two rounds) found every cell up to 16 KiB faster inline, but 64 KiB PUT c32
