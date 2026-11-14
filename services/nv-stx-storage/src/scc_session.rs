@@ -82,7 +82,8 @@ pub(crate) trait SessionResolveDeps {
     /// This instance's admission as it verifies now.
     ///
     /// # Errors
-    /// `AUZ_DEPENDENCY_UNAVAILABLE` when the admission feed is not installed or stale.
+    /// `AUZ_DEPENDENCY_UNAVAILABLE` when the admission is not installed. A stale feed is an alert, never an error
+    /// (q122, L2b).
     fn live(&self) -> Result<Self::Live, ErrorCode>;
     /// Runs `f` to completion on the process's runtime.
     fn block_on<F: Future>(&self, f: F) -> F::Output;

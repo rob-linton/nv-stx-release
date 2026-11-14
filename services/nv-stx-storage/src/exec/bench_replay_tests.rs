@@ -67,6 +67,9 @@ use super::bench_replay::{
 
 // MASTER_PLAN S6.25: exactly one object.committed event and one job per acked one-sync PUT, over the real publication
 mod committed_once;
+// MASTER_PLAN S6.23: a crashed cluster node's restart replay, over the real publication and the q90 window rows
+#[cfg(feature = "bed-config-source")]
+mod restart_cluster;
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
@@ -2563,46 +2566,61 @@ fn own_admission_a_revoked_admission_is_refused_and_mints_nothing() {
     assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
 }
 
-/// DENY: a configured feed that has not installed a snapshot (so never fresh, SEAM-13 §3.16 rule 3, the same
-/// `verify_with_feed` the lb's HELLO check reads) refuses a valid decision, fail closed, and the mint refuses. ALLOW
-/// pair: with no feed configured the same decision is admitted (expiry only).
+/// WP-D3-17 L2b, a ruled behaviour change (operator ruling q122; SEAM-13 INV-ID-10 as the XO approved it): this test
+/// asserted that a configured feed that has not installed a snapshot refuses storage's own valid decision. It now holds
+/// the ruled rule, keeping the fail-closed half for what is revoked:
+/// - ALLOW: a feed not read yet (stale, an alert) admits the unexpired, unrevoked decision, and the mint succeeds, as
+///   with no feed configured;
+/// - DENY: an entry naming storage's own node, enforced from a restart-read answer before any snapshot installed (the
+///   view still stale), refuses it (`Revoked`), and the mint refuses;
+/// - DENY: an expired decision is refused on the same stale feed.
 #[cfg(feature = "bed-config-source")]
 #[test]
-fn own_admission_a_feed_not_installed_refuses_and_mints_nothing() {
+fn own_admission_a_feed_not_installed_admits_and_still_refuses_what_it_revoked() {
+    use nv_stx_identity::revocation::{RevocationEntry, Subject};
     let s = own_signer();
     let (now, _) = bed_system_clock();
     let keys = s.signers.member_keys();
     let inputs = own_inputs(&s, &keys);
     let bytes = own_decision(&s, now - 60_000, now + HOUR_MS);
     let view = RevocationView::new(OWN_TD, OWN_CLUSTER);
-    for max_staleness_ms in [0, 60_000, u64::MAX] {
-        let r = admitted_at(
-            &bytes,
-            &inputs,
-            now,
-            Revocation::Feed {
-                view: &view,
-                max_staleness_ms,
-            },
-        );
-        assert_eq!(r, Err(NotAdmitted::FeedStale));
-        assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
-    }
+    assert!(!view.is_fresh(now, 120_000), "never installed: stale");
+    let r = admitted_at(&bytes, &inputs, now, Revocation::Feed { view: &view });
+    assert_eq!(r, Ok(local().admission));
+    assert_eq!(mint_under(r.ok()), Ok(()));
     let a = admitted_at(&bytes, &inputs, now, Revocation::NotConfigured).ok();
     assert_eq!(a, Some(local().admission));
-    assert_eq!(mint_under(a), Ok(()));
+    // DENY: the own node revoked, still stale
+    let mut revoked = RevocationView::new(OWN_TD, OWN_CLUSTER);
+    revoked
+        .enforce(&[RevocationEntry {
+            id: [0xE1; 16],
+            subject: Subject::Node {
+                node_id: *local().admission.service.node.as_bytes(),
+                below_key_epoch: None,
+            },
+            reason: 1,
+            effective_generation: 1,
+            effective_from_ms: now - 1_000,
+            issued_by: [0x3E; 16],
+        }])
+        .unwrap();
+    assert!(!revoked.is_fresh(now, 120_000), "still stale");
+    let r = admitted_at(&bytes, &inputs, now, Revocation::Feed { view: &revoked });
+    assert_eq!(r, Err(NotAdmitted::Revoked));
+    assert_eq!(mint_under(r.ok()), Err(DomainError::ScopeMismatch));
+    // DENY: expired, on the stale feed
+    let old = own_decision(&s, now - HOUR_MS, now - 1);
+    let r = admitted_at(&old, &inputs, now, Revocation::Feed { view: &view });
+    assert_eq!(r, Err(NotAdmitted::Expired));
 }
 
-/// A test double for storage's own admission probe (storage cannot sign a real feed): it answers its current value, which
-/// the test changes (the feed's first snapshot "installs").
+/// A test double for storage's own admission probe (storage cannot sign a real feed): it answers its one value.
 struct Probe(std::sync::Mutex<Result<AdmissionRef, NotAdmitted>>);
 
 impl Probe {
     fn new(answer: Result<AdmissionRef, NotAdmitted>) -> Self {
         Self(std::sync::Mutex::new(answer))
-    }
-    fn set(&self, answer: Result<AdmissionRef, NotAdmitted>) {
-        *self.0.lock().unwrap() = answer;
     }
 }
 
@@ -2646,17 +2664,18 @@ fn attempt_under(
     )
 }
 
-/// #1754 review MED (SEAM-13 INV-ID-10, fail closed): the start replay runs before the revocation feed's first snapshot
-/// installs. DENY: the first attempt's probe answers `FeedStale`, so the WHOLE attempt fails (no record named, so
-/// never quarantined), mints and publishes nothing, and logs the reason once; it is retried, never opening the data
-/// path with the acked PUT refused (a 200 then a 404 on the writing node). ALLOW: after the snapshot installs (the
-/// double answers admitted) the next attempt publishes the acked PUT exactly once and its head is readable. No double
-/// publish: a further replay publishes nothing.
+/// #1754 review MED, as changed by WP-D3-17 L2b (a ruled behaviour change, operator ruling q122): the start replay runs
+/// before the revocation feed's first snapshot installs. The MED's concern stays held: the data path never opens with
+/// an acked PUT refused (a 200 then a 404 on the writing node). Before L2b that was a retried attempt; now a feed not
+/// read yet is an alert, so storage's own unexpired, unrevoked admission answers admitted at once (the probe answers
+/// what `admitted_at` answers on an unread feed, `own_admission_a_feed_not_installed_admits_...`), and the FIRST
+/// attempt publishes the acked PUT exactly once, never retried, and its head is readable. No double publish: a
+/// further replay publishes nothing. The deny half (expired or revoked: refused, never published) is the next test.
 #[test]
-fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_acked_put_once() {
+fn a_start_replay_before_the_feed_installs_publishes_the_acked_put_once() {
     use super::bench_ack::replay_until_done;
     let md = Md::default();
-    let probe = Probe::new(Err(NotAdmitted::FeedStale));
+    let probe = Probe::new(Ok(local().admission));
     let mut outcomes = Vec::new();
     let (n, log) = logged(|| {
         replay_until_done(
@@ -2669,41 +2688,13 @@ fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_ack
                 );
                 r
             },
-            // the feed's first snapshot installs during the backoff
-            |_| {
-                assert!(
-                    md.published.borrow().is_empty(),
-                    "nothing published before the feed installs"
-                );
-                assert!(
-                    md.contexts.borrow().is_empty(),
-                    "no recovery context minted under a stale feed"
-                );
-                probe.set(Ok(local().admission));
-                Duration::from_micros(50)
-            },
+            |_| panic!("an unread feed must not fail the attempt"),
         )
     });
-    assert_eq!(
-        outcomes,
-        vec![
-            Err((nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE, None)),
-            Ok((1, 1)),
-        ],
-        "the stale-feed attempt failed whole; the next one published once"
-    );
+    assert_eq!(outcomes, vec![Ok((1, 1))], "published once, first attempt");
     assert_eq!((n.published, n.refused), (1, 0));
     assert!(super::bench_replay::floor_may_advance(&n));
-    assert_eq!(
-        log.matches("revocation feed not yet installed; start replay retried")
-            .count(),
-        1,
-        "{log}"
-    );
-    assert!(
-        log.contains("reason=\"feed stale\"") || log.contains("reason=feed stale"),
-        "{log}"
-    );
+    assert!(!log.contains("revocation feed not yet installed"), "{log}");
     // readable: the key's head is the acked PUT's generation
     assert_eq!(
         md.heads
@@ -2724,7 +2715,8 @@ fn a_start_replay_before_the_feed_installs_is_retried_and_then_publishes_the_ack
     assert_eq!(md.published.borrow().len(), 1);
 }
 
-/// PRESERVE (#1754 follow-up): only `FeedStale` fails the attempt. An expired or revoked admission keeps its behaviour:
+/// PRESERVE (#1754 follow-up; since WP-D3-17 L2b no answer fails the attempt). An expired or revoked admission keeps its
+/// behaviour, stale feed or not:
 /// the attempt succeeds at once (never retried, so the data path opens), the acked PUT is refused and not published,
 /// and its segment stays off the replay floor; no feed-retry warning is logged.
 #[test]

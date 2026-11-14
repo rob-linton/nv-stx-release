@@ -387,6 +387,80 @@ fn a_production_build_refuses_the_file_identity() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// A product configuration (this build's valid values, `identity` as its `[identity]` table), parsed: the product
+/// tests' parse of `[identity.feed]` (WP-D3-17 L2b).
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn product_config(
+    identity: Value,
+    topology: Value,
+) -> Result<StorageConfig, StorageConfigError> {
+    let mut v = values("product-feed");
+    v["identity"] = identity;
+    v["topology"] = topology;
+    parse_t(&file(v, ROLE))
+}
+
+/// `[identity.feed]` as the product tests write it: one voter (`member_id`, `node`), the cluster, the threshold.
+#[cfg(not(feature = "bed-file-identity"))]
+pub(crate) fn feed_values(member_id: [u8; 16], node: &str, cluster: [u8; 16]) -> Value {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    json!({
+        "voters": [{ "member_id": hex(&member_id), "node": node, "addr": "127.0.0.1:9" }],
+        "cluster_id": hex(&cluster),
+        "max_staleness_s": 120
+    })
+}
+
+/// WP-D3-17 L2b (the XO's HIGH 2; the SEAM-19 key owner's conditions 1 and (c)): a product build parses
+/// `[identity.feed]` with nv-stx-config's one parser and meaning. ALLOW: the table beside `[identity.store]` gives the
+/// voter, cluster and threshold (milliseconds) and the default skew; without it, none. DENY, one input each: a bed-only
+/// key beside it (`identity.files`) and a bed-only key inside it (`admission_signers`) are unknown keys; a threshold at
+/// TTL_MAX (259200 s) is refused by the shared validation, as in every service.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_production_build_parses_the_feed_with_the_one_parser() {
+    let node = NodeId::from_bytes([0x11; 16]).expect("node").to_text();
+    let feed = feed_values([0x4D; 16], &node, [0x5C; 16]);
+    let topology = json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    // ALLOW
+    let c = product_config(
+        json!({ "store": store_values(), "feed": feed.clone() }),
+        topology.clone(),
+    )
+    .expect("valid");
+    let f = c.identity_feed.expect("the feed");
+    assert_eq!(f.voters.len(), 1);
+    assert_eq!(f.voters[0].member_id, [0x4D; 16]);
+    assert_eq!(f.voters[0].addr, "127.0.0.1:9".parse().expect("addr"));
+    assert_eq!(f.cluster_id, [0x5C; 16]);
+    assert_eq!(f.max_staleness_ms, 120_000);
+    // the default `identity.max_clock_skew_s` of SEAM-13 §3.25, 300 s
+    assert_eq!(f.max_skew_ms, 300_000);
+    let none = product_config(json!({ "store": store_values() }), topology.clone()).expect("valid");
+    assert!(none.identity_feed.is_none());
+    // DENY (c): no bed-only key or path leaks into the product parse
+    let beside = product_config(
+        json!({ "store": store_values(), "feed": feed.clone(), "files": { "service_key": "/k" } }),
+        topology.clone(),
+    )
+    .expect_err("identity.files");
+    assert_eq!(beside.rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    let mut inside = feed.clone();
+    inside["admission_signers"] = json!("/etc/nvstx-bed/signers.cbor");
+    let inside = product_config(
+        json!({ "store": store_values(), "feed": inside }),
+        topology.clone(),
+    )
+    .expect_err("a bed key in the feed table");
+    assert_eq!(inside.rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    // DENY: the shared validation's bound (1-3600, and below TTL_MAX: the SEAM-19 key owner's condition 3)
+    let mut at_ttl = feed;
+    at_ttl["max_staleness_s"] = json!(259_200);
+    let at_ttl = product_config(json!({ "store": store_values(), "feed": at_ttl }), topology)
+        .expect_err("the threshold at TTL_MAX");
+    assert_eq!(at_ttl.rule(), "DEP_CONFIG_INVALID");
+}
+
 fn store_values() -> Value {
     json!({
         "root_spki_sha256": "ab".repeat(32),
@@ -1477,6 +1551,44 @@ fn s628_data_zero_ahead_off_is_off_by_default() {
     }
 }
 
+/// q121 (XO order of 13 November 2026): `data_read_advice` takes the architecture default when absent (`sequential` on
+/// aarch64, `none` elsewhere). ALLOW: `none` and `sequential` load as given, with the read mode unchanged. DENY: any
+/// other word, or a wrongly typed value, refuses the start (exit 78), never read as either.
+#[cfg(feature = "data-path")]
+#[test]
+fn q121_data_read_advice_defaults_by_architecture_and_takes_its_two_words() {
+    use nv_stx_cp_014_xfs_store::data_io::{ReadAdvice, ReadMode};
+    let d = parse_t(&file(values("ra-default"), ROLE)).expect("the default config starts");
+    let want = if cfg!(target_arch = "aarch64") {
+        ReadAdvice::Sequential
+    } else {
+        ReadAdvice::None
+    };
+    assert_eq!(d.data_io.read_advice, want);
+    for (word, advice) in [
+        ("none", ReadAdvice::None),
+        ("sequential", ReadAdvice::Sequential),
+    ] {
+        let mut v = values("ra-set");
+        v[DATA_READ_ADVICE_KEY] = json!(word);
+        let c = parse_t(&file(v, ROLE)).expect(word);
+        assert_eq!(c.data_io.read_advice, advice, "{word}");
+        assert_eq!(c.data_io.read_mode, ReadMode::Buffered, "{word}");
+    }
+    for bad in ["Sequential", "random", "noreuse", "", "seq"] {
+        let mut v = values("ra-bad");
+        v[DATA_READ_ADVICE_KEY] = json!(bad);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{bad}");
+        assert_eq!(e.to_string(), "`data_read_advice`: none or sequential");
+    }
+    for bad in [json!(1), json!(true)] {
+        let mut v = values("ra-type-bad");
+        v[DATA_READ_ADVICE_KEY] = bad;
+        let _ = refused(v);
+    }
+}
+
 /// D36 lane fan-out (XO, 10 Nov 2026): every build takes `[metadata] small_record_lanes`, 1 to 8; absent is `None`,
 /// each pool's media-class default (CP-014). DENY: 0 and 9 are refused (exit 78), never clamped; the old bed-only
 /// key `bed_small_record_lanes` is an unknown key.
@@ -1508,6 +1620,43 @@ fn the_storage_config_takes_the_small_record_lane_count() {
         refused(v).rule(),
         "DEP_CONFIG_UNKNOWN_KEY",
         "the old bed-only key"
+    );
+}
+
+/// `[metadata] large_record_lanes` is a product key (XO ruling, 14 Nov 2026). ALLOW: every build takes it, 1 to 8 (1
+/// and 8 the bounds); absent is 4, the measured default. DENY: 0 and 9 are refused (exit 78) naming the key, never
+/// clamped; the old bed-only name `bench_large_record_lanes` is an unknown key in every build (no alias).
+#[test]
+fn the_storage_config_takes_the_large_record_lane_count_default_4() {
+    assert_eq!(DEFAULT_LARGE_RECORD_LANES, 4);
+    assert_eq!(
+        parse_t(&file(values("large-lanes-absent"), ROLE))
+            .expect("valid")
+            .large_record_lanes,
+        4,
+        "absent: the measured default"
+    );
+    for n in [1u8, 2, 4, 8] {
+        let mut v = values("large-lanes");
+        v["metadata"]["large_record_lanes"] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").large_record_lanes,
+            n
+        );
+    }
+    for n in [0u8, 9] {
+        let mut v = values("large-lanes-bad");
+        v["metadata"]["large_record_lanes"] = json!(n);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{n}");
+        assert!(e.to_string().contains(LARGE_RECORD_LANES_KEY), "{e}");
+    }
+    let mut v = values("large-lanes-old");
+    v["metadata"]["bench_large_record_lanes"] = json!(2);
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "the old bed-only name"
     );
 }
 

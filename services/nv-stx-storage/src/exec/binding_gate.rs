@@ -56,7 +56,8 @@ pub(crate) enum Plan {
     Refuse(ErrorCode),
 }
 
-/// The plan for a PUT into `bucket`, read from `md` under `scope` (module doc). `package` is the release digest this
+/// The plan for a PUT into `bucket`, read from `md` under `scope` (module doc), with the one binding a `Run` runs under
+/// (S4.23 slice 1c: the gate's worker is launched with that binding's settings). `package` is the release digest this
 /// process's gate provider pins (`None` with no provider: the zero-plugin host).
 ///
 /// # Errors
@@ -66,7 +67,7 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
     scope: &MetadataScope,
     bucket: BucketId,
     package: Option<[u8; 32]>,
-) -> Result<Plan, MdError> {
+) -> Result<(Plan, Option<Bound>), MdError> {
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
@@ -75,9 +76,9 @@ pub(crate) async fn put_admit_plan<M: MetadataAuthority>(
     read
 }
 
-/// (S4.23 slice 1b) The binding an `object.committed` delivery runs under: the worker key's binding and generation, and
-/// the binding's validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the
-/// settings' length only (tenant data).
+/// (S4.23 slices 1b, 1c) The binding a hook runs under: the worker key's binding and generation, and the binding's
+/// validated settings (canonical JSON, field 32; `None` for a configless binding). `Debug` shows the settings' length
+/// only (tenant data).
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) binding: [u8; 16],
@@ -97,8 +98,7 @@ impl core::fmt::Debug for Bound {
 
 /// Part 2: what `bucket`'s records say about delivering one `object.committed` event (module doc), read in the
 /// caller's transaction `t`: `Run` delivers it through this process's provider (`package`), `Empty` consumes it
-/// undelivered, `Refuse` holds it. With `Run`, the one binding it runs under (S4.23 slice 1b): the worker is launched
-/// with that binding's settings.
+/// undelivered, `Refuse` holds it. With the binding it runs under ([`bound_from`]).
 ///
 /// # Errors
 /// The read's own failure; the caller holds the event.
@@ -107,43 +107,63 @@ pub(crate) async fn committed_plan_in<T: GuardedTxn>(
     bucket: BucketId,
     package: Option<[u8; 32]>,
 ) -> Result<(Plan, Option<Bound>), MdError> {
-    Ok(match read_bindings(t, bucket).await? {
-        None => (Plan::NoRecords, None),
-        // more bindings than one page: the plan is never guessed from part of them
-        Some((_, true)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
-        Some((bindings, false)) => committed_from(&bindings, package),
-    })
+    plan_in(t, bucket, package, OBJECT_COMMITTED).await
 }
 
-/// The `object.committed` plan of one page of a bucket's bindings, with the binding a `Run` runs under. Two active
-/// bindings of this release on one bucket would need two settings in one worker: the event is held
-/// (`EXT_PROVIDER_UNAVAILABLE`), never delivered under another binding's settings (SEAM-16 INV-EXT-18, INV-EXT-29).
-fn committed_from(bindings: &[PluginBinding], package: Option<[u8; 32]>) -> (Plan, Option<Bound>) {
-    let plan = fold(OBJECT_COMMITTED, bindings, package);
-    if plan != Plan::Run {
-        return (plan, None);
+/// The `hook` plan of one page of a bucket's bindings, with the binding it runs under.
+/// - `Run`: the one active binding of this release subscribed to `hook`. Two would need two settings in one worker:
+///   the plan becomes `Refuse(EXT_PROVIDER_UNAVAILABLE)`, so a PUT is refused and an event held, never run under
+///   another binding's settings (SEAM-16 INV-EXT-18, INV-EXT-29).
+/// - Any other plan: the one `Draining` binding of this release subscribed to `hook`, if there is exactly one, so that
+///   a recorded `object.committed` job of a binding disabled with drain still runs under its own settings (SEAM-16:
+///   only drain runs recorded work). A binding disabled with cancel, suspended or revoked is never named, so its jobs
+///   never run: `None` (the feed then cancels or holds such a job).
+fn bound_from(
+    hook: u32,
+    bindings: &[PluginBinding],
+    package: Option<[u8; 32]>,
+) -> (Plan, Option<Bound>) {
+    let plan = fold(hook, bindings, package);
+    let of_release = |b: &&PluginBinding| {
+        b.subscription(hook).is_some() && package.is_some() && b.release().ok() == package
+    };
+    let bound_of = |b: &PluginBinding| {
+        // every stored binding passed R22 on read, so this never fails; a failure is no binding, never a guess
+        <[u8; 16]>::try_from(b.binding_id.as_slice())
+            .ok()
+            .map(|binding| Bound {
+                binding,
+                generation: b.generation,
+                settings: b.settings.clone(),
+            })
+    };
+    fn one<'a>(mut it: impl Iterator<Item = &'a PluginBinding>) -> Option<&'a PluginBinding> {
+        match (it.next(), it.next()) {
+            (Some(b), None) => Some(b),
+            _ => None,
+        }
     }
-    let mut runs = bindings.iter().filter(|b| {
-        b.subscription(OBJECT_COMMITTED).is_some()
-            && matches!(
-                (b.desired(), b.effective(), b.release()),
-                (Ok(DesiredState::Enabled), Ok(EffectiveState::Active), Ok(r)) if package == Some(r)
-            )
-    });
-    match (runs.next(), runs.next()) {
-        (Some(b), None) => match <[u8; 16]>::try_from(b.binding_id.as_slice()) {
-            Ok(binding) => (
-                Plan::Run,
-                Some(Bound {
-                    binding,
-                    generation: b.generation,
-                    settings: b.settings.clone(),
-                }),
-            ),
-            // every stored binding passed R22 on read, so this never fails; a failure holds rather than guesses
-            Err(_) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
-        },
-        _ => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+    if plan == Plan::Run {
+        let runs = bindings.iter().filter(|b| {
+            of_release(b)
+                && matches!(
+                    (b.desired(), b.effective()),
+                    (Ok(DesiredState::Enabled), Ok(EffectiveState::Active))
+                )
+        });
+        match one(runs).and_then(bound_of) {
+            Some(b) => (Plan::Run, Some(b)),
+            None => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        }
+    } else {
+        (
+            plan,
+            one(bindings
+                .iter()
+                .filter(of_release)
+                .filter(|b| matches!(b.effective(), Ok(EffectiveState::Draining))))
+            .and_then(bound_of),
+        )
     }
 }
 
@@ -152,12 +172,12 @@ async fn plan_in<T: GuardedTxn>(
     bucket: BucketId,
     package: Option<[u8; 32]>,
     hook: u32,
-) -> Result<Plan, MdError> {
+) -> Result<(Plan, Option<Bound>), MdError> {
     Ok(match read_bindings(t, bucket).await? {
-        None => Plan::NoRecords,
+        None => (Plan::NoRecords, None),
         // more bindings than one page: the plan is never guessed from part of them
-        Some((_, true)) => Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE),
-        Some((bindings, false)) => fold(hook, &bindings, package),
+        Some((_, true)) => (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None),
+        Some((bindings, false)) => bound_from(hook, &bindings, package),
     })
 }
 
@@ -366,7 +386,7 @@ mod tests {
     fn the_plan_is_read_from_the_stored_head_row_and_bindings() {
         let (mem, c) = (Mem::default(), ctx());
         let s = scope(&c);
-        let plan = |b: BucketId, p| block_on(put_admit_plan(&mem, &s, b, Some(p))).unwrap();
+        let plan = |b: BucketId, p| block_on(put_admit_plan(&mem, &s, b, Some(p))).unwrap().0;
         // no head row: the list decides, whatever else the store holds
         assert_eq!(plan(bucket(), DEV), Plan::NoRecords);
         // a head row with no binding after it: records exist, the empty plan
@@ -406,7 +426,9 @@ mod tests {
             binding_set_generation: 1,
         };
         store(&mem, &s, &PluginBindingKey::head(bucket()), &head);
-        let p = block_on(put_admit_plan(&mem, &s, bucket(), Some(DEV))).unwrap();
+        let p = block_on(put_admit_plan(&mem, &s, bucket(), Some(DEV)))
+            .unwrap()
+            .0;
         assert_eq!(p, Plan::Run);
     }
 
@@ -421,7 +443,11 @@ mod tests {
             settings: settings.map(<[u8]>::to_vec),
             ..observer(n)
         };
-        let (plan, b) = committed_from(&[bound(1, Some(br#"{"key_prefix":"in/"}"#))], Some(DEV));
+        let (plan, b) = bound_from(
+            OBJECT_COMMITTED,
+            &[bound(1, Some(br#"{"key_prefix":"in/"}"#))],
+            Some(DEV),
+        );
         assert_eq!(plan, Plan::Run);
         assert_eq!(
             b,
@@ -432,17 +458,100 @@ mod tests {
             })
         );
         // a configless binding: no settings (the worker gets `{}`)
-        let (_, b) = committed_from(&[bound(1, None)], Some(DEV));
+        let (_, b) = bound_from(OBJECT_COMMITTED, &[bound(1, None)], Some(DEV));
         assert_eq!(b.map(|b| b.settings), Some(None));
         // two bindings of this release: held
         assert_eq!(
-            committed_from(&[bound(1, None), bound(2, Some(b"{}"))], Some(DEV)),
+            bound_from(
+                OBJECT_COMMITTED,
+                &[bound(1, None), bound(2, Some(b"{}"))],
+                Some(DEV)
+            ),
             (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None)
         );
         // nothing observes: no binding
         assert_eq!(
-            committed_from(&[gate(1, DEV, false)], Some(DEV)),
+            bound_from(OBJECT_COMMITTED, &[gate(1, DEV, false)], Some(DEV)),
             (Plan::Empty, None)
         );
+    }
+
+    /// S4.23 slice 1c: a `put.admit` Run carries its one binding and settings (the gate's worker is launched with them),
+    /// and two active gates of the release refuse the PUT. A binding no longer active (draining) still names itself, so
+    /// a recorded `object.committed` job runs under its own settings; a binding of another release names none.
+    #[test]
+    fn s423_a_put_admit_run_carries_its_binding_and_a_draining_observer_names_its_own() {
+        let g = |n: u8, settings: Option<&[u8]>| PluginBinding {
+            settings: settings.map(<[u8]>::to_vec),
+            ..gate(n, DEV, true)
+        };
+        let (plan, b) = bound_from(
+            PUT_ADMIT,
+            &[g(1, Some(br#"{"mode":"enforce"}"#))],
+            Some(DEV),
+        );
+        assert_eq!(plan, Plan::Run);
+        assert_eq!(
+            b.map(|b| (b.binding, b.settings)),
+            Some(([1; 16], Some(br#"{"mode":"enforce"}"#.to_vec())))
+        );
+        assert_eq!(
+            bound_from(PUT_ADMIT, &[g(1, None), g(2, None)], Some(DEV)),
+            (Plan::Refuse(ext::EXT_PROVIDER_UNAVAILABLE), None)
+        );
+        let draining = PluginBinding {
+            release_digest: DEV.to_vec(),
+            desired_state: DesiredState::Disabled as i32,
+            disable_mode: DisableMode::Drain as i32,
+            effective_state: EffectiveState::Draining as i32,
+            settings: Some(br#"{"key_prefix":"in/"}"#.to_vec()),
+            ..observer(1)
+        };
+        let (plan, b) = bound_from(OBJECT_COMMITTED, std::slice::from_ref(&draining), Some(DEV));
+        assert_eq!(plan, Plan::Empty);
+        assert_eq!(
+            b.and_then(|b| b.settings),
+            Some(br#"{"key_prefix":"in/"}"#.to_vec())
+        );
+        assert_eq!(
+            bound_from(
+                OBJECT_COMMITTED,
+                std::slice::from_ref(&draining),
+                Some(OTHER)
+            )
+            .1,
+            None
+        );
+        // DENY (XO, promoted M1): a binding disabled with cancel, suspended or revoked names nothing, so a recorded job
+        // never runs under it
+        for (d, m, e) in [
+            (
+                DesiredState::Disabled,
+                DisableMode::Cancel,
+                EffectiveState::Cancelling,
+            ),
+            (
+                DesiredState::Disabled,
+                DisableMode::Cancel,
+                EffectiveState::Disabled,
+            ),
+            (
+                DesiredState::Enabled,
+                DisableMode::Unspecified,
+                EffectiveState::Suspended,
+            ),
+        ] {
+            let b = PluginBinding {
+                desired_state: d as i32,
+                disable_mode: m as i32,
+                effective_state: e as i32,
+                ..draining.clone()
+            };
+            assert_eq!(
+                bound_from(OBJECT_COMMITTED, &[b], Some(DEV)).1,
+                None,
+                "{e:?}"
+            );
+        }
     }
 }

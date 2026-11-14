@@ -1482,10 +1482,13 @@ pub struct ClusterBootstrapGrant {
     commit: crate::id::CommitId,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+    tenant: Option<crate::id::TenantId>,
 }
 
 impl ClusterBootstrapGrant {
     /// The kernel's constructor (P9 9b-2); its caller checked that `minted_by` is an admitted storage instance.
+    /// `tenant` is `None` for the latch steps and the latched first tenant for T1's tenant rows (P9 9b-3; nv-stx5's
+    /// SEAM-03 ruling of 13 November 2026: the tenant comes from the scope, never from a row).
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
@@ -1494,13 +1497,19 @@ impl ClusterBootstrapGrant {
         commit: crate::id::CommitId,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
+        tenant: Option<crate::id::TenantId>,
     ) -> Self {
         Self {
             statement_digest,
             commit,
             minted_by,
             deadline,
+            tenant,
         }
+    }
+    /// (P9 9b-3) The latched first tenant T1's tenant rows are written for; `None` for the latch steps.
+    pub fn tenant(&self) -> Option<crate::id::TenantId> {
+        self.tenant
     }
     /// The verified statement's payload digest (nv-stx-identity `payload_digest`) the steps act for.
     pub fn statement_digest(&self) -> [u8; 32] {
@@ -1569,10 +1578,23 @@ pub struct NamespaceProfileGrant {
     namespace_epoch: NamespaceEpoch,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+    op: NamespaceAdminOp,
+}
+
+/// (S4.7 slice 5; nv-stx5's SEAM-03 condition of 14 November 2026) The one forwarded operation a
+/// [`NamespaceProfileGrant`] was minted for, from the dispatch's allowlisted operation. Each metadata scope built from a
+/// grant takes only its own operation's, so a grant for one never authorises the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamespaceAdminOp {
+    /// `metadata.namespace_security_profile.update` (`0xC0`).
+    SecurityProfileUpdate,
+    /// `metadata.namespace_role_binding.create` or `.revoke` (`0x43`).
+    RoleBindingWrite,
 }
 
 impl NamespaceProfileGrant {
-    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them).
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them);
+    /// `op` is the dispatch's allowlisted operation.
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
@@ -1581,6 +1603,7 @@ impl NamespaceProfileGrant {
         namespace_epoch: NamespaceEpoch,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
+        op: NamespaceAdminOp,
     ) -> Self {
         Self {
             tenant: scope.tenant,
@@ -1588,7 +1611,13 @@ impl NamespaceProfileGrant {
             namespace_epoch,
             minted_by,
             deadline,
+            op,
         }
+    }
+
+    /// The operation the grant was minted for.
+    pub fn op(&self) -> NamespaceAdminOp {
+        self.op
     }
 
     /// The grant's tenant and namespace.
@@ -1616,6 +1645,7 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NamespaceProfileGrant")
             .field("namespace", &self.namespace)
+            .field("op", &self.op)
             .finish_non_exhaustive()
     }
 }

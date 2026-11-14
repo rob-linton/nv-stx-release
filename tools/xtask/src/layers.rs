@@ -356,8 +356,12 @@ const BOOTSTRAP_MINT: &str = "bootstrap-mint";
 const BOOTSTRAP_MINT_GRANTEE: &str = "nv-stx-storage";
 /// The kernel's first-tenant funnel, the one file that draws the pair.
 const BOOTSTRAP_FUNNEL: &str = "src/bootstrap.rs";
-/// The funnel's functions: the pair's draw and (9b-2) the system-scope bootstrap grant.
-const BOOTSTRAP_FUNNEL_FNS: [&str; 2] = ["draw_first_tenant_ids", "mint_cluster_bootstrap_grant"];
+/// The funnel's functions: the pair's draw, (9b-2) the system-scope bootstrap grant and (9b-3) its tenant-rows form.
+const BOOTSTRAP_FUNNEL_FNS: [&str; 3] = [
+    "draw_first_tenant_ids",
+    "mint_cluster_bootstrap_grant",
+    "mint_first_tenant_rows_grant",
+];
 /// The kinds only [`BOOTSTRAP_FUNNEL`] draws.
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.

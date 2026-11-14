@@ -17,8 +17,8 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
-    RequestContext,
+    ClusterSessionReadGrant, NamespaceAdminOp, NamespaceProfileGrant, OperationCode,
+    OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -306,6 +306,13 @@ pub enum ScopePurpose {
     /// `0x29` rows (system scope) only; every range read, overwrite, delete, marker, other family or namespace key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's CommitId.
     ClusterSessionIssue = 21,
+    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
+    /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
+    /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
+    /// `Active` → `Revoked` at `generation + 1`), the namespace `NsPolicy` stripes, its actor's Idempotency `0x0B` rows,
+    /// outbox partition 0, and exact point gets of its tenant's `0x01`, its actor's `0x04` and its subject's `0x04`;
+    /// every delete, overwrite and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    RoleBindingAdmin = 26,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -435,6 +442,9 @@ pub struct MetadataScope {
     /// (KMS 2e (ii-a2)) A `NamespaceProfileAdmin` scope's actor: the only actor whose Idempotency `0x0B` rows it may
     /// read and insert (`None`: no `0x0B` row at all). `None` for every other scope.
     profile_actor: Option<PrincipalId>,
+    /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject: the one other Principal `0x04` row (under the
+    /// scope's tenant) it may point-get. `None` for every other scope, and for a revoke.
+    binding_subject: Option<PrincipalId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -752,6 +762,24 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(commit),
             profile_actor: None,
+            binding_subject: None,
+        }
+    }
+
+    /// (P9 9b-3) A test tenant-rows `ClusterBootstrap` scope that no kernel minted: as
+    /// [`MetadataScope::for_test_cluster_bootstrap`], carrying the latched `tenant` (the product form is
+    /// `for_cluster_bootstrap` over the kernel's `mint_first_tenant_rows_grant`). `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_bootstrap_tenant(
+        principal: PrincipalContext,
+        deadline: Deadline,
+        commit: CommitId,
+        tenant: TenantId,
+    ) -> Self {
+        Self {
+            tenant: Some(tenant),
+            ..Self::for_test_cluster_bootstrap(principal, deadline, commit)
         }
     }
 
@@ -891,18 +919,22 @@ impl MetadataScope {
             operation: None,
             self_marked: None,
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
     /// (P9 9b-2) The product `ClusterBootstrap` scope, from a kernel-minted [`ClusterBootstrapGrant`] (consumed):
     /// system-scope administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the
     /// grant's CommitId as its reconcile identity, its deadline the earlier of the grant's and `deadline`. It reaches
-    /// the ClusterBootstrap `0x2B` latch only ([`crate::scope_gate`]).
-    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    /// the ClusterBootstrap `0x2B` latch, and (P9 9b-3) under a grant that carries the latched tenant that tenant's
+    /// TenantRecord `0x01` and root Principal `0x04` and the system TenantNameIndex `0x02`, read and insert-if-absent
+    /// only ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the
+    // tenant is the grant's (nv-stx5's ruling of 13 November 2026: from the scope, never from a row)
     pub fn for_cluster_bootstrap(grant: ClusterBootstrapGrant, deadline: Deadline) -> Self {
         Self {
             domain: DomainClass::Administrative,
-            tenant: None,
+            tenant: grant.tenant(),
             namespace: None,
             principal: None,
             delivery_consumer: None,
@@ -915,6 +947,7 @@ impl MetadataScope {
             operation: None,
             self_marked: Some(grant.commit()),
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -927,12 +960,25 @@ impl MetadataScope {
     /// insert-if-absent) and the outbox partition 0 an `emit` writes ([`crate::scope_gate`]). `actor` is the
     /// dispatch's principal, which the agent derived from the authenticated session (SEAM-17 §3.2.1 field 4); it only
     /// narrows which `0x0B` rows the scope reaches, never what the grant admits.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (S4.7 slice 5: a role-binding grant).
     // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
     pub fn for_namespace_profile(
         grant: NamespaceProfileGrant,
         commit: CommitId,
         actor: PrincipalId,
-    ) -> Self {
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3), 14 November 2026) a grant authorises its own operation only
+        if grant.op() != NamespaceAdminOp::SecurityProfileUpdate {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        Ok(Self::namespace_admin(grant, commit, actor))
+    }
+
+    /// The scope both namespace-admin purposes start from: the grant's tenant, namespace, epoch and deadline,
+    /// self-marked with `commit`, acting as `actor`, purpose `NamespaceProfileAdmin`.
+    fn namespace_admin(grant: NamespaceProfileGrant, commit: CommitId, actor: PrincipalId) -> Self {
         let s = grant.scope();
         let mut scope = Self::build(
             ScopeParts {
@@ -949,6 +995,51 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = Some(actor);
         scope
+    }
+
+    /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026) The `RoleBindingAdmin` scope (purpose 26) of a
+    /// kernel-minted [`NamespaceProfileGrant`] (consumed: one grant, one scope), built as
+    /// [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch and deadline,
+    /// `commit` as its reconcile identity (self-marked), `actor` the dispatch's principal. `subject` is a create's
+    /// subject, the one other Principal `0x04` row the scope may point-get (`None` for a revoke). What the store admits
+    /// under it is [`crate::scope_gate`]'s (purpose 26).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a grant minted for another operation (a security-profile update's).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field; the
+    // subject only narrows which 0x04 row is reachable
+    pub fn for_role_binding_admin(
+        grant: NamespaceProfileGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+        subject: Option<PrincipalId>,
+    ) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (nv-stx5's condition (3)) a profile grant never writes a role binding
+        if grant.op() != NamespaceAdminOp::RoleBindingWrite {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut scope = Self::namespace_admin(grant, commit, actor);
+        scope.purpose = ScopePurpose::RoleBindingAdmin;
+        scope.binding_subject = subject;
+        Ok(scope)
+    }
+
+    /// (S4.7 slice 5) A test `RoleBindingAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_role_binding_admin`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_role_binding_admin(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+        subject: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::RoleBindingAdmin;
+        s.binding_subject = subject;
+        s
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -974,6 +1065,7 @@ impl MetadataScope {
             operation,
             self_marked: None,
             profile_actor: None,
+            binding_subject: None,
         }
     }
 
@@ -999,6 +1091,11 @@ impl MetadataScope {
     /// for every other scope.
     pub fn profile_actor(&self) -> Option<&PrincipalId> {
         self.profile_actor.as_ref()
+    }
+    /// (S4.7 slice 5) A `RoleBindingAdmin` create scope's subject (the one other `0x04` row it reaches); `None` for
+    /// every other scope.
+    pub fn binding_subject(&self) -> Option<&PrincipalId> {
+        self.binding_subject.as_ref()
     }
 
     /// The `(tenant, namespace)` header of a namespace scope.
@@ -2262,15 +2359,29 @@ pub const FAMILY_CLUSTER_BOOTSTRAP: u8 = 0x2B;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClusterBootstrapKey;
 
+/// Whether `scope` is a `ClusterBootstrap` scope: administrative, no namespace (P9 9b-1), with or without the
+/// latched tenant its grant carries (9b-3).
+fn bootstrap_scope(scope: &MetadataScope) -> bool {
+    scope.purpose == ScopePurpose::ClusterBootstrap
+        && scope.domain == DomainClass::Administrative
+        && scope.namespace.is_none()
+}
+
+/// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The latched tenant of a `ClusterBootstrap` scope whose
+/// grant carries one: the one tenant whose rows T1 may write. The key encoders build from it, never from a row.
+pub(crate) fn bootstrap_tenant(scope: &MetadataScope) -> Option<&TenantId> {
+    if bootstrap_scope(scope) {
+        scope.tenant.as_ref()
+    } else {
+        None
+    }
+}
+
 impl RecordKey for ClusterBootstrapKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: only the system-scope bootstrap scope reaches the latch; a namespace scope never builds
-        // a system administrative key (nv-stx5, Q1)
-        if scope.purpose != ScopePurpose::ClusterBootstrap
-            || scope.domain != DomainClass::Administrative
-            || scope.tenant.is_some()
-            || scope.namespace.is_some()
-        {
+        // a system administrative key (nv-stx5, Q1); (9b-3) the tenant-rows scope reads it as T1's second guard
+        if !bootstrap_scope(scope) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(
@@ -2312,9 +2423,13 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 
 /// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
 /// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
+/// (S4.7 slice 5) A `RoleBindingAdmin` scope is the same kind of namespace-admin scope and reads the same rows, plus
+/// its subject's `0x04`.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
-    scope.purpose == ScopePurpose::NamespaceProfileAdmin
-        && scope.domain == DomainClass::Namespace
+    matches!(
+        scope.purpose,
+        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+    ) && scope.domain == DomainClass::Namespace
         && scope.tenant.as_ref() == Some(tenant)
         && scope.namespace.is_some()
 }
@@ -2329,8 +2444,9 @@ pub struct TenantRecordKey {
 
 impl RecordKey for TenantRecordKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row
-        if !profile_admin_of(scope, &self.tenant) {
+        // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) one exact get of the scope's own tenant's 0x01 row;
+        // (P9 9b-3) or the bootstrap scope's latched tenant's, the tenant taken from the scope
+        if !profile_admin_of(scope, &self.tenant) && bootstrap_tenant(scope) != Some(&self.tenant) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         Ok(KeyBuf::administrative(
@@ -2370,6 +2486,50 @@ fn cluster_admin_of(scope: &MetadataScope, purposes: &[ScopePurpose]) -> bool {
         && scope.domain == DomainClass::Administrative
         && scope.tenant.is_none()
         && scope.namespace.is_none()
+}
+
+/// (P9 9b-3) The administrative TenantNameIndex family tag (§3.4.6 row `0x02`, tuple `name:esc`, system scope).
+pub const FAMILY_TENANT_NAME_INDEX: u8 = 0x02;
+
+/// TenantNameIndex `0x02` key: system scope, family `0x02`, the canonical SEAM-02 `TenantName` escaped,
+/// `01 20 00 02 ‖ esc(name)`. The name is the type, so an unchecked or folded spelling cannot reach a key. Only a
+/// `ClusterBootstrap` scope that carries its latched tenant builds it (nv-stx5's ruling of 13 November 2026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantNameIndexKey {
+    pub name: nv_stx_types::name::TenantName,
+}
+
+impl RecordKey for TenantNameIndexKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: (P9 9b-3) the tenant-rows bootstrap scope alone names a tenant-name row
+        if bootstrap_tenant(scope).is_none() {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut k =
+            KeyBuf::administrative(crate::key::AdminScope::System, FAMILY_TENANT_NAME_INDEX)?;
+        k.esc(self.name.as_str().as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
+impl Record for crate::records::tenant_name_index::TenantNameIndex {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_TENANT_NAME_INDEX;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::tenant_name_index::TENANT_NAME_INDEX_SCHEMA_VERSION;
+    type Key = TenantNameIndexKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, Self::SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    // the key's name is not in the body: no self-key check (the TenantRecord's field 5 is the other half)
+    fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
+        Ok(None)
+    }
 }
 
 /// Only the `ClusterSessionRead` scope and (S1.18 issuer, nv-stx5's ruling Q3) the `ClusterSessionIssue` scope, both
@@ -2450,10 +2610,17 @@ impl RecordKey for PrincipalKey {
             .home
             .as_ref()
             .is_some_and(|t| profile_admin_of(scope, t))
-            && scope.profile_actor() == Some(&self.principal);
+            && (scope.profile_actor() == Some(&self.principal)
+                // SEAM-03 INV-MD-02: (S4.7 slice 5, nv-stx5's ruling) a RoleBindingAdmin create also names its
+                // subject's row, under the same tenant: one exact key, never a range
+                || (scope.purpose == ScopePurpose::RoleBindingAdmin
+                    && scope.binding_subject() == Some(&self.principal)));
+        // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
+        // is homed Tenant(t), nv-stx8, 13 November 2026)
+        let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
-        if !own_actor && !account_lookup_scope(scope) {
+        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {
@@ -2560,14 +2727,8 @@ pub const FAMILY_LOCAL_CREDENTIAL: u8 = 0x25;
 /// account lookup and session issue purposes reach these keys through their own checks (`account_lookup_scope`,
 /// `cluster_admin_of`), never through this one.
 fn account_rows_tenant(scope: &MetadataScope) -> Option<&TenantId> {
-    if scope.purpose == ScopePurpose::ClusterBootstrap
-        && scope.domain == DomainClass::Administrative
-        && scope.namespace.is_none()
-    {
-        scope.tenant.as_ref()
-    } else {
-        None
-    }
+    // (P9 9b-3b) one rule with the tenant rows' key encoders: 9b-3's `bootstrap_tenant`
+    bootstrap_tenant(scope)
 }
 
 /// ProductRealm `0x03` key: System administrative scope, `01 20 00 03 ‖ realm_id`.
@@ -6162,6 +6323,11 @@ pub trait ReadSnapshot: Send {
         }
     }
 }
+
+// S4.7 (WP-D3-07): the NamespaceRoleBinding 0x43 key and its Record impl
+#[path = "authority_authz.rs"]
+mod authz;
+pub use authz::NamespaceRoleBindingKey;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]
