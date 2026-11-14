@@ -120,7 +120,8 @@ fn field_code(errors: &[FieldError]) -> ErrorCode {
 ///
 /// # Errors
 /// `MGT_FIELD_INVALID` (settings where none are taken, or a refused field), `MGT_FIELD_NOT_INTEGER` (the first
-/// refused field needs an integer). The problem never echoes a value (SEAM-17 §3.8).
+/// refused field needs an integer), `MGT_VALIDATION_UNAVAILABLE` (the release declares a `validate` callback for the
+/// scope, which this broker cannot run yet; 503, retry with backoff). The problem never echoes a value (SEAM-17 §3.8).
 pub(crate) fn binding_settings(
     descriptor: Option<&StagedDescriptor>,
     settings: Option<Value>,
@@ -135,6 +136,16 @@ pub(crate) fn binding_settings(
     };
     let candidate = settings.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
     let linted = d.linted().ok_or(invalid)?;
+    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted; this broker cannot run
+    // one yet, so the write is refused (dependency_unavailable) and nothing is stored, never accepted unchecked
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding create: the release declares a validate callback this broker cannot run; settings refused"
+        );
+        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
+    }
     linted
         .validate_settings(BINDING_SCOPE, &candidate)
         .map_err(|errors| {

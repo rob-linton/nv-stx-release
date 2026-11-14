@@ -98,6 +98,31 @@ fn s27_settings_the_schema_refuses_are_refused() {
     assert_eq!(refused(Some(json!(["mode"]))), invalid);
 }
 
+/// DENY: a release that declares a `validate` callback for the binding scope gets no settings stored, valid ones
+/// included, until the broker can run the callback (SEAM-17 INV-MGT-39, CT-MGT-39's refusal half). ALLOW: the same
+/// write under the same schema without the callback is accepted.
+#[test]
+fn s27_a_declared_validate_callback_refuses_the_settings_write() {
+    let mut v: Value =
+        serde_json::from_slice(&descriptor_bytes(&scopes(), SCOPES_DIGEST, false)).unwrap();
+    v["callbacks"] = json!([{"name": "check_mode", "kind": "validate", "scope": "bucket_binding",
+        "input_schema_digest": format!("sha256:{}", "ab".repeat(32)),
+        "output_schema_digest": format!("sha256:{}", "cd".repeat(32)), "dependencies": []}]);
+    // the callbacks are not in the scopes digest (SEAM-17 R1): the same digest admits
+    let with_cb = StagedDescriptor::admit(&serde_json::to_vec(&v).unwrap()).unwrap();
+    let write = || Some(json!({"mode": "observe"}));
+    assert_eq!(
+        binding_settings(Some(&with_cb), write()),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    assert_eq!(
+        binding_settings(Some(&with_cb), None),
+        Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE)
+    );
+    let (_, stored) = binding_settings(Some(&staged()), write()).unwrap();
+    assert_eq!(stored.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+}
+
 /// DENY + ALLOW: with no descriptor (a configless release) or a configless one, a binding carries no settings and a
 /// request that sends some is refused.
 #[test]
