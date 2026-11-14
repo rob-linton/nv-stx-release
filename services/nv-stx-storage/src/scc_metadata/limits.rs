@@ -322,7 +322,8 @@ impl ProductHandler {
     /// of the tenant's namespaces' usage. The owner check runs first at the tenant's own scope (CP-019's
     /// `read_scope_limits`), so a tenant with no namespace is owner-only too; the namespaces are the verified catalog's
     /// (none without one: `ERR_DEPENDENCY_UNAVAILABLE`, never an empty sum), at most [`TENANT_USAGE_NAMESPACES_MAX`];
-    /// each is read in its own transaction ([`Self::namespace_usage`]) and summed by [`sum_tenant`].
+    /// each is read in its own transaction ([`Self::namespace_usage`]), so the tenant view is not one snapshot across
+    /// namespaces, and summed by [`sum_tenant`].
     pub(super) fn tenant_usage_get(
         &self,
         id: &[u8; 16],
@@ -647,12 +648,14 @@ pub(crate) struct TenantUsage {
     pub(crate) unreadable_namespaces: u64,
 }
 
-/// Sums the tenant's namespace reads (the SEAM-21 owner's ruling (B), condition 4): a namespace that could not be read
-/// is counted unreadable, never skipped as if empty, and makes the view partial. An owner-check refusal is never a
-/// partial answer: `AUZ_DENIED` from any namespace refuses the whole read.
+/// Sums the tenant's namespace reads (the SEAM-21 owner's ruling (B), condition 4, as nv-stx8 ruled it for #2348): a
+/// namespace whose records do not decode or are foreign-owned (`MD_VALUE_MALFORMED`, `MD_OWNERSHIP_MISMATCH`, a fault
+/// confined to its records) is counted unreadable, never skipped as if empty, and makes the view partial. Any other
+/// failure (`AUZ_DENIED`, a deadline, a dependency or store failure) refuses the whole read with that namespace's error:
+/// the tenant view is never a partial answer to a failed read (condition 3).
 ///
 /// # Errors
-/// `AUZ_DENIED` as above; `ERR_INTERNAL` for a sum that overflows.
+/// The first such namespace's error, as above; `ERR_INTERNAL` for a sum that overflows.
 pub(crate) fn sum_tenant(
     reads: impl IntoIterator<Item = Result<NamespaceUsage, ErrorCode>>,
 ) -> Result<TenantUsage, ErrorCode> {
@@ -678,9 +681,19 @@ pub(crate) fn sum_tenant(
                     .checked_add(u.uncounted_buckets)
                     .ok_or(err::ERR_INTERNAL)?;
             }
-            // SEAM-14 INV-AUZ-62: an owner refusal refuses everything; it is never folded into a partial sum
-            Err(code) if code == nv_stx_errors::auz::AUZ_DENIED => return Err(code),
-            Err(_) => t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1),
+            // SEAM-21 INV-ADM-43: (owner ruling (B), condition 2 as nv-stx8 ruled for #2348) only a fault confined to
+            // one namespace's records (a record that does not decode or is owned by another scope) makes it unreadable
+            // and the view partial
+            Err(code)
+                if code == nv_stx_errors::md::MD_VALUE_MALFORMED
+                    || code == nv_stx_errors::md::MD_OWNERSHIP_MISMATCH =>
+            {
+                tracing::warn!(code = %code, "SCC tenant usage: a namespace's records do not decode; counted unreadable");
+                t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1);
+            }
+            // SEAM-14 INV-AUZ-62 / SEAM-21 condition 3: an owner refusal, and a deadline, dependency or store failure,
+            // refuse the whole read with that namespace's error, never a partial answer
+            Err(code) => return Err(code),
         }
     }
     Ok(t)

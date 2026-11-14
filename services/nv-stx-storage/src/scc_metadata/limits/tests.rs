@@ -282,15 +282,16 @@ fn ns_usage(committed: u64, reserved: u64, buckets: u64, uncounted: u64) -> Name
     }
 }
 
-/// S4.19 slice (c), the SEAM-21 owner's ruling (B) condition 4: a tenant's usage sums its namespaces'. DENY-style: a
-/// namespace that could not be read is counted unreadable (never skipped as if empty) and an uncounted bucket stays
-/// uncounted, so the sum is partial; an owner refusal from any namespace refuses the whole read, never a partial sum.
-/// ALLOW: no namespace (an owner-checked empty tenant) and namespaces that are all whole sum exactly.
+/// S4.19 slice (c), the SEAM-21 owner's ruling (B) condition 4 as nv-stx8 ruled it for #2348: a tenant's usage sums its
+/// namespaces'. ALLOW (record fault): a namespace whose records do not decode is counted unreadable (never skipped as if
+/// empty) and an uncounted bucket stays uncounted, so the sum is partial. DENY (condition 3): a store, dependency or
+/// deadline failure on namespace 2 of 3, and an owner refusal, refuse the whole read with that error, never a partial
+/// sum. ALLOW: no namespace (an owner-checked empty tenant) and namespaces that are all whole sum exactly.
 #[test]
 fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
     let t = sum_tenant([
         Ok(ns_usage(100, 5, 2, 2)),
-        Err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+        Err(nv_stx_errors::md::MD_VALUE_MALFORMED),
         Ok(ns_usage(7, 0, 0, 0)),
     ])
     .unwrap();
@@ -310,6 +311,28 @@ fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
         ]),
         Err(nv_stx_errors::auz::AUZ_DENIED)
     );
+    for failure in [
+        nv_stx_errors::md::MD_QUORUM_UNAVAILABLE,
+        nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
+        nv_stx_errors::err::ERR_DEADLINE_EXCEEDED,
+        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND,
+    ] {
+        assert_eq!(
+            sum_tenant([
+                Ok(ns_usage(1, 0, 0, 0)),
+                Err(failure),
+                Ok(ns_usage(2, 0, 0, 0))
+            ]),
+            Err(failure),
+            "{failure:?}"
+        );
+    }
+    let owned = sum_tenant([
+        Ok(ns_usage(0, 0, 0, 0)),
+        Err(nv_stx_errors::md::MD_OWNERSHIP_MISMATCH),
+    ])
+    .unwrap();
+    assert_eq!(owned.unreadable_namespaces, 1);
     assert_eq!(
         sum_tenant([Ok(ns_usage(u64::MAX, 0, 0, 0)), Ok(ns_usage(1, 0, 0, 0))]),
         Err(nv_stx_errors::err::ERR_INTERNAL)
