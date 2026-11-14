@@ -1732,3 +1732,6 @@ fn the_channel_dials_only_a_credential_at_the_floors_key_epoch() {
     assert!(!credential_at_key_epoch(1, Some(2)), "rotated: down");
     assert!(!credential_at_key_epoch(2, None), "unreadable floors: down");
 }
+
+/// CT-NET-37: a wall clock behind the card's management credential is readiness `clock_untrusted`, both halves.
+mod clock;

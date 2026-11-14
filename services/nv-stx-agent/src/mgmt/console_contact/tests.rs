@@ -325,6 +325,79 @@ fn deny_a_wrong_anchor_spki_name_or_expired_leaf() {
     assert_eq!(d.requests().len(), 2);
 }
 
+/// CT-CON-42 (SEAM-23 INV-CON-42; SEAM-13 §3.15 check 2), the certificate half of bench run 3 of #2385 (agent clock
+/// 365 days behind: every handshake was `ID_CERT_CHAIN_INVALID`). DENY: a console leaf whose validity starts a year
+/// after the card's clock is `ID_TIME_UNTRUSTED` and one that ended before it `ID_CERT_EXPIRED`, never
+/// `ID_CERT_CHAIN_INVALID`. DENY 2: a wrong anchor stays `ID_CERT_CHAIN_INVALID`, on the not-yet-valid leaf too (the
+/// anchor is checked first). No request byte reaches any double. ALLOW: a leaf valid at the card's clock completes.
+#[test]
+fn ct_con_42_a_leaf_outside_its_validity_is_a_time_code_never_chain_invalid() {
+    let future = Double::start("ct-con-42-future", &["localhost"], now_s() + 365 * 86_400);
+    let r = rt().block_on(create(&future.url(), &future.pin(), &request(0), 1));
+    assert_eq!(r.err(), Some(id::ID_TIME_UNTRUSTED));
+    let old = Double::start("ct-con-42-old", &["localhost"], now_s() - 60 * 86_400);
+    let r = rt().block_on(create(&old.url(), &old.pin(), &request(0), 1));
+    assert_eq!(r.err(), Some(id::ID_CERT_EXPIRED));
+    let good = Double::localhost("ct-con-42-good");
+    for d in [&future, &good] {
+        let wrong_anchor = ConsolePin {
+            anchor_sha256: [0x11; 32],
+            ..d.pin()
+        };
+        let r = rt().block_on(create(&d.url(), &wrong_anchor, &request(0), 1));
+        assert_eq!(r.err(), Some(id::ID_CERT_CHAIN_INVALID));
+    }
+    for d in [&future, &old, &good] {
+        assert!(d.requests().is_empty());
+    }
+    assert!(
+        rt().block_on(create(&good.url(), &good.pin(), &request(0), 1))
+            .is_ok()
+    );
+    assert_eq!(good.requests().len(), 1);
+}
+
+/// CT-CON-42, the mapping itself (the channel's `Close::Tls` uses it too): every time-validity form rustls reports is a
+/// time code, every other certificate error `ID_CERT_CHAIN_INVALID`, and a non-certificate failure
+/// `ERR_DEPENDENCY_UNAVAILABLE`.
+#[test]
+fn ct_con_42_handshake_refusal_maps_time_errors_to_time_codes() {
+    let t = rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(10));
+    let io = |e: TlsError| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+    for (e, want) in [
+        (CertificateError::NotValidYet, id::ID_TIME_UNTRUSTED),
+        (
+            CertificateError::NotValidYetContext {
+                time: t,
+                not_before: t,
+            },
+            id::ID_TIME_UNTRUSTED,
+        ),
+        (CertificateError::Expired, id::ID_CERT_EXPIRED),
+        (
+            CertificateError::ExpiredContext {
+                time: t,
+                not_after: t,
+            },
+            id::ID_CERT_EXPIRED,
+        ),
+        (CertificateError::UnknownIssuer, id::ID_CERT_CHAIN_INVALID),
+        (CertificateError::BadSignature, id::ID_CERT_CHAIN_INVALID),
+        (CertificateError::NotValidForName, con::CON_WRONG_CONSOLE),
+    ] {
+        let label = format!("{e:?}");
+        assert_eq!(
+            handshake_refusal(&io(TlsError::InvalidCertificate(e))),
+            want,
+            "{label}"
+        );
+    }
+    assert_eq!(
+        handshake_refusal(&io(TlsError::HandshakeNotComplete)),
+        err::ERR_DEPENDENCY_UNAVAILABLE
+    );
+}
+
 /// ALLOW: the create body carries the §3.4.2 fields; the double's 201 is checked and returned.
 #[test]
 fn allow_create_sends_the_section_3_4_2_body() {

@@ -17,7 +17,7 @@
 //!   straight into a [`DeviceCode`] (zeroized, `Debug` redacted).
 //!
 //! Refusals (owner ruling G3): a TLS anchor, SPKI or chain failure is `ID_CERT_CHAIN_INVALID`, an expired leaf
-//! `ID_CERT_EXPIRED`, a SAN or 201 identity mismatch `CON_WRONG_CONSOLE`, a 201 whose `binding_generation` is not the
+//! `ID_CERT_EXPIRED`, a leaf not yet valid at the card's clock `ID_TIME_UNTRUSTED` (CT-CON-42), a SAN or 201 identity mismatch `CON_WRONG_CONSOLE`, a 201 whose `binding_generation` is not the
 //! card's g `CON_OWNER_CONFLICT`, a `verification_uri` off `console_url`'s https origin `CON_WRONG_CONSOLE`. A console
 //! problem passes through only for the [`PASSTHROUGH`] codes; anything else is `ERR_DEPENDENCY_UNAVAILABLE`.
 
@@ -369,11 +369,19 @@ pub(crate) fn host_header(o: &Origin) -> String {
     }
 }
 
-/// The G3 code of a refused handshake.
+/// The G3 code of a refused handshake. A time-validity failure is never `ID_CERT_CHAIN_INVALID` (SEAM-13 §3.15 check 2,
+/// CT-CON-42; bench evidence #2385 run 3): a leaf not yet valid at the card's clock is `ID_TIME_UNTRUSTED` (the card's
+/// clock is behind its issuer's, SEAM-12 INV-NET-32), an expired one `ID_CERT_EXPIRED`.
 pub(crate) fn handshake_refusal(e: &std::io::Error) -> ErrorCode {
     let code = match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
         // SEAM-13 INV-ID-15: the console pin is checked before any pairing byte is sent
-        Some(TlsError::InvalidCertificate(CertificateError::Expired)) => id::ID_CERT_EXPIRED,
+        Some(TlsError::InvalidCertificate(
+            CertificateError::Expired | CertificateError::ExpiredContext { .. },
+        )) => id::ID_CERT_EXPIRED,
+        // SEAM-12 INV-NET-32: validity against a clock behind the issuer's is an untrusted time, not a bad chain
+        Some(TlsError::InvalidCertificate(
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
+        )) => id::ID_TIME_UNTRUSTED,
         Some(TlsError::InvalidCertificate(CertificateError::NotValidForName)) => {
             con::CON_WRONG_CONSOLE
         }

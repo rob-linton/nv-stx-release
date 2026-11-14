@@ -692,6 +692,52 @@ impl ConsoleHost {
         self.wall_origin_ms.saturating_add(elapsed)
     }
 
+    /// Whether the card's wall clock ([`Self::now_unix_ms`]) is behind the notBefore of the management credential the
+    /// console issued to the owning binding (`Active` or `Transferring`, `0x8021` key 9) by more than SEAM-13 §3.25's
+    /// `identity.max_clock_skew_s` default (§3.15 check 2, "validity ± skew"): the console issued it at a time this
+    /// card has not reached yet, so this clock is not trusted (SEAM-12 INV-NET-32, CT-NET-37; bench evidence #2385 run
+    /// 3). No owning binding, or a journal or chain that cannot be read, is no evidence either way: `false`. An expired
+    /// credential is not this signal (SEAM-13 `ID_CERT_EXPIRED`; it renews or needs local re-authorization).
+    pub(crate) fn clock_untrusted(&self) -> bool {
+        let chain: Option<Vec<rustls::pki_types::CertificateDer<'static>>> = {
+            let Ok(journal) = self.journal.lock() else {
+                return false;
+            };
+            let Ok(f) = fold(journal.frames()) else {
+                return false;
+            };
+            f.bindings
+                .iter()
+                .find(|b| matches!(b.state, BindingState::Active | BindingState::Transferring))
+                .and_then(|b| b.established.as_ref())
+                .map(|e| {
+                    e.credential_chain
+                        .iter()
+                        .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+                        .collect()
+                })
+        };
+        let Some((not_before_s, _)) = chain
+            .as_deref()
+            .and_then(nv_stx_identity::cert::mgmt_credential_validity)
+        else {
+            return false;
+        };
+        let now_s = self.now_unix_ms() / 1000;
+        let skew_s = nv_stx_config::bootstrap::identity::DEFAULT_MAX_CLOCK_SKEW_S;
+        // SEAM-12 INV-NET-32: TLS validity is never evaluated against a clock behind the issuer's
+        let behind = now_s.saturating_add(skew_s) < not_before_s;
+        if behind {
+            tracing::warn!(
+                now_unix_s = now_s,
+                credential_not_before_unix_s = not_before_s,
+                max_clock_skew_s = skew_s,
+                "readiness: the wall clock is behind the management credential's notBefore; clock_untrusted"
+            );
+        }
+        behind
+    }
+
     /// The poller's timing.
     pub(crate) fn timing(&self) -> PollTiming {
         self.timing
