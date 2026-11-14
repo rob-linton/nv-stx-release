@@ -1179,8 +1179,8 @@ pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.small_record_lanes";
 /// large-record lane per pool serialised a 12xlarge host's drive writers).
 pub(crate) const LARGE_RECORD_LANES_KEY: &str = "metadata.large_record_lanes";
 
-/// [`LARGE_RECORD_LANES_KEY`] when absent: the fastest measured count (q121). d2-p6ab A/B: N = 4 gave 1.53x N = 1 and
-/// 2.0x MinIO at c64.
+/// [`LARGE_RECORD_LANES_KEY`] when absent: the fastest measured count (q121), an interim default. d2-p6ab A/B (arm64,
+/// single copy): N = 4 gave 1.53x N = 1 at c64; a durability-matched A/B of N on x86 and arm64 is owed.
 pub(crate) const DEFAULT_LARGE_RECORD_LANES: u8 = 4;
 
 /// The bound of [`LARGE_RECORD_LANES_KEY`]: CP-014's; a build without CP-014 checks the same bound (the key is inert).
