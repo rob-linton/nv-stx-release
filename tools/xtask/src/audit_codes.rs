@@ -1,0 +1,287 @@
+//! SEAM-17 §3.2 "MGT operation codes" (0.16), checked: one `audit_code` names one operation, wherever it is assigned.
+//!
+//! A code reaches an audit record from two places: a row of `schemas/openapi/route-registry.v1.json` (`audit_code`),
+//! and an action constant in a service (`ACTION_<OP>` or `AUDIT_<OP>_ACTION`, u16 or u32) (console routes, non-route agent actions). Two pending PRs once took
+//! code 91 for different operations, one as a registry row and one as console constants; neither side's checks could
+//! see the other. [`CODES`] is the one list of assigned codes: each appears once, with its operation's name. A new code
+//! is a row here, so two PRs that take the same code for different operations conflict here, and this crate's test
+//! refuses the train's union (`cargo test -p xtask`). Audit KINDS are already unique: the `audit-kinds` generator refuses
+//! a duplicate code or name (`audit_kinds.rs`).
+//!
+//! The rules ([`problems`]):
+//! - every code and every operation name in [`CODES`] appears once;
+//! - every registry row's `audit_code` is in [`CODES`] under that row's operation, except the rows of an intended
+//!   family ([`ROUTE_FAMILIES`]): several routes of one audited operation sharing its code;
+//! - every action constant under `services/*/src` and `crates/*/src` is a code in [`CODES`].
+
+use anyhow::{Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Every assigned code and its operation (SEAM-17 §3.2 0.16 table, the registry and the services' constants as of
+/// 14 November 2026). Append-only: a retired code keeps its row. 91-94 are reserved by the owner's ruling of
+/// 13 November 2026 for PRs not yet on main.
+pub const CODES: &[(u32, &str)] = &[
+    (1, "unrouted"),
+    (2, "local.node.claim"),
+    (3, "local.node.claim_info"),
+    (4, "package.upload"),
+    (5, "local.development.enable"),
+    (6, "local.development.disable"),
+    (7, "retired"),
+    (8, "auth.sessions.create"),
+    (9, "auth.sessions.delete_current"),
+    (10, "system.console_bindings.create"),
+    (11, "system.trust.update"),
+    (12, "local.trust.reprovision"),
+    (13, "system.console_bindings.revoke"),
+    (14, "system.console_bindings.delete"),
+    (15, "console.enrollment_grants.create"),
+    (16, "console.enrollment_grants.revoke"),
+    (17, "console.enrollment_grants.redeem"),
+    (18, "system.console_bindings.update_delegation"),
+    (19, "auth.sessions.expire"),
+    (20, "me.login_credentials.change"),
+    (21, "system.registered_devices.desired_state.update"),
+    (22, "core.enable"),
+    (23, "dev.sessions.start"),
+    (24, "dev.sessions.invalidate"),
+    (25, "console.administrators.role_change"),
+    (28, "console.trust.update"),
+    (29, "console.device_groups.change"),
+    (34, "console.package_sources.change"),
+    (36, "console.package_cache.evict"),
+    (37, "console.package.import"),
+    (38, "local.recovery.policy.update"),
+    (39, "system.accounts.create"),
+    (40, "system.accounts.disable"),
+    (55, "recovery.sessions.create"),
+    (56, "system.device_authorizations.create"),
+    (57, "system.device_authorizations.approve"),
+    (58, "system.device_authorizations.deny"),
+    (59, "system.device_authorizations.redeem"),
+    (60, "system.registered_devices.update"),
+    (61, "system.deployment_jobs.create"),
+    (62, "dev.sessions.create"),
+    (63, "dev.sessions.stop"),
+    (64, "dev.sessions.os_actions.create"),
+    (65, "dev.sessions.builds.create"),
+    (66, "dev.sessions.builds.cancel"),
+    (67, "dev.sessions.artifacts.create"),
+    (68, "dev.sessions.bundles.create"),
+    (69, "dev.sessions.core_bootstraps.create"),
+    (70, "console.store.recover"),
+    (71, "dev.sessions.runs.create"),
+    (72, "dev.sessions.runs.cancel"),
+    (73, "system.plugin_installations.create"),
+    (74, "system.plugin_installations.update"),
+    (75, "system.plugin_packages.staged.delete"),
+    (76, "system.plugin_installations.delete"),
+    (77, "system.plugin_installations.revoke"),
+    (78, "system.upgrades.start"),
+    (79, "local.core.update"),
+    (81, "system.observability.config.update"),
+    (82, "system.upgrades.create"),
+    (83, "recovery.resume"),
+    (84, "recovery.providers.create"),
+    (85, "system.service_upgrades.create"),
+    (86, "system.service_upgrades.start"),
+    (87, "recovery.bundles.create"),
+    (88, "recovery.journal.rebuild"),
+    (89, "dev.sessions.reset"),
+    (90, "dev.sessions.reseed"),
+    (91, "dev.sessions.faults.create"),
+    (92, "dev.sessions.faults.remove"),
+    (93, "namespaces.security_profile.update"),
+    (94, "dev.faults.disarm_all_at_start"),
+];
+
+/// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
+/// - 4 `package.upload`: the upload session's four routes are one audited action (SEAM-17 §3.2 table row 4).
+/// - 8 `auth.sessions.create`: completing a login challenge creates the session, the same audited action.
+pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
+    (
+        4,
+        &[
+            "system.plugin_packages.uploads.create",
+            "system.plugin_packages.uploads.chunks.update",
+            "system.plugin_packages.uploads.complete",
+            "system.plugin_packages.uploads.delete",
+        ],
+    ),
+    (8, &["auth.sessions.create", "auth.challenges.complete"]),
+];
+
+/// Every rule `codes`, `families`, the registry's `(audit_code, operation)` rows and the constants'
+/// `(code, "<name> in <file>")` break.
+pub fn problems(
+    codes: &[(u32, &str)],
+    families: &[(u32, &[&str])],
+    rows: &[(u32, String)],
+    consts: &[(u32, String)],
+) -> Vec<String> {
+    let mut e = vec![];
+    let mut by_code = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for &(c, n) in codes {
+        if by_code.insert(c, n).is_some() {
+            e.push(format!("audit_code {c} is assigned twice"));
+        }
+        if !names.insert(n) {
+            e.push(format!("operation `{n}` has two audit_codes"));
+        }
+    }
+    for (c, op) in rows {
+        let family = families
+            .iter()
+            .find(|(fc, _)| fc == c)
+            .is_some_and(|(_, ops)| ops.contains(&op.as_str()));
+        match by_code.get(c) {
+            None => e.push(format!(
+                "registry row `{op}`: audit_code {c} is not in audit_codes::CODES"
+            )),
+            Some(n) if *n != op && !family => e.push(format!(
+                "registry row `{op}`: audit_code {c} is `{n}`'s (a shared code needs a ROUTE_FAMILIES entry)"
+            )),
+            Some(_) => {}
+        }
+    }
+    for (c, what) in consts {
+        if !by_code.contains_key(c) {
+            e.push(format!(
+                "{what}: audit_code {c} is not in audit_codes::CODES"
+            ));
+        }
+    }
+    e
+}
+
+/// The registry's `(audit_code, operation)` rows under `root`.
+pub fn registry_rows(root: &Path) -> Result<Vec<(u32, String)>> {
+    let p = root.join("schemas/openapi/route-registry.v1.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+    let Some(routes) = v["routes"].as_array() else {
+        bail!("{}: no `routes` array", p.display());
+    };
+    Ok(routes
+        .iter()
+        .filter_map(|r| {
+            let c = r["audit_code"].as_u64()?;
+            Some((u32::try_from(c).ok()?, r["operation"].as_str()?.to_owned()))
+        })
+        .collect())
+}
+
+/// Every action constant (`ACTION_<OP>` or `AUDIT_<OP>_ACTION`, u16 or u32) under `services/*/src` and `crates/*/src` of `root`.
+pub fn action_consts(root: &Path) -> Result<Vec<(u32, String)>> {
+    // Both naming styles on main: `ACTION_<OP>` (agent, console) and `AUDIT_<OP>_ACTION` (console), u16 or u32.
+    let re = regex::Regex::new(
+        r"const ((?:AUDIT_[A-Z0-9_]+_)?ACTION(?:_[A-Z0-9_]+)?): *u(?:16|32) *= *(\d+)",
+    )?;
+    let mut out = vec![];
+    let mut stack: Vec<_> = ["services", "crates"]
+        .iter()
+        .filter_map(|d| std::fs::read_dir(root.join(d)).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("src"))
+        .collect();
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let t = std::fs::read_to_string(&p)?;
+                for m in re.captures_iter(&t) {
+                    let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+                    out.push((m[2].parse()?, format!("{} in {rel}", &m[1])));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// ALLOW: the shipped registry and every service constant agree with [`CODES`]; the two intended families pass.
+    #[test]
+    fn the_shipped_codes_are_unique_and_registered() -> Result<()> {
+        let r = root();
+        let rows = registry_rows(&r)?;
+        let consts = action_consts(&r)?;
+        assert!(
+            rows.len() > 20 && consts.len() > 50,
+            "{} rows, {} consts",
+            rows.len(),
+            consts.len()
+        );
+        let e = problems(CODES, ROUTE_FAMILIES, &rows, &consts);
+        assert!(e.is_empty(), "{e:#?}");
+        Ok(())
+    }
+
+    /// DENY: the collision this check exists for (one code, two operations, one side a registry row and the other a
+    /// constant), a code assigned twice in the table, an operation with two codes, a registry code or a constant not in
+    /// the table, and a shared code outside its family are each refused.
+    #[test]
+    fn a_code_with_two_operations_or_an_unlisted_code_is_refused() {
+        let codes: &[(u32, &str)] = &[(4, "package.upload"), (91, "dev.sessions.faults.create")];
+        let fam: &[(u32, &[&str])] = &[(4, &["a.create", "a.delete"])];
+        let ok = problems(
+            codes,
+            fam,
+            &[(4, "a.create".into()), (4, "a.delete".into())],
+            &[(91, "ACTION_DEV_FAULTS_CREATE in x.rs".into())],
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        type Case<'a> = (
+            &'a [(u32, &'a str)],
+            Vec<(u32, String)>,
+            Vec<(u32, String)>,
+            &'a str,
+        );
+        let cases: Vec<Case<'_>> = vec![
+            (
+                codes,
+                vec![(91, "namespaces.security_profile.update".into())],
+                vec![],
+                "is `dev.sessions.faults.create`'s",
+            ),
+            (&[(91, "x"), (91, "y")], vec![], vec![], "assigned twice"),
+            (&[(91, "x"), (92, "x")], vec![], vec![], "two audit_codes"),
+            (
+                codes,
+                vec![(93, "y.update".into())],
+                vec![],
+                "not in audit_codes::CODES",
+            ),
+            (
+                codes,
+                vec![],
+                vec![(94, "ACTION_Z in y.rs".into())],
+                "not in audit_codes::CODES",
+            ),
+            (
+                codes,
+                vec![(4, "a.update".into())],
+                vec![],
+                "ROUTE_FAMILIES",
+            ),
+        ];
+        for (i, (c, rows, consts, want)) in cases.into_iter().enumerate() {
+            let e = problems(c, fam, &rows, &consts);
+            assert!(e.iter().any(|s| s.contains(want)), "case {i}: {e:?}");
+        }
+    }
+}

@@ -10,16 +10,25 @@
 //! cargo run -p nv-stx-identity --features bed-files --example bed-admission-fixtures -- \
 //!   --trust-domain dev-bed --cluster-id <32 hex> --member-key <path, PKCS#8 DER, created 0600 if absent> \
 //!   --signers-out <path> --decision lb:<lb cert, PEM or DER>:<out> --decision storage:<cert>:<out> \
-//!   [--node lb=<nd_...>] [--node storage=<nd_...>] \
-//!   --now-ms "$(date +%s%3N)" [--audience peers]... [--ttl-s 86400]
+//!   [--node lb=<nd_...>] [--node storage=<nd_...>] [--instance storage:<32 hex>] \
+//!   --now-ms "$(date +%s%3N)" [--audience peers]... [--audience-for storage=kms]... [--ttl-s 86400]
 //! ```
 //!
 //! The issue time is an argument: the tool reads no clock (SEAM-06), and the bed passes its own.
+//!
+//! `--audience` lists every decision's audiences (`peers` when none is given). `--audience-for <role>=<a>` adds `a` to
+//! that role's decisions only, so a bed that runs the colocated KMS gives storage's decision `kms` beside `peers`
+//! (WP-M0-20 task 4c) while the lb's keeps `peers` alone.
 //!
 //! `--node` sets a decision's `node_id` to the bed's seeded node. Storage takes the lb peer's node, and its own, from the
 //! verified decision and matches it against the bed's `assignments[]` and `holders[]`, so a random node there is
 //! refused as not assigned. A role with no `--node` gets a random node; a value that is not a SEAM-02 `NodeId` is a
 //! usage error.
+//!
+//! `--instance <role>:<32 hex>` (S5.6-3a slice 1c) sets that role's decision key 39 `instance_id`, the SEAM-11
+//! `InstanceId` the bed configured for it, as a real verifier would from the Instance record: the lb refuses a
+//! `tcp://` storage peer whose decision lacks it or whose HELLO_ACK asserts another instance. A role without one gets
+//! no key 39; a value that is not 32 hex digits, or is all zero, is a usage error.
 //!
 //! Output files are created 0600 and never overwrite an existing path. Exit 0 on success, 2 on a usage error, 1 on any
 //! other failure (the message names the file, never key bytes).
@@ -57,9 +66,26 @@ struct Args {
     /// The bed seeds its assignments and holders by node, and storage takes the lb peer's node (and its own) from the
     /// verified decision, so a bed passes the seeded nodes here.
     nodes: Vec<(u64, [u8; 16])>,
+    /// `--instance <role>:<32 hex>` (slice 1c): that role's decision key 39. A role without one carries no key 39.
+    instances: Vec<(u64, [u8; 16])>,
     audience: Vec<String>,
+    /// `--audience-for <role>=<a>`: audiences added to that role's decisions only.
+    role_audience: Vec<(u64, String)>,
     ttl_s: u64,
     now_ms: u64,
+}
+
+impl Args {
+    /// The audiences of `role`'s decisions: every `--audience`, then that role's `--audience-for`, each once.
+    fn audience_of(&self, role: u64) -> Vec<String> {
+        let mut out = self.audience.clone();
+        for (r, a) in &self.role_audience {
+            if *r == role && !out.contains(a) {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -67,7 +93,7 @@ fn usage(msg: &str) -> ExitCode {
     eprintln!(
         "usage: --trust-domain dev-<id> --cluster-id <32 hex> --member-key <path> --signers-out <path> \
          --decision <lb|storage>:<cert>:<out> [--decision ...] [--node <lb|storage>=<nd_...>]... \
-         --now-ms <unix ms> [--audience <a>]... [--ttl-s <n>]"
+         [--instance <lb|storage>:<32 hex>]... --now-ms <unix ms> [--audience <a>]... [--audience-for <lb|storage>=<a>]... [--ttl-s <n>]"
     );
     ExitCode::from(2)
 }
@@ -101,12 +127,28 @@ fn node_arg(v: &str) -> Result<(u64, [u8; 16]), String> {
     Ok((role, *id.as_bytes()))
 }
 
+/// `--instance <lb|storage>:<32 hex>`: the role and its 16-byte `InstanceId`. A value that does not parse, or is all
+/// zero (never an `InstanceId`, SEAM-02 INV-DM-24), is refused, so a typo never yields a decision without the binding.
+fn instance_arg(v: &str) -> Result<(u64, [u8; 16]), String> {
+    let (role, id) = v
+        .split_once(':')
+        .ok_or("--instance: <lb|storage>:<32 hex>")?;
+    let role = role_code(role).ok_or("--instance: role must be lb or storage")?;
+    let id = hex16(id).ok_or(format!("--instance {v}: 32 hex digits"))?;
+    if id == [0u8; 16] {
+        return Err(format!("--instance {v}: all zero"));
+    }
+    Ok((role, id))
+}
+
 fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut it = args.into_iter();
     let (mut td, mut cluster, mut key, mut signers) = (None, None, None, None);
     let mut decisions = Vec::new();
     let mut nodes: Vec<(u64, [u8; 16])> = Vec::new();
+    let mut instances: Vec<(u64, [u8; 16])> = Vec::new();
     let mut audience = Vec::new();
+    let mut role_audience = Vec::new();
     let mut ttl_s = 86_400;
     let mut now_ms = None;
     while let Some(flag) = it.next() {
@@ -117,6 +159,17 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--member-key" => key = Some(val()?),
             "--signers-out" => signers = Some(val()?),
             "--audience" => audience.push(val()?),
+            "--audience-for" => {
+                let v = val()?;
+                let (role, a) = v
+                    .split_once('=')
+                    .ok_or("--audience-for: <lb|storage>=<audience>")?;
+                let role = role_code(role).ok_or("--audience-for: role must be lb or storage")?;
+                if a.is_empty() {
+                    return Err("--audience-for: an empty audience".into());
+                }
+                role_audience.push((role, a.to_owned()));
+            }
             "--ttl-s" => ttl_s = val()?.parse().map_err(|_| "--ttl-s: an integer")?,
             "--now-ms" => now_ms = Some(val()?.parse().map_err(|_| "--now-ms: an integer")?),
             "--decision" => {
@@ -138,6 +191,13 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 }
                 nodes.push((role, id));
             }
+            "--instance" => {
+                let (role, id) = instance_arg(&val()?)?;
+                if instances.iter().any(|(r, _)| *r == role) {
+                    return Err("--instance: one per role".into());
+                }
+                instances.push((role, id));
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -154,6 +214,13 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         let role = if *r == 2 { "lb" } else { "storage" };
         return Err(format!("--node {role}=...: no --decision {role}:..."));
     }
+    if let Some((r, _)) = instances
+        .iter()
+        .find(|(r, _)| !decisions.iter().any(|(d, _, _)| d == r))
+    {
+        let role = if *r == 2 { "lb" } else { "storage" };
+        return Err(format!("--instance {role}:...: no --decision {role}:..."));
+    }
     Ok(Args {
         trust_domain: td.ok_or("--trust-domain is required")?,
         cluster_id: cluster.ok_or("--cluster-id is required")?,
@@ -161,7 +228,9 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         signers_out: signers.ok_or("--signers-out is required")?,
         decisions,
         nodes,
+        instances,
         audience,
+        role_audience,
         ttl_s,
         now_ms: now_ms.ok_or("--now-ms is required (the tool reads no clock)")?,
     })
@@ -214,6 +283,16 @@ fn leaf_der(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// The decision's `admission_id`: the one the leaf's admission URI (SEAM-13 §3.12 SAN URI 2) names, so an mTLS peer's
+/// leaf names the admission of its own decision (S5.6-3a, the loopback-TCP bed); a leaf with none gets a random one, as
+/// before.
+fn leaf_admission(der: &[u8], rng: &SystemRandom) -> Result<[u8; 16], String> {
+    match nv_stx_identity::names::admission_uri_of(der) {
+        Ok(id) => Ok(*id.as_bytes()),
+        Err(_) => random16(rng),
+    }
+}
+
 fn run(a: &Args) -> Result<(), String> {
     let rng = SystemRandom::new();
     let key = member_key(&a.member_key, &rng)?;
@@ -230,11 +309,11 @@ fn run(a: &Args) -> Result<(), String> {
     let keys = signers.member_keys();
     let mut outputs = Vec::new();
     for (role, cert, out) in &a.decisions {
-        let spki =
-            leaf_spki_sha256(&leaf_der(cert)?).ok_or(format!("{cert}: not a certificate"))?;
+        let der = leaf_der(cert)?;
+        let spki = leaf_spki_sha256(&der).ok_or(format!("{cert}: not a certificate"))?;
         let d = AdmissionDecision {
             common: DecisionCommon {
-                admission_id: random16(&rng)?,
+                admission_id: leaf_admission(&der, &rng)?,
                 generation: 1,
                 trust_domain: a.trust_domain.clone(),
                 cluster_id: a.cluster_id,
@@ -253,7 +332,7 @@ fn run(a: &Args) -> Result<(), String> {
                 verifier: (member_id, "bed-fixture".to_owned()),
                 issued_at_ms: now,
                 not_after_ms: now.saturating_add(a.ttl_s.saturating_mul(1000)),
-                audience: a.audience.clone(),
+                audience: a.audience_of(*role),
                 mode: DecisionMode::Development,
                 extensions: Vec::new(),
                 separation: Separation::Host,
@@ -273,6 +352,7 @@ fn run(a: &Args) -> Result<(), String> {
                 },
                 config_generation: 1,
                 development_epoch: 1,
+                instance_id: a.instances.iter().find(|(r, _)| r == role).map(|(_, i)| *i),
             }),
         };
         let cose = sign_decision(&d, |tbs| {
@@ -281,7 +361,7 @@ fn run(a: &Args) -> Result<(), String> {
         .map_err(|e| format!("{out}: {e}"))?;
         // the same check the lb runs at load (§3.15a), for every listed audience
         let never = |_: &[u8; 16], _: u64| false;
-        for aud in &a.audience {
+        for aud in &a.audience_of(*role) {
             let ctx = VerifyContext {
                 trust_domain: signers.trust_domain(),
                 cluster_id: *signers.cluster_id(),
@@ -356,7 +436,9 @@ mod tests {
             signers_out: dir.join("signers.cbor").display().to_string(),
             decisions,
             nodes: Vec::new(),
+            instances: Vec::new(),
             audience: vec!["peers".to_owned()],
+            role_audience: Vec::new(),
             ttl_s: 3600,
             now_ms: NOW,
         }
@@ -436,6 +518,117 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// S5.6-3a slice 1b: a leaf that names an admission (SAN URI 2) gets a decision with exactly that `admission_id`,
+    /// so the mTLS check "the leaf names its decision's admission" holds; a leaf with none still gets a random one.
+    #[test]
+    fn a_leaf_admission_uri_is_the_decision_admission() {
+        let dir = scratch("adm");
+        let adm = nv_stx_types::id::AdmissionId::from_bytes([0x3A; 16]).unwrap();
+        let cluster = nv_stx_types::id::ClusterId::from_bytes([0x17; 16]).unwrap();
+        let k = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["st.invalid".to_owned()]).unwrap();
+        let uri = format!(
+            "nvstx://dev-bed/{}/admission/{}",
+            cluster.to_text(),
+            adm.to_text()
+        );
+        p.subject_alt_names
+            .push(rcgen::SanType::URI(uri.as_str().try_into().unwrap()));
+        let c = p.self_signed(&k).unwrap();
+        let st = dir.join("st.der");
+        fs::write(&st, c.der().as_ref()).unwrap();
+        let st_spki = leaf_spki_sha256(c.der().as_ref()).unwrap();
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let st_out = dir.join("st.cose").display().to_string();
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let a = args(
+            &dir,
+            "dev-bed",
+            vec![
+                (3, st.display().to_string(), st_out.clone()),
+                (2, lb, lb_out.clone()),
+            ],
+        );
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let adm_of = |out: &str, spki: [u8; 32]| {
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&fs::read(out).unwrap(), &ctx)
+                .unwrap()
+                .decision
+                .common
+                .admission_id
+        };
+        assert_eq!(adm_of(&st_out, st_spki), *adm.as_bytes());
+        assert_ne!(adm_of(&lb_out, lb_spki), *adm.as_bytes());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--audience-for storage=kms` (WP-M0-20 task 4c): storage's decision verifies for `peers` and `kms`; the lb's in
+    /// the same run keeps `peers` alone and is refused for `kms`. DENY: a malformed flag is a usage error.
+    #[test]
+    fn audience_for_adds_an_audience_to_one_role() {
+        let dir = scratch("aud");
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let (st, st_spki) = cert(&dir, "storage");
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let st_out = dir.join("storage.cose").display().to_string();
+        let mut a = args(
+            &dir,
+            "dev-bed",
+            vec![(2, lb, lb_out.clone()), (3, st, st_out.clone())],
+        );
+        let parsed = parse_from(argv(&["--audience-for", "storage=kms"])).unwrap();
+        assert_eq!(parsed.role_audience, vec![(3, "kms".to_owned())]);
+        a.role_audience = parsed.role_audience;
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let verifies = |out: &str, spki: [u8; 32], audience: &str| {
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience,
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&fs::read(out).unwrap(), &ctx).is_ok()
+        };
+        assert!(verifies(&st_out, st_spki, "peers"));
+        assert!(verifies(&st_out, st_spki, "kms"));
+        assert!(verifies(&lb_out, lb_spki, "peers"));
+        assert!(
+            !verifies(&lb_out, lb_spki, "kms"),
+            "the lb's decision is unchanged"
+        );
+        for extra in [
+            vec!["--audience-for", "storage"],
+            vec!["--audience-for", "agent=kms"],
+            vec!["--audience-for", "storage="],
+            vec!["--audience-for"],
+        ] {
+            assert!(parse_from(argv(&extra)).is_err(), "{extra:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// DENY: a `--node` that does not parse as a `NodeId`, names an unknown role, repeats a role or names a role with
     /// no `--decision` is a usage error, never a silent random node.
     #[test]
@@ -456,6 +649,74 @@ mod tests {
             vec!["--node", &good, "--node", &good],
             vec!["--node", &storage],
             vec!["--node"],
+        ] {
+            assert!(parse_from(argv(&extra)).is_err(), "{extra:?}");
+        }
+    }
+
+    /// S5.6-3a slice 1c: `--instance storage:<hex>` gives storage's decision exactly that key 39 and the lb's none.
+    /// DENY: a value of 31 or 34 hex digits, all zero, an unknown role, a repeated role or a role with no `--decision`
+    /// is a usage error.
+    #[test]
+    fn instance_flag_sets_key_39_and_refuses_bad_values() {
+        let dir = scratch("inst");
+        let (lb, lb_spki) = cert(&dir, "lb");
+        let (st, st_spki) = cert(&dir, "storage");
+        let lb_out = dir.join("lb.cose").display().to_string();
+        let st_out = dir.join("storage.cose").display().to_string();
+        let mut a = args(
+            &dir,
+            "dev-bed",
+            vec![(2, lb, lb_out.clone()), (3, st, st_out.clone())],
+        );
+        let inst = instance_arg(&format!("storage:{}", "1d".repeat(16))).unwrap();
+        assert_eq!(inst, (3, [0x1D; 16]));
+        a.instances.push(inst);
+        run(&a).unwrap();
+        let signers = decode_admission_signers(&fs::read(&a.signers_out).unwrap()).unwrap();
+        let keys = signers.member_keys();
+        let never = |_: &[u8; 16], _: u64| false;
+        let instance_of = |out: &str, spki: [u8; 32]| {
+            let ctx = VerifyContext {
+                trust_domain: signers.trust_domain(),
+                cluster_id: *signers.cluster_id(),
+                audience: "peers",
+                expected_kind: DecisionKind::Service,
+                now_ms: NOW + 1,
+                member_keys: &keys,
+                require_production: false,
+                is_revoked: &never,
+                presented_spki_sha256: Some(spki),
+            };
+            verify_decision(&fs::read(out).unwrap(), &ctx)
+                .unwrap()
+                .decision
+                .service
+                .unwrap()
+                .instance_id
+        };
+        assert_eq!(instance_of(&st_out, st_spki), Some([0x1D; 16]));
+        assert_eq!(instance_of(&lb_out, lb_spki), None);
+        let _ = fs::remove_dir_all(&dir);
+
+        let good = format!("lb:{}", "1d".repeat(16));
+        assert_eq!(
+            parse_from(argv(&["--instance", &good])).unwrap().instances,
+            vec![(2, [0x1D; 16])]
+        );
+        let short = format!("lb:{}", &"1d".repeat(16)[..31]);
+        let long = format!("lb:{}00", "1d".repeat(16));
+        let zero = format!("lb:{}", "0".repeat(32));
+        let bad_role = format!("agent:{}", "1d".repeat(16));
+        let storage = format!("storage:{}", "1d".repeat(16));
+        for extra in [
+            vec!["--instance", &short],
+            vec!["--instance", &long],
+            vec!["--instance", &zero],
+            vec!["--instance", &bad_role],
+            vec!["--instance", &good, "--instance", &good],
+            vec!["--instance", &storage],
+            vec!["--instance", "lb"],
         ] {
             assert!(parse_from(argv(&extra)).is_err(), "{extra:?}");
         }

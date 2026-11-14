@@ -52,14 +52,22 @@ pub(crate) enum StartError {
     Internal(String),
     /// A condition a restart can clear (the kernel clock not yet synchronised at a product start): exit 75.
     Temporary(String),
+    /// WP-D3-17 L2: a non-`dev-*` domain and no agent-served decision (the provisioned file is never a production
+    /// source): exit 75, the readiness reason [`ADMISSION_MISSING_REASON`] in `STATUS=`; a restart may find the agent.
+    AdmissionMissing(String),
 }
+
+/// WP-D3-17 L2: the readiness reason a start refused for want of an agent-served decision names.
+pub(crate) const ADMISSION_MISSING_REASON: &str = "service_admission_storage_missing";
 
 impl StartError {
     pub(crate) fn exit_code(&self) -> u8 {
         match self {
             StartError::Config(_) => 78,
             StartError::Internal(_) => 70,
-            StartError::Temporary(_) => nv_stx_runtime::exit::TEMPORARY,
+            StartError::Temporary(_) | StartError::AdmissionMissing(_) => {
+                nv_stx_runtime::exit::TEMPORARY
+            }
         }
     }
 }
@@ -67,9 +75,10 @@ impl StartError {
 impl core::fmt::Display for StartError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            StartError::Config(s) | StartError::Internal(s) | StartError::Temporary(s) => {
-                f.write_str(s)
-            }
+            StartError::Config(s)
+            | StartError::Internal(s)
+            | StartError::Temporary(s)
+            | StartError::AdmissionMissing(s) => f.write_str(s),
         }
     }
 }
@@ -81,6 +90,33 @@ const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
+}
+
+/// The SEAM-12 §3.2 profile `storage.rpc` is planned under: the bed's development profile, `Production` in a product
+/// build (as nv-stx-lb plans `lb.s3`).
+#[cfg(feature = "bed-file-identity")]
+const NET_PROFILE: nv_stx_net::plane::NetProfile =
+    nv_stx_net::plane::NetProfile::SingleNodeDevelopment;
+#[cfg(not(feature = "bed-file-identity"))]
+const NET_PROFILE: nv_stx_net::plane::NetProfile = nv_stx_net::plane::NetProfile::Production;
+
+/// The nvrpc/1 acceptor on `rpc.sock` and (S5.6-3a, when `[net]` configures it) the TCP `storage.rpc` listener beside
+/// it, sharing `ctx` and its session slots. `tcp`: the listener and whether the compat profile is declared.
+fn spawn_acceptors(
+    listener: Arc<SeqpacketListener>,
+    ctx: Arc<crate::acceptor::ProcessCtx>,
+    tcp: Option<(&crate::config::RpcTcp, bool)>,
+) -> Result<Box<dyn std::any::Any + Send>, StartError> {
+    let tcp = match tcp {
+        None => None,
+        Some((rpc, declared)) => Some(
+            crate::acceptor::tcp::start(rpc, declared, NET_PROFILE, &ctx)
+                .map_err(|e| StartError::Config(format!("storage.rpc: {e}")))?,
+        ),
+    };
+    let unix = crate::acceptor::Acceptor::spawn(listener, ctx)
+        .map_err(|e| internal("nvrpc/1 acceptor", e))?;
+    Ok(Box::new((unix, tcp)) as Box<dyn std::any::Any + Send>)
 }
 
 /// Step 5: every configured mount exists as a real directory, and an existing `nv-stx/` pool root is a real directory.
@@ -595,6 +631,8 @@ impl ProductReady {
         self,
         path: &Path,
         listener: Arc<SeqpacketListener>,
+        agent: std::path::PathBuf,
+        tcp: Option<(&crate::config::RpcTcp, bool)>,
     ) -> Result<Box<dyn std::any::Any + Send>, StartError> {
         let ctx = product_process_ctx(
             self.start.identity,
@@ -605,10 +643,10 @@ impl ProductReady {
             #[cfg(feature = "data-path")]
             self.exec
                 .map(|e| (e.host as Arc<dyn crate::acceptor::ExecServe>, e.instance)),
-        )?;
-        crate::acceptor::Acceptor::spawn(listener, Arc::new(ctx))
-            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
-            .map_err(|e| internal("nvrpc/1 acceptor", e))
+        )?
+        // WP-D3-17 L2: the decision refresh polls the agent
+        .with_agent(agent);
+        spawn_acceptors(listener, Arc::new(ctx), tcp)
     }
 }
 
@@ -622,9 +660,118 @@ fn product_refused(e: String) -> StartError {
     StartError::Config(e)
 }
 
+/// WP-D3-17 L2: storage's decision at a product start (the XO's condition: a provisioned `admission_result` bypasses
+/// the agent's revocation-checked renewal, so it is never a production source). The agent on `agent` is asked first
+/// (`agent.svcadmit.local`, with storage's key store); its decision, unverified here, is checked in full by the identity
+/// load with the TTL cap. Without one, the provisioned file is used only when the signed bundle's trust domain is
+/// `dev-*`; in any other domain the start is refused ([`StartError::AdmissionMissing`], 75, WARN naming
+/// [`ADMISSION_MISSING_REASON`]). An unreadable bundle gives `None`, and the identity check refuses it (78).
+pub(crate) fn product_served(
+    store: &crate::config::IdentityStore,
+    agent: Option<&Path>,
+) -> Result<Option<Vec<u8>>, StartError> {
+    use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore as _};
+    let key = crate::acceptor::KEY_NAME;
+    let served = agent.and_then(|socket| {
+        let keys = FileKeyStore::open(&store.key_store).ok()?;
+        let spki = keys.public_key_spki(key).ok()?;
+        crate::svcadmit_client::Fetcher::new(socket.to_path_buf(), &spki)?.fetch_at_start(
+            &|m| keys.sign(key, m).ok(),
+            crate::svcadmit_client::START_WAIT,
+        )
+    });
+    if served.is_some() {
+        return Ok(served);
+    }
+    match bundle_domain(store) {
+        // SEAM-13 INV-ID-17: outside a dev-* domain the role's decision comes from the agent only
+        Some(td) if !nv_stx_identity::names::is_dev_trust_domain(&td) => {
+            tracing::warn!(
+                readiness_reason = ADMISSION_MISSING_REASON,
+                trust_domain = %td,
+                "identity.store: no agent-served decision, and the provisioned admission_result is accepted only in a \
+                 dev-* domain; storage is not started (75, restarted)"
+            );
+            Err(StartError::AdmissionMissing(format!(
+                "{ADMISSION_MISSING_REASON}: identity.store.admission_result: no agent-served decision in trust domain \
+                 {td} (the provisioned file is accepted only in a dev-* domain)"
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The trust domain of `store`'s signed bundle under its pinned root, or `None` when it does not verify (the identity
+/// check then refuses it, 78).
+fn bundle_domain(store: &crate::config::IdentityStore) -> Option<String> {
+    std::fs::read(&store.trust_bundle).ok().and_then(|b| {
+        nv_stx_identity::trust::verify_trust_bundle(&b, &store.root_spki_sha256)
+            .ok()
+            .map(|v| v.trust_domain().to_owned())
+    })
+}
+
+/// A product start's refusal (`product_start::check_with`) as its exit: no synchronised clock is 75, a configuration
+/// refusal 78 (SEAM-19 INV-DEP-30: never restarted and never looks ready), and a refused agent-served decision that
+/// reaches here (the provisioned-file fallback's own check never has one) 75 with the readiness reason.
+fn start_refused(e: crate::product_start::Refused) -> StartError {
+    match e {
+        crate::product_start::Refused::Unsynced(e) => {
+            tracing::error!(
+                od = "OD-LK-25",
+                reason = %e,
+                "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
+            );
+            StartError::Temporary(e)
+        }
+        crate::product_start::Refused::Config(e) => product_refused(e),
+        crate::product_start::Refused::Served(e) => served_missing(None, &e),
+    }
+}
+
+/// WP-D3-17 L2a review M3: the agent served a decision that product start refused (`Refused::Served`; every other
+/// identity input loaded). In a `dev-*` domain the provisioned file is the fallback, as the bed path and the lb take it
+/// (its own refusals map as any start's); in any other domain the start is refused 75 (restarted: the agent may serve a
+/// usable decision later) with a WARN and the readiness reason [`ADMISSION_MISSING_REASON`], never 78.
+fn served_refused(
+    store: &crate::config::IdentityStore,
+    catalog: Option<&crate::config::CatalogConfig>,
+    clock: crate::acceptor::Clock,
+    why: &str,
+) -> Result<crate::product_start::ProductStart, StartError> {
+    match bundle_domain(store) {
+        // SEAM-13 INV-ID-56: the provisioned file bypasses the agent's revocation-checked renewal, a dev-* source only
+        Some(td) if nv_stx_identity::names::is_dev_trust_domain(&td) => {
+            tracing::warn!(
+                reason = %why,
+                trust_domain = %td,
+                "the agent's service decision is refused; the provisioned file is the fallback (dev-* only)"
+            );
+            crate::product_start::check_with(store, catalog, clock, None).map_err(start_refused)
+        }
+        td => Err(served_missing(td.as_deref(), why)),
+    }
+}
+
+/// The 75 of a refused agent-served decision outside a `dev-*` domain: one WARN naming [`ADMISSION_MISSING_REASON`]
+/// (the caller sends it in `STATUS=` for [`StartError::AdmissionMissing`]).
+fn served_missing(trust_domain: Option<&str>, why: &str) -> StartError {
+    tracing::warn!(
+        readiness_reason = ADMISSION_MISSING_REASON,
+        trust_domain = trust_domain.unwrap_or("unverified"),
+        reason = %why,
+        "identity.store: the agent's service decision is refused, and the provisioned admission_result is accepted \
+         only in a dev-* domain; storage is not started (75, restarted)"
+    );
+    StartError::AdmissionMissing(format!(
+        "{ADMISSION_MISSING_REASON}: the agent-served decision is refused ({why})"
+    ))
+}
+
 /// S1.23 P3b, a product start's steps before anything is written, in order; each refusal returns before the next step,
 /// so a refused start never binds, writes a socket file or reports READY:
-/// 1. `product_start::check` at `clock` (an unsynchronised clock is 75, every other refusal 78);
+/// 1. `product_start::check` at `clock` (an unsynchronised clock is 75; a refused agent-served decision falls back to
+///    the provisioned file in a `dev-*` domain and is otherwise 75 ([`served_refused`]); every other refusal 78);
 /// 2. `[topology]` present (78): the acceptor's HELLO_ACK carries it;
 /// 3. the `nvstx-lb` account's uid through `lb_account` (`/etc/passwd`; a missing, malformed or ambiguous account, or
 ///    one whose uid is storage's own, is 78);
@@ -641,21 +788,23 @@ pub(crate) async fn product_prestart(
     store: &crate::config::IdentityStore,
     clock: crate::acceptor::Clock,
     lb_account: fn(&str) -> Result<u32, nv_stx_net::proc_ids::AccountRefusal>,
+    time_status: &Arc<crate::time_status::TimeStatus>,
+    agent: Option<&Path>,
 ) -> Result<ProductReady, StartError> {
-    let start = crate::product_start::check(store, cfg.catalog.as_ref(), clock).map_err(|e| {
-        match e {
-            crate::product_start::Refused::Unsynced(e) => {
-                tracing::error!(
-                    od = "OD-LK-25",
-                    reason = %e,
-                    "identity.store: no synchronised clock yet; storage is not started (75, restarted)"
-                );
-                StartError::Temporary(e)
-            }
-            // SEAM-19 INV-DEP-30: 78 is never restarted and never looks ready
-            crate::product_start::Refused::Config(e) => product_refused(e),
+    // WP-D3-17 L2 (step 0): storage's decision from the agent, or the provisioned file in a dev-* domain only
+    let served = product_served(store, agent)?;
+    let start = match crate::product_start::check_with(
+        store,
+        cfg.catalog.as_ref(),
+        clock,
+        served.as_deref(),
+    ) {
+        // L2a review M3: a refused agent-served decision is never 78
+        Err(crate::product_start::Refused::Served(why)) => {
+            served_refused(store, cfg.catalog.as_ref(), clock, &why)?
         }
-    })?;
+        r => r.map_err(start_refused)?,
+    };
     tracing::info!(
         rings = start.rings.len(),
         bootstrap = start.bootstrap.is_some(),
@@ -716,6 +865,16 @@ pub(crate) async fn product_prestart(
             // P3b-2 S5: the exec server's instance and service, both 78 before the dial
             #[cfg(feature = "data-path")]
             let (instance, service, digest) = product_exec_inputs(&start)?;
+            // WP-M0-20 task 4c: with `[kms]`, storage's key provider over the colocated data-KMS (78 only for its own
+            // inputs, never the KMS's state). No namespace list is read here, so no start probe: the first namespace
+            // used opens its session
+            #[cfg(feature = "data-path")]
+            let keys = match &cfg.kms {
+                None => nv_stx_kms_client::KeyProviderHandle::Absent,
+                Some(k) => crate::kms::at_start(k, &start.identity, instance, None)
+                    .await
+                    .map_err(product_refused)?,
+            };
             let adapter = crate::product_meta::build(
                 cfg,
                 id,
@@ -747,10 +906,12 @@ pub(crate) async fn product_prestart(
             // (R-GC)
             #[cfg(feature = "data-path")]
             let authority = adapter.ports().store.clone();
-            let host = crate::product_meta::serve(adapter, tokio::runtime::Handle::current());
+            let host = crate::product_meta::serve(adapter, cfg, tokio::runtime::Handle::current());
             #[cfg(feature = "data-path")]
             {
-                crate::scc_metadata::start(&authority, &start.catalog, &own, service); // KMS 2e (ii-a1)
+                // KMS 2e (ii-a1): the SCC metadata endpoint starts once the exec server has opened the S1 spool,
+                // whose boot its T1 events name (ii-a2)
+                let scc_own = Arc::clone(&own);
                 let e = crate::exec::serve::ExecHost::product(
                     authority.clone(),
                     crate::exec::source::ProductSource::new(start.catalog.clone(), rings),
@@ -764,10 +925,13 @@ pub(crate) async fn product_prestart(
                     nv_stx_kernel_clock::read,
                 )
                 .with_cluster(start.identity.cluster())
+                .with_keys(keys)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
                 .with_put_zero_copy(cfg.put_zero_copy)
+                // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+                .with_idle_trim(cfg.idle_trim_after_s)
                 // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI
                 // only when the key is set; set with no provider, or one the loader refuses, the start is refused
                 .with_ec(
@@ -786,6 +950,8 @@ pub(crate) async fn product_prestart(
                     ack.set_group_publication(cfg.object_meta_group_publication);
                     // q79 slice 3: multi-record one-sync, off unless the product key turns it on
                     ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+                    // q79 C4: chained one-sync, off unless the key turns it on (no v6 replay before C5)
+                    ack.set_chained(cfg.object_meta_one_sync_chained);
                     crate::exec::bench_ack::catalog_fallback(
                         cfg.object_meta_one_sync,
                         &start.catalog,
@@ -801,6 +967,15 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
+                crate::scc_metadata::start(
+                    &authority,
+                    &start.catalog,
+                    &scc_own,
+                    service,
+                    e.s1_boot(),
+                    time,
+                );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
                 tracing::info!(
@@ -897,6 +1072,7 @@ async fn start_and_serve(
         // E5b tail run: the bed's publication hold file, absent unless the bed sets it
         ack.set_publication_hold(cfg.bench_publication_hold_file.clone());
         ack.set_multi_record(cfg.object_meta_one_sync_multi_record);
+        ack.set_chained(cfg.object_meta_one_sync_chained);
     }
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
@@ -922,16 +1098,33 @@ async fn start_and_serve(
     // OD-LK-25 widened to storage's start-up identity checks), its rings installed, its bootstrap statement and catalog
     // verified and its META identity half checked; then the lb account is read and the product META host built, all
     // before anything is written ([`product_prestart`]); never on the system clock and never READY on a refusal
+    // WP-D3-17 L2: the agent's service-admission socket under the node runtime directory
+    let agent = crate::svcadmit_client::agent_socket(&cfg.runtime_dir);
     let product = match &cfg.identity_store {
         None => None,
         Some(store) => Some(
-            product_prestart(
+            match product_prestart(
                 cfg,
                 store,
                 crate::product_start::synced_clock,
                 nv_stx_net::proc_ids::read_account_uid,
+                &time_status,
+                Some(&agent),
             )
-            .await?,
+            .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    // WP-D3-17 L2: the readiness reason reaches the supervisor before the refused start exits
+                    if matches!(e, StartError::AdmissionMissing(_))
+                        && let Err(n) =
+                            notifier.status(&format!("not ready: {ADMISSION_MISSING_REASON}"))
+                    {
+                        tracing::warn!(error = %n, "STATUS= cannot be sent");
+                    }
+                    return Err(e);
+                }
+            },
         ),
     };
     // a bed build's config parse refuses `[identity.store]` beside `identity.files`, so this never holds there
@@ -944,7 +1137,7 @@ async fn start_and_serve(
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let mut ident = crate::acceptor::Identity::load(&cfg.identity)
+    let mut ident = crate::acceptor::Identity::load_with_agent(&cfg.identity, Some(&agent))
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
     // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
     #[cfg(feature = "bed-file-identity")]
@@ -1024,6 +1217,31 @@ async fn start_and_serve(
             }
         }
         None => None,
+    };
+    // WP-M0-20 task 4c: with `[kms]` (and the exec server it serves), storage's key provider over the colocated
+    // data-KMS, built before any pool or socket file is written and probed once for one namespace this node is assigned
+    // (else the first the bed source lists); its HELLO's node mode is storage's verified decision's, not the pilot
+    // constant above; an unreachable or refusing KMS never refuses the start (SEAM-15 §3.17)
+    #[cfg(feature = "bed-config-source")]
+    let bed_keys = match (&cfg.kms, &bed, bed_instance) {
+        (Some(k), Some(b), Some(instance)) => {
+            let source = b.source.source();
+            let probe = nv_stx_types::id::NodeId::from_bytes(b.own_node)
+                .ok()
+                .and_then(|n| source.assigned_namespaces(&n).into_iter().next())
+                .or_else(|| source.namespaces().into_iter().next());
+            crate::kms::at_start(k, &ident, instance, probe)
+                .await
+                .map_err(StartError::Config)?
+        }
+        (Some(_), _, _) => {
+            tracing::warn!(
+                "storage: [kms] is configured, but this start builds no exec server (no bed metadata source); no key \
+                 provider is used"
+            );
+            nv_stx_kms_client::KeyProviderHandle::Absent
+        }
+        (None, _, _) => nv_stx_kms_client::KeyProviderHandle::Absent,
     };
     // S4.2 (h) review M1 option (b) (XO GO, 9 November 2026): the built-in index consumers' start. With a field's
     // switch off, this node publishes without that field's events, so its definitions in every bucket of the
@@ -1106,6 +1324,8 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max)
+            // S6.29 q121: the PUT size gate (absent: the engine default)
+            .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
             // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)
@@ -1114,6 +1334,8 @@ async fn start_and_serve(
             .with_drive_writers(cfg.drive_writers)
             // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
             .with_put_zero_copy(cfg.put_zero_copy)
+            // S6.27 (q116, q118): one malloc_trim(0) per idle period, after 60 s by default; 0 is off
+            .with_idle_trim(cfg.idle_trim_after_s)
             // S4.12: `ec_layout` with the CP-012 coder `[ec_provider]` names, loaded through the provider C ABI only
             // when the key is set; set with no provider, or one the loader refuses, the start is refused
             .with_ec(
@@ -1130,7 +1352,9 @@ async fn start_and_serve(
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
-            ));
+            ))
+            // WP-M0-20 task 4c: `[kms]`'s provider (Absent without it), before the derived sink copies it
+            .with_keys(bed_keys);
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());
@@ -1311,18 +1535,30 @@ async fn start_and_serve(
             Some(h) => ctx.with_exec(Arc::clone(h) as Arc<dyn crate::acceptor::ExecServe>),
             None => ctx,
         };
-        ctx
+        // WP-D3-17 L2: the decision refresh polls the agent
+        ctx.with_agent(agent.clone())
     })
     .and_then(|ctx| {
-        crate::acceptor::Acceptor::spawn(rpc_listener, Arc::new(ctx))
-            .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>)
-            .map_err(|e| internal("nvrpc/1 acceptor", e))
+        spawn_acceptors(
+            rpc_listener,
+            Arc::new(ctx),
+            cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
+        )
     });
     // S1.23 P3b: a product build with `[identity.store]` runs the nvrpc/1 acceptor on its product identity, admitting
     // only the nvstx-lb account's uid; without one it has no identity, so it accepts and closes (XO D2, fail closed)
     #[cfg(not(feature = "bed-file-identity"))]
     let rpc_acceptor: Result<Box<dyn std::any::Any + Send>, StartError> = match product {
-        Some(p) => p.into_acceptor(&cfg.rpc_socket(), rpc_listener),
+        Some(p) => p.into_acceptor(
+            &cfg.rpc_socket(),
+            rpc_listener,
+            agent.clone(),
+            cfg.rpc_tcp.as_ref().map(|t| (t, cfg.compat_profile)),
+        ),
+        // S5.6-3a: storage.rpc admits peers by storage's own identity; without one there is nothing to serve it with
+        None if cfg.rpc_tcp.is_some() => Err(StartError::Config(
+            "storage.rpc ([net]) needs [identity.store]".to_owned(),
+        )),
         None => CloseAcceptor::spawn("rpc", rpc_listener)
             .map(|a| Box::new(a) as Box<dyn std::any::Any + Send>),
     };

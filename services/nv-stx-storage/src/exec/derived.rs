@@ -319,7 +319,7 @@ fn admit_job(
     service: &LocalService,
     source: &RequestContext,
     ext: &ExtensionRef,
-    keys: KeyProviderHandle,
+    keys: &KeyProviderHandle,
     fresh: JobAuthorityRead,
     request_id: nv_stx_types::id::RequestId,
 ) -> Result<Arc<RequestContext>, PublishFailure> {
@@ -402,7 +402,7 @@ impl DerivedSink {
             &self.service,
             source,
             &self.ext,
-            self.keys,
+            &self.keys,
             fresh,
             request_id,
         )?;
@@ -520,6 +520,7 @@ impl DerivedSink {
             outbox_event_id,
             handoff_event_id,
             staged_event_id: None,
+            answered: false,
             // the output's own event is written derived (v2): the feed never dispatches it, every other consumer reads it
             committed_event_id: Some(committed),
             // SEAM-21 INV-ADM-02: the decision read above (`None`: an unlimited bucket, nothing counted)
@@ -536,6 +537,7 @@ impl DerivedSink {
             // S6.25 item 1(b): the metering of a derived output is not wired (the metered transitions are the PUT's
             // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
             metering_event_id: None,
+            release: None,
         };
         let publisher = MdPublisher(
             self.meta.authority(),

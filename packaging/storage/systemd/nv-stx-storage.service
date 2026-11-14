@@ -21,6 +21,9 @@ User=nvstx-storage
 Group=nvstx-storage
 Slice=nvstx-data.slice
 # no Delegate=: workers are nvstx-worker@<uid> units in nvstx-data-workers.slice, not sub-cgroups of storage (D-9)
+# q121 (SEAM-19 §3.6 "pool-readahead"): before each start, the helper as root sets the configured pool disks'
+# read_ahead_kb (x86_64) from the storage config only, no argument; "-": a refusal or failure never blocks the start
+ExecStartPre=-+/usr/lib/nv-stx/core/bin/nv-stx-helper pool-readahead
 ExecStart=/var/lib/nv-stx/roles/storage/active/bin/nv-stx-storage --config /var/lib/nv-stx/services/storage/current.json
 Restart=on-failure
 RestartSec=5s

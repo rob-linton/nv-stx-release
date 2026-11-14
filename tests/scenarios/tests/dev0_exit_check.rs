@@ -259,6 +259,43 @@ fn the_committed_ex_d0_06_card_half_names_its_owed_clauses() {
 }
 
 #[test]
+fn the_committed_ex_d0_07_card_half_names_its_owed_clauses() {
+    let (rc, rep, err) = check(&[]);
+    assert_eq!(rc, 0, "stderr: {err}");
+    let h = &row(&rep, "EX-D0-07")["halves"][1];
+    assert_eq!(h["result"], "Partial");
+    let owed: Vec<&str> = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["covered"] == false)
+        .map(|c| c["clause"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        owed,
+        [
+            "digest, layout, target, ABI and quota checks active in both modes",
+            "no compiler or build hook on the card"
+        ]
+    );
+    // the stale-epoch clause rests on the r2b pass, never on the superseded r2 complete
+    let stale = h["clauses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["clause"] == "stale-epoch staging refused")
+        .unwrap();
+    assert_eq!(stale["covered"], true);
+    assert!(
+        !stale["by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("ex07r2-20261107-10"))
+    );
+}
+
+#[test]
 fn a_record_that_declares_a_row_the_map_does_not_link_makes_the_map_stale() {
     let d = scratch("stale");
     // declared through `qualifies`

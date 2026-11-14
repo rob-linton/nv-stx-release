@@ -7,28 +7,56 @@
 //!
 //! WP-D3-15 slice 1: [`session::KmsSession`], a blocking `nvkms/1` client of the colocated KMS on `kms.local`
 //! (`kms-mtls-v1`, `HELLO`, `AcquireLease`), and [`lease::Lease`], a grant's identifiers with a `local_deadline` on
-//! the monotonic clock that nothing moves later. No key material, cache, renewal scheduler or storage wiring yet.
+//! the monotonic clock that nothing moves later. No key material, cache or renewal scheduler yet.
+//!
+//! WP-M0-20 task 4c slice 1: [`KeyProviderHandle::Present`] over [`provider::KmsProvider`], a configured `kms.local`
+//! authority with one lazily opened session per namespace scope, whose [`DataKmsStatus`] says whether the last connect
+//! and `HELLO` succeeded. It serves no key-using request yet: [`KeyProviderHandle::admit`] refuses every one.
 //!
 //! SEAM-15 OD-KEY-07 (b), slice 1: [`secret::DekArena`], the client's locked, non-dumpable arena from the shared
-//! `nv-stx-secret-mem` crate, built fail closed and not yet used by the session.
+//! `nv-stx-secret-mem` crate, built fail closed.
+//!
+//! WP-M0-20 task 4c slice 2a: pool-mode DEKs. [`KeyProviderHandle::issue_dek_batch`] and
+//! [`KeyProviderHandle::unwrap_deks`] receive DEKs over `nvkm/1` (`IssueDekBatch`, `UnwrapDeks`) into that arena; their
+//! bytes reach only a [`secret::KeyImportSink`]. `Absent` makes no call. [`KeyProviderHandle::admit`] still refuses
+//! every key-using request until storage consumes them (slice 2b).
 #![forbid(unsafe_code)]
+
+use std::sync::Arc;
 
 pub mod filter;
 pub mod lease;
+pub mod pool;
+pub mod provider;
 pub mod secret;
 pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
-/// A service's key provider (SEAM-15 §3.9). `Present` arrives with the nv-stx-kms client.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A service's key provider (SEAM-15 §3.9).
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub enum KeyProviderHandle {
     /// No selected consumer for this role: no session, no secret memory, no readiness probe.
     #[default]
     Absent,
+    /// A configured data-KMS ([`provider::KmsProvider`]), shared by every clone of the handle.
+    Present(Arc<provider::KmsProvider>),
 }
+
+impl PartialEq for KeyProviderHandle {
+    /// `Absent` equals `Absent`; two `Present` handles are equal when they share one provider.
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Absent, Self::Absent) => true,
+            (Self::Present(a), Self::Present(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KeyProviderHandle {}
 
 /// A refusal of the key path, before any provider call (SEAM-15 client-only `KeyError` values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,19 +70,56 @@ pub enum KeyError {
     LeaseExpired,
     /// A grant's authority stamp or revocation sequence is lower than one already seen (SEAM-15 INV-KEY-08).
     StaleAuthority,
-    /// The release mode would deliver key material, which this client cannot hold before its locked arena
-    /// (SEAM-15 OD-KEY-07).
+    /// The release mode would deliver a working key, which this client does not receive yet (only pool DEKs land in
+    /// its locked arena; SEAM-15 INV-KEY-12).
     ModeNotSupported,
     /// The OS random source could not mint a request ID: no request is made.
     RequestIdUnavailable,
+    /// A data-KMS is configured but unreachable, or it did not admit this service's session: the key-using request
+    /// fails closed, never on the raw path or another authority (SEAM-15 INV-KEY-03).
+    AuthorityUnavailable,
+    /// The data-KMS is configured, but no key-using consumer of it exists yet (storage's CP-011 path arrives in slice
+    /// 2b): the request fails closed (SEAM-15 §6 client-only `PurposeNotImplemented`).
+    PurposeNotImplemented,
+    /// The locked arena could not be built, is full, or a slot could not be read: no key is requested or held
+    /// outside it (SEAM-15 INV-KEY-12, fail closed).
+    SecretMemory,
 }
 
-/// The data-KMS status a service reports (SEAM-15 §6 status row).
+/// The data-KMS status a service reports (SEAM-15 §6 status row; the §3.23 values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DataKmsStatus {
     /// No key consumer is configured: the data-KMS is not used, which is not unhealthy (INV-KEY-02).
     NotUsed,
+    /// Configured; no session has been opened yet.
+    Acquiring,
+    /// Configured; the last connect and `HELLO` succeeded.
+    Ready,
+    /// Configured; the last connect or `HELLO` failed, and every key-using request fails closed.
+    Unavailable(Unavailable),
+}
+
+/// Why a configured data-KMS is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unavailable {
+    /// No session: the socket, the handshake or the transport check failed before the KMS answered `HELLO`.
+    Unreachable,
+    /// The KMS answered `HELLO` with a refusal (for example `DENIED_ADMISSION`), or the client role filter refused the
+    /// session's purposes.
+    NotAdmitted,
+}
+
+impl Unavailable {
+    /// The reason's report name.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unreachable => "unreachable",
+            Self::NotAdmitted => "not_admitted",
+        }
+    }
 }
 
 impl DataKmsStatus {
@@ -63,6 +128,18 @@ impl DataKmsStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::NotUsed => "not_used",
+            Self::Acquiring => "acquiring",
+            Self::Ready => "ready",
+            Self::Unavailable(_) => "unavailable",
+        }
+    }
+
+    /// The unavailability reason's report name, for [`Self::Unavailable`] only.
+    #[must_use]
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Unavailable(u) => Some(u.as_str()),
+            _ => None,
         }
     }
 }
@@ -79,25 +156,73 @@ impl KeyProviderHandle {
     pub fn status(&self) -> DataKmsStatus {
         match self {
             Self::Absent => DataKmsStatus::NotUsed,
+            Self::Present(p) => p.status(),
         }
     }
 
     /// Admits one request on the key path. `selected` says whether the request's bucket selects a key-using feature
     /// (an encrypted profile). An unselected request proceeds with no key call (SEAM-15 INV-KEY-01, the raw-path
-    /// rule); a selected one is refused with [`KeyError::NotConfigured`] when no provider is present.
+    /// rule); a selected one is refused: no provider is present, or the present one cannot serve it yet.
     ///
     /// # Errors
-    /// [`KeyError::NotConfigured`]: `selected` with an [`Self::Absent`] handle.
+    /// For a `selected` request: [`KeyError::NotConfigured`] with an [`Self::Absent`] handle;
+    /// [`KeyError::AuthorityUnavailable`] when the configured KMS's last connect or `HELLO` failed; otherwise
+    /// [`KeyError::PurposeNotImplemented`] (no key-using consumer exists yet).
     pub fn admit(&self, selected: bool) -> Result<(), KeyError> {
         match (self, selected) {
             (_, false) => Ok(()),
             (Self::Absent, true) => Err(KeyError::NotConfigured),
+            // SEAM-15 INV-KEY-03: a selected feature the provider cannot serve fails explicitly, never as plaintext
+            (Self::Present(p), true) => match p.status() {
+                DataKmsStatus::Unavailable(_) => Err(KeyError::AuthorityUnavailable),
+                _ => Err(KeyError::PurposeNotImplemented),
+            },
+        }
+    }
+
+    /// Pool-mode write DEKs (SEAM-15 §3.13 `IssueDekBatch`; slice 2a): `count` single-use DEKs for `bep` and record
+    /// suite `suite` in the provider's locked arena, each with its envelope values. Taken one at a time with
+    /// [`pool::DekBatch::next_write_key`].
+    ///
+    /// # Errors
+    /// [`session::ClientError::Key`] with [`KeyError::NotConfigured`] on an [`Self::Absent`] handle, which makes no call
+    /// (SEAM-15 INV-KEY-01, -03); otherwise [`provider::KmsProvider::issue_dek_batch`]'s errors.
+    pub fn issue_dek_batch(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        bep: nv_stx_types::id::BucketEncryptionProfileId,
+        suite: u16,
+        count: u16,
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+        clock: &dyn nv_stx_locks::MonotonicClock,
+    ) -> Result<pool::DekBatch, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.issue_dek_batch(domain, bep, suite, count, trace_context, clock),
+        }
+    }
+
+    /// Read DEKs (SEAM-15 §3.13 `UnwrapDeks`; slice 2a): one DEK in the provider's locked arena, or the item's
+    /// refusal, per record envelope, in order.
+    ///
+    /// # Errors
+    /// As [`Self::issue_dek_batch`].
+    pub fn unwrap_deks(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        items: &[pool::UnwrapRequest],
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<pool::Unwrapped>, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.unwrap_deks(domain, items, trace_context),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -113,5 +238,55 @@ mod tests {
         let h = KeyProviderHandle::default();
         assert_eq!(h.admit(false), Ok(()));
         assert_eq!(h.admit(true), Err(KeyError::NotConfigured));
+    }
+
+    /// SEAM-15 INV-KEY-01/-03, slice 2a. DENY: an `Absent` handle refuses `IssueDekBatch` and `UnwrapDeks` with
+    /// `NotConfigured`; it has no provider, so no session, socket or arena exists for the call to use.
+    #[test]
+    fn absent_refuses_dek_requests_without_a_call() {
+        use nv_stx_kms_proto::keyref::KeyDomain;
+        use nv_stx_kms_proto::registry::KeyPurpose;
+        use nv_stx_types::id::{BucketEncryptionProfileId, NamespaceId, TenantId};
+        use nv_stx_types::scope::NamespaceScope;
+        struct NoClock;
+        impl nv_stx_locks::MonotonicClock for NoClock {
+            fn boottime_ns(&self) -> u64 {
+                panic!("an Absent handle read the clock")
+            }
+        }
+        let h = KeyProviderHandle::Absent;
+        let scope = NamespaceScope {
+            tenant: TenantId::from_bytes([1; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+        };
+        let sd = nv_stx_types::id::SecurityDomainId::from_bytes([4; 16]).unwrap();
+        let domain = KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord).unwrap();
+        let bep = BucketEncryptionProfileId::from_bytes([3; 16]).unwrap();
+        let issued = h.issue_dek_batch(domain, bep, 1, 1, [0; 32], &NoClock);
+        assert!(matches!(
+            issued,
+            Err(session::ClientError::Key(KeyError::NotConfigured))
+        ));
+        let unwrapped = h.unwrap_deks(domain, &[], [0; 32]);
+        assert!(matches!(
+            unwrapped,
+            Err(session::ClientError::Key(KeyError::NotConfigured))
+        ));
+    }
+
+    #[test]
+    fn data_kms_status_report_names() {
+        assert_eq!(DataKmsStatus::NotUsed.as_str(), "not_used");
+        assert_eq!(DataKmsStatus::NotUsed.reason(), None);
+        assert_eq!(DataKmsStatus::Acquiring.as_str(), "acquiring");
+        assert_eq!(DataKmsStatus::Ready.as_str(), "ready");
+        assert_eq!(DataKmsStatus::Ready.reason(), None);
+        let down = DataKmsStatus::Unavailable(Unavailable::Unreachable);
+        assert_eq!(
+            (down.as_str(), down.reason()),
+            ("unavailable", Some("unreachable"))
+        );
+        let refused = DataKmsStatus::Unavailable(Unavailable::NotAdmitted);
+        assert_eq!(refused.reason(), Some("not_admitted"));
     }
 }

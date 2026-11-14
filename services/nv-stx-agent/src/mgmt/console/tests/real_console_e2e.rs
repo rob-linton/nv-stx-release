@@ -1717,6 +1717,7 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
             "ops": [
                 "dev.capabilities.get",
                 "dev.faults.arm",
+                "dev.faults.disarm",
                 "dev.state.snapshot",
                 "dev.workspace.reseed",
                 "dev.workspace.reset"
@@ -1907,6 +1908,172 @@ fn a_workspace_reset_reaches_the_real_card_and_a_narrowed_binding_refuses_it() {
         "{body}"
     );
     assert_eq!(frames(), narrowed, "the refused reset journalled nothing");
+}
+
+/// A started PDK session (`faults` permitted) of the real console on real card `last`, whose development mode is
+/// `dc`'s: the card (kept alive by the caller, its channel with it) and the session ID.
+fn faults_session(
+    console: &RealConsole,
+    d: &Path,
+    last: u8,
+    dc: &crate::devmode::tests::DevCard,
+) -> (RealCard, String) {
+    let card = real_card_with(d, last, E2E, Some(Arc::clone(&dc.dev)));
+    let binding_id = activate_with(&card, console, last, &["observe", "dev"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", console, || {
+        console_channel(console, &token, &node(last)) == "connected"
+    });
+    let create = serde_json::json!({
+        "cards": [node(last).to_text()],
+        "workspace": "ws-e2e-faults",
+        "permitted_operations": ["faults"],
+    })
+    .to_string();
+    let (st, body) = console_send(console, "POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let (st, body) = console_send(console, "POST", &format!("/dev/v1/sessions/{ds}/start"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    (card, ds)
+}
+
+/// One request to the real console with its administrator's token.
+fn console_send(console: &RealConsole, method: &str, path: &str, body: &str) -> (u16, String) {
+    let token = console.admin_token();
+    console.ask(format!(
+        "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        console.port,
+        body.len()
+    ))
+}
+
+/// The fault every S2.13 e2e arms: one `delay{1}` at the journal's after-append point, on the card's agent, ended
+/// after one hit.
+fn journal_fault(last: u8) -> String {
+    serde_json::json!({
+        "failpoint": "mgt.journal.after_append_before_fsync",
+        "target": {"node_id": node(last).to_text(), "service": "nv-stx-agent"},
+        "action": {"delay": {"ms": 1}},
+        "trigger": "always",
+        "lifetime": {"max_hits": 1, "expires_ms": 60000},
+    })
+    .to_string()
+}
+
+/// S2.13 WP-D1-13 condition (5), both ends real (the console process, role `pdk`, and the card's `nvcc/1` channel):
+/// `POST D/faults` is relayed to the card's `dev.faults.arm` and the card decides.
+/// - ALLOW (`dev-failpoints` build): the card arms it (201 `armed`, the card's armed ID); one append through the agent's
+///   journal store (`Store::append_batch`, the registry the card's development mode holds attached as `serve` attaches
+///   it) is the hit; `DELETE D/faults/1` relays `dev.faults.disarm`, and the record is `removed` with the card's hit
+///   count, 1, and its state `ended` (max_hits 1 reached).
+/// - DENY (a build without `dev-failpoints`): the card refuses the arm with `ERR_UNSUPPORTED` (501), the console answers
+///   that code unchanged and records the fault `refused` with it; nothing is armed.
+#[test]
+fn a_fault_create_is_relayed_to_the_real_card_which_arms_or_refuses_it() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devfault");
+    let d = tmp("real-chan-devfault");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let (_card, ds) = faults_session(&console, &d.0, 0x3e, &dc);
+    let faults = format!("/dev/v1/sessions/{ds}/faults");
+    let (st, body) = console_send(&console, "POST", &faults, &journal_fault(0x3e));
+    #[cfg(feature = "dev-failpoints")]
+    {
+        assert_eq!(st, 201, "{body}; console log: {}", console.log());
+        let v = json(&body);
+        assert_eq!(
+            (v["state"].as_str(), v["seq"].as_u64()),
+            (Some("armed"), Some(1)),
+            "{body}"
+        );
+        assert!(v["armed_id"].as_u64().is_some_and(|n| n >= 1), "{body}");
+        assert_eq!(
+            dc.dev.faults().len(tokio::time::Instant::now()),
+            1,
+            "the card holds the armed entry"
+        );
+        // the hit, in the agent's own journal append
+        let j = tmp("real-chan-devfault-journal");
+        let mut s = Store::open_settled(&j.0, *node(0x3e).as_bytes()).unwrap();
+        s.set_failpoints(dc.dev.faults_handle());
+        s.append_batch(&[(0x8013, 1, vec![1; 8])]).unwrap();
+        let (st, body) = console_send(&console, "DELETE", &format!("{faults}/1"), "");
+        assert_eq!(st, 200, "{body}; console log: {}", console.log());
+        let v = json(&body);
+        assert_eq!(
+            (
+                v["state"].as_str(),
+                v["hits"].as_u64(),
+                v["card_disarm"].as_str()
+            ),
+            (Some("removed"), Some(1), Some("ended")),
+            "{body}"
+        );
+        assert_eq!(
+            dc.dev.faults().len(tokio::time::Instant::now()),
+            0,
+            "the card holds no armed entry"
+        );
+    }
+    #[cfg(not(feature = "dev-failpoints"))]
+    {
+        assert_eq!(
+            (st, json(&body)["detail_code"].as_str()),
+            (501, Some("ERR_UNSUPPORTED")),
+            "{body}; console log: {}",
+            console.log()
+        );
+        let (st, body) = console_send(&console, "GET", &format!("{faults}/1"), "");
+        assert_eq!(st, 200, "{body}");
+        let v = json(&body);
+        assert_eq!(
+            (v["state"].as_str(), v["detail_code"].as_str()),
+            (Some("refused"), Some("ERR_UNSUPPORTED")),
+            "{body}"
+        );
+    }
+}
+
+/// S2.13 condition (5) DENY, both ends real, on every build: once the card leaves development mode (a local disable,
+/// the only way its mode changes), the console still holds the session's pinned epoch and relays the arm; the card
+/// refuses it (`CON_MODE_EPOCH_STALE`, 409), the console answers that code unchanged and records the fault `refused`
+/// with it, and the card's registry holds nothing.
+#[test]
+fn a_fault_create_on_a_card_out_of_development_is_refused_by_the_card_and_relayed_unchanged() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devfault-mode");
+    let d = tmp("real-chan-devfault-mode");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let (_card, ds) = faults_session(&console, &d.0, 0x3f, &dc);
+    dc.dev.disable(ROOT, "s2.13 e2e").unwrap();
+    let faults = format!("/dev/v1/sessions/{ds}/faults");
+    let (st, body) = console_send(&console, "POST", &faults, &journal_fault(0x3f));
+    assert_eq!(
+        (st, json(&body)["detail_code"].as_str()),
+        (409, Some("CON_MODE_EPOCH_STALE")),
+        "{body}; console log: {}",
+        console.log()
+    );
+    let (st, body) = console_send(&console, "GET", &format!("{faults}/1"), "");
+    assert_eq!(st, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (v["state"].as_str(), v["detail_code"].as_str()),
+        (Some("refused"), Some("CON_MODE_EPOCH_STALE")),
+        "{body}"
+    );
+    assert_eq!(
+        dc.dev.faults().len(tokio::time::Instant::now()),
+        0,
+        "nothing armed on the card"
+    );
 }
 
 /// WP-D1-04 task 3, both ways over the real channel: the card's HELLO key 20.2 is its data stack as sampled before the

@@ -64,6 +64,10 @@ pub const ROOT_COMMON_NAME: &str = "nv-stx development root";
 pub const ROOT_LIFETIME_S: u64 = 365 * 86_400;
 /// A leaf's longest lifetime from issue (Q4): 24 hours.
 pub const LEAF_LIFETIME_S: u64 = 86_400;
+/// The lifetime of a leaf [`DevRoot::issue_admitted`] issues beside a service decision (WP-D3-17 L2a, operator ruling
+/// q122): the longest service decision (`decision::ttl::SERVICE_TTL_MAX_MS`, 72 h), so the decision's `not_after`, which
+/// never exceeds its leaf's, is its TTL.
+pub const ADMITTED_LEAF_LIFETIME_S: u64 = crate::decision::ttl::SERVICE_TTL_MAX_MS / 1000;
 /// The nonce length (Q3).
 pub const NONCE_LEN: usize = 32;
 /// Nonces outstanding at once; a new nonce beyond this evicts the oldest, which can then no longer be spent.
@@ -680,7 +684,7 @@ impl DevRoot {
         // SEAM-13 INV-ID-08: the leaf is issued only to the holder of the key it certifies
         key.verify_sig(&pop_message(&self.trust_domain, node, role, nonce), pop)
             .map_err(|_| DevRootError::PopInvalid)?;
-        self.build_leaf(public_key, node, role, now)
+        self.build_leaf(public_key, node, role, now, LEAF_LIFETIME_S)
     }
 
     /// Issues a development leaf for a service the development verifier admitted (WP-D3-17 slice 2, SEAM-13 §3.12):
@@ -717,7 +721,8 @@ impl DevRoot {
             pop,
         )
         .map_err(|_| DevRootError::PopInvalid)?;
-        self.build_leaf(public_key, node, role, now)
+        // SEAM-13 INV-ID-09: the leaf outlives the longest service decision bound to it, which never exceeds the leaf
+        self.build_leaf(public_key, node, role, now, ADMITTED_LEAF_LIFETIME_S)
     }
 
     /// The card agent's `agent` identity at development-mode entry (WP-D3-17, XO ruling (i)): a fresh P-256 key drawn
@@ -768,12 +773,13 @@ impl DevRoot {
         node: &NodeId,
         role: ServiceRole,
         now: IssueTime,
+        lifetime_s: u64,
     ) -> Result<DevLeaf, DevRootError> {
         if now.0 >= self.not_after {
             return Err(DevRootError::RootExpired);
         }
         let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
-        let not_after = now.0.saturating_add(LEAF_LIFETIME_S).min(self.not_after);
+        let not_after = now.0.saturating_add(lifetime_s).min(self.not_after);
         let uri = dev_svc_uri(&self.trust_domain, node, role)?;
         // SEAM-13 INV-ID-37: the issuer writes only a URI the §3.12 grammar reads back as exactly this identity
         let parsed = parse_svc_uri(&uri).map_err(|_| DevRootError::Corrupt("leaf uri"))?;

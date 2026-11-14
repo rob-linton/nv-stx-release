@@ -469,7 +469,7 @@ pub fn is_unit_name(s: &str) -> bool {
 }
 
 /// `^[a-z0-9-]+@[1-9][0-9]*$`, at most [`MAX_ID`] bytes.
-fn is_preset_id(s: &str) -> bool {
+pub(crate) fn is_preset_id(s: &str) -> bool {
     let Some((name, rev)) = s.split_once('@') else {
         return false;
     };

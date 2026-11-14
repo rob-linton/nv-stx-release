@@ -225,24 +225,77 @@ pub fn kms_client_config_pinned_uri(
     chain: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<ClientConfig, TlsConfigError> {
-    let verifier = kms_uri::KmsUriVerifier::new(&pinned_root, expected_uri)
-        .map_err(TlsConfigError::Identity)?;
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(kms_crypto_provider()))
-        // SEAM-13 INV-ID-30: TLS 1.3 only.
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(TlsConfigError::Rustls)?
-        // The custom verifier replaces the DNS-name check with the pinned root and the identity URI; verification is
-        // not disabled (SEAM-13 INV-ID-30).
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+    let cfg = kms_pinned_uri_builder(&pinned_root, expected_uri)?
         .with_client_auth_cert(chain, key)
         .map_err(TlsConfigError::Rustls)?;
+    Ok(kms_pinned_uri_finish(cfg))
+}
+
+/// [`kms_client_config_pinned_uri`] with the client key behind its signer: `client` is the chain and the signer the
+/// client presents, for example a service's `svc` leaf with [`mgmt::KeyStoreTlsKey`] over its role key store, so every
+/// handshake signature is the store's and the private key never leaves it (SEAM-13 INV-ID-14). Everything else is
+/// [`kms_client_config_pinned_uri`]'s.
+///
+/// # Errors
+/// As [`kms_client_config_pinned_uri`]; [`TlsConfigError::Rustls`] also when the leaf's public key is not the signer's,
+/// so a mismatched chain fails here, never in a handshake.
+pub fn kms_client_config_pinned_uri_signed(
+    pinned_root: CertificateDer<'static>,
+    expected_uri: &str,
+    client: rustls::sign::CertifiedKey,
+) -> Result<ClientConfig, TlsConfigError> {
+    // SEAM-13 INV-ID-14: the leaf must carry the signer's public key, or the chain belongs to another key
+    client.keys_match().map_err(TlsConfigError::Rustls)?;
+    let cfg = kms_pinned_uri_builder(&pinned_root, expected_uri)?
+        .with_client_cert_resolver(Arc::new(KmsClientCert(Arc::new(client))));
+    Ok(kms_pinned_uri_finish(cfg))
+}
+
+/// The pinned-URI `kms-mtls-v1` client builder up to the client certificate.
+fn kms_pinned_uri_builder(
+    pinned_root: &CertificateDer<'static>,
+    expected_uri: &str,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, TlsConfigError> {
+    let verifier = kms_uri::KmsUriVerifier::new(pinned_root, expected_uri)
+        .map_err(TlsConfigError::Identity)?;
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(kms_crypto_provider()))
+            // SEAM-13 INV-ID-30: TLS 1.3 only.
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(TlsConfigError::Rustls)?
+            // The custom verifier replaces the DNS-name check with the pinned root and the identity URI; verification
+            // is not disabled (SEAM-13 INV-ID-30).
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier)),
+    )
+}
+
+/// No early data, no resumption, no key log.
+fn kms_pinned_uri_finish(mut cfg: ClientConfig) -> ClientConfig {
     // SEAM-13 INV-ID-21: the client never sends early data.
     cfg.enable_early_data = false;
     // SEAM-15 INV-KEY-16: no resumption without an asserted fresh hybrid exchange.
     cfg.resumption = Resumption::disabled();
     cfg.key_log = Arc::new(NoKeyLog);
-    Ok(cfg)
+    cfg
+}
+
+/// Always presents the caller's chain and signer; the signer chooses the scheme among the server's offer.
+#[derive(Debug)]
+struct KmsClientCert(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::client::ResolvesClientCert for KmsClientCert {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
 }
 
 /// What a session actually negotiated (SEAM-13 §3.13 `NegotiatedSecurity`), reported in

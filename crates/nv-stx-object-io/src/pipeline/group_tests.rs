@@ -33,6 +33,7 @@ fn req<'a>(c: &'a Case, ctx: &'a RequestContext, j: usize) -> PublishRequest<'a>
         outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x30 + j; 16]).unwrap(),
         handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x50 + j; 16]).unwrap(),
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x70 + j; 16]).unwrap()),
+        answered: false,
         ..c.req(ctx)
     }
 }

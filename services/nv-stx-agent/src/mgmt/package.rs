@@ -268,6 +268,9 @@ pub(crate) struct PackageHost {
     /// Where the restart reconciliation of an installation left `activating` reads `installations/<instance>/`
     /// (`super::installations::reconcile`): the card's layout unless [`PackageHost::with_release_layout`] sets a bed's.
     release_layout: ReleaseLayout,
+    /// S1.4 (a) (`super::installations`): the admitted preset's drop-ins by unit, sent before a provider's Start. Unset
+    /// (a test's store, an unbudgeted preset): none is sent.
+    preset_dropins: std::sync::OnceLock<super::unit_requests::PresetDropins>,
     inner: Mutex<Inner>,
 }
 
@@ -1014,6 +1017,7 @@ impl PackageHost {
             ),
             providers: std::sync::OnceLock::new(),
             release_layout: ReleaseLayout::card(),
+            preset_dropins: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -2303,6 +2307,16 @@ impl PackageHost {
     /// S2.2 task 5d-b-1: the provider supervisors an installation's `0x8032` appends reconcile (set once at start).
     pub(crate) fn set_providers(&self, set: Arc<super::providers::ProviderSet>) {
         let _ = self.providers.set(set);
+    }
+
+    /// Sets the admitted preset's drop-ins (S1.4 (a)), once, at agent start.
+    pub(crate) fn set_preset_dropins(&self, dropins: super::unit_requests::PresetDropins) {
+        let _ = self.preset_dropins.set(dropins);
+    }
+
+    /// The admitted preset's drop-ins; empty when none were set.
+    pub(crate) fn preset_dropins(&self) -> super::unit_requests::PresetDropins {
+        self.preset_dropins.get().cloned().unwrap_or_default()
     }
 
     /// See [`Self::set_providers`].

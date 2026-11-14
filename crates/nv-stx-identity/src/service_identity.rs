@@ -26,7 +26,7 @@ use nv_stx_types::id::NodeId;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
 use crate::cert::{pem_certificates, verify_chain_to_bundle};
-use crate::decision::{DecisionKind, VerifyContext, verify_decision};
+use crate::decision::{DecisionKind, DecisionMode, VerifyContext, verify_decision};
 use crate::evidence::IdCode;
 use crate::keystore::{FileKeyStore, ServiceKeyStore};
 use crate::names;
@@ -101,6 +101,8 @@ pub struct ServiceIdentity {
     device_admission: [u8; 16],
     service_key_spki_sha256: [u8; 32],
     leaf_serial: Vec<u8>,
+    mode: DecisionMode,
+    development_epoch: u64,
 }
 
 impl core::fmt::Debug for ServiceIdentity {
@@ -160,6 +162,14 @@ impl ServiceIdentity {
     pub fn service_key_spki_sha256(&self) -> [u8; 32] {
         self.service_key_spki_sha256
     }
+    /// The verified decision's mode (key 20): development only in a `dev-*` trust domain (SEAM-13 INV-ID-17).
+    pub fn mode(&self) -> DecisionMode {
+        self.mode
+    }
+    /// The verified decision's `development_epoch` (key 38).
+    pub fn development_epoch(&self) -> u64 {
+        self.development_epoch
+    }
 }
 
 /// Reads `path` as a regular file (never through a symlink) of at most `cap` bytes.
@@ -197,6 +207,30 @@ pub fn load(
     src: &ServiceIdentitySource,
     role: ServiceRole,
     now_ms: u64,
+) -> Result<ServiceIdentity, LoadError> {
+    load_inner(src, role, now_ms, None)
+}
+
+/// [`load`] with the decision's bytes given (WP-D3-17 L2a: a decision the agent served over `agent.svcadmit.local`)
+/// in place of the file `src.admission_result`, held to the same cap and every same check; nothing is written or read
+/// for the decision.
+///
+/// # Errors
+/// [`LoadError`] for the first check that fails.
+pub fn load_with_decision(
+    src: &ServiceIdentitySource,
+    role: ServiceRole,
+    now_ms: u64,
+    decision: &[u8],
+) -> Result<ServiceIdentity, LoadError> {
+    load_inner(src, role, now_ms, Some(decision))
+}
+
+fn load_inner(
+    src: &ServiceIdentitySource,
+    role: ServiceRole,
+    now_ms: u64,
+    served: Option<&[u8]>,
 ) -> Result<ServiceIdentity, LoadError> {
     let cap = u64::try_from(TRUST_BUNDLE_CAP).unwrap_or(u64::MAX);
     let bundle_bytes = read_regular(&src.trust_bundle, cap, "trust_bundle")?;
@@ -270,11 +304,18 @@ pub fn load(
             IdCode::KeyPossessionFailed,
         ));
     }
-    let admission_result = read_regular(
-        &src.admission_result,
-        u64::try_from(nv_stx_dcbor::DECISION_CAP).unwrap_or(u64::MAX),
-        "admission_result",
-    )?;
+    let decision_cap = u64::try_from(nv_stx_dcbor::DECISION_CAP).unwrap_or(u64::MAX);
+    let admission_result = match served {
+        None => read_regular(&src.admission_result, decision_cap, "admission_result")?,
+        Some(b) if u64::try_from(b.len()).unwrap_or(u64::MAX) <= decision_cap => b.to_vec(),
+        Some(_) => {
+            return Err(refused(
+                "admission_result",
+                "too large",
+                IdCode::AdmissionMissing,
+            ));
+        }
+    };
     let keys = bundle.member_keys(Capability::AdmissionSign);
     let never = |_: &[u8; 16], _: u64| false;
     let ctx = VerifyContext {
@@ -314,9 +355,12 @@ pub fn load(
     let (device_admission, service_key_spki_sha256) =
         (svc.device_decision.0, svc.service_key_spki_sha256);
     let (admission_id, admission_generation) = (c.admission_id, c.generation);
+    let (mode, development_epoch) = (c.mode, svc.development_epoch);
     drop(keys);
     let node_id = uri.node();
     Ok(ServiceIdentity {
+        mode,
+        development_epoch,
         chain: chain.iter().map(|c| c.as_ref().to_vec()).collect(),
         bundle,
         keystore,

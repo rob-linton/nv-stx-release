@@ -17,6 +17,8 @@ nv-stx-locks = { workspace = true }
 nv-stx-types = { workspace = true }
 # the kms-mtls-v1 client connection over the kms.local stream (rustls on aws-lc-rs, configured by nv-stx-identity)
 rustls = { workspace = true }
+# the provider's refused or unreachable session (`src/provider.rs`): one warn line with the cause, never key bytes
+tracing = { workspace = true }
 # SEAM-15 INV-KEY-07: LeaseRequest mints its request_id from the OS-backed CSPRNG (never caller-supplied); the tests'
 # P-256 keys too
 aws-lc-rs = { workspace = true }

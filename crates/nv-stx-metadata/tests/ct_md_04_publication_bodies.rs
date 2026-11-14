@@ -19,9 +19,10 @@ use nv_stx_metadata::records::publication::{
     ObjectVersion, ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation,
     VersionReleaseRow, decode_body, decode_object_head, encode_body,
 };
-use nv_stx_types::id::{PackageId, ReleaseId};
-use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::id::{BindingId, PackageId, ReceiptId, ReleaseId};
+use nv_stx_types::processing::{EvidenceState, ReceiptRef, ReleaseState};
 use nv_stx_types::{ArtifactDigest, Cbe, ProviderAttachment, ProviderRef};
+use prost::Message;
 use std::path::PathBuf;
 
 struct Fixture {
@@ -144,6 +145,8 @@ fn version_object() -> ObjectVersion {
         inline_payload: vec![],
         // q87 MP2: absent, not a Complete's version
         upload_id: vec![],
+        // S3.5 slice 2: absent, an ordinary (not derived) version
+        lineage_ref: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
@@ -292,6 +295,16 @@ fn positive(f: &Fixture) {
         ),
         // R5 (0.20): an absent field 64 was refused before 0.20 and is the zero-plugin state now
         "version-protection-absent" => expect_ok(f, &version_object()),
+        // S3.5 slice 2: field 24 present (16 bytes) between fields 21 and 64
+        "object-version-lineage" => expect_ok(
+            f,
+            &ObjectVersion {
+                payload_sha256: payload_sha(),
+                lineage_ref: b(0x47, 16),
+                provider_attachment: attachment(7, b(0xA5, 16)),
+                ..version_object()
+            },
+        ),
         "object-version-order" => expect_ok(
             f,
             &ObjectVersionOrder {
@@ -351,8 +364,9 @@ fn ct_md_04_publication_bodies_golden() {
     let (ok, bad): (Vec<_>, Vec<_>) = fx.iter().partition(|f| f.ok);
     assert_eq!(
         (ok.len(), bad.len()),
-        // 0.24 adds the payload_sha256 fixtures (R19); 0.22 adds version-user-metadata-empty-name (R3)
-        (15, 48),
+        // 0.24 adds the payload_sha256 fixtures (R19); 0.22 adds version-user-metadata-empty-name (R3); S3.5 slice 2
+        // adds object-version-lineage and four lineage_ref refusals
+        (16, 52),
         "fixture set changed: update both sides"
     );
     ok.iter().for_each(|f| positive(f));
@@ -481,6 +495,129 @@ fn writers_are_held_to_the_reader_rules() {
         })
         .is_err()
     );
+}
+
+/// The bytes of the publication-bodies fixture `name`, as the oracle laid them.
+fn fixture(name: &str) -> Vec<u8> {
+    load()
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no fixture {name}"))
+        .bytes
+}
+
+/// S3.5 slice 2: an ObjectVersion value of `body` under a namespace ObjectVersion key, with `caps` in its header.
+fn version_value(body: &[u8], caps: Vec<u16>) -> (nv_stx_metadata::key::KeyHeader, Vec<u8>) {
+    use nv_stx_metadata::key::{DomainClass, KeyBuf, read_header};
+    use nv_stx_metadata::value::{ValueHeader, ValueProtection, encode_value};
+    let (t, n) = ([0x31; 16], [0x32; 16]);
+    let kb = KeyBuf::namespace(&t, &n, 0x11).unwrap();
+    let kh = read_header(kb.as_bytes()).unwrap().0;
+    let h = ValueHeader {
+        domain: DomainClass::Namespace,
+        family: 0x11,
+        protection: ValueProtection::None,
+        schema_id: 0x0302,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant: t,
+        owner_namespace: n,
+        record_revision: 1,
+        required_caps: caps,
+        ext: vec![],
+    };
+    (kh, encode_value(&kh, &h, body).unwrap())
+}
+
+/// S3.5 slice 2 (SEAM-03 INV-MD-38/39): ObjectVersion field 24 `lineage_ref`.
+/// - Codec: absent or one non-zero 16-byte id on an object; the writer refuses what the reader refuses (the golden
+///   refusals are the fixtures), and `lineage()` never turns absence into an id.
+/// - Capability: `required_caps` is `md.lineage` (0x0005) exactly when the field is present.
+/// - Golden (ordinary version unchanged): the oracle's ordinary body is byte-identical to before (the fixture is
+///   unchanged by this slice, `md_bodies.py --check`), its required caps are none, and its value header carries a zero
+///   capability count, laid by hand from §3.5: magic 2, version 1, domain 1, family 1, protection 1, schema_id 2,
+///   schema_version 2, flags 2, tenant 16, namespace 16, revision 8 (52 bytes), then the u16 count at 52..54, ext_len
+///   at 54..58, body_len at 58..62, then the body.
+/// - DENY (INV-MD-39): a reader that does not know `md.lineage` refuses a lineage version's value
+///   (`MD_UNKNOWN_REQUIRED_CAPABILITY`), never stripping it; a reader that knows it reads it.
+#[test]
+fn s35_lineage_ref_codec_capability_and_ordinary_header() {
+    use nv_stx_metadata::authority::Record;
+    use nv_stx_metadata::records::binding_settings::{BINDING_SETTINGS_CAP, LINEAGE_CAP};
+    use nv_stx_metadata::records::publication::lineage_field_present;
+    use nv_stx_metadata::value::decode_value;
+    // codec ALLOW: present on an inline object too, read back typed
+    let derived = ObjectVersion {
+        lineage_ref: b(0x47, 16),
+        ..version_object()
+    };
+    let back: ObjectVersion = decode_body(&encode_body(&derived).unwrap()).unwrap();
+    assert_eq!(back.lineage().map(|a| *a.as_bytes()), Some([0x47; 16]));
+    assert_eq!(version_object().lineage(), None);
+    // codec DENY: short, zero, on a delete marker
+    for v in [
+        ObjectVersion {
+            lineage_ref: b(0x47, 15),
+            ..version_object()
+        },
+        ObjectVersion {
+            lineage_ref: vec![0; 16],
+            ..version_object()
+        },
+        ObjectVersion {
+            lineage_ref: b(0x47, 16),
+            kind: 2,
+            manifest_root: None,
+            logical_length: 0,
+            etag: vec![],
+            checksums: vec![],
+            content_type: vec![],
+            user_metadata: vec![],
+            ..version_object()
+        },
+    ] {
+        assert!(matches!(
+            encode_body(&v),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+    // capability: the field and the code go together
+    assert_eq!(LINEAGE_CAP, 0x0005);
+    assert!(Record::required_caps(&version_object()).is_empty());
+    assert_eq!(Record::required_caps(&derived), vec![LINEAGE_CAP]);
+    // the raw-field walk agrees with the decode, on the oracle's bytes
+    let ordinary = fixture("object-version-object");
+    let lineage = fixture("object-version-lineage");
+    assert!(!lineage_field_present(&ordinary).unwrap());
+    assert!(lineage_field_present(&lineage).unwrap());
+    assert!(lineage_field_present(&ordinary[..ordinary.len() - 1]).is_err());
+    // golden: the ordinary body and header, by hand
+    let (kh, v) = version_value(&ordinary, Record::required_caps(&version_object()));
+    assert_eq!(&v[..2], b"MD");
+    assert_eq!(&v[52..54], &[0, 0], "no required capability");
+    assert_eq!(&v[54..58], &[0, 0, 0, 0], "no ext");
+    assert_eq!(
+        &v[58..62],
+        &u32::try_from(ordinary.len()).unwrap().to_be_bytes()
+    );
+    assert_eq!(&v[62..62 + ordinary.len()], ordinary.as_slice());
+    assert_eq!(v.len(), 62 + ordinary.len() + 4, "then only the CRC");
+    // a reader of the baseline set reads the ordinary version
+    assert!(decode_value(&kh, &v, &[BINDING_SETTINGS_CAP]).is_ok());
+    // DENY: a reader that predates md.lineage refuses the lineage version, naming the capability
+    let derived_back: ObjectVersion = decode_body(&lineage).unwrap();
+    let (kh, v) = version_value(&lineage, Record::required_caps(&derived_back));
+    assert_eq!(&v[52..56], &[0, 1, 0x00, 0x05], "count 1, then md.lineage");
+    assert!(matches!(
+        decode_value(&kh, &v, &[BINDING_SETTINGS_CAP]),
+        Err(MdCodecError::UnknownRequiredCapability(0x0005))
+    ));
+    assert!(matches!(
+        decode_value(&kh, &v, &[]),
+        Err(MdCodecError::UnknownRequiredCapability(0x0005))
+    ));
+    // ALLOW: a reader that knows it reads it
+    assert!(decode_value(&kh, &v, &[BINDING_SETTINGS_CAP, LINEAGE_CAP]).is_ok());
 }
 
 /// R19 (SEAM-03 0.24): `payload_sha256` is absent (`None`, never zeros) or exactly 32 bytes, on an object only.
@@ -784,4 +921,218 @@ fn schema_ids_match_the_generated_registry() {
             || (r.2 >> 8 == 0x12 && r.1 == 0x90);
         assert!(ok, "schema_id 0x{:04X} for family 0x{:02X}", r.2, r.1);
     }
+}
+
+// ---- S3.3 (WP-D2-03): R6, required_receipts are strict SEAM-16 ReceiptRef v1 entries (OD-EXT-02 default (a)) ----
+
+/// A ref to receipt `[r; 16]` by binding `[0xB1; 16]` on hook 0x0006, with `evidence` and an expiry.
+fn rref(r: u8, evidence: EvidenceState) -> ReceiptRef {
+    ReceiptRef {
+        receipt: ReceiptId::from_bytes([r; 16]).unwrap(),
+        binding: BindingId::from_bytes([0xB1; 16]).unwrap(),
+        hook: 0x0006,
+        evidence,
+        expires_at_ms: Some(1_793_664_000_000),
+    }
+}
+
+/// A Released row at generation 4 carrying `refs` in the given order.
+fn with_refs(refs: &[ReceiptRef]) -> VersionReleaseRow {
+    VersionReleaseRow {
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        ..release()
+    }
+}
+
+/// Refused by the writer (`encode_body`) and by the reader (`decode_body` of the same bytes laid without the check).
+fn refused_both_ways(r: &VersionReleaseRow) {
+    assert!(
+        matches!(encode_body(r), Err(MdCodecError::ValueMalformed(_))),
+        "writer accepted {r:?}"
+    );
+    assert!(
+        matches!(
+            decode_body::<VersionReleaseRow>(&r.encode_to_vec()),
+            Err(MdCodecError::ValueMalformed(_))
+        ),
+        "reader accepted {r:?}"
+    );
+}
+
+// PRESERVE: a row with refs round-trips through the writer and the reader, and receipt_refs() reads them back; the
+// empty set (every ungated publication) is still accepted
+#[test]
+fn release_row_with_receipt_refs_round_trips() {
+    let refs = [
+        rref(1, EvidenceState::Clean),
+        ReceiptRef {
+            expires_at_ms: None,
+            ..rref(2, EvidenceState::Clean)
+        },
+    ];
+    let row = with_refs(&refs);
+    let bytes = encode_body(&row).unwrap();
+    let back: VersionReleaseRow = decode_body(&bytes).unwrap();
+    assert_eq!(back, row);
+    assert_eq!(back.receipt_refs().unwrap(), refs.to_vec());
+    let empty = VersionReleaseRow {
+        binding_set_generation: 0,
+        ..release()
+    };
+    assert_eq!(
+        decode_body::<VersionReleaseRow>(&encode_body(&empty).unwrap()).unwrap(),
+        empty
+    );
+    assert_eq!(empty.receipt_refs().unwrap(), vec![]);
+}
+
+// DENY: a malformed entry refuses the whole row on both paths, and receipt_refs() returns the error, never the good
+// entries before it
+#[test]
+fn deny_release_row_with_a_bad_ref_entry() {
+    let good = rref(1, EvidenceState::Clean).to_bytes();
+    let mut bad_version = rref(2, EvidenceState::Clean).to_bytes();
+    bad_version[0] = 0x02;
+    let mut evidence_0 = rref(2, EvidenceState::Clean).to_bytes();
+    evidence_0[39] = 0;
+    let mut wrong_kind = rref(2, EvidenceState::Clean).to_bytes();
+    wrong_kind[1..3].copy_from_slice(&0x0043u16.to_be_bytes());
+    for bad in [
+        good[..48].to_vec(),
+        [good.clone(), vec![0]].concat(),
+        bad_version,
+        evidence_0,
+        wrong_kind,
+        b(0x52, 16),
+    ] {
+        let row = VersionReleaseRow {
+            required_receipts: vec![good.clone(), bad],
+            ..release()
+        };
+        refused_both_ways(&row);
+        assert!(matches!(
+            row.receipt_refs(),
+            Err(MdCodecError::ValueMalformed(_))
+        ));
+    }
+}
+
+// DENY: a duplicate receipt ID and an unsorted set are refused (one canonical order: ascending receipt ID bytes)
+#[test]
+fn deny_release_row_with_a_duplicate_or_unsorted_set() {
+    refused_both_ways(&with_refs(&[
+        rref(1, EvidenceState::Clean),
+        rref(1, EvidenceState::Clean),
+    ]));
+    refused_both_ways(&with_refs(&[
+        rref(2, EvidenceState::Clean),
+        rref(1, EvidenceState::Clean),
+    ]));
+    // PRESERVE: the same two refs in ascending order are accepted
+    assert!(
+        encode_body(&with_refs(&[
+            rref(1, EvidenceState::Clean),
+            rref(2, EvidenceState::Clean)
+        ]))
+        .is_ok()
+    );
+}
+
+// DENY: 33 entries; PRESERVE: 32
+#[test]
+fn deny_release_row_with_33_refs() {
+    let refs: Vec<_> = (1..=33).map(|r| rref(r, EvidenceState::Clean)).collect();
+    refused_both_ways(&with_refs(&refs));
+    assert!(encode_body(&with_refs(&refs[..32])).is_ok());
+}
+
+// DENY: refs without a binding-set generation
+#[test]
+fn deny_release_row_with_refs_at_generation_0() {
+    refused_both_ways(&VersionReleaseRow {
+        binding_set_generation: 0,
+        ..with_refs(&[rref(1, EvidenceState::Clean)])
+    });
+}
+
+// DENY: Released while a counted receipt is not Clean (each non-Clean evidence state)
+#[test]
+fn deny_released_with_a_non_clean_ref() {
+    for e in [
+        EvidenceState::Pending,
+        EvidenceState::Malicious,
+        EvidenceState::Indeterminate,
+        EvidenceState::Error,
+        EvidenceState::Expired,
+    ] {
+        refused_both_ways(&with_refs(&[rref(1, EvidenceState::Clean), rref(2, e)]));
+        // PRESERVE: the same refs under a non-Released state (here Denied) are accepted
+        assert!(
+            encode_body(&VersionReleaseRow {
+                release_state: 3,
+                ..with_refs(&[rref(1, EvidenceState::Clean), rref(2, e)])
+            })
+            .is_ok()
+        );
+    }
+}
+
+// ALLOW: Released with every ref Clean passes check
+#[test]
+fn allow_released_with_every_ref_clean() {
+    let row = with_refs(&[rref(1, EvidenceState::Clean), rref(2, EvidenceState::Clean)]);
+    assert!(row.check().is_ok());
+    assert!(encode_body(&row).is_ok());
+}
+
+// Bound: 32 entries at the maximum entry length (expiry present), with every other field at its longest varint, fit
+// the family-0x81 value bound in a full MD value (§3.5 header and CRC included)
+#[test]
+fn the_32_ref_max_release_row_fits_the_value_bound() {
+    use nv_stx_metadata::key::{DomainClass, KeyBuf, read_header};
+    use nv_stx_metadata::value::{
+        MAX_VALUE_LEN, ValueHeader, ValueProtection, encode_value, max_value_len,
+    };
+    let refs: Vec<_> = (1..=32)
+        .map(|r| ReceiptRef {
+            expires_at_ms: Some(u64::MAX),
+            ..rref(r, EvidenceState::Clean)
+        })
+        .collect();
+    assert!(refs.iter().all(|r| r.to_bytes().len() == 49));
+    let row = VersionReleaseRow {
+        release_state: 1,
+        required_receipts: refs.iter().map(ReceiptRef::to_bytes).collect(),
+        binding_set_generation: u64::MAX,
+        changed_at_ns: i64::MIN,
+    };
+    let body = encode_body(&row).unwrap();
+    // 32 x (tag 1 + length 1 + 49) + state 2 + generation 11 + changed_at_ns 11
+    assert_eq!(body.len(), 1_656);
+    let (t, n) = ([0x11; 16], [0x22; 16]);
+    let key = read_header(KeyBuf::namespace(&t, &n, 0x81).unwrap().as_bytes())
+        .unwrap()
+        .0;
+    let value = encode_value(
+        &key,
+        &ValueHeader {
+            domain: DomainClass::Namespace,
+            family: 0x81,
+            protection: ValueProtection::None,
+            schema_id: VersionReleaseRow::SCHEMA_ID,
+            schema_version: 1,
+            flags: 0,
+            owner_tenant: t,
+            owner_namespace: n,
+            record_revision: u64::MAX,
+            required_caps: vec![],
+            ext: vec![],
+        },
+        &body,
+    )
+    .unwrap();
+    // fixed header 54 + ext length 4 + body length 4 + body + CRC 4
+    assert_eq!(value.len(), 1_722);
+    assert_eq!(max_value_len(&key), MAX_VALUE_LEN);
+    assert!(value.len() <= MAX_VALUE_LEN);
 }

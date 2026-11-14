@@ -51,6 +51,9 @@ mod product_rings;
 // started beside the product exec server
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_metadata;
+// S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_session;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -63,6 +66,8 @@ mod meta_host;
 mod meta_serve;
 // storage's own admission "now" (SEAM-13 §3.10 rule 2), the pure check a crash replay's recovery context waits on
 mod own_admission;
+// WP-D3-17 L2: storage's decision fetched from the agent over agent.svcadmit.local
+mod svcadmit_client;
 // pilot shortcut 7b.3 (1): the node mode is a constant, read at start with no supervisor-channel wait
 mod node_mode;
 // D9 E2b: the pool-open pass and the GET engine's hosting. P7: built in every build that links CP-014; the bed file's
@@ -88,9 +93,13 @@ mod exec;
 // S4.12 slice 1: the `ec_layout` key, the parity-coder injection point and the start's refusal without a coder
 #[cfg(feature = "data-path")]
 mod ec;
+// WP-M0-20 task 4c slice 1: `[kms]`, storage's data-KMS key provider over kms.local, built where the exec server is
+#[cfg(feature = "data-path")]
+mod kms;
 mod serve;
-// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler (bed metadata source builds) and the STATUS `time=` cell
-#[cfg(feature = "bed-config-source")]
+// TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
+// build with a data path (the bed's metadata source and the product start alike)
+#[cfg(feature = "data-path")]
 mod time_sampler;
 mod time_status;
 // D36 D9-2a (plan §4): the lease pools and the PUT ingress, wired by D9-4 like `exec`; unit-tested here
@@ -138,6 +147,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "bed-config-source")]
     log::install(&pools::spool::LOG);
     log::startup();
+    // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
+    #[cfg(feature = "data-path")]
+    exec::reserve_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
