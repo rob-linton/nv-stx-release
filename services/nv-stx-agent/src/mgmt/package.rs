@@ -373,6 +373,33 @@ struct Upload {
 
 /// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
 /// production-verified one always; a development-verified one only in `Development` at its own epoch.
+/// S2.3 task 5: the core upgrade's `signature_policy` plan check, the staged record's eligibility ([`eligible`]) at the
+/// persisted mode and epoch `now`, with a detail either way. A failure is `DEP_DEV_ONLY_ARTIFACT` (ruling R2).
+pub(crate) fn signature_policy_check(
+    mode: Mode,
+    epoch: Option<u64>,
+    now: ModeState,
+) -> crate::upgrade::start::Check {
+    use crate::upgrade::start::Check;
+    let at = epoch.map_or_else(|| "none".to_owned(), |e| e.to_string());
+    if eligible(mode, epoch, Some(now)) {
+        Check::Pass(format!(
+            "staged {mode:?} (development epoch {at}) at mode {}, epoch {}",
+            now.mode.as_str(),
+            now.epoch.get()
+        ))
+    } else {
+        Check::Fail(
+            dep::DEP_DEV_ONLY_ARTIFACT,
+            format!(
+                "signature_policy: a {mode:?} core accepted at development epoch {at} is not usable at mode {}, epoch {}",
+                now.mode.as_str(),
+                now.epoch.get()
+            ),
+        )
+    }
+}
+
 pub(crate) fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
     match mode {
         Mode::Production => true,
@@ -1748,7 +1775,7 @@ impl PackageHost {
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
         use crate::upgrade::request::{CoreUpdate, queue_core_update};
-        use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
+        use crate::upgrade::start::{self, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
         // a start reads its plan first (the journal alone, released before the staged record's lock)
         // who asked: the route's actor or node-root, whose audit record joins the 0x8041 record's batch
@@ -1790,12 +1817,13 @@ impl PackageHost {
             }
         };
         let digest = &digest;
-        // #1466 review M1: the staged record must be served; whether it is eligible at the node's mode and epoch now is
-        // the `signature_policy` check, decided under the mode lock below (S2.3 task 5: a start whose mode changed since
-        // its plan journals `failed_before_boundary` with the check's detail, never a silent refusal)
-        let (rec, _) = self
-            .served_record(digest)
-            .ok_or(CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        // #1466 review M1: the staged record must be served and eligible at the node's mode and epoch now (ruling R2:
+        // an ineligible core is refused with nothing journalled); the `signature_policy` check re-decides it under the
+        // mode lock below
+        let rec = self.staged_record(digest).map_err(|r| match r {
+            StagedRefusal::NotServed => CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND),
+            StagedRefusal::Ineligible(c) => CoreUpdateRefusal::Code(c),
+        })?;
         if rec.kind != ArtifactKind::Core {
             return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
         }
@@ -1827,26 +1855,9 @@ impl PackageHost {
                 .map(|(mode, epoch)| ModeState { mode, epoch })
                 .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?,
         };
-        // SEAM-19 INV-DEP-14 (S2.3 task 5): the staged core is usable at the persisted mode and epoch, read under the lock
-        let signature_policy = if eligible(rec.mode, rec.development_epoch, Some(mode)) {
-            Check::Pass(format!(
-                "staged {:?} at mode {}, epoch {}",
-                rec.mode,
-                mode.mode.as_str(),
-                mode.epoch
-            ))
-        } else {
-            Check::Fail(
-                dep::DEP_DEV_ONLY_ARTIFACT,
-                format!(
-                    "signature_policy: a {:?} core accepted at development epoch {:?} is not usable at mode {}, epoch {}",
-                    rec.mode,
-                    rec.development_epoch,
-                    mode.mode.as_str(),
-                    mode.epoch
-                ),
-            )
-        };
+        // SEAM-19 INV-DEP-14: the staged core is usable at the persisted mode and epoch, re-read under the lock (S2.3
+        // task 5: a real `signature_policy` check; it fails when a transition landed after the read above)
+        let signature_policy = signature_policy_check(rec.mode, rec.development_epoch, mode);
         let epoch =
             NonZeroU64::new(mode.epoch.get()).ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let node = j

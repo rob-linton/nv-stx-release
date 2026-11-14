@@ -635,12 +635,15 @@ fn the_readiness_driver_completes_a_committing_upgrade_without_a_get() {
     assert_eq!(slept.get(), before);
 }
 
-/// S2.3 task 5: `signature_policy` is a real check, decided under the mode lock. DENY: a development-only core on a
-/// production node fails it (`DEP_DEV_ONLY_ARTIFACT`): the plan route journals nothing, the local verb journals
-/// `failed_before_boundary` with the check's detail and queues nothing. ALLOW: a production core passes it.
-/// (`target_identity`'s manifest rule: the `upgrade::start` tests and the card-sources route test.)
+/// S2.3 task 5: `signature_policy` is a real check, the staged record's eligibility at the persisted mode and epoch.
+/// DENY: a development-only core on a production node is refused (`DEP_DEV_ONLY_ARTIFACT`, ruling R2: nothing
+/// journalled, nothing queued) by the plan route and the local verb; the check itself fails a development core outside
+/// its epoch. ALLOW: a production core passes it, and a development core at its own epoch.
 #[test]
 fn signature_policy_is_a_real_check() {
+    use crate::devmode::ModeState;
+    use crate::mgmt::package::signature_policy_check;
+    use crate::upgrade::start::Check;
     const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-dev-core"}"#;
     let dev = ArtifactDigest(sha256(DEV_MANIFEST));
     let d = tmp("upgrade-real-checks");
@@ -655,7 +658,6 @@ fn signature_policy_is_a_real_check() {
     let (_, admin) = tokens(&h);
     let p = Arc::clone(h.packages.as_ref().unwrap());
     let queue = d.0.join("queue");
-    // DENY: the plan route journals nothing
     let (_, _, b) = post(
         &h,
         &admin,
@@ -664,26 +666,39 @@ fn signature_policy_is_a_real_check() {
         &plan_body(&dev, "0", Some("0")),
     );
     assert_eq!(detail(&b), "DEP_DEV_ONLY_ARTIFACT", "{b}");
-    assert!(upgrade_records(&h).is_empty());
-    // DENY: the local verb journals the failing check, its detail, and queues nothing
-    let Err(CoreUpdateRefusal::Plan { code, .. }) =
+    assert_eq!(
         p.start_core_update(&dev, &queue, (1, 1), p.upgrade_sources())
-    else {
-        panic!("a development-only core must fail signature_policy on a production node");
-    };
-    assert_eq!(code, dep::DEP_DEV_ONLY_ARTIFACT);
-    let r = upgrade_records(&h).pop().unwrap();
-    assert_eq!(r.state, urec::StateCode::FailedBeforeBoundary);
-    assert_eq!(r.checks[0].result, urec::CheckResult::Pass);
-    assert_eq!(r.checks[3].result, urec::CheckResult::Fail);
-    let why = r.checks[3].detail.clone().unwrap();
-    assert!(
-        why.starts_with(
-            "signature_policy: a Development core accepted at development epoch Some(1)"
-        ),
-        "{why}"
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
     );
+    assert!(upgrade_records(&h).is_empty());
     assert_eq!(queued(&d.0), 0);
+    // the check itself, as the start path re-decides it under the mode lock
+    let state = |mode, epoch| ModeState {
+        mode,
+        epoch: nv_stx_types::generation::DevelopmentEpoch::new(epoch).unwrap(),
+    };
+    let fails = |c: Check| matches!(c, Check::Fail(code, d) if code == dep::DEP_DEV_ONLY_ARTIFACT && d.starts_with("signature_policy: "));
+    let production = state(nv_stx_config::devmode::NodeMode::Production, 2);
+    let development = state(nv_stx_config::devmode::NodeMode::Development, 2);
+    assert!(fails(signature_policy_check(
+        Mode::Development,
+        Some(2),
+        production
+    )));
+    assert!(fails(signature_policy_check(
+        Mode::Development,
+        Some(1),
+        development
+    )));
+    assert!(matches!(
+        signature_policy_check(Mode::Development, Some(2), development),
+        Check::Pass(_)
+    ));
+    assert!(matches!(
+        signature_policy_check(Mode::Production, None, production),
+        Check::Pass(_)
+    ));
     // ALLOW: a production core passes it
     p.start_core_update(&core(), &queue, (1, 1), p.upgrade_sources())
         .unwrap();
