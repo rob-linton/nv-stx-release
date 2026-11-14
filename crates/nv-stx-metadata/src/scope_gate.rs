@@ -64,10 +64,10 @@ use crate::authority::{
     FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
     FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
     FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
-    FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PrincipalKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose, TenantRecordKey,
-    Versioned,
+    FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
+    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose,
+    TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -102,11 +102,15 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
 }
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
-/// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B` and TenantNameIndex `0x02`,
-/// whose keys are system-scope. CP-019's `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
+/// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
+/// (P9 9b-3b) ProductRealm `0x03`, whose keys are system-scope. CP-019's `header_of` and its in-memory double stamp by
+/// this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
     purpose == ScopePurpose::ClusterBootstrap
-        && matches!(family, FAMILY_CLUSTER_BOOTSTRAP | FAMILY_TENANT_NAME_INDEX)
+        && matches!(
+            family,
+            FAMILY_CLUSTER_BOOTSTRAP | FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM
+        )
 }
 
 /// The purpose-level family table: whether `op` on (`domain`, `family`) is admitted under `purpose` before the cursor
@@ -123,8 +127,9 @@ pub fn family_admitted(
     }
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
-        // ruling of 13 November 2026) T1's three tenant rows, point gets and writes only: no range read, no delete. The
-        // headers, and insert-if-absent for the tenant rows, are the gate's (`own_key`, `put`)
+        // ruling of 13 November 2026) T1's three tenant rows and (P9 9b-3b) the first ProductRealm `0x03`, point gets and
+        // writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's
+        // (`own_key`, `put`)
         return domain == DomainClass::Administrative
             && matches!(
                 family,
@@ -132,6 +137,7 @@ pub fn family_admitted(
                     | FAMILY_TENANT_RECORD
                     | FAMILY_TENANT_NAME_INDEX
                     | FAMILY_PRINCIPAL
+                    | FAMILY_PRODUCT_REALM
             )
             && matches!(op, Get | Put);
     }
@@ -385,7 +391,8 @@ impl ScopeGate {
             (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) => {
                 self.boot_tenant_header.as_deref().unwrap_or_default()
             }
-            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX)
+            // (P9 9b-3b) 0x03 as 0x02: the system header, under a latched-tenant grant only
+            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM)
                 if self.boot_tenant_header.is_none() =>
             {
                 &[]
@@ -488,7 +495,10 @@ impl ScopeGate {
         if self.purpose == ScopePurpose::ClusterBootstrap
             && matches!(
                 R::FAMILY,
-                FAMILY_TENANT_RECORD | FAMILY_TENANT_NAME_INDEX | FAMILY_PRINCIPAL
+                FAMILY_TENANT_RECORD
+                    | FAMILY_TENANT_NAME_INDEX
+                    | FAMILY_PRINCIPAL
+                    | FAMILY_PRODUCT_REALM
             )
             && expected != Some(None)
         {

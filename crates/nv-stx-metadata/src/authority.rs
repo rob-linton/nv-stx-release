@@ -2550,14 +2550,8 @@ pub const FAMILY_LOCAL_CREDENTIAL: u8 = 0x25;
 /// 9b-3 writes the root's `0x03` and `0x05` at System and its `0x25` at `Tenant(t)`, `t` the latched tenant. The S1.18
 /// account lookup and session issue purposes widen this when they land.
 fn account_rows_tenant(scope: &MetadataScope) -> Option<&TenantId> {
-    if scope.purpose == ScopePurpose::ClusterBootstrap
-        && scope.domain == DomainClass::Administrative
-        && scope.namespace.is_none()
-    {
-        scope.tenant.as_ref()
-    } else {
-        None
-    }
+    // (P9 9b-3b) one rule with the tenant rows' key encoders: 9b-3's `bootstrap_tenant`
+    bootstrap_tenant(scope)
 }
 
 /// ProductRealm `0x03` key: System administrative scope, `01 20 00 03 ‖ realm_id`.

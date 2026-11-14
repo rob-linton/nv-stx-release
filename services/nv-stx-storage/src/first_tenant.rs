@@ -32,8 +32,10 @@ use nv_stx_kernel::bootstrap::{
 };
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MdError, MetadataAuthority, MetadataScope, TenantRecordKey, TxnOptions,
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, ProductRealmKey, TenantRecordKey,
+    TxnOptions,
 };
+use nv_stx_metadata::records::local_account::{ProductRealmBody, REALM_ACTIVE};
 use nv_stx_metadata::records::tenant_create::{TenantCreate, tenant_create_rows};
 use nv_stx_metadata::records::tenant_record::TenantRecord;
 use nv_stx_types::NamespaceScope;
@@ -425,14 +427,23 @@ async fn write_tenant_rows<A: MetadataAuthority>(
         root,
     });
     match insert_tenant(&mut txn, &scope, &rows).await {
-        Ok(TenantInsert::Inserted) => {
-            // the bootstrap scope's commit is self-marked (no marker row), as the latch's
-            txn.commit(None).await.map_err(internal)?;
-            Ok(TenantInsert::Inserted)
-        }
-        Ok(TenantInsert::AlreadyCreated) => {
-            let _ = txn.rollback().await;
-            Ok(TenantInsert::AlreadyCreated)
+        Ok(done) => {
+            // (P9 9b-3b) the first ProductRealm 0x03 in the same transaction: an equal row continues, a different one
+            // refuses; a resume whose tenant rows predate 9b-3b still gets it
+            let wrote = match first_realm(&mut txn, digest).await {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            if done == TenantInsert::Inserted || wrote {
+                // the bootstrap scope's commit is self-marked (no marker row), as the latch's
+                txn.commit(None).await.map_err(internal)?;
+            } else {
+                let _ = txn.rollback().await;
+            }
+            Ok(done)
         }
         Err(e) => {
             let _ = txn.rollback().await;
@@ -449,6 +460,41 @@ async fn write_tenant_rows<A: MetadataAuthority>(
                 TenantInsertError::Md(e) => internal(e),
             })
         }
+    }
+}
+
+/// (P9 9b-3b) The first ProductRealm `0x03` (SEAM-14 `realm.v1` minimal subset, Active) in T1's rows transaction, its
+/// id `nv_stx_identity::bootstrap::bootstrap_realm_id` of the latched statement's digest: the one derivation the agent's
+/// realm read (nv-stx8's ProductLogin) uses too. Insert-if-absent: `Ok(true)` when written, `Ok(false)` when an equal
+/// row is there (a resume).
+///
+/// # Errors
+/// [`StartRefused::Config`]: a row under that realm id with other content (an operator removes it; no restart changes
+/// it). [`StartRefused::Internal`]: the derivation or the store.
+async fn first_realm<T: GuardedTxn>(txn: &mut T, digest: [u8; 32]) -> Result<bool, StartRefused> {
+    let internal = |e: MdError| StartRefused::Internal(format!("first realm row: {}", e.code()));
+    let realm = nv_stx_identity::bootstrap::bootstrap_realm_id(&digest)
+        .map_err(|e| StartRefused::Internal(format!("first realm id not derived: {e:?}")))?;
+    let key = ProductRealmKey {
+        realm_id: *realm.as_bytes(),
+    };
+    let body = ProductRealmBody {
+        realm_id: realm.as_bytes().to_vec(),
+        state: REALM_ACTIVE,
+    };
+    match txn
+        .get_for_update::<ProductRealmBody>(&key)
+        .await
+        .map_err(internal)?
+    {
+        None => {
+            txn.put_if_revision(&key, &body, None).map_err(internal)?;
+            Ok(true)
+        }
+        Some(held) if held.record == body => Ok(false),
+        Some(_) => Err(StartRefused::Config(
+            "first realm row exists with other content".to_owned(),
+        )),
     }
 }
 

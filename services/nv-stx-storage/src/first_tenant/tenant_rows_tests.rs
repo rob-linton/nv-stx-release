@@ -7,6 +7,10 @@
 //!   entropy is never asked again) and writes nothing;
 //! - deny: no latch, or a latch naming another tenant, is `Config` with nothing written; the name held by another
 //!   tenant is `Config` with nothing written.
+//! - (9b-3b) the product realm row 0x03 is written in the same commit, its id from the shared
+//!   `nv_stx_identity::bootstrap::bootstrap_realm_id` and checked against an independent (Python hashlib) vector; a
+//!   resume that finds the tenant rows but not the realm row adds it; a realm row with other content is `Config` with
+//!   nothing written.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -237,7 +241,13 @@ fn p9_9b3_allow_t1_writes_the_tenant_rows_once_and_resumes_on_the_same_root() {
         TenantInsert::Inserted
     );
     let rows = store.rows.lock().unwrap().clone();
-    assert_eq!(rows.len(), 4);
+    // the latch, 0x01, 0x02, 0x04 and (9b-3b) the first ProductRealm 0x03
+    assert_eq!(rows.len(), 5);
+    let realm = ProductRealmBody::decode_body(&rows[&realm_key()], 1).unwrap();
+    assert_eq!(
+        (realm.realm_id, realm.state),
+        (REALM_D5.to_vec(), REALM_ACTIVE)
+    );
     let mut k01 = vec![0x01, 0x20, 0x01];
     k01.extend([0x0A; 16]);
     k01.push(0x01);
@@ -253,6 +263,58 @@ fn p9_9b3_allow_t1_writes_the_tenant_rows_once_and_resumes_on_the_same_root() {
     assert_eq!(other.0, 9, "a resume never draws a second root");
     assert_eq!(drawn, 1);
     assert_eq!(*store.rows.lock().unwrap(), rows);
+}
+
+/// (9b-3b) SHA-256("nv-stx/bootstrap/realm/v1" ‖ [0xD5; 32])[..16], from Python's hashlib (an independent oracle).
+const REALM_D5: [u8; 16] = [
+    0xB4, 0x14, 0xC2, 0xD2, 0x52, 0x32, 0x12, 0x82, 0x57, 0x53, 0x9E, 0xDE, 0xBE, 0x5F, 0xF5, 0x3F,
+];
+
+/// The ProductRealm `0x03` key bytes for [`REALM_D5`]: `01 20 00 03 ‖ realm_id` (system administrative header).
+fn realm_key() -> Vec<u8> {
+    let mut k = vec![0x01, 0x20, 0x00, 0x03];
+    k.extend(REALM_D5);
+    k
+}
+
+/// ALLOW (9b-3b): a resume whose tenant rows predate 9b-3b (no 0x03 yet) writes the realm row and nothing else.
+#[test]
+fn p9_9b3b_allow_a_resume_without_the_realm_row_adds_it() {
+    let store = Store::default();
+    latch(&store, 0x0A);
+    write(&store, 0x0A, "acme", &mut Counter(0)).unwrap();
+    store.rows.lock().unwrap().remove(&realm_key()).unwrap();
+    let before = store.rows.lock().unwrap().clone();
+    assert_eq!(
+        write(&store, 0x0A, "acme", &mut Counter(9)).unwrap(),
+        TenantInsert::AlreadyCreated
+    );
+    let after = store.rows.lock().unwrap().clone();
+    assert_eq!(after.len(), before.len() + 1);
+    assert!(after.contains_key(&realm_key()));
+    assert!(before.iter().all(|(k, v)| after.get(k) == Some(v)));
+}
+
+/// DENY (9b-3b): a realm row with other content under the derived id: `Config`, nothing written (no tenant row).
+#[test]
+fn p9_9b3b_deny_a_conflicting_realm_row_writes_nothing() {
+    let store = Store::default();
+    latch(&store, 0x0A);
+    let mut body = Vec::new();
+    ProductRealmBody {
+        realm_id: REALM_D5.to_vec(),
+        state: 2,
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    store.rows.lock().unwrap().insert(realm_key(), body);
+    let before = store.rows.lock().unwrap().clone();
+    let r = write(&store, 0x0A, "acme", &mut Counter(0));
+    assert!(
+        matches!(&r, Err(StartRefused::Config(m)) if m.contains("first realm row")),
+        "{r:?}"
+    );
+    assert_eq!(*store.rows.lock().unwrap(), before);
 }
 
 /// DENY: no latch, or a latch naming another tenant: `Config`, nothing written.

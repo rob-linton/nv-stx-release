@@ -561,8 +561,8 @@ fn wp_d1_07_feed_delivery_reads_its_own_bindings_and_writes_none() {
 
 /// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1; 9b-3, nv-stx5's ruling of 13 November 2026) The ClusterBootstrap gate,
 /// against a hand-written oracle: get and put of the administrative ClusterBootstrap `0x2B` latch and of T1's
-/// TenantRecord `0x01`, TenantNameIndex `0x02` and Principal `0x04` only (their headers and insert-if-absent are the
-/// per-key checks, [`p9_9b3_bootstrap_tenant_rows_headers_and_inserts`]). DENY: every other family, domain and op; a
+/// TenantRecord `0x01`, TenantNameIndex `0x02`, Principal `0x04` and (9b-3b) ProductRealm `0x03` only (their headers
+/// and insert-if-absent are the per-key checks, [`p9_9b3_bootstrap_tenant_rows_headers_and_inserts`]). DENY: every other family, domain and op; a
 /// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header; a tenant row
 /// under the latch scope, which carries no tenant. ALLOW: get and put of `01 20 00 2B`.
 #[test]
@@ -581,7 +581,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x04)
+                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04)
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -592,7 +592,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 8);
+    assert_eq!(admitted, 10);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -642,21 +642,32 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         g.get::<crate::records::tenant_record::TenantRecord>(&t01),
         "a tenant 0x01 under the latch scope",
     );
+    // (9b-3b) nor the realm row: 0x03 is reachable under a latched-tenant grant only
+    let r03 = crate::authority::ProductRealmKey {
+        realm_id: [0xB4; 16],
+    }
+    .key_bytes()
+    .unwrap();
+    scope_violation(
+        g.get::<crate::records::local_account::ProductRealmBody>(&r03),
+        "a 0x03 under the latch scope",
+    );
 }
 
 /// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
 /// key encoders take the tenant from the scope, and the gate pins each family to its one header and to
 /// insert-if-absent. ALLOW: get and insert of `t`'s 0x01 and of a 0x04 homed `Tenant(t)` under `01 20 01 ‖ t`, of a
-/// 0x02 under `01 20 00`, and the latch re-read. DENY, per family: a forged header (another tenant, or the other
-/// scope), an overwrite or a compare-and-set put, a delete; and the encoders refuse another tenant's key.
+/// 0x02 and (9b-3b) a 0x03 under `01 20 00`, and the latch re-read. DENY, per family: a forged header (another tenant,
+/// or the other scope), an overwrite or a compare-and-set put, a delete; and the encoders refuse another tenant's key.
 #[test]
 fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
     use crate::authority::{
-        ClusterBootstrapKey, PrincipalKey, TenantNameIndexKey, TenantRecordKey,
+        ClusterBootstrapKey, PrincipalKey, ProductRealmKey, TenantNameIndexKey, TenantRecordKey,
     };
     use crate::key::{AdminScope, KeyBuf};
     use crate::records::cluster_bootstrap::ClusterBootstrap;
     use crate::records::cluster_session::PrincipalRecord;
+    use crate::records::local_account::{ProductRealmBody, REALM_ACTIVE};
     use crate::records::tenant_name_index::TenantNameIndex;
     use crate::records::tenant_record::TenantRecord;
     use nv_stx_types::generation::CredentialGeneration;
@@ -773,6 +784,35 @@ fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
     scope_violation(
         g.put(&k02t, &idx, Some(None)),
         "0x02 put under a tenant header",
+    );
+    // (9b-3b) ProductRealm 0x03: ALLOW get and insert under `01 20 00 03 ‖ realm`; DENY overwrite, compare-and-set,
+    // delete, and the realm under a tenant header
+    let k03 = ProductRealmKey {
+        realm_id: [0xB4; 16],
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want03 = vec![0x01, 0x20, 0x00, 0x03];
+    want03.extend([0xB4; 16]);
+    assert_eq!(k03, want03);
+    let realm = ProductRealmBody {
+        realm_id: vec![0xB4; 16],
+        state: REALM_ACTIVE,
+    };
+    g.get::<ProductRealmBody>(&k03).unwrap();
+    g.put(&k03, &realm, Some(None)).unwrap();
+    for exp in [None, Some(Some(3))] {
+        scope_violation(g.put(&k03, &realm, exp), "a 0x03 overwrite");
+    }
+    scope_violation(g.delete::<ProductRealmBody>(&k03), "a 0x03 delete");
+    let k03t = forged(AdminScope::Tenant(*t.as_bytes()), 0x03, &[0xB4; 16]);
+    scope_violation(
+        g.get::<ProductRealmBody>(&k03t),
+        "0x03 under a tenant header",
+    );
+    scope_violation(
+        g.put(&k03t, &realm, Some(None)),
+        "0x03 put under a tenant header",
     );
     // DENY: the encoders take the tenant from the scope, never from the key
     scope_violation(
