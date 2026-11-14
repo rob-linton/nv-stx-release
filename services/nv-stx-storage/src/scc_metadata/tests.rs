@@ -698,6 +698,67 @@ fn the_grant_needs_a_synchronised_clock_and_lives_at_most_the_cap() {
     assert_eq!(reads.get(), 3);
 }
 
+/// WP-D3-17 L2b coverage (operator ruling q122) at the mint `ProductHandler::live` feeds: `live` now passes storage's
+/// own-admission answer as `admitted_now().ok()` (before L2b a stale feed answered `ERR_DEPENDENCY_UNAVAILABLE` there).
+/// The answer itself on a stale feed (admitted; `Expired`/`Revoked` refused) is
+/// `acceptor::product_tests::l2b_stale_feed_never_extends_an_expired_decision_and_the_own_admission_follows_its_entries`;
+/// `live` reads the namespace through a TiKV-backed authority, so this test drives the mint with the view `live`
+/// builds from each answer.
+/// - DENY: no admission (`None`: expired, revoked or invalid) mints no grant, concealed (`ERR_CONCEALED_NOT_FOUND`),
+///   never `ERR_DEPENDENCY_UNAVAILABLE`, though the namespace is present and the clock and deadline are good.
+/// - ALLOW pair: the same view with the admission mints the grant for the namespace.
+#[test]
+fn l2b_a_refused_own_admission_mints_no_grant_concealed_and_an_admitted_one_mints() {
+    use crate::own_admission::NotAdmitted;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    for why in [
+        NotAdmitted::Expired,
+        NotAdmitted::Revoked,
+        NotAdmitted::Invalid,
+    ] {
+        // what `live` makes of the probe's refusal
+        let answer: Result<nv_stx_types::context::AdmissionRef, NotAdmitted> = Err(why);
+        let admission = answer.ok();
+        let live = |s| -> Result<ProfileLive, ErrorCode> {
+            Ok(ProfileLive {
+                admission,
+                ..admitted_live(s)
+            })
+        };
+        assert_eq!(
+            grant_for(
+                grant_scope(),
+                1_800_000_002_000,
+                clock(now, 0),
+                live,
+                &local
+            )
+            .unwrap_err(),
+            err::ERR_CONCEALED_NOT_FOUND,
+            "{why:?}"
+        );
+    }
+    // ALLOW pair
+    let answer: Result<nv_stx_types::context::AdmissionRef, NotAdmitted> = Ok(local.admission);
+    let admission = answer.ok();
+    let live = |s| -> Result<ProfileLive, ErrorCode> {
+        Ok(ProfileLive {
+            admission,
+            ..admitted_live(s)
+        })
+    };
+    let g = grant_for(
+        grant_scope(),
+        1_800_000_002_000,
+        clock(now, 0),
+        live,
+        &local,
+    )
+    .unwrap();
+    assert_eq!(g.scope(), grant_scope());
+}
+
 // KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
 // CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
 
@@ -1282,4 +1343,64 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     let ok = profile_answer(Ok(updated(false)), grant_scope(), &RID, commit);
     assert_eq!(ok.status, 200);
     assert!(!ok.audit_ref.is_empty());
+}
+
+/// S4.7 slice 5, nv-stx5's condition (3): a kernel grant carries the operation it was minted for, and each metadata
+/// scope takes only its own. DENY: a security-profile grant never builds a role-binding scope, and a role-binding grant
+/// never builds a profile scope (`MD_SCOPE_VIOLATION`). ALLOW: each grant builds its own operation's scope.
+#[test]
+fn s47_5_a_grant_builds_only_its_own_operations_scope() {
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_types::context::NamespaceAdminOp;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    let mint = |op| {
+        grant_for_op(
+            op,
+            grant_scope(),
+            1_800_000_002_000,
+            clock(now, 0),
+            |s| Ok(admitted_live(s)),
+            &local,
+        )
+        .unwrap()
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let actor = nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    // DENY both ways
+    let profile = mint(NamespaceAdminOp::SecurityProfileUpdate);
+    assert_eq!(profile.op(), NamespaceAdminOp::SecurityProfileUpdate);
+    assert_eq!(
+        MetadataScope::for_role_binding_admin(profile, commit, actor, None)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(
+        MetadataScope::for_namespace_profile(
+            mint(NamespaceAdminOp::RoleBindingWrite),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    // ALLOW each its own
+    let p = MetadataScope::for_namespace_profile(
+        mint(NamespaceAdminOp::SecurityProfileUpdate),
+        commit,
+        actor,
+    )
+    .unwrap();
+    assert_eq!(p.purpose(), ScopePurpose::NamespaceProfileAdmin);
+    let r = MetadataScope::for_role_binding_admin(
+        mint(NamespaceAdminOp::RoleBindingWrite),
+        commit,
+        actor,
+        Some(actor),
+    )
+    .unwrap();
+    assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
+    assert_eq!(r.binding_subject(), Some(&actor));
 }

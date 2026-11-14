@@ -32,7 +32,7 @@ use std::time::Instant;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
-use nv_stx_errors::{ErrorCode, NvStxError, dm, err};
+use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_kernel::resources::admission::QuotaCommit;
@@ -1012,17 +1012,15 @@ where
             a.bench.as_ref().is_some_and(|b| b.ack.chained()),
         );
     }
-    // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is a host bug, answered
-    // before any byte (fail closed, never a silent fallback to one pool)
-    let coded = match ec_plan.map(|plan| put.set_ec(plan)) {
-        None => false,
-        Some(Ok(on)) => on,
-        Some(Err(e)) => {
-            tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
-            return Err(failure(RpcStatus::Failed, err::ERR_INTERNAL));
-        }
+    // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is answered before any byte
+    // (fail closed, never a silent fallback to one pool), its W1 reservation returned below. Only a PUT W1 admitted
+    // takes its plan: `set_ec` may wait for gather budget
+    let (coded, ec_refused) = match ec_plan.filter(|_| w1.is_ok()).map(|plan| put.set_ec(plan)) {
+        None => (false, None),
+        Some(Ok(on)) => (on, None),
+        Some(Err(e)) => (false, Some(ec_refusal(&e))),
     };
-    if let Some(plan) = a.stripe.filter(|_| !coded)
+    if let Some(plan) = a.stripe.filter(|_| !coded && ec_refused.is_none())
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1046,9 +1044,10 @@ where
         early: a.early_windows,
         put_zero_copy: a.put_zero_copy,
     };
-    let out = match w1 {
-        Ok(()) => serve_put(&mut put, &drive, io),
-        Err(r) => Err(r.into()),
+    let out = match (w1, ec_refused) {
+        (Ok(()), None) => serve_put(&mut put, &drive, io),
+        (Ok(()), Some(f)) => Err(f),
+        (Err(r), _) => Err(r.into()),
     };
     // SEAM-21 INV-ADM-09: (R5) a PUT that ended without committing returns its reservation, except one whose
     // publication's outcome is still open (an unresolved IO_COMMIT_AMBIGUOUS): its holder is not fenced
@@ -1068,6 +1067,17 @@ where
         a.rt,
     );
     out
+}
+
+/// S4.12: the answer to a PUT whose EC plan `PutSession::set_ec` refused, before any byte. SEAM-05 INV-IO-40: no gather
+/// budget for the stripe within its bounded wait is FAILED `IO_ADMISSION_REJECTED`, which the lb renders `503 SlowDown`
+/// (the PUT is never written plain under the EC layout); any other refusal is a host bug, `ERR_INTERNAL`.
+pub(crate) fn ec_refusal(e: &NvStxError) -> PutFailure {
+    if e.code() == io::IO_ADMISSION_REJECTED {
+        return failure(RpcStatus::Failed, io::IO_ADMISSION_REJECTED);
+    }
+    tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
+    failure(RpcStatus::Failed, err::ERR_INTERNAL)
 }
 
 /// The `kernel.quota.reserve` span's outcome (S2.10 c) from W1's result and the decision it left on the PUT: refused,

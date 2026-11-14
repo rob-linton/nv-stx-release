@@ -133,6 +133,9 @@ pub struct XfsLifecycle {
     /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none);
     /// `None` takes the opened pool's media-class default ([`crate::store::default_small_record_lanes`]).
     small_record_lanes: Option<u8>,
+    /// [`XfsStore::with_large_record_lanes`] for every store this lifecycle opens; `None` is 1 (no fan-out). Storage
+    /// always sets it from its `[metadata] large_record_lanes` key (default 4).
+    large_record_lanes: Option<u8>,
     /// S6.29: [`XfsStore::with_data_io`] for every store this lifecycle opens (default: buffered, no write advice).
     data_io: DataIo,
 }
@@ -144,6 +147,7 @@ impl XfsLifecycle {
             facts: Box::new(RealMountFacts),
             plain_dir: false,
             small_record_lanes: None,
+            large_record_lanes: None,
             data_io: DataIo::default(),
         }
     }
@@ -162,6 +166,20 @@ impl XfsLifecycle {
     pub fn with_small_record_lanes(mut self, n: u8) -> Self {
         self.small_record_lanes = Some(n);
         self
+    }
+
+    /// Storage's `[metadata] large_record_lanes`: every store this lifecycle opens spreads large-record batches over
+    /// `n` lanes per key ([`XfsStore::with_large_record_lanes`]). Without it each store keeps one.
+    #[must_use]
+    pub fn with_large_record_lanes(mut self, n: u8) -> Self {
+        self.large_record_lanes = Some(n);
+        self
+    }
+
+    /// The large-record lanes per key every store this lifecycle opens is given: the configured count, else 1.
+    #[must_use]
+    pub fn large_record_lanes(&self) -> u8 {
+        self.large_record_lanes.unwrap_or(1)
     }
 
     /// Test hook: back to the media-class default (the test lifecycle starts at one lane).
@@ -196,6 +214,7 @@ impl XfsLifecycle {
             facts,
             plain_dir: false,
             small_record_lanes: Some(1),
+            large_record_lanes: None,
             data_io: DataIo::default(),
         }
     }
@@ -304,10 +323,19 @@ impl XfsLifecycle {
             self.small_record_lanes
                 .unwrap_or_else(|| crate::store::default_small_record_lanes(d.media_class)),
         )
+        .with_large_record_lanes(self.large_record_lanes())
         // segment recycling (XO format approval, 10 Nov 2026): every pool this lifecycle opens reuses dead segments
         .with_segment_recycling(true)
         .with_data_io(self.data_io);
-        Ok(OpenPool { store, _lock: lock })
+        // OD-PF-16 (SEAM-04 §3.7): rolled lanes and lanes idle for 60 s are sealed off the PUT path
+        let store = Arc::new(store);
+        let sealer =
+            XfsStore::spawn_sealer(&store, crate::store::SEAL_SWEEP, crate::store::SEAL_IDLE)?;
+        Ok(OpenPool {
+            store,
+            _sealer: sealer,
+            _lock: lock,
+        })
     }
 }
 
@@ -362,9 +390,11 @@ impl PoolLifecycle for XfsLifecycle {
     }
 }
 
-/// An opened pool: the store, and the `LOCK` fd whose `flock` is released when this is dropped.
+/// An opened pool: the store, its sealer (OD-PF-16), and the `LOCK` fd whose `flock` is released when this is dropped.
+/// Fields drop in order: the sealer is stopped and joined before the lock is released.
 pub struct OpenPool {
-    store: XfsStore,
+    store: Arc<XfsStore>,
+    _sealer: crate::store::Sealer,
     _lock: OwnedFd,
 }
 
@@ -441,6 +471,15 @@ impl EncodedStore for OpenPool {
         dead: &[nv_stx_types::id::RecordId],
     ) -> Result<(), PfError> {
         self.store.reclaim_dead_segment(scope, segment, dead).await
+    }
+
+    // S4.3: forwarded, or the trait's default would refuse every relocation on an open pool
+    async fn relocate(
+        &self,
+        scope: &StoreScope,
+        plan: &nv_stx_encoded_store::store::RelocationPlan,
+    ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
+        self.store.relocate(scope, plan).await
     }
 }
 

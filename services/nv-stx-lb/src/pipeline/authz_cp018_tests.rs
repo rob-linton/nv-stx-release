@@ -87,6 +87,7 @@ fn policy() -> Vec<u8> {
 /// stored policy.
 fn snap(p: u8, doc: Vec<u8>) -> PolicySnapshot {
     PolicySnapshot {
+        role_grants: None,
         scope: scope(),
         bucket: Some(bucket()),
         policy_generation: PolicyGeneration::new(7).unwrap(),

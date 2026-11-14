@@ -51,6 +51,34 @@
 //!   - `rsv_ns_n`: namespaces whose reading was observed in the interval; `rsv_ns`: the top 4 of them by max `used`,
 //!     `<namespace>=<min>/<max>/<last>` joined by `,` (`used` = unsealed + pending, as the tier reads it).
 //!
+//! The seal-phase line (the S6.20 follow-up: `sealer_cpu_ns` is ~0.6 % of `sealer_ns`, so a sealing commit mostly
+//! waits; this line says on what). The same knob and reporter thread write a SECOND `nvstx.prof` INFO line,
+//! `prof="storage.reserve.seal"`, right after the line above every [`INTERVAL`] ([`emit_phases`]). The 31-field line
+//! above is unchanged, and a reader matching `"prof":"storage.reserve"` exactly never matches this one. Each seal
+//! transaction stamps the wall time of its awaited metadata calls ([`Phases`], built from the seal's own stamp, so the
+//! off path adds no load), in the order the seal runs them:
+//! - `begin`: `MetadataAuthority::begin` (on CP-019 the transaction's start timestamp);
+//! - `get`: the unlocked read of the partition's `audit-sealer` cursor row (D36's look before locking);
+//! - `scan`: each outbox range read (`outbox_class_after`), one sample per page: a seal may read several pages, and
+//!   reads again from the locked cursor when it moved;
+//! - `lock`: the cursor row's `get_for_update` (the pessimistic lock);
+//! - `prev`: the newest AuditBatch read (`last_audit_batch`, the chain's previous digest);
+//! - `insert`: the batch insert and the cursor write (two `put_if_revision`s; synchronous, buffered in the
+//!   transaction: on CP-019 the writes reach the store in the commit);
+//! - `commit`: `commit_placed`, from submit to the store's answer;
+//! - `rollback`: the rollback of a seal that committed nothing.
+//!
+//! Fields of the line: 20 (`prof`, `interval_s`, then 18 of the form `n/sum/max`: samples, nanosecond sum and
+//! nanosecond max over the interval), split by the seal's outcome: `batch_*` for the seals that committed a batch
+//! (the seals `sealer_ns` times), `other_*` for the rest (nothing to seal, paused, failed). `batch_wall` and
+//! `other_wall` are the seals' own wall time from the stamp `sealer_ns` uses; then one field per phase
+//! (`<outcome>_begin`, `_get`, `_scan`, `_lock`, `_prev`, `_insert`, `_commit`, `_rollback`). The phases run one after
+//! another inside one future, so their sum is at most the seal's wall time; the rest is the seal's synchronous work
+//! (planning, encoding, signing: `sealer_cpu_ns`) and the time it was ready but not polled between phases. Not
+//! measurable here: a phase's time includes the time its completed call waited to be polled on the sealer's one
+//! thread, behind the other seals in flight, and no stamp inside one future can separate that from the store's
+//! latency. This line does not try.
+//!
 //! This module exists in every `data-path` build; the reserve's sites record only in a `bed-config-source` build, as
 //! the reserve itself does.
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -91,6 +119,7 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(INTERVAL);
                 emit();
+                emit_phases();
             }
         });
     if spawned.is_ok() {
@@ -351,6 +380,182 @@ pub(crate) fn seal(t: Option<Instant>, cpu_ns: u64, s: Seal) {
     }
 }
 
+/// The phases of one seal transaction (module doc, the seal-phase line).
+const PHASES: usize = 8;
+
+/// measurement-only: one awaited metadata call (or the buffered writes) of a seal transaction, in the order a seal
+/// runs them (module doc, the seal-phase line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Begin,
+    Get,
+    Scan,
+    Lock,
+    Prev,
+    Insert,
+    Commit,
+    Rollback,
+}
+
+impl Phase {
+    /// Every phase, in the line's field order.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; PHASES] = [
+        Self::Begin,
+        Self::Get,
+        Self::Scan,
+        Self::Lock,
+        Self::Prev,
+        Self::Insert,
+        Self::Commit,
+        Self::Rollback,
+    ];
+}
+
+/// One phase's samples: how many, their nanosecond sum and their nanosecond max.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sample {
+    pub(crate) n: u64,
+    pub(crate) ns: u64,
+    pub(crate) max: u64,
+}
+
+impl Sample {
+    fn add(&mut self, ns: u64) {
+        self.n = self.n.saturating_add(1);
+        self.ns = self.ns.saturating_add(ns);
+        self.max = self.max.max(ns);
+    }
+}
+
+/// measurement-only: one seal transaction's phase samples, kept in the seal's own future (no atomic, no lock). It
+/// records only when built from a stamp ([`stamp`], the one the seal's `sealer_ns` uses): off, [`Phases::start`]
+/// answers `None` without reading a clock, and [`Phases::end`] records nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Phases {
+    on: bool,
+    s: [Sample; PHASES],
+}
+
+impl Phases {
+    /// A seal's phases, recording when the seal's stamp `t` exists.
+    pub(crate) fn new(t: Option<Instant>) -> Self {
+        Self {
+            on: t.is_some(),
+            s: [Sample::default(); PHASES],
+        }
+    }
+
+    /// A phase begins: its stamp when recording.
+    #[inline]
+    pub(crate) fn start(&self) -> Option<Instant> {
+        self.on.then(Instant::now)
+    }
+
+    /// The phase `ph`, begun at `s` ([`Self::start`]), ended (whatever its result).
+    #[inline]
+    pub(crate) fn end(&mut self, ph: Phase, s: Option<Instant>) {
+        if let (Some(s), Some(slot)) = (s, self.s.get_mut(ph as usize)) {
+            slot.add(since(s));
+        }
+    }
+
+    /// The samples of `ph` so far.
+    #[cfg(test)]
+    pub(crate) fn get(&self, ph: Phase) -> Sample {
+        self.s.get(ph as usize).copied().unwrap_or_default()
+    }
+}
+
+/// One `n/sum/max` field's interval counters.
+struct Slot {
+    n: AtomicU64,
+    ns: AtomicU64,
+    max: AtomicU64,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Self {
+            n: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, s: Sample) {
+        if s.n == 0 {
+            return;
+        }
+        add(&self.n, s.n);
+        add(&self.ns, s.ns);
+        self.max.fetch_max(s.max, Relaxed);
+    }
+
+    /// `n/sum/max` over the interval, and a reset.
+    fn take(&self) -> String {
+        format!("{}/{}/{}", take(&self.n), take(&self.ns), take(&self.max))
+    }
+}
+
+/// The seal-phase line's counters for one outcome: the seals' wall time, then each phase in [`Phase`] order.
+struct Outcome {
+    wall: Slot,
+    phase: [Slot; PHASES],
+}
+
+impl Outcome {
+    const fn new() -> Self {
+        Self {
+            wall: Slot::new(),
+            phase: [const { Slot::new() }; PHASES],
+        }
+    }
+
+    /// The outcome's 9 fields in line order (`wall`, then each phase), and a reset.
+    fn take(&self) -> [String; 1 + PHASES] {
+        core::array::from_fn(|i| match i.checked_sub(1) {
+            None => self.wall.take(),
+            Some(p) => self.phase.get(p).map_or_else(String::new, Slot::take),
+        })
+    }
+}
+
+/// The seal-phase line's interval counters: seals that committed a batch, and the rest.
+struct PhaseCounters {
+    batch: Outcome,
+    other: Outcome,
+}
+
+impl PhaseCounters {
+    const fn new() -> Self {
+        Self {
+            batch: Outcome::new(),
+            other: Outcome::new(),
+        }
+    }
+
+    /// One seal of wall time `wall_ns` with phases `p`, which committed a batch (`committed`) or not.
+    fn record(&self, wall_ns: u64, p: &Phases, committed: bool) {
+        let o = if committed { &self.batch } else { &self.other };
+        let mut wall = Sample::default();
+        wall.add(wall_ns);
+        o.wall.add(wall);
+        for (slot, s) in o.phase.iter().zip(p.s.iter()) {
+            slot.add(*s);
+        }
+    }
+}
+
+static P: PhaseCounters = PhaseCounters::new();
+
+/// One seal transaction, begun at `t` (the stamp [`seal`] got), with its phases `p`; it committed a batch
+/// (`committed`) or not. Off (`t` is `None`): nothing recorded.
+pub(crate) fn phases(t: Option<Instant>, p: &Phases, committed: bool) {
+    let Some(t) = t else { return };
+    P.record(since(t), p, committed);
+}
+
 /// A sealer kick (every partition of a namespace queued).
 pub(crate) fn kicked() {
     if on() {
@@ -575,6 +780,60 @@ pub(crate) fn emit() {
     );
 }
 
+/// measurement-only: writes the interval's seal-phase `nvstx.prof` line (module doc) and resets its counters.
+pub(crate) fn emit_phases() {
+    emit_phases_of(&P);
+}
+
+fn emit_phases_of(c: &PhaseCounters) {
+    let [
+        b_wall,
+        b_begin,
+        b_get,
+        b_scan,
+        b_lock,
+        b_prev,
+        b_insert,
+        b_commit,
+        b_rollback,
+    ] = c.batch.take();
+    let [
+        o_wall,
+        o_begin,
+        o_get,
+        o_scan,
+        o_lock,
+        o_prev,
+        o_insert,
+        o_commit,
+        o_rollback,
+    ] = c.other.take();
+    tracing::info!(
+        target: "nvstx.prof",
+        prof = "storage.reserve.seal",
+        interval_s = INTERVAL.as_secs(),
+        batch_wall = b_wall.as_str(),
+        batch_begin = b_begin.as_str(),
+        batch_get = b_get.as_str(),
+        batch_scan = b_scan.as_str(),
+        batch_lock = b_lock.as_str(),
+        batch_prev = b_prev.as_str(),
+        batch_insert = b_insert.as_str(),
+        batch_commit = b_commit.as_str(),
+        batch_rollback = b_rollback.as_str(),
+        other_wall = o_wall.as_str(),
+        other_begin = o_begin.as_str(),
+        other_get = o_get.as_str(),
+        other_scan = o_scan.as_str(),
+        other_lock = o_lock.as_str(),
+        other_prev = o_prev.as_str(),
+        other_insert = o_insert.as_str(),
+        other_commit = o_commit.as_str(),
+        other_rollback = o_rollback.as_str(),
+        "prof"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
@@ -723,5 +982,125 @@ mod tests {
             assert!(!r["f"][name].is_null(), "{name}: {text}");
             assert_ne!(r["f"][name], "[redacted]", "{name}: {text}");
         }
+    }
+
+    const PHASE_FIELDS: [&str; 20] = [
+        "prof",
+        "interval_s",
+        "batch_wall",
+        "batch_begin",
+        "batch_get",
+        "batch_scan",
+        "batch_lock",
+        "batch_prev",
+        "batch_insert",
+        "batch_commit",
+        "batch_rollback",
+        "other_wall",
+        "other_begin",
+        "other_get",
+        "other_scan",
+        "other_lock",
+        "other_prev",
+        "other_insert",
+        "other_commit",
+        "other_rollback",
+    ];
+
+    /// The `nvstx.log.v1` text `f` writes through the subscriber `main` installs.
+    fn logged(f: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl crate::log::LineSink for Buf {
+            fn write_line(&self, line: &[u8]) {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(line);
+                }
+            }
+        }
+        // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            f();
+        });
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// Off (no stamp): a seal's phases read no clock and record nothing, and the process's phase counters stay empty.
+    #[test]
+    fn off_records_no_seal_phase() {
+        assert!(!on());
+        let t = stamp();
+        let mut ph = Phases::new(t);
+        for p in Phase::ALL {
+            let s = ph.start();
+            assert!(s.is_none(), "off: no clock is read");
+            ph.end(p, s);
+            assert_eq!(ph.get(p), Sample::default(), "{p:?}");
+        }
+        phases(t, &ph, true);
+        phases(t, &ph, false);
+        for o in [&P.batch, &P.other] {
+            for s in core::iter::once(&o.wall).chain(o.phase.iter()) {
+                assert_eq!(
+                    (s.n.load(Relaxed), s.ns.load(Relaxed), s.max.load(Relaxed)),
+                    (0, 0, 0)
+                );
+            }
+        }
+    }
+
+    /// Recording: a seal lands in its outcome's fields only, as `n/sum/max` per phase, and the line's take resets them.
+    #[test]
+    fn seal_phases_land_in_their_outcomes_fields_and_reset() {
+        let c = PhaseCounters::new();
+        let mut ph = Phases::new(Some(Instant::now()));
+        ph.s[Phase::Lock as usize].add(30);
+        ph.s[Phase::Scan as usize].add(10);
+        ph.s[Phase::Scan as usize].add(15);
+        c.record(100, &ph, true);
+        c.record(60, &ph, true);
+        c.record(7, &Phases::new(Some(Instant::now())), false);
+        let b = c.batch.take();
+        assert_eq!(b[0], "2/160/100", "wall");
+        assert_eq!(b[1 + Phase::Scan as usize], "4/50/15");
+        assert_eq!(b[1 + Phase::Lock as usize], "2/60/30");
+        assert_eq!(b[1 + Phase::Commit as usize], "0/0/0");
+        let o = c.other.take();
+        assert_eq!(o[0], "1/7/7");
+        assert!(o[1..].iter().all(|f| f == "0/0/0"), "{o:?}");
+        assert!(c.batch.take().iter().all(|f| f == "0/0/0"), "reset");
+    }
+
+    /// The seal-phase summary is ONE whole `nvstx.log.v1` line of its own (`prof="storage.reserve.seal"`): every field
+    /// kept and none written `[redacted]`, and a reader matching the reserve line's `"prof":"storage.reserve"` exactly
+    /// does not match it.
+    #[test]
+    fn the_seal_phase_summary_is_one_whole_separate_line_with_every_field() {
+        let c = PhaseCounters::new();
+        let mut ph = Phases::new(Some(Instant::now()));
+        ph.s[Phase::Commit as usize].add(40);
+        c.record(50, &ph, true);
+        let text = logged(|| emit_phases_of(&c));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(!text.contains("\"prof\":\"storage.reserve\""), "{text}");
+        let r: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r["f"]["target"], "nvstx.prof", "{text}");
+        assert_eq!(r["f"]["prof"], "storage.reserve.seal", "{text}");
+        assert!(r.get("trunc").is_none(), "{text}");
+        for name in PHASE_FIELDS {
+            assert!(!r["f"][name].is_null(), "{name}: {text}");
+            assert_ne!(r["f"][name], "[redacted]", "{name}: {text}");
+        }
+        assert_eq!(r["f"]["batch_wall"], "1/50/50", "{text}");
+        assert_eq!(r["f"]["batch_commit"], "1/40/40", "{text}");
+        assert_eq!(r["f"]["other_wall"], "0/0/0", "{text}");
     }
 }

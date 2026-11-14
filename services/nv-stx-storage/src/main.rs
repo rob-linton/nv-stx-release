@@ -391,18 +391,45 @@ mod cli {
 /// test binary links this crate's graph with the same features. The startup step is not run here, because
 /// `tests::startup_installs_aws_lc_as_the_process_default` needs a process in which nothing was installed yet. The
 /// real binary's startup, run to exit, is `tests/ct_ffi_11_artifact.rs`.
+///
+/// The observation is process-wide, so it runs in a fresh process of this test binary that runs this test alone:
+/// another test of the binary sharing the process (a kms-client session's mlocked secret-mem arena, since #2328) is
+/// that test's state, not idle storage's. The parent re-runs this test by exact name and requires exactly one pass.
 #[cfg(all(test, target_os = "linux"))]
 mod ct_ffi_11 {
     use nv_stx_testkit::native_absence::observe_self;
 
+    /// Set in the child: this process runs only this test.
+    const CHILD: &str = "NVSTX_CT_FFI_11_CHILD";
+    const NAME: &str = "ct_ffi_11::ct_ffi_11_idle_storage_loads_no_native_code";
+
     #[test]
     fn ct_ffi_11_idle_storage_loads_no_native_code() {
-        let o = observe_self().unwrap();
+        if std::env::var_os(CHILD).is_some() {
+            let o = observe_self().unwrap();
+            assert!(
+                o.harness_healthy(),
+                "harness: NO DATA, /proc/self unreadable: {o:?}"
+            );
+            assert!(o.is_clean(), "idle storage holds native state: {o:?}");
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            o.harness_healthy(),
-            "harness: NO DATA, /proc/self unreadable: {o:?}"
+            out.status.success(),
+            "the idle child failed:\n{stdout}\n{stderr}"
         );
-        assert!(o.is_clean(), "idle storage holds native state: {o:?}");
+        // never vacuous: the child ran exactly this one test, and it passed
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "harness: NO DATA, the child did not run exactly this test:\n{stdout}\n{stderr}"
+        );
     }
 }
 
