@@ -471,9 +471,9 @@ impl RoleConfig {
             .map_err(|e| format!("the {role} configuration does not render: {e}"))
         };
         let dir = self.services_root.join(role);
-        // SEAM-19 §3.10 ("+1 per rendered change"): the effective generation is the role directory's own,
-        // never the desired document's: the same rendering keeps the current generation, any change (a new document,
-        // a new release, a new preset) is the next one, so a release activated without a new apply still launches
+        // The effective generation is the role directory's own (SEAM-19 §3.10, "+1 per rendered change"), never the
+        // desired document's: the same rendering keeps the current generation, any change (a new document, a new
+        // release, a new preset) is the next one, so a release activated without a new apply still launches
         let current = nv_stx_runtime::effective_file::current_generation(&dir)
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         let (generation, bytes) = match current {
