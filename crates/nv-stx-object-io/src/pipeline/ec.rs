@@ -121,8 +121,6 @@ pub enum EcPlain {
     Session,
     /// The PUT is a multipart part, or the bench path's early answer would publish without the stripe.
     NotWholeObject,
-    /// No gather budget for the stripe's buffers.
-    NoBudget,
 }
 
 /// The engine limits of a PUT of `len` bytes written as one stripe of `k` data records: record size

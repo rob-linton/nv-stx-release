@@ -66,6 +66,8 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
+pub mod role_binding_admin;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

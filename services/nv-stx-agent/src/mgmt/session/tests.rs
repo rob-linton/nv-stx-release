@@ -1031,8 +1031,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication)
-    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape
+    assert_eq!(dispatch.len(), 3, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
