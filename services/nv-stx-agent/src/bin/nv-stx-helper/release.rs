@@ -111,11 +111,8 @@ pub(crate) fn admitted_release(
 }
 
 /// The admitted release of a role (SEAM-19 §3.9 `roles/<role>/active -> ../../releases/<d>`), by the module's rule
-/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it.
-#[allow(
-    dead_code,
-    reason = "the helper's role-unit UnitControl reads it; the agent's provider supervisors do not"
-)]
+/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it,
+/// and the agent's storage launch (`mgmt::storage_launch`) names it as that `expected_release`.
 pub(crate) fn admitted_role_release(
     r: &ReleaseRoot<'_>,
     (role, entrypoint): (&str, &str),
