@@ -98,7 +98,7 @@ struct DefaultBody {
 }
 
 /// The `[tenant, namespace]` a chain names, or `None` for any other chain.
-fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
+pub(crate) fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
     let [t, n] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 || n.kind != ScopeKind::Namespace as i32 {
         return None;
@@ -127,7 +127,7 @@ fn default_of(body: &[u8]) -> Result<EncryptionDefaultBody, ErrorCode> {
 }
 
 /// A problem document for `code`, or a bare 500 if the registry cannot render one (logged; never a success).
-fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
+pub(crate) fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
     dispatch::problem_response(code, id).unwrap_or_else(|| {
         tracing::error!(code = %code, "cp-023: a refusal rendered no problem document");
         DispatchResponse {
@@ -143,7 +143,7 @@ fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 /// the route's idempotency record, by the 8-byte fingerprint of its `Idempotency-Key` as lowercase hex
 /// (`ReconcileRef::Idempotency`; never the key itself, which CP-023 never holds), so a replay under the same key
 /// reconciles.
-fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
+pub(crate) fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
     dispatch::problem_response_reconciled(
         nv_stx_errors::err::ERR_OUTCOME_UNKNOWN,
         id,
@@ -157,7 +157,7 @@ fn unknown(id: &[u8; 16], key_fingerprint: &[u8; 8]) -> DispatchResponse {
 /// Whether CP-019's problem leaves the write's outcome unknown: SEAM-20 effect `unknown`, which `MD_AMBIGUOUS_COMMIT`
 /// has. Such a problem carries CP-019's own `reconcile` (a `commit` identity, operator audience only), so it is never
 /// shown to this route's caller as it is.
-fn outcome_unknown(r: &DispatchResponse) -> bool {
+pub(crate) fn outcome_unknown(r: &DispatchResponse) -> bool {
     serde_json::from_slice::<serde_json::Value>(&r.body)
         .is_ok_and(|p| p.get("effect").and_then(serde_json::Value::as_str) == Some("unknown"))
 }
@@ -217,7 +217,7 @@ fn answer(
 /// that cluster, the route's required idempotency binding, and the principal state generation the session was verified
 /// at. `None` when any is missing or malformed: a host defect, since the agent fills them for every dispatch of this
 /// cluster route.
-fn caller_of(request: &DispatchRequest) -> Option<(PrincipalContext, [u8; 8])> {
+pub(crate) fn caller_of(request: &DispatchRequest) -> Option<(PrincipalContext, [u8; 8])> {
     let authority = request.authority.as_ref()?.to_domain()?;
     let principal = request.principal.as_ref()?.to_domain()?;
     let fp = request.idempotency.as_ref()?.fingerprint()?;
