@@ -926,6 +926,26 @@ fn with_lanes(
     }
 }
 
+/// Bed A/B (`[metadata] bench_large_record_lanes`, bed builds only): every pool's large-record batches spread over
+/// `n` lanes per key; 1 (the default) leaves the lifecycle untouched (one lane, as every product build). Above 1, one
+/// WARN line naming the key and the count at start.
+#[cfg(feature = "bed-config-source")]
+fn with_large_lanes(
+    lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
+    n: u8,
+) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    if n <= 1 {
+        return lc;
+    }
+    tracing::warn!(
+        key = crate::config::BENCH_LARGE_RECORD_LANES_KEY,
+        lanes = n,
+        "BENCH LANES: large-record batches spread over this many CP-014 lanes per pool key (a bed A/B; each lane keeps \
+         its own fdatasync before any receipt; never in a product build)"
+    );
+    lc.with_large_record_lanes(n)
+}
+
 /// S6.29: storage's `data_read_mode`, `data_write_dontneed` and `data_direct_min_bytes` (and S6.27 c)'s
 /// `data_write_direct`), one INFO line naming them (the A/B kits match it), and the lifecycle that gives them to every
 /// pool's store.
@@ -956,6 +976,7 @@ pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
     small_record_lanes: Option<u8>,
+    large_record_lanes: u8,
     data_io: nv_stx_cp_014_xfs_store::data_io::DataIo,
     drive_writers: bool,
     bed: &crate::meta_host::BedMeta,
@@ -991,7 +1012,10 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
-    let lc = with_data_io(with_lanes(lc, small_record_lanes), data_io);
+    let lc = with_data_io(
+        with_large_lanes(with_lanes(lc, small_record_lanes), large_record_lanes),
+        data_io,
+    );
     Opening {
         opener: Opener::start(
             lc,

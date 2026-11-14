@@ -454,6 +454,20 @@ fn the_lane_count_default_follows_the_pools_media_class_and_a_configured_count_w
     }
 }
 
+/// Bed A/B `bench_large_record_lanes`: a lifecycle with no large-record count opens every store at one large-record
+/// lane (today's behaviour, whatever the media class), and a configured count reaches the store it opens.
+#[test]
+fn the_large_record_lane_count_is_one_unless_configured_and_a_configured_count_reaches_the_store() {
+    let bed = Bed::new("large-lanes");
+    let lc = bed.lifecycle(bed.fake()).with_media_default_lanes();
+    let pool = block_on(lc.open(&bed.mnt, &bed.reg())).unwrap();
+    assert_eq!(pool.store().large_record_lanes(), 1, "default");
+    drop(pool);
+    let lc = bed.lifecycle(bed.fake()).with_large_record_lanes(2);
+    let pool = block_on(lc.open(&bed.mnt, &bed.reg())).unwrap();
+    assert_eq!(pool.store().large_record_lanes(), 2, "configured");
+}
+
 #[test]
 fn ct_pf_52_each_identity_mismatch_is_refused_with_zero_writes() {
     use IdentityMismatch as M;

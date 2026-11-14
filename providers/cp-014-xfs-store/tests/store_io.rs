@@ -1360,6 +1360,166 @@ fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
     }
 }
 
+/// Bed A/B `bench_large_record_lanes`, PRESERVE: the default store (one large-record lane), and a store that fans out
+/// only small records, keep every large-record batch of one key on one lane (one segment), as before the knob.
+#[test]
+fn large_record_lanes_default_keeps_every_large_batch_of_a_key_on_one_lane() {
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let d = OWNER.security_domain_id;
+    let big: Vec<Vec<u8>> = (0..4)
+        .map(|i| pattern(1900 + i, FANOUT_MAX_PAYLOAD + 1))
+        .collect();
+    for small_lanes in [1, 4] {
+        let pool = pool_with(AllocationState::Active);
+        let st = store(&pool).with_small_record_lanes(small_lanes);
+        assert_eq!(st.large_record_lanes(), 1, "the default is one lane");
+        let rs: Vec<_> = big
+            .iter()
+            .zip(1900u64..)
+            .map(|(p, id)| {
+                block_on(st.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+                    .unwrap()
+                    .remove(0)
+            })
+            .collect();
+        assert!(
+            rs.iter()
+                .all(|r| r.locator.segment_id == rs[0].locator.segment_id),
+            "small lanes {small_lanes}: every large batch on one lane"
+        );
+        assert_eq!(segments(&pool), 1, "small lanes {small_lanes}");
+        for (r, p) in rs.iter().zip(&big) {
+            assert_eq!(&read_all(&st, &sc, r), p);
+        }
+    }
+}
+
+/// Bed A/B `bench_large_record_lanes` at N = 2 and N = 4 (with two small-record lanes):
+/// - Consecutive large-record batches of one key take N distinct lanes in turn (distinct segment IDs) and wrap (batch
+///   i and i + N share a segment), interleaved small batches notwithstanding: the two classes keep their own turns.
+/// - PRESERVE: the interleaved small-record batches still alternate over their two lanes, unshifted by the large ones
+///   (slot k of either class is the key's lane k, so N lanes in all).
+/// - One batch with a small and a large record is one group: both records on one lane (one append, one sync).
+/// - PRESERVE: a stream's large batches stay on the stream's own lane, a segment of its own.
+/// - Every record reads back.
+#[test]
+fn large_record_lanes_spread_large_batches_over_n_lanes_without_moving_small_or_stream_batches() {
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    for n in [2usize, 4] {
+        let pool = pool_with(AllocationState::Active);
+        let st = store(&pool)
+            .with_small_record_lanes(2)
+            .with_large_record_lanes(n as u8);
+        assert_eq!(usize::from(st.large_record_lanes()), n);
+        let sc = scope(&OWNER, rw());
+        let tlvs = [profile_context()];
+        let d = OWNER.security_domain_id;
+        let big: Vec<Vec<u8>> = (0..2 * n as u64)
+            .map(|i| pattern(1920 + i, FANOUT_MAX_PAYLOAD + 1 + i as usize))
+            .collect();
+        let small: Vec<Vec<u8>> = (0..2 * n as u64)
+            .map(|i| pattern(1940 + i, 16 << 10))
+            .collect();
+        let (mut large_rs, mut small_rs) = (Vec::new(), Vec::new());
+        for (i, (b, s)) in big.iter().zip(&small).enumerate() {
+            let id = 2000 + 2 * i as u64;
+            large_rs.push(
+                block_on(st.write_records(&sc, batch(&[record(id, d, b, &tlvs)])))
+                    .unwrap()
+                    .remove(0),
+            );
+            small_rs.push(
+                block_on(st.write_records(&sc, batch(&[record(id + 1, d, s, &tlvs)])))
+                    .unwrap()
+                    .remove(0),
+            );
+        }
+        let lseg = |i: usize| large_rs[i].locator.segment_id;
+        let sseg = |i: usize| small_rs[i].locator.segment_id;
+        let distinct: std::collections::HashSet<_> = (0..n).map(lseg).collect();
+        assert_eq!(
+            distinct.len(),
+            n,
+            "N = {n}: the first N large batches take N lanes"
+        );
+        for i in 0..n {
+            assert_eq!(
+                lseg(i),
+                lseg(i + n),
+                "N = {n}: large batch {i} and {} share a lane",
+                i + n
+            );
+        }
+        assert_ne!(sseg(0), sseg(1), "N = {n}: small batches still alternate");
+        for i in 0..2 * n - 2 {
+            assert_eq!(
+                sseg(i),
+                sseg(i + 2),
+                "N = {n}: small batch {i} and {}",
+                i + 2
+            );
+        }
+        assert_eq!(segments(&pool), n, "N = {n}: N lanes for the key, no more");
+
+        // one mixed batch: one group, one lane
+        let (a, b) = (pattern(1960, 4096), pattern(1961, FANOUT_MAX_PAYLOAD + 1));
+        let two = block_on(st.write_records(
+            &sc,
+            batch(&[record(2100, d, &a, &tlvs), record(2101, d, &b, &tlvs)]),
+        ))
+        .unwrap();
+        assert_eq!(two[0].locator.segment_id, two[1].locator.segment_id);
+        assert_eq!(read_all(&st, &sc, &two[0]), a);
+        assert_eq!(read_all(&st, &sc, &two[1]), b);
+
+        // PRESERVE: a stream's large batches stay on the stream's own lane
+        let s: Vec<_> = (2200u64..2203)
+            .map(|id| {
+                block_on(st.write_records(&sc, stream_batch(&[record(id, d, &big[0], &tlvs)])))
+                    .unwrap()
+                    .remove(0)
+            })
+            .collect();
+        assert!(
+            s.iter()
+                .all(|r| r.locator.segment_id == s[0].locator.segment_id),
+            "N = {n}: every stream batch on the stream's lane"
+        );
+        assert!(!distinct.contains(&s[0].locator.segment_id));
+        assert_eq!(segments(&pool), n + 1, "N = {n}: one stream lane");
+
+        for (r, p) in large_rs.iter().zip(&big) {
+            assert_eq!(&read_all(&st, &sc, r), p);
+        }
+        for (r, p) in small_rs.iter().zip(&small) {
+            assert_eq!(&read_all(&st, &sc, r), p);
+        }
+        assert_eq!(read_all(&st, &sc, &s[2]), big[0]);
+    }
+}
+
+/// Bed A/B `bench_large_record_lanes`: the count is clamped to 1..=`MAX_LARGE_RECORD_LANES`, as the small-record one.
+#[test]
+fn large_record_lanes_are_clamped_to_one_through_the_maximum() {
+    use nv_stx_cp_014_xfs_store::store::MAX_LARGE_RECORD_LANES;
+    assert_eq!(MAX_LARGE_RECORD_LANES, 8);
+    let pool = pool_with(AllocationState::Active);
+    assert_eq!(
+        store(&pool).with_large_record_lanes(0).large_record_lanes(),
+        1
+    );
+    assert_eq!(
+        store(&pool).with_large_record_lanes(8).large_record_lanes(),
+        8
+    );
+    assert_eq!(
+        store(&pool).with_large_record_lanes(9).large_record_lanes(),
+        8
+    );
+}
+
 /// Zero-ahead's load gate through the store (the store enters its write load around each lane write and its sync):
 /// 1 MiB records written one at a time zero ahead only once `SINGLE_FLIGHT_STREAK` writes in a row ran alone (c1
 /// keeps its sync gain); the ones before leave the segment ending at their record (bytes written once). The oracle

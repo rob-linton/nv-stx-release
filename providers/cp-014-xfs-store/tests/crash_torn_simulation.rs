@@ -1504,3 +1504,79 @@ fn the_floor_lists_only_closed_segments_that_exist() {
     );
     assert_eq!(scan.skipped, 0);
 }
+
+/// Bed A/B `bench_large_record_lanes` (N = 2), crash and restart: six acknowledged large 1-sync carriers (each over
+/// `FANOUT_MAX_PAYLOAD`) alternate over the key's two large-record lanes. The store is then dropped with both segments
+/// open, unsealed and never closed (what a killed process leaves; only the zero-ahead is let settle so the image is
+/// stable). A fresh store's start scan finds every acknowledged carrier exactly once, with the receipt the write
+/// returned, on both lanes, reports nothing torn, damaged, quarantined or unverified, and reads every record back
+/// byte for byte: nothing acknowledged is lost.
+#[test]
+fn acked_large_records_over_two_lanes_all_survive_a_crash_and_read_back_after_restart() {
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    let pool = pool();
+    let sc = scope(&OWNER);
+    let st = store(&pool, 0xF1, 64 << 20).with_large_record_lanes(2);
+    let acked: Vec<(DurabilityReceipt, ObjectMetaV1, usize)> = (0..6u64)
+        .map(|n| {
+            let len = FANOUT_MAX_PAYLOAD + 1 + 512 * n as usize;
+            let (r, m) = put(&st, n, len, true);
+            (r, m.unwrap(), len)
+        })
+        .collect();
+    let seg = |i: usize| acked[i].0.locator.segment_id;
+    assert_ne!(seg(0), seg(1), "two lanes");
+    for i in 0..4 {
+        assert_eq!(seg(i), seg(i + 2), "alternating over the two lanes");
+    }
+    // the crash: no seal, no close, both segments left open
+    st.quiesce_zero_ahead();
+    drop(st);
+    let scan = restart_scan(&pool, 0xF2);
+    assert!(
+        scan.torn.is_empty()
+            && scan.damaged.is_empty()
+            && scan.quarantined.is_empty()
+            && scan.tail_unverified.is_empty(),
+        "a clean crash image: {:?} {:?} {:?} {:?}",
+        scan.torn,
+        scan.damaged,
+        scan.quarantined,
+        scan.tail_unverified
+    );
+    let mut found: Vec<_> = scan.metas.clone();
+    found.sort_by_key(|(m, _)| m.commit_id);
+    let mut want: Vec<_> = acked
+        .iter()
+        .map(|(r, m, _)| (m.clone(), rebuilt(r)))
+        .collect();
+    want.sort_by_key(|(m, _)| m.commit_id);
+    assert_eq!(found, want, "every acknowledged carrier exactly once");
+    let mut scanned = scan.scanned.clone();
+    scanned.sort_unstable();
+    let mut both = vec![seg(0), seg(1)];
+    both.sort_unstable();
+    assert_eq!(scanned, both, "both lanes' segments scanned in full");
+    // and every record reads back through a fresh store
+    let st = store(&pool, 0xF3, 64 << 20);
+    for (n, (r, _, len)) in acked.iter().enumerate() {
+        let mut buf = vec![0u8; *len];
+        let back = st
+            .read_blocking(
+                &sc,
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(
+            &back.payload[..],
+            &pattern(n as u64, *len)[..],
+            "record {n}"
+        );
+    }
+}

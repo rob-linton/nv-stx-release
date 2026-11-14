@@ -1461,6 +1461,50 @@ fn the_storage_config_takes_the_small_record_lane_count() {
     );
 }
 
+/// Bed A/B `bench_large_record_lanes`, ALLOW half: a `bed-config-source` build takes `[metadata]
+/// bench_large_record_lanes`, 1 to 8; absent is 1 (one lane, today's behaviour). DENY: 0 and 9 are refused (exit 78)
+/// naming the key, never clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn the_bed_build_takes_the_bench_large_record_lane_count() {
+    assert_eq!(
+        parse_t(&file(values("large-lanes-absent"), ROLE))
+            .expect("valid")
+            .bench_large_record_lanes,
+        1,
+        "absent: one lane"
+    );
+    for n in [1u8, 2, 8] {
+        let mut v = values("large-lanes");
+        v["metadata"]["bench_large_record_lanes"] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE))
+                .expect("valid")
+                .bench_large_record_lanes,
+            n
+        );
+    }
+    for n in [0u8, 9] {
+        let mut v = values("large-lanes-bad");
+        v["metadata"]["bench_large_record_lanes"] = json!(n);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{n}");
+        assert!(e.to_string().contains(BENCH_LARGE_RECORD_LANES_KEY), "{e}");
+    }
+}
+
+/// Bed A/B `bench_large_record_lanes`, DENY half: a build without `bed-config-source` (default, `generic`) refuses the
+/// key as an unknown key (exit 78), so a product config never spreads large records. PRESERVE: the same values without
+/// the key load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn bench_large_record_lanes_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-large-lanes");
+    v["metadata"]["bench_large_record_lanes"] = json!(2);
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-large-lanes-ok"), ROLE)).is_ok());
+}
+
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
 /// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
 #[cfg(feature = "bed-config-source")]

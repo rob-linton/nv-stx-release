@@ -1135,10 +1135,26 @@ struct Metadata {
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
     #[serde(default)]
     small_record_lanes: Option<u8>,
+    /// Bed A/B: [`BENCH_LARGE_RECORD_LANES_KEY`], CP-014 lanes per key for large-record batches; absent is 1 (today's
+    /// one lane). Accepted only in a `bed-config-source` build; every other build refuses it as an unknown key (exit
+    /// 78), so the product default never depends on it.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bench_large_record_lanes: Option<u8>,
 }
 
 /// The key path of the D36 lane fan-out count, 1..=`MAX_SMALL_RECORD_LANES`.
 pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.small_record_lanes";
+
+/// Bed A/B (XO, 14 Nov 2026: one large-record lane per pool serialises a 12xlarge host's drive writers): the key path
+/// of the large-record lane count, 1..=`MAX_LARGE_RECORD_LANES` (CP-014 `with_large_record_lanes`). `bed-config-source`
+/// builds only.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const BENCH_LARGE_RECORD_LANES_KEY: &str = "metadata.bench_large_record_lanes";
+
+/// The bound of [`BENCH_LARGE_RECORD_LANES_KEY`]: CP-014's (a bed build always has CP-014).
+#[cfg(feature = "bed-config-source")]
+const MAX_LARGE_RECORD_LANES: u8 = nv_stx_cp_014_xfs_store::store::MAX_LARGE_RECORD_LANES;
 
 /// The bound of [`SMALL_RECORD_LANES_KEY`]: CP-014's; a build without CP-014 checks the same bound (the key is inert).
 #[cfg(feature = "provider-cp-014")]
@@ -1572,6 +1588,9 @@ pub(crate) struct StorageConfig {
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
+    /// Bed A/B: `[metadata] bench_large_record_lanes` ([`BENCH_LARGE_RECORD_LANES_KEY`]); 1 (one lane) when absent.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) bench_large_record_lanes: u8,
     /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
@@ -2143,6 +2162,13 @@ fn parse_inner(
         Some(n) if (1..=MAX_SMALL_RECORD_LANES).contains(&n) => Some(n),
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    // bed A/B: the same bound and refusal, never clamped silently; absent is one lane
+    #[cfg(feature = "bed-config-source")]
+    let bench_large_record_lanes = match v.metadata.bench_large_record_lanes {
+        None => 1,
+        Some(n) if (1..=MAX_LARGE_RECORD_LANES).contains(&n) => n,
+        Some(_) => return Err(field(BENCH_LARGE_RECORD_LANES_KEY, "1 to 8")),
+    };
     // S6.20 E3b-3: refused outside 1..=2^24 at start, never clamped silently
     #[cfg(feature = "bed-config-source")]
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
@@ -2204,6 +2230,8 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         bed_span_file_cap,
         small_record_lanes,
+        #[cfg(feature = "bed-config-source")]
+        bench_large_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
