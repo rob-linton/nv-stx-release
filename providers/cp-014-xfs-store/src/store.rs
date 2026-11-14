@@ -200,7 +200,39 @@ pub struct XfsStore {
     /// Option (A), S6.20 E5: one replay-floor write at a time (read, merge, replace).
     #[cfg(feature = "object-meta")]
     floor_lock: Mutex<()>,
+    /// OD-PF-16: closed lanes waiting for [`XfsStore::seal_lanes_blocking`] (sealed off the PUT path), each with its
+    /// `(allocation, segment)` so a reclaim can withdraw one without its lane lock. A lane leaves the queue only once
+    /// sealed (its seal ran under its lane lock) or withdrawn by a reclaim, so a segment is never freed while it seals.
+    to_seal: Mutex<Vec<SealQueued>>,
 }
+
+/// OD-PF-16: the sealer thread of [`XfsStore::spawn_sealer`]; dropping it stops the thread and waits for it (a seal in
+/// flight finishes first).
+pub struct Sealer {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// OD-PF-16: one closed lane queued for its seal, named by `(allocation, segment)`.
+struct SealQueued {
+    allocation: [u8; 16],
+    segment: [u8; 16],
+    lane: Arc<Mutex<Lane>>,
+}
+
+/// OD-PF-16 (SEAM-04 §3.7, recommended default): a lane that took no record for this long is sealed.
+pub const SEAL_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often the sealer thread ([`XfsStore::spawn_sealer`]) looks for rolled and idle lanes.
+pub const SEAL_SWEEP: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn mismatch() -> NvStxError {
     NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()
@@ -312,6 +344,7 @@ impl XfsStore {
             retired: Mutex::new(Vec::new()),
             #[cfg(feature = "object-meta")]
             floor_lock: Mutex::new(()),
+            to_seal: Mutex::new(Vec::new()),
         }
     }
 
@@ -516,22 +549,163 @@ impl XfsStore {
         if !map.get(key).is_some_and(|cur| Arc::ptr_eq(cur, refused)) {
             return Ok(());
         }
-        let evicted = match lane()? {
-            Some(l) => map.insert(key.clone(), Arc::new(Mutex::new(l))),
-            None => map.remove(key),
+        let (evicted, rolled) = match lane()? {
+            Some(l) => (map.insert(key.clone(), Arc::new(Mutex::new(l))), true),
+            None => (map.remove(key), false),
         };
         // WP-D0-13 task 6 (SEAM-04 INV-PF-14): a lane leaving the map is closed under it (map -> lane, the order
         // `reclaim_dead_blocking` takes; the caller has dropped its lane lock), so a writer still holding its Arc cannot
         // append to a segment the reclaim no longer sees as current and may unlink; it rolls to the map's lane instead
-        if let Some(old) = evicted
-            && let Ok(mut old) = old.lock()
-        {
-            old.close();
-            // option (A), E5: recorded only once closed (under its lock, after any write in flight on it)
-            #[cfg(feature = "object-meta")]
-            self.retire(&old);
+        if let Some(old) = evicted {
+            let mut named = None;
+            if let Ok(mut l) = old.lock() {
+                l.close();
+                // option (A), E5: recorded only once closed (under its lock, after any write in flight on it)
+                #[cfg(feature = "object-meta")]
+                self.retire(&l);
+                named = Some((l.header().allocation_id, l.header().segment_id));
+            }
+            // OD-PF-16: a lane rolled over at its target size is sealed later, off this writer's PUT path (a lane
+            // dropped after a failure is poisoned and never sealed here)
+            if rolled && let Some((allocation, segment)) = named {
+                self.queue_seal(allocation, segment, old);
+            }
         }
         Ok(())
+    }
+
+    /// OD-PF-16: queues a closed lane for [`XfsStore::seal_lanes_blocking`].
+    fn queue_seal(&self, allocation: [u8; 16], segment: [u8; 16], lane: Arc<Mutex<Lane>>) {
+        if let Ok(mut q) = self.to_seal.lock() {
+            q.push(SealQueued {
+                allocation,
+                segment,
+                lane,
+            });
+        }
+    }
+
+    /// OD-PF-16: withdraws `(allocation, segment)` from the seal queue before a reclaim reads it, and waits out a seal
+    /// in flight on it (that seal holds the lane lock), so the reclaim never frees a file the sealer still writes.
+    fn withdraw_seal(&self, allocation: &[u8; 16], segment: &[u8; 16]) -> Result<(), PfError> {
+        let withdrawn: Vec<SealQueued> = {
+            let mut q = self.to_seal.lock().map_err(|_| poisoned_lock())?;
+            let (out, keep) = std::mem::take(&mut *q)
+                .into_iter()
+                .partition(|s| s.allocation == *allocation && s.segment == *segment);
+            *q = keep;
+            out
+        };
+        for s in withdrawn {
+            drop(s.lane.lock().map_err(|_| poisoned_lock())?);
+        }
+        Ok(())
+    }
+
+    /// OD-PF-16 (SEAM-04 §3.7): seals every lane that rolled over since the last call, and every lane that took no
+    /// record for `idle` (taken out of the lane map first and closed under it, as a rolled lane is, so a writer that
+    /// still holds it rolls to a fresh segment). Each seal runs under its lane's lock only, never the map's. Returns the
+    /// number of segments sealed. A seal that fails is logged and its segment left open on disk for recovery (§3.19).
+    ///
+    /// # Errors
+    /// `PF_IO` for a lock poisoned by a panic.
+    pub fn seal_lanes_blocking(&self, idle: std::time::Duration) -> Result<usize, PfError> {
+        {
+            let mut map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            // a lane busy with a write is not idle: try_lock skips it
+            let idle_keys: Vec<LaneKey> = map
+                .iter()
+                .filter(|(_, l)| l.try_lock().is_ok_and(|l| l.idle_for() >= idle))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in idle_keys {
+                if let Some(old) = map.remove(&k) {
+                    let mut named = None;
+                    if let Ok(mut l) = old.lock() {
+                        l.close();
+                        #[cfg(feature = "object-meta")]
+                        self.retire(&l);
+                        named = Some((l.header().allocation_id, l.header().segment_id));
+                    }
+                    if let Some((allocation, segment)) = named {
+                        self.queue_seal(allocation, segment, old);
+                    }
+                }
+            }
+        }
+        let todo: Vec<Arc<Mutex<Lane>>> = self
+            .to_seal
+            .lock()
+            .map_err(|_| poisoned_lock())?
+            .iter()
+            .map(|s| Arc::clone(&s.lane))
+            .collect();
+        let mut sealed = 0usize;
+        for lane in todo {
+            let mut l = lane.lock().map_err(|_| poisoned_lock())?;
+            // under the lane lock: a reclaim that withdrew it meanwhile has it, and it is not sealed here
+            let queued = self
+                .to_seal
+                .lock()
+                .map_err(|_| poisoned_lock())?
+                .iter()
+                .any(|s| Arc::ptr_eq(&s.lane, &lane));
+            if !queued {
+                continue;
+            }
+            // SEAM-04 INV-PF-34: the seal index record's ID is a fresh CSPRNG Id128, like a segment's
+            match self
+                .ids
+                .segment_id()
+                .and_then(|id| l.seal(self.reg.as_ref(), id))
+            {
+                Ok(_) => sealed = sealed.saturating_add(1),
+                Err(e) => tracing::warn!(
+                    code = e.code().name(),
+                    "cp-014: a segment seal failed; the segment stays open for recovery"
+                ),
+            }
+            self.to_seal
+                .lock()
+                .map_err(|_| poisoned_lock())?
+                .retain(|s| !Arc::ptr_eq(&s.lane, &lane));
+        }
+        Ok(sealed)
+    }
+
+    /// OD-PF-16: a thread that runs [`XfsStore::seal_lanes_blocking`] every `every` with idle bound `idle`, until the
+    /// returned [`Sealer`] is dropped (which stops and joins it) or the store is.
+    ///
+    /// # Errors
+    /// `PF_IO` when the thread cannot be spawned.
+    pub fn spawn_sealer(
+        store: &Arc<Self>,
+        every: std::time::Duration,
+        idle: std::time::Duration,
+    ) -> Result<Sealer, PfError> {
+        let weak = Arc::downgrade(store);
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new()
+            .name("nvstx-cp014-sealer".into())
+            .spawn(move || {
+                // the wait ends early when the Sealer is dropped (its sender goes away)
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(every)
+                {
+                    let Some(store) = weak.upgrade() else {
+                        return;
+                    };
+                    if let Err(e) = store.seal_lanes_blocking(idle) {
+                        tracing::warn!(code = e.code().name(), "cp-014: the sealer stopped");
+                        return;
+                    }
+                }
+            })
+            .map_err(|_| NvStxError::builder(pf::PF_IO).build())?;
+        Ok(Sealer {
+            stop: Some(stop),
+            handle: Some(handle),
+        })
     }
 
     /// Option (A), S6.20 E5: records a closed lane's segment for the replay floor ([`Self::take_retired`]). A lock
@@ -1018,6 +1192,8 @@ impl XfsStore {
         }
         let owner = self.owner(scope, *req.security_domain.as_bytes());
         let reader = SegmentReader::open(self.root.as_fd(), &req.locator.segment_id, &owner)?;
+        // q121 `data_read_advice`: the pool's file advice, once per reader at open (no-op for `none` and `direct`)
+        self.io.advise_reader(reader.fd());
         // S6.29: a buffered pool keeps the plain reader (no second descriptor, ever)
         Ok(if self.io.cfg.read_mode == ReadMode::Buffered {
             reader
@@ -1696,6 +1872,8 @@ impl XfsStore {
                 map.remove(&k);
             }
         }
+        // OD-PF-16: never read or free a segment the sealer may still write
+        self.withdraw_seal(&alloc, &segment.segment_id)?;
         {
             let mut streams = self.streams.lock().map_err(|_| poisoned_lock())?;
             for v in streams.values_mut() {
