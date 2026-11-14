@@ -6,7 +6,8 @@
 //!   the cluster authority, field 4 the principal (kind and home from the `0x04` row the session check read; its
 //!   credential is the session, see [`CLUSTER_SESSION_CREDENTIAL_GENERATION`]), field 9 the idempotency binding
 //!   (SEAM-20 §3.16 key fingerprint and binding digest, and `actor_key_digest` = SHA-256(principal ID ‖ key), the
-//!   SEAM-18 `idempotency_digest`), field 14 the Principal `0x04` state generation the session was verified at. The
+//!   SEAM-18 `idempotency_digest`), field 13 this node's `DevelopmentEpoch` when it is in development mode (0 in
+//!   production; S4.18 B4 step 7), field 14 the Principal `0x04` state generation the session was verified at. The
 //!   target chain is `[the principal's home tenant, the path's namespace]`: a system principal has no tenant and is
 //!   refused `AUZ_DENIED` before anything is sent; a namespace of another tenant fails storage's grant (the concealed
 //!   not-found). The If-Match is the route's `"r<revision>"` entity tag.
@@ -38,7 +39,7 @@ use nv_stx_mgmt_api::dispatch::{
 use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteClass, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
-use nv_stx_types::generation::CredentialGeneration;
+use nv_stx_types::generation::{CredentialGeneration, DevelopmentEpoch};
 use nv_stx_types::id::{NamespaceId, RequestId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
@@ -185,15 +186,32 @@ pub(crate) enum Routed {
     Problem(u16, Vec<u8>),
 }
 
+/// This node's development epoch when it is in development mode, `None` in production (S4.18 B4 step 7): the agent's
+/// own persisted mode state (`crate::devmode`), read at each dispatch.
+pub(crate) type DevelopmentSource = Arc<dyn Fn() -> Option<DevelopmentEpoch> + Send + Sync>;
+
 /// The agent's side of every cluster ProductDispatch route: the product handler's session and storage's SCC.
 pub(crate) struct ClusterDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
+    development: DevelopmentSource,
 }
 
 impl ClusterDispatch {
+    /// A dispatch that states production (field 13 = 0) until [`Self::with_development`] names the mode source.
     pub(crate) fn new(handler: Arc<dyn RouteHandler>, storage: Arc<dyn StorageScc>) -> Self {
-        Self { handler, storage }
+        Self {
+            handler,
+            storage,
+            development: Arc::new(|| None),
+        }
+    }
+
+    /// The mode source field 13 is filled from (the agent's `DevMode` state in production wiring).
+    #[must_use]
+    pub(crate) fn with_development(mut self, development: DevelopmentSource) -> Self {
+        self.development = development;
+        self
     }
 
     /// Runs `input` for the verified `session` as request `request` (module docs). Blocking.
@@ -211,7 +229,9 @@ impl ClusterDispatch {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         };
         let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
-        let outer = outer_request(session, input, request)?;
+        // SEAM-17 INV-MGT-23: the mode is the agent's own persisted state, never a request field
+        let development_epoch = (self.development)().map_or(0, DevelopmentEpoch::get);
+        let outer = outer_request(session, input, request, development_epoch)?;
         let fingerprint = outer
             .idempotency
             .as_ref()
@@ -321,6 +341,7 @@ pub(crate) fn outer_request(
     session: &VerifiedClusterSession,
     input: &RouteInput<'_>,
     request: &RequestId,
+    development_epoch: u64,
 ) -> Result<DispatchRequest, Refused> {
     let row = input.row;
     if let BodyKind::Json { max_bytes } = row.body
@@ -420,6 +441,7 @@ pub(crate) fn outer_request(
         body: input.body.to_vec(),
         // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+        development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
     })
 }

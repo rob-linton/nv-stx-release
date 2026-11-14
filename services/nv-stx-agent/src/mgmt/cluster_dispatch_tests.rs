@@ -83,6 +83,7 @@ fn outer() -> DispatchRequest {
         &session(),
         &input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY),
         &rid(),
+        0,
     )
     .unwrap()
 }
@@ -416,7 +417,7 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
     system.principal_home = PrincipalHome::System;
     let ok_in = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
     assert_eq!(
-        outer_request(&system, &ok_in, &rid()).unwrap_err(),
+        outer_request(&system, &ok_in, &rid(), 0).unwrap_err(),
         Refused::Code(auz::AUZ_DENIED)
     );
     let big = vec![b' '; 4097];
@@ -459,7 +460,7 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
     ];
     for (why, i, want) in cases {
         assert_eq!(
-            outer_request(&session(), &i, &rid()).unwrap_err(),
+            outer_request(&session(), &i, &rid(), 0).unwrap_err(),
             want,
             "{why}"
         );
@@ -483,16 +484,54 @@ fn s418_b4_a_create_row_needs_no_if_match_but_still_a_key() {
         idempotency_key: key,
         body,
     };
-    let bare = outer_request(&session(), &make(Ok(None), Ok(Some(KEY))), &rid()).unwrap();
+    let bare = outer_request(&session(), &make(Ok(None), Ok(Some(KEY))), &rid(), 0).unwrap();
     assert_eq!(bare.operation, "namespaces.backup_policies.create");
     assert_eq!(bare.if_match, None);
-    let stray =
-        outer_request(&session(), &make(Ok(Some("\"r7\"")), Ok(Some(KEY))), &rid()).unwrap();
+    let stray = outer_request(
+        &session(),
+        &make(Ok(Some("\"r7\"")), Ok(Some(KEY))),
+        &rid(),
+        0,
+    )
+    .unwrap();
     assert_eq!(stray.if_match, None);
     assert_eq!(stray.idempotency, bare.idempotency);
     assert_eq!(
-        outer_request(&session(), &make(Ok(None), Ok(None)), &rid()).unwrap_err(),
+        outer_request(&session(), &make(Ok(None), Ok(None)), &rid(), 0).unwrap_err(),
         Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+}
+
+/// S4.18 B4 step 7 (the plan's development-mode answer): field 13 is what the agent's own mode source says, never the
+/// request. ALLOW: a node in development (epoch 7) dispatches `development_epoch = 7`. DENY (stays production): a node
+/// in production dispatches 0, and a body naming a `development_epoch` changes nothing.
+#[test]
+fn s418_b4_field_13_is_the_agents_own_development_epoch() {
+    const CREATE: &str = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", CREATE).unwrap();
+    let body: &[u8] = br#"{"destination":{"kind":"development_loopback","bucket":"bak","prefix":""},"development_epoch":"9"}"#;
+    let input = RouteInput {
+        row,
+        path: CREATE,
+        params: &p,
+        if_match: Ok(None),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+    };
+    let dev = outer_request(&session(), &input, &rid(), 7).unwrap();
+    assert_eq!(dev.development_epoch, 7);
+    let prod = outer_request(&session(), &input, &rid(), 0).unwrap();
+    assert_eq!(prod.development_epoch, 0);
+    // the wire carries it as field 13 (tag byte 0x68 and the varint 7: two bytes); 0 is omitted, so a production
+    // dispatch is byte-identical to one from before the field existed
+    let enc = prost::Message::encode_to_vec(&dev);
+    let prod_enc = prost::Message::encode_to_vec(&prod);
+    assert_eq!(enc.len(), prod_enc.len() + 2);
+    assert_eq!(
+        <DispatchRequest as prost::Message>::decode(enc.as_slice())
+            .unwrap()
+            .development_epoch,
+        7
     );
 }
 

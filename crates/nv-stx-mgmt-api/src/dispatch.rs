@@ -7,8 +7,9 @@
 //!   CT-MGT-80 row is owed to the daily docs PR).
 //! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-5, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
-//!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
+//!   2026). S4.18 B4 step 7 adds request 13 `development_epoch` (the agent's own mode, 0 = production). The others
+//!   (request 6 path_params, 7 query, 12 trace; response 4 location, 5 operation_id, 7 warnings) are defined by the
+//!   slice that first fills each, at that number; prost skips them.
 //! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
 //!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
 //!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
@@ -89,6 +90,13 @@ pub struct DispatchRequest {
     /// monotonic clock (the agent's 4 s).
     #[prost(uint64, tag = "11")]
     pub deadline_unix_ms: u64,
+    /// (S4.18 B4 step 7, the plan's development-mode answer) SEAM-02 `DevelopmentEpoch` of the node whose agent
+    /// accepted the route, when that node is in development mode; 0 = production (or not stated). Filled by the agent
+    /// only, from its own persisted mode state, never from the request. A handler may refuse a development-only input
+    /// (CP-005's `development_loopback` destination) when it is 0; it is never authority on its own: storage still
+    /// judges development from its own configuration. An inner hop leaves it 0 (storage never reads it).
+    #[prost(uint64, tag = "13")]
+    pub development_epoch: u64,
     /// (KMS 2e (ii-a2), nv-stx's SEAM-17/SEAM-02 ruling of 14 November 2026) The `state_generation` of the caller's
     /// Principal `0x04` row at which its cluster session was issued and verified; 0 = absent. The agent fills it only
     /// from a verified cluster session; an inner hop carries the open dispatch's value unchanged.
@@ -107,6 +115,7 @@ impl fmt::Debug for DispatchRequest {
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field("development_epoch", &self.development_epoch)
             .field(
                 "principal_state_generation",
                 &self.principal_state_generation,

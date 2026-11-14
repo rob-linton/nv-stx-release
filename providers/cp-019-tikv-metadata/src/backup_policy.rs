@@ -27,7 +27,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::records::backup_policy::BackupPolicy;
 use nv_stx_metadata::records::destination::{Destination, OWNER_PROVIDER, PURPOSE_E11_BACKUP};
 use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
-use nv_stx_types::id::BackupPolicyId;
+use nv_stx_types::id::{BackupPolicyId, RepositoryId};
 
 use crate::bucket_admin::BucketAdminTxn;
 use crate::namespace_profile::{ProfileIdempotency, owner_check};
@@ -40,6 +40,10 @@ pub const BACKUP_PROVIDER: &str = "cp-005";
 pub struct BackupPolicyCreated {
     /// The policy created (for a replay, the one the first request created).
     pub policy_id: BackupPolicyId,
+    /// (S4.18 B4 step 7) The policy's one repository (SEAM-24 INV-BAK-07), from the row this create wrote, or for a
+    /// replay from the first create's row, read in the replay's own transaction: the public view names it, and the
+    /// repository root CP-005 writes under is derived from it.
+    pub repository_id: RepositoryId,
     /// The audit row's outbox position.
     pub audit: OutboxPosition,
     /// The audit event's SEAM-18 event ID (16 bytes).
@@ -170,9 +174,17 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
         ) else {
             return Err(malformed("idempotency record names no created policy"));
         };
+        let policy_id = BackupPolicyId::from_bytes(id)
+            .map_err(|_| malformed("idempotency resource_id is not a BackupPolicyId"))?;
+        // SEAM-24 INV-BAK-07: the replay answers the first create's repository, read from its own row (a point get of
+        // this namespace's 0xB0 kind 0x01, which the scope admits); a record naming no row is malformed state
+        let first = txn
+            .get::<BackupPolicy>(&BackupPolicyKey { policy: policy_id })
+            .await?
+            .ok_or_else(|| malformed("idempotency record names a policy that is not there"))?;
         return Ok(BackupPolicyCreated {
-            policy_id: BackupPolicyId::from_bytes(id)
-                .map_err(|_| malformed("idempotency resource_id is not a BackupPolicyId"))?,
+            policy_id,
+            repository_id: repository_of(&first.record)?,
             audit: OutboxPosition {
                 partition,
                 commit_order: r.audit_commit_order,
@@ -181,6 +193,7 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
             replayed: true,
         });
     }
+    let repository_id = repository_of(&policy)?;
     let dest_key = DestinationKey {
         dest_id: <[u8; 16]>::try_from(destination.dest_id.as_slice())
             .map_err(|_| malformed("dest_id is not 16 bytes"))?,
@@ -225,8 +238,16 @@ async fn stage<T: BucketAdminTxn, F: PolicyAudit>(
     )?;
     Ok(BackupPolicyCreated {
         policy_id,
+        repository_id,
         audit: at,
         audit_event_id,
         replayed: false,
     })
+}
+
+/// The policy row's repository, as a `RepositoryId` (SEAM-02 kind 0x0081).
+fn repository_of(policy: &BackupPolicy) -> Result<RepositoryId, MdError> {
+    let id = <[u8; 16]>::try_from(policy.repository_id.as_slice())
+        .map_err(|_| malformed("repository_id is not 16 bytes"))?;
+    RepositoryId::from_bytes(id).map_err(|_| malformed("repository_id is not a RepositoryId"))
 }

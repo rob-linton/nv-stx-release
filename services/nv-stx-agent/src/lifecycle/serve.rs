@@ -985,13 +985,19 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
-            .with_cluster_dispatch(Some(std::sync::Arc::new(
+            // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)
+            .with_cluster_dispatch(Some(std::sync::Arc::new({
+                let mode = devmode.clone();
                 mgmt::cluster_dispatch::ClusterDispatch::new(
                     std::sync::Arc::clone(&provider_set)
                         as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
                     storage_scc,
-                ),
-            )))
+                )
+                .with_development(std::sync::Arc::new(move || {
+                    let s = mode.as_deref()?.state();
+                    (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+                }))
+            })))
             .with_attester(attester)
             .with_service_decisions(service_decisions.clone()),
     );

@@ -131,6 +131,7 @@ fn s418_allow_one_create_commits_the_pair_one_audit_row_and_one_record_and_repla
     let c = create_with(&mem, &s, destination(0xD5), policy(0xB1, 0xD5), &id).unwrap();
     assert!(!c.replayed);
     assert_eq!(c.policy_id.as_bytes(), &[0xB1; 16]);
+    assert_eq!(c.repository_id.as_bytes(), &[0xB2; 16]);
     assert_eq!(c.audit_event_id, [0xAF; 16]);
     assert_eq!(rows_of(&mem, 0xB0), 1);
     assert_eq!(rows_of(&mem, 0x0E), 1);
@@ -163,9 +164,15 @@ fn s418_allow_one_create_commits_the_pair_one_audit_row_and_one_record_and_repla
     assert_eq!(rec.audit_commit_order, c.audit.commit_order);
     // a replay under the same key and digest answers the first policy, even when the body names another: nothing written
     let before = mem.snapshot();
-    let again = create_with(&mem, &s, destination(0xD6), policy(0xB9, 0xD6), &id).unwrap();
+    // (S4.18 B4 step 7) and the first create's repository, read from its row, never the replayed body's
+    let replayed_body = BackupPolicy {
+        repository_id: vec![0xB3; 16],
+        ..policy(0xB9, 0xD6)
+    };
+    let again = create_with(&mem, &s, destination(0xD6), replayed_body, &id).unwrap();
     assert!(again.replayed);
     assert_eq!(again.policy_id, c.policy_id);
+    assert_eq!(again.repository_id, c.repository_id);
     assert_eq!(again.audit, c.audit);
     assert_eq!(mem.snapshot(), before);
     // another namespace of the tenant sees neither row

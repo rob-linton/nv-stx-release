@@ -18,8 +18,9 @@
 //!   [`nv_stx_backup::destination_codec`]) and the BackupPolicy `0xB0` row (generation 1, Active, not required,
 //!   explicit no backup encryption); CP-019 writes both, the two T1 rows and the idempotency record in one
 //!   transaction under the kernel's `BackupPolicyGrant` ([`nv_stx_cp_019_tikv_metadata::backup_policy`]).
-//! - **Answer**: `201` with `{"policy_id"}`, ETag revision 1 and the `bak.policy.created` row's AuditRef (a replay's
-//!   is the first commit's); `MD_AMBIGUOUS_COMMIT` carries the CommitId; any other refusal is its problem document.
+//! - **Answer**: `201` with `{"policy_id", "repository_id"}`, ETag revision 1 and the `bak.policy.created` row's
+//!   AuditRef (a replay's are the first commit's); `MD_AMBIGUOUS_COMMIT` carries the CommitId; any other refusal is its
+//!   problem document.
 
 use std::io;
 
@@ -442,7 +443,13 @@ fn policy_answer(
             );
             DispatchResponse {
                 status: 201,
-                body: format!("{{\"policy_id\":\"{}\"}}", c.policy_id.to_text()).into_bytes(),
+                // S4.18 B4 step 7: the repository too, so CP-005's public view names where the repository lives
+                body: format!(
+                    "{{\"policy_id\":\"{}\",\"repository_id\":\"{}\"}}",
+                    c.policy_id.to_text(),
+                    c.repository_id.to_text()
+                )
+                .into_bytes(),
                 etag_revision: Some(1),
                 audit_ref: policy_audit_ref(scope, &c),
             }
