@@ -10,9 +10,16 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use nv_stx_provider_sdk::nvpv::{self, HandlerResult, ProviderHello, ServeEnd};
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, METHOD_METADATA_DISPATCH, METHOD_ROUTE};
+use nv_stx_provider_sdk::nvpv::{
+    self, HandlerResult, ProviderHello, RequestError, Requester, ServeEnd,
+};
+
+use crate::security_profile::{self, Forwarded, MetadataForward, TenantHomePrecheck};
 
 /// The one family CP-023 offers in slice 1: `(id, major, minor)` (nv-stx6's ruling 1; SEAM-16 §3.19.5, CT-EXT-80).
+/// The literal is what `xtask package-provider` reads from this file (`provider_nvx` tests); a test below ties it to
+/// `nv_stx_mgmt_api::dispatch::{FAMILY_ID, FAMILY_MAJOR}`.
 pub const FAMILY: (&str, u32, u32) = ("nv-stx.mgmt-handler.v1", 1, 0);
 
 /// The admitted release digest, 64 lowercase hex characters, which the agent writes through the unit. The provider
@@ -136,13 +143,113 @@ fn parse_decimal(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// The slice-1 handler: CP-023 has no routes yet, so every `DISPATCH` answers [`NO_ROUTES_STATUS`] (nv-stx6's
-/// ruling 4; never `ERR_UNSUPPORTED` or `ERR_FEATURE_DISABLED`).
+/// The slice-1 answer to anything that is not a served route: [`NO_ROUTES_STATUS`] (nv-stx6's ruling 4; never
+/// `ERR_UNSUPPORTED` or `ERR_FEATURE_DISABLED`).
 ///
 /// # Errors
 /// Always [`NO_ROUTES_STATUS`].
 pub fn handle(_family: u16, _method: u16, _body: &[u8]) -> HandlerResult {
     Err(NO_ROUTES_STATUS)
+}
+
+/// How long one forward waits for the agent's `RESPONSE`; the SDK bounds it by the open `DISPATCH`'s own remaining
+/// budget (SEAM-16 §3.19.5 "Host method `metadata.dispatch`" rule 3), so this is only the ceiling.
+const NESTED_WAIT: Duration = Duration::from_secs(30);
+
+/// One routed `DISPATCH` (KMS 2e (ii-a2)): method [`METHOD_ROUTE`] whose body is a `DispatchRequest` naming a served
+/// operation goes to its handler, which may forward through `forward`; the answer is the encoded `DispatchResponse`.
+/// Every other method or operation answers [`handle`]'s planned status, as in slice 1.
+///
+/// # Errors
+/// `ERR_MALFORMED_MESSAGE` for a route body that does not decode; [`NO_ROUTES_STATUS`] for anything not served.
+pub fn route(
+    family: u16,
+    method: u16,
+    body: &[u8],
+    forward: &dyn MetadataForward,
+) -> HandlerResult {
+    if method != METHOD_ROUTE {
+        return handle(family, method, body);
+    }
+    let Ok(request) = dispatch::decode_request(body) else {
+        return Err("ERR_MALFORMED_MESSAGE");
+    };
+    if request.operation != security_profile::OPERATION {
+        return handle(family, method, body);
+    }
+    // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
+    let answer = security_profile::update(&request, &TenantHomePrecheck, forward);
+    Ok(prost::Message::encode_to_vec(&answer))
+}
+
+/// The forward of the inner request over this session: the agent's host method `0x0101` `metadata.dispatch`, nested
+/// in the open `DISPATCH`. The agent answers `""` with CP-019's encoded `DispatchResponse`; a status it gives without
+/// sending anything (`ERR_DEPENDENCY_UNAVAILABLE`, `ERR_UNSUPPORTED`, `ERR_LIMIT_EXCEEDED`), or a request that never
+/// left this process, is [`Forwarded::NotSent`]; anything else (`ERR_OUTCOME_UNKNOWN`, a timeout, a session that
+/// ended, an answer that does not decode) is [`Forwarded::Unknown`].
+struct HostForward<'a> {
+    requester: &'a Requester,
+    family: u16,
+}
+
+impl MetadataForward for HostForward<'_> {
+    fn forward(&self, inner: &DispatchRequest) -> Forwarded {
+        let body = prost::Message::encode_to_vec(inner);
+        match self
+            .requester
+            .request(self.family, METHOD_METADATA_DISPATCH, &body, NESTED_WAIT)
+        {
+            Ok(r) if r.status.is_empty() => match dispatch::decode_response(&r.body) {
+                Ok(a) => Forwarded::Answered(a),
+                Err(_) => Forwarded::Unknown,
+            },
+            Ok(r) if NOT_SENT.contains(&r.status.as_str()) => Forwarded::NotSent,
+            Ok(_) => Forwarded::Unknown,
+            Err(RequestError::NoSession | RequestError::UnknownFamily | RequestError::TooLarge) => {
+                Forwarded::NotSent
+            }
+            Err(_) => Forwarded::Unknown,
+        }
+    }
+}
+
+/// The agent's `RESPONSE` statuses that mean the inner request reached no storage.
+const NOT_SENT: [&str; 3] = [
+    "ERR_DEPENDENCY_UNAVAILABLE",
+    "ERR_UNSUPPORTED",
+    "ERR_LIMIT_EXCEEDED",
+];
+
+/// CP-023's side of one agent session: [`route`] for each `DISPATCH`, forwarding through the session's [`Requester`].
+#[derive(Debug)]
+pub struct RouteSession {
+    requester: Requester,
+}
+
+impl RouteSession {
+    /// A session forwarding through `requester` (the one [`nvpv::serve_session`] serves).
+    #[must_use]
+    pub const fn new(requester: Requester) -> Self {
+        Self { requester }
+    }
+}
+
+impl nvpv::Session for RouteSession {
+    fn dispatch(&mut self, family: u16, method: u16, body: &[u8]) -> HandlerResult {
+        let forward = HostForward {
+            requester: &self.requester,
+            family,
+        };
+        route(family, method, body, &forward)
+    }
+
+    fn config_apply(&mut self, _family: u16, generation: u64, _body: &[u8]) {
+        tracing::warn!(
+            provider = "cp-023",
+            generation,
+            "CONFIG_APPLY ignored: CP-023 has no configuration"
+        );
+    }
 }
 
 /// Serves `nvpv/1` sessions on `listener`, one connection at a time, until `stop` is set. Each accepted stream gets
@@ -176,7 +283,16 @@ pub fn serve_listener(listener: &UnixListener, cfg: &ProviderConfig, stop: &Atom
 pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // SEAM-16 INV-EXT-85: serve reads SO_PEERCRED only in the initial pid namespace (no PrivatePIDs, nv-stx6's
     // ruling 5) and refuses another account before sending anything
-    match nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), handle) {
+    // KMS 2e (ii-a2): routed requests, with the host method the security-profile route forwards through
+    let requester = Requester::new();
+    let mut session = RouteSession::new(requester.clone());
+    match nvpv::serve_session(
+        stream,
+        &cfg.hello(),
+        Some(cfg.host_uid),
+        &mut session,
+        &requester,
+    ) {
         Ok(end) => {
             let end = match end {
                 ServeEnd::Shutdown => "shutdown",

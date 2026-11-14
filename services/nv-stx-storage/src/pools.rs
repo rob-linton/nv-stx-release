@@ -56,6 +56,16 @@ use crate::engines::{Hosted, OpenDriver, Sources};
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
+/// The representation registry every pool store of this process writes and reads with: CP-014's raw baseline, and in
+/// a `provider-cp-011` build also AES-256-GCM v1, so a sealed record is written and read (WP-M0-20 4c slice 2b). A
+/// build without it refuses an encrypted record's codes (SEAM-04 INV-PF-04), as before.
+fn store_repr() -> Arc<dyn nv_stx_format::record::ReprRegistry + Send + Sync> {
+    #[cfg(feature = "provider-cp-011")]
+    return Arc::new(crate::cp011::Cp011Repr);
+    #[cfg(not(feature = "provider-cp-011"))]
+    Arc::new(nv_stx_cp_014_xfs_store::store::BaselineRepr)
+}
+
 /// One GET slot holds one whole record of the product PUT path, so no record it writes is ever
 /// `RecordLargerThanSlot`, and the read window is 1 MiB. Derived, never retyped.
 pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
@@ -77,15 +87,64 @@ pub(crate) const GET_READAHEAD: usize = 4;
 /// lifts c32 cold towards MinIO: b1, 6 November 2026, 64 MiB GET at c32 cold, four interleaved rounds, 2 workers 358,
 /// 246, 544 and 511 MiB/s (mean 415), 8 workers mean 598, 16 workers 611, 616, 595 and 573 (mean 599), MinIO 759 and
 /// 735; c1 cold 301 and 302 at 16 against 277 and 267 at 2. Pool memory is unchanged.
-/// The GET engine's concurrent streams per profile (q114, operator decision, 12 November 2026: "48 on big hosts only"):
-/// 48 in a generic-host build (the `generic` feature, SEAM-19 §3.28), 32 on the BlueField card until a card A/B.
-pub(crate) const fn get_streams(generic_host: bool) -> usize {
-    if generic_host { 48 } else { 32 }
+/// The GET engine's concurrent streams (q114, operator decision, 12 November 2026: "48 on big hosts only"): 48 only
+/// in a generic-host build (the `generic` feature, SEAM-19 §3.28) on a host of q114's big size class
+/// ([`host_is_big`]), the lb's 48 exec sessions there (#2188); 32 on every smaller generic host and on the BlueField
+/// card until a card A/B. Pure.
+pub(crate) const fn get_streams(generic_host: bool, big_host: bool) -> usize {
+    if generic_host && big_host { 48 } else { 32 }
 }
 
-/// This build's [`get_streams`].
-pub(crate) const GET_STREAMS: usize = get_streams(cfg!(feature = "generic"));
+/// q114's size class, the same bounds as the lb's (nv-stx-lb `config::BIG_HOST_MIN_CPUS`/`BIG_HOST_MIN_MEM_KIB`,
+/// #2188): the host the 48-session evidence measured, aisf2, an i8ge.24xlarge (96 vCPU, 768 GiB); 700 GiB leaves room
+/// for the memory the kernel and firmware keep out of `MemTotal`.
+pub(crate) const BIG_HOST_MIN_CPUS: usize = 96;
+/// `MemTotal` in KiB at or above which a host is big (with [`BIG_HOST_MIN_CPUS`]).
+pub(crate) const BIG_HOST_MIN_MEM_KIB: u64 = 700 * 1024 * 1024;
 
+/// Whether a host of `cpus` usable CPUs and `mem_kib` KiB of `MemTotal` is in q114's big size class. Pure.
+pub(crate) const fn host_is_big(cpus: usize, mem_kib: u64) -> bool {
+    cpus >= BIG_HOST_MIN_CPUS && mem_kib >= BIG_HOST_MIN_MEM_KIB
+}
+
+/// This host's size, as the lb reads it: the CPUs this process may use (`available_parallelism`: affinity and cgroup
+/// quota) and `/proc/meminfo`'s `MemTotal`. A value that cannot be read counts as small (0), so an unreadable host
+/// never gets the larger pool.
+fn host_size() -> (usize, u64) {
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let mem_kib = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("MemTotal:"))
+                .and_then(|v| v.trim().strip_suffix("kB"))
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    (cpus, mem_kib)
+}
+
+/// Whether this process runs a generic-host build on a big host, read once (the first caller) and logged with the
+/// values it read; the GET engine ([`get_read`], [`get_pool`]) and the acceptor (`acceptor::max_sessions`) size from it.
+pub(crate) fn big_generic_host() -> bool {
+    static BIG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BIG.get_or_init(|| {
+        let generic = cfg!(feature = "generic");
+        let (cpus, mem_kib) = host_size();
+        let big = host_is_big(cpus, mem_kib);
+        tracing::info!(
+            generic_host = generic,
+            cpus,
+            mem_kib,
+            big_host = big,
+            get_streams = get_streams(generic, big),
+            "q114: GET pool and sessions by host size class"
+        );
+        generic && big
+    })
+}
+
+/// The GET engine's read path on a small host and on the card (32 streams); [`get_read`] is the one a start uses.
 pub(crate) const GET_READ: ReadConfig = ReadConfig {
     read_workers: 16,
     verify_workers: 2,
@@ -93,36 +152,58 @@ pub(crate) const GET_READ: ReadConfig = ReadConfig {
     depth: 4,
     // D9-4c PILOT: 32 concurrent GET streams (T1-37's c32 tier; the lb's exec pool of 32 sessions); at 4 a fifth
     // concurrent GET failed with ERR_RESERVE_EXHAUSTED (b1 warp get: c4 0 errors, c5 1, c8 3)
-    // q114: 48 on a generic-host build (the lb's 48 exec sessions; LAB ae1a90973 v2 refused none), 32 on the card
-    max_streams: GET_STREAMS,
+    // q114: 48 only on a big generic host (the lb's 48 exec sessions; LAB ae1a90973 v2 refused none): get_read
+    max_streams: get_streams(false, false),
     readahead: GET_READAHEAD,
     respawn: DEFAULT_RESPAWN,
 };
 
+/// [`GET_READ`] with this host's [`get_streams`]. Pure in its argument.
+pub(crate) const fn get_read_for(big_generic: bool) -> ReadConfig {
+    ReadConfig {
+        max_streams: get_streams(big_generic, big_generic),
+        ..GET_READ
+    }
+}
+
+/// The GET read path a start uses: [`get_read_for`] this host ([`big_generic_host`]).
+pub(crate) fn get_read() -> ReadConfig {
+    get_read_for(big_generic_host())
+}
+
 /// The GET engine's lease pool: `max_streams × (readahead + 2)` slots (each stream's windows in flight, the record at
-/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: on the card 192 slots,
-/// [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread); in a generic-host build 288 slots, 1152 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40); exhaustion fails a
-/// stream and never waits. No ResourcePreset budget exists yet for it.
-pub(crate) const GET_POOL: PoolConfig = PoolConfig {
-    // GET_STREAMS × 6 is at most 288: no truncation
-    #[allow(clippy::cast_possible_truncation)]
-    slots: (GET_STREAMS * (GET_READAHEAD + 2)) as u32,
-    slot_bytes: GET_SLOT_BYTES,
-    align: 4096,
-};
+/// its digest thread and the one lease its consumer holds) of [`GET_SLOT_BYTES`], allocated once: on the card and on
+/// a small generic host 192 slots, [`GET_POOL_BYTES`] = 768 MiB (640 MiB before the digest thread); on a big generic
+/// host ([`get_pool`]) 288 slots, 1152 MiB. Memory is fixed whatever the object length (SEAM-05 INV-IO-40);
+/// exhaustion fails a stream and never waits. No ResourcePreset budget exists yet for it.
+pub(crate) const GET_POOL: PoolConfig = get_pool_for(false);
+
+/// The GET lease pool for [`get_read_for`]`(big_generic)`. Pure.
+pub(crate) const fn get_pool_for(big_generic: bool) -> PoolConfig {
+    PoolConfig {
+        // get_streams × 6 is at most 288: no truncation
+        #[allow(clippy::cast_possible_truncation)]
+        slots: (get_streams(big_generic, big_generic) * (GET_READAHEAD + 2)) as u32,
+        slot_bytes: GET_SLOT_BYTES,
+        align: 4096,
+    }
+}
+
+/// The GET lease pool a start allocates: [`get_pool_for`] this host ([`big_generic_host`]).
+pub(crate) fn get_pool() -> PoolConfig {
+    get_pool_for(big_generic_host())
+}
 
 /// The GET lease pool's memory, the cost of [`GET_READAHEAD`]: `slots × slot_bytes`, 768 MiB per storage process on
-/// the card, 1152 MiB on a generic host.
+/// the card and a small generic host ([`GET_POOL`]); a big generic host's [`get_pool`] holds 1152 MiB.
 pub(crate) const GET_POOL_BYTES: u64 = GET_POOL.slots as u64 * GET_POOL.slot_bytes;
 
 const _: () = assert!(
     GET_POOL.slots as usize == GET_READ.max_streams * (GET_READ.readahead + 2)
-        && GET_POOL_BYTES
-            == if cfg!(feature = "generic") {
-                1152 << 20
-            } else {
-                768 << 20
-            }
+        && GET_POOL_BYTES == 768 << 20
+        && get_pool_for(true).slots as usize
+            == get_read_for(true).max_streams * (GET_READ.readahead + 2)
+        && get_pool_for(true).slots as u64 * GET_SLOT_BYTES == 1152 << 20
 );
 
 // Every read worker can hold a blocking thread of the read runtime at once (each runs its read and verify under
@@ -741,7 +822,7 @@ impl<M> GetHost<M> {
         Self {
             meta: Some(meta),
             read,
-            slots: GET_POOL,
+            slots: get_pool(),
             #[cfg(feature = "data-path")]
             sink: None,
             #[cfg(feature = "bed-config-source")]
@@ -842,7 +923,8 @@ impl<
         // object-io's precondition: the engine starts inside the runtime reserved for the read path
         let engine = {
             let _rt = self.read.enter();
-            Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, GET_READ))
+            let read = get_read();
+            Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, read))
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
         #[cfg(feature = "data-path")]
@@ -858,7 +940,7 @@ impl<
         // instrumentation never stops serving
         #[cfg(feature = "bed-config-source")]
         let exporter = self.spool_mount.as_deref().and_then(|mount| {
-            let mut sources = engine.meters().sources(&GET_READ).to_vec();
+            let mut sources = engine.meters().sources(&get_read()).to_vec();
             if let Some(sink) = &self.sink {
                 sources.extend(sink.stage_sources());
             }
@@ -934,15 +1016,22 @@ fn with_data_io(
     lc: nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle,
     io: nv_stx_cp_014_xfs_store::data_io::DataIo,
 ) -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle {
+    log_data_io(&io);
+    lc.with_data_io(io)
+}
+
+/// The one INFO line naming every data I/O value the pools take (q121 adds `read_advice`, the config readback).
+#[cfg(feature = "provider-cp-014")]
+fn log_data_io(io: &nv_stx_cp_014_xfs_store::data_io::DataIo) {
     tracing::info!(
         read_mode = io.read_mode.as_str(),
         write_dontneed = io.write_dontneed,
         direct_min_bytes = io.direct_min_bytes,
         write_direct = io.write_direct,
         zero_ahead = io.zero_ahead,
+        read_advice = io.read_advice.as_str(),
         "storage data I/O mode"
     );
-    lc.with_data_io(io)
 }
 
 /// The bed build's opening: CP-014's lifecycle over the bed file's pool rows, the GET engine over the shared
@@ -968,7 +1057,6 @@ pub(crate) fn bed_opening(
 > {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
-    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
     let src = bed.source.source();
     let cluster = *src.cluster().as_bytes();
     // P7: the bed file's pool rows are the bed's registration source
@@ -980,7 +1068,7 @@ pub(crate) fn bed_opening(
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
-        repr: Arc::new(BaselineRepr),
+        repr: store_repr(),
         provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
         target_size_bytes: SEGMENT_TARGET_BYTES,
         first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
@@ -1047,7 +1135,6 @@ pub(crate) fn product_opening(
 ) -> Opening<nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle, HostDiscovery, ProductHost> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig};
-    use nv_stx_cp_014_xfs_store::store::BaselineRepr;
     // no product identity: the node is unknown, and IDs are never zero, so a row checked against it is `foreign-node`
     // (no catalog loads without one either, so every mount refuses first)
     const UNKNOWN: [u8; 16] = [0; 16];
@@ -1055,7 +1142,7 @@ pub(crate) fn product_opening(
     let lcc = XfsLifecycleConfig {
         host: HostRoots::card(),
         ids: Arc::new(KernelSegmentIds::new()),
-        repr: Arc::new(BaselineRepr),
+        repr: store_repr(),
         provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
         target_size_bytes: SEGMENT_TARGET_BYTES,
         first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,

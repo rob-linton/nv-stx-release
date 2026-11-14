@@ -27,7 +27,7 @@ impl TimeStatus {
     }
 
     /// Sets the text; `true` (and a log line) when it changed.
-    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
     pub(crate) fn set(&self, text: String) -> bool {
         let mut g = self.text.lock().unwrap_or_else(PoisonError::into_inner);
         if g.0 == text {

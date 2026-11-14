@@ -1767,6 +1767,12 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                         drop(watch);
                         serve_export(ctx, control)
                     }
+                    // KMS 2e (ii-a2): CP-023's session carries routed dispatches, so it is never read behind their
+                    // back; it is watched under its lock instead
+                    None if cfg.spec.instance == CP023.instance => {
+                        drop(watch);
+                        watch_routes(control)
+                    }
                     None => liveness(watch),
                 };
                 #[cfg(test)]
@@ -1897,6 +1903,66 @@ fn dial_missing(e: &ChannelError, path: &Path) -> bool {
 /// Blocks until the provider ends the session. In `nvpv/1` an idle provider sends nothing unsolicited, so end of file
 /// or any byte (a protocol violation) means the session is gone. Valid only while the agent never dispatches: slice 3
 /// (dispatch) replaces this with a session-owned liveness.
+/// How often the supervisor looks at CP-023's idle session ([`watch_routes`]).
+const ROUTE_WATCH: Duration = Duration::from_secs(1);
+
+/// Watches CP-023's session while routed dispatches use it (KMS 2e (ii-a2)): every [`ROUTE_WATCH`], under the session's
+/// lock (so never during a dispatch, which holds it), [`HostSession::idle_check`] peeks for end of file or a frame
+/// nobody asked for, without reading. Returns why the session ended.
+fn watch_routes(control: &Control) -> String {
+    while !control.wait(ROUTE_WATCH) {
+        let mut held = control
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(session) = held.as_mut() else {
+            return "the session was taken by a drain or cancel".to_owned();
+        };
+        if let Err(e) = session.idle_check() {
+            return format!("{e:?}");
+        }
+    }
+    "the supervisor stopped".to_owned()
+}
+
+impl super::cluster_dispatch::RouteHandler for ProviderSet {
+    /// One routed request on CP-023's supervised session, held for the whole dispatch (nested requests included).
+    fn dispatch(
+        &self,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
+        use super::cluster_dispatch::RouteFailure;
+        let slot = HOSTED
+            .iter()
+            .position(|s| s.instance == CP023.instance)
+            .ok_or(RouteFailure::NotSent)?;
+        let control = self
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot)
+            .and_then(Option::as_ref)
+            .map(|s| Arc::clone(&s.control))
+            .ok_or(RouteFailure::NotSent)?;
+        let mut held = control
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // the admitted release of the session held now (its supervisor set it before storing the session)
+        let digest = self
+            .running_release(CP023.instance)
+            .ok_or(RouteFailure::NotSent)?;
+        let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
+        super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
+    }
+}
+
 fn liveness(mut watch: UnixStream) -> String {
     let mut b = [0u8; 1];
     match watch.read(&mut b) {

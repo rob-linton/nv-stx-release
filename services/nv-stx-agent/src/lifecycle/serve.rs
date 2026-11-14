@@ -526,6 +526,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         // S2.2 task 7b: a native-dependency service upgrade left installing asks the helper's InstallRelease again,
         // which verifies an installed tree and never overwrites it (a reconciliation, SEAM-20 INV-ERR-13)
         mgmt::package::service_upgrades::resume(p);
+        // EX-D0-04 F2: an installation an earlier process left activating is decided from the journal and the disk
+        // (SEAM-19 §3.17 "Crash recovery"): active if ActivateGeneration's effect is there, else failed; never activated
+        mgmt::installations::reconcile_at_start(p);
     }
     // owner ruling G2-R3: report_seq is the host journal's committed head after startup recovery (the frame sequence
     // the audit list's positions are, read by the one `journal_head` GET /v1/events starts from), fixed for this
@@ -875,6 +878,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
         std::sync::Arc::new(relay)
     });
+    // #2250 review M1: one storage SCC session, shared by the cluster session check and the relayed profile write
+    let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
+        runtime_dir.join("supervisor/storage/supervisor.sock"),
+    ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
@@ -967,6 +974,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
+            // whose answer carries storage's qualified time (XO ruling TT-A1). Interim, fail closed: no storage launch
+            // token until the role supervisor launches storage (WP-D3-14 task 0), so every cluster request answers
+            // 503 (mgmt::cluster_session module docs)
+            .with_cluster_verifier(Some(std::sync::Arc::new(
+                mgmt::cluster_session::ClusterVerifier::new(std::sync::Arc::clone(&storage_scc)
+                    as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>),
+            )))
+            // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
+            // nested metadata.dispatch relayed over the same storage SCC
+            .with_cluster_dispatch(Some(std::sync::Arc::new(
+                mgmt::cluster_dispatch::ClusterDispatch::new(
+                    std::sync::Arc::clone(&provider_set)
+                        as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    storage_scc,
+                ),
+            )))
             .with_attester(attester)
             .with_service_decisions(service_decisions.clone()),
     );

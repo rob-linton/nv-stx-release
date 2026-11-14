@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_errors::{ErrorCode, ext};
-use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
+use nv_stx_extension_api::dispatch::{BindingRef, HookDispatcher, MetadataView};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose};
@@ -25,7 +25,7 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 
-use super::binding_gate::Plan;
+use super::binding_gate::{Bound, Plan};
 use super::gate_buckets::GateBuckets;
 
 /// How long one `put.admit` may take before the gate fails (closed).
@@ -57,18 +57,20 @@ pub(crate) async fn admit<M: MetadataAuthority>(
     ) else {
         return run(gate, package, optional, ctx, t);
     };
-    let bound = match super::binding_gate::put_admit_plan(md, &scope, b.bucket, package).await {
-        Ok(Plan::NoRecords) => match list {
-            Some(list) => list.bound(md, &scope, b.bucket).await,
-            None => true,
-        },
-        Ok(Plan::Empty) => false,
-        Ok(Plan::Run) => true,
-        Ok(Plan::Refuse(c)) => return Err((RpcStatus::Failed, c)),
-        Err(e) => return Err((RpcStatus::Failed, e.code())),
-    };
+    let (bound, binding) =
+        match super::binding_gate::put_admit_plan(md, &scope, b.bucket, package).await {
+            Ok((Plan::NoRecords, _)) => match list {
+                Some(list) => (list.bound(md, &scope, b.bucket).await, None),
+                None => (true, None),
+            },
+            Ok((Plan::Empty, _)) => (false, None),
+            // S4.23 slice 1c: the bucket's own binding, its worker launched with the binding's settings
+            Ok((Plan::Run, binding)) => (true, binding),
+            Ok((Plan::Refuse(c), _)) => return Err((RpcStatus::Failed, c)),
+            Err(e) => return Err((RpcStatus::Failed, e.code())),
+        };
     if bound {
-        run(gate, package, optional, ctx, t)
+        run_bound(gate, package, optional, ctx, t, binding.as_ref())
     } else {
         Ok(())
     }
@@ -142,6 +144,18 @@ pub(crate) fn run(
     ctx: &RequestContext,
     t: &px::PutTarget,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
+    run_bound(gate, package, optional, ctx, t, None)
+}
+
+/// [`run`] under the bucket's own binding `binding`, when its records name one (S4.23 slice 1c).
+fn run_bound(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    binding: Option<&Bound>,
+) -> Result<(), (RpcStatus, ErrorCode)> {
     // no allocation for a PUT without x-amz-meta-* (the common case)
     let md: Vec<(&[u8], &[u8])> = t
         .user_metadata
@@ -152,7 +166,7 @@ pub(crate) fn run(
         content_type: &t.content_type,
         user_metadata: &md,
     };
-    run_view(gate, package, optional, ctx, "put.admit", view)
+    run_view_bound(gate, package, optional, ctx, "put.admit", view, binding)
 }
 
 /// Runs the metadata gate `hook` (`put.admit`, or `get.admit` on a GET's resolved version, WP-D2-03 task 8) on `view`
@@ -166,11 +180,24 @@ pub(crate) fn run_view(
     hook: &'static str,
     view: MetadataView<'_>,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
+    run_view_bound(gate, package, optional, ctx, hook, view, None)
+}
+
+/// [`run_view`] under the bucket's own binding `binding`, when its records name one (S4.23 slice 1c).
+fn run_view_bound(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    optional: bool,
+    ctx: &RequestContext,
+    hook: &'static str,
+    view: MetadataView<'_>,
+    binding: Option<&Bound>,
+) -> Result<(), (RpcStatus, ErrorCode)> {
     let Some(package) = package else {
-        return gate_answer(gate, ctx, hook, view);
+        return gate_answer(gate, ctx, hook, view, binding);
     };
     let timer = super::spans::Timer::start();
-    let answer = gate_answer(gate, ctx, hook, view);
+    let answer = gate_answer(gate, ctx, hook, view, binding);
     let skipped = skips(optional, &answer);
     let outcome = match &answer {
         _ if skipped => "skipped",
@@ -228,11 +255,26 @@ fn gate_answer(
     ctx: &RequestContext,
     hook: &'static str,
     view: MetadataView<'_>,
+    binding: Option<&Bound>,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
     let Some(hook) = HookId::from_name(hook) else {
         return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
     };
-    match gate.metadata_gate(ctx, hook, view, PUT_ADMIT_DEADLINE) {
+    let answer = match binding {
+        Some(b) => gate.metadata_gate_bound(
+            ctx,
+            hook,
+            view,
+            PUT_ADMIT_DEADLINE,
+            BindingRef {
+                binding: b.binding,
+                generation: b.generation,
+                settings_json: b.settings.as_deref(),
+            },
+        ),
+        None => gate.metadata_gate(ctx, hook, view, PUT_ADMIT_DEADLINE),
+    };
+    match answer {
         Ok(GateOutcome::Continue) => Ok(()),
         // SEAM-16 INV-EXT-18: a veto refuses; so does an outcome a PUT or GET cannot apply yet (a restriction or a
         // required profile has no enforcement point here), never a pass

@@ -4,13 +4,15 @@
 //! and writes all `k + m` fragments at once, one record per pool, each on that pool's own writer threads
 //! ([`DynDriveIo`]); the write that cuts the last record returns only once all `k + m` are durable (SEAM-05 INV-IO-01:
 //! a stripe is acknowledged only with every fragment durable, SEAM-04 §3.12). [`PutSession::finish`] then encodes the
-//! SEAM-04 §3.12 descriptor with the engine's own SHA-256 as `group_sha256`.
+//! SEAM-04 §3.12 descriptor with the engine's own SHA-256 as `group_sha256`. A stripe whose buffers find no gather budget
+//! within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never
+//! written plain.
 
 use std::sync::Arc;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope};
-use nv_stx_errors::{NvStxError, err};
+use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope, WriteIo};
+use nv_stx_errors::{NvStxError, err, io};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::desc::MediaClass;
 use nv_stx_format::record::RecordKind;
@@ -25,8 +27,8 @@ use nv_stx_types::id::{EcGroupId, SecurityDomainId};
 use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, ParityCoder};
 use super::{
-    GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob, answered_all,
-    bind_store_scope, refuse,
+    EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
+    answered_all, bind_store_scope, refuse,
 };
 
 /// An EC session's plan and, once written, its stripe.
@@ -59,6 +61,25 @@ fn plain(reason: EcPlain) -> Result<bool, NvStxError> {
     Ok(false)
 }
 
+/// The PUTs this process refused for want of gather budget.
+static NO_BUDGET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Logs a PUT refused for want of gather budget: a warning for the first refusal and then every 1024th, each with the
+/// count, so a saturated node does not log one line per request.
+fn no_budget(bytes: u64, wait: std::time::Duration) {
+    let n = NO_BUDGET
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    if n == 1 || n.is_multiple_of(1024) {
+        tracing::warn!(
+            ec.budget_bytes = bytes,
+            ec.wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            ec.refused_total = n,
+            "io.put: an erasure-coded PUT found no gather budget within its wait; refused IO_ADMISSION_REJECTED (SlowDown), never written plain"
+        );
+    }
+}
+
 impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// S4.12 slice 1: writes this PUT as one erasure-coded stripe over `plan`: its `k` records (exactly the session's
     /// planned count; [`super::super::ec::ec_limits`] sizes them) on pools `0..k` and `m` parity records on pools
@@ -67,14 +88,21 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the coder the
     /// one provisional scheme the descriptor codec knows.
     ///
+    /// The stripe's buffers draw on the gather budget: when too little is left, the session waits for it up to
+    /// [`super::EC_BUDGET_WAIT`] (or the request's deadline, if sooner), blocking its thread.
+    ///
     /// # Errors
-    /// `ERR_INTERNAL` for a plan that is not as above; `bind_store_scope`'s refusal of a scope.
+    /// `ERR_INTERNAL` for a plan that is not as above; `bind_store_scope`'s refusal of a scope; `IO_ADMISSION_REJECTED`
+    /// (S3 `503 SlowDown`) when no gather budget came within the wait: nothing is written, and the session writes
+    /// nothing more (the PUT is never written plain for want of budget).
     pub fn set_ec(&mut self, ctx: &RequestContext, plan: EcPlan<'s>) -> Result<bool, NvStxError> {
         if self.ec.is_some()
             || self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
             || self.stream.is_some()
+            // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
+            || self.sealer.is_some()
             || self.cutter.received() > 0
         {
             return plain(EcPlain::Session);
@@ -114,7 +142,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             return plain(EcPlain::TooSmall);
         }
         // SEAM-05 INV-IO-40: the stripe is bounded by k records of the record size; its records beyond the session's
-        // own batch and its m parity buffers draw on the gather budget, and without it the PUT is written plain
+        // own batch and its m parity buffers draw on the gather budget. Without it the PUT waits a bounded time for
+        // budget, then is refused before any byte: a PUT under the EC layout is never acknowledged without its parity
         let extra = u64::try_from(k.saturating_sub(self.batch).saturating_add(m))
             .ok()
             .and_then(|n| n.checked_mul(self.record_size))
@@ -122,9 +151,18 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let hold = if extra == 0 {
             None
         } else {
-            match self.budget.take(extra) {
+            let wait = ctx
+                .deadline()
+                .remaining(std::time::Instant::now())
+                .map_or(std::time::Duration::ZERO, |r| r.min(EC_BUDGET_WAIT));
+            match self.budget.take_within(extra, wait) {
                 Some(h) => Some(h),
-                None => return plain(EcPlain::NoBudget),
+                None => {
+                    no_budget(extra, wait);
+                    // nothing is written yet; the session writes nothing more, plain or coded
+                    self.failed = true;
+                    return Err(refuse(io::IO_ADMISSION_REJECTED));
+                }
             }
         };
         self.batch = k;
@@ -249,6 +287,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     media: MediaClass::Nvme,
                     records: vec![r],
                     stream: None,
+                    // EC data and parity fragments keep the pool's path (SEAM-04 owner's condition 3)
+                    io: WriteIo::Pool,
                 },
             ));
         }
