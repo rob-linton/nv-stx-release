@@ -123,10 +123,20 @@ pub const BATCH_RECORDS: usize = 4;
 /// takes up to `(BATCH_RECORDS - 1) × record_size` of it at `begin`, or writes record by record when none is left.
 pub const GATHER_BUDGET_BYTES: u64 = 384 << 20;
 
-/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends.
+/// The longest an erasure-coded PUT waits for gather budget before it is refused `IO_ADMISSION_REJECTED` (S3 `503
+/// SlowDown`), never written plain ([`PutSession::set_ec`]); the request's own deadline, when sooner, bounds it too. A
+/// hold returns its bytes when its session ends, which for a 16 MiB stripe is well under this bound.
+pub const EC_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends, and wakes the
+/// sessions waiting for budget ([`Self::take_within`]).
 #[derive(Debug)]
 pub struct GatherBudget {
     left: core::sync::atomic::AtomicU64,
+    /// The sessions inside [`Self::take_within`]'s wait; a returned hold notifies only when there is one.
+    waiters: core::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    freed: std::sync::Condvar,
 }
 
 impl GatherBudget {
@@ -134,21 +144,56 @@ impl GatherBudget {
     pub const fn new(bytes: u64) -> Self {
         Self {
             left: core::sync::atomic::AtomicU64::new(bytes),
+            waiters: core::sync::atomic::AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+            freed: std::sync::Condvar::new(),
         }
     }
 
     /// Takes `bytes`, or nothing when fewer are left.
     fn take(&'static self, bytes: u64) -> Option<GatherHold> {
-        use core::sync::atomic::Ordering::AcqRel;
+        // SeqCst with `GatherHold::drop`: a waiter that misses the bytes a hold returns is seen by that hold's notify
+        use core::sync::atomic::Ordering::SeqCst;
         self.left
-            .fetch_update(AcqRel, core::sync::atomic::Ordering::Acquire, |l| {
-                l.checked_sub(bytes)
-            })
+            .fetch_update(SeqCst, SeqCst, |l| l.checked_sub(bytes))
             .ok()
             .map(|_| GatherHold {
                 budget: self,
                 bytes,
             })
+    }
+
+    /// [`Self::take`], waiting up to `wait` for holds to return enough bytes (blocks the calling thread; the PUT
+    /// session's thread, never an async worker). Nothing when `wait` passes first.
+    #[cfg(feature = "ec-provisional")]
+    fn take_within(&'static self, bytes: u64, wait: std::time::Duration) -> Option<GatherHold> {
+        use core::sync::atomic::Ordering::SeqCst;
+        if let Some(h) = self.take(bytes) {
+            return Some(h);
+        }
+        let until = std::time::Instant::now().checked_add(wait)?;
+        let mut g = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiters.fetch_add(1, SeqCst);
+        let got = loop {
+            if let Some(h) = self.take(bytes) {
+                break Some(h);
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            g = self
+                .freed
+                .wait_timeout(g, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        self.waiters.fetch_sub(1, SeqCst);
+        drop(g);
+        got
     }
 }
 
@@ -172,9 +217,17 @@ struct GatherHold {
 
 impl Drop for GatherHold {
     fn drop(&mut self) {
-        self.budget
-            .left
-            .fetch_add(self.bytes, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering::SeqCst;
+        let b = self.budget;
+        b.left.fetch_add(self.bytes, SeqCst);
+        // a waiter holds the lock from its count to its wait, so this notify, taken under it, is never lost
+        if b.waiters.load(SeqCst) > 0 {
+            let _g = b
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            b.freed.notify_all();
+        }
     }
 }
 
@@ -801,8 +854,12 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(s)
     }
 
-    /// [`Self::begin`] against `budget` (tests give a budget of their own).
-    pub(crate) fn begin_with(
+    /// [`Self::begin`] against `budget`, which then serves both the base batch and a stripe's extra buffers (tests,
+    /// here and in nv-stx-storage, give a budget of their own).
+    ///
+    /// # Errors
+    /// As [`Self::begin`].
+    pub fn begin_with(
         ctx: &RequestContext,
         store: &'s St,
         scope: StoreScope,
