@@ -479,6 +479,9 @@ starts), `digest [u8;32]` (SHA-256 over the entry array), then entries of 40 byt
 `record_id [16] | offset u64 | span u32 | kind u16 | flags u16 | prefix_crc32c u32 | payload_crc32c u32`.
 The header block's TLV area follows the §3.5 header-image rules. No entry `flags` bit is defined in v1, so a set bit
 in a digest-verified index is `PF_FORMAT_UNSUPPORTED` (§5) [PROPOSED] (0.2).
+The seal index record belongs to no upload, but no record header carries a zero ID (§3.8, INV-PF-34), so its
+`staging_lease_id` is the seal record's own random `record_id`, which no StagingLease row holds; recovery never
+publishes a kind-5 record (CP-014 `lane.rs` `seal()`, #2411) [PROPOSED] (1.0, 15 November 2026).
 
 The seal index is decoded only from the payload of a complete kind-5 record (§3.8), so its bytes were written as they
 are [PROPOSED] (0.3, the principle ruled on #72):
