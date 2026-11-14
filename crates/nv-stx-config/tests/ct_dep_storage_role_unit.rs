@@ -286,6 +286,21 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
             [r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone()]
         })
         .collect();
+    // S1.6 part 3: the role's effective-configuration directory (§3.5, §3.10) is the agent's to write and, setgid, the
+    // role's group's to read; it is never one of the role's write paths
+    let config = [
+        "/var/lib/nv-stx/services/storage",
+        "2750",
+        "nvstx-agent",
+        "nvstx-storage",
+    ]
+    .map(str::to_owned);
+    assert_eq!(dirs.iter().filter(|d| **d == config).count(), 1, "{dirs:?}");
+    assert!(
+        !paths.contains(&config[0]),
+        "the role never writes its config"
+    );
+    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
     let want = [
         ["/srv/nv-stx/pools", "0755", "root", "root"],
         [

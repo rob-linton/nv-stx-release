@@ -227,6 +227,7 @@ fn card(records: &[RoleActivation], observed: Observed, active: Option<bool>) ->
         units: units.clone(),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
     };
     Card {
         rt,
@@ -739,6 +740,128 @@ fn b_reconcile_active_matching_disk_launches_it() {
     );
     assert_eq!(activations(&c.journal).len(), 1);
     assert_eq!(launched_as(&c, 0), (2, A));
+}
+
+/// S1.6 part 3: a role configuration over a real settled host journal in which `body` (if any) was applied by a node
+/// administrator through `DesiredConfigHost::apply`, writing below `services`.
+fn applied_config(d: &Path, body: Option<&[u8]>) -> crate::mgmt::desired_config::RoleConfig {
+    use crate::mgmt::desired_config::DesiredConfigHost;
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        crate::journal::store::Store::open_settled(&d.join("journal"), [0x4e; 16]).unwrap(),
+    ));
+    let host = DesiredConfigHost::open(j, 1_762_400_000_000).unwrap();
+    if let Some(body) = body {
+        let answer = host.apply(
+            nv_stx_types::id::PrincipalId::from_bytes([0x70; 16]).unwrap(),
+            "k-s16",
+            Some("\"0\""),
+            body,
+            &nv_stx_types::id::RequestId::from_bytes([0x44; 16]).unwrap(),
+        );
+        let crate::mgmt::session::Answer::Tagged(200, _, tag) = answer else {
+            panic!("the apply was not accepted");
+        };
+        assert_eq!(tag, "\"1\"");
+    }
+    let services = d.join("services");
+    std::fs::create_dir_all(services.join("kms")).unwrap();
+    std::fs::set_permissions(services.join("kms"), std::fs::Permissions::from_mode(0o750)).unwrap();
+    crate::mgmt::desired_config::RoleConfig {
+        desired: Some(Arc::new(host)),
+        services_root: services,
+        preset: "empty-core@2".to_owned(),
+    }
+}
+
+/// S1.6 part 3, the DONE-TEST chain's agent half (SEAM-17 §3.22 interim, SEAM-19 §3.10): a node administrator applies
+/// `tests/fixtures/s16-kms-desired.json`; the kms launch at start installs `services/kms/current.json`, a link to
+/// `effective-1.json` (0440), whose bytes are exactly `tests/fixtures/s16-kms-current.json` (written by an independent
+/// canonicaliser; nv-stx-kms's `s16_kms_parses_the_agent_installed_current_json_fixture` parses the same file), and
+/// only then queues the launch. ALLOW: launched and held.
+#[test]
+fn s16_applied_kms_document_is_installed_before_the_launch() {
+    let d = tmp("s16");
+    let mut c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(false),
+    );
+    let body = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-desired.json"
+    ));
+    let want = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-current.json"
+    ));
+    let cfg = applied_config(&d.0, Some(body));
+    let dir = cfg.services_root.join("kms");
+    c.launcher.config = Some(cfg);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held))
+    );
+    assert_eq!(launched_as(&c, 0), (2, A));
+    let current = dir.join(nv_stx_runtime::effective_file::CURRENT);
+    assert_eq!(
+        std::fs::read_link(&current).unwrap(),
+        PathBuf::from("effective-1.json")
+    );
+    assert_eq!(std::fs::read(&current).unwrap(), want.to_vec());
+    let mode = std::fs::metadata(dir.join("effective-1.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o440);
+}
+
+/// S1.6 part 3. DENY: the role directory is missing (packaging did not create it), so the configuration cannot be
+/// installed: nothing is queued and no token is held. PRESERVE: a document with no kms entry writes nothing and
+/// launches kms as before.
+#[test]
+fn s16_a_failed_install_launches_nothing_and_no_entry_launches_as_before() {
+    let d = tmp("s16-deny");
+    let mut c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(false),
+    );
+    let body = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-desired.json"
+    ));
+    let cfg = applied_config(&d.0, Some(body));
+    std::fs::remove_dir(cfg.services_root.join("kms")).unwrap();
+    c.launcher.config = Some(cfg);
+    let AtStart::Reconciled(Reconcile::Nothing, Some(Launched::NotHeld(why))) = c.launcher.start()
+    else {
+        panic!("a failed install must not launch");
+    };
+    assert!(why.contains("not installed"), "{why}");
+    assert!(c.helper.requests().is_empty(), "nothing queued");
+    assert!(!c.scc.holds_launch());
+
+    let d = tmp("s16-none");
+    let mut c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(false),
+    );
+    let cfg = applied_config(
+        &d.0,
+        Some(br#"{"services":[{"service":"lb","values":{"x":1}}]}"#),
+    );
+    let dir = cfg.services_root.join("kms");
+    c.launcher.config = Some(cfg);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held))
+    );
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        0,
+        "nothing written"
+    );
 }
 
 /// Row `failed` + observed = the previous active's: nothing journalled, the previous release launched bound to its

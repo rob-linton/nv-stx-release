@@ -8,7 +8,8 @@
 //! handle, because [`super::store::Store::compact`] runs under the journal lock.
 //!
 //! The per-type table:
-//! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`, `0x0031`, `0x80B0`), and
+//! - **Folds under an owner rule:** [`FOLD_ELIGIBLE`] (`0x8013`, `0x8023` kind 4, `0x8060`, `0x0031`, `0x80B0`,
+//!   `0x8081`), and
 //!   nothing else. An eligible type with no owner is kept whole.
 //! - **May drop a whole group:** [`WHOLE_GROUP_ELIGIBLE`] (`0x0031` upload progress, whose owner in `mgmt/package.rs`
 //!   drops every frame of a settled upload): the owner's [`FoldOwner::drops_group`] says so for the group, and the
@@ -34,8 +35,10 @@ use nv_stx_journal::frame::Frame;
 // SEAM-19 INV-DEP-09: the allowlist of record types an owner may fold (nv-stx MED-1 (a)); adding one is a SEAM-19
 // version change under the router, except 0x0031, added code first under pilot (XO ruling on S1.7 PR-2a HIGH-1) with
 // the SEAM-19 note in the PR body; 0x80B0 (S4.22 S1, nv-stx's assignment "folds to the last frame per key", owner TEL)
-// the same way, its owner `mgmt::observability::ObservabilityConfigFold`, the §3.20 fold-table row owed
-pub(crate) const FOLD_ELIGIBLE: &[u16] = &[0x8013, 0x8023, 0x8060, 0x0031, 0x80B0];
+// the same way, its owner `mgmt::observability::ObservabilityConfigFold`, the §3.20 fold-table row owed; 0x8081
+// NodeDesiredConfig (S1.6 part 3, one document per node, the last frame) the same way, its owner
+// `mgmt::desired_config::DesiredConfigFold`, the §3.20 fold-table row owed to the docs PR
+pub(crate) const FOLD_ELIGIBLE: &[u16] = &[0x8013, 0x8023, 0x8060, 0x0031, 0x80B0, 0x8081];
 
 // SEAM-19 INV-DEP-09: the fold-eligible types whose groups an owner may drop whole, max-seq frame included (0x0031:
 // a settled upload proves nothing a restart could resume); the open-time re-verify exempts only these from LOW-8

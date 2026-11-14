@@ -247,6 +247,20 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
                 (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone())
             })
             .collect();
+    // S1.6 part 3: the role's effective-configuration directory (§3.5, §3.10) is the agent's to write and, setgid, the
+    // role's group's to read; it is never one of the role's write paths
+    let config = (
+        "/var/lib/nv-stx/services/lb".to_owned(),
+        "2750".to_owned(),
+        "nvstx-agent".to_owned(),
+        "nvstx-lb".to_owned(),
+    );
+    assert_eq!(dirs.iter().filter(|d| **d == config).count(), 1, "{dirs:?}");
+    assert!(
+        !paths.contains(&config.0),
+        "the role never writes its config"
+    );
+    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
     let want = [
         // S1.23 P11: the catalog floor file's directory (`[metadata] catalog_floor`)
         ("/var/lib/nv-stx/lb", "0700", "nvstx-lb", "nvstx-lb"),

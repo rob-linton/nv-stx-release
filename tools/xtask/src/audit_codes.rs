@@ -96,6 +96,8 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
+    // S1.6 part 3 (nv-stx3, SEAM-17 owner): POST /v1/system/config/apply
+    (97, "system.config.apply"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

@@ -313,6 +313,8 @@ const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 pub(crate) struct ChannelConfig {
     pub(crate) node: nv_stx_types::id::NodeId,
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// S1.6 part 3: the applied desired configuration, the agent.mgmt route's own store (`None`: 503, never "0").
+    pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
 }
 
 /// The trust PUT's operation name (route registry `system.trust.update`), the idempotency binding's operation.

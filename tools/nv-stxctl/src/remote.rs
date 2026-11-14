@@ -1068,8 +1068,8 @@ pub(crate) fn me_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
-/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
-/// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
+/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
+/// applied, else `services: <roles>`), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
 /// not exactly the v1 view, and the raw body is printed instead.
 pub(crate) fn config_table(body: &[u8]) -> Option<String> {
@@ -1078,7 +1078,17 @@ pub(crate) fn config_table(body: &[u8]) -> Option<String> {
     let rows = [
         ("NODE", v.node_id),
         ("GENERATION", String::from(v.generation)),
-        ("DESIRED", "none".to_owned()),
+        // S1.6 part 3: the applied document's roles (`services: kms, lb`), or `none` while nothing is applied
+        (
+            "DESIRED",
+            v.desired.as_ref().map_or_else(
+                || "none".to_owned(),
+                |d| {
+                    let roles: Vec<&str> = d.services.iter().map(|s| s.service.as_str()).collect();
+                    format!("services: {}", roles.join(", "))
+                },
+            ),
+        ),
         (
             "DEVELOPMENT",
             format!(
