@@ -64,6 +64,8 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
+pub mod role_binding_admin;
 /// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
 pub mod scope_limits;
 /// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).

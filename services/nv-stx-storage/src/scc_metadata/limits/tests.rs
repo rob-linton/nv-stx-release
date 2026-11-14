@@ -184,7 +184,7 @@ fn event() -> LimitsEvent {
 }
 
 /// The T1 row CP-019 commits: an `audit.required` draft in partition 0 carrying a `mgt.namespace.limits_updated` event
-/// the SEAM-18 codec accepts, action 96, in this namespace's T1 stream, with the generations and the key's fingerprint.
+/// the SEAM-18 codec accepts, action 101, in this namespace's T1 stream, with the generations and the key's fingerprint.
 #[test]
 fn s419b_the_audit_draft_carries_this_namespaces_t1_limits_event() {
     use nv_stx_telemetry::audit::proto::audit_details::Details;
@@ -198,7 +198,7 @@ fn s419b_the_audit_draft_carries_this_namespaces_t1_limits_event() {
     let d = nv_stx_telemetry::audit::decode(&draft.data).unwrap();
     assert_eq!(d.kind().to_string(), "mgt.namespace.limits_updated");
     let ev = d.event();
-    assert_eq!(ev.action, 96);
+    assert_eq!(ev.action, 101);
     let scope = ev.stream.as_ref().unwrap().scope.as_ref().unwrap();
     assert_eq!(
         (scope.tenant_id.as_slice(), scope.namespace_id.as_slice()),

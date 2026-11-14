@@ -115,7 +115,13 @@ fn install_host(d: &Path, wait: Duration) -> Arc<ClaimHost> {
         Arc::clone(&j),
     )
     .unwrap()
-    .with_helper(d.join("hq"), d.join("hr"), wait);
+    .with_helper(d.join("hq"), d.join("hr"), wait)
+    // the restart reconciliation reads `d/installations/<instance>/` (a bed's layout, owned by the test's uid)
+    .with_release_layout(ReleaseLayout {
+        root: d.to_path_buf(),
+        state: &[],
+        owner: std::os::unix::fs::MetadataExt::uid(&fs::metadata(d).unwrap()),
+    });
     let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
     Arc::new(h.with_packages(Some(Arc::new(p))))
 }
@@ -1253,6 +1259,7 @@ fn no_helper_result_leaves_the_installation_awaiting_reconciliation() {
 mod channel;
 mod provider_edge;
 mod removal;
+mod restart_reconcile;
 mod revoke;
 mod service_upgrades;
 mod updates;

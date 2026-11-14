@@ -669,3 +669,12 @@ schema = "nv-stx2.bench.minio-matrix.v1"
 reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
 until  = "a run record lists it, or it becomes .json.raw"
 sha256 = "71659c87e27cf11156701f5a91837387c7689dd5bb4a637fd34fcc569e255131"
+
+# WP-M0-04 task 3 (S0.4): the runner's unpublished record of the F13 positive-control run, kept as the WP-M0-03 ones
+# above are (runner output, never rewritten, F76).
+[[exempt]]
+path   = "evidence/runs/s04-t3-rdma-holders-fsp01-20261108/run/run-record.unpublished.json.raw"
+schema = "nv-stx.evidence.run.v1"
+reason = "unpublished run record, not evidence for any CT: runner output kept for transparency; ct_ids is empty and its README claims no CT; the run was not published (secrets_removed false); redact.py found no hit in it"
+until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md"
+sha256 = "1c3da86ac1d03ccb8a9f69592d5c1dfeb5183b11df9d6673164881ca7a318b0a"

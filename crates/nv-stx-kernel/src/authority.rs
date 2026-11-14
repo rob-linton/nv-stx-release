@@ -47,8 +47,8 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceProfileGrant, OutboxScanGrant,
-    OutboxScanPass,
+    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceProfileGrant,
+    OutboxScanGrant, OutboxScanPass,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1313,7 +1313,8 @@ pub const NAMESPACE_PROFILE_GRANT_MAX: std::time::Duration = std::time::Duration
 /// (`MetadataScope::for_namespace_profile`). Its caller, storage's supervisor endpoint, mints only after the peer is
 /// the agent, the dispatch's origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's
 /// allowlist. Every value comes from the live view; the caller names only the namespace, and the deadline is the
-/// dispatch's own (never later). The grant names no principal; its actor is this storage instance.
+/// dispatch's own (never later). The grant names no principal; its actor is this storage instance. (S4.7 slice 5) It
+/// carries `op`, the dispatch's allowlisted operation, and each metadata scope built from it takes only its own.
 ///
 /// # Errors
 /// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
@@ -1328,6 +1329,7 @@ pub fn mint_namespace_profile_grant(
     local: &LocalService,
     scope: NamespaceScope,
     deadline: Deadline,
+    op: NamespaceAdminOp,
 ) -> Result<NamespaceProfileGrant, DomainError> {
     storage_admitted_now(live, local)?;
     let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
@@ -1344,6 +1346,7 @@ pub fn mint_namespace_profile_grant(
         ns.namespace_epoch,
         local.issuer,
         deadline,
+        op,
     ))
 }
 
@@ -2760,7 +2763,14 @@ mod tests {
         #[test]
         fn kms2e_an_admitted_storage_instance_mints_a_namespace_profile_grant() {
             let l = storage_live();
-            let g = mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).unwrap();
+            let g = mint_namespace_profile_grant(
+                &l,
+                &local(),
+                ns(2),
+                deadline(),
+                NamespaceAdminOp::SecurityProfileUpdate,
+            )
+            .unwrap();
             assert_eq!(g.scope(), ns(2));
             assert_eq!(
                 g.namespace_epoch(),
@@ -2781,7 +2791,14 @@ mod tests {
             let mut lb_admitted = l.clone();
             lb_admitted.admissions.insert(lb().issuer, lb().admission);
             let refused = |live: &Live, local: &LocalService, scope, d| {
-                mint_namespace_profile_grant(live, local, scope, d).unwrap_err()
+                mint_namespace_profile_grant(
+                    live,
+                    local,
+                    scope,
+                    d,
+                    NamespaceAdminOp::SecurityProfileUpdate,
+                )
+                .unwrap_err()
             };
             assert_eq!(
                 refused(&lb_admitted, &lb(), ns(2), deadline()),
@@ -2818,7 +2835,16 @@ mod tests {
                 DomainError::StaleGeneration
             );
             // PRESERVE on the same fixtures
-            assert!(mint_namespace_profile_grant(&l, &local(), ns(2), deadline()).is_ok());
+            assert!(
+                mint_namespace_profile_grant(
+                    &l,
+                    &local(),
+                    ns(2),
+                    deadline(),
+                    NamespaceAdminOp::SecurityProfileUpdate
+                )
+                .is_ok()
+            );
         }
 
         /// KMS 2e (ii-a1) DENY (nv-stx5's ask (b), the 10 s cap at the mint): a dispatch deadline a minute away mints a
@@ -2830,7 +2856,14 @@ mod tests {
             let l = storage_live();
             let before = Instant::now();
             let far = Deadline::after(before, Duration::from_secs(60));
-            let g = mint_namespace_profile_grant(&l, &local(), ns(2), far).unwrap();
+            let g = mint_namespace_profile_grant(
+                &l,
+                &local(),
+                ns(2),
+                far,
+                NamespaceAdminOp::SecurityProfileUpdate,
+            )
+            .unwrap();
             let after = Instant::now();
             assert!(g.deadline().expired(after + NAMESPACE_PROFILE_GRANT_MAX));
             assert!(
@@ -2839,7 +2872,14 @@ mod tests {
             );
             assert!(!far.expired(after + NAMESPACE_PROFILE_GRANT_MAX));
             let near = Deadline::after(Instant::now(), Duration::from_secs(2));
-            let g = mint_namespace_profile_grant(&l, &local(), ns(2), near).unwrap();
+            let g = mint_namespace_profile_grant(
+                &l,
+                &local(),
+                ns(2),
+                near,
+                NamespaceAdminOp::SecurityProfileUpdate,
+            )
+            .unwrap();
             assert_eq!(g.deadline(), near);
         }
 

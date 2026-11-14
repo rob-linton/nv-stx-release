@@ -180,11 +180,19 @@ pub fn route(
             &request, forward,
         )));
     }
-    if request.operation != security_profile::OPERATION {
-        return handle(family, method, body);
-    }
     // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)
-    let answer = security_profile::update(&request, &TenantHomePrecheck, forward);
+    let answer = match request.operation.as_str() {
+        security_profile::OPERATION => {
+            security_profile::update(&request, &TenantHomePrecheck, forward)
+        }
+        crate::role_bindings::CREATE_OPERATION => {
+            crate::role_bindings::create(&request, &TenantHomePrecheck, forward)
+        }
+        crate::role_bindings::REVOKE_OPERATION => {
+            crate::role_bindings::revoke(&request, &TenantHomePrecheck, forward)
+        }
+        _ => return handle(family, method, body),
+    };
     Ok(prost::Message::encode_to_vec(&answer))
 }
 

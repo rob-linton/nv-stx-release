@@ -328,16 +328,15 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; a row with no
-    // revision rule reads no If-Match (the registry decides, never the method)
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; several tags are 412
+    // on every row; (S4.7 slice 5, WP-D3-19 task 2) a row with no revision rule carries none, whatever single tag the
+    // request sent (the registry decides, never the method)
     let if_match_text = match (row.revision, input.if_match) {
-        (RevisionRule::None, _) => None,
+        (_, Err(())) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+        (RevisionRule::None, Ok(_)) => None,
         (RevisionRule::IfMatchRequired, Ok(Some(t))) => Some(t),
         (RevisionRule::IfMatchRequired, Ok(None)) => {
             return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
-        }
-        (RevisionRule::IfMatchRequired, Err(())) => {
-            return Err(Refused::Code(err::ERR_REVISION_CONFLICT));
         }
     };
     let if_match = if_match_text

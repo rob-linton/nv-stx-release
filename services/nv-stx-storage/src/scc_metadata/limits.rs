@@ -48,7 +48,7 @@ pub(crate) const OP_TENANT_USAGE_GET: &str = "metadata.tenant_usage.get";
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const LIMITS_OPERATION: &str = "namespaces.limits.update";
 /// The route's registry `audit_code` (SEAM-17; the event's `action`).
-const LIMITS_ACTION: u32 = 96;
+const LIMITS_ACTION: u32 = 101;
 
 /// The `[tenant]` a request's `target_chain` names, or `None` for any other chain.
 fn tenant_of(chain: &[dispatch::ScopeRef]) -> Option<nv_stx_types::id::TenantId> {
@@ -499,7 +499,7 @@ fn update_input(request: &DispatchRequest) -> Result<UpdateInput, ErrorCode> {
 }
 
 /// Everything of the change's `mgt.namespace.limits_updated` event but its generations, which only the transaction
-/// reads (SEAM-18 owner ruling of 14 November 2026: kind 0x00070012).
+/// reads (SEAM-18 owner ruling of 14 November 2026: kind 0x00070015).
 struct LimitsEvent {
     event_id: [u8; 16],
     outbox_event_id: nv_stx_types::id::OutboxEventId,

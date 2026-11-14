@@ -61,10 +61,13 @@ const METERING_RECONCILE_ALLOWS: &[(u8, FamilyOp)] =
 /// NamespaceProfileAdmin (KMS 2e, nv-stx5 condition 5): NamespaceSecurityProfile 0xC0 get, range read and put (the put
 /// narrowed to insert-if-absent by `ScopeGate::put`); (ii-a2, XO ruling of 13 November 2026) Idempotency 0x0B get and
 /// put (own actor, insert-if-absent), OutboxEvent 0x70 put (insert-if-absent) and OutboxPartitionHead 0x71 get and put
-/// (compare-and-set), both partition 0 only. No delete, no other range read, nothing else.
+/// (compare-and-set), both partition 0 only; (S4.7) NamespaceRoleBinding 0x43 get and range read, never a write. No
+/// delete, no other range read, nothing else.
 const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
     (0x0B, Get),
     (0x0B, Put),
+    (0x43, Get),
+    (0x43, Scan),
     (0x70, Put),
     (0x71, Get),
     (0x71, Put),
@@ -75,6 +78,22 @@ const NAMESPACE_PROFILE_ALLOWS: &[(u8, FamilyOp)] = &[
 /// NamespaceProfileAdmin in the administrative domain (KMS 2e (ii-a2), nv-stx5's ruling B and the 0x04 read the owner
 /// check needs): TenantRecord 0x01 and Principal 0x04 point gets only (each pinned to one exact key by `ScopeGate`).
 const NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS: &[(u8, FamilyOp)] = &[(0x01, Get), (0x04, Get)];
+/// RoleBindingAdmin (S4.7 slice 5, nv-stx5's ruling of 14 November 2026, purpose 26): NamespaceRoleBinding 0x43 get,
+/// range read and put (narrowed by `ScopeGate::put` to insert-if-absent or Active -> Revoked), PolicyStripe 0x05 get
+/// and put (the all-stripe NsPolicy bump, namespace stripes only), Idempotency 0x0B get and put, OutboxEvent 0x70 put
+/// and OutboxPartitionHead 0x71 get and put. No 0xC0, no delete. Its administrative reads are the profile scope's.
+const ROLE_BINDING_ALLOWS: &[(u8, FamilyOp)] = &[
+    (0x05, Get),
+    (0x05, Put),
+    (0x0B, Get),
+    (0x0B, Put),
+    (0x43, Get),
+    (0x43, Scan),
+    (0x43, Put),
+    (0x70, Put),
+    (0x71, Get),
+    (0x71, Put),
+];
 
 const DOMAINS: [DomainClass; 5] = [
     DomainClass::Infrastructure,
@@ -158,9 +177,12 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
                         ScopePurpose::NamespaceProfileAdmin,
                         NAMESPACE_PROFILE_ALLOWS,
                     ),
+                    (ScopePurpose::RoleBindingAdmin, ROLE_BINDING_ALLOWS),
                 ] {
-                    let admin_reads = purpose == ScopePurpose::NamespaceProfileAdmin
-                        && domain == DomainClass::Administrative
+                    let admin_reads = matches!(
+                        purpose,
+                        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+                    ) && domain == DomainClass::Administrative
                         && NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.contains(&(family, op));
                     let want = (domain == DomainClass::Namespace && allows.contains(&(family, op)))
                         || admin_reads;
@@ -187,7 +209,8 @@ fn s625f_d3_every_family_code_by_purpose_and_op_matches_the_hand_written_allow_l
             + FEED_DELIVERY_ALLOWS.len()
             + METERING_RECONCILE_ALLOWS.len()
             + NAMESPACE_PROFILE_ALLOWS.len()
-            + NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
+            + ROLE_BINDING_ALLOWS.len()
+            + 2 * NAMESPACE_PROFILE_ADMIN_DOMAIN_ALLOWS.len()
     );
     // the same answers by registry name: every registered namespace family outside the lists is refused
     for f in crate::families::all()
@@ -906,7 +929,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 19] = [
+const EVERY_PURPOSE: [ScopePurpose; 20] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -925,6 +948,7 @@ const EVERY_PURPOSE: [ScopePurpose; 19] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::RoleBindingAdmin,
     ScopePurpose::LimitsAdmin,
 ];
 const fn listed(p: ScopePurpose) -> bool {
@@ -947,6 +971,7 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::ClusterSessionRead
+        | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::LimitsAdmin => true,
     }
 }
@@ -974,8 +999,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     }
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5); 18 with WP-D3-19 task 2's LimitsAdmin, which refuses both as well
-    assert_eq!(same, 18);
+    // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well; 19 with
+    // WP-D3-19 task 2's LimitsAdmin, which refuses both too
+    assert_eq!(same, 19);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1040,6 +1066,46 @@ fn kms2e_namespace_profile_admin_appends_only_its_own_0xc0() {
         "commit marker (the commit is self-marked)",
     );
     scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
+/// S4.7 (nv-stx5's SEAM-03 conditions of 14 November 2026): a NamespaceProfileAdmin scope reads its own namespace's
+/// NamespaceRoleBinding 0x43 rows, by key and by range, for a member's `namespace.key-admin` grant. ALLOW: its own
+/// namespace's point get and range read. DENY: another namespace's 0x43 key; any 0x43 write (insert, overwrite or
+/// compare-and-set) or delete.
+#[test]
+fn s47_namespace_profile_admin_reads_only_its_own_0x43() {
+    use crate::authority::NamespaceRoleBindingKey;
+    use crate::records::role_binding::NamespaceRoleBinding;
+    use nv_stx_types::id::RoleBindingId;
+    let s = scope(ScopePurpose::NamespaceProfileAdmin, 2);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let k = |scope: &MetadataScope| {
+        NamespaceRoleBindingKey {
+            binding: RoleBindingId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(scope)
+        .unwrap()
+    };
+    let own = k(&s);
+    // ALLOW: its own namespace's 0x43, by key and by range
+    g.get::<NamespaceRoleBinding>(&own).unwrap();
+    g.scan_of::<NamespaceRoleBinding>().unwrap();
+    g.scan(0x43).unwrap();
+    // DENY: another namespace's 0x43
+    let foreign = k(&scope(ScopePurpose::NamespaceProfileAdmin, 3));
+    scope_violation(
+        g.get::<NamespaceRoleBinding>(&foreign),
+        "another namespace's 0x43 get",
+    );
+    // DENY: every write and delete, own namespace or not
+    let row = NamespaceRoleBinding::default();
+    for expected in [None, Some(None), Some(Some(7))] {
+        scope_violation(
+            g.put::<NamespaceRoleBinding>(&own, &row, expected),
+            "0x43 write",
+        );
+    }
+    scope_violation(g.delete::<NamespaceRoleBinding>(&own), "0x43 delete");
 }
 
 /// KMS 2e (ii-a2), XO ruling of 13 November 2026 (SEAM-17 §3.6 "Storage"): the profile scope also reaches the
@@ -1254,6 +1320,10 @@ fn kms2e_ii_a2_profile_scope_gets_only_its_tenants_0x01_and_its_actors_0x04() {
     scope_violation(g0.get::<PrincipalRecord>(&own_actor), "0x04 with no actor");
     g0.get::<TenantRecord>(&own_tenant).unwrap();
 }
+
+// (S4.7 slice 5) the RoleBindingAdmin scope (purpose 26)
+#[path = "tests_role_binding.rs"]
+mod role_binding;
 
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
