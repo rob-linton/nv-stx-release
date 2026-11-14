@@ -244,19 +244,19 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
-    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
-    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
-    /// 503 (SEAM-14 INV-AUZ-62).
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
+    /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
+    /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
-/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
-/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
-/// admission, which replaces both.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+/// source and the signed metadata catalog spell a namespace's `authz_selection`) that a namespace must select for
+/// CP-018 to decide its broker search. The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a
+/// stand-in for SEAM-16 package admission, which replaces both.
+#[cfg(feature = "provider-cp-018")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthzValues {
@@ -264,12 +264,12 @@ struct AuthzValues {
 }
 
 /// The key path of the CP-018 release the broker admits.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
 
 /// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
 /// decoder refuses an all-zero ID). Anything else is `None`.
-#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[cfg(feature = "provider-cp-018")]
 fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
     use nv_stx_types::canon::{Cbe as _, Reader};
     let b = s.as_bytes();
@@ -1649,7 +1649,7 @@ pub(crate) struct StorageConfig {
     pub(crate) metering_enabled: bool,
     /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
     /// provider.
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[cfg(feature = "provider-cp-018")]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// (WP-D2-05 slice D) The DestinationGrant derived outputs are published under ([`OUTPUT_GRANT_KEY`]); `None`
     /// names none and every output is refused.
@@ -2148,8 +2148,8 @@ fn parse_inner(
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
     }
-    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
-    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(feature = "provider-cp-018")]
     let cp018_provider = match &v.authz {
         None => None,
         Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
@@ -2255,7 +2255,7 @@ fn parse_inner(
         kms: kms_config(v.kms.as_ref())?,
         #[cfg(feature = "bed-config-source")]
         metering_enabled: v.billing.metering_enabled,
-        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        #[cfg(feature = "provider-cp-018")]
         cp018_provider,
         #[cfg(feature = "dev-gate")]
         dev_gate_output_grant: output_grant(v.dev_gate.as_ref())?,
