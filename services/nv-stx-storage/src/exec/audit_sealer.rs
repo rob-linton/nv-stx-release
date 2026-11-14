@@ -16,6 +16,22 @@
 //! until §3.5 paging exists; SEAM-18's 256 KiB close is the later bound). Non-audit events in the range are consumed
 //! with it; a range holding no `audit.required` event is left for a later batch.
 //!
+//! Concurrency (the drain fix of 14 November 2026: one partition at a time held the sealer at about 3k events/s, 25.5
+//! commits/s of ~34 ms each, below a one-sync arrival of 2.7-3.1k/s, and the T1 reserve refused PUTs at its floor). A
+//! pass seals up to [`SEAL_INFLIGHT`] partitions at once, inside its own task: each queued partition's seal loop is a
+//! future, and the pass polls at most [`SEAL_INFLIGHT`] of them, starting the next as one ends (no spawn, no thread
+//! per partition: the pass borrows the metadata authority and the sealer, the sealer keeps its one thread, and its CPU
+//! stays off the request runtime's workers; the seals overlap their metadata-store waits). Per seal nothing changes:
+//! - one partition's batch insert and its `audit-sealer` cursor advance are ONE transaction and ONE commit;
+//! - the locked consumer row stays the exclusion between processes, and inside the process a partition is claimed
+//!   ([`AuditSealer`]'s `sealing` set) before its seal loop starts and released when the loop ends (or its future is
+//!   dropped): a partition another pass is sealing is queued again, never sealed twice at once;
+//! - the 256-event / [`BATCH_BUDGET`] close and the [`MAX_OUTBOX_READ`] read are per seal;
+//! - every commit writes its own marker with a fresh commit ID and generation.
+//!
+//! The reserve's acks stay per seal: a committed seal of a partition acks that partition's cursor, after its commit
+//! returned, from that partition's own loop (`AuditReserve::sealed`, a maximum).
+//!
 //! Crash and resume: a process that dies before the commit leaves the cursor and the chain as they were, and the next
 //! seal of the partition re-reads from the same `acked_order`. The first PUT a restarted process sees in a namespace
 //! queues all its partitions once, so events committed before the crash are sealed then. Bed failpoints
@@ -27,7 +43,10 @@
 //! Residuals: a namespace is sealed again only after a PUT notes it in this process; the commit's
 //! PublicationMarker (the reconcile identity CP-019 requires of every writing commit, SEAM-20 INV-ERR-13) names the
 //! noting PUT's bucket, the key `audit-seal` and a fresh generation; no reader resolves it.
-use std::collections::{BTreeSet, HashMap};
+use core::future::Future;
+use core::pin::Pin;
+use core::task::Poll;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -71,6 +90,11 @@ const STEP_DEADLINE: Duration = Duration::from_secs(10);
 const NAMESPACES_CAP: usize = 1_024;
 /// The outbox partitions of a namespace (SEAM-03 `OUTBOX_PARTITIONS`).
 const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
+/// The partitions a pass seals at once (module doc, Concurrency), over all namespaces. Never above [`PARTITIONS`]. At
+/// the measured ~34 ms a seal, 32 at once seal ~940 batches a second; the bound keeps the pessimistic transactions the
+/// sealer holds open on the metadata store to a small fixed number, whatever the number of queued partitions.
+pub(crate) const SEAL_INFLIGHT: usize = 32;
+const _: () = assert!(SEAL_INFLIGHT >= 1 && SEAL_INFLIGHT <= PARTITIONS as usize);
 /// The marker key of a seal's commit.
 const MARKER_KEY: &[u8] = b"audit-seal";
 /// WP-D0-13 task 6 PR-2 (review MED of #1026): full pages without an audit event read past in one seal transaction.
@@ -370,14 +394,62 @@ pub(crate) fn build(
 /// A namespace's (tenant, namespace) bytes.
 type NsKey = ([u8; 16], [u8; 16]);
 
-/// One namespace's queued work: its key, latest context, bucket and partitions (a struct, not an alias: check-layers
-/// refuses any alias naming `RequestContext`).
-struct Work {
+/// One claimed partition's queued work: its namespace, the namespace's latest context and bucket, its skip hint and
+/// its claim (a struct, not an alias: check-layers refuses any alias naming `RequestContext`).
+struct Job<'a> {
     ns: NsKey,
-    ctx: RequestContext,
+    ctx: Arc<RequestContext>,
     bucket: BucketId,
-    partitions: Vec<u16>,
-    skip: HashMap<u16, (u64, u64)>,
+    partition: u16,
+    hint: Option<(u64, u64)>,
+    claim: Claim<'a>,
+}
+
+/// A partition held by one seal loop ([`AuditSealer::claim`]); released on drop, so a loop that ends, fails or whose
+/// future is dropped never leaves its partition claimed.
+struct Claim<'a> {
+    sealer: &'a AuditSealer,
+    key: (NsKey, u16),
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.sealer.sealing.lock() {
+            s.remove(&self.key);
+        }
+    }
+}
+
+/// Runs the futures of `jobs` in the calling task, at most `cap` (at least 1) at once, starting the next as one ends;
+/// answers their outputs in the order they finished. Every running future is polled on each wake of the task (a
+/// spurious poll is harmless to a future), so no future of its own waits on a waker that is never woken.
+async fn bounded<F: Future>(cap: usize, mut jobs: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let cap = cap.max(1);
+    let mut running: Vec<Pin<Box<F>>> = Vec::with_capacity(cap);
+    let mut out = Vec::new();
+    core::future::poll_fn(|cx| {
+        loop {
+            while running.len() < cap {
+                let Some(f) = jobs.next() else { break };
+                running.push(Box::pin(f));
+            }
+            if running.is_empty() {
+                return Poll::Ready(std::mem::take(&mut out));
+            }
+            let before = running.len();
+            running.retain_mut(|f| match f.as_mut().poll(cx) {
+                Poll::Ready(v) => {
+                    out.push(v);
+                    false
+                }
+                Poll::Pending => true,
+            });
+            if running.len() == before {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
 }
 
 /// A namespace the sealer has seen, with the latest kernel-minted context and bucket handed over for it.
@@ -404,6 +476,10 @@ pub(crate) struct AuditSealer {
     signer: Option<SealSigner>,
     failpoint: Option<SealFailpoint>,
     spaces: Mutex<HashMap<NsKey, Space>>,
+    /// The partitions a seal loop holds now (the in-process half of the per-partition exclusion; module doc).
+    sealing: Mutex<HashSet<(NsKey, u16)>>,
+    /// The partitions a pass seals at once ([`SEAL_INFLIGHT`]; 1 seals one at a time).
+    inflight: usize,
     reserve: AuditReserve,
     /// (P3b-2 S2) The batch's and cursor's `sealed_at`/`updated_ns` clock: a tick with no reading skips, sealing nothing.
     stamp: crate::stamp::TickStamp,
@@ -433,9 +509,39 @@ impl AuditSealer {
             signer,
             failpoint,
             spaces: Mutex::new(HashMap::new()),
+            sealing: Mutex::new(HashSet::new()),
+            inflight: SEAL_INFLIGHT,
             reserve: AuditReserve::default(),
             stamp: crate::stamp::TickStamp::new(stamp, "audit sealer"),
         }
+    }
+
+    /// The same sealer sealing at most `n` partitions at once (clamped to `1..=PARTITIONS`; tests compare 1, the
+    /// sealer before the drain fix, with the default).
+    #[cfg(test)]
+    pub(crate) fn with_inflight(mut self, n: usize) -> Self {
+        self.inflight = n.clamp(1, usize::from(PARTITIONS));
+        self
+    }
+
+    /// TEST ONLY: the partitions of `ns` queued for the next pass.
+    #[cfg(test)]
+    pub(crate) fn queued(&self, ns: NsKey) -> Vec<u16> {
+        self.spaces
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&ns).map(|s| s.dirty.iter().copied().collect()))
+            .unwrap_or_default()
+    }
+
+    /// Claims `partition` of `ns` for one seal loop; `None` while another loop holds it.
+    fn claim(&self, ns: NsKey, partition: u16) -> Option<Claim<'_>> {
+        let claimed = self.sealing.lock().ok()?.insert((ns, partition));
+        // built only when claimed, after the set's lock is released: a `Claim` dropped releases its key
+        claimed.then(|| Claim {
+            sealer: self,
+            key: (ns, partition),
+        })
     }
 
     /// S6.20 E3b-3: the namespace T1 audit reserve this sealer keeps.
@@ -453,10 +559,24 @@ impl AuditSealer {
         self.queue(ctx, bucket, partition);
     }
 
-    /// S6.20 E3b-3: the sealer kick after a refusal at a reserve floor. Every partition of `ctx`'s namespace is queued
-    /// for the next tick (nothing else queues a partition no `committed` call named), so the reserve drains; the reading
-    /// is unchanged.
+    /// S6.20 E3b-3: the sealer kick after a refusal at a reserve floor. The partitions of `ctx`'s namespace the reserve
+    /// reads unsealed events in are queued for the next tick, so the reserve drains; the reading is unchanged. A
+    /// partition with nothing unsealed is not queued (each was an empty seal, ~11% of the sealer's time in the bench of
+    /// 14 November 2026). With no reading (Unknown, or the namespace unseen) every partition is queued.
     pub(crate) fn kick(&self, ctx: &RequestContext, bucket: BucketId) {
+        super::reserve_prof::kicked();
+        match self.reserve.backlog(super::audit_reserve::ns_key(ctx)) {
+            Some(backlog) => {
+                for p in backlog {
+                    self.queue(ctx, bucket, p);
+                }
+            }
+            None => self.queue_all(ctx, bucket),
+        }
+    }
+
+    /// Every partition of `ctx`'s namespace queued (nothing else queues a partition no `committed` call named).
+    fn queue_all(&self, ctx: &RequestContext, bucket: BucketId) {
         for p in 0..PARTITIONS {
             self.queue(ctx, bucket, p);
         }
@@ -495,7 +615,9 @@ impl AuditSealer {
         // SEAM-20 INV-ERR-13: an outcome nobody knows is reloaded, never counted by guess
         #[cfg(feature = "bed-config-source")]
         self.reserve.ambiguous(ctx, bucket);
-        self.kick(ctx, bucket);
+        // the event's partition is not known: all of them, whatever the reading says
+        super::reserve_prof::kicked();
+        self.queue_all(ctx, bucket);
     }
 
     /// After a publication failed with `e`. An error that names a reconcile (SEAM-20 `ReconcileRef`: the commit may have
@@ -510,6 +632,20 @@ impl AuditSealer {
 
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
+        // measurement-only: the pass's time and partitions (`reserve_prof`; off: nothing recorded)
+        let t = super::reserve_prof::stamp();
+        let mut pass = super::reserve_prof::Pass::default();
+        let run = self.run_pass(md, &mut pass).await;
+        super::reserve_prof::pass(t, run.batches, &pass);
+        run
+    }
+
+    /// [`Self::run_once`]'s pass, counting its partitions into `pass` (measurement-only).
+    async fn run_pass<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        pass: &mut super::reserve_prof::Pass,
+    ) -> SealRun {
         // P3b-2 S2: no reading, no tick (the queued partitions stay queued for the next)
         if !self.stamp.ready() {
             return SealRun::default();
@@ -531,82 +667,132 @@ impl AuditSealer {
                 let Some(epoch) = self.reserve.begin_load(ns) else {
                     continue;
                 };
+                let t = super::reserve_prof::stamp();
                 let scope = MetadataScope::for_maintenance(
                     &ctx,
                     Deadline::after(Instant::now(), STEP_DEADLINE),
                 );
                 let read = super::audit_reserve::read_parts(md, &scope).await;
-                self.reserve.end_load(ns, epoch, read, Instant::now());
+                let known = self.reserve.end_load(ns, epoch, read, Instant::now());
+                super::reserve_prof::loaded(t, known);
             }
         }
-        let work: Vec<Work> = match self.spaces.lock() {
-            Ok(mut spaces) => spaces
-                .iter_mut()
-                .filter(|(_, s)| !s.dirty.is_empty())
-                .map(|(ns, s)| Work {
-                    ns: *ns,
-                    ctx: s.ctx.clone(),
-                    bucket: s.bucket,
-                    partitions: std::mem::take(&mut s.dirty).into_iter().collect(),
-                    skip: s.skip.clone(),
-                })
-                .collect(),
-            Err(_) => return SealRun::default(),
-        };
-        let mut run = SealRun::default();
-        for Work {
-            ns,
-            ctx,
-            bucket,
-            partitions,
-            skip,
-        } in work
-        {
-            for p in partitions {
-                let mut hint = skip.get(&p).copied();
-                loop {
-                    let scope = MetadataScope::for_maintenance(
-                        &ctx,
-                        Deadline::after(Instant::now(), STEP_DEADLINE),
-                    );
-                    match self.seal_partition(md, &scope, ns, bucket, p, hint).await {
-                        Ok(Sealed::Batch(n, last_order)) => {
-                            run.batches = run.batches.saturating_add(1);
-                            run.events = run.events.saturating_add(n);
-                            // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this committed cursor, nothing else
-                            #[cfg(feature = "bed-config-source")]
-                            self.reserve.sealed(ns, p, last_order);
-                            #[cfg(not(feature = "bed-config-source"))]
-                            let _ = last_order;
-                            hint = None;
-                            self.set_skip(ns, p, None);
-                        }
-                        Ok(Sealed::Nothing) => break,
-                        Ok(Sealed::Paused(acked, to)) => {
-                            // read on next pass, from where this one got to
-                            self.set_skip(ns, p, Some((acked, to)));
-                            if let Ok(mut spaces) = self.spaces.lock()
-                                && let Some(s) = spaces.get_mut(&ns)
-                            {
+        // each queued partition is claimed before its loop starts; one another pass holds stays queued for the next
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        match self.spaces.lock() {
+            Ok(mut spaces) => {
+                for (ns, s) in spaces.iter_mut().filter(|(_, s)| !s.dirty.is_empty()) {
+                    let ctx = Arc::new(s.ctx.clone());
+                    for p in std::mem::take(&mut s.dirty) {
+                        match self.claim(*ns, p) {
+                            Some(claim) => jobs.push(Job {
+                                ns: *ns,
+                                ctx: Arc::clone(&ctx),
+                                bucket: s.bucket,
+                                partition: p,
+                                hint: s.skip.get(&p).copied(),
+                                claim,
+                            }),
+                            None => {
                                 s.dirty.insert(p);
                             }
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
-                            run.failed = run.failed.saturating_add(1);
-                            if let Ok(mut spaces) = self.spaces.lock()
-                                && let Some(s) = spaces.get_mut(&ns)
-                            {
-                                s.dirty.insert(p);
-                            }
-                            break;
                         }
                     }
                 }
             }
+            Err(_) => return SealRun::default(),
+        }
+        // at most `inflight` partitions sealed at once, in this task (module doc, Concurrency)
+        let parts = bounded(
+            self.inflight,
+            jobs.into_iter().map(|job| self.seal_loop(md, job)),
+        )
+        .await;
+        let mut run = SealRun::default();
+        for r in parts {
+            pass.parts = pass.parts.saturating_add(1);
+            if r.batches > 0 {
+                pass.sealed = pass.sealed.saturating_add(1);
+            }
+            run.batches = run.batches.saturating_add(r.batches);
+            run.events = run.events.saturating_add(r.events);
+            run.failed = run.failed.saturating_add(r.failed);
         }
         run
+    }
+
+    /// One claimed partition's seal loop: batch after batch while it has more, each in its own transaction and commit.
+    /// The claim is released when the loop ends (or its future is dropped).
+    async fn seal_loop<M: MetadataAuthority>(&self, md: &M, job: Job<'_>) -> SealRun {
+        let Job {
+            ns,
+            ctx,
+            bucket,
+            partition: p,
+            mut hint,
+            claim,
+        } = job;
+        // measurement-only: this partition counts in `sealer_inflight` while its loop runs
+        let _busy = super::reserve_prof::busy();
+        let mut run = SealRun::default();
+        loop {
+            let scope = MetadataScope::for_maintenance(
+                &ctx,
+                Deadline::after(Instant::now(), STEP_DEADLINE),
+            );
+            let t = super::reserve_prof::stamp();
+            let (sealed, cpu) = super::reserve_prof::cpu_timed(
+                self.seal_partition(md, &scope, ns, bucket, p, hint),
+            )
+            .await;
+            super::reserve_prof::seal(
+                t,
+                cpu,
+                match &sealed {
+                    Ok(Sealed::Batch(n, _)) => super::reserve_prof::Seal::Batch(*n),
+                    Ok(Sealed::Nothing | Sealed::Paused(..)) => super::reserve_prof::Seal::Empty,
+                    Err(_) => super::reserve_prof::Seal::Failed,
+                },
+            );
+            match sealed {
+                Ok(Sealed::Batch(n, last_order)) => {
+                    run.batches = run.batches.saturating_add(1);
+                    run.events = run.events.saturating_add(n);
+                    // SEAM-18 INV-TEL-02: E3b-3, the reserve's acks are this partition's committed cursor, acked by
+                    // this partition's own loop after its commit returned, nothing else
+                    #[cfg(feature = "bed-config-source")]
+                    self.reserve.sealed(ns, p, last_order);
+                    #[cfg(not(feature = "bed-config-source"))]
+                    let _ = last_order;
+                    hint = None;
+                    self.set_skip(ns, p, None);
+                }
+                Ok(Sealed::Nothing) => break,
+                Ok(Sealed::Paused(acked, to)) => {
+                    // read on next pass, from where this one got to
+                    self.set_skip(ns, p, Some((acked, to)));
+                    self.requeue(ns, p);
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
+                    run.failed = run.failed.saturating_add(1);
+                    self.requeue(ns, p);
+                    break;
+                }
+            }
+        }
+        drop(claim);
+        run
+    }
+
+    /// Queues `partition` of the known namespace `ns` for the next pass.
+    fn requeue(&self, ns: NsKey, partition: u16) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.dirty.insert(partition);
+        }
     }
 
     fn set_skip(&self, ns: NsKey, partition: u16, hint: Option<(u64, u64)>) {

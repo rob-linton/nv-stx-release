@@ -1200,6 +1200,8 @@ impl<S: ExecSource> ExecHost<S> {
         #[cfg(feature = "bed-config-source")]
         if let Some(ack) = &bench {
             ack.set_sealer(Arc::clone(&self.sealer));
+            // measurement-only: the reserve drain profile reads its publications and places (when on)
+            super::reserve_prof::register_ack(ack);
         }
         // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
         if let Some(b) = &bench {
@@ -1648,6 +1650,18 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.29 q121: the PUT size gate (`data_direct_min_object_bytes`, already bounded by the parser); 0 is off, every
+    /// PUT on the pool's `data_write_direct`. Logged at every start, the per-arch default included, so a run's gate is
+    /// read back from its log.
+    pub(crate) fn with_direct_min_object_bytes(mut self, n: u64) -> Self {
+        tracing::info!(
+            direct_min_object_bytes = n,
+            "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off)"
+        );
+        self.limits.direct_min_object_bytes = n;
+        self
+    }
+
     /// S6.27 (the bed's `[metadata] bed_stripe`, an A/B knob): the drive write variant of every PUT; every other host
     /// keeps the default, (ii) `Batch`.
     #[cfg_attr(
@@ -2079,11 +2093,15 @@ fn spawn_gc(meta: SharedAuthority, rt: Handle) {
 }
 
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
+    // measurement-only: the reserve drain profile names this sealer's readings (when on)
+    super::reserve_prof::register(&sealer);
     let spawned = std::thread::Builder::new()
         .name("nvstx-audit-seal".into())
         .spawn(move || {
             loop {
+                let slept = super::reserve_prof::stamp();
                 std::thread::sleep(SEAL_TICK);
+                super::reserve_prof::slept(slept);
                 rt.block_on(sealer.run_once(meta.authority()));
             }
         });
