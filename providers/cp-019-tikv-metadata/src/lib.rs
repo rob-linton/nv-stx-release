@@ -49,6 +49,9 @@ pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
 
+/// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
+/// scope.
+pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
