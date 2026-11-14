@@ -2101,6 +2101,41 @@
         "properties": {
           "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
         }
+      },
+      "BackupPolicyVerify": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (S4.18 B3a, interim): the checkpoint sequence as a decimal string (a u64; anything else is 400) and the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material). Unknown members are refused",
+        "required": ["seq", "trust_anchor"],
+        "properties": {
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" }
+        }
+      },
+      "BackupPolicyVerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason",
+        "required": ["policy_id", "seq", "verified", "objects", "refused"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "verified": { "type": "boolean" },
+          "objects": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "refused": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "reason"],
+              "properties": {
+                "key": { "type": "string", "maxLength": 512 },
+                "reason": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
+        }
       }
     },
     "responses": {

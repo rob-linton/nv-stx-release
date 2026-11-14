@@ -18,8 +18,12 @@
 //!   digest)`: `cp-023` for a `product_admin` row, `cp-005` for a `backup` row (S4.18 B4; [`instance_of`]).
 //!   Storage's answer goes back as the `RESPONSE`; a relay that sent nothing answers `ERR_DEPENDENCY_UNAVAILABLE`, one
 //!   whose outcome is unknown `ERR_OUTCOME_UNKNOWN`.
-//! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag, and must carry an `audit_ref`
-//!   (SEAM-17 INV-MGT-12): a 2xx without one is `ERR_OUTCOME_UNKNOWN`. Any other status is the handler's problem
+//! - **Non-mutating rows** (S4.18 B3a, the verify row: idempotency `not_applicable`). No field 9 is filled (no key is
+//!   read or bound), the inner hop carries none either, the 2xx needs no `audit_ref`, and an unanswered dispatch is
+//!   `EXT_PROVIDER_UNAVAILABLE` (nothing to reconcile). A path parameter outside the chain (`policy_id`) rides as field
+//!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6).
+//! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag, and a mutation's must carry an
+//!   `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is `ERR_OUTCOME_UNKNOWN`. Any other status is the handler's problem
 //!   document as it is. A dispatch that never left is 503 `EXT_PROVIDER_UNAVAILABLE`; one whose effect is unknown is
 //!   `ERR_OUTCOME_UNKNOWN`, reconciled by the key fingerprint.
 
@@ -27,6 +31,7 @@ use std::sync::Arc;
 
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::Restriction;
 use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority, BindingTuple};
 use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
@@ -36,7 +41,7 @@ use nv_stx_mgmt_api::dispatch::{
     self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
     ScopeRef,
 };
-use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteClass, RouteSpec};
+use nv_stx_mgmt_api::route::{BodyKind, IdempotencyRule, RevisionRule, RouteClass, RouteSpec};
 use nv_stx_mgmt_api::scc::{
     HOST_METHOD_METADATA_DISPATCH, HOST_METHOD_REPOSITORY_GET, HandlerRole, ProviderOrigin,
 };
@@ -93,11 +98,11 @@ pub(crate) trait RouteHandler: Send + Sync {
 }
 
 /// The host methods one routed `DISPATCH` lists (S4.18 B3a): `0x0102` `repository.get` only on CP-005's session
-/// (role `backup`) and only inside a `namespaces.backups.verify` dispatch; `0x0101` `metadata.dispatch` for every other
-/// dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
+/// (role `backup`) and only inside a `namespaces.backup_policies.verify` dispatch; `0x0101` `metadata.dispatch` for
+/// every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
     // SEAM-16 INV-EXT-80 (the B3a plan item 2): the repository read exists only for CP-005's open verify
-    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUPS_VERIFY {
+    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
         &[dispatch::METHOD_REPOSITORY_GET]
     } else {
         &[dispatch::METHOD_METADATA_DISPATCH]
@@ -309,14 +314,27 @@ impl ClusterDispatch {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         };
         let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
+        // SEAM-14 §3.8 check 6 (nv-stx7's R6): a restricted session's restriction never admits a product dispatch (the
+        // session check already refuses a restricted cluster row; this holds it on the dispatch path too)
+        if session.restriction != Restriction::None {
+            tracing::info!("cluster dispatch: a restricted session on a product route; refused");
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
         // SEAM-17 INV-MGT-23: the mode is the agent's own persisted state, never a request field
         let development_epoch = (self.development)().map_or(0, DevelopmentEpoch::get);
         let outer = outer_request(session, input, request, development_epoch)?;
-        let fingerprint = outer
+        // S4.18 B3a: a row that reads no Idempotency-Key is non-mutating (the verify row): it carries no binding, its
+        // 2xx needs no audit reference, and an unanswered dispatch has nothing to reconcile
+        let mutating = input.row.idempotency != IdempotencyRule::NotApplicable;
+        let fingerprint = match outer
             .idempotency
             .as_ref()
             .and_then(IdempotencyBinding::fingerprint)
-            .ok_or(Refused::Code(err::ERR_INTERNAL))?;
+        {
+            Some(fp) => Some(fp),
+            None if mutating => return Err(Refused::Code(err::ERR_INTERNAL)),
+            None => None,
+        };
         let encoded = outer.encode_to_vec();
         let own =
             dispatch::inner_hop_fields(&encoded).map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
@@ -350,8 +368,10 @@ impl ClusterDispatch {
                 tracing::warn!("cluster dispatch: the handler's nested request does not decode");
                 return NestedAnswer::Violation("a nested request that does not decode");
             };
+            // a mutating route's binding is required on the inner hop; a non-mutating route has none, and its inner hop
+            // carries none (equal, both empty)
             if f.principal.is_empty()
-                || f.idempotency.is_empty()
+                || (mutating && f.idempotency.is_empty())
                 || f.principal != own_principal.as_slice()
                 || f.idempotency != own_idempotency.as_slice()
                 || f.principal_state_generation != own_generation
@@ -396,15 +416,21 @@ impl ClusterDispatch {
                 Err(SccFailure::Unknown) => NestedAnswer::Respond(Err("ERR_OUTCOME_UNKNOWN")),
             }
         };
+        // an unknown outcome of a mutation is reconciled by its key; a non-mutating route changed nothing, so its
+        // unanswered dispatch is the provider's unavailability
+        let unknown = || match fingerprint {
+            Some(fp) => Refused::Unknown(fp),
+            None => Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE),
+        };
         match self.handler.dispatch(role, &outer, &mut relay) {
             Ok(r) if (200..300).contains(&r.status) => {
                 // SEAM-17 INV-MGT-12: a committed mutation carries its audit reference, or it is not a success
-                if r.audit_ref.is_empty() {
+                if mutating && r.audit_ref.is_empty() {
                     tracing::error!(
                         status = r.status,
                         "cluster dispatch: a 2xx without an audit reference; answered outcome unknown"
                     );
-                    return Err(Refused::Unknown(fingerprint));
+                    return Err(unknown());
                 }
                 Ok(Routed::Ok(
                     u16::try_from(r.status).unwrap_or(500),
@@ -417,7 +443,7 @@ impl ClusterDispatch {
                 r.body,
             )),
             Err(RouteFailure::NotSent) => Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE)),
-            Err(RouteFailure::Unknown) => Err(Refused::Unknown(fingerprint)),
+            Err(RouteFailure::Unknown) => Err(unknown()),
             Err(RouteFailure::Refused(code)) => Err(Refused::Code(code)),
         }
     }
@@ -477,15 +503,28 @@ pub(crate) fn outer_request(
         }
         RevisionRule::None => (None, None),
     };
-    // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
-    let key = match input.idempotency_key {
-        Ok(Some(k)) => k,
-        Ok(None) => return Err(Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
-        Err(()) => return Err(Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID)),
+    // SEAM-20 INV-ERR-24: the key is required on a mutating route and judged before anything runs (§3.16); a
+    // non-mutating row (S4.18 B3a's verify, `not_applicable`) does not read the header, so it is neither bound nor
+    // forwarded
+    let key = match (row.idempotency, input.idempotency_key) {
+        (IdempotencyRule::NotApplicable, _) => None,
+        (_, Ok(Some(k))) => Some(k),
+        (IdempotencyRule::Required, Ok(None)) => {
+            return Err(Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED));
+        }
+        (IdempotencyRule::Optional, Ok(None)) => None,
+        (_, Err(())) => return Err(Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID)),
     };
-    let fp_input = nv_stx_errors::idempotency::key_fingerprint_input(key.as_bytes())
-        .ok_or(Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID))?;
-    let key_fingerprint = nv_stx_errors::idempotency::key_fingerprint(&sha256(&fp_input));
+    let key_fingerprint = match key {
+        Some(k) => {
+            let fp_input = nv_stx_errors::idempotency::key_fingerprint_input(k.as_bytes())
+                .ok_or(Refused::Code(err::ERR_IDEMPOTENCY_KEY_INVALID))?;
+            Some(nv_stx_errors::idempotency::key_fingerprint(&sha256(
+                &fp_input,
+            )))
+        }
+        None => None,
+    };
     let Audience::ClusterMgmt(cluster) = session.audience else {
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
@@ -494,24 +533,37 @@ pub(crate) fn outer_request(
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
         return Err(Refused::Code(auz::AUZ_DENIED));
     };
-    let target_chain = match input.params {
-        [("namespace_id", ns)] => {
-            let ns = NamespaceId::parse_text(ns)
+    // the chain is the namespace's; (S4.18 B3a) the verify row's `{policy_id}` rides as field 6: a text that is no
+    // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
+    let (ns, rest) = match input.params {
+        [("namespace_id", ns)] => (ns, None),
+        [("namespace_id", ns), ("policy_id", p)] => {
+            let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            vec![
-                ScopeRef {
-                    kind: ScopeKind::Tenant as i32,
-                    id: tenant.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Namespace as i32,
-                    id: ns.as_bytes().to_vec(),
-                },
-            ]
+            (ns, Some(("policy_id", p.to_text())))
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
     };
+    let ns =
+        NamespaceId::parse_text(ns).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+    let target_chain = vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: tenant.as_bytes().to_vec(),
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: ns.as_bytes().to_vec(),
+        },
+    ];
+    let path_params: Vec<dispatch::PathParam> = rest
+        .into_iter()
+        .map(|(name, value)| dispatch::PathParam {
+            name: name.to_owned(),
+            value,
+        })
+        .collect();
     let authority = AuthorityScope::Cluster(cluster);
     let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
         .ok_or(Refused::Code(err::ERR_INTERNAL))?;
@@ -527,31 +579,38 @@ pub(crate) fn outer_request(
     };
     // SEAM-17 INV-MGT-10: the binding is the authority, the actor, the operation, the target, the exact If-Match and
     // the body (SEAM-20 §3.16)
-    let binding = BindingTuple {
-        authority_scope: BindingAuthority::Cluster,
-        authority_id: *cluster.as_bytes(),
-        actor_scope: ActorScope::Tenant(*tenant.as_bytes()),
-        actor: *session.principal_id.as_bytes(),
-        operation_id: row.operation.0,
-        target: input.path,
-        if_match: if_match_text.map(str::as_bytes),
-        schema_digest: None,
-        body_digest: super::idempotency::body_digest(input.body),
-    }
-    .digest_input()
-    .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+    let idempotency = match (key, key_fingerprint) {
+        (Some(key), Some(key_fingerprint)) => {
+            let binding = BindingTuple {
+                authority_scope: BindingAuthority::Cluster,
+                authority_id: *cluster.as_bytes(),
+                actor_scope: ActorScope::Tenant(*tenant.as_bytes()),
+                actor: *session.principal_id.as_bytes(),
+                operation_id: row.operation.0,
+                target: input.path,
+                if_match: if_match_text.map(str::as_bytes),
+                schema_digest: None,
+                body_digest: super::idempotency::body_digest(input.body),
+            }
+            .digest_input()
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+            Some(IdempotencyBinding {
+                key_fingerprint: key_fingerprint.to_vec(),
+                binding_digest: sha256(&binding).to_vec(),
+                actor_key_digest: actor_key_digest(session.principal_id.as_bytes(), key).to_vec(),
+            })
+        }
+        _ => None,
+    };
     Ok(DispatchRequest {
         request_id: request.as_bytes().to_vec(),
         operation: row.operation.0.to_owned(),
         target_chain,
+        path_params,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
         if_match,
-        idempotency: Some(IdempotencyBinding {
-            key_fingerprint: key_fingerprint.to_vec(),
-            binding_digest: sha256(&binding).to_vec(),
-            actor_key_digest: actor_key_digest(session.principal_id.as_bytes(), key).to_vec(),
-        }),
+        idempotency,
         body: input.body.to_vec(),
         // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,

@@ -435,4 +435,55 @@ mod tests {
         assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
         assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies").is_none());
     }
+
+    /// S4.18 B3a (the verify route ruled 15 November 2026, conditions 1 and 2): the interim verify row is appended,
+    /// CP-005's (`backup`), cluster authority only, non-mutating (no Idempotency-Key, no If-Match, synchronous), with
+    /// the next free audit code 96, and its operation is the one the agent lists `repository.get` under.
+    #[test]
+    fn the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch() {
+        use crate::discovery::ProviderRole;
+        let (r, ps) = resolve(
+            "POST",
+            "/v1/namespaces/ns_01h00000000000000000000000/backup-policies/bp_01h00000000000000000000000/verify",
+        )
+        .unwrap();
+        assert_eq!(r.operation.0, "namespaces.backup_policies.verify");
+        assert_eq!(
+            r.operation.0,
+            crate::dispatch::OPERATION_BACKUP_POLICY_VERIFY
+        );
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: ProviderRole::Backup
+            }
+        );
+        assert_eq!(
+            r.authorities,
+            AuthoritySet {
+                node: false,
+                cluster: true
+            }
+        );
+        assert_eq!(r.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(r.revision, RevisionRule::None);
+        assert_eq!(r.async_kind, None);
+        assert_eq!(r.body, BodyKind::Json { max_bytes: 512 });
+        assert_eq!(r.audit_code, Some(96));
+        assert_eq!(
+            ps,
+            vec![
+                ("namespace_id", "ns_01h00000000000000000000000"),
+                ("policy_id", "bp_01h00000000000000000000000")
+            ]
+        );
+        // appended, never inserted: the last row of the registry
+        assert_eq!(
+            crate::generated::routes::ROUTES
+                .last()
+                .map(|r| r.operation.0),
+            Some("namespaces.backup_policies.verify")
+        );
+        assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies/bp_x/verify").is_none());
+    }
 }
