@@ -10,6 +10,8 @@ pub(crate) mod audit_read;
 // WP-D3-07 slice 4b: the node realm's provider-mechanism login broker (POST /v1/auth/challenges)
 pub(crate) mod authn;
 pub(crate) mod claim_audit;
+// S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
+pub(crate) mod cluster_session;
 pub(crate) mod console;
 pub(crate) mod console_audit;
 pub(crate) mod console_channel;
