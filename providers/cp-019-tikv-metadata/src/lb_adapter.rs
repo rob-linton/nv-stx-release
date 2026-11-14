@@ -1425,7 +1425,7 @@ where
                 _ => (Vec::new(), None),
             };
             let bucket_has_folders = bucket.is_some() && folders_ever;
-            // SEAM-14 §3.9: (S4.7 slice 3) a non-owner caller's own namespace role bindings, in this snapshot
+            // SEAM-14 INV-AUZ-16: (S4.7 slice 3, §3.9) a non-owner caller's own namespace role bindings, in this snapshot
             let role_bindings =
                 role_bindings::read_caller_bindings(&mut snap, &scope, credential, bucket_owner)
                     .await?;
