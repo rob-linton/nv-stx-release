@@ -315,7 +315,6 @@ fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
         nv_stx_errors::md::MD_QUORUM_UNAVAILABLE,
         nv_stx_errors::err::ERR_DEPENDENCY_UNAVAILABLE,
         nv_stx_errors::err::ERR_DEADLINE_EXCEEDED,
-        nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND,
     ] {
         assert_eq!(
             sum_tenant([
@@ -333,6 +332,14 @@ fn s419c_a_tenants_usage_sums_its_namespaces_and_never_skips_one() {
     ])
     .unwrap();
     assert_eq!(owned.unreadable_namespaces, 1);
+    // (nv-stx8's ruling) a catalog-listed namespace that is not Active answers the concealed not-found: counted
+    // unreadable, the view partial, never a refusal of the whole read and never left out
+    let inactive = sum_tenant([
+        Ok(ns_usage(5, 0, 0, 0)),
+        Err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    ])
+    .unwrap();
+    assert_eq!((inactive.committed, inactive.unreadable_namespaces), (5, 1));
     assert_eq!(
         sum_tenant([Ok(ns_usage(u64::MAX, 0, 0, 0)), Ok(ns_usage(1, 0, 0, 0))]),
         Err(nv_stx_errors::err::ERR_INTERNAL)

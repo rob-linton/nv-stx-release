@@ -650,7 +650,8 @@ pub(crate) struct TenantUsage {
 
 /// Sums the tenant's namespace reads (the SEAM-21 owner's ruling (B), condition 4, as nv-stx8 ruled it for #2348): a
 /// namespace whose records do not decode or are foreign-owned (`MD_VALUE_MALFORMED`, `MD_OWNERSHIP_MISMATCH`, a fault
-/// confined to its records) is counted unreadable, never skipped as if empty, and makes the view partial. Any other
+/// confined to its records), or that is not Active (`ERR_CONCEALED_NOT_FOUND`: being deleted or suspended, still
+/// holding bytes), is counted unreadable, never skipped as if empty, and makes the view partial. Any other
 /// failure (`AUZ_DENIED`, a deadline, a dependency or store failure) refuses the whole read with that namespace's error:
 /// the tenant view is never a partial answer to a failed read (condition 3).
 ///
@@ -689,6 +690,15 @@ pub(crate) fn sum_tenant(
                     || code == nv_stx_errors::md::MD_OWNERSHIP_MISMATCH =>
             {
                 tracing::warn!(code = %code, "SCC tenant usage: a namespace's records do not decode; counted unreadable");
+                t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1);
+            }
+            // SEAM-21 INV-ADM-43: (nv-stx8's ruling on #2348) a namespace the catalog lists for this tenant that is not
+            // Active (being deleted or suspended, so its grant is the concealed not-found) still holds bytes: counted
+            // unreadable, never left out (a fabricated "complete") and never refusing the tenant's whole read. Every
+            // namespace summed here is one the catalog lists for this tenant, and the caller is its owner, so the count
+            // conceals nothing
+            Err(code) if code == err::ERR_CONCEALED_NOT_FOUND => {
+                tracing::info!("SCC tenant usage: a namespace is not active; counted unreadable");
                 t.unreadable_namespaces = t.unreadable_namespaces.saturating_add(1);
             }
             // SEAM-14 INV-AUZ-62 / SEAM-21 condition 3: an owner refusal, and a deadline, dependency or store failure,
