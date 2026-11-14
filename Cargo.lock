@@ -3135,6 +3135,7 @@ name = "nv-stxctl"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-backup",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",
