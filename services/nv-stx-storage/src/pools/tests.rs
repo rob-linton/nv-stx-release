@@ -1577,3 +1577,66 @@ async fn c0_another_nodes_unconfigured_row_still_lets_this_node_start() {
     );
     assert_eq!(hosted.load(Ordering::SeqCst), 1);
 }
+
+// ---- q121 data_read_advice: the config readback --------------------------------------------------------------
+
+/// q121 (XO order of 13 November 2026): the "storage data I/O mode" INFO line, the readback the A/B kits match, names
+/// the advice the pools take: each word as configured, and the architecture default (`sequential` on aarch64, `none`
+/// elsewhere) when the key is absent. The oracle is the logged text, not the value passed in.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn q121_the_data_io_info_line_names_the_read_advice() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice};
+
+    /// The advice word the one INFO line logged for `io`.
+    fn logged_advice(io: &DataIo) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let w = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(sub, || log_data_io(io));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("storage data I/O mode").count(), 1, "{text}");
+        let at = text
+            .find("read_advice=")
+            .expect("the line names read_advice")
+            + "read_advice=".len();
+        text[at..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned()
+    }
+
+    for (advice, word) in [
+        (ReadAdvice::Sequential, "sequential"),
+        (ReadAdvice::None, "none"),
+    ] {
+        let io = DataIo {
+            read_advice: advice,
+            ..DataIo::default()
+        };
+        assert_eq!(logged_advice(&io), word, "{advice:?}");
+    }
+    let want = if cfg!(target_arch = "aarch64") {
+        "sequential"
+    } else {
+        "none"
+    };
+    assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
+}
