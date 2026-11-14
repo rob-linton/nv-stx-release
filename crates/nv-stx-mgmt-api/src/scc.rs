@@ -24,7 +24,7 @@ use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
 
 mod host_dispatch;
-pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, product_dispatch};
+pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
 mod product;
 pub use product::{
     Assembled, CAP_MGMT_HANDLER_PREFIX, DispatchAssembler, HandlerRole, HandlerSet,

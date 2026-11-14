@@ -112,6 +112,7 @@ use super::engine::MAX_INLINE_RECORDS;
 use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_store_scope};
 #[cfg(feature = "object-meta")]
 use super::publication::{ChunkIds, chunk_count};
+use super::seal::{RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
 use nv_stx_format::object_meta::MetaEarlierRecord;
 
@@ -122,10 +123,20 @@ pub const BATCH_RECORDS: usize = 4;
 /// takes up to `(BATCH_RECORDS - 1) × record_size` of it at `begin`, or writes record by record when none is left.
 pub const GATHER_BUDGET_BYTES: u64 = 384 << 20;
 
-/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends.
+/// The longest an erasure-coded PUT waits for gather budget before it is refused `IO_ADMISSION_REJECTED` (S3 `503
+/// SlowDown`), never written plain ([`PutSession::set_ec`]); the request's own deadline, when sooner, bounds it too. A
+/// hold returns its bytes when its session ends, which for a 16 MiB stripe is well under this bound.
+pub const EC_BUDGET_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A process-wide budget of gathered record bytes. A hold returns its bytes when its session ends, and wakes the
+/// sessions waiting for budget ([`Self::take_within`]).
 #[derive(Debug)]
 pub struct GatherBudget {
     left: core::sync::atomic::AtomicU64,
+    /// The sessions inside [`Self::take_within`]'s wait; a returned hold notifies only when there is one.
+    waiters: core::sync::atomic::AtomicUsize,
+    lock: std::sync::Mutex<()>,
+    freed: std::sync::Condvar,
 }
 
 impl GatherBudget {
@@ -133,21 +144,56 @@ impl GatherBudget {
     pub const fn new(bytes: u64) -> Self {
         Self {
             left: core::sync::atomic::AtomicU64::new(bytes),
+            waiters: core::sync::atomic::AtomicUsize::new(0),
+            lock: std::sync::Mutex::new(()),
+            freed: std::sync::Condvar::new(),
         }
     }
 
     /// Takes `bytes`, or nothing when fewer are left.
     fn take(&'static self, bytes: u64) -> Option<GatherHold> {
-        use core::sync::atomic::Ordering::AcqRel;
+        // SeqCst with `GatherHold::drop`: a waiter that misses the bytes a hold returns is seen by that hold's notify
+        use core::sync::atomic::Ordering::SeqCst;
         self.left
-            .fetch_update(AcqRel, core::sync::atomic::Ordering::Acquire, |l| {
-                l.checked_sub(bytes)
-            })
+            .fetch_update(SeqCst, SeqCst, |l| l.checked_sub(bytes))
             .ok()
             .map(|_| GatherHold {
                 budget: self,
                 bytes,
             })
+    }
+
+    /// [`Self::take`], waiting up to `wait` for holds to return enough bytes (blocks the calling thread; the PUT
+    /// session's thread, never an async worker). Nothing when `wait` passes first.
+    #[cfg(feature = "ec-provisional")]
+    fn take_within(&'static self, bytes: u64, wait: std::time::Duration) -> Option<GatherHold> {
+        use core::sync::atomic::Ordering::SeqCst;
+        if let Some(h) = self.take(bytes) {
+            return Some(h);
+        }
+        let until = std::time::Instant::now().checked_add(wait)?;
+        let mut g = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.waiters.fetch_add(1, SeqCst);
+        let got = loop {
+            if let Some(h) = self.take(bytes) {
+                break Some(h);
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break None;
+            }
+            g = self
+                .freed
+                .wait_timeout(g, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        self.waiters.fetch_sub(1, SeqCst);
+        drop(g);
+        got
     }
 }
 
@@ -171,9 +217,17 @@ struct GatherHold {
 
 impl Drop for GatherHold {
     fn drop(&mut self) {
-        self.budget
-            .left
-            .fetch_add(self.bytes, core::sync::atomic::Ordering::AcqRel);
+        use core::sync::atomic::Ordering::SeqCst;
+        let b = self.budget;
+        b.left.fetch_add(self.bytes, SeqCst);
+        // a waiter holds the lock from its count to its wait, so this notify, taken under it, is never lost
+        if b.waiters.load(SeqCst) > 0 {
+            let _g = b
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            b.freed.notify_all();
+        }
     }
 }
 
@@ -673,6 +727,10 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// S4.12 slice 1: the stripe of an erasure-coded PUT, when [`Self::set_ec`] made one.
     #[cfg(feature = "ec-provisional")]
     ec: Option<ec_session::EcState<'s>>,
+    /// WP-M0-20 4c slice 2b: the sealer of an encrypted bucket's PUT ([`Self::begin_sealed`]); `None` for every raw PUT.
+    /// A sealed session writes each record from its own buffer through `store`, sealed in place: never inline, never
+    /// held, striped, erasure-coded or gathered from shared windows.
+    sealer: Option<Box<dyn RecordSealer + 's>>,
 }
 
 /// S4.12 slice 1: the session half of one-stripe erasure coding (`set_ec`, the stripe's write, its rows).
@@ -773,8 +831,35 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         Ok(s)
     }
 
-    /// [`Self::begin`] against `budget` (tests give a budget of their own).
-    pub(crate) fn begin_with(
+    /// WP-M0-20 4c slice 2b: [`Self::begin`] for a whole PUT or a part into an encrypted bucket (encryption the only
+    /// selected transform), whose every record `sealer` seals in place before it is written (SEAM-05 W3 "encrypt";
+    /// SEAM-04 §3.10: the record carries the suite's code, the ENCRYPTED bit and its KEY_CONTEXT, AEAD_PARAMS and
+    /// WRAPPED_DEK). Nothing is inline: an encrypted body never lands in TiKV as plaintext (SEAM-04 INV-PF-05).
+    ///
+    /// # Errors
+    /// As [`Self::begin`]; `ERR_UNSUPPORTED` for a bucket that is not encrypted, or that also selects dedup or
+    /// compression (not served yet), or a confidential profile.
+    pub fn begin_sealed(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+        sealer: Box<dyn RecordSealer + 's>,
+    ) -> Result<Self, NvStxError> {
+        let mut s =
+            Self::begin_inner(ctx, store, scope, req, limits, staging_lease, &GATHER, true)?;
+        s.sealer = Some(sealer);
+        Ok(s)
+    }
+
+    /// [`Self::begin`] against `budget`, which then serves both the base batch and a stripe's extra buffers (tests,
+    /// here and in nv-stx-storage, give a budget of their own).
+    ///
+    /// # Errors
+    /// As [`Self::begin`].
+    pub fn begin_with(
         ctx: &RequestContext,
         store: &'s St,
         scope: StoreScope,
@@ -783,15 +868,36 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         staging_lease: StagingLeaseId,
         budget: &'static GatherBudget,
     ) -> Result<Self, NvStxError> {
+        Self::begin_inner(ctx, store, scope, req, limits, staging_lease, budget, false)
+    }
+
+    /// The session, `sealed` or raw: a raw session refuses every selected transform; a sealed one requires an encrypted
+    /// bucket that selects no other transform.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "begin_with's inputs and the one switch"
+    )]
+    fn begin_inner(
+        ctx: &RequestContext,
+        store: &'s St,
+        scope: StoreScope,
+        req: &PutRequest,
+        limits: &EngineLimits,
+        staging_lease: StagingLeaseId,
+        budget: &'static GatherBudget,
+        sealed: bool,
+    ) -> Result<Self, NvStxError> {
         let plan = admit_put(ctx, req, limits)?;
         bind_store_scope(ctx, &scope, StoreOps::WRITE)?;
         let bucket = ctx
             .bucket()
             .ok_or_else(|| refuse(err::ERR_CONCEALED_NOT_FOUND))?;
-        // SEAM-05 INV-IO-09: a selected transform is never silently written raw
+        let encrypted = !matches!(bucket.encryption.mode, EncryptionSummary::None);
+        // SEAM-05 INV-IO-09: a selected transform is never silently written raw; only a sealed session writes an
+        // encrypted bucket, and a sealed session writes nothing else
         if !matches!(bucket.deduplication, Selection::None)
             || !matches!(bucket.compression, Selection::None)
-            || !matches!(bucket.encryption.mode, EncryptionSummary::None)
+            || encrypted != sealed
         {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
@@ -846,7 +952,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             chain: None,
             #[cfg(feature = "ec-provisional")]
             ec: None,
+            sealer: None,
         })
+    }
+
+    /// Whether this session seals its records (WP-M0-20 4c slice 2b, [`Self::begin_sealed`]).
+    pub fn sealed(&self) -> bool {
+        self.sealer.is_some()
     }
 
     /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
@@ -923,7 +1035,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.failed {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        if self.inline.is_some() || self.holds_record() {
+        // a sealed record is encrypted in place, so it is cut into its own buffer as `write` cuts it (the windows'
+        // frames are never written to)
+        if self.inline.is_some() || self.holds_record() || self.sealer.is_some() {
             return self.write(&window, ids).await;
         }
         self.sha.update(&window);
@@ -1036,6 +1150,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
+            // WP-M0-20 4c slice 2b: a sealed PUT writes through its own store, record by record
+            || self.sealer.is_some()
             || self.planned == 0
             || n == 0
             || self.cutter.received() > 0
@@ -1231,6 +1347,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         if self.ec.is_some() {
             return self.write_ec(ids).await;
         }
+        if self.sealer.is_some() {
+            return self.write_sealed(ids).await;
+        }
         if self.stripe.is_some() {
             return self.write_striped(ids).await;
         }
@@ -1275,6 +1394,106 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 .iter()
                 .zip(&records)
                 .any(|(r, w)| r.record_id != w.record_id)
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        self.receipts.extend(receipts);
+        Ok(())
+    }
+
+    /// WP-M0-20 4c slice 2b: [`Self::write_pending`] for a sealed session. Each gathered record is sealed in its own
+    /// buffer by the session's sealer, then the batch is written in one `write_records` call (one `fdatasync`), each
+    /// record under the suite the sealer applied and with its key TLVs. A failure of any seal fails the session before
+    /// anything of the batch is written (SEAM-05 INV-IO-09: never written raw).
+    async fn write_sealed(&mut self, ids: &mut impl RecordIds) -> Result<(), NvStxError> {
+        let payloads = core::mem::take(&mut self.pending);
+        let mut sealed: Vec<(RecordId, Representation, Vec<u8>, Vec<Tlv>)> =
+            Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            // a sealed session is fed by `write` only (`write_shared` delegates), so each record is one owned buffer
+            let Payload::Flat(mut buf) = payload else {
+                return Err(refuse(err::ERR_INTERNAL));
+            };
+            let record_id = ids.record_id()?;
+            let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            let before = nv_stx_format::record::RecordHeaderV1 {
+                required_features: 0,
+                optional_features: 0,
+                kind: RecordKind::DataChunk,
+                representation_version: RAW.representation_version,
+                chunking_code: RAW.chunking.code,
+                chunking_version: RAW.chunking.version,
+                checksum_code: RAW.checksum_code,
+                compression_code: RAW.compression.code,
+                compression_version: RAW.compression.version,
+                encryption_code: RAW.encryption.code,
+                encryption_version: RAW.encryption.version,
+                tenant: *self.scope.tenant.as_bytes(),
+                namespace: *self.scope.namespace.as_bytes(),
+                security_domain: *self.security_domain.as_bytes(),
+                record_id: *record_id.as_bytes(),
+                allocation_id: [0; 16],
+                allocation_generation: 0,
+                segment_generation: 0,
+                logical_length: len,
+                stored_length: len,
+                check_block_size: 0,
+                record_sequence: 0,
+                staging_lease_id: [0; 16],
+                tlvs: vec![self.profile_context.clone()],
+            };
+            let mut header = before.clone();
+            let sealer = self
+                .sealer
+                .as_mut()
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
+            sealer.seal(&mut header, &mut buf)?;
+            check_sealed(&before, &header)?;
+            let representation = Representation {
+                encryption: ReprTag {
+                    code: header.encryption_code,
+                    version: header.encryption_version,
+                },
+                ..RAW
+            };
+            sealed.push((record_id, representation, buf, header.tlvs));
+        }
+        let records: Vec<RecordWrite<'_>> = sealed
+            .iter()
+            .map(|(record_id, representation, buf, tlvs)| {
+                Ok(RecordWrite {
+                    record_id: *record_id,
+                    kind: RecordKind::DataChunk,
+                    security_domain: self.security_domain,
+                    representation: *representation,
+                    logical_length: u64::try_from(buf.len())
+                        .map_err(|_| refuse(err::ERR_INTERNAL))?,
+                    payload: buf,
+                    tlvs,
+                    staging_lease: self.staging_lease,
+                })
+            })
+            .collect::<Result<_, NvStxError>>()?;
+        let receipts = self
+            .store
+            .write_records(
+                &self.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: self.stream,
+                    io: self.write_io,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: exactly one receipt per written record, in order, or the batch is not durable
+        if receipts.len() != records.len()
+            || receipts
+                .iter()
+                .zip(&records)
+                .any(|(r, w)| r.record_id != w.record_id || r.representation != w.representation)
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
@@ -1427,13 +1646,17 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// # Errors
     /// [`Self::finish`]'s.
     pub fn finish_keeping_lane(self) -> Result<(PutReady, Option<CommitLane<'s, St>>), NvStxError> {
-        let lane = (self.inline.is_none() && self.stream.is_none()).then(|| CommitLane {
-            store: self.store,
-            scope: self.scope.clone(),
-            profile_context: self.profile_context.clone(),
-            security_domain: self.security_domain,
-            staging_lease: self.staging_lease,
-        });
+        // SEAM-04 INV-PF-05: the commit lane writes raw carriers, so a sealed PUT keeps none
+        let lane =
+            (self.inline.is_none() && self.stream.is_none() && self.sealer.is_none()).then(|| {
+                CommitLane {
+                    store: self.store,
+                    scope: self.scope.clone(),
+                    profile_context: self.profile_context.clone(),
+                    security_domain: self.security_domain,
+                    staging_lease: self.staging_lease,
+                }
+            });
         Ok((self.finish()?, lane))
     }
 
@@ -1443,6 +1666,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         // S6.21 (q79): an inline body (B4) is held too: its bytes are also written as the one record that carries the
         // OBJECT_META, so it is durable under one fdatasync before the answer, and it is still published inline
         if self.stream.is_none()
+            // the held record is written raw after the verdict; a sealed PUT never holds one
+            && self.sealer.is_none()
             && self.planned == 1
             && self.receipts.is_empty()
             && self.pending.is_empty()

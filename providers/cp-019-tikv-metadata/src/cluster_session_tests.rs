@@ -354,7 +354,10 @@ fn s118_a_seeded_index_session_and_principal_resolve_with_three_point_reads() {
     assert_eq!(
         found.standing,
         Some(ClusterStanding {
-            state_generation: PrincipalStateGeneration::new(3).unwrap()
+            state_generation: PrincipalStateGeneration::new(3).unwrap(),
+            // (KMS 2e (ii-a2), nv-stx7) the same 0x04 read's kind and home
+            kind: nv_stx_types::principal::PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(TenantId::from_bytes(TENANT).unwrap()),
         })
     );
 
@@ -365,6 +368,9 @@ fn s118_a_seeded_index_session_and_principal_resolve_with_three_point_reads() {
     let got = run(&store).unwrap().expect("a system-home chain resolves");
     assert_eq!(got.home, None);
     assert_eq!(store.counts(), (2, 3, 0));
+    // (ii-a2) the system home travels as such, never as a tenant
+    let (found, _) = to_cluster_view(&got).unwrap();
+    assert_eq!(found.standing.unwrap().home, PrincipalHome::System);
 }
 
 /// DENY: every break answers `Ok(None)` alike, with no range read: no index row; no session row; no principal row;

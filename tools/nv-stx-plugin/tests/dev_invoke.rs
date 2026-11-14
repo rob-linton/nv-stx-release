@@ -128,6 +128,100 @@ fn dev_invoke_config_reaches_the_worker_canonicalised() {
     std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
 }
 
+/// The worker of the settings-check test: a `#[config]` schema, and `put.admit` echoes its binding's settings.
+const CONFIGURED_WORKER: &str = r#"#![forbid(unsafe_code)]
+use nv_stx_plugin_sdk::prelude::*;
+
+#[config]
+#[allow(dead_code, reason = "declared for the schema; the gate echoes the raw settings")]
+pub struct Settings {
+    #[config(one_of = ["enforce", "observe"])]
+    pub mode: String,
+    #[config(min = 1, max = 256)]
+    pub max_id_len: u32,
+    #[config(max_len = 8)]
+    pub probe_key: Option<String>,
+}
+
+#[hook("put.admit")]
+fn echo_config(ctx: &MetadataContext) -> Decision {
+    Decision::deny(ctx.config_json())
+}
+
+nv_stx_plugin_sdk::plugin!("configured", config = Settings, echo_config);
+"#;
+
+/// S2.8 (EX-D1-05, the configuration path): `dev --config` validates the author's settings against the worker's own
+/// `#[config]` schema with the agent's PCFG engine before any worker runs.
+/// - ALLOW: settings inside the schema reach the worker, canonicalised.
+/// - DENY: an unknown key, a wrong type, a value out of range and a value outside the enum each fail the run with
+///   exit 2 (`validation_failed`), name the field's pointer, reason and code, never echo the value, and print no
+///   report (nothing ran).
+#[test]
+fn dev_config_is_validated_against_the_worker_schema() {
+    let p = scaffold("schema");
+    std::fs::write(p.join("src/main.rs"), CONFIGURED_WORKER).unwrap();
+    let file = p.join("settings.json");
+    let cfg = file.to_str().unwrap();
+    std::fs::write(
+        &file,
+        r#"{"mode": "observe", "max_id_len": 16, "probe_key": "team"}"#,
+    )
+    .unwrap();
+    let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+    assert_eq!(code, 0, "{err}\n{j}");
+    assert_eq!(
+        j["result"]["reason"],
+        r#"{"max_id_len":16,"mode":"observe","probe_key":"team"}"#
+    );
+    for (settings, pointer, reason, code_name) in [
+        (
+            r#"{"mode": "enforce", "max_id_len": 4, "team": "zz-secret"}"#,
+            "/team",
+            "unknown_field",
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            r#"{"mode": "enforce", "max_id_len": "zz-secret"}"#,
+            "/max_id_len",
+            "not_an_integer",
+            "MGT_FIELD_NOT_INTEGER",
+        ),
+        (
+            r#"{"mode": "enforce", "max_id_len": 257}"#,
+            "/max_id_len",
+            "maximum",
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            // within maxLength 7, so the enum is what refuses it
+            r#"{"mode": "zz-sec", "max_id_len": 4}"#,
+            "/mode",
+            "not_in_enum",
+            "MGT_FIELD_INVALID",
+        ),
+        (
+            r#"{"max_id_len": 4}"#,
+            "/mode",
+            "required",
+            "MGT_FIELD_INVALID",
+        ),
+    ] {
+        std::fs::write(&file, settings).unwrap();
+        let (code, j, err) = dev(&p, &["--invoke", "put.admit", "--config", cfg]);
+        // validation_failed exits 2 (SEAM-20 §3.26)
+        assert_eq!(code, 2, "{settings}: {err}\n{j}");
+        assert!(err.contains("(validation_failed)"), "{settings}: {err}");
+        assert_eq!(j, Value::Null, "{settings}: nothing ran: {err}");
+        assert!(
+            err.contains(&format!("{pointer} {reason} ({code_name})")),
+            "{settings}: {err}"
+        );
+        assert!(!err.contains("zz-sec"), "the value is never echoed: {err}");
+    }
+    std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+}
+
 /// The worker of the declared-code test: `put.admit` denies naming the code in its `code` metadata.
 const CODED_WORKER: &str = r#"#![forbid(unsafe_code)]
 use nv_stx_plugin_sdk::prelude::*;
