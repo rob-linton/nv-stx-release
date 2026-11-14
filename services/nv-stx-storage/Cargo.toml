@@ -150,6 +150,9 @@ rustix = { workspace = true, features = ["net", "fs", "event", "process", "time"
 prost = { workspace = true }
 aws-lc-rs = { workspace = true }
 zeroize = { workspace = true }
+# S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) serves nvrpc/1 over a rustls `tls.service`
+# (svc-mtls-v1) server connection; [library], already in the graph through nv-stx-identity and nv-stx-net
+rustls = { workspace = true }
 # The process log, every build (`src/log.rs`: the nvstx.log.v1 subscriber `main` installs first; the XO's S1.23 e2e
 # finding of 11 November 2026, as in nv-stx-lb; [library], confined to lb and storage)
 tracing-subscriber = { workspace = true }

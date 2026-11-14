@@ -1242,6 +1242,10 @@ async fn request_service_admission(
             },
             config_generation: r.config_generation,
             development_epoch: 1,
+            // S5.6-3a slice 1c: key 39 comes only from the authoritative Instance record (MD 0x20) for (node, role),
+            // never from the requester. The verifier has no metadata read path (and must not need TiKV/PD for its
+            // own session), so it omits the key, and nv-stx-lb refuses a TCP storage.rpc peer without it.
+            instance_id: None,
         }),
     };
     // §3.16 (SEAM-13 task 2, XO check 1): the new decision and the entry revoking every earlier `(node, role)` lineage

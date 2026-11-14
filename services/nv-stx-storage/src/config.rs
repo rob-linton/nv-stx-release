@@ -78,6 +78,14 @@ pub(crate) struct Values {
     /// Quiet placement (SEAM-19 §3.10, fragment 1.0-15); absent = off.
     #[serde(default)]
     placement: nv_stx_config::placement::PlacementValues,
+    /// S5.6-3a slice 1a: `[net]`, the TCP `storage.rpc` listener (SEAM-12 0x0020) on the Control plane. Absent: no TCP
+    /// listener (the default; `rpc.sock` only).
+    #[serde(default)]
+    net: Option<NetValues>,
+    /// SEAM-08 §3.15 `transport.fallback_profile` (default none; an explicit named profile only). S5.6-3a: `compat-only`
+    /// declares that a `storage.rpc` TCP session carries its payload inline in nvrpc frames; `[net]` requires it.
+    #[serde(default)]
+    transport: Option<TransportValues>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P3a: a product build's `[identity]` holds only `[identity.store]` ([`StoreValues`]); absent, as before.
@@ -875,6 +883,115 @@ pub(crate) const WRITER_LOCK_ACQUIRE_KEY: &str = "namespace_profiles.writer_lock
 #[cfg(feature = "bed-config-source")]
 pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
+/// S5.6-3a: `[net]`: the Control-plane binding (SEAM-12 §3.2) and the `storage.rpc` override.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetValues {
+    control: ControlValues,
+    #[serde(default)]
+    listeners: NetListeners,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlValues {
+    interface: String,
+    address: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetListeners {
+    #[serde(default)]
+    storage_rpc: StorageRpcValues,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StorageRpcValues {
+    #[serde(default)]
+    port: Option<u32>,
+}
+
+/// SEAM-08 §3.15 `[transport]`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransportValues {
+    #[serde(default)]
+    fallback_profile: Option<String>,
+}
+
+/// S5.6-3a: the TCP `storage.rpc` listener as configured: the Control-plane interface and address it binds (planned
+/// at start by SEAM-12 `plan_bind`, never a wildcard) and its port (the registry's 7450 unless overridden).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RpcTcp {
+    pub(crate) interface: nv_stx_net::plane::IfName,
+    pub(crate) address: std::net::IpAddr,
+    pub(crate) port: Option<u16>,
+}
+
+/// The one profile `transport.fallback_profile` may name ([`crate::acceptor::tcp::COMPAT_PROFILE`]).
+pub(crate) const FALLBACK_PROFILE_KEY: &str = "transport.fallback_profile";
+
+/// `[net]` and `[transport]` (S5.6-3a): the TCP listener, and whether the compat profile is declared. A listener without
+/// the declared profile, a profile other than `compat-only`, port 0, port 7451 (`storage.xfer.compat`, SEAM-12 0x0023)
+/// or a non-literal address is refused (exit 78).
+fn rpc_tcp(
+    net: Option<&NetValues>,
+    transport: Option<&TransportValues>,
+) -> Result<(Option<RpcTcp>, bool), StorageConfigError> {
+    let declared = match transport.and_then(|t| t.fallback_profile.as_deref()) {
+        None => false,
+        Some(p) if p == crate::acceptor::tcp::COMPAT_PROFILE => true,
+        Some(_) => {
+            return Err(field(
+                FALLBACK_PROFILE_KEY,
+                "must be compat-only (the one profile storage.rpc over TCP runs)",
+            ));
+        }
+    };
+    let Some(n) = net else {
+        return Ok((None, declared));
+    };
+    if !declared {
+        // XO ruling Q1: payload inline over TCP is a declared profile, never a silent fallback
+        return Err(field(
+            FALLBACK_PROFILE_KEY,
+            "[net] (the storage.rpc TCP listener) needs transport.fallback_profile = \"compat-only\"",
+        ));
+    }
+    let interface = nv_stx_net::plane::IfName::new(&n.control.interface)
+        .map_err(|_| field("net.control.interface", "not a valid interface name"))?;
+    let address: std::net::IpAddr = n
+        .control
+        .address
+        .parse()
+        .map_err(|_| field("net.control.address", "not an IP literal"))?;
+    let port = match n.listeners.storage_rpc.port {
+        None => None,
+        Some(p) => Some(
+            u16::try_from(p)
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or(field("net.listeners.storage_rpc.port", "must be 1-65535"))?,
+        ),
+    };
+    if port == Some(7451) {
+        return Err(field(
+            "net.listeners.storage_rpc.port",
+            "7451 is storage.xfer.compat (SEAM-12 0x0023)",
+        ));
+    }
+    Ok((
+        Some(RpcTcp {
+            interface,
+            address,
+            port,
+        }),
+        declared,
+    ))
+}
+
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1356,6 +1473,10 @@ impl MetadataTrustBundle {
 pub(crate) struct StorageConfig {
     /// The CP-014 pool roots, absolute and normalized, none inside another (SEAM-04).
     pub(crate) pools: Vec<PathBuf>,
+    /// S5.6-3a: the TCP `storage.rpc` listener, when `[net]` configures one.
+    pub(crate) rpc_tcp: Option<RpcTcp>,
+    /// S5.6-3a: whether `transport.fallback_profile = "compat-only"` is declared.
+    pub(crate) compat_profile: bool,
     /// Quiet placement (SEAM-19 §3.10); `None` = off.
     pub(crate) placement: Option<nv_stx_config::placement::QuietPlacement>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
@@ -1998,8 +2119,11 @@ fn parse_inner(
     #[cfg(feature = "data-path")]
     let ec_provider = ec_provider(v.ec_provider.as_ref(), ec_layout.is_some())?;
     let placement = v.placement.validate().map_err(placement_refused)?;
+    let (rpc_tcp, compat_profile) = rpc_tcp(v.net.as_ref(), v.transport.as_ref())?;
     Ok(StorageConfig {
         pools,
+        rpc_tcp,
+        compat_profile,
         placement,
         pd_endpoints,
         tikv_connections_per_store,

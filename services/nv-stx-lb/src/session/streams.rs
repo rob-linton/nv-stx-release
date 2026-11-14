@@ -1022,7 +1022,7 @@ fn route(conn: &mut Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
     // the frame moves to its stream as it is (no copy); the session's buffer is left empty
     let mut frame = std::mem::take(&mut *conn.buf);
     frame.truncate(n);
-    let body = Body::pooled(frame, HEADER_LEN, Arc::clone(&conn.sock.pool));
+    let body = Body::pooled(frame, HEADER_LEN, Arc::clone(conn.sock.pool()));
     match tx.try_send(Item::Frame(make(body, end))) {
         Ok(()) if end => {
             routes.remove(&id);

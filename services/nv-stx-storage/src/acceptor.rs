@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
-use nv_stx_errors::{NvStxError, auz, err, id, registry};
+use nv_stx_errors::{NvStxError, auz, err, id, registry, rpc};
 use nv_stx_identity::cert::{self, CertificateDer, KeyUsage, TrustAnchor, UnixTime};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_identity::decision::signers::decode_admission_signers;
@@ -1350,7 +1350,13 @@ pub(crate) fn early_windows_cap() -> u32 {
 /// Storage's own HELLO offer, fixed in code and never derived from the lb's (plan §3 step 4; nv-stx8's agreement:
 /// `CORE_V1` required; `TRANSPORT_LOCAL_OWNED` and `PERMIT_SHA256` supported). Q8: `META_POLICY_STATE` (bit 15) is
 /// supported only when this process has a META host (`meta_host`), and is never required.
+#[cfg(test)]
 fn local_hello(meta_host: bool) -> Option<LocalHello> {
+    local_hello_for(meta_host, relay_offered())
+}
+
+/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
+fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -1375,7 +1381,7 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
             .with(Feature::META_LIST_VERSIONS);
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
-    if relay_offered() {
+    if relay {
         supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
     }
     // D36 (c): bit 20 only with a nonzero cap, which the HELLO's max_early_windows names
@@ -1543,11 +1549,38 @@ fn role_mismatch() -> Refusal {
 
 /// SEAM-13 0.23 §3.15a "Symmetric bed checks" 1-4 on the lb's HELLO, first failure wins.
 fn verify_lb(vh: &ValidHello, ident: &Identity) -> Result<VerifiedLb, Refusal> {
+    verify_lb_with(vh, &vh.service_cert_chain, ident)
+}
+
+/// S5.6-3a: over mTLS the lb's TLS leaf must name, in its identity URI (SAN URI 1), the node of its verified decision
+/// and, in its admission URI (SAN URI 2), that decision's admission: the expected peer comes from the admitted record,
+/// never from configuration or a HELLO field.
+fn mtls_names_decision(chain: &[Vec<u8>], lb: &VerifiedLb) -> Result<(), Refusal> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| id_refusal(IdCode::CertChainInvalid))?;
+    let uri = names::svc_uri_of(leaf).map_err(id_refusal)?;
+    let admission = names::admission_uri_of(leaf).map_err(id_refusal)?;
+    if uri.node() != lb.node
+        || uri.role() != ServiceRole::Lb
+        || admission.as_bytes() != lb.exec.admission.admission.as_bytes()
+    {
+        return Err(id_refusal(IdCode::AdmissionMissing));
+    }
+    Ok(())
+}
+
+/// [`verify_lb`] over `chain`: the HELLO's (a Unix session) or the TLS session's (mTLS).
+fn verify_lb_with(
+    vh: &ValidHello,
+    chain: &[Vec<u8>],
+    ident: &Identity,
+) -> Result<VerifiedLb, Refusal> {
     // SEAM-13 INV-ID-57: check 3's HELLO half, the HELLO role is Lb
     if vh.role != ServiceRole::Lb {
         return Err(role_mismatch());
     }
-    let (spki, v) = verify_lb_credentials(ident, &vh.service_cert_chain, &vh.admission_result)?;
+    let (spki, v) = verify_lb_credentials(ident, chain, &vh.admission_result)?;
     let svc = v
         .decision
         .service
@@ -1620,6 +1653,82 @@ impl PacketSend for SeqpacketSocket {
     }
     fn sndbuf(&self) -> Option<usize> {
         rustix::net::sockopt::socket_send_buffer_size(self.as_fd()).ok()
+    }
+}
+
+/// The socket one session runs over (S5.6-3a): the bed's and product's `rpc.sock` packets ([`SeqpacketSocket`], every
+/// method exactly the calls the session made before), or a `storage.rpc` TLS stream cut into frames
+/// ([`tcp::TlsWire`]). A receive returns one whole frame, header first, or refuses it; a send sends one whole frame.
+trait Wire: PacketSend {
+    /// Whether a frame can be received within `ms` (a frame already buffered counts at once).
+    fn ready(&self, ms: i64) -> Result<bool, rustix::io::Errno>;
+    /// [`Wire::ready`] over the socket and, when given, `wake`: which of the two is readable within `ms`.
+    fn ready_either(
+        &self,
+        wake: Option<BorrowedFd<'_>>,
+        ms: i64,
+    ) -> Result<(bool, bool), rustix::io::Errno>;
+    /// One frame into `buf`: its length, or `Truncated` for a frame over `buf` (never cut short).
+    fn recv_frame(&self, buf: &mut [u8]) -> Result<usize, SeqpacketError>;
+    /// [`Wire::recv_frame`], with the one descriptor the packet carried (operator q44 R-E; a stream carries none).
+    fn recv_frame_with_fd(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, Option<std::os::fd::OwnedFd>), SeqpacketError>;
+    /// The length of the frame waiting now, nothing consumed; `None` when unknown (the plain receive then reads it).
+    fn peek_len(&self) -> Option<usize>;
+    /// Ends our half and discards what the peer queued, bounded and non-blocking ([`Conn`]'s drop).
+    fn close(&self, scratch: &mut [u8]);
+    /// The mTLS connection, for a session over `storage.rpc`.
+    fn mtls(&self) -> Option<&tcp::TlsWire> {
+        None
+    }
+}
+
+impl Wire for SeqpacketSocket {
+    fn ready(&self, ms: i64) -> Result<bool, rustix::io::Errno> {
+        poll_in(self.as_fd(), ms)
+    }
+    fn ready_either(
+        &self,
+        wake: Option<BorrowedFd<'_>>,
+        ms: i64,
+    ) -> Result<(bool, bool), rustix::io::Errno> {
+        poll_either(self.as_fd(), wake, ms)
+    }
+    fn recv_frame(&self, buf: &mut [u8]) -> Result<usize, SeqpacketError> {
+        self.recv(buf)
+    }
+    fn recv_frame_with_fd(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<(usize, Option<std::os::fd::OwnedFd>), SeqpacketError> {
+        self.recv_with_fd(buf)
+    }
+    fn peek_len(&self) -> Option<usize> {
+        // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
+        let mut none: [u8; 0] = [];
+        match rustix::net::recv(
+            self.as_fd(),
+            &mut none[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
+        ) {
+            Ok((_, len)) => Some(len),
+            Err(_) => None,
+        }
+    }
+    fn close(&self, scratch: &mut [u8]) {
+        let _ = rustix::net::shutdown(self, rustix::net::Shutdown::Write);
+        for _ in 0..64 {
+            match rustix::net::recv(
+                self,
+                &mut scratch[..],
+                rustix::net::RecvFlags::DONTWAIT | rustix::net::RecvFlags::TRUNC,
+            ) {
+                Ok((_, full)) if full > 0 => {}
+                _ => break,
+            }
+        }
     }
 }
 
@@ -1743,9 +1852,9 @@ impl Short {
     }
 }
 
-/// One connection's session state.
-struct Conn {
-    sock: SeqpacketSocket,
+/// One connection's session state, over `rpc.sock` or (S5.6-3a) a `storage.rpc` TLS stream ([`Wire`]).
+struct Conn<S: Wire = SeqpacketSocket> {
+    sock: S,
     session: Session,
     started: Instant,
     buf: Zeroizing<Vec<u8>>,
@@ -1841,7 +1950,7 @@ fn placement_release() {
 /// hold off the drain budget).
 const TIMER_DEFER: Duration = Duration::from_secs(1);
 
-impl Conn {
+impl<S: Wire> Conn<S> {
     fn now(&self) -> u64 {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -2036,18 +2145,12 @@ impl Conn {
         frame: &mut Option<prost::bytes::Bytes>,
     ) -> Option<Result<usize, SeqpacketError>> {
         // MSG_PEEK | MSG_TRUNC: the waiting packet's full length, nothing consumed (one reader per socket)
-        let mut none: [u8; 0] = [];
-        let peeked = rustix::net::recv(
-            self.sock.as_fd(),
-            &mut none[..],
-            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
-        );
-        let len = match peeked {
-            Ok((_, len)) if len > 0 && len <= frame_pool::FRAME_LEN => len,
+        let len = match self.sock.peek_len() {
+            Some(len) if len > 0 && len <= frame_pool::FRAME_LEN => len,
             _ => return None,
         };
         let mut buf = frame_pool::take();
-        match self.sock.recv(&mut buf) {
+        match self.sock.recv_frame(&mut buf) {
             Ok(n) => {
                 debug_assert_eq!(n, len);
                 *frame = Some(frame_pool::freeze(buf, n));
@@ -2089,7 +2192,7 @@ impl Conn {
             }
             // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
-            let waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+            let waiting = matches!(self.sock.ready(0), Ok(true));
             let since = self.reading_since.get().unwrap_or_else(Instant::now);
             self.reading_since.set(Some(since));
             if !waiting || since.elapsed() >= TIMER_DEFER {
@@ -2103,7 +2206,7 @@ impl Conn {
                 if idle_wait && !waiting {
                     placement_release();
                 }
-                match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
+                match self.sock.ready_either(wake, POLL_SLICE_MS) {
                     Ok((_, true)) => return Recv::Wake,
                     Ok((false, false)) => continue,
                     Ok((true, false)) => {}
@@ -2126,12 +2229,12 @@ impl Conn {
             } else if self.take_fd {
                 // operator q44 R-E: until the bind, a packet may carry the relay pool's descriptor (one, CLOEXEC; a
                 // packet with more, or with other control data, is refused by recv_with_fd)
-                self.sock.recv_with_fd(&mut self.buf).map(|(n, fd)| {
+                self.sock.recv_frame_with_fd(&mut self.buf).map(|(n, fd)| {
                     self.passed_fd = fd;
                     n
                 })
             } else {
-                self.sock.recv(&mut self.buf)
+                self.sock.recv_frame(&mut self.buf)
             };
             let n = match got {
                 Ok(n) => n,
@@ -2213,7 +2316,7 @@ impl Conn {
     }
 }
 
-impl Drop for Conn {
+impl<S: Wire> Drop for Conn<S> {
     /// Closes cleanly. A peer frame still queued on our side when we close makes the kernel report `ECONNRESET` to the
     /// peer before its queued data, which would lose the SESSION_ERROR or GOAWAY just sent (an lb may pipeline a
     /// REQUEST behind HELLO_FINISH, SEAM-08 rule 15). So: shut our write side (the peer reads our last frame, then
@@ -2221,17 +2324,7 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // a session that ends while holding a request gives its unit of quiet-placement load back
         placement_release();
-        let _ = rustix::net::shutdown(&self.sock, rustix::net::Shutdown::Write);
-        for _ in 0..64 {
-            match rustix::net::recv(
-                &self.sock,
-                &mut self.buf[..],
-                rustix::net::RecvFlags::DONTWAIT | rustix::net::RecvFlags::TRUNC,
-            ) {
-                Ok((_, full)) if full > 0 => {}
-                _ => break,
-            }
-        }
+        self.sock.close(&mut self.buf[..]);
         self.buf.zeroize();
     }
 }
@@ -2300,12 +2393,39 @@ fn serve_admitted(
         take_fd: false,
         passed_fd: None,
     };
+    serve_session(&mut conn, ctx, Channel::Uds { cred, lb_pid }, stop);
+}
+
+/// How the session's peer reached storage (S5.6-3a): `rpc.sock`, with the lb's kernel-reported credentials, or the
+/// `storage.rpc` mTLS listener, whose TLS session ([`Wire::mtls`]) gives the peer's chain and both exporters.
+#[derive(Clone, Copy)]
+enum Channel {
+    Uds { cred: PeerCred, lb_pid: u32 },
+    Mtls,
+}
+
+/// The handshake, then the session, on `conn` (either [`Wire`]).
+fn serve_session<S: Wire>(
+    conn: &mut Conn<S>,
+    ctx: &ProcessCtx,
+    channel: Channel,
+    stop: &AtomicBool,
+) {
     conn.size_buffer();
     #[cfg_attr(not(feature = "data-path"), allow(unused_mut))]
-    let Some(mut keys) = handshake(&mut conn, ctx, cred, lb_pid, stop) else {
+    let Some(mut keys) = handshake(conn, ctx, channel, stop) else {
         return;
     };
-    tracing::info!("nvrpc/1 session ready");
+    match channel {
+        Channel::Uds { .. } => tracing::info!("nvrpc/1 session ready"),
+        // S5.6-3a (XO ruling Q1): the TCP session's payload profile is declared and logged, never a silent fallback
+        Channel::Mtls => tracing::info!(
+            transport = "storage.rpc mTLS",
+            payload_profile = tcp::COMPAT_PROFILE,
+            payload = "inline nvrpc frames",
+            "nvrpc/1 session ready"
+        ),
+    }
     // D9-4 PILOT: the session's keys move into its exec state, which zeroizes them on drop
     #[cfg(feature = "data-path")]
     let mut exec = match (&ctx.exec, keys.cap_key.take(), keys.permit_key.take()) {
@@ -2318,9 +2438,9 @@ fn serve_admitted(
         _ => None,
     };
     #[cfg(feature = "data-path")]
-    serve(&mut conn, ctx, &keys, exec.as_deref_mut(), stop);
+    serve(conn, ctx, &keys, exec.as_deref_mut(), stop);
     #[cfg(not(feature = "data-path"))]
-    serve(&mut conn, ctx, &keys, None, stop);
+    serve(conn, ctx, &keys, None, stop);
     #[cfg(feature = "data-path")]
     drop(exec);
     drop(keys);
@@ -2336,14 +2456,45 @@ type ExecArm<'a> = Option<&'a mut (dyn ExecConn + 'static)>;
 type ExecArm<'a> = Option<&'a mut NoExec>;
 
 /// HELLO → HELLO_ACK → HELLO_FINISH (plan §3 steps 2-6). `None` after any refusal (already sent).
-fn handshake(
-    conn: &mut Conn,
+fn handshake<S: Wire>(
+    conn: &mut Conn<S>,
     ctx: &ProcessCtx,
-    cred: PeerCred,
-    lb_pid: u32,
+    channel: Channel,
     stop: &AtomicBool,
 ) -> Option<ReadyKeys> {
     let ident = &ctx.ident;
+    // S5.6-3a: an mTLS session's facts come from its own TLS session, never from a HELLO field
+    let mtls = match (channel, conn.sock.mtls()) {
+        (Channel::Uds { .. }, None) => None,
+        (Channel::Mtls, Some(t)) => match t.facts() {
+            Some(f) => Some(f),
+            None => {
+                conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "TLS session");
+                return None;
+            }
+        },
+        _ => {
+            conn.refuse(internal(), "channel");
+            return None;
+        }
+    };
+    // S5.6-3a (XO ruling Q1): payload inline over TCP only under the declared compat profile; a storage that has not
+    // declared it refuses the session before reading its HELLO
+    if mtls.as_ref().is_some_and(|f| !f.profile_declared) {
+        conn.refuse(
+            (
+                RpcStatus::DeclinedIneligible,
+                NvStxError::builder(rpc::RPC_DECLINED_INELIGIBLE).build(),
+            ),
+            "TCP payload profile not declared",
+        );
+        return None;
+    }
+    let transport = if mtls.is_some() {
+        Transport::Mtls
+    } else {
+        Transport::Uds
+    };
     // step 2: HELLO
     let Recv::Frame(h, n) = conn.recv(stop) else {
         return None;
@@ -2367,7 +2518,7 @@ fn handshake(
         );
         return None;
     };
-    let vh = match hello::validate_hello(raw, Transport::Uds, Side::Initiator) {
+    let vh = match hello::validate_hello(raw, transport, Side::Initiator) {
         Ok(v) => v,
         Err(e) => {
             conn.refuse(hello_refusal(e), "HELLO invalid");
@@ -2375,14 +2526,22 @@ fn handshake(
         }
     };
     // step 3: the lb's identity (SEAM-13 §3.15a checks 1-4)
-    let lb = match verify_lb(&vh, ident) {
+    // S5.6-3a: over mTLS the chain is the one the TLS handshake proved, and its identity and admission URIs must name
+    // the node and admission of the verified decision (the admitted record, never a configured pin)
+    let verified = match &mtls {
+        None => verify_lb(&vh, ident),
+        Some(f) => verify_lb_with(&vh, &f.peer_chain, ident)
+            .and_then(|lb| mtls_names_decision(&f.peer_chain, &lb).map(|()| lb)),
+    };
+    let lb = match verified {
         Ok(v) => v,
         Err(r) => {
             conn.refuse(r, "lb identity");
             return None;
         }
     };
-    let Some(ours) = local_hello(ctx.meta.is_some()) else {
+    // S5.6-3a: a TCP session never offers bit 19 (the lb's relay pool is a local descriptor)
+    let Some(ours) = local_hello_for(ctx.meta.is_some(), mtls.is_none() && relay_offered()) else {
         conn.refuse(internal(), "local offer");
         return None;
     };
@@ -2404,15 +2563,42 @@ fn handshake(
     }
     // a fresh, non-zero cap_key_id per session (SEAM-08 §3.6)
     let cap_key_id = NonZeroU32::new(u32::from_be_bytes(id)).unwrap_or(NonZeroU32::MIN);
-    let Ok(share) = CapKeyShare::generate() else {
-        conn.refuse(internal(), "key share");
-        return None;
-    };
-    let our_share = share.public_share();
-    let Some(shares_digest) = peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share)
-    else {
-        conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "key share");
-        return None;
+    // A Unix session: the key shares and our SO_PEERCRED binding. An mTLS session (S5.6-3a): no key share (SEAM-08
+    // §3.6), the all-zero shares digest, and the TLS exporter binding under EXPORTER-nv-stx-peer-binding-v1 (SEAM-13
+    // §3.14), which both ends of this TLS session compute alike and no other session can
+    let (share, our_share, shares_digest, binding_transport, our_binding) = match &mtls {
+        None => {
+            let Ok(share) = CapKeyShare::generate() else {
+                conn.refuse(internal(), "key share");
+                return None;
+            };
+            let our_share = share.public_share().to_vec();
+            let Some(digest) = peer_binding::cap_key_shares_digest(&vh.cap_key_share, &our_share)
+            else {
+                conn.refuse(id_refusal(IdCode::KeyPossessionFailed), "key share");
+                return None;
+            };
+            (
+                Some(share),
+                our_share,
+                digest,
+                BindingTransport::UnixSeqpacket,
+                // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
+                peer_binding::unix_transport_binding(
+                    &ctx.socket_path,
+                    ctx.ids.euid,
+                    ctx.gid,
+                    ctx.pid,
+                ),
+            )
+        }
+        Some(f) => (
+            None,
+            Vec::new(),
+            peer_binding::MTLS_CAP_KEY_SHARES_DIGEST,
+            BindingTransport::Mtls,
+            f.binding,
+        ),
     };
     let acceptor = Endpoint {
         node_id: ident.node_id,
@@ -2420,18 +2606,12 @@ fn handshake(
         instance_generation: ctx.instance_generation,
     };
     let ours_fields = TranscriptFields {
-        transport: BindingTransport::UnixSeqpacket,
+        transport: binding_transport,
         initiator: lb.endpoint,
         acceptor,
         initiator_nonce: vh.nonce,
         acceptor_nonce: nonce,
-        // SEAM-13 INV-ID-55: our own SO_PEERCRED values over the exact bound socket path (§3.14)
-        transport_binding: peer_binding::unix_transport_binding(
-            &ctx.socket_path,
-            ctx.ids.euid,
-            ctx.gid,
-            ctx.pid,
-        ),
+        transport_binding: our_binding,
         cap_key_shares_digest: shares_digest,
     };
     let Ok(proof) = peer_binding::sign_proof(
@@ -2445,15 +2625,27 @@ fn handshake(
         return None;
     };
     // SEAM-14 INV-AUZ-42: the key is derived before the ack is sent; a refused lb share is never a Ready session
-    let cap_key = match SessionCapKey::derive_uds(
-        share,
-        &vh.cap_key_share,
-        &vh.nonce,
-        &nonce,
-        cap_key_id.get(),
-    ) {
-        Ok(k) => k,
-        Err(_) => {
+    // over mTLS the key (SEAM-14 §3.15) is the TLS exporter under EXPORTER-nv-stx-capability-v1 with context
+    // initiator_nonce ‖ acceptor_nonce, never the peer-binding exporter
+    let derived = match (share, &mtls) {
+        (Some(share), None) => SessionCapKey::derive_uds(
+            share,
+            &vh.cap_key_share,
+            &vh.nonce,
+            &nonce,
+            cap_key_id.get(),
+        )
+        .ok(),
+        (None, Some(_)) => conn
+            .sock
+            .mtls()
+            .and_then(|t| t.capability_exporter(&vh.nonce, &nonce))
+            .map(|x| SessionCapKey::from_tls_exporter(x, cap_key_id.get())),
+        _ => None,
+    };
+    let cap_key = match derived {
+        Some(k) => k,
+        None => {
             conn.refuse(
                 (
                     RpcStatus::Failed,
@@ -2501,12 +2693,19 @@ fn handshake(
             max_frame_body: ours.limits.max_frame_body,
             max_streams: ours.limits.max_streams,
             initial_event_credits: ours.limits.initial_event_credits,
-            payload_transports: vec![1], // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay
+            // TransportKind::LocalIpc (0x01, SEAM-09), the local owned relay; none on mTLS (S5.6-3a: the payload rides
+            // inline in nvrpc frames under the declared compat profile, which names no SEAM-09 transport kind)
+            payload_transports: if mtls.is_some() { Vec::new() } else { vec![1] },
             nonce: nonce.to_vec(),
             channel_binding_proof: proof,
             trust_bundle_generation: ident.bundle_generation,
-            service_cert_chain: ident.chain.clone(),
-            cap_key_share: our_share.to_vec(),
+            // an mTLS HELLO carries neither (SEAM-08 §3.6); TLS proved the chain and the exporter gives the key
+            service_cert_chain: if mtls.is_some() {
+                Vec::new()
+            } else {
+                ident.chain.clone()
+            },
+            cap_key_share: our_share,
             // D36 (c): named with bit 20 offered (`local_hello`), else 0
             max_early_windows: if ours.offer.supported().contains(Feature::EXEC_EARLY_WINDOWS) {
                 early_windows_cap()
@@ -2570,14 +2769,16 @@ fn handshake(
             return None;
         }
     };
-    let lb_fields = TranscriptFields {
+    let lb_binding = match channel {
         // SEAM-13 INV-ID-57: the lb's own credentials as the kernel reports them, over the same path (§3.14)
-        transport_binding: peer_binding::unix_transport_binding(
-            &ctx.socket_path,
-            cred.uid,
-            cred.gid,
-            lb_pid,
-        ),
+        Channel::Uds { cred, lb_pid } => {
+            peer_binding::unix_transport_binding(&ctx.socket_path, cred.uid, cred.gid, lb_pid)
+        }
+        // the one exporter value of this TLS session: a proof made on another connection never verifies here
+        Channel::Mtls => our_binding,
+    };
+    let lb_fields = TranscriptFields {
+        transport_binding: lb_binding,
         ..ours_fields
     };
     // SEAM-13 INV-ID-55: the transcript is rebuilt with the lb's side (Initiator), so a reflected proof never verifies
@@ -2600,7 +2801,7 @@ fn handshake(
     }
     conn.size_buffer();
     // operator q44 R-E: the lb binds its relay pool after Ready, with the descriptor on that request's packet
-    conn.take_fd = features.contains(Feature::TRANSPORT_LOCAL_RELAY);
+    conn.take_fd = mtls.is_none() && features.contains(Feature::TRANSPORT_LOCAL_RELAY);
     Some(ReadyKeys {
         cap_key: Some(cap_key),
         permit_key: Some(permit_key),
@@ -2614,7 +2815,7 @@ fn handshake(
 /// Answers a REQUEST before D9-1 serves any method: `METHOD_UNSUPPORTED` with a SEAM-20 `ErrorStatus`, never OK
 /// (plan §6: status 8 over `DECLINED_INELIGIBLE`, which would invite the lb to try an alternate for a method no
 /// storage serves yet).
-fn answer_unsupported(conn: &mut Conn, stream_id: u64) -> bool {
+fn answer_unsupported<S: Wire>(conn: &mut Conn<S>, stream_id: u64) -> bool {
     // SEAM-08 INV-RPC-05: an unserved method is refused, never stripped or answered as success
     let e = NvStxError::builder(err::ERR_UNSUPPORTED).build();
     let body = proto::ResponseEnvelope {
@@ -2827,8 +3028,8 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
 
 /// Answers one META REQUEST on `stream_id` (Q8): [`meta_response`], sent with `END_STREAM`, then wiped. Nothing logs a
 /// body.
-fn answer_meta(
-    conn: &mut Conn,
+fn answer_meta<S: Wire>(
+    conn: &mut Conn<S>,
     stream_id: u64,
     env: Result<proto::Envelope, prost::DecodeError>,
     host: &dyn MetaServe,
@@ -2840,7 +3041,7 @@ fn answer_meta(
 
 /// Sends one encoded META response on `stream_id` with `END_STREAM` and closes our half; `false` when the session
 /// ended.
-fn send_meta(conn: &mut Conn, stream_id: u64, body: &[u8]) -> bool {
+fn send_meta<S: Wire>(conn: &mut Conn<S>, stream_id: u64, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
     };
@@ -2946,9 +3147,9 @@ impl MetaInflight {
 
     /// Validates one META request and hands it to `host` (steps 1-3 of [`meta_response`]); a refusal before the host
     /// is answered at once. `false` when the session ended.
-    fn start(
+    fn start<S: Wire>(
         &mut self,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         stream_id: u64,
         env: Result<proto::Envelope, prost::DecodeError>,
         host: &Arc<dyn MetaServe>,
@@ -2990,7 +3191,7 @@ impl MetaInflight {
 
     /// Sends every finished response (after draining the wake bytes, so a call finishing meanwhile wakes again).
     /// `false` when the session ended.
-    fn flush(&mut self, conn: &mut Conn) -> bool {
+    fn flush<S: Wire>(&mut self, conn: &mut Conn<S>) -> bool {
         let mut sink = [0u8; 64];
         while matches!(std::io::Read::read(&mut &self.wake, &mut sink), Ok(n) if n > 0) {}
         while let Ok((id, body)) = self.done.try_recv() {
@@ -3003,7 +3204,7 @@ impl MetaInflight {
     }
 
     /// Answers the calls still running when the session stops, waiting at most [`META_DRAIN`] in all.
-    fn drain(&mut self, conn: &mut Conn) {
+    fn drain<S: Wire>(&mut self, conn: &mut Conn<S>) {
         let until = Instant::now() + META_DRAIN;
         while self.pending > 0 {
             let left = until.saturating_duration_since(Instant::now());
@@ -3024,7 +3225,11 @@ impl MetaInflight {
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
 #[cfg(feature = "data-path")]
-fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope) -> bool {
+fn send_terminal<S: Wire>(
+    conn: &mut Conn<S>,
+    stream_id: u64,
+    resp: &proto::ResponseEnvelope,
+) -> bool {
     let body = Zeroizing::new(resp.encode_to_vec());
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
@@ -3050,8 +3255,8 @@ fn send_terminal(conn: &mut Conn, stream_id: u64, resp: &proto::ResponseEnvelope
 /// arm); `ReserveCredits` answers at once; a `Dispatch` runs to its end over [`ConnStream`], one at a time. C2 META
 /// requests that arrive meanwhile are answered by `meta` inline (D9-4b).
 #[cfg(feature = "data-path")]
-fn answer_exec(
-    conn: &mut Conn,
+fn answer_exec<S: Wire>(
+    conn: &mut Conn<S>,
     stream_id: u64,
     env: &proto::Envelope,
     exec: &mut dyn ExecConn,
@@ -3124,8 +3329,8 @@ fn send_then_answered(
 /// (D9-4b: the lb's authentication and authorization of its next request never wait for this one); any other REQUEST
 /// is answered `DECLINED_OVERLOAD` (one exec request at a time per session).
 #[cfg(feature = "data-path")]
-struct ConnStream<'a> {
-    conn: &'a mut Conn,
+struct ConnStream<'a, S: Wire = SeqpacketSocket> {
+    conn: &'a mut Conn<S>,
     id: u64,
     stop: &'a AtomicBool,
     /// The session's META host and keys, for a C2 REQUEST that arrives while this stream is open.
@@ -3153,7 +3358,7 @@ fn wipe_held(pending: &mut std::collections::VecDeque<nv_stx_rpc::proto::exec::S
 
 /// A stream's end (served, refused or lost): no held window and no window byte left in the receive buffer outlives it.
 #[cfg(feature = "data-path")]
-impl Drop for ConnStream<'_> {
+impl<S: Wire> Drop for ConnStream<'_, S> {
     fn drop(&mut self) {
         wipe_held(&mut self.pending);
         if self.unwiped > 0 {
@@ -3200,7 +3405,7 @@ impl Held {
 /// Wipes the frame just handled: a pooled packet by dropping it (its buffer is wiped as it goes back, `frame_pool`),
 /// any other in the connection's buffer ([`Conn::wipe`]), as before.
 #[cfg(feature = "data-path")]
-fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
+fn wipe_frame<S: Wire>(conn: &mut Conn<S>, n: usize, frame: &mut Option<prost::bytes::Bytes>) {
     if frame.take().is_none() {
         conn.wipe(n);
     }
@@ -3208,7 +3413,11 @@ fn wipe_frame(conn: &mut Conn, n: usize, frame: &mut Option<prost::bytes::Bytes>
 
 /// The body of the frame just received: the pooled packet's, or the connection buffer's ([`Conn::body`]).
 #[cfg(feature = "data-path")]
-fn frame_body<'a>(conn: &'a Conn, frame: Option<&'a prost::bytes::Bytes>, n: usize) -> &'a [u8] {
+fn frame_body<'a, S: Wire>(
+    conn: &'a Conn<S>,
+    frame: Option<&'a prost::bytes::Bytes>,
+    n: usize,
+) -> &'a [u8] {
     match frame {
         Some(f) => f.get(HEADER_LEN..n).unwrap_or_default(),
         None => conn.body(n),
@@ -3226,7 +3435,7 @@ fn frame_body_bytes(f: &prost::bytes::Bytes, n: usize) -> prost::bytes::Bytes {
 }
 
 #[cfg(feature = "data-path")]
-impl ConnStream<'_> {
+impl<S: Wire> ConnStream<'_, S> {
     /// Reads one frame and handles it. `Err` when the session ended; `Ok(Some(ev))` for an event of this stream.
     fn pump(
         &mut self,
@@ -3461,7 +3670,7 @@ fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
 }
 
 #[cfg(feature = "data-path")]
-impl crate::exec::route_put::StreamIo for ConnStream<'_> {
+impl<S: Wire> crate::exec::route_put::StreamIo for ConnStream<'_, S> {
     fn send_failed_short(&self) -> bool {
         self.conn.send_short.get()
     }
@@ -3522,7 +3731,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             let ms = i64::try_from(left.as_millis())
                 .unwrap_or(POLL_SLICE_MS)
                 .clamp(1, POLL_SLICE_MS);
-            match poll_in(self.conn.sock.as_fd(), ms) {
+            match self.conn.sock.ready(ms) {
                 // one frame: a PING is answered by the machine; an EVENT of this stream waits in `pending`
                 Ok(true) => {
                     if let Some(ev) = self.pump()? {
@@ -3583,7 +3792,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
             return Ok(Some(ev));
         }
         // one frame if the socket has one now; a PING is answered by the machine and yields no event
-        match poll_in(self.conn.sock.as_fd(), 0) {
+        match self.conn.sock.ready(0) {
             Ok(true) => self.pump(),
             Ok(false) => Ok(None),
             Err(_) => Err(StreamClosed),
@@ -3592,7 +3801,7 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
 }
 
 #[cfg(feature = "data-path")]
-impl Conn {
+impl<S: Wire> Conn<S> {
     /// (operator q44 R-E) `BindRelayPool`: takes `fd`, the descriptor its packet carried, as the session's GET relay
     /// pool of `b.slots` slots (`RelayPool::adopt` checks it is a regular file sealed against shrink, grow and seal
     /// changes and not against writes, of exactly that size). Once per session: OK with no body, or a refusal that
@@ -3678,7 +3887,7 @@ impl Conn {
 }
 
 #[cfg(feature = "data-path")]
-impl ConnStream<'_> {
+impl<S: Wire> ConnStream<'_, S> {
     /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
     /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
     fn event_header(&mut self, len: usize) -> Option<FrameHeader> {
@@ -3726,8 +3935,8 @@ impl ConnStream<'_> {
 
 /// The Ready loop (plan §3 steps 7-8).
 #[cfg_attr(not(feature = "data-path"), allow(unused_mut, unused_variables))]
-fn serve(
-    conn: &mut Conn,
+fn serve<S: Wire>(
+    conn: &mut Conn<S>,
     ctx: &ProcessCtx,
     keys: &ReadyKeys,
     mut exec: ExecArm<'_>,
@@ -3822,6 +4031,9 @@ pub(crate) mod product_tests;
 // S6.27 (`put_zero_copy`): each shared PUT window's frame in a receive buffer of its own (`StreamIo::recv_event_shared`)
 #[cfg(feature = "data-path")]
 mod frame_pool;
+
+// S5.6-3a slice 1a: the TCP `storage.rpc` listener (SEAM-12 0x0020) over `tls.service` mTLS
+pub(crate) mod tcp;
 
 #[cfg(test)]
 mod tests {

@@ -158,8 +158,9 @@ pub(crate) struct Identity {
     pub(crate) clock_label: &'static str,
     /// The trust-bundle generation the lb sends and signs with, and expects of storage (the bed's 1).
     pub(crate) bundle_generation: u64,
-    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof.
-    pub(crate) service_key: Box<dyn ServiceKeyStore + Send + Sync>,
+    /// The lb's service key, whose public key is the leaf's SPKI (checked); it signs the HELLO_FINISH proof and (S5.6-3a)
+    /// the `storage.rpc` TLS client's CertificateVerify, so it is shared.
+    pub(crate) service_key: std::sync::Arc<dyn ServiceKeyStore + Send + Sync>,
     /// The service certificate chain, leaf first (HELLO `service_cert_chain`).
     pub(crate) service_cert_chain: Vec<CertificateDer<'static>>,
 }
@@ -386,7 +387,7 @@ pub(crate) fn load(
         clock: bed_clock,
         clock_label: CLOCK_SOURCE,
         bundle_generation: BED_TRUST_BUNDLE_GENERATION,
-        service_key: Box::new(service_key),
+        service_key: std::sync::Arc::new(service_key),
         service_cert_chain: chain,
     })
 }
@@ -624,7 +625,7 @@ pub(crate) fn load_product(
             clock,
             clock_label,
             bundle_generation: bundle.generation(),
-            service_key: Box::new(keystore),
+            service_key: std::sync::Arc::new(keystore),
             service_cert_chain: chain,
         },
         anchors,
