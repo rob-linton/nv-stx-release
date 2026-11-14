@@ -307,7 +307,7 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
                 ..installation()
             },
             req(0xB1, &[1]),
-            err::ERR_FAILED_PREREQUISITE,
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
         ),
         (
             TenantInstallation {
@@ -315,7 +315,7 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
                 ..installation()
             },
             req(0xB1, &[1]),
-            err::ERR_FAILED_PREREQUISITE,
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
         ),
         (
             installation(),
@@ -323,7 +323,7 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
                 release_digest: [0xEE; 32],
                 ..req(0xB1, &[1])
             },
-            err::ERR_FAILED_PREREQUISITE,
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
         ),
         (
             TenantInstallation {
@@ -331,7 +331,7 @@ fn s27_the_installation_pin_refuses_every_mismatch() {
                 ..installation()
             },
             req(0xB1, &[1]),
-            err::ERR_FAILED_PREREQUISITE,
+            nv_stx_errors::mgt::MGT_FIELD_INVALID,
         ),
     ];
     for (i, (inst, r, want)) in cases.into_iter().enumerate() {

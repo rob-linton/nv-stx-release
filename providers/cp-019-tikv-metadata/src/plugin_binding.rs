@@ -15,8 +15,9 @@
 //!   (its `resource_id` is the binding) and nothing is written; another digest is `ERR_IDEMPOTENCY_KEY_REUSED`.
 //! - **Pin** (nv-stx5's item 3, nv-stx3's conditions b and h). The installation is read with a lock under the scope's
 //!   own tenant (so a concurrent delete conflicts with this commit). Absent or not decoding: `ERR_CONCEALED_NOT_FOUND`.
-//!   Not `Enabled`, a revocation floor, another release or schema digest, or a subscribed hook outside its allowed
-//!   hooks: `ERR_FAILED_PREREQUISITE`. Nothing is written.
+//!   Not `Enabled`, a revocation floor, another release, or a subscribed hook outside its allowed hooks:
+//!   `MGT_FIELD_INVALID` (422: the request names an installation it cannot pin, a client-correctable value). Nothing
+//!   is written.
 //! - **DEV-1 reconciler** (S3.6 replaces it). The binding is created `Active` when its release is staged on this node
 //!   ([`ReleaseStaging::staged_here`], in-memory: no I/O, no await), else `Pending`; a required gate of a `Pending` binding
 //!   refuses the PUT (SEAM-16 INV-EXT-18). A binding created before its release is staged stays `Pending` until the
@@ -124,7 +125,7 @@ fn concealed() -> MdError {
 }
 
 fn prerequisite() -> MdError {
-    NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build()
+    NvStxError::builder(nv_stx_errors::mgt::MGT_FIELD_INVALID).build()
 }
 
 fn malformed(why: &'static str) -> MdError {
@@ -149,7 +150,7 @@ fn record_fault(e: &MdError) -> bool {
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `BindingAdmin` scope with a bucket whose actor is `idem.actor`.
 /// - `ERR_CONCEALED_NOT_FOUND`: the bucket or the installation is absent, unreadable or not the actor's to bind.
-/// - `ERR_IDEMPOTENCY_KEY_REUSED`, `ERR_FAILED_PREREQUISITE` (module docs); nothing is written.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`, `MGT_FIELD_INVALID` (module docs); nothing is written.
 /// - `MD_VALUE_MALFORMED`: the binding fails R22, or a stored row fails its read; the audit closure's refusal.
 /// - `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT` with the scope's CommitId, or the store's failure class.
 pub async fn create_binding<A, F>(
