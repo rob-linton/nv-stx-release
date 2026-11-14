@@ -134,7 +134,7 @@ fn malformed(why: &'static str) -> MdError {
 
 /// Whether a read failed on the record itself (it does not decode, is stamped for another owner, ...), which the owner
 /// and pin checks answer as their concealed refusal, never as a code that tells the cases apart.
-fn record_fault(e: &MdError) -> bool {
+pub(crate) fn record_fault(e: &MdError) -> bool {
     const FAULTS: [ErrorCode; 5] = [
         md::MD_VALUE_MALFORMED,
         md::MD_OWNERSHIP_MISMATCH,

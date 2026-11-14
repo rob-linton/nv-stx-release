@@ -48,7 +48,7 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
     BucketBindingGrant, ClusterSessionReadGrant, NamespaceProfileGrant, OutboxScanGrant,
-    OutboxScanPass,
+    OutboxScanPass, TenantInstallationGrant,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1390,6 +1390,46 @@ pub fn mint_bucket_binding_grant(
         scope,
         ns.namespace_epoch,
         bucket,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// The longest a [`TenantInstallationGrant`] lives, whatever deadline its dispatch carries: [`mint_tenant_installation_grant`]
+/// cuts a later deadline to this.
+#[cfg(feature = "installation-admin-mint")]
+pub const TENANT_INSTALLATION_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S2.7 task 3 slice 1 (SEAM-03 owner nv-stx5's ruling of 14 November 2026; kernel feature `installation-admin-mint`,
+/// enabled only by nv-stx-storage's CP-019 build): the [`TenantInstallationGrant`] one forwarded
+/// `metadata.tenant_plugin_installations.create` dispatch writes its tenant's TenantInstallation `0x07` row under
+/// (`MetadataScope::for_installation_admin`). Its caller, storage's supervisor endpoint, mints only after the peer is the
+/// agent, the origin is the cp-023 provider under host method 0x0101 and the operation is on CP-019's allowlist. The
+/// tenant is the dispatch's claim, which CP-019's owner check proves in the write transaction (the tenant Active, the
+/// actor its Active root) or refuses, concealed. The deadline is the dispatch's own (never later). The grant names no
+/// principal.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, or it holds no
+///   live admission.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; the tenant's root is CP-019's check, never the caller's word
+#[cfg(feature = "installation-admin-mint")]
+pub fn mint_tenant_installation_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    deadline: Deadline,
+) -> Result<TenantInstallationGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, TENANT_INSTALLATION_GRANT_MAX));
+    Ok(TenantInstallationGrant::mint(
+        &SEAL,
+        tenant,
         local.issuer,
         deadline,
     ))

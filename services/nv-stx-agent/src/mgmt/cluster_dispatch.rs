@@ -356,8 +356,8 @@ pub(crate) fn outer_request(
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is the concealed not-found (never a hint that it exists)
         [("tenant_id", t)] => {
-            let t = TenantId::parse_text(t)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let t =
+                TenantId::parse_text(t).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             if t != tenant {
                 return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
             }

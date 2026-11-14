@@ -358,6 +358,20 @@ impl GuardedTxn for MemTxn<'_> {
     async fn rollback(self) -> Result<(), MdError> {
         Ok(())
     }
+    // (S2.7 task 3 slice 1) this double holds no sealed AuditBatch rows: the T2 append reads `sealed_through` 0, so its
+    // lag is the head's whole count (the tenant installation tests' reserve-floor case relies on it)
+    async fn last_admin_audit_batch(
+        &mut self,
+        _partition: u16,
+    ) -> Result<
+        Option<(
+            nv_stx_metadata::admin_audit::AdminAuditBatchKey,
+            nv_stx_metadata::records::admin_audit::AdminAuditBatch,
+        )>,
+        MdError,
+    > {
+        Ok(None)
+    }
 }
 
 impl sealed::Sealed for MemTxn<'_> {}
@@ -2000,6 +2014,11 @@ mod namespace_profile;
 #[cfg(test)]
 #[path = "plugin_binding_tests.rs"]
 mod plugin_binding;
+
+// S2.7 task 3 slice 1: the forwarded tenant installation create (InstallationAdmin grant scope, T2 audit)
+#[cfg(test)]
+#[path = "tenant_installation_tests.rs"]
+mod tenant_installation;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]

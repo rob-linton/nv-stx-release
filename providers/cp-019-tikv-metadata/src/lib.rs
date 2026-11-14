@@ -69,6 +69,9 @@ pub mod read_lease;
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).
 pub mod record_value;
+/// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
+/// InstallationAdmin grant scope.
+pub mod tenant_installation;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

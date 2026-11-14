@@ -770,3 +770,47 @@ pub fn check_route_audit(
     }
     Ok(())
 }
+
+/// (S2.7 task 3 slice 1; nv-stx3's T2 ruling of 14 November 2026) [`check_route_audit`] for a tenant-scope
+/// administrative mutation: a 2xx must carry a well-formed `AuditRef` of the T2 stream of exactly `tenant`'s
+/// administrative scope at a head position (the event's seq), never a T1 row or another tenant's. A non-2xx answer is
+/// not checked.
+///
+/// # Errors
+/// The first rule broken.
+pub fn check_tenant_admin_audit(
+    r: &DispatchResponse,
+    tenant: &[u8; 16],
+) -> Result<(), AuditRefusal> {
+    use nv_stx_telemetry::audit::proto::{
+        AuditRef, ScopeKind as TelScope, StreamKind, audit_ref::Position,
+    };
+    if !(200..300).contains(&r.status) {
+        return Ok(());
+    }
+    if r.audit_ref.is_empty() {
+        return Err(AuditRefusal::Missing);
+    }
+    if r.audit_ref.len() > MAX_AUDIT_REF_BYTES {
+        return Err(AuditRefusal::Malformed);
+    }
+    let a = AuditRef::decode(r.audit_ref.as_slice()).map_err(|_| AuditRefusal::Malformed)?;
+    let (Some(stream), true, Some(position)) = (&a.stream, id_ok(&a.event_id), &a.position) else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if stream.stream_kind != StreamKind::T2 as i32
+        || !matches!(position, Position::Head(h) if h.seq >= 1)
+    {
+        return Err(AuditRefusal::Tier);
+    }
+    let Some(scope) = &stream.scope else {
+        return Err(AuditRefusal::Malformed);
+    };
+    if scope.kind != TelScope::Tenant as i32
+        || scope.tenant_id.as_slice() != tenant
+        || !scope.namespace_id.is_empty()
+    {
+        return Err(AuditRefusal::Scope);
+    }
+    Ok(())
+}

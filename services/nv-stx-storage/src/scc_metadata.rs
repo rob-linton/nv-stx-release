@@ -79,6 +79,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_CREATE,
         ),
+        // S2.7 task 3 slice 1: the tenant root's installation create
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            tenant_installation::OP_INSTALLATION_CREATE,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1216,6 +1222,7 @@ impl MetadataHandler for ProductHandler {
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
             plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
+            tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1250,16 +1257,18 @@ pub(crate) fn start(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(ProductHandler::new(
-        authority.clone(),
-        catalog.clone(),
-        Arc::clone(own),
-        local,
-        tokio::runtime::Handle::current(),
-        boot_epoch,
-        time,
-    )
-    .with_staged_release(staged_release));
+    spawn(
+        ProductHandler::new(
+            authority.clone(),
+            catalog.clone(),
+            Arc::clone(own),
+            local,
+            tokio::runtime::Handle::current(),
+            boot_epoch,
+            time,
+        )
+        .with_staged_release(staged_release),
+    );
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1299,6 +1308,7 @@ fn spawn(handler: ProductHandler) {
 }
 
 mod plugin_binding;
+mod tenant_installation;
 
 #[cfg(test)]
 mod tests;

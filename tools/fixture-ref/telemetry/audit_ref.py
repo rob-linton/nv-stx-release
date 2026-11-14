@@ -1539,7 +1539,7 @@ def goldens():
     g["kind-mgt-namespace-security-profile-updated"] = ev
     # S2.7 task 3: CP-019 commits a bucket's plugin binding (generation 1, Active: its release staged here) for POST
     # /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings, its T1 record in outbox partition 0; actor the
-    # bucket owner, target the bucket, action 94; IDs, the digest and the state code only
+    # bucket owner, target the bucket, action 95; IDs, the digest and the state code only
     ev = base(81, K_BINDING_CREATED)
     ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -1551,7 +1551,7 @@ def goldens():
     g["kind-ext-binding-created"] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
-    # target the installation, action 95; allowed hooks put.admit (1) and object.committed (8), a configless release
+    # target the installation, action 96; allowed hooks put.admit (1) and object.committed (8), a configless release
     tenant_scope = {"kind": 3, "tenant_id": TENANT}
     ev = base(82, K_TENANT_INSTALLATION_CREATED)
     ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},

@@ -4,7 +4,8 @@
 //! Bodies arrive with the work packages that own this crate. WP-M0-18 task 7 adds [`billing::model`], the pure
 //! rating-v1 core (SEAM-25 §3.16). S1.18 slice 1 adds [`provider`], the process's `nvpv/1` side (environment,
 //! socket-activation name, accept loop); KMS 2e (ii-a2) adds [`security_profile`], the namespace security-profile
-//! route's handler core; S2.7 task 3 slice 1 adds [`plugin_binding`], the bucket owner's binding create; `main` adopts the socket unit's listener through
+//! route's handler core; S2.7 task 3 slice 1 adds [`plugin_binding`], the bucket owner's binding create, and [`tenant_installation`], the tenant root's
+//! installation create; `main` adopts the socket unit's listener through
 //! `nv_stx_provider_sdk::activation::listener` (SEAM-16 OD-EXT-36 (a)) and serves it.
 #![forbid(unsafe_code)]
 
@@ -12,5 +13,6 @@ pub mod billing;
 pub mod plugin_binding;
 pub mod provider;
 pub mod security_profile;
+pub mod tenant_installation;
 
 pub use provider::serve_listener;

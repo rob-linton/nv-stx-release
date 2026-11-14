@@ -5471,6 +5471,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S2.7 task 3 (SEAM-02 owner's ruling of 14 November 2026): the bucket-binding grant, built only by the kernel's
     // `mint_bucket_binding_grant` (kernel feature `bucket-binding-mint`)
     ("BucketBindingGrant", "mint"),
+    // S2.7 task 3 slice 1 (SEAM-03 owner's ruling of 14 November 2026): the tenant-installation grant, built only by the
+    // kernel's `mint_tenant_installation_grant` (kernel feature `installation-admin-mint`)
+    ("TenantInstallationGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -7969,6 +7972,7 @@ mod tests {
                 "recovery-mint",
                 "outbox-scan-mint",
                 "bucket-binding-mint",
+                "installation-admin-mint",
             ] {
                 p.features.insert(feat.into(), vec![]);
             }
@@ -7981,7 +7985,13 @@ mod tests {
             p
         };
         // S2.7 task 3 (nv-stx's SEAM-01 ruling of 14 November 2026): bucket-binding-mint is storage's alone too
-        for feat in ["outbox-scan-mint", "recovery-mint", "bucket-binding-mint"] {
+        // S2.7 task 3 slice 1: installation-admin-mint likewise
+        for feat in [
+            "outbox-scan-mint",
+            "recovery-mint",
+            "bucket-binding-mint",
+            "installation-admin-mint",
+        ] {
             let ok = ws(vec![kernel(), via_feature("nv-stx-storage", feat)]);
             let f = check_feature_grants(&ok, &l);
             assert!(f.ok(), "storage {feat}: {f:?}");
@@ -8010,6 +8020,11 @@ mod tests {
             feature_closure(storage, "provider-cp-019")
                 .contains("nv-stx-kernel/bucket-binding-mint"),
             "storage's CP-019 build enables the bucket-binding mint"
+        );
+        assert!(
+            feature_closure(storage, "provider-cp-019")
+                .contains("nv-stx-kernel/installation-admin-mint"),
+            "storage's CP-019 build enables the installation-admin mint"
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");

@@ -79,14 +79,14 @@ use crate::admin_audit::{
     is_admin_audit,
 };
 use crate::authority::{
-    BucketRecordKey, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
-    FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
-    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL,
-    FAMILY_SESSION, FAMILY_TENANT_INSTALLATION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PrincipalKey, PublicationMarkerKey, Record, RecordKey, ScopePurpose, TenantRecordKey,
-    Versioned,
+    BucketRecordKey, FAMILY_ADMIN_IDEMPOTENCY, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
+    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
+    FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
+    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
+    FAMILY_PLUGIN_BINDING, FAMILY_PRINCIPAL, FAMILY_SESSION, FAMILY_TENANT_INSTALLATION,
+    FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
+    MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record,
+    RecordKey, ScopePurpose, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -120,6 +120,20 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::BindingAdmin
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
+            | ScopePurpose::InstallationAdmin
+    )
+}
+
+/// (S1.18 (C); factored for S2.7 task 3 slice 1, nv-stx3's T2 ruling) The T2 append's rights in a mutator's transaction:
+/// the event inserted (narrowed to insert-if-absent by [`ScopeGate::put`]), the head read for update and put, the newest
+/// batch read by range only. `AdminAudit` has these alone; `InstallationAdmin` has them beside its own rows.
+pub fn admin_audit_rights(family: u8, op: FamilyOp) -> bool {
+    use FamilyOp::{Get, Put, Scan};
+    matches!(
+        (family, op),
+        (FAMILY_ADMIN_AUDIT_EVENT, Put)
+            | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
+            | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
     )
 }
 
@@ -165,13 +179,21 @@ pub fn family_admitted(
     if purpose == ScopePurpose::AdminAudit {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the append's three families: the event inserted (narrowed to
         // insert-if-absent by `ScopeGate::put`), the head read for update and put, the newest batch read by range only
+        return domain == DomainClass::Administrative && admin_audit_rights(family, op);
+    }
+    if purpose == ScopePurpose::InstallationAdmin {
+        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) one installation row and the actor's own
+        // idempotency rows (get, insert-if-absent: `ScopeGate::put`), the owner check's two rows read only (each pinned
+        // to its exact key by `ScopeGate`), and the T2 append's rights; nothing in any namespace
         return domain == DomainClass::Administrative
-            && matches!(
-                (family, op),
-                (FAMILY_ADMIN_AUDIT_EVENT, Put)
-                    | (FAMILY_ADMIN_AUDIT_HEAD, Get | Put)
-                    | (FAMILY_ADMIN_AUDIT_BATCH, Scan)
-            );
+            && (admin_audit_rights(family, op)
+                || matches!(
+                    (family, op),
+                    (
+                        FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY,
+                        Get | Put
+                    ) | (FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL, Get)
+                ));
     }
     if purpose == ScopePurpose::AdminAuditSeal {
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's yes) the sealer reads events by range and inserts batches; it never
@@ -334,10 +356,14 @@ impl ScopeGate {
             _ => Vec::new(),
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
-            (ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BindingAdmin, Some(actor))
-                if !header.is_empty() =>
-            {
+            (
+                ScopePurpose::NamespaceProfileAdmin
+                | ScopePurpose::BindingAdmin
+                | ScopePurpose::InstallationAdmin,
+                Some(actor),
+            ) if !header.is_empty() => {
                 let mut p = header.clone();
+                // the namespace domain's Idempotency and the administrative AdminIdempotency share the tag 0x0B
                 p.push(FAMILY_IDEMPOTENCY);
                 p.extend_from_slice(actor.as_bytes());
                 Some(p)
@@ -345,8 +371,15 @@ impl ScopeGate {
             _ => None,
         };
         let mut profile_admin = Vec::new();
-        if let (ScopePurpose::NamespaceProfileAdmin, Some(tenant)) =
-            (scope.purpose(), scope.tenant_id())
+        // (S2.7 task 3 slice 1) an InstallationAdmin scope of any other shape (only a test builds one) pins no row: its
+        // admin header is empty, so every key it names is refused
+        let installation_shape = scope.purpose() != ScopePurpose::InstallationAdmin
+            || (scope.domain() == DomainClass::Administrative && scope.namespace_id().is_none());
+        if let (
+            ScopePurpose::NamespaceProfileAdmin | ScopePurpose::InstallationAdmin,
+            Some(tenant),
+            true,
+        ) = (scope.purpose(), scope.tenant_id(), installation_shape)
         {
             profile_admin.push((
                 FAMILY_TENANT_RECORD,
@@ -370,7 +403,7 @@ impl ScopeGate {
             _ => None,
         };
         let installations = match (scope.purpose(), scope.tenant_id()) {
-            (ScopePurpose::BindingAdmin, Some(t)) => Some(
+            (ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin, Some(t)) => Some(
                 crate::key::KeyBuf::administrative(
                     AdminScope::Tenant(*t.as_bytes()),
                     FAMILY_TENANT_INSTALLATION,
@@ -379,7 +412,11 @@ impl ScopeGate {
             ),
             _ => None,
         };
-        let deadline = (scope.purpose() == ScopePurpose::BindingAdmin).then(|| scope.deadline());
+        let deadline = matches!(
+            scope.purpose(),
+            ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+        )
+        .then(|| scope.deadline());
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -397,8 +434,10 @@ impl ScopeGate {
     /// Under `NamespaceProfileAdmin`, whether `key` of administrative `family` is exactly one of the owner check's
     /// keys (`None` for any other family: not an administrative read of this purpose).
     fn profile_admin_key(&self, family: u8, key: &[u8]) -> Option<bool> {
-        (self.purpose == ScopePurpose::NamespaceProfileAdmin
-            && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
+        (matches!(
+            self.purpose,
+            ScopePurpose::NamespaceProfileAdmin | ScopePurpose::InstallationAdmin
+        ) && matches!(family, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL))
         .then(|| {
             self.profile_admin
                 .iter()
@@ -491,7 +530,20 @@ impl ScopeGate {
         if let Some(exact) = self.profile_admin_key(family, key) {
             return if exact { Ok(()) } else { Err(violation()) };
         }
-        if self.purpose == ScopePurpose::BindingAdmin && family == FAMILY_TENANT_INSTALLATION {
+        if self.purpose == ScopePurpose::InstallationAdmin && family == FAMILY_ADMIN_IDEMPOTENCY {
+            // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) only the scope's own actor's rows, under its own
+            // tenant's header
+            let own = self
+                .profile_idem
+                .as_ref()
+                .is_some_and(|p| key.len() > p.len() && key.starts_with(p.as_slice()));
+            return if own { Ok(()) } else { Err(violation()) };
+        }
+        if matches!(
+            self.purpose,
+            ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+        ) && family == FAMILY_TENANT_INSTALLATION
+        {
             // SEAM-03 INV-MD-02: (nv-stx5's item 3) exactly one installation row of the scope's own tenant
             let exact = self.installations.as_ref().is_some_and(|p| {
                 key.len() == p.len().saturating_add(16) && key.starts_with(p.as_slice())
@@ -689,6 +741,17 @@ impl ScopeGate {
                 return Err(violation());
             }
         }
+        // SEAM-03 INV-MD-02: (S2.7 task 3 slice 1, nv-stx5's ruling) an installation and an idempotency record are
+        // inserted only if absent, never overwritten
+        if self.purpose == ScopePurpose::InstallationAdmin
+            && matches!(
+                R::FAMILY,
+                FAMILY_TENANT_INSTALLATION | FAMILY_ADMIN_IDEMPOTENCY
+            )
+            && expected != Some(None)
+        {
+            return Err(violation());
+        }
         // SEAM-03 INV-MD-02: (S1.18 (C), nv-stx5's condition 3) an audit event and a sealed batch are inserted only if
         // absent: an existing row is a refusal at commit, never an overwrite; the head (AdminAudit only) is a plain put
         // or a compare-and-set after its locking read
@@ -767,7 +830,9 @@ impl ScopeGate {
             | ScopePurpose::BindingAdmin
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
-            | ScopePurpose::AdminAuditSeal => Err(violation()),
+            | ScopePurpose::AdminAuditSeal
+            // (S2.7 task 3 slice 1) self-marked by its CommitId, as BindingAdmin
+            | ScopePurpose::InstallationAdmin => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {

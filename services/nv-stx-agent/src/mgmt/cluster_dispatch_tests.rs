@@ -490,7 +490,8 @@ const MALFORMED_TENANT: &str = "/v1/tenants/tn_zzzzzzzzzzzzzzzzzzzzzzzzzz/plugin
 #[test]
 fn s27_create_routes_target_the_callers_own_tenant() {
     let t = TenantId::from_bytes(TENANT).unwrap().to_text();
-    let path: &'static str = Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
+    let path: &'static str =
+        Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
     let o = create_outer(&session(), path, None).unwrap();
     assert_eq!(o.operation, "tenants.plugin_installations.create");
     assert_eq!(o.target_chain.len(), 1);
@@ -507,7 +508,11 @@ fn s27_create_routes_target_the_callers_own_tenant() {
     let kinds: Vec<i32> = b.target_chain.iter().map(|s| s.kind).collect();
     assert_eq!(
         kinds,
-        [ScopeKind::Tenant as i32, ScopeKind::Namespace as i32, ScopeKind::Bucket as i32]
+        [
+            ScopeKind::Tenant as i32,
+            ScopeKind::Namespace as i32,
+            ScopeKind::Bucket as i32
+        ]
     );
     assert_eq!(b.target_chain[0].id, TENANT.to_vec());
 }
@@ -519,13 +524,21 @@ fn s27_create_routes_target_the_callers_own_tenant() {
 fn s27_create_routes_conceal_other_tenants_and_system_principals() {
     let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
     let other = TenantId::from_bytes([0x62; 16]).unwrap().to_text();
-    let other: &'static str = Box::leak(format!("/v1/tenants/{other}/plugin-installations").into_boxed_str());
-    assert_eq!(create_outer(&session(), other, None).unwrap_err(), concealed);
-    assert_eq!(create_outer(&session(), MALFORMED_TENANT, None).unwrap_err(), concealed);
+    let other: &'static str =
+        Box::leak(format!("/v1/tenants/{other}/plugin-installations").into_boxed_str());
+    assert_eq!(
+        create_outer(&session(), other, None).unwrap_err(),
+        concealed
+    );
+    assert_eq!(
+        create_outer(&session(), MALFORMED_TENANT, None).unwrap_err(),
+        concealed
+    );
     let mut system = session();
     system.principal_home = PrincipalHome::System;
     let t = TenantId::from_bytes(TENANT).unwrap().to_text();
-    let own: &'static str = Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
+    let own: &'static str =
+        Box::leak(format!("/v1/tenants/{t}/plugin-installations").into_boxed_str());
     assert_eq!(create_outer(&system, own, None).unwrap_err(), concealed);
     let bucket = "/v1/namespaces/ns_01h00000000000000000000035/buckets/bk_01h00000000000000000000035/plugin-bindings";
     assert_eq!(create_outer(&system, bucket, None).unwrap_err(), concealed);

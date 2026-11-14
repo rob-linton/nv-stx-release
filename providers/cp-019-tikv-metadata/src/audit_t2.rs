@@ -161,8 +161,12 @@ pub async fn append_admin_audit<T: GuardedTxn>(
     draft: AdminAuditDraft,
 ) -> Result<AdminAuditPosition, MdError> {
     // (a) SEAM-03 INV-MD-02: (review M2) only the AdminAudit purpose appends, and only on an Administrative,
-    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too
-    if scope.purpose() != ScopePurpose::AdminAudit {
+    // namespace-free scope (a tenant's or the system's): the purpose on a namespace scope is refused too. (S2.7 task 3
+    // slice 1, nv-stx3's T2 ruling) InstallationAdmin appends its own event in its own transaction, with the same rights
+    if !matches!(
+        scope.purpose(),
+        ScopePurpose::AdminAudit | ScopePurpose::InstallationAdmin
+    ) {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     admin_scope_of(scope)?;

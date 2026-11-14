@@ -1,0 +1,287 @@
+//! S2.7 task 3 slice 1: one tenant's new TenantInstallation `0x07`, written for a
+//! `metadata.tenant_plugin_installations.create` dispatch that CP-023 forwarded over the supervisor channel (SEAM-17
+//! §3.2.1), with its T2 administrative audit event and its idempotency record in the same transaction (SEAM-03 owner
+//! nv-stx5's ruling of 14 November 2026; SEAM-14 owner nv-stx7's tenant-root ruling; S3.6 owner nv-stx3's rulings
+//! (a)-(i); SEAM-18 owner nv-stx3's T2 ruling; SEAM-02 owner nv-stx's ruling on `InstallationId` for a tenant
+//! installation).
+//!
+//! - **Scope.** Only a self-marked `InstallationAdmin` scope built from a kernel-minted `TenantInstallationGrant`,
+//!   naming the dispatch's principal as its actor (`MetadataScope::for_installation_admin`). The store's gate admits
+//!   under it one `0x07` row of the scope's tenant, the actor's AdminIdempotency `0x0B` rows, exact locked gets of the
+//!   tenant's `0x01` and the actor's `0x04`, and the T2 append's rows (`nv_stx_metadata::scope_gate`).
+//! - **Owner check, first** (nv-stx7: tenant root only; re-checked inside the transaction). The tenant's TenantRecord
+//!   and the actor's Principal, read with locks: the tenant Active, its `root_principal` the actor, the actor Active at
+//!   the session's `principal_state_generation` and homed in the tenant. Anything else, a row that does not decode
+//!   included, is `ERR_CONCEALED_NOT_FOUND` with nothing written: another tenant's caller and a non-root look alike.
+//! - **Replay.** The actor's `0x0B` record for the key fingerprint: the same binding digest answers the first outcome
+//!   (its `resource_id` is the installation) and writes nothing; another digest is `ERR_IDEMPOTENCY_KEY_REUSED`.
+//! - **Release.** The release must be the one staged on this node ([`crate::plugin_binding::ReleaseStaging`]), else
+//!   `EXT_PROVIDER_MISSING`; nothing is written (nv-stx3's (e): the digest is the only reference).
+//! - **One transaction.** The installation at generation 1 (insert-if-absent): Enabled, effective Pending (the cluster
+//!   summary; nv-stx3's (a)), `revocation_floor` 0 (b), the schema digest all-zero (the slice-1 release is configless,
+//!   (d)); the T2 event appended through `audit_t2::append_admin_audit` (a reserve floor is `TEL_AUDIT_RESERVE_FULL`
+//!   and the whole transaction rolls back); and the `0x0B` record naming the installation. All or nothing.
+
+use nv_stx_errors::{NvStxError, err, ext, md};
+use nv_stx_metadata::authority::GuardedTxn;
+use nv_stx_metadata::authority::{
+    AdminIdempotencyKey, AdminIdempotencyRecord, MdError, MetadataAuthority, MetadataScope,
+    PrincipalKey, ScopePurpose, TenantInstallationKey, TenantRecordKey, TxnOptions,
+};
+use nv_stx_metadata::records::cluster_session::{PRINCIPAL_ACTIVE, PrincipalRecord};
+use nv_stx_metadata::records::idempotency::{IdempotencyRecord, idem_key_of};
+use nv_stx_metadata::records::plugin_binding::{DesiredState, EffectiveState};
+use nv_stx_metadata::records::tenant_installation::TenantInstallation;
+use nv_stx_metadata::records::tenant_record::{TENANT_ACTIVE, TenantRecord};
+use nv_stx_types::id::{InstallationId, PrincipalId};
+
+use crate::audit_t2::{AdminAuditDraft, AdminAuditPosition, append_admin_audit};
+use crate::plugin_binding::ReleaseStaging;
+
+/// What the tenant root asked for (the route body, already parsed and bounded by the caller).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationCreate {
+    /// The new installation's ID, minted fresh by the storage kernel (never a request field).
+    pub install: InstallationId,
+    pub release_digest: [u8; 32],
+    /// 1..=26 subscribable hook codes, strictly increasing.
+    pub allowed_hooks: Vec<u32>,
+}
+
+/// The route's idempotency binding and owner-check input as the agent filled them (SEAM-17 §3.2.1 fields 4, 9, 14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallationIdempotency {
+    /// The dispatch's principal; equal to the scope's actor.
+    pub actor: PrincipalId,
+    pub key_fingerprint: [u8; 8],
+    pub binding_digest: [u8; 32],
+    /// The committed operation, recorded with the outcome.
+    pub operation: String,
+    /// Unix ms, > 0.
+    pub committed_unix_ms: i64,
+    /// The Principal `0x04` state generation the session was verified at (≥ 1).
+    pub principal_state_generation: u64,
+}
+
+/// The committed outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstallationCreated {
+    pub install: InstallationId,
+    /// 1 on create.
+    pub generation: u64,
+    /// The T2 event's position (partition 0, its seq); on a replay the first commit's.
+    pub audit_seq: u64,
+    pub audit_event_id: [u8; 16],
+    /// `true`: a replay of a committed request under the same key and digest; nothing was written now.
+    pub replayed: bool,
+}
+
+fn concealed() -> MdError {
+    NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build()
+}
+
+fn malformed(why: &'static str) -> MdError {
+    MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
+}
+
+/// Creates `req` for the scope's tenant (module docs), or answers the first outcome of a replay. `audit` builds the
+/// encoded SEAM-18 event of the installation as created, and its 16-byte event ID.
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION`: not a self-marked `InstallationAdmin` scope whose actor is `idem.actor`.
+/// - `ERR_MALFORMED_MESSAGE`: `principal_state_generation` is 0.
+/// - `ERR_CONCEALED_NOT_FOUND`: the owner check fails; `ERR_IDEMPOTENCY_KEY_REUSED`; `EXT_PROVIDER_MISSING`.
+/// - `TEL_AUDIT_RESERVE_FULL` and the append's other refusals (`audit_t2::append_admin_audit`).
+/// - `MD_VALUE_MALFORMED` (the record or the audit closure), `MD_CONFLICT`, `MD_AMBIGUOUS_COMMIT`, the store's class.
+pub async fn create_tenant_installation<A, F>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: &InstallationCreate,
+    idem: &InstallationIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    audit: F,
+) -> Result<InstallationCreated, MdError>
+where
+    A: MetadataAuthority,
+    for<'t> A::Txn<'t>: Send,
+    F: FnOnce(&TenantInstallation) -> Result<(Vec<u8>, [u8; 16]), MdError> + Send,
+{
+    // SEAM-03 INV-MD-02: only the grant's scope, with its own reconcile identity and the dispatch's actor
+    if scope.purpose() != ScopePurpose::InstallationAdmin
+        || scope.self_marked_commit().is_none()
+        || scope.profile_actor() != Some(&idem.actor)
+    {
+        return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+    }
+    if idem.principal_state_generation == 0 {
+        return Err(NvStxError::builder(err::ERR_MALFORMED_MESSAGE).build());
+    }
+    let mut txn = authority
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match stage(&mut txn, scope, req, idem, staging, audit).await {
+        // the commit is self-marked (the scope's CommitId): no marker row
+        Ok(c) if !c.replayed => txn.commit(None).await.map(|_| c),
+        Ok(c) => {
+            let _ = txn.rollback().await;
+            Ok(c)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+/// The owner check (module docs): `Ok` only for the tenant's Active root, Active at the session's generation.
+async fn owner_check<T: GuardedTxn + Send>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    idem: &InstallationIdempotency,
+) -> Result<(), MdError> {
+    let tenant = scope
+        .tenant_id()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    // a stored row that fails its read is answered as the refusal, never as a code that tells the cases apart
+    let fault = |e: MdError| {
+        if crate::plugin_binding::record_fault(&e) {
+            concealed()
+        } else {
+            e
+        }
+    };
+    // SEAM-14 INV-AUZ-62: (nv-stx7) locked reads, so a concurrent root transfer or suspension conflicts with this commit
+    let t = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
+        .await
+        .map_err(fault)?;
+    let p = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: Some(tenant),
+            principal: idem.actor,
+        })
+        .await
+        .map_err(fault)?;
+    let actor = idem.actor.as_bytes().as_slice();
+    // SEAM-14 INV-AUZ-62: the Active tenant's root, Active at its session's generation, homed in that tenant
+    let root = matches!((&t, &p), (Some(t), Some(p))
+        if t.record.state == TENANT_ACTIVE
+            && t.record.root_principal.as_slice() == actor
+            && p.record.state == PRINCIPAL_ACTIVE
+            && p.record.state_generation == idem.principal_state_generation
+            && p.record.principal_id.as_slice() == actor
+            && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
+    if root {
+        Ok(())
+    } else {
+        tracing::info!(
+            "tenant installation create refused: the caller is not this tenant's active root"
+        );
+        Err(concealed())
+    }
+}
+
+async fn stage<T: GuardedTxn + Send, F>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    req: &InstallationCreate,
+    idem: &InstallationIdempotency,
+    staging: &(impl ReleaseStaging + ?Sized),
+    audit: F,
+) -> Result<InstallationCreated, MdError>
+where
+    F: FnOnce(&TenantInstallation) -> Result<(Vec<u8>, [u8; 16]), MdError> + Send,
+{
+    owner_check(txn, scope, idem).await?;
+    let key = AdminIdempotencyKey {
+        actor_id: *idem.actor.as_bytes(),
+        idem_key: idem_key_of(&idem.key_fingerprint),
+    };
+    // SEAM-20 INV-ERR-24: a key already used answers its first outcome, or refuses a changed request
+    if let Some(prior) = txn.get::<AdminIdempotencyRecord>(&key).await? {
+        let r = prior.record.0;
+        if r.binding_digest.as_slice() != idem.binding_digest {
+            return Err(NvStxError::builder(err::ERR_IDEMPOTENCY_KEY_REUSED).build());
+        }
+        let (Some(install), Ok(audit_event_id)) = (
+            <[u8; 16]>::try_from(r.resource_id.as_slice())
+                .ok()
+                .and_then(|b| InstallationId::from_bytes(b).ok()),
+            <[u8; 16]>::try_from(r.audit_event_id.as_slice()),
+        ) else {
+            return Err(malformed(
+                "idempotency record names no created installation",
+            ));
+        };
+        return Ok(InstallationCreated {
+            install,
+            generation: 1,
+            audit_seq: r.audit_commit_order,
+            audit_event_id,
+            replayed: true,
+        });
+    }
+    // Rule (SEAM-16 INV-EXT-18): only the release this node has staged; a digest is the only reference (nv-stx3's (e))
+    if !staging.staged_here(&req.release_digest) {
+        tracing::info!(
+            "tenant installation create refused: the release is not staged on this node"
+        );
+        return Err(NvStxError::builder(ext::EXT_PROVIDER_MISSING).build());
+    }
+    let install = TenantInstallation {
+        install_id: req.install.as_bytes().to_vec(),
+        generation: 1,
+        release_digest: req.release_digest.to_vec(),
+        // (nv-stx3's (d)) the slice-1 release is configless: the schema digest is all-zero
+        schema_digest: vec![0; 32],
+        allowed_hooks: req.allowed_hooks.clone(),
+        desired_state: DesiredState::Enabled as u32,
+        effective_state: EffectiveState::Pending as u32,
+        revocation_floor: 0,
+    };
+    // SEAM-03 INV-MD-38: inserted, never over another (the record's own checks run in the codec)
+    txn.put_if_revision(
+        &TenantInstallationKey {
+            install: req.install,
+        },
+        &install,
+        None,
+    )?;
+    // SEAM-18 INV-TEL-02: (nv-stx3's T2 ruling) the event commits with the installation or not at all; a reserve floor
+    // refuses the whole transaction
+    let (event, audit_event_id) = audit(&install)?;
+    let AdminAuditPosition { seq, .. } =
+        append_admin_audit(txn, scope, AdminAuditDraft::new(event)).await?;
+    let commit = scope
+        .self_marked_commit()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    // SEAM-20 INV-ERR-24: the outcome's idempotency record, same transaction, insert-if-absent, naming the installation
+    txn.put_if_revision(
+        &key,
+        &AdminIdempotencyRecord(IdempotencyRecord {
+            actor_id: idem.actor.as_bytes().to_vec(),
+            key_fingerprint: idem.key_fingerprint.to_vec(),
+            binding_digest: idem.binding_digest.to_vec(),
+            operation: idem.operation.clone(),
+            status: 201,
+            etag_revision: Some(1),
+            commit_id: commit.as_bytes().to_vec(),
+            audit_event_id: audit_event_id.to_vec(),
+            audit_partition: 0,
+            // the T2 stream has no outbox position: the event's seq is its position
+            audit_commit_order: seq,
+            committed_unix_ms: idem.committed_unix_ms,
+            resource_id: req.install.as_bytes().to_vec(),
+        }),
+        None,
+    )?;
+    Ok(InstallationCreated {
+        install: req.install,
+        generation: 1,
+        audit_seq: seq,
+        audit_event_id,
+        replayed: false,
+    })
+}
+
+// the tests run over bucket_admin_tests' in-memory store (`bucket_admin_tests.rs`, module `tenant_installation`)

@@ -17,7 +17,7 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     BucketBindingGrant, ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceProfileGrant,
-    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext, TenantInstallationGrant,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -309,6 +309,14 @@ pub enum ScopePurpose {
     /// reads of its own AuditEvent `0x20` rows and get and insert-if-absent of its own AuditBatch `0x22` rows; it never
     /// writes the AuditHead `0x21` ([`crate::scope_gate`]).
     AdminAuditSeal = 21,
+    /// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling of 14 November 2026) A tenant root's tenant installation
+    /// create ([`MetadataScope::for_installation_admin`], from a kernel-minted `TenantInstallationGrant`): an
+    /// Administrative scope of the grant's tenant that reaches only one TenantInstallation `0x07` row of that tenant
+    /// (get, insert-if-absent), its own actor's AdminIdempotency `0x0B` rows (get, insert-if-absent), exact locked gets of
+    /// the tenant's TenantRecord `0x01` and the actor's Principal `0x04` (read only), and the T2 administrative audit
+    /// append's rows (as [`ScopePurpose::AdminAudit`]); the deadline is checked at every call. Every other family,
+    /// tenant, actor or operation is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    InstallationAdmin = 22,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1019,6 +1027,65 @@ impl MetadataScope {
         s.profile_actor = Some(actor);
         s.binding_bucket = Some(bucket);
         s
+    }
+
+    /// (S2.7 task 3 slice 1; nv-stx5's SEAM-03 ruling of 14 November 2026) The `InstallationAdmin` scope of a
+    /// kernel-minted [`TenantInstallationGrant`] (consumed): Administrative, the grant's tenant, no namespace or
+    /// principal, `actor` (the dispatch's verified principal, SEAM-17 §3.2.1 field 4) as the only actor whose `0x0B` and
+    /// `0x04` rows it reaches, `commit` as its reconcile identity (self-marked), and the earlier of the grant's deadline
+    /// and `deadline`. The store admits under it only the rows [`ScopePurpose::InstallationAdmin`] lists
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_installation_admin(
+        grant: TenantInstallationGrant,
+        actor: PrincipalId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::installation_admin(
+            grant.tenant(),
+            commit,
+            grant.deadline().earliest(deadline),
+            actor,
+        )
+    }
+
+    /// (S2.7 task 3 slice 1) A test `InstallationAdmin` scope that no kernel minted, as
+    /// [`MetadataScope::for_installation_admin`] builds one. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_installation_admin(
+        tenant: TenantId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        Self::installation_admin(tenant, commit, deadline, actor)
+    }
+
+    fn installation_admin(
+        tenant: TenantId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Administrative,
+            tenant: Some(tenant),
+            namespace: None,
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::InstallationAdmin,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: Some(commit),
+            profile_actor: Some(actor),
+            binding_bucket: None,
+        }
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -2388,10 +2455,17 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 /// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
 /// November 2026): the one scope that reads its own tenant's TenantRecord `0x01` and its own actor's Principal `0x04`.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
-    scope.purpose == ScopePurpose::NamespaceProfileAdmin
-        && scope.domain == DomainClass::Namespace
-        && scope.tenant.as_ref() == Some(tenant)
-        && scope.namespace.is_some()
+    let shape = match scope.purpose {
+        ScopePurpose::NamespaceProfileAdmin => {
+            scope.domain == DomainClass::Namespace && scope.namespace.is_some()
+        }
+        // (S2.7 task 3 slice 1, nv-stx5's ruling) the tenant installation create's owner check reads the same two rows
+        ScopePurpose::InstallationAdmin => {
+            scope.domain == DomainClass::Administrative && scope.namespace.is_none()
+        }
+        _ => false,
+    };
+    shape && scope.tenant.as_ref() == Some(tenant)
 }
 
 /// TenantRecord `0x01` key: the tenant's administrative scope, family `0x01`, empty tuple, `01 20 01 ‖ tenant ‖ 01`.
@@ -2454,10 +2528,12 @@ impl RecordKey for TenantInstallationKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: the tenant comes from the verified scope only, and only the purposes that read or write an
         // installation build the key
-        let Some(tenant) = scope
-            .tenant
-            .filter(|_| scope.purpose == ScopePurpose::BindingAdmin)
-        else {
+        let Some(tenant) = scope.tenant.filter(|_| {
+            matches!(
+                scope.purpose,
+                ScopePurpose::BindingAdmin | ScopePurpose::InstallationAdmin
+            )
+        }) else {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         };
         let mut k = KeyBuf::administrative(
@@ -2489,6 +2565,77 @@ impl Record for crate::records::tenant_installation::TenantInstallation {
         let install = nv_stx_types::id::InstallationId::from_bytes(body_id16(&self.install_id)?)
             .map_err(|_| MdCodecError::ValueMalformed("install_id"))?;
         Ok(Some(TenantInstallationKey { install }))
+    }
+}
+
+/// (S2.7 task 3 slice 1) The administrative AdminIdempotency family tag (§3.4.6 row `0x0B`, tuple
+/// `actor_id ‖ idem_key`, tenant scope).
+pub const FAMILY_ADMIN_IDEMPOTENCY: u8 = 0x0B;
+
+/// (S2.7 task 3 slice 1; nv-stx5's SEAM-03 ruling of 14 November 2026) AdminIdempotency `0x0B` key:
+/// `01 20 01 ‖ tenant ‖ 0B ‖ actor_id ‖ idem_key`. The tenant is the verified `InstallationAdmin` scope's own; every
+/// other purpose is refused. `idem_key` is the lowercase hex of the SEAM-20 key fingerprint, as in the namespace
+/// domain's [`IdempotencyRecordKey`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminIdempotencyKey {
+    pub actor_id: [u8; 16],
+    pub idem_key: String,
+}
+
+impl RecordKey for AdminIdempotencyKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        // SEAM-03 INV-MD-02: the tenant comes from the verified scope only, and only the installation create builds it
+        let Some(tenant) = scope
+            .tenant
+            .filter(|_| scope.purpose == ScopePurpose::InstallationAdmin)
+        else {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        };
+        if !(16..=128).contains(&self.idem_key.len())
+            || !self
+                .idem_key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        {
+            return Err(
+                MdCodecError::KeyMalformed("admin idempotency idem_key is malformed").into(),
+            );
+        }
+        let mut k = KeyBuf::administrative(
+            crate::key::AdminScope::Tenant(*tenant.as_bytes()),
+            FAMILY_ADMIN_IDEMPOTENCY,
+        )?;
+        k.id(&self.actor_id)?.esc(self.idem_key.as_bytes());
+        Ok(k.finish()?)
+    }
+}
+
+/// (S2.7 task 3 slice 1) An administrative idempotency record: the namespace domain's
+/// [`crate::records::idempotency::IdempotencyRecord`] body, stored under an [`AdminIdempotencyKey`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdminIdempotencyRecord(pub crate::records::idempotency::IdempotencyRecord);
+
+impl Record for AdminIdempotencyRecord {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_ADMIN_IDEMPOTENCY;
+    const SCHEMA_ID: u16 = <crate::records::idempotency::IdempotencyRecord as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION;
+    type Key = AdminIdempotencyKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(&self.0)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::idempotency::IDEMPOTENCY_SCHEMA_VERSION,
+        )?;
+        Ok(Self(bodies::decode_body(body)?))
+    }
+    fn self_key(&self) -> Result<Option<AdminIdempotencyKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body's actor and fingerprint are its key's
+        let (actor_id, idem_key) = self.0.key_fields()?;
+        Ok(Some(AdminIdempotencyKey { actor_id, idem_key }))
     }
 }
 

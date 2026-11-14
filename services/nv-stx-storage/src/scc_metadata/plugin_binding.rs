@@ -17,8 +17,8 @@
 //! A commit or a replay answers 201 `{"binding_id","generation":"1"}` with ETag 1 and the T1 row's `AuditRef`.
 
 use nv_stx_errors::{ErrorCode, err};
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
 use nv_stx_metadata::records::plugin_binding::{HookMode, PluginBinding, Subscription};
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind};
 use nv_stx_types::id::{BindingId, BucketId, InstallationId};
 
 /// The operation CP-023 names through `metadata.dispatch` for the route.
@@ -170,7 +170,10 @@ pub(super) struct BindingEvent {
 
 impl BindingEvent {
     /// The unencoded event of `binding` as created (SEAM-18: LEAF details, IDs, the digest and the state code only).
-    pub(super) fn event(&self, binding: &PluginBinding) -> nv_stx_telemetry::audit::proto::AuditEvent {
+    pub(super) fn event(
+        &self,
+        binding: &PluginBinding,
+    ) -> nv_stx_telemetry::audit::proto::AuditEvent {
         use nv_stx_telemetry::audit::proto::{
             self, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
             audit_source::Source, mode_stamp::Mode,
@@ -276,7 +279,10 @@ pub(super) fn refuse(code: ErrorCode, id: &[u8; 16]) -> DispatchResponse {
 /// `AuditRef` of the first commit's row; `MD_AMBIGUOUS_COMMIT` carries `commit` to reconcile by; any other refusal is
 /// its registered problem document.
 pub(super) fn answer(
-    result: Result<nv_stx_cp_019_tikv_metadata::plugin_binding::BindingCreated, nv_stx_errors::NvStxError>,
+    result: Result<
+        nv_stx_cp_019_tikv_metadata::plugin_binding::BindingCreated,
+        nv_stx_errors::NvStxError,
+    >,
     scope: nv_stx_types::NamespaceScope,
     id: &[u8; 16],
     commit: nv_stx_types::id::CommitId,
@@ -329,7 +335,11 @@ pub(super) fn answer(
 }
 
 impl super::ProductHandler {
-    pub(super) fn create_binding(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
+    pub(super) fn create_binding(
+        &self,
+        id: &[u8; 16],
+        request: &DispatchRequest,
+    ) -> DispatchResponse {
         let input = match create_input(request) {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
@@ -341,15 +351,17 @@ impl super::ProductHandler {
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
         };
-        let deadline = match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
-            Ok(d) => d,
-            Err(code) => return refuse(code, id),
-        };
+        let deadline =
+            match super::deadline_of(request.deadline_unix_ms, nv_stx_kernel_clock::read()) {
+                Ok(d) => d,
+                Err(code) => return refuse(code, id),
+            };
         let live = match self.live(input.scope) {
             Ok(l) => l,
             Err(code) => return refuse(code, id),
         };
-        let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get()) else {
+        let Some(policy_generation) = live.namespace.as_ref().map(|n| n.policy_generation.get())
+        else {
             // an unknown namespace, another tenant's or not Active (the kernel would refuse the grant the same way)
             return refuse(err::ERR_CONCEALED_NOT_FOUND, id);
         };
@@ -371,19 +383,21 @@ impl super::ProductHandler {
             }
         };
         // BindingId (0x0043), CommitId, AuditEventId and OutboxEventId are the storage kernel's to mint (SEAM-02)
-        use nv_stx_kernel::ids::{Storage, mint};
+        use nv_stx_kernel::ids::Storage;
         use nv_stx_types::id::{AuditEventKind, BindingKind, CommitKind, OutboxEventKind};
         let mut entropy = crate::exec::entropy::OsEntropy::new();
         let ids = (
-            mint::<Storage, BindingKind>(&mut entropy),
-            mint::<Storage, CommitKind>(&mut entropy),
-            mint::<Storage, AuditEventKind>(&mut entropy),
-            mint::<Storage, OutboxEventKind>(&mut entropy),
-            mint::<Storage, OutboxEventKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, BindingKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, CommitKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, AuditEventKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, OutboxEventKind>(&mut entropy),
+            nv_stx_kernel::ids::mint::<Storage, OutboxEventKind>(&mut entropy),
         );
         let (Ok(binding), Ok(commit), Ok(audit_event), Ok(audit_outbox), Ok(changed_id)) = ids
         else {
-            tracing::error!("SCC binding create: no BindingId, CommitId, AuditEventId or OutboxEventId drawn");
+            tracing::error!(
+                "SCC binding create: no BindingId, CommitId, AuditEventId or OutboxEventId drawn"
+            );
             return refuse(err::ERR_INTERNAL, id);
         };
         let binding: BindingId = binding;
@@ -429,14 +443,16 @@ impl super::ProductHandler {
             policy_generation,
             audit: move |b: &PluginBinding| event.draft(b),
         };
-        let result = self.rt.block_on(nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding(
-            self.authority.authority(),
-            &md_scope,
-            &req,
-            &idem,
-            &staging,
-            events,
-        ));
+        let result = self
+            .rt
+            .block_on(nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding(
+                self.authority.authority(),
+                &md_scope,
+                &req,
+                &idem,
+                &staging,
+                events,
+            ));
         answer(result, input.scope, id, commit)
     }
 }

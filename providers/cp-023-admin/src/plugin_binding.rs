@@ -21,7 +21,9 @@
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
 
-use crate::security_profile::{Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown};
+use crate::security_profile::{
+    Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown,
+};
 
 /// The inner operation CP-019 serves for CP-023.
 pub const INNER_OPERATION: &str = "metadata.plugin_bindings.create";
@@ -56,14 +58,18 @@ fn answer(
 ) -> DispatchResponse {
     if r.status != 201 {
         if outcome_unknown(&r) {
-            tracing::warn!("cp-023: CP-019's binding commit outcome is unknown; answered as outcome unknown");
+            tracing::warn!(
+                "cp-023: CP-019's binding commit outcome is unknown; answered as outcome unknown"
+            );
             return unknown(id, key_fingerprint);
         }
         return r;
     }
     // SEAM-17 INV-MGT-12: the write's T1 audit row, in this namespace, committed with it; anything else is not a success
     if r.etag_revision.is_none() || dispatch::check_route_audit(&r, &target.0, &target.1).is_err() {
-        tracing::error!("cp-023: CP-019 answered 201 without the binding's ETag or this namespace's T1 audit reference");
+        tracing::error!(
+            "cp-023: CP-019 answered 201 without the binding's ETag or this namespace's T1 audit reference"
+        );
         return unknown(id, key_fingerprint);
     }
     r
@@ -135,7 +141,12 @@ fn code_of(r: &DispatchResponse) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use std::cell::RefCell;
 

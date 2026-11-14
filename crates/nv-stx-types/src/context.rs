@@ -1725,6 +1725,80 @@ impl core::fmt::Debug for BucketBindingGrant {
     }
 }
 
+/// (S2.7 task 3 slice 1; SEAM-03 owner nv-stx5's ruling and SEAM-02 owner nv-stx's ruling of 14 November 2026) A
+/// storage instance's authority to create one TenantInstallation `0x07` row of one tenant for a
+/// `metadata.tenant_plugin_installations.create` dispatch that CP-023 forwarded over the supervisor channel. A separate
+/// type from every other grant, so none opens another's scope. It is NOT a [`RequestContext`] and names no principal;
+/// the dispatch's verified principal is the scope's actor (`MetadataScope::for_installation_admin`), and CP-019 checks
+/// in the write transaction that it is the tenant's Active root. The tenant is the dispatch's chain, a claim the owner
+/// check proves or refuses (concealed). The fields are private and the one constructor takes the kernel's
+/// [`crate::MintToken`] behind `mint-context`; the kernel mints it only for an admitted storage instance
+/// (`nv_stx_kernel::authority::mint_tenant_installation_grant`, kernel feature `installation-admin-mint`).
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it. Its
+/// `Debug` prints the tenant only.
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::TenantInstallationGrant;
+/// let _ = TenantInstallationGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::TenantInstallationGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::TenantInstallationGrant>();
+/// fn t(g: &nv_stx_types::context::TenantInstallationGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct TenantInstallationGrant {
+    tenant: crate::id::TenantId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl TenantInstallationGrant {
+    /// The kernel's constructor; `tenant` is the dispatch's claim (CP-019's owner check proves it).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            minted_by,
+            deadline,
+        }
+    }
+    /// The grant's tenant.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The storage instance that minted it.
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for TenantInstallationGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TenantInstallationGrant")
+            .field("tenant", &self.tenant)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
 /// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
 /// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,
