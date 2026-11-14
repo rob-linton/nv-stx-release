@@ -41,7 +41,7 @@ use nv_stx_types::id::{NamespaceId, OutboxEventId, PrincipalId, TenantId};
 
 const T: [u8; 16] = [1; 16];
 /// The actor's Principal `0x04` state generation its session was verified at.
-const GEN: u64 = 3;
+pub(crate) const GEN: u64 = 3;
 
 fn tenant() -> TenantId {
     TenantId::from_bytes(T).unwrap()
@@ -49,10 +49,10 @@ fn tenant() -> TenantId {
 fn namespace(n: u8) -> NamespaceId {
     NamespaceId::from_bytes([n; 16]).unwrap()
 }
-fn actor() -> PrincipalId {
+pub(crate) fn actor() -> PrincipalId {
     PrincipalId::from_bytes([0x5A; 16]).unwrap()
 }
-fn scope_as(ns: Option<u8>, c: u8, who: PrincipalId) -> MetadataScope {
+pub(crate) fn scope_as(ns: Option<u8>, c: u8, who: PrincipalId) -> MetadataScope {
     MetadataScope::for_test_limits_admin(
         tenant(),
         ns.map(namespace),
@@ -132,7 +132,7 @@ fn plant_admin<R: Record>(mem: &Mem, key: Vec<u8>, record: &R) {
 }
 /// The tenant's TenantRecord `0x01` (root `root`, in `state`) and `who`'s Principal `0x04` homed in it (in
 /// `p_state` at `generation`).
-fn owner_rows(
+pub(crate) fn owner_rows(
     mem: &Mem,
     root: PrincipalId,
     state: u32,
@@ -163,7 +163,7 @@ fn owner_rows(
     plant_admin(mem, key.encode(&s).unwrap(), &p);
 }
 /// A store whose tenant root is the actor, Active at [`GEN`]: every write below passes the owner check.
-fn owned() -> Mem {
+pub(crate) fn owned() -> Mem {
     let mem = Mem::default();
     owner_rows(&mem, actor(), TENANT_ACTIVE, actor(), PRINCIPAL_ACTIVE, GEN);
     mem

@@ -244,3 +244,27 @@ fn ct_adm_scope_view_reports_configured_and_pending_never_applied() {
         }
     }
 }
+
+/// S4.19 slice (c), the SEAM-21 owner's ruling (B) of 14 November 2026, condition 1: the usage view lists the one
+/// counted dimension with string decimals, `coverage` always present, `"complete"` only when no bucket is uncounted.
+/// DENY: an uncounted bucket makes it `"partial"` (its sums a lower bound), never `"complete"`; ALLOW: none makes it
+/// `"complete"`. No other dimension is listed (none is counted, so none is shown as 0).
+#[test]
+fn s419c_usage_view_coverage_is_complete_only_with_no_uncounted_bucket() {
+    use nv_stx_admission::scope::{LimitsScope, usage_view};
+    let doc = |c, r, u| -> serde_json::Value {
+        serde_json::from_slice(&usage_view(LimitsScope::Namespace, c, r, u).unwrap()).unwrap()
+    };
+    let partial = doc(100, 5, 2);
+    assert_eq!(partial["scope"], "namespace");
+    let dims = partial["dimensions"].as_array().unwrap();
+    assert_eq!(dims.len(), 1);
+    assert_eq!(dims[0]["dimension"], "logical_total_bytes");
+    assert_eq!(dims[0]["usage"]["committed"], "100");
+    assert_eq!(dims[0]["usage"]["reserved"], "5");
+    assert_eq!(dims[0]["usage"]["coverage"], "partial");
+    assert_eq!(dims[0]["usage"]["uncounted_buckets"], "2");
+    let complete = doc(0, 0, 0);
+    assert_eq!(complete["dimensions"][0]["usage"]["coverage"], "complete");
+    assert_eq!(complete["dimensions"][0]["usage"]["uncounted_buckets"], "0");
+}

@@ -1027,13 +1027,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             "{body}"
         );
     }
-    // 5 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile and WP-D3-19 task 2's
-    // GET and PATCH of /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits. Each is in the network
+    // 6 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile, WP-D3-19 task 2's
+    // GET and PATCH of /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits, and S4.19 slice (c)'s
+    // GET /v1/namespaces/{namespace_id}/usage. Each is in the network
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
     // before authentication)
-    assert_eq!(dispatch.len(), 5, "the ProductDispatch rows: {dispatch:?}");
+    assert_eq!(dispatch.len(), 6, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

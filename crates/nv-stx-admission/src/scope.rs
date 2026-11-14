@@ -127,10 +127,68 @@ mod json {
             dimensions,
         })
     }
+
+    #[derive(Serialize)]
+    struct Usage<'a> {
+        committed: String,
+        reserved: String,
+        coverage: &'a str,
+        uncounted_buckets: String,
+    }
+
+    #[derive(Serialize)]
+    struct UsageEntry<'a> {
+        dimension: &'a str,
+        unit: &'a str,
+        usage: Usage<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct UsageDoc<'a> {
+        scope: &'a str,
+        dimensions: Vec<UsageEntry<'a>>,
+    }
+
+    /// The JSON view of a namespace's usage (SEAM-21 §3.20; the SEAM-21 owner's ruling (B) of 14 November 2026): the
+    /// one dimension this release counts, `logical_total_bytes`, with its `committed` and `reserved` sums, its
+    /// `coverage` (`"complete"` when `uncounted_buckets` is 0, else `"partial"`, the sums then a lower bound) and
+    /// `uncounted_buckets`. Decimals are strings (SEAM-17 numbers-as-strings). A dimension nothing counts is left out,
+    /// never shown as 0.
+    ///
+    /// # Errors
+    /// `serde_json`'s, which these types never raise.
+    pub fn usage_view(
+        scope: LimitsScope,
+        committed: u64,
+        reserved: u64,
+        uncounted_buckets: u64,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let code = DimensionCode::LOGICAL_TOTAL_BYTES;
+        let (dimension, unit) = code
+            .row()
+            .map_or(("logical_total_bytes", "bytes"), |r| (r.name, r.unit));
+        serde_json::to_vec(&UsageDoc {
+            scope: scope.name(),
+            dimensions: vec![UsageEntry {
+                dimension,
+                unit,
+                usage: Usage {
+                    committed: committed.to_string(),
+                    reserved: reserved.to_string(),
+                    coverage: if uncounted_buckets == 0 {
+                        "complete"
+                    } else {
+                        "partial"
+                    },
+                    uncounted_buckets: uncounted_buckets.to_string(),
+                },
+            }],
+        })
+    }
 }
 
 #[cfg(feature = "json")]
-pub use json::scope_view;
+pub use json::{scope_view, usage_view};
 
 /// A tenant's current ceilings, the parent of its namespaces: one per dimension of its configured document. A
 /// dimension the document does not name takes the registry default, which is never a `Max` (§3.5), so it is

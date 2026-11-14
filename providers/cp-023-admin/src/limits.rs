@@ -43,18 +43,25 @@ pub const OP_TENANT_UPDATE: &str = "tenants.limits.update";
 pub const OP_NAMESPACE_GET: &str = "namespaces.limits.get";
 /// `PATCH /v1/namespaces/{namespace_id}/limits`.
 pub const OP_NAMESPACE_UPDATE: &str = "namespaces.limits.update";
+/// `GET /v1/namespaces/{namespace_id}/usage` (S4.19 slice (c)).
+pub const OP_NAMESPACE_USAGE_GET: &str = "namespaces.usage.get";
 
 /// The inner operations CP-019 serves for these routes (storage's allowlist rows for CP-023).
 const INNER_TENANT_GET: &str = "metadata.tenant_limits.get";
 const INNER_NAMESPACE_GET: &str = "metadata.namespace_limits.get";
 const INNER_NAMESPACE_UPDATE: &str = "metadata.namespace_limits.update";
+const INNER_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
 
 /// Whether `operation` is one of this module's routes.
 #[must_use]
 pub fn serves(operation: &str) -> bool {
     matches!(
         operation,
-        OP_TENANT_GET | OP_TENANT_UPDATE | OP_NAMESPACE_GET | OP_NAMESPACE_UPDATE
+        OP_TENANT_GET
+            | OP_TENANT_UPDATE
+            | OP_NAMESPACE_GET
+            | OP_NAMESPACE_UPDATE
+            | OP_NAMESPACE_USAGE_GET
     )
 }
 
@@ -190,6 +197,26 @@ fn get(
     }
 }
 
+/// (S4.19 slice (c)) A namespace's usage: the home-tenant pre-check, then CP-019's view passed through (no ETag:
+/// usage is server-owned). Its `coverage` and lower-bound rule are CP-019's (`scope_usage`, SEAM-21 owner ruling (B)).
+fn usage(
+    request: &DispatchRequest,
+    id: &[u8; 16],
+    forward: &dyn MetadataForward,
+) -> DispatchResponse {
+    let Some((tenant, _)) = target_of(&request.target_chain, true) else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, id);
+    };
+    if let Err(code) = caller_in(request, &tenant) {
+        return refuse(code, id);
+    }
+    match forward.forward(&inner(request, INNER_NAMESPACE_USAGE_GET, None)) {
+        Forwarded::Answered(r) => r,
+        // a read wrote nothing whatever became of it: retry
+        Forwarded::NotSent | Forwarded::Unknown => refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id),
+    }
+}
+
 fn update(
     request: &DispatchRequest,
     id: &[u8; 16],
@@ -261,6 +288,7 @@ pub fn route(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispat
         OP_TENANT_GET => get(request, &id, false, forward),
         OP_NAMESPACE_GET => get(request, &id, true, forward),
         OP_NAMESPACE_UPDATE => update(request, &id, forward),
+        OP_NAMESPACE_USAGE_GET => usage(request, &id, forward),
         // SEAM-17 INV-MGT-12: (ruling R(2)) no 2xx without its T1 audit row, and no tenant stream writes one yet
         OP_TENANT_UPDATE => refuse(err::ERR_FEATURE_PLANNED, &id),
         _ => refuse(err::ERR_UNSUPPORTED, &id),

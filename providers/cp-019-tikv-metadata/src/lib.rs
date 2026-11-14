@@ -66,6 +66,8 @@ pub mod read_snapshot;
 pub mod record_value;
 /// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
 pub mod scope_limits;
+/// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
+pub mod scope_usage;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

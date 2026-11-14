@@ -62,7 +62,8 @@ fn update_request() -> DispatchRequest {
 
 /// DENY by default: cp-023 under host method 0x0101 reaches the three limits operations and nothing near them; a
 /// tenant's change is not served (ruling R(2)); the agent's own dispatch and another provider reach none. ALLOW: the
-/// three rows.
+/// three rows, and (S4.19 slice (c)) the namespace usage read; a tenant's usage read is not served (CP-023 answers it
+/// planned).
 #[test]
 fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
     let cp = Origin::Provider {
@@ -79,12 +80,14 @@ fn s419b_the_allowlist_names_the_three_limits_operations_for_cp023_only() {
         OP_TENANT_LIMITS_GET,
         OP_NAMESPACE_LIMITS_GET,
         OP_NAMESPACE_LIMITS_UPDATE,
+        OP_NAMESPACE_USAGE_GET,
     ] {
         assert!(allowed(&cp, op), "{op}");
         assert!(!allowed(&other, op), "{op}");
         assert!(!allowed(&Origin::Host, op), "{op}");
     }
     for op in [
+        "metadata.tenant_usage.get",
         "metadata.tenant_limits.update",
         "metadata.namespace_limits.update.x",
         "metadata.bucket_limits.update",

@@ -52,7 +52,9 @@
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
 //! Either target makes the owner check's two exact administrative point gets (XO ruling of 14 November 2026: the
 //! reads are owner-only too). A namespace target also reaches what the namespace profile update does: its own actor's
-//! `0x0B` rows and outbox partition 0 as `emit` writes it. No scan, delete, plain
+//! `0x0B` rows and outbox partition 0 as `emit` writes it, and (S4.19 slice (c)) reads its own BucketRecord `0x03`
+//! rows (point get and range read) and their UsageCounterShard `0x61` rows (point get) for `/usage`. No other scan, no
+//! delete, plain
 //! put, marker, other family or domain; the unchecked operations are refused; its commit is self-marked (the document
 //! records the CommitId).
 //!
@@ -157,12 +159,16 @@ pub fn family_admitted(
             ),
             // SEAM-03 INV-MD-02: (a namespace target, XO ruling R(1) of 14 November 2026) the mutation's own
             // idempotency record and its T1 outbox emit, as NamespaceProfileAdmin; `ScopeGate` narrows each to the
-            // scope's actor and partition 0
+            // scope's actor and partition 0. (S4.19 slice (c), SEAM-21 owner nv-stx8's ruling (B) of 14 November
+            // 2026) the namespace usage read: its own BucketRecord 0x03 rows by point get and range read and their
+            // UsageCounterShard 0x61 rows by point get, read only (no put or delete of either)
             DomainClass::Namespace => matches!(
                 (family, op),
                 (FAMILY_IDEMPOTENCY, Get | Put)
                     | (FAMILY_OUTBOX_EVENT, Put)
                     | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+                    | (FAMILY_BUCKET_RECORD, Get | Scan)
+                    | (FAMILY_USAGE_COUNTER_SHARD, Get)
             ),
             _ => false,
         };

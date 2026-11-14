@@ -326,9 +326,11 @@ fn the_providers_route_table_serves_the_limits_operations() {
         OP_TENANT_UPDATE,
         OP_NAMESPACE_GET,
         OP_NAMESPACE_UPDATE,
+        OP_NAMESPACE_USAGE_GET,
     ] {
         assert!(serves(op), "{op}");
     }
+    assert!(!serves("tenants.usage.get"));
     assert!(!serves("namespaces.security_profile.update"));
     let fwd = Fwd::answering(Forwarded::Answered(ok(1, t1(TENANT, NS))));
     let body = prost::Message::encode_to_vec(&request(OP_NAMESPACE_UPDATE, true, Some(1)));
@@ -336,4 +338,40 @@ fn the_providers_route_table_serves_the_limits_operations() {
     let r = dispatch::decode_response(&out).unwrap();
     assert_eq!((r.status, r.etag_revision), (200, Some(2)));
     assert_eq!(fwd.sent(), 1);
+}
+
+/// S4.19 slice (c). ALLOW: the namespace's own tenant's principal reads its usage; the inner request is CP-019's
+/// usage read with the caller's fields and no If-Match, and CP-019's 200 passes through unchanged (no ETag). DENY
+/// (tenancy, nothing forwarded): a principal of another tenant and a system principal. A forward never sent is
+/// `ERR_DEPENDENCY_UNAVAILABLE`.
+#[test]
+fn s419c_the_usage_read_reaches_cp019_for_the_namespaces_own_tenant_only() {
+    let body = br#"{"scope":"namespace","dimensions":[]}"#.to_vec();
+    let answer = DispatchResponse {
+        status: 200,
+        body: body.clone(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let fwd = Fwd::answering(Forwarded::Answered(answer));
+    let r = route(&request(OP_NAMESPACE_USAGE_GET, true, None), &fwd);
+    assert_eq!((r.status, r.etag_revision), (200, None));
+    assert_eq!(r.body, body);
+    let seen = fwd.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].operation, "metadata.namespace_usage.get");
+    assert_eq!(seen[0].if_match, None);
+    assert_eq!(seen[0].principal_state_generation, PSG);
+    assert_eq!(seen[0].target_chain.len(), 2);
+    drop(seen);
+    for home in [&[0x62; 16][..], &[]] {
+        let fwd = Fwd::answering(Forwarded::NotSent);
+        let mut req = request(OP_NAMESPACE_USAGE_GET, true, None);
+        req.principal = Some(principal(home));
+        assert_eq!(detail_code(&route(&req, &fwd)), "AUZ_DENIED", "{home:?}");
+        assert_eq!(fwd.sent(), 0);
+    }
+    let fwd = Fwd::answering(Forwarded::NotSent);
+    let r = route(&request(OP_NAMESPACE_USAGE_GET, true, None), &fwd);
+    assert_eq!(detail_code(&r), "ERR_DEPENDENCY_UNAVAILABLE");
 }

@@ -352,4 +352,4 @@ where
 
 #[cfg(test)]
 #[path = "scope_limits_tests.rs"]
-mod tests;
+pub(crate) mod tests;

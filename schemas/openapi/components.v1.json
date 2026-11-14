@@ -2142,6 +2142,39 @@
           "apply_state": { "type": "string", "enum": ["pending", "applied"] },
           "etag": { "type": "string" }
         }
+      },
+      "UsageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". Decimals are strings",
+        "required": ["scope", "dimensions"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["namespace"] },
+          "dimensions": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "unit", "usage"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "usage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["committed", "reserved", "coverage", "uncounted_buckets"],
+                  "properties": {
+                    "committed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "reserved": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "coverage": { "type": "string", "enum": ["complete", "partial"] },
+                    "uncounted_buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "responses": {

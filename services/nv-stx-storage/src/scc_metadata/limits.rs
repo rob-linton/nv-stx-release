@@ -19,11 +19,12 @@
 
 use nv_stx_admission::DimensionRegistry;
 use nv_stx_admission::bucket::LimitsPatch;
-use nv_stx_admission::scope::{LimitsScope, scope_view};
+use nv_stx_admission::scope::{LimitsScope, scope_view, usage_view};
 use nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency;
 use nv_stx_cp_019_tikv_metadata::scope_limits::{
     NamespaceLimitsWritten, PutScopeLimitsRequest, put_namespace_limits, read_scope_limits,
 };
+use nv_stx_cp_019_tikv_metadata::scope_usage::read_namespace_usage;
 use nv_stx_errors::{ErrorCode, err};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse};
 use prost::Message as _;
@@ -39,6 +40,8 @@ pub(crate) const OP_TENANT_LIMITS_GET: &str = "metadata.tenant_limits.get";
 pub(crate) const OP_NAMESPACE_LIMITS_GET: &str = "metadata.namespace_limits.get";
 /// A namespace's limits change.
 pub(crate) const OP_NAMESPACE_LIMITS_UPDATE: &str = "metadata.namespace_limits.update";
+/// (S4.19 slice (c)) A namespace's usage read.
+pub(crate) const OP_NAMESPACE_USAGE_GET: &str = "metadata.namespace_usage.get";
 
 /// The route's registry operation (SEAM-17), recorded in the idempotency record and the audit details.
 const LIMITS_OPERATION: &str = "namespaces.limits.update";
@@ -237,6 +240,66 @@ impl ProductHandler {
                 status: 200,
                 body,
                 etag_revision: Some(limits.generation),
+                audit_ref: Vec::new(),
+            },
+            Err(_) => problem(err::ERR_INTERNAL, id),
+        }
+    }
+
+    /// `metadata.namespace_usage.get` (S4.19 slice (c); module docs): the namespace's `/usage` view, read by CP-019 in
+    /// one transaction under the namespace's `LimitsAdmin` scope, owner-only as the limits reads. No ETag: usage is
+    /// server-owned and never a write precondition.
+    pub(super) fn usage_get(&self, id: &[u8; 16], request: &DispatchRequest) -> DispatchResponse {
+        let Some(scope) = chain_scope(&request.target_chain) else {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        };
+        // fields 4 and 14, as the limits reads (CP-019's owner check)
+        let Some(actor) = request
+            .principal
+            .as_ref()
+            .and_then(|p| p.to_domain())
+            .map(|p| p.principal)
+        else {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        };
+        if request.principal_state_generation == 0 {
+            return problem(err::ERR_MALFORMED_MESSAGE, id);
+        }
+        let (grant, _) = match self.limits_grant(
+            scope.tenant,
+            Some(scope.namespace),
+            request.deadline_unix_ms,
+        ) {
+            Ok(g) => g,
+            Err(code) => return problem(code, id),
+        };
+        let commit = match mint_commit() {
+            Ok(c) => c,
+            Err(code) => return problem(code, id),
+        };
+        let md_scope =
+            nv_stx_metadata::authority::MetadataScope::for_limits_admin(grant, commit, actor);
+        let usage = match self.rt.block_on(read_namespace_usage(
+            self.authority.authority(),
+            &md_scope,
+            request.principal_state_generation,
+        )) {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "SCC usage read refused by CP-019");
+                return problem(e.code(), id);
+            }
+        };
+        match usage_view(
+            LimitsScope::Namespace,
+            usage.committed,
+            usage.reserved,
+            usage.uncounted_buckets,
+        ) {
+            Ok(body) => DispatchResponse {
+                status: 200,
+                body,
+                etag_revision: None,
                 audit_ref: Vec::new(),
             },
             Err(_) => problem(err::ERR_INTERNAL, id),

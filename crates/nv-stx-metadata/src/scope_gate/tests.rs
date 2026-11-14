@@ -640,7 +640,9 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
 /// target's reads and compare-and-sets the tenant's. DENY: a plain put, a put of the parent (tenant) document under a
 /// namespace target, another namespace's or tenant's document (the key codec refuses to build it, and a forged key
 /// under another tenant's header is refused), another actor's `0x0B` record, an overwrite of the own one, a delete,
-/// scan, marker or unchecked op; a tenant target reaches no `0x0B` row.
+/// scan, marker or unchecked op; a tenant target reaches no `0x0B` row. (S4.19 slice (c)) ALLOW: BucketRecord `0x03`
+/// by get and range read and UsageCounterShard `0x61` by get, for `/usage`; DENY: a put or delete of either, a range
+/// read of `0x61`.
 #[test]
 fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
     use crate::authority::{IdempotencyRecordKey, LimitsConfigKey};
@@ -658,9 +660,15 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
                     DomainClass::Administrative => {
                         matches!((family, op), (0x09, Get | Put) | (0x01 | 0x04, Get))
                     }
+                    // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
+                    // 0x61 by get; DENY: any put or delete of either, a range read of 0x61
                     DomainClass::Namespace => matches!(
                         (family, op),
-                        (0x0B, Get | Put) | (0x70, Put) | (0x71, Get | Put)
+                        (0x0B, Get | Put)
+                            | (0x70, Put)
+                            | (0x71, Get | Put)
+                            | (0x03, Get | Scan)
+                            | (0x61, Get)
                     ),
                     _ => false,
                 };
@@ -673,7 +681,7 @@ fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
             }
         }
     }
-    assert_eq!(admitted, 9);
+    assert_eq!(admitted, 12);
     let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
 
     let commit = CommitId::from_bytes([0xC2; 16]).unwrap();

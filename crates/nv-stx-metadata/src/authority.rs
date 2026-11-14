@@ -1867,6 +1867,18 @@ impl ReadSetKey for BucketRecordKey {
     }
 }
 
+// SEAM-03 INV-MD-07: (S4.19 slice (c)) a namespace's own BucketRecord rows are range-read for `/usage`, under the
+// transaction's scope only
+impl ScanKey for BucketRecordKey {
+    const FAMILY: u8 = FAMILY_BUCKET_RECORD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        Ok(Self {
+            bucket: BucketId::from_bytes(r.id()?)
+                .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?,
+        })
+    }
+}
+
 /// PolicyDocument `0x06` key of a bucket's policy (§3.4.4; R15): `scope_kind` `0x02`, `scope_id` = `bucket_id`,
 /// `doc_kind` `0x01` (SEAM-14 `bucket-policy.v1`). The only PolicyDocument key v1 builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
