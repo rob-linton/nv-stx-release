@@ -2135,7 +2135,65 @@ impl ReadSetKey for BackupKeyDependencyKey {
     }
 }
 
-read_set_key!(BackupCoverageKey, BackupKeyDependencyKey);
+/// BackupRecord kind `0x01` BackupPolicy (SEAM-24 §3.3, §3.5.1; S4.18 B4).
+pub const BACKUP_KIND_POLICY: u8 = 0x01;
+
+/// BackupPolicy key (SEAM-24 §3.3): `(kind 0x01, id = policy_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupPolicyKey {
+    pub policy: nv_stx_types::id::BackupPolicyId,
+}
+
+impl ReadSetKey for BackupPolicyKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_POLICY).id(self.policy.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey);
+
+impl Record for crate::records::backup_policy::BackupPolicy {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::backup_policy::BACKUP_POLICY_SCHEMA_VERSION;
+    type Key = BackupPolicyKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::backup_policy::BACKUP_POLICY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BackupPolicyKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the policy it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::backup_policy::BackupPolicy {
+    fn own_key(&self) -> Result<BackupPolicyKey, MdError> {
+        let id: [u8; 16] = self
+            .policy_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("policy_id is not 16 bytes"))?;
+        Ok(BackupPolicyKey {
+            policy: nv_stx_types::id::BackupPolicyId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("policy_id is not a BackupPolicyId"))?,
+        })
+    }
+}
 
 impl Record for backup::BackupCoverage {
     const DOMAIN: DomainClass = DomainClass::Namespace;
