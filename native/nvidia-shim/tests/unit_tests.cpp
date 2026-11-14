@@ -66,7 +66,7 @@ void test_query_api() {
   std::memset(&t, 0, sizeof t);
   CHECK(nvstx_shim_query_api(2, 0, &t, sizeof t) == NVSTX_E_ABI_MISMATCH);   // other major
   CHECK(nvstx_shim_query_api(0, 0, &t, sizeof t) == NVSTX_E_ABI_MISMATCH);
-  CHECK(nvstx_shim_query_api(1, 1, &t, sizeof t) == NVSTX_E_ABI_MISMATCH);   // minor newer than the shim
+  CHECK(nvstx_shim_query_api(1, NVSTX_SHIM_ABI_MINOR + 1, &t, sizeof t) == NVSTX_E_ABI_MISMATCH);  // newer minor
   CHECK(nvstx_shim_query_api(1, 0, nullptr, sizeof t) == NVSTX_E_INVALID_ARGUMENT);
   CHECK(nvstx_shim_query_api(1, 0, &t, 7) == NVSTX_E_INVALID_ARGUMENT);
   CHECK(t.struct_size == 0 && t.build_info == nullptr);                       // rejections wrote nothing
@@ -79,6 +79,10 @@ void test_query_api() {
   int present = 0;
   for (int i = 0; i < 27; ++i) present += members[i] != nullptr ? 1 : 0;
   CHECK(present == 27);
+  // ABI 1.1 (S0.9 task 3): a caller that needs minor 1 is served by this shim (paired with the newer-minor refusal).
+  nvstx_api_v1_t t11;
+  std::memset(&t11, 0, sizeof t11);
+  CHECK(NVSTX_SHIM_ABI_MINOR == 1u && nvstx_shim_query_api(1, 1, &t11, sizeof t11) == NVSTX_OK);
 
   // Truncation: an older caller with room for 3 members gets exactly 8 + 3 pointers; bytes beyond are untouched.
   unsigned char buf[sizeof(nvstx_api_v1_t)];

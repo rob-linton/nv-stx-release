@@ -42,6 +42,25 @@ if(NVSTX_DOCA_BACKEND)
   endif()
 endif()
 
+# S0.9 task 3: the cuObject server engine (CUOBJ_SERVER, kind 7) over libcuobjserver.so.2 (vendor-pins.toml
+# cuobject_server 2.0.0.109). Part of the real (DOCA) library only, and on by default there when the pinned cuobj
+# headers are in the sysroot (make-sysroot.sh puts them in usr/include); the null build and x86 developer builds never
+# include or link it (their CUOBJ_SERVER is the null backend's SIMULATED engine).
+set(nvstx_cuobj_default OFF)
+if(NVSTX_DOCA_BACKEND AND EXISTS "${NVSTX_VENDOR_SYSROOT}/usr/include/cuobjserver.h")
+  set(nvstx_cuobj_default ON)
+endif()
+option(NVSTX_CUOBJ_BACKEND "Build the cuObject server engine into the DOCA library (needs the pinned cuobj headers)"
+       ${nvstx_cuobj_default})
+if(NVSTX_CUOBJ_BACKEND)
+  if(NOT NVSTX_DOCA_BACKEND)
+    message(FATAL_ERROR "nvstx: NVSTX_CUOBJ_BACKEND is part of the real library: it needs -DNVSTX_DOCA_BACKEND=ON")
+  endif()
+  if(NOT EXISTS "${NVSTX_VENDOR_SYSROOT}/usr/include/cuobjserver.h")
+    message(FATAL_ERROR "nvstx: NVSTX_CUOBJ_BACKEND needs the pinned cuobj headers in NVSTX_VENDOR_SYSROOT/usr/include")
+  endif()
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -129,10 +148,14 @@ endif()
 
 if(NVSTX_DOCA_BACKEND)
   set(backend_source src/backend_doca.cpp)
+  if(NVSTX_CUOBJ_BACKEND)
+    list(APPEND backend_source src/backend_cuobj.cpp)  # S0.9 task 3
+  endif()
 else()
   set(backend_source src/backend_null.cpp)
 endif()
 set(shim_common_sources src/api_v1.cpp src/guard.cpp src/objects.cpp src/engine.cpp
+                        src/cuobj.cpp                                               # S0.9 task 3 pure cuObject rules
                         src/doca_caps.cpp                                           # task 2a pure mapping (every build)
                         src/doca_ec_plan.cpp                                        # task 2b-ii pure EC task plan
                         src/debug_snapshot.cpp src/fault.cpp
@@ -176,6 +199,13 @@ if(NVSTX_DOCA_BACKEND)
   target_link_libraries(nvstx_nvidia_shim PRIVATE ${doca_libs})
   target_link_options(nvstx_nvidia_shim PRIVATE "-Wl,-rpath-link,${doca_lib}"
                       "-Wl,-rpath-link,${sr}/usr/lib/aarch64-linux-gnu" "-Wl,-rpath-link,${sr}/lib/aarch64-linux-gnu")
+  if(NVSTX_CUOBJ_BACKEND)
+    # S0.9 task 3: the cuobj headers (digest-checked above) for backend_cuobj.cpp only, as system headers so their
+    # warnings never meet -Werror; libcuobjserver.so.2 by soname from the pinned sysroot (vendor-pins.toml libs).
+    target_compile_definitions(nvstx_nvidia_shim PRIVATE NVSTX_HAVE_CUOBJ=1)
+    set_source_files_properties(src/backend_cuobj.cpp PROPERTIES COMPILE_OPTIONS "-isystem;${sr}/usr/include")
+    target_link_libraries(nvstx_nvidia_shim PRIVATE "${sr}/usr/lib/aarch64-linux-gnu/libcuobjserver.so.2")
+  endif()
 endif()
 
 # Task 2a (plan D6): the capability probe (C11, public header only), built with every backend.
@@ -226,12 +256,31 @@ if(BUILD_TESTING AND NOT NVSTX_VENDOR_SYSROOT STREQUAL "")
   add_test(NAME doca_engine_tests COMMAND nvstx_doca_engine_tests)
 endif()
 
+# S0.9 task 3: the cuObject server glue (src/backend_cuobj.cpp) against a test-only fake cuObjServer that defines the
+# pinned cuobjserver.h class (tests/fake_cuobj/). Like the fake DOCA it needs only the pinned headers, so it builds
+# on any host given a sysroot that has them, in every variant; the fake is compiled into this test executable alone,
+# never into libnvstx_nvidia_shim.so. It proves the glue's control flow, not the vendor library's behaviour.
+if(BUILD_TESTING AND NOT NVSTX_VENDOR_SYSROOT STREQUAL "" AND EXISTS "${NVSTX_VENDOR_SYSROOT}/usr/include/cuobjserver.h")
+  add_executable(nvstx_cuobj_backend_tests tests/cuobj_backend_tests.cpp tests/fake_cuobj/fake_cuobj.cpp
+                 src/backend_cuobj.cpp src/cuobj.cpp)
+  target_include_directories(nvstx_cuobj_backend_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/fake_cuobj)
+  target_include_directories(nvstx_cuobj_backend_tests SYSTEM PRIVATE "${NVSTX_VENDOR_SYSROOT}/usr/include")
+  target_compile_options(nvstx_cuobj_backend_tests PRIVATE ${nvstx_warn} -O1 -g ${nvstx_san_cflags})
+  target_link_options(nvstx_cuobj_backend_tests PRIVATE ${nvstx_san_ldflags})
+  add_test(NAME cuobj_backend_tests COMMAND nvstx_cuobj_backend_tests)
+endif()
+
 # The null-backend suites (unit, backend, codec, dlopen, ...) assume the null device; a DOCA build runs only the
 # artifact check below and the card probe (plan 2a-run).
 if(BUILD_TESTING AND NVSTX_DOCA_BACKEND)
+  set(nvstx_artifact_kind doca)
+  if(NVSTX_CUOBJ_BACKEND)
+    set(nvstx_artifact_kind doca-cuobj)  # S0.9 task 3: the DOCA sonames plus libcuobjserver.so.2
+  endif()
   add_test(NAME artifact_check
            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_artifact.sh $<TARGET_FILE:nvstx_nvidia_shim>
-                   ${NVSTX_MAX_GLIBC} "${NVSTX_SANITIZER}" doca)
+                   ${NVSTX_MAX_GLIBC} "${NVSTX_SANITIZER}" ${nvstx_artifact_kind})
 endif()
 
 if(BUILD_TESTING AND NVSTX_NULL_BACKEND)

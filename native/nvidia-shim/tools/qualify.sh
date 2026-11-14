@@ -131,6 +131,10 @@ build_variant() {  # build_variant NAME SANITIZER [extra cmake args...]
   # existence is asserted, so a CMake change that drops the target cannot make the variant pass vacuously.
   expect_ok test -x "$b/nvstx_doca_engine_tests"
   run "$b/nvstx_doca_engine_tests"
+  # S0.9 task 3: the cuObject server glue against the test-only fake cuObjServer (every variant has the sysroot and
+  # its pinned cuobj headers); existence asserted for the same reason as above.
+  expect_ok test -x "$b/nvstx_cuobj_backend_tests"
+  run "$b/nvstx_cuobj_backend_tests"
 }
 
 # Every variant gets the vendor sysroot: the header-digest check (oracle 2, CMake) and the fake-DOCA engine tests
@@ -215,6 +219,9 @@ section "falsification F11: both backends ON is refused at configure"
 expect_fail cmake -S "$SHIM" -B "$WORK/build-f11" -DNVSTX_DOCA_BACKEND=ON
 section "falsification F12: NVSTX_DOCA_BACKEND=ON without a sysroot is refused at configure"
 expect_fail cmake -S "$SHIM" -B "$WORK/build-f12" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON
+# S0.9 task 3: the cuObject server engine is part of the real library only (paired positive: "build doca" below).
+section "falsification F13: NVSTX_CUOBJ_BACKEND=ON in a null build is refused at configure"
+expect_fail cmake -S "$SHIM" -B "$WORK/build-f13" -DNVSTX_CUOBJ_BACKEND=ON -DNVSTX_VENDOR_SYSROOT="$SR"
 
 # Task 2a (plan V3, V4): the DOCA discovery backend, built against the pinned sysroot (paired positive of F11/F12).
 # Built and checked here, never run here: its probe runs only on the card (plan 2a-run).
@@ -229,7 +236,13 @@ if [ "$on_builder" = 1 ]; then
   DLIB="$DB/libnvstx_nvidia_shim.so.1"
   run sh -c "readelf -dW '$DLIB' | grep -E 'NEEDED|SONAME|RUNPATH|RPATH'"
   run sh -c "objdump -T '$DLIB' | grep -oE 'GLIBC_[0-9.]+|GLIBCXX_[0-9.]+|CXXABI_[0-9.]+' | sort -uV"
-  expect_ok bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" "$max_glibc" "" doca
+  # S0.9 task 3: the DOCA library carries the cuObject server engine (on by default with the pinned cuobj headers):
+  # libcuobjserver.so.2 is NEEDED and the cuObjServer members it calls are undefined imports. Paired: the plain
+  # "doca" rule (no libcuobjserver allowed) now fails on it.
+  expect_ok sh -c "grep -qx 'NVSTX_CUOBJ_BACKEND:BOOL=ON' '$DB/CMakeCache.txt'"
+  expect_ok bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" "$max_glibc" "" doca-cuobj
+  expect_fail bash "$SHIM/tests/check_artifact.sh" "$DB/libnvstx_nvidia_shim.so" "$max_glibc" "" doca
+  expect_ok sh -c "n=\$(nm -DC --undefined-only '$DLIB' | grep -c 'cuObjServer::'); echo \"cuObjServer imports=\$n\"; [ \"\$n\" -ge 8 ]"
   # Task 2b-ii (plan E7): the fake DOCA never reaches the shipped library. Every doca_ symbol of the DOCA library is
   # an undefined import (resolved from the pinned DOCA sonames); the paired positive is the test executable, which
   # defines them (the fake). nm -D on the library, nm on the executable.
@@ -316,6 +329,11 @@ mutant doca-ring-below-num-tasks-unchecked src/backend_doca.cpp 's/de->ring.assi
 # Falsifies the test's scoped LeakSanitizer exemption: a leak outside the quarantine cases is still reported.
 mutant doca-region-release-leaks src/backend_doca.cpp 's/^    delete dr;$/    \/* leaked *\//' asan-ubsan nvstx_doca_engine_tests
 mutant refs-released-at-submit-doca src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_refs(*t);/' "" nvstx_doca_engine_tests
+# S0.9 task 3: the cuObject rules, killed by the null-backend tests (INV-FFI-32, rule 8) and the fake-cuObject glue
+# tests (an error completion is never QUIESCED while fence_proof is unqualified).
+mutant cuobj-token-not-exclusive src/engine.cpp 's/if (!t->cuobj_token.empty() \&\& eng->cuobj_tokens.count(t->cuobj_token) != 0)/if (false)/' "" nvstx_backend_tests
+mutant cuobj-window-unchecked src/cuobj.cpp 's/if (offset > d.size || len > static_cast<uint64_t>(d.size) - offset) return false;/(void)len;/' "" nvstx_backend_tests
+mutant cuobj-error-completion-quiesced src/backend_cuobj.cpp '/d.vendor_code = static_cast<int64_t>(ev\[i\].status);/{n;s/d.quiesced = false;/d.quiesced = true;/}' "" nvstx_cuobj_backend_tests
 
 section "fuzz (part B3a, plan E10): libFuzzer targets under ASan+UBSan"
 FUZZ_S=${NVSTX_FUZZ_SECONDS:-60}
@@ -348,6 +366,8 @@ if [ -f "$REPO/Cargo.toml" ] && command -v cargo >/dev/null; then
   # Each needs '1 passed' (or its full count), else it failed or ran nothing (NO DATA).
   expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_api -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_api.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_api.log'"
   expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB_FI='$WORK/build-fi/libnvstx_nvidia_shim.so.1.0.0' NVSTX_FAULT_PLAN='complete=withhold_quiesced' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_quarantine -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_q.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_q.log'"
+  # S0.9 task 3: the cuObject server engine through the safe API (CT-FFI-21/35 off-card halves, SIMULATED).
+  expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_cuobj -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_cuobj.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_cuobj.log'"
   # WP-M0-09 task 2: the doca-kat positive control (CP-012 EC and CP-010 LZ4 known answers on the null backend).
   expect_ok bash -c "set -o pipefail; cd '$REPO' && NVSTX_SHIM_LIB='$WORK/build-plain/libnvstx_nvidia_shim.so.1.0.0' CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test live_doca_kat -j '$JOBS' -- --ignored 2>&1 | tee '$WORK/live_kat.log' | grep -E '^test |test result' && grep -q 'test result: ok. 1 passed' '$WORK/live_kat.log'"
   expect_ok bash -c "set -o pipefail; cd '$REPO' && CARGO_INCREMENTAL=0 flock /tmp/nostromo-cargo.lock cargo test -p nv-stx-nvidia --test loom_lifecycle --release -j '$JOBS' 2>&1 | tee '$WORK/loom.log' | grep -E '^test |test result' && grep -q 'test result: ok. 6 passed' '$WORK/loom.log'"
