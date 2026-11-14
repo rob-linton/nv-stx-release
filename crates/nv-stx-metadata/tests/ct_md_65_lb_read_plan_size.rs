@@ -21,19 +21,40 @@ use core::num::NonZeroU64;
 use nv_stx_metadata::lb_adapter::wire::ETAG_MAX;
 use nv_stx_metadata::lb_adapter::wire::{decode_lb_read_plan, encode_lb_read_plan};
 use nv_stx_metadata::lb_adapter::{
-    CANDIDATES_MAX, CONTENT_TYPE_MAX, CandidateHolder, LAYOUT_TAG_MAX, LayoutTag, LbReadPlan,
-    PageSummary, READ_PLAN_TOKEN_MAX, ReadPlanToken, TagEntry, USER_METADATA_MAX,
-    UserMetadataEntry,
+    CANDIDATES_MAX, CONTENT_TYPE_MAX, CandidateHolder, LAYOUT_TAG_MAX, LINEAGE_SOURCES_MAX,
+    LayoutTag, LbReadPlan, LineageSource, PageSummary, READ_PLAN_TOKEN_MAX, ReadPlanToken,
+    TagEntry, USER_METADATA_MAX, UserMetadataEntry,
 };
 use nv_stx_types::generation::InstanceGeneration;
-use nv_stx_types::id::{InstanceId, InternalGenerationId};
+use nv_stx_types::id::{BucketId, InstanceId, InternalGenerationId};
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::{InstanceRef, PublicVersionId, VersionKind, VersionSeq, VersionToken};
 
-/// The META-1 response carriage bound: 32,768 since S4.6 (pilot), which adds field 16's tag set (up to 15,460 wire
-/// bytes) to the 13,872 bytes the 16,384 bound of SEAM-08 §3.20 (doc L1745) was sized for; the §3.20 row is owed in
-/// the daily docs PR.
-const META_1_RESPONSE_BOUND: usize = 32_768;
+/// The META-1 response carriage bound: 126 KiB since S3.5 slice 3b-i, whose field 18 (64 lineage sources, each a
+/// 1,024-byte key, a 63-byte bucket name and a version ID: up to 73,152 wire bytes) takes the largest valid plan past
+/// the 32,768 S4.6 set (field 16's tag set, up to 15,460 wire bytes, over the 13,872 bytes the 16,384 bound of SEAM-08
+/// §3.20, doc L1745, was sized for). `nv_stx_rpc::meta::MAX_LB_READ_PLAN` inside the 128 KiB ResolveRead response frame
+/// (`nv_stx_rpc::exec::RESOLVE_READ_BODY_MAX`), as a `PolicyStateAnswer` is carried; the §3.20 rows are owed in the
+/// daily docs PR.
+const META_1_RESPONSE_BOUND: usize = 126 * 1_024;
+
+/// S3.5 slice 3b-i: 64 sources (the lineage row's bound), each at every field's maximum: a 1,024-byte key (distinct,
+/// as the row's are), a 63-byte bucket name and a Versioned public version ID (27 characters, longer than `null`).
+fn worst_sources() -> Vec<LineageSource> {
+    let generation = InternalGenerationId::from_bytes([0xFF; 16]).unwrap();
+    (0..LINEAGE_SOURCES_MAX)
+        .map(|i| {
+            let mut key = format!("{i:02}").into_bytes();
+            key.resize(1_024, b'k');
+            LineageSource {
+                bucket: BucketId::from_bytes([0xFE; 16]).unwrap(),
+                bucket_name: vec![b'b'; 63],
+                key,
+                version_id: Some(PublicVersionId::Versioned(VersionToken::of(generation))),
+            }
+        })
+        .collect()
+}
 
 /// S4.6: ten tags, each key 128 and each value 256 four-byte characters (S3 bounds Unicode characters, not bytes),
 /// keys strictly ascending.
@@ -92,11 +113,18 @@ fn worst_case(entries: usize) -> LbReadPlan {
         tags: worst_tags(),
         // S3.5 slice 3a: a derived version carries its lineage link (field 17)
         lineage_ref: Some(nv_stx_types::id::DerivedArtifactId::from_bytes([0xFF; 16]).unwrap()),
+        // S3.5 slice 3b-i: and its 64 sources (field 18)
+        lineage_sources: worst_sources(),
     }
 }
 
 #[test]
 fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
+    // the bound CP-019 refuses past (SEAM-03 owner's condition 3) is the cited carriage bound
+    assert_eq!(
+        nv_stx_metadata::lb_adapter::LB_READ_PLAN_ENCODED_MAX,
+        META_1_RESPONSE_BOUND
+    );
     // 2,048 one-byte names fill the R3 total exactly
     let p = worst_case(USER_METADATA_MAX);
     let bytes = encode_lb_read_plan(&p, 1).unwrap();
@@ -123,8 +151,31 @@ fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
     //   user_metadata 2,048 x (1+1+(1+1+1)) = 10,240
     //   tags (S4.6, field 16: a 2-byte tag) 10 x (2+2+(key 1+2+512, value 1+2+1,024)) = 10 x 1,546 = 15,460
     //   lineage_ref (S3.5 slice 3a, field 17: a 2-byte tag) 2+1+16 = 19
-    // = 29,351. A drift here means a field, a tag width or a bound moved; recount before changing the number.
-    assert_eq!(bytes.len(), 29_351);
+    //   lineage_sources (S3.5 slice 3b-i, field 18: a 2-byte tag) 64 x (2+2+(bucket_id 1+1+16, key 1+2+1,024,
+    //   version_id 1+1+27, bucket_name 1+1+63 = 1,139)) = 64 x 1,143 = 73,152
+    // = 102,503. A drift here means a field, a tag width or a bound moved; recount before changing the number.
+    assert_eq!(bytes.len(), 102_503);
+}
+
+/// S3.5 slice 3b-i: the lineage sources alone, at their bound, on an otherwise ordinary-sized plan, fit; one source more
+/// is refused by the writer (so the worst case above is the largest plan, not one the rule forgot).
+#[test]
+fn ct_md_65_lb_read_plan_lineage_sources_are_bounded() {
+    let mut p = worst_case(0);
+    assert_eq!(p.lineage_sources.len(), 64);
+    assert!(encode_lb_read_plan(&p, 1).unwrap().len() <= META_1_RESPONSE_BOUND);
+    p.lineage_sources.push(LineageSource {
+        key: b"one-more".to_vec(),
+        ..p.lineage_sources[0].clone()
+    });
+    assert!(encode_lb_read_plan(&p, 1).is_err(), "a 65th source");
+    // a source key above 1,024 bytes is refused too, never truncated
+    let mut p = worst_case(0);
+    p.lineage_sources[0].key.push(b'k');
+    assert!(
+        encode_lb_read_plan(&p, 1).is_err(),
+        "a 1,025-byte source key"
+    );
 }
 
 #[test]
