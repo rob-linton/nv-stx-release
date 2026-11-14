@@ -236,7 +236,7 @@ pub enum ScopePurpose {
     ClusterBootstrap  = 14, // (P9 9b-1) the first-tenant bootstrap's system-scope step: the ClusterBootstrap 0x2B latch only; no tenant or namespace
     IdentityAdmin     = 15, // (S4.7, WP-D3-07 task 2) namespace SID-realm administration: IdentityMapping 0x07 and the NsPolicy guard bump (MetadataScope::for_identity_admin)
     FolderSecurityAdmin = 16, // (S4.7, WP-D3-07) folder security: 0x40 and 0x41, the nearest explicit ancestor's 0x40 or BucketPolicy guard bump, NsPolicy bump (MetadataScope::for_folder_security_admin)
-    NamespaceProfileAdmin = 17, // (KMS slice 2e (ii-a1)) one forwarded NamespaceSecurityProfile update under a NamespaceProfileGrant: own 0xC0 rows, insert-if-absent only (MetadataScope::for_namespace_profile)
+    NamespaceProfileAdmin = 17, // (KMS slice 2e (ii-a1)) one forwarded NamespaceSecurityProfile update under a NamespaceProfileGrant: own 0xC0 rows (get, scan, insert-if-absent only), the actor's own Idempotency 0x0B (get, put), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get/put on partition 0, and the owner check's exact-key gets of its own TenantRecord 0x01 and actor Principal 0x04 (MetadataScope::for_namespace_profile; scope_gate.rs)
     ClusterSessionRead = 18, // (S1.18 step 3) one internal.auz.session_resolve lookup under a ClusterSessionReadGrant: exact-key gets of 0x29, 0x28 and 0x04 only (MetadataScope::for_cluster_session_read)
     // Reserved, not on main (15 November 2026): each number is held for the named work and is never reused; it becomes
     // a variant when its code merges. Held by open branches: LimitsAdmin = 19 (S4.19b /limits), AdminAudit = 20 and
