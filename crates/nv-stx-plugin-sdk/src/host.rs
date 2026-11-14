@@ -305,6 +305,11 @@ pub(crate) fn emit_counter(name: &str, delta: u64) -> Result<(), HostError> {
     rt::emit_metric(name, delta, rt::METRIC_KIND_COUNTER).map_err(HostError::from_rt)
 }
 
+/// One signed POST to a configured webhook destination (the contexts' `webhook`; S4.23 slice 2 piece A).
+pub(crate) fn webhook(destination: &str, delivery_id: &str, body: &[u8]) -> Result<u16, HostError> {
+    rt::webhook(destination, delivery_id, body).map_err(HostError::from_rt)
+}
+
 /// The running invocation's correlation as a key (the contexts' `correlation_key`).
 pub(crate) fn correlation_key(c: Option<[u8; rt::CORRELATION_LEN]>) -> Option<BindingKey> {
     c.map(|b| BindingKey(b.to_vec()))
