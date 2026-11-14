@@ -12,7 +12,9 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks};
+use nv_stx_encoded_store::store::{
+    EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks, WriteIo,
+};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
@@ -51,6 +53,8 @@ struct Written {
     write_calls: usize,
     gathered_calls: usize,
     parts: Vec<Vec<(usize, usize)>>,
+    /// S6.29 q121: the write hint of every stored batch, in order.
+    ios: Vec<WriteIo>,
 }
 
 impl Written {
@@ -81,6 +85,7 @@ impl EncodedStore for MemStore {
             return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
         }
         w.batches.push(batch.records.len());
+        w.ios.push(batch.io);
         let mut out = Vec::new();
         for r in batch.records {
             let n = w.payloads.len() as u64;
@@ -156,6 +161,7 @@ impl EncodedStore for MemStore {
                 media: batch.media,
                 records: &records,
                 stream: batch.stream,
+                io: batch.io,
             },
         )
         .await
@@ -211,6 +217,7 @@ const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
     inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+    direct_min_object_bytes: 0,
 };
 
 /// The FIPS 180-2 known answers.
@@ -555,6 +562,62 @@ fn preserve_a_put_without_gather_budget_writes_record_by_record() {
     let w = st.0.lock().unwrap();
     assert_eq!(w.batches, vec![1; 10]);
     assert_eq!(w.payloads.concat(), b);
+}
+
+/// S6.29 q121, the PUT size gate: every data batch a session writes carries the one hint its declared length selects
+/// ([`EngineLimits::write_io_for`]): `Pool` with the gate off, `Buffered` below the gate, `Direct` at it. This holds
+/// with gather budget (batches of four, four and two, through `write_records_gathered`) and without it (record by
+/// record), and [`PutSession::set_write_io`] replaces it for every later batch. The bytes and the batching are the
+/// ungated PUT's: the hint never changes what is written.
+#[test]
+fn s629_every_data_batch_of_a_put_carries_its_declared_lengths_hint() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let b = body(9 * 4096 + 7);
+    let n = b.len() as u64;
+    for (budget, batches) in [(&BUDGET, vec![4, 4, 2]), (&EMPTY, vec![1; 10])] {
+        for (gate, want) in [
+            (0, WriteIo::Pool),
+            (n + 1, WriteIo::Buffered),
+            (n, WriteIo::Direct),
+        ] {
+            let limits = EngineLimits {
+                direct_min_object_bytes: gate,
+                ..LIMITS
+            };
+            let st = MemStore::default();
+            let ctx = context();
+            let mut s =
+                PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &limits, lease(), budget)
+                    .unwrap();
+            assert_eq!(s.write_io(), want, "gate {gate}");
+            let mut ids = Counter(0);
+            for w in b.chunks(5000) {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+            assert_eq!(s.finish().unwrap().receipts().len(), 10);
+            let w = st.0.lock().unwrap();
+            assert_eq!(w.batches, batches, "gate {gate}: the ungated batching");
+            assert_eq!(w.payloads.concat(), b, "gate {gate}");
+            assert!(
+                w.ios.iter().all(|io| *io == want),
+                "gate {gate}: every batch {want:?}: {:?}",
+                w.ios
+            );
+        }
+    }
+    // the caller's override (a part's own length) applies to every later batch
+    let st = MemStore::default();
+    let ctx = context();
+    let mut s =
+        PutSession::begin_with(&ctx, &st, scope(2), &put_req(n), &LIMITS, lease(), &EMPTY).unwrap();
+    s.set_write_io(WriteIo::Direct);
+    let mut ids = Counter(0);
+    for w in b.chunks(5000) {
+        block_on(s.write(w, &mut ids)).unwrap();
+    }
+    assert_eq!(s.finish().unwrap().receipts().len(), 10);
+    assert_eq!(st.0.lock().unwrap().ios, vec![WriteIo::Direct; 10]);
 }
 
 /// DENY (SEAM-05 INV-IO-01; SEAM-04 INV-PF-11): a failed batch, here failing on the second record it holds, fails
@@ -1261,6 +1324,7 @@ async fn preserve_complete_then_get_round_trip() {
         record_size: MIB,
         max_inline_records: 16,
         inline_max: 0,
+        direct_min_object_bytes: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
@@ -3280,4 +3344,219 @@ fn stripe_refuses_a_plan_that_is_not_the_requests_own() {
         assert!(!s.striped(), "{name}");
     }
     assert!(drives.log().jobs.is_empty());
+}
+
+// WP-M0-20 4c slice 2b: sealed PUT sessions (`PutSession::begin_sealed`). The sealer here is a test double (XOR and
+// fixed key TLVs): what is proven is the session's contract with any sealer (every record sealed before it is written,
+// under the suite and TLVs the sealer set; a failed or no-op seal writes nothing), not the cipher, which storage's
+// CP-011 tests prove against a real KMS.
+
+const SEAL_KEY_CONTEXT: [u8; 40] = [0x4B; 40];
+
+#[derive(Default)]
+struct XorSealer {
+    calls: Arc<Mutex<usize>>,
+    /// Fails the seal of this record (1-based).
+    fail_at: Option<usize>,
+    /// Answers `Ok` without sealing anything.
+    noop: bool,
+}
+
+impl RecordSealer for XorSealer {
+    fn seal(&mut self, header: &mut RecordHeaderV1, buf: &mut [u8]) -> Result<(), NvStxError> {
+        let mut n = self.calls.lock().unwrap();
+        *n += 1;
+        if self.fail_at == Some(*n) {
+            return Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE));
+        }
+        if self.noop {
+            return Ok(());
+        }
+        buf.iter_mut().for_each(|b| *b ^= 0x5A);
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: SEAL_KEY_CONTEXT.to_vec(),
+        });
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            value: vec![0x33; 32],
+        });
+        header.tlvs.push(Tlv {
+            typ: nv_stx_format::record::TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+fn encrypted_ctx() -> Arc<RequestContext> {
+    let mut b = bucket_ctx();
+    b.encryption.mode = EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(tag(0x0202)).unwrap(),
+    };
+    context_with(b, TrustClass::TrustedInfrastructure)
+}
+
+/// PRESERVE: a sealed PUT writes every record sealed (its stored bytes are the sealer's, never the body's), under the
+/// suite the sealer applied, with the PROFILE_CONTEXT first and the three key TLVs after it; the digest is the
+/// plaintext body's (the Python `hashlib` literal), and windows fed shared are cut and sealed the same way, from the
+/// session's own buffers (no gathered write).
+#[test]
+fn preserve_sealed_put_writes_every_record_sealed_with_its_key_tlvs() {
+    let b = body(3 * 4096 + 7);
+    for shared in [false, true] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let sealer = XorSealer::default();
+        let calls = sealer.calls.clone();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap();
+        assert!(s.sealed());
+        let mut ids = Counter(0);
+        for w in b.chunks(5000) {
+            if shared {
+                block_on(s.write_shared(bytes::Bytes::from(w.to_vec()), &mut ids)).unwrap();
+            } else {
+                block_on(s.write(w, &mut ids)).unwrap();
+            }
+        }
+        let r = s.finish().unwrap();
+        assert_eq!(hex(r.sha256()), SHA256_BODY_12295, "shared={shared}");
+        assert_eq!(*calls.lock().unwrap(), 4, "shared={shared}");
+        let w = st.0.lock().unwrap();
+        assert_eq!(w.gathered_calls, 0, "shared={shared}");
+        let stored: Vec<u8> = w.payloads.concat();
+        assert_eq!(stored.len(), b.len());
+        assert_ne!(
+            stored, b,
+            "shared={shared}: the body was written as it came"
+        );
+        let opened: Vec<u8> = stored.iter().map(|x| x ^ 0x5A).collect();
+        assert_eq!(opened, b, "shared={shared}");
+        assert_eq!(r.receipts().len(), 4);
+        for (rc, tlvs) in r.receipts().iter().zip(&w.tlvs) {
+            assert_eq!(rc.representation.encryption, tag(0x0202));
+            assert_eq!(rc.representation.compression, RAW.compression);
+            let types: Vec<u16> = tlvs.iter().map(|t| t.typ).collect();
+            assert_eq!(
+                types,
+                [
+                    TLV_PROFILE_CONTEXT,
+                    nv_stx_format::record::TLV_KEY_CONTEXT,
+                    nv_stx_format::record::TLV_AEAD_PARAMS,
+                    nv_stx_format::record::TLV_WRAPPED_DEK
+                ],
+                "shared={shared}"
+            );
+            assert_eq!(tlvs[1].value, SEAL_KEY_CONTEXT);
+        }
+    }
+}
+
+/// DENY: a failed seal fails the PUT with nothing of its batch written, and the session accepts nothing after it; a
+/// sealer that answers `Ok` without sealing (no suite, no key TLVs) is refused before its buffer is written.
+#[test]
+fn deny_a_failed_or_noop_seal_writes_nothing() {
+    let b = body(2 * 4096);
+    for (name, sealer, code) in [
+        (
+            "failed",
+            XorSealer {
+                fail_at: Some(2),
+                ..XorSealer::default()
+            },
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        ),
+        (
+            "noop",
+            XorSealer {
+                noop: true,
+                ..XorSealer::default()
+            },
+            err::ERR_INTERNAL,
+        ),
+    ] {
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap();
+        let mut ids = Counter(0);
+        let e = block_on(s.write(&b, &mut ids)).unwrap_err();
+        assert_eq!(e.code(), code, "{name}");
+        {
+            let w = st.0.lock().unwrap();
+            assert!(w.payloads.is_empty(), "{name}: a record was written");
+            assert_eq!(w.write_calls, 0, "{name}");
+        }
+        let e = block_on(s.write(b"x", &mut ids)).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert!(s.finish().is_err(), "{name}");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+    }
+}
+
+/// DENY: a sealed session needs an encrypted bucket that selects nothing else: a raw bucket, an encrypted bucket that
+/// also compresses or deduplicates, and a confidential profile are refused with nothing written and no seal.
+#[test]
+fn deny_begin_sealed_outside_an_encrypted_only_bucket() {
+    let suite = || EncryptionSummary::Encrypted {
+        suite: PayloadSuite::new(tag(0x0202)).unwrap(),
+    };
+    let mut cases: Vec<(&str, BucketContext, TrustClass)> = Vec::new();
+    cases.push(("raw", bucket_ctx(), TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    b.compression = Selection::Selected(CodecSelection::new(provider(), tag(0x0102)).unwrap());
+    cases.push((
+        "encrypted+compression",
+        b,
+        TrustClass::TrustedInfrastructure,
+    ));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    b.deduplication = Selection::Selected(DedupSelection::new(provider(), tag(0x0302)).unwrap());
+    cases.push(("encrypted+dedup", b, TrustClass::TrustedInfrastructure));
+    let mut b = bucket_ctx();
+    b.encryption.mode = suite();
+    cases.push(("confidential", b, TrustClass::ConfidentialNamespace));
+    for (name, b, trust) in cases {
+        let ctx = context_with(b, trust);
+        let st = MemStore::default();
+        let sealer = XorSealer::default();
+        let calls = sealer.calls.clone();
+        let e = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(10),
+            &LIMITS,
+            lease(),
+            Box::new(sealer),
+        )
+        .unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+        assert_eq!(*calls.lock().unwrap(), 0, "{name}");
+    }
 }

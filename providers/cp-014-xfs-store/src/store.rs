@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use nv_stx_encoded_store::receipt::{DurabilityReceipt, RECEIPT_VERSION};
 use nv_stx_encoded_store::store::{
     EncodedRecord, EncodedStore, GatherBatch, PfError, ReadRequest, Representation, ScannedRecord,
-    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch,
+    ScannedSegment, SegmentRef, StoreOps, StoreScope, StoredRange, WriteBatch, WriteIo,
 };
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::desc::{AllocationState, FlushProfile, MediaClass, Qualification};
@@ -590,6 +590,7 @@ impl XfsStore {
                 media: batch.media,
                 records: &metas,
                 stream: batch.stream,
+                io: batch.io,
             },
             Some(&parts),
         )
@@ -605,6 +606,15 @@ impl XfsStore {
         if gathered.is_some_and(|g| g.len() != batch.records.len()) {
             return Err(mismatch());
         }
+        // S6.29 q121 (XO): a hinted batch is one PUT's records (one staging lease), so its hint is that PUT's and never
+        // another's; internal writers send `Pool`
+        debug_assert!(
+            batch.io == WriteIo::Pool
+                || batch.records.iter().all(
+                    |r| batch.records.first().map(|f| f.staging_lease) == Some(r.staging_lease)
+                ),
+            "a hinted write batch holds one PUT's records"
+        );
         let payload_len = |i: usize| match gathered {
             Some(g) => g
                 .get(i)
@@ -728,6 +738,9 @@ impl XfsStore {
             let (lane, sync, end) = loop {
                 let lane = self.lane_for(key, make)?;
                 let mut l = lane.lock().map_err(|_| poisoned_lock())?;
+                // S6.29 q121: this batch's hint, set under the lane's lock for this one write (the lane takes it), so
+                // a batch's records are never written under another batch's hint (SEAM-04 owner's condition 2)
+                l.set_write_io(batch.io);
                 match writes.write(&mut l, self.reg.as_ref(), &mut lane_out) {
                     Ok(end) => {
                         let sync = l.sync();
@@ -1059,16 +1072,24 @@ fn header_for(
     r: &nv_stx_encoded_store::store::RecordWrite<'_>,
 ) -> Result<RecordHeaderV1, PfError> {
     let rep: Representation = r.representation;
+    // SEAM-04 INV-PF-25: the required bits follow the applied codes, so a flag and its code never disagree; a raw record
+    // carries neither bit (INV-PF-05), exactly as before
+    let mut required_features = 0;
+    if rep.encryption.code != repr::ENCRYPTION_NONE {
+        required_features |= nv_stx_format::record::REQ_ENCRYPTED;
+    }
+    if rep.compression.code != repr::COMPRESSION_NONE {
+        required_features |= nv_stx_format::record::REQ_COMPRESSED;
+    }
     // SEAM-04 INV-PF-25: q79 C10, a chained body's record carries REQ_CHAINED, derived from its own TLVs (the
     // codec refuses any disagreement), so a reader that does not know it refuses the record rather than misread it
     #[cfg(feature = "object-meta")]
-    let required_features = if nv_stx_format::object_meta::chained_tlvs(r.tlvs) {
-        nv_stx_format::record::REQ_CHAINED
-    } else {
-        0
-    };
+    let chained = nv_stx_format::object_meta::chained_tlvs(r.tlvs);
     #[cfg(not(feature = "object-meta"))]
-    let required_features = 0;
+    let chained = false;
+    if chained {
+        required_features |= nv_stx_format::record::REQ_CHAINED;
+    }
     Ok(RecordHeaderV1 {
         required_features,
         optional_features: 0,

@@ -32,6 +32,7 @@ pub mod preset;
 pub mod provider_desired;
 pub mod provider_run;
 pub mod readiness;
+pub mod role_activation;
 pub mod staged_artifact;
 pub(crate) mod strict_json;
 pub mod supervision;
