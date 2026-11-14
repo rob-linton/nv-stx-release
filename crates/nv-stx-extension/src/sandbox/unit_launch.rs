@@ -322,6 +322,42 @@ impl UnitWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
+    /// given (the invocation may then heartbeat and checkpoint). `Ok` is the worker's `Ack`; an `Err` never changes the
+    /// PUT the event describes (SEAM-16 INV-EXT-24). The correlation is fresh per delivery, as the local worker's is.
+    ///
+    /// # Errors
+    /// The session's own: a typed author error, a timeout, a crash or a broken session.
+    pub fn notify(
+        &mut self,
+        hook: HookId,
+        input: proto::CommittedInput,
+        deadline: Duration,
+        lease: Option<&dyn crate::broker::job::JobLease>,
+    ) -> Result<(), ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let mut correlation = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut correlation).map_err(|_| ExtError::DependencyUnavailable)?;
+        // all zero names no ReconcileRef (the session refuses it); a source that returns it is not working
+        if correlation.iter().all(|b| *b == 0) {
+            return Err(ExtError::DependencyUnavailable);
+        }
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            correlation: correlation.to_vec(),
+        };
+        match lease {
+            Some(lease) => self
+                .session
+                .notify_job(hook, context, input, deadline, lease),
+            None => self.session.notify(hook, context, input, deadline),
+        }
+    }
+
     /// Ends the unit now (R-04: kill, then stop). Idempotent.
     pub fn end(&mut self) {
         if !self.ended {
@@ -375,8 +411,17 @@ pub fn start_in_unit(
     exe: &Path,
     pinned: [u8; 32],
     accept_deadline: Duration,
+    config: &BindingConfigOffer,
 ) -> Result<UnitWorker, UnitStartError> {
-    start_checked(control, target, exe, pinned, accept_deadline, &|_, uid| uid)
+    start_checked(
+        control,
+        target,
+        exe,
+        pinned,
+        accept_deadline,
+        config,
+        &|_, uid| uid,
+    )
 }
 
 /// [`start_in_unit`] with the uid the peer check sees for `(pid, uid)`: the identity in production. A test cannot
@@ -387,8 +432,13 @@ pub(crate) fn start_checked(
     exe: &Path,
     pinned: [u8; 32],
     accept_deadline: Duration,
+    config: &BindingConfigOffer,
     seen_uid: &dyn Fn(i32, u32) -> u32,
 ) -> Result<UnitWorker, UnitStartError> {
+    // S4.23 slice 1b: settings the session would refuse start nothing, not even the unit (fail closed)
+    config
+        .check()
+        .map_err(|r| UnitStartError::Hello(StartFailure::Config(r)))?;
     let mut file = File::open(exe).map_err(|e| UnitStartError::Executable(e.kind()))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
@@ -493,9 +543,8 @@ pub(crate) fn start_checked(
         pinned_digest: pinned,
         launched_digest: digest,
         spawn_nonce: nonce,
-        // WP-D2-02 slice 4: no binding settings reach this launcher yet, so the worker gets `{}` (a configless
-        // binding's settings), as every launcher but local_dev's `launch_configured` does
-        config: BindingConfigOffer::default(),
+        // S4.23 slice 1b: the binding's settings, as the caller read them from its PluginBinding record
+        config: config.clone(),
     };
     // the exec is in place, so HELLO comes from the pid that connected, as the slot uid
     let peer = ExpectedPeer {
