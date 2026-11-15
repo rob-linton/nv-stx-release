@@ -204,6 +204,9 @@ pub(crate) struct Double {
     /// (S4.7) The first `ReadPolicyState` (0-based, failed ones counted) that sees `folders` and `folders_ever`: a
     /// bucket's first folder created between two requests.
     pub(crate) folders_from: usize,
+    /// (S4.7 folder ACL slice B) From the given `ReadPolicyState` (0-based, as `folders_from`) on, these rows answer instead
+    /// of `folders`: a folder's descriptor changed between two requests (say a multipart Create and its Complete).
+    pub(crate) refolder: Option<(usize, Vec<FolderRow>)>,
     /// (S4.7) IdentityMapping subject rows: (namespace, principal, SID, its SID row's state), valid 1,000 ms onward.
     pub(crate) mappings: Vec<MappingRow>,
     /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
@@ -634,6 +637,7 @@ impl Double {
             folders: Vec::new(),
             folders_ever: Vec::new(),
             folders_from: 0,
+            refolder: None,
             mappings: Vec::new(),
             folder_requests: Mutex::new(Vec::new()),
             object_owners: Vec::new(),
@@ -1220,10 +1224,15 @@ impl Double {
         if !gate {
             return;
         }
+        // (S4.7 folder ACL slice B) a folder's ACL changed between two requests: from that read on, the later rows
+        let folders = match &self.refolder {
+            Some((from, later)) if index >= *from => later,
+            _ => &self.folders,
+        };
         let rows: Vec<Option<&FolderRow>> = prefixes
             .iter()
             .map(|p| {
-                self.folders.iter().find(|r| {
+                folders.iter().find(|r| {
                     r.namespace.as_slice() == namespace && r.bucket == name && r.prefix == *p
                 })
             })

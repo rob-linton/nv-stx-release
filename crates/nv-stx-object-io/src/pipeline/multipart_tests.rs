@@ -652,6 +652,7 @@ fn complete_event(
     block_on(complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -1057,6 +1058,7 @@ fn complete_bound(
     block_on(complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
             ctx,
             bucket: bucket_ctx().bucket,
             key: &k,
@@ -2011,6 +2013,7 @@ fn gated_req<'a>(
     gated: Option<&'a CompleteCandidate>,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        expected_head: None,
         versioning: None,
         retention_time: None,
         ctx,
@@ -2366,6 +2369,7 @@ fn complete_req<'a>(
     commit: u8,
 ) -> CompleteRequest<'a> {
     CompleteRequest {
+        expected_head: None,
         versioning: None,
         ctx,
         bucket: bucket_ctx().bucket,
@@ -3222,4 +3226,74 @@ fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
     ))
     .unwrap();
     assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
+}
+
+/// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget.expected_head`; SEAM-05 G3 `HeadIs` in Complete's C7, on the head
+/// read for update):
+/// - DENY: a Complete pinned to a version the head does not select (there is no head) is `IO_SELECTION_MOVED` in the
+///   transaction: nothing is committed and the upload stays `Initiated` (open for the client's retried Complete);
+/// - DENY: a Complete pinned to "no version" while a head now exists (another writer created the key) is refused the
+///   same way;
+/// - ALLOW: a Complete pinned to "no version" with still no head publishes in one commit and completes the upload;
+/// - never 412, and not a conflict retried by the loop (one attempt: no commit was tried).
+#[test]
+fn s47_folder_put_complete_is_held_to_its_pin() {
+    use crate::pipeline::engine::ExpectedHead;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    req.expected_head = Some(ExpectedHead::Version(
+        InternalGenerationId::from_bytes([0x77; 16]).unwrap(),
+    ));
+    let e = block_on(complete_upload(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_ne!(e.code(), io::IO_PRECONDITION_FAILED, "never 412");
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(md.0.lock().unwrap().commits, commits, "no commit tried");
+    assert_eq!(
+        state(&md, &ctx),
+        UploadState::Initiated,
+        "the upload stays open"
+    );
+    // another writer's PUT created the key: a "no version" pin no longer holds
+    block_on(crate::pipeline::publication::publish(
+        &md,
+        // records of its own (0x4F mod 16), apart from the staged parts' (1 and 2)
+        &Case::new(0x4F, 0x5F, &[5]).req(&ctx),
+    ))
+    .unwrap();
+    let before = rows(&md);
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let e = block_on(complete_upload(&md, &req)).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // ALLOW on a store where the key still has no head
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC6, None, None);
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let out = block_on(complete_upload(&md, &req)).unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
 }

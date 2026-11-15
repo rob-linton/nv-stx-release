@@ -537,7 +537,7 @@ fn precondition_failed() -> NvStxError {
 
 /// (S4.7 folder ACL slice B) `IO_SELECTION_MOVED` for guard G3's `HeadIs` arm: never retried, never a conflict and
 /// never 412 (SEAM-05 §6 row 31, INV-IO-52).
-fn selection_moved() -> NvStxError {
+pub(crate) fn selection_moved() -> NvStxError {
     // SEAM-18 INV-TEL-10: the code only; never the key, the pinned generation or the one found
     tracing::info!(
         code = ?io::IO_SELECTION_MOVED,
@@ -1778,7 +1778,7 @@ fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
 /// (S4.7 folder ACL slice B) Guard G3's `HeadIs(Selection)` arm on the head read for update: whether the head still
 /// selects what the decision saw, exactly as SEAM-03's `ReadPolicyState` selected it for the current version (the
 /// head's `current`, an object or a delete marker; empty or no head: nothing).
-fn head_is(pin: &ExpectedHead, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn head_is(pin: &ExpectedHead, head: Option<&Versioned<ObjectHead>>) -> bool {
     let current = head.map_or(&[][..], |h| h.record.current.as_slice());
     match pin {
         ExpectedHead::NoVersion => current.is_empty(),

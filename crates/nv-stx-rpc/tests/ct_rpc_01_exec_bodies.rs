@@ -310,9 +310,10 @@ fn ct_rpc_02_exec_bodies_truncated() {
     // 111 before 0.14's revision 2 added dispatch-guards-count-1025; 112 before S1.14 task 3's eight principal cases;
     // 120 before S4.7's thirteen identity-mapping cases; 133 before S4.6 Object Lock slice 2's five bucket-target
     // cases (BucketTarget.object_lock_enabled, tag 8); 138 before S4.7 WP-D3-07's twelve folder-security cases; 150
-    // before S4.7 folder ACL slice B's six PUT-pin cases (PutTarget.expected_head, tags 9/10)
+    // before S4.7 folder ACL slice B's six PUT-pin cases (PutTarget.expected_head, tags 9/10); 156 before its seven
+    // Complete cases (CompleteTarget.expected_head, tags 7/8)
     assert_eq!(
-        n, 156,
+        n, 163,
         "every golden case but the two unknown-variant ones and the MAC input"
     );
 }
@@ -416,6 +417,8 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CompleteTarget", "generation", 4),
     ("exec", "CompleteTarget", "parts", 5),
     ("exec", "CompleteTarget", "continued", 6),
+    ("exec", "CompleteTarget", "expected_generation", 7),
+    ("exec", "CompleteTarget", "expected_none", 8),
     ("exec", "CompleteParts", "parts", 1),
     ("exec", "CompleteParts", "last", 2),
     ("exec", "CompletedPart", "part_number", 1),

@@ -5580,8 +5580,11 @@ impl<S: ExecSource> SessionExec<S> {
         a: &Admitted,
         t: &px::CompleteTarget,
         list: &[px::CompletedPart],
-        generation: InternalGenerationId,
-        upload_id: UploadId,
+        (generation, upload_id, expected_head): (
+            InternalGenerationId,
+            UploadId,
+            Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+        ),
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
@@ -5632,11 +5635,16 @@ impl<S: ExecSource> SessionExec<S> {
         // is data-path because main's product crash replay reads carriers on every build)
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
+        // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
+        // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
-        if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
-            && self.host.pre_publish.is_none()
-        {
+        if super::complete_sync::may_try_one_sync(
+            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
+            self.host.pre_publish.is_some(),
+            expected_head.is_some(),
+        ) {
             let tmpl = CompleteRequest {
+                expected_head: None,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -5695,6 +5703,8 @@ impl<S: ExecSource> SessionExec<S> {
             None => None,
         };
         let req = CompleteRequest {
+            // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
+            expected_head,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6107,6 +6117,7 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
+            expected_head: None,
             committed_at_ns,
             ..tmpl
         };
@@ -6318,6 +6329,7 @@ pub(super) fn complete_gated_with<R>(
 ) -> Result<R, NvStxError> {
     let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
     let req = &CompleteRequest {
+        expected_head: None,
         gate: Some(&proposal),
         ..*req
     };
@@ -6864,9 +6876,16 @@ impl<S: ExecSource> SessionExec<S> {
                 AdmittedTarget::Complete {
                     generation,
                     upload_id,
+                    expected_head,
                 },
             ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id, io),
+                Ok(parts) => self.complete(
+                    &admitted,
+                    t,
+                    &parts,
+                    (generation, upload_id, expected_head),
+                    io,
+                ),
                 Err((status, c)) => code(status, c),
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),

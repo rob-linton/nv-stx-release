@@ -403,6 +403,20 @@ fn put_pin(
     }))
 }
 
+/// (S4.7 folder ACL slice B) `CompleteTarget.expected_head` (fields 7/8) for the fresh Complete-time folder decision's
+/// `pin`, by [`put_pin`]'s rules (bit 25 carries both targets' pins; they ship together).
+pub(crate) fn complete_pin(
+    pin: Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>,
+    negotiated: bool,
+) -> Result<Option<px::complete_target::ExpectedHead>, ExecFail> {
+    use px::complete_target::ExpectedHead as Complete;
+    use px::put_target::ExpectedHead as Put;
+    Ok(put_pin(pin, negotiated)?.map(|h| match h {
+        Put::ExpectedGeneration(g) => Complete::ExpectedGeneration(g),
+        Put::ExpectedNone(n) => Complete::ExpectedNone(n),
+    }))
+}
+
 /// Whether `body` is a CompleteMultipartUpload Dispatch.
 fn is_complete(body: &proto::envelope::Body) -> bool {
     matches!(
@@ -4904,6 +4918,19 @@ mod put_pin_tests {
             let refused = put_pin(Some(pin), false).expect_err("never sent unpinned");
             assert_eq!(refused.code, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE);
             assert_eq!(refused.rule, PUT_PIN_UNNEGOTIATED);
+            // CompleteTarget's pin by the same rules (bit 25 carries both)
+            let refused = complete_pin(Some(pin), false).expect_err("never sent unpinned");
+            assert_eq!(refused.code, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE);
         }
+        use px::complete_target::ExpectedHead as Complete;
+        assert_eq!(complete_pin(None, false).expect("no pin"), None);
+        assert_eq!(
+            complete_pin(Some(EvaluatedSelection::Version(g)), true).expect("pinned"),
+            Some(Complete::ExpectedGeneration(vec![0x5A; 16]))
+        );
+        assert_eq!(
+            complete_pin(Some(EvaluatedSelection::NoVersion), true).expect("pinned"),
+            Some(Complete::ExpectedNone(true))
+        );
     }
 }

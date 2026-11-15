@@ -1610,6 +1610,18 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             id(&c.upload_id, "target.upload_id")?;
             id(&c.generation, "target.generation")?;
             validate_parts(&c.parts, 0, &TARGET_PARTS)?;
+            // S4.7 folder ACL slice B (SEAM-08 CompleteTarget oneof fields 7/8): PutTarget's rules
+            match &c.expected_head {
+                Some(px::complete_target::ExpectedHead::ExpectedGeneration(g)) => {
+                    id(g, "target.expected_generation")?;
+                }
+                Some(px::complete_target::ExpectedHead::ExpectedNone(false)) => {
+                    return Err(ExecError::Inconsistent {
+                        rule: "target.expected_none is true when present",
+                    });
+                }
+                None | Some(px::complete_target::ExpectedHead::ExpectedNone(true)) => {}
+            }
             Ok(TargetKind::Complete)
         }
         Some(px::target_identity::Kind::Upload(u)) => {

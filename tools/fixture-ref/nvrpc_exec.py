@@ -40,7 +40,9 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   Length by the count step, which comes before the decode.
   S4.7 folder ACL slice B adds PutTarget's oneof expected_head (fields 9 expected_generation, 10 expected_none; feature
   bit 25 exec.put-pin): two ok cases and four refusals (BadId for an empty, all-zero or 15-byte generation;
-  Inconsistent for expected_none = false).
+  Inconsistent for expected_none = false). CompleteTarget carries the same oneof at fields 7 and 8, with the same
+  rules: a Complete with no pin, three ok cases and three refusals (BadId for an empty, all-zero or 17-byte
+  generation; Inconsistent for expected_none = false).
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -187,13 +189,21 @@ def put_target(declared=None, k=KEY, generation=PUT_GENERATION, pin=None):
 
 # S4.7 folder ACL slice B: PutTarget's oneof expected_head. A oneof member has explicit presence, so a set member is
 # written even when it holds its zero value (empty bytes, false): ("gen", bytes) is field 9, ("none", bool) field 10.
-def expected_head(pin):
+def expected_head(pin, tags=(9, 10)):
     if pin is None:
         return b""
     kind, value = pin
     if kind == "gen":
-        return ld(9, value)
-    return key(10, 0) + varint(int(value))
+        return ld(tags[0], value)
+    return key(tags[1], 0) + varint(int(value))
+
+
+# S4.7 folder ACL slice B: a CompleteTarget (TargetIdentity field 5) of one part, with CompleteTarget's oneof
+# expected_head at fields 7 (expected_generation) and 8 (expected_none), PutTarget's decode rules.
+def complete_target(pin=None):
+    part = u(1, 1) + b(2, b'"a"')
+    return (b(1, bytes([0x66] * 16)) + b(2, KEY) + b(3, bytes([0xAB] * 16)) + b(4, bytes([0x5B] * 16))
+            + ld(5, part) + expected_head(pin, tags=(7, 8)))
 
 
 def target(kind_tag, body):
@@ -490,6 +500,20 @@ def cases():
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes([0x7E] * 15)))))), "BadId"),
         ("dispatch-put-pin-none-false", "envelope",
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", False))))), "Inconsistent"),
+        # ... and CompleteTarget's (fields 7/8), the same rules
+        ("dispatch-complete-no-pin", "envelope", envelope(18, dispatch(tgt=target(5, complete_target()))), "ok"),
+        ("dispatch-complete-pin-generation", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes([0x7E] * 16)))))), "ok"),
+        ("dispatch-complete-pin-none", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("none", True))))), "ok"),
+        ("dispatch-complete-pin-generation-empty", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", b""))))), "BadId"),
+        ("dispatch-complete-pin-generation-zero", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes(16)))))), "BadId"),
+        ("dispatch-complete-pin-generation-17", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("gen", bytes([0x7E] * 17)))))), "BadId"),
+        ("dispatch-complete-pin-none-false", "envelope",
+         envelope(18, dispatch(tgt=target(5, complete_target(pin=("none", False))))), "Inconsistent"),
         # SEAM-08 0.14 (§3.28 "The policy guard set"): 1-32 pairs, at most 33668 bytes, kinds 0x0001-0x0006, exactly
         # one canonical SEAM-02 set. Absent reads as empty (proto3), so "missing" and "empty" are one case.
         ("dispatch-guards-one", "envelope", envelope(18, dispatch(guards=guard_set([(gk_ns(0), 1)]))), "ok"),

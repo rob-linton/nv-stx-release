@@ -748,6 +748,10 @@ pub(crate) enum AdmittedTarget {
         generation: InternalGenerationId,
         /// The upload completed.
         upload_id: UploadId,
+        /// (S4.7 folder ACL slice B) `CompleteTarget` oneof fields 7/8, as validated: the head the lb's fresh
+        /// Complete-time folder decision was made on, which Complete's publication holds (SEAM-05 G3 `HeadIs`); `None`
+        /// pins nothing. A pinned Complete never takes an answer before W6 (the bed one-sync path).
+        expected_head: Option<ExpectedHead>,
     },
     /// S4.6 tagging slice 2: a unary PutObjectTagging or DeleteObjectTagging of `MetadataTarget.generation`, the
     /// version the lb resolved as current and the `ObjectMetadata` token binds. The op and the tags are read from the
@@ -1533,6 +1537,20 @@ pub(crate) fn admit(
                 let upload_id = id16(&t.upload_id)
                     .and_then(|u| UploadId::from_bytes(u).ok())
                     .ok_or_else(structure)?;
+                // S4.7 folder ACL slice B: CompleteTarget oneof fields 7/8, held by validate_target to PutTarget's rules
+                let expected_head = match &t.expected_head {
+                    None => None,
+                    Some(px::complete_target::ExpectedHead::ExpectedNone(_)) => {
+                        Some(ExpectedHead::NoVersion)
+                    }
+                    Some(px::complete_target::ExpectedHead::ExpectedGeneration(g)) => {
+                        Some(ExpectedHead::Version(
+                            id16(g)
+                                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                                .ok_or_else(structure)?,
+                        ))
+                    }
+                };
                 // SEAM-05 INV-IO-54: the token-bound generation names no committed version
                 match source.version_at(&scope, bucket, &object.key, generation) {
                     Ok(None) => {}
@@ -1549,6 +1567,7 @@ pub(crate) fn admit(
                 AdmittedTarget::Complete {
                     generation,
                     upload_id,
+                    expected_head,
                 }
             }
             (Some(declared_len), put) => {

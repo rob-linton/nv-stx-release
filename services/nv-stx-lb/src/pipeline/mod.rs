@@ -1303,9 +1303,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             // Complete is decided again, the Create decision never carries): FILE_ADD_FILE on the parent for a new key,
             // FILE_WRITE_DATA on the object for an overwrite (SEAM-14 §3.10 L1501 [PROPOSED]); a PutObject is pinned
             // to the selection its decision was made on (`Decided::evaluated_selection`, PutTarget.expected_head)
-            S3OperationId::PutObject | S3OperationId::CreateMultipartUpload => {
-                Some(authz::WindowsAccess::Put)
-            }
+            // CompleteMultipartUpload is decided afresh here (never cached, the Create's decision never carries) and
+            // pinned as a PutObject is (CompleteTarget.expected_head): it is the step that publishes, UploadPart and
+            // UploadPartCopy only stage
+            S3OperationId::PutObject
+            | S3OperationId::CreateMultipartUpload
+            | S3OperationId::CompleteMultipartUpload => Some(authz::WindowsAccess::Put),
             _ => None,
         };
         let windows_op = windows_access.is_some();
@@ -1930,9 +1933,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // the head moved off the selection this PutObject's folder decision was made on (IO_SELECTION_MOVED,
                 // nothing published). The body is spent, so the PUT is not sent again: the policy read and the decision
                 // run once more, fresh, and a refusal there is the answer; otherwise the move is (503 by its kind,
-                // never 412), and the client's retry is decided and pinned anew
-                if p.op() == S3OperationId::PutObject
-                    && decided.evaluated_selection.is_some()
+                // never 412), and the client's retry is decided and pinned anew. A CompleteMultipartUpload likewise: its
+                // upload stays open (nothing was committed), and the client's retried Complete is decided afresh
+                if matches!(
+                    p.op(),
+                    S3OperationId::PutObject | S3OperationId::CompleteMultipartUpload
+                ) && decided.evaluated_selection.is_some()
                     && answered
                         .as_ref()
                         .is_err_and(|e| e.error().code() == nv_stx_errors::io::IO_SELECTION_MOVED)

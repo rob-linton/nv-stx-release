@@ -2958,6 +2958,7 @@ fn complete_target() -> px::target_identity::Kind {
             ..Default::default()
         }],
         continued: false,
+        expected_head: None,
     })
 }
 
@@ -2980,11 +2981,67 @@ fn pilot_complete_admitted_with_a_publish_token() {
         AdmittedTarget::Complete {
             generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
             upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+            expected_head: None,
         }
     );
     assert!(a.stage_pass.is_none());
     assert!(fx.reads() > reads, "W1 read the generation");
     assert_eq!(fx.s.dedupe_len(), 1);
+}
+
+/// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget.expected_head`, fields 7/8): ALLOW: admission hands a validated pin
+/// (a 16-byte generation, or "no version") on to Complete's publication unchanged, and none as none. DENY: a pin that
+/// breaks PutTarget's decode rules (15 bytes, all zeros, `expected_none = false`) is refused before admission.
+#[test]
+fn s47_folder_put_an_admitted_complete_carries_its_head_pin() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use px::complete_target::ExpectedHead as Wire;
+    let pinned_env = |fx: &mut Fx, pin: Option<Wire>| {
+        let g = reserve_write(fx, A, 1);
+        let mut env = complete_with(A, "token-complete-publish-a", g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("complete_with() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Complete(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("complete_with() targets a Complete")
+        };
+        t.expected_head = pin;
+        env
+    };
+    let head = |pin: Option<Wire>| {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, pin);
+        let at = fx.at(1);
+        match admitted(fx.admit(&env, at)).target {
+            AdmittedTarget::Complete { expected_head, .. } => expected_head,
+            other => panic!("a Complete target, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        head(Some(Wire::ExpectedGeneration(vec![0x7E; 16]))),
+        Some(ExpectedHead::Version(
+            InternalGenerationId::from_bytes([0x7E; 16]).unwrap()
+        ))
+    );
+    assert_eq!(
+        head(Some(Wire::ExpectedNone(true))),
+        Some(ExpectedHead::NoVersion)
+    );
+    assert_eq!(head(None), None);
+    for (what, bad) in [
+        ("15 bytes", Wire::ExpectedGeneration(vec![0x7E; 15])),
+        ("all zeros", Wire::ExpectedGeneration(vec![0; 16])),
+        ("none = false", Wire::ExpectedNone(false)),
+    ] {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, Some(bad));
+        assert!(
+            validate_envelope(&env, negotiated_admit()).is_err(),
+            "DENY {what}: refused before admission"
+        );
+    }
 }
 
 /// DENY (the XO's required case, SEAM-14 INV-AUZ-31): a token or claim of another operation never admits a Complete:
@@ -4546,6 +4603,7 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            expected_head: None,
             versioning: None,
             retention_time: None,
             ctx: &ctx,
@@ -4658,6 +4716,7 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            expected_head: None,
             versioning: None,
             retention_time: None,
             ctx: &ctx,

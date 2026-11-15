@@ -7,6 +7,7 @@
 //! A GetObject is "authorized" when it reaches the relay (no EXEC pool: the not-ready 503, as every GET test here); a
 //! HeadObject is served from the double's plan.
 
+use nv_stx_rpc::proto::exec::complete_target as px_cpin;
 use nv_stx_rpc::proto::exec::put_target as px_pin;
 use prost::Message as _;
 
@@ -2584,5 +2585,398 @@ fn s47_folder_put_existence_a_missing_key_and_anothers_key_are_the_same_403() {
             "{what}: the same document"
         );
         assert!(seen.is_empty() && missing_seen.is_empty(), "{what}");
+    }
+}
+
+// --- S4.7 folder ACL slice B, multipart (the XO's ruling of 16 November 2026: a Complete that publishes with no folder
+// decision is an authz MAJOR): CompleteMultipartUpload is decided afresh at Complete time, as a PutObject is, and
+// pinned through SEAM-08 CompleteTarget.expected_head (fields 7/8, bit 25); the Create's decision never carries over ---
+
+/// What the scripted storage saw of one EXEC `Dispatch`, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MpuSeen {
+    /// A multipart Create or Abort (`UploadTarget.op`).
+    Upload(u32),
+    /// An UploadPart (a staged part: never visible).
+    Part,
+    /// A CompleteMultipartUpload, with its `expected_head`.
+    Complete(Option<px_cpin::ExpectedHead>),
+    /// A PutObject (a publication).
+    Put,
+    /// Any other target (a copy's source read).
+    Other,
+}
+
+impl MpuSeen {
+    /// Whether this Dispatch could publish a version of the key.
+    fn publishes(&self) -> bool {
+        matches!(self, Self::Complete(_) | Self::Put)
+    }
+}
+
+/// `reqs` (head, body) through one pipeline over an EXEC storage that records every `Dispatch` and answers each with
+/// [`ENDED`] ("storage took it"), except the `n`th CompleteMultipartUpload, answered with the `n`th of `completes`;
+/// each Complete first lands the next queued overwrite (another writer's PUT landing before its commit). Storage
+/// offers bit 25 unless `Double::no_put_pin`.
+fn mpu_run(
+    tag: &str,
+    d: Double,
+    completes: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> (Vec<Answer>, Vec<MpuSeen>, Arc<Double>) {
+    use nv_stx_rpc::proto::{self, exec as px};
+    let d = Arc::new(d);
+    let seen: Arc<std::sync::Mutex<Vec<MpuSeen>>> = Arc::default();
+    let (c, storage) = case(tag);
+    let mut sc = Script::meta(&storage, Vec::new());
+    sc.policy_state = true;
+    sc.put_pin = !d.no_put_pin;
+    let (dd, log) = (Arc::clone(&d), Arc::clone(&seen));
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                dd.record_envelope(&m.request_id, &m.trace);
+                return dd.respond(m.method, &m.namespace, &m.body);
+            }
+            let refuse = |(status, code): (nv_stx_rpc::status::RpcStatus, ErrorCode)| {
+                proto::ResponseEnvelope {
+                    status: status.to_wire(),
+                    error: Some(NvStxError::builder(code).build().to_status().into()),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec()
+            };
+            let Some(proto::envelope::Body::Dispatch(x)) = &e.body else {
+                return match &e.body {
+                    Some(proto::envelope::Body::ReserveCredits(_)) => {
+                        crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                    }
+                    _ => refuse(ENDED),
+                };
+            };
+            let mut log = log.lock().unwrap();
+            let kind = x.target.as_ref().and_then(|t| t.kind.as_ref());
+            let s = match kind {
+                Some(px::target_identity::Kind::Upload(u)) => MpuSeen::Upload(u.op),
+                Some(px::target_identity::Kind::Part(_)) => MpuSeen::Part,
+                Some(px::target_identity::Kind::Complete(t)) => {
+                    MpuSeen::Complete(t.expected_head.clone())
+                }
+                Some(px::target_identity::Kind::Put(_)) => MpuSeen::Put,
+                _ => MpuSeen::Other,
+            };
+            let nth_complete = log
+                .iter()
+                .filter(|s| matches!(s, MpuSeen::Complete(_)))
+                .count();
+            let is_complete = matches!(s, MpuSeen::Complete(_));
+            log.push(s);
+            if !is_complete {
+                return refuse(ENDED);
+            }
+            {
+                let mut queued = dd.overwrites.lock().unwrap();
+                if !queued.is_empty() {
+                    let (g, by) = queued.remove(0);
+                    *dd.head.lock().unwrap() = (Some(g), Some(by));
+                    *dd.missing.lock().unwrap() = false;
+                }
+            }
+            refuse(completes.get(nth_complete).copied().unwrap_or(ENDED))
+        },
+    ));
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            let mut out = Vec::new();
+            for (head, body) in reqs {
+                let mut conn = tokio::io::join(body.as_slice(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    let seen = seen.lock().unwrap().clone();
+    (a, seen, d)
+}
+
+/// A CreateMultipartUpload of `own/dir/k` for `akid`/`secret`.
+fn mpu_create(akid: &str, secret: &str) -> (Vec<u8>, Vec<u8>) {
+    (
+        signed_query_at("POST", NAME, "/own/dir/k", "uploads", &[], akid, secret, 0),
+        Vec::new(),
+    )
+}
+
+/// A CompleteMultipartUpload of `own/dir/k` listing one part, for `akid`/`secret`, with its body.
+fn mpu_complete(akid: &str, secret: &str) -> (Vec<u8>, Vec<u8>) {
+    let body = b"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"0123456789abcdef0123456789abcdef\"</ETag></Part></CompleteMultipartUpload>".to_vec();
+    let len = body.len().to_string();
+    (
+        signed_query_at(
+            "POST",
+            NAME,
+            "/own/dir/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[("content-length", len.as_str())],
+            akid,
+            secret,
+            0,
+        ),
+        body,
+    )
+}
+
+/// The Complete Dispatches storage saw, their pins in order.
+fn completes_seen(seen: &[MpuSeen]) -> Vec<Option<px_cpin::ExpectedHead>> {
+    seen.iter()
+        .filter_map(|s| match s {
+            MpuSeen::Complete(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn cpin_version(g: nv_stx_types::id::InternalGenerationId) -> Option<px_cpin::ExpectedHead> {
+    Some(px_cpin::ExpectedHead::ExpectedGeneration(
+        g.as_bytes().to_vec(),
+    ))
+}
+
+/// Required (1) and (2), an overwrite: the owner A's Create is allowed under `CREATOR OWNER: FILE_WRITE_DATA`; then the
+/// folder's ACL changes to read-only before A's Complete:
+/// - DENY: the Complete is decided afresh on the new ACL and refused 403 `AccessDenied`; no Complete is dispatched,
+///   so nothing is published (the Create's allow never carries over);
+/// - ALLOW: with the ACL unchanged the same Complete is dispatched, pinned to the version decided on (field 7);
+/// - DENY: B's Complete of A's version under the unchanged ACL is refused with no Complete Dispatch.
+#[test]
+fn s47_folder_put_complete_is_decided_afresh_and_an_overwrite_needs_file_write_data() {
+    let co_write = || sd(&[(ALLOW, OI, WRITE, creator_owner())]);
+    let mut d = put_world(co_write(), vec![put_by(None, OWNER)]);
+    // reads #1/#2 are the Create's (calls 0 and 1); the Complete's (2 and 3) see write taken away
+    d.refolder = Some((
+        2,
+        vec![row(b"dir/", 8, sd(&[(ALLOW, OI, READ, creator_owner())]))],
+    ));
+    let (a, seen, d) = mpu_run(
+        "p-s47mpu-over-changed",
+        d,
+        Vec::new(),
+        vec![
+            mpu_create(OWNER_KEY, SECRET),
+            mpu_complete(OWNER_KEY, SECRET),
+        ],
+    );
+    assert_put_dispatched(&a[0], "A's Create under CREATOR OWNER: FILE_WRITE_DATA");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "A's Complete after write was taken away",
+    );
+    assert_eq!(a[1].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(seen, vec![MpuSeen::Upload(1)], "no Complete dispatched");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "the Complete read afresh"
+    );
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-over-allow",
+        put_world(co_write(), vec![put_by(None, OWNER)]),
+        Vec::new(),
+        vec![
+            mpu_create(OWNER_KEY, SECRET),
+            mpu_complete(OWNER_KEY, SECRET),
+            mpu_complete(OTHER_KEY, OTHER_SECRET),
+        ],
+    );
+    assert_put_dispatched(&a[0], "A's Create");
+    assert_put_dispatched(&a[1], "A's Complete");
+    assert_refused(&a[2], 403, "AccessDenied", "B's Complete of A's version");
+    assert_eq!(
+        completes_seen(&seen),
+        vec![cpin_version(double::golden_generation())],
+        "one Complete, A's, pinned to the version decided on"
+    );
+}
+
+/// Required (1) and (2), a new key (no head): A's Create is allowed under `FILE_ADD_FILE` on the folder, which then
+/// becomes read-only:
+/// - DENY: the Complete is refused 403 at its own decision, no Complete dispatched;
+/// - ALLOW: unchanged, the Complete is dispatched pinned to "no version" (field 8).
+#[test]
+fn s47_folder_put_complete_of_a_new_key_needs_file_add_file_at_complete_time() {
+    let add = || sd(&[(ALLOW, CI, WRITE, user())]);
+    let mut d = missing_key(put_world(add(), Vec::new()));
+    d.refolder = Some((
+        2,
+        vec![row(b"dir/", 8, sd(&[(ALLOW, OI | CI, READ, user())]))],
+    ));
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-new-changed",
+        d,
+        Vec::new(),
+        vec![
+            mpu_create(OWNER_KEY, SECRET),
+            mpu_complete(OWNER_KEY, SECRET),
+        ],
+    );
+    assert_put_dispatched(&a[0], "A's Create under FILE_ADD_FILE");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "A's Complete after FILE_ADD_FILE was taken away",
+    );
+    assert_eq!(seen, vec![MpuSeen::Upload(1)], "no Complete dispatched");
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-new-allow",
+        missing_key(put_world(add(), Vec::new())),
+        Vec::new(),
+        vec![
+            mpu_create(OWNER_KEY, SECRET),
+            mpu_complete(OWNER_KEY, SECRET),
+        ],
+    );
+    assert_put_dispatched(&a[1], "A's Complete of a new key");
+    assert_eq!(
+        completes_seen(&seen),
+        vec![Some(px_cpin::ExpectedHead::ExpectedNone(true))]
+    );
+}
+
+/// Required (3): an UploadPartCopy into a folder that refuses the caller's write never publishes. A part is staged,
+/// never visible (SEAM-05 INV-IO-02); the only step that publishes it is the Complete, which is decided as the
+/// destination: 403 with no Complete dispatched, and no Dispatch of the run can publish. ALLOW: under a folder granting
+/// the write, the same sequence's Complete is dispatched.
+#[test]
+fn s47_folder_put_an_upload_part_copy_into_a_refused_folder_never_publishes() {
+    let part_copy = || {
+        (
+            part_copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dir/k", None),
+            Vec::new(),
+        )
+    };
+    let reqs = || vec![part_copy(), mpu_complete(OTHER_KEY, OTHER_SECRET)];
+    // B is "Other" to A's version: CREATOR OWNER grants B nothing
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-partcopy-deny",
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        ),
+        Vec::new(),
+        reqs(),
+    );
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "B's Complete of its copied part",
+    );
+    assert!(
+        !seen.iter().any(MpuSeen::publishes),
+        "nothing that publishes was dispatched: {seen:?}"
+    );
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-partcopy-allow",
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, acct(2002))]),
+            vec![put_by(None, OWNER)],
+        ),
+        Vec::new(),
+        reqs(),
+    );
+    assert_put_dispatched(&a[1], "B's Complete where B may write");
+    assert_eq!(completes_seen(&seen).len(), 1);
+}
+
+/// The Complete pin:
+/// - DENY: storage's Complete W6 finds the head moved (`IO_SELECTION_MOVED`, nothing published, the upload still open):
+///   the lb decides once more on a fresh read (A still owns the head) and answers 503 `ServiceUnavailable`, never
+///   412, without sending the Complete again;
+/// - DENY: B's overwrite landed before A's commit: the fresh decision finds B's version and refuses 403;
+/// - DENY: no bit 25 in a folder bucket: 503 `AUZ_DEPENDENCY_UNAVAILABLE`, no Complete dispatched (never unpinned);
+/// - ALLOW: a bucket with no folder completes as before, with no pin field, with or without the bit.
+#[test]
+fn s47_folder_put_complete_pin_moved_head_and_hello_bit() {
+    let moved = (
+        nv_stx_rpc::status::RpcStatus::Failed,
+        nv_stx_errors::io::IO_SELECTION_MOVED,
+    );
+    let world = || {
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        )
+    };
+    let (a, seen, d) = mpu_run(
+        "p-s47mpu-moved",
+        world(),
+        vec![moved],
+        vec![mpu_complete(OWNER_KEY, SECRET)],
+    );
+    assert_refused(&a[0], 503, "ServiceUnavailable", "a moved head at Complete");
+    assert_eq!(a[0].code, nv_stx_errors::io::IO_SELECTION_MOVED);
+    assert_eq!(completes_seen(&seen).len(), 1, "never sent again");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2 + 2);
+    let d = world();
+    d.overwrites.lock().unwrap().push((pin_gen(0x95), OTHER));
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-moved-other",
+        d,
+        vec![moved],
+        vec![mpu_complete(OWNER_KEY, SECRET)],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "A's Complete after B's overwrite",
+    );
+    assert_eq!(completes_seen(&seen).len(), 1);
+    let mut d = world();
+    d.no_put_pin = true;
+    let (a, seen, _) = mpu_run(
+        "p-s47mpu-nobit",
+        d,
+        Vec::new(),
+        vec![mpu_complete(OWNER_KEY, SECRET)],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        (503, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE.into()),
+        "DENY: {} {:?}",
+        s3_code(&a[0]),
+        a[0].code.name()
+    );
+    assert!(completes_seen(&seen).is_empty(), "never sent unpinned");
+    for no_bit in [true, false] {
+        let mut d = world();
+        d.folders_ever.clear();
+        d.no_put_pin = no_bit;
+        let (a, seen, _) = mpu_run(
+            "p-s47mpu-nofolder",
+            d,
+            Vec::new(),
+            vec![mpu_complete(OWNER_KEY, SECRET)],
+        );
+        assert_put_dispatched(&a[0], "a Complete in a bucket with no folder");
+        assert_eq!(completes_seen(&seen), vec![None], "no pin field");
     }
 }

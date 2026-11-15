@@ -76,7 +76,9 @@ impl Feature {
     /// that version (or nothing), checked in the W6 transaction (SEAM-05 G3 `HeadIs`), and refuses
     /// `IO_SELECTION_MOVED` otherwise. A storage without it would drop the fields as unknown and publish unpinned, so
     /// the lb sends a pin only when it is negotiated and, in a bucket whose folder decision needs one, refuses the
-    /// request without it (fail closed, never decided unpinned).
+    /// request without it (fail closed, never decided unpinned). The same pin rides `CompleteTarget` oneof
+    /// `expected_head` (fields 7, 8) for CompleteMultipartUpload: storage honours `expected_head` on `PutTarget` AND
+    /// `CompleteTarget`; a storage advertising 25 honours both (they ship together).
     pub const EXEC_PUT_PIN: Feature = Feature(25);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);

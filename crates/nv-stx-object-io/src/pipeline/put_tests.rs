@@ -1442,6 +1442,7 @@ async fn preserve_complete_then_get_round_trip() {
     let out = complete_upload(
         &md,
         &CompleteRequest {
+            expected_head: None,
             ctx: &ctx,
             bucket,
             key: &okey,
