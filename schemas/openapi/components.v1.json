@@ -2341,6 +2341,72 @@
           "placement": { "type": "object" },
           "publishers": { "type": "object" }
         }
+      },
+      "BackupPolicyCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
+        "required": ["destination", "interval_s", "verify_every_s"],
+        "properties": {
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
+            }
+          },
+          "interval_s": { "type": "integer", "minimum": 300, "maximum": 604800 },
+          "verify_every_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+        }
+      },
+      "BackupPolicyCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The created backup policy's ID (S4.18 B4, API-B21); the ETag carries its revision 1",
+        "required": ["policy_id"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupPolicyVerify": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (S4.18 B3a, interim): the checkpoint sequence as a decimal string (a u64; anything else is 400) and the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material). Unknown members are refused",
+        "required": ["seq", "trust_anchor"],
+        "properties": {
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" }
+        }
+      },
+      "BackupPolicyVerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason. The result holds against the caller-supplied trust anchor only (verified_against); the route does not vouch for the anchor, and names it only by trust_anchor_sha256, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "required": ["policy_id", "seq", "verified", "objects", "refused", "trust_anchor_sha256", "verified_against"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "verified": { "type": "boolean" },
+          "trust_anchor_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "verified_against": { "type": "string", "enum": ["caller_supplied_trust_anchor"] },
+          "objects": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "refused": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "reason"],
+              "properties": {
+                "key": { "type": "string", "maxLength": 512 },
+                "reason": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
+        }
       }
     },
     "responses": {
