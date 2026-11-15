@@ -238,6 +238,8 @@ impl RacksDispatch {
             // the agent has no wall clock (XO ruling TT-A1): CP-020's session deadline bounds it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             principal_state_generation: permit.principal_state_generation(),
+            // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
+            development_epoch: 0,
         };
         Ok((outer, tenant, namespace))
     }
@@ -252,7 +254,11 @@ impl RacksDispatch {
             tracing::warn!("racks route: CP-020 sent a nested request; session closed");
             NestedAnswer::Violation("CP-020 has no host methods")
         };
-        match self.handler.dispatch(outer, &mut no_relay) {
+        match self.handler.dispatch(
+            nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry,
+            outer,
+            &mut no_relay,
+        ) {
             Ok(r) if r.status == 200 => Ok(Routed::Ok(200, r.body, None)),
             Ok(r) => Ok(Routed::Problem(
                 u16::try_from(r.status).unwrap_or(500),

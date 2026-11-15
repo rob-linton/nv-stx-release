@@ -15,7 +15,7 @@ provider-cp-017 = ["dep:nv-stx-cp-017-gc"]
 provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
 # its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
-provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint"]
+provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint", "nv-stx-kernel/backup-policy-mint"]
 default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
 generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
@@ -76,7 +76,7 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # WP-D1-07 slice 2 (bed only): put.admit through the development gate, answered by `nv-stx-plugin dev --serve` over
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
-dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate", "nv-stx-kernel/backup-read-mint"]
 # WP-D1-07 task 2 t2b (bed only): put.admit on a plugin worker that storage's worker supervisor starts and replaces
 # (`nv_stx_extension::supervisor`), launched by the local-development launch (SEAM-16 §3.21, never isolation evidence).
 # Implies dev-gate, so bed-config-source; in neither default nor generic, and check-layers allows
@@ -126,6 +126,8 @@ nv-stx-topology = { workspace = true }
 nv-stx-admission = { workspace = true, features = ["json"] }
 nv-stx-kms-client = { workspace = true }
 nv-stx-backup = { workspace = true }
+# S4.18 B4: the backup-policy create's dispatch body is CP-005's JSON form (serde_json, [library])
+serde_json = { workspace = true }
 nv-stx-billing = { workspace = true }
 nv-stx-telemetry = { workspace = true }
 nv-stx-config = { workspace = true }

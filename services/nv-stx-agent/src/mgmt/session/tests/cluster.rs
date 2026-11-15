@@ -223,6 +223,7 @@ struct Cp023(Mutex<HostSession>);
 impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
     fn dispatch(
         &self,
+        role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
@@ -231,7 +232,7 @@ impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
             -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
     ) -> Result<DispatchResponse, crate::mgmt::cluster_dispatch::RouteFailure> {
         let mut s = self.0.lock().unwrap();
-        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP023_DIGEST, request, relay)
+        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP023_DIGEST, role, request, relay)
     }
 }
 
