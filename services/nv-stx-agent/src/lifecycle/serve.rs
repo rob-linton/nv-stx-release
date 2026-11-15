@@ -1058,15 +1058,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
         !cluster_listeners.is_empty(),
-        crate::attest::agent_cluster(
-            &identity,
-            {
-                use nv_stx_identity::floors::FloorStore as _;
-                let f = node.floors.load().ok();
-                f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
-            },
-            &node.node_id,
-        ),
+        crate::attest::agent_cluster(&identity, {
+            use nv_stx_identity::floors::FloorStore as _;
+            let f = node.floors.load().ok();
+            f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+        }),
         std::sync::Arc::clone(&storage_scc)
             as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
         *claim_host.password_policy(),
