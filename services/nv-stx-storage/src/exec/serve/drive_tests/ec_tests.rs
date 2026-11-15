@@ -1299,6 +1299,7 @@ async fn s412_m3_deleting_an_erasure_coded_object_frees_its_parity_records() {
                 removed_event_id: None,
                 versioning: None,
                 marker_generation: None,
+                bypass_governance: false,
                 withdraw: &[],
                 withdraw_ids: &[],
                 withdraw_chunks: &[],
@@ -1729,6 +1730,7 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
                     removed_event_id: None,
                     versioning: None,
                     marker_generation: None,
+                    bypass_governance: false,
                     withdraw: &[],
                     withdraw_ids: &[],
                     withdraw_chunks: &[],
@@ -1848,6 +1850,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
                 &sealer,
                 CAP,
                 &DeleteRequest {
+                    bypass_governance: false,
                     ctx: &ctx,
                     bucket: req.bucket,
                     key: &req.key,
@@ -2853,6 +2856,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
             &sealer,
             CAP,
             &DeleteRequest {
+                bypass_governance: false,
                 ctx: &c,
                 bucket: gone_req.bucket,
                 key: &gone_req.key,
@@ -4166,6 +4170,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
             &sealer,
             CAP,
             &DeleteRequest {
+                bypass_governance: false,
                 ctx: &c,
                 bucket: bucket(),
                 key: &ObjectKey::from_wire_bytes(key).unwrap(),

@@ -50,6 +50,7 @@ const BODIES: &[(&str, u16)] = bodies![
     job::Job,
     job::JobIdempotencyEntry,
     job::JobQueueEntry,
+    limits_config::LimitsConfigDocument,
     local_account::LocalCredentialBody,
     local_account::LoginNameEntry,
     local_account::ProductRealmBody,
