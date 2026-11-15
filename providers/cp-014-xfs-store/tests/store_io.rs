@@ -3703,20 +3703,23 @@ mod s412b_c0_kind3 {
     fn parity_tlvs(index: u8) -> Vec<Tlv> {
         let t = |typ, flags, value| Tlv { typ, flags, value };
         let members: Vec<EscrowEntry> = (1..=4u8)
-            .map(|tag| EscrowEntry {
-                record_id: [tag; 16],
-                encryption_code: 0x0202,
-                encryption_version: 1,
-                tlvs: vec![
-                    t(
-                        TLV_PROFILE_CONTEXT,
-                        TLV_CRITICAL | TLV_IN_AAD,
-                        vec![tag; 40],
-                    ),
-                    t(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
-                    t(TLV_AEAD_PARAMS, TLV_CRITICAL, vec![tag; 32]),
-                    t(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
-                ],
+            .map(|tag| {
+                // §3.9 shapes: PROFILE_CONTEXT trust_class 1, reserved zero; AEAD_PARAMS reserved zero
+                let mut pc = vec![tag; 40];
+                pc[24..32].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+                let mut aead = vec![tag; 32];
+                aead[28..].fill(0);
+                EscrowEntry {
+                    record_id: [tag; 16],
+                    encryption_code: 0x0202,
+                    encryption_version: 1,
+                    tlvs: vec![
+                        t(TLV_PROFILE_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, pc),
+                        t(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
+                        t(TLV_AEAD_PARAMS, TLV_CRITICAL, aead),
+                        t(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
+                    ],
+                }
             })
             .collect();
         let frag = EcFragment {
