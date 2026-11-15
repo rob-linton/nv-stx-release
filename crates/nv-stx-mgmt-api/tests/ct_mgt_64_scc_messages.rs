@@ -28,7 +28,8 @@ use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
     CAP_KMS_ADMIN_V1, DispatchOrigin, HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck,
     HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, ProductDispatch,
-    ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal, check_hello,
+    ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal,
+    StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport, check_hello,
     check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
     may_relay_kms_admin,
 };
@@ -138,6 +139,38 @@ fn expected_body(name: &str) -> ScBody {
             part: 1,
             last: true,
             fragment: vec![0x08, 0xc8, 0x01],
+        }),
+        // S1.6 task 5: the storage discovery query and its report (tags 10 and 11)
+        "storage-discovery-query" => {
+            ScBody::StorageDiscoveryQuery(StorageDiscoveryQuery { request_id: 7 })
+        }
+        "storage-discovery-report" => ScBody::StorageDiscoveryReport(StorageDiscoveryReport {
+            discoveries: vec![StorageDiscoveryEntry {
+                mount_ref: "/mnt/kingston1tb".into(),
+                fs_uuid: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".into(),
+                fs_uuid_source: "udev".into(),
+                device_id_kind: "nguid".into(),
+                device_id: "00112233445566778899aabbccddeeff".into(),
+                device_serial: "S6XNNS0T123456".into(),
+                attachment: "host-exported".into(),
+                transport: "rdma".into(),
+                size_bytes: 1_000_204_886_016,
+                free_bytes: 999_000_000_000,
+                media_class: "nvme".into(),
+                descriptor: "ours".into(),
+                occupied: true,
+                qualification: "development-only".into(),
+                excluded: String::new(),
+            }],
+            truncated: true,
+            observed_unix_ms: 1_800_000_000_123,
+            request_id: 7,
+            error: String::new(),
+        }),
+        "storage-discovery-error" => ScBody::StorageDiscoveryReport(StorageDiscoveryReport {
+            request_id: 7,
+            error: "ERR_DEPENDENCY_UNAVAILABLE".into(),
+            ..StorageDiscoveryReport::default()
         }),
         other => panic!("no expected value for ok case {other}"),
     }

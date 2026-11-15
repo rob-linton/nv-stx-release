@@ -898,6 +898,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node inventory show",
             get(Command::NodeInventory(Some(ND.to_owned()))),
         ),
+        // S1.6 task 5: node storage-discoveries show without --node reads readiness first, then the item
+        (
+            "node storage-discoveries show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node storage-discoveries show",
+            get(Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
+        ),
         // G2-R4: the bundle's POST, the head run_with sends
         (
             "system support-bundle create",
@@ -5934,6 +5943,127 @@ fn the_inventory_verb_parses_renders_and_runs() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "inv-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A node storage-discoveries view v1 body (S1.6 task 5): two discoveries, one with a control character and a space in
+/// its serial (not shown in the table), and an unknown member.
+const SD: &str = r#"{"node_id":"nd_00000000000000000000000001","observed_unix_ms":"1800000000123","truncated":true,"discoveries":[{"mount_ref":"/mnt/kingston1tb","fs_uuid":"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0","fs_uuid_source":"udev","device_id_kind":"nguid","device_id":"00112233445566778899aabbccddeeff","device_serial":"S6X\u001b[2J 1","attachment":"host-exported","transport":"rdma","size_bytes":"1000204886016","free_bytes":"999000000000","media_class":"nvme","descriptor":"ours","occupied":false,"qualification":"development-only","excluded":null},{"mount_ref":"/var\u001b[2J x","fs_uuid":null,"fs_uuid_source":null,"device_id_kind":"none","device_id":"","device_serial":"","attachment":"dpu-pcie","transport":null,"size_bytes":"64000000000","free_bytes":"1","media_class":"emmc","descriptor":"none","occupied":true,"qualification":"unqualified","excluded":"root-or-os-state","later":1}],"later":2}"#;
+
+/// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5). ALLOW: it parses with and without `--node`;
+/// without it the run sends readiness, then `GET /v1/system/nodes/<id>/storage-discoveries`, and prints a header row
+/// and one row per discovery (the attachment with its transport, a null as `-`, a control character or a space as `?`,
+/// the exact byte counts) and a `(truncated)` line; `--output json` prints the body unchanged. DENY: a bad `--node`, an
+/// extra word or another verb's option is a usage error; a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_storage_discoveries_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "storage-discoveries", "show"]),
+        Ok(Command::NodeStorageDiscoveries(None))
+    );
+    assert_eq!(
+        parse(&["node", "storage-discoveries", "show", "--node", ND]),
+        Ok(Command::NodeStorageDiscoveries(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "storage-discoveries", "show", "--node", "x"][..],
+        &["node", "storage-discoveries", "show", ND],
+        &["node", "storage-discoveries"],
+        &[
+            "node",
+            "storage-discoveries",
+            "show",
+            "--output-file",
+            "/tmp/x",
+        ],
+        &["node", "storage-discoveries", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node storage-discoveries show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/storage-discoveries"))
+    );
+    assert_eq!(get_target(&Command::NodeStorageDiscoveries(None)), None);
+    let t = storage_discoveries_table(SD.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                "MOUNT",
+                "ATTACHMENT",
+                "QUALIFICATION",
+                "MEDIA",
+                "DESCRIPTOR",
+                "OCCUPIED",
+                "EXCLUDED",
+                "SIZE",
+                "FREE",
+                "FS-UUID"
+            ],
+            vec![
+                "/mnt/kingston1tb",
+                "host-exported/rdma",
+                "development-only",
+                "nvme",
+                "ours",
+                "no",
+                "-",
+                "1000204886016",
+                "999000000000",
+                "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+            ],
+            vec![
+                "/var?[2J?x",
+                "dpu-pcie",
+                "unqualified",
+                "emmc",
+                "none",
+                "yes",
+                "root-or-os-state",
+                "64000000000",
+                "1",
+                "-"
+            ],
+            vec!["(truncated)"],
+        ]
+    );
+    assert!(!t.contains("S6X"), "the serial is not a column");
+    assert_eq!(storage_discoveries_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/storage-discoveries HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(None),
+        Output::Table,
+        vec![(200, ready), (200, SD.to_owned())],
+        "sd-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, SD.to_owned())],
+        "sd-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, SD.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::NodeStorageDiscoveries(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "sd-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());

@@ -30,6 +30,8 @@ mod config_apply;
 
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
+/// S1.6 task 5: the node storage discoveries over the storage SCC.
+mod discoveries;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
@@ -996,7 +998,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
     // 66 = S1.6 task 5's POST /v1/system/config/validate (65 + 1)
-    assert_eq!(ops.len(), 66, "the routes this host serves: {ops:?}");
+    // 67 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (66 + 1)
+    assert_eq!(ops.len(), 67, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");

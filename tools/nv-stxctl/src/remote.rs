@@ -24,6 +24,8 @@
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
 //! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
 //!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
+//! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
+//!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
 //! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
 //!   to stdout, or with `--output-file` into a new file of mode 0600 (an existing path is refused before anything is
 //!   sent, and the file is written only after a 2xx). `--output` already names the table|json rendering, so the
@@ -220,6 +222,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      node reservations show [--node <node_id>]\n          \
      node inventory show [--node <node_id>]\n          \
+     node storage-discoveries show [--node <node_id>]\n          \
      system health show\n          \
      system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
@@ -316,6 +319,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node reservations show", "system.nodes.reservations.get"),
     ("node inventory show", "discovery.readiness.get"),
     ("node inventory show", "system.nodes.inventory.get"),
+    ("node storage-discoveries show", "discovery.readiness.get"),
+    (
+        "node storage-discoveries show",
+        "system.nodes.storage_discoveries.get",
+    ),
     ("system health show", "discovery.system_health.get"),
     (
         "system support-bundle create",
@@ -524,6 +532,10 @@ pub(crate) enum Command {
     /// `node inventory show [--node <node_id>]` (G2-R1): `GET /v1/system/nodes/{node_id}/inventory`; `None` reads the
     /// ID from readiness. The table is [`inventory_table`]'s key/value rows.
     NodeInventory(Option<String>),
+    /// `node storage-discoveries show [--node <node_id>]` (S1.6 task 5):
+    /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
+    /// [`storage_discoveries_table`]'s rows.
+    NodeStorageDiscoveries(Option<String>),
     /// `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles` with an empty
     /// body; the bundle to stdout, or into the new 0600 file `output_file`.
     SupportBundleCreate {
@@ -691,6 +703,9 @@ impl Command {
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             Command::NodeReservations(None) => Some(Command::NodeReservations(Some(id))),
             Command::NodeInventory(None) => Some(Command::NodeInventory(Some(id))),
+            Command::NodeStorageDiscoveries(None) => {
+                Some(Command::NodeStorageDiscoveries(Some(id)))
+            }
             _ => None,
         }
     }
@@ -992,6 +1007,83 @@ pub(crate) fn inventory_table(body: &[u8]) -> Option<String> {
         };
         s.push_str(format!("{k:<w$}  {val}").trim_end());
         s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `node storage-discoveries show` table (S1.6 task 5, view v1): a header row MOUNT, ATTACHMENT, QUALIFICATION,
+/// MEDIA, DESCRIPTOR, OCCUPIED, EXCLUDED, SIZE, FREE (the exact byte integers the body carries) and FS-UUID, then one row
+/// per discovery in the body's order; the attachment carries its transport (`host-exported/rdma`), a null or empty
+/// value is `-`, a control character or a space is shown as `?`, so a value cannot add a row or a column, and a
+/// truncated report ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body
+/// is not the view, and the raw body is printed instead.
+pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::storage_discoveries::NodeStorageDiscoveriesView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || c.is_whitespace() {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let opt = |s: &Option<String>| cell(s.as_deref().unwrap_or_default());
+    let mut rows: Vec<Vec<String>> = vec![
+        [
+            "MOUNT",
+            "ATTACHMENT",
+            "QUALIFICATION",
+            "MEDIA",
+            "DESCRIPTOR",
+            "OCCUPIED",
+            "EXCLUDED",
+            "SIZE",
+            "FREE",
+            "FS-UUID",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    for d in &v.discoveries {
+        let attachment = match &d.transport {
+            Some(t) => format!("{}/{t}", d.attachment),
+            None => d.attachment.clone(),
+        };
+        rows.push(vec![
+            cell(&d.mount_ref),
+            cell(&attachment),
+            cell(&d.qualification),
+            cell(&d.media_class),
+            cell(&d.descriptor),
+            if d.occupied { "yes" } else { "no" }.to_owned(),
+            opt(&d.excluded),
+            cell(&d.size_bytes),
+            cell(&d.free_bytes),
+            opt(&d.fs_uuid),
+        ]);
+    }
+    let mut w = [0usize; 10];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
     }
     Some(s)
 }
@@ -1300,6 +1392,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
         Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
+        Command::NodeStorageDiscoveries(Some(id)) => {
+            Some(nv_stx_mgmt_api::storage_discoveries::storage_discoveries_path(id))
+        }
         Command::SystemAuditList { page_size, cursor } => Some(with_query(
             AUDIT_PATH,
             &[
@@ -1352,6 +1447,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
+        | Command::NodeStorageDiscoveries(None)
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::FamilyStatus(_)
@@ -1999,6 +2095,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "inventory", "show"], None) => {
             Command::NodeInventory(node_flag.map(node_id).transpose()?)
         }
+        (["node", "storage-discoveries", "show"], None) => {
+            Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
             output_file: output_file.map(PathBuf::from),
@@ -2342,6 +2441,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
+                 `node storage-discoveries show [--node <node_id>]`, \
                  `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
@@ -2435,11 +2535,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeResourcePolicy(_)
                 | Command::NodeReservations(_)
                 | Command::NodeInventory(_)
+                | Command::NodeStorageDiscoveries(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
-                    `node resource-policy get`, `node reservations show` and `node inventory show` only"
+                    `node resource-policy get`, `node reservations show`, `node inventory show` and \
+                    `node storage-discoveries show` only"
                 .to_owned(),
         );
     }
@@ -3225,7 +3327,8 @@ pub(crate) fn run_paced(
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
-        | Command::NodeInventory(None) => {
+        | Command::NodeInventory(None)
+        | Command::NodeStorageDiscoveries(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -3704,6 +3807,7 @@ pub(crate) fn run_paced(
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::NodeReservations(_) => reservations_table(&body),
                     Command::NodeInventory(_) => inventory_table(&body),
+                    Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),

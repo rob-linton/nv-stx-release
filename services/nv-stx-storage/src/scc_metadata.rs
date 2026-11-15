@@ -1,7 +1,8 @@
 //! Storage's end of its supervisor channel (SEAM-17 §3.21.1; SEAM-19 §3.7; SEAM-12 `svc.supervisor` 0x0005) for the
 //! linked CP-019 metadata handler: `Hello` → `HelloAck` offering `mgmt-handler.v1:metadata`, then `ProductDispatch`
 //! (role `metadata`) → `ProductDispatchResult` (§3.2.1; KMS slice 2e (ii-a1), nv-stx5's placement of 13 November 2026).
-//! The other SCC messages (`Readiness`, `Drain`, ...) are not served here yet.
+//! It also answers `StorageDiscoveryQuery` with one `StorageDiscoveryReport` from a read-only discovery pass (S1.6
+//! task 5, `crate::scc_discovery`). The other SCC messages (`Readiness`, `Drain`, ...) are not served here yet.
 //!
 //! - **Socket**: `/run/nv-stx/supervisor/storage/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`, bound through the SEAM-12
 //!   `Binder` (registry row 0x0005, role `storage`) with group `nvstx-agent`; the release's `tmpfiles.d` creates
@@ -46,7 +47,7 @@ use nv_stx_mgmt_api::dispatch::{self, DispatchRefusal, DispatchRequest, Dispatch
 use nv_stx_mgmt_api::scc::{
     self, ARTIFACT_DIGEST_LEN, Assembled, DispatchAssembler, HOST_METHOD_METADATA_DISPATCH,
     HandlerRole, HelloAck, MAX_PACKET_BYTES, Origin, PartRefusal, Refused, Role,
-    SCC_PROTOCOL_MAJOR, SCC_PROTOCOL_MINOR, ScBody, split_dispatch_result,
+    SCC_PROTOCOL_MAJOR, SCC_PROTOCOL_MINOR, ScBody, StorageDiscoveryReport, split_dispatch_result,
 };
 use nv_stx_net::bind::{BindPlan, UnixSeqpacketConn, UnixSeqpacketListener, bind_unix_seqpacket};
 use nv_stx_net::proc_ids::{self, ProcessIds};
@@ -218,6 +219,8 @@ pub(crate) struct Session<'a, H: MetadataHandler + ?Sized> {
     handler: &'a H,
     opened: bool,
     parts: DispatchAssembler,
+    /// (S1.6 task 5) The read-only discovery behind `StorageDiscoveryQuery`; `None` answers an error report.
+    discover: Option<&'a dyn crate::pools::Discover>,
 }
 
 impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
@@ -227,7 +230,53 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             handler,
             opened: false,
             parts: DispatchAssembler::new(dispatch::MAX_REQUEST_ENCODED_BYTES),
+            discover: None,
         }
+    }
+
+    /// The session answering `StorageDiscoveryQuery` from `discover` (S1.6 task 5).
+    pub(crate) fn with_discovery(
+        mut self,
+        discover: Option<&'a dyn crate::pools::Discover>,
+    ) -> Self {
+        self.discover = discover;
+        self
+    }
+
+    /// One `StorageDiscoveryQuery` (S1.6 task 5; SEAM-17 §3.21.1): a `request_id` of 0 closes the session; otherwise one
+    /// read-only discovery pass answered by one report (`crate::scc_discovery`). It runs on this connection's thread,
+    /// as a dispatch does: the agent serves one exchange at a time on its session and bounds its own wait.
+    fn discovery(&self, request_id: u64) -> Next {
+        if request_id == 0 {
+            return Next::Close("a StorageDiscoveryQuery without a request_id");
+        }
+        let report = match self.discover {
+            Some(d) => crate::scc_discovery::report(
+                request_id,
+                d.discover(),
+                crate::product_start::synced_ms(),
+            ),
+            None => {
+                tracing::warn!(
+                    "storage discovery query: no discovery source; answered an error report"
+                );
+                StorageDiscoveryReport {
+                    request_id,
+                    error: err::ERR_UNSUPPORTED
+                        .name()
+                        .unwrap_or("ERR_INTERNAL")
+                        .to_owned(),
+                    ..StorageDiscoveryReport::default()
+                }
+            }
+        };
+        tracing::info!(
+            entries = report.discoveries.len(),
+            truncated = report.truncated,
+            error = %report.error,
+            "storage discovery query answered"
+        );
+        Next::Answer(vec![ScBody::StorageDiscoveryReport(report)])
     }
 
     /// Takes one received packet.
@@ -281,6 +330,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                     }
                 }
             }
+            (true, ScBody::StorageDiscoveryQuery(q)) => self.discovery(q.request_id),
             (true, _) => Next::Close("a message the role does not accept"),
         }
     }
@@ -462,6 +512,7 @@ pub(crate) fn bind(
 fn serve_agent<H: MetadataHandler + ?Sized>(
     ep: &Endpoint,
     handler: &H,
+    discover: Option<&dyn crate::pools::Discover>,
     conn: &UnixSeqpacketConn,
     peer_uid: u32,
 ) -> Result<u32, String> {
@@ -469,7 +520,7 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
         tracing::warn!(peer_uid, refusal = %why, "supervisor socket peer refused");
         return Err(format!("peer refused: {why}"));
     }
-    let mut session = Session::new(&ep.launch, handler);
+    let mut session = Session::new(&ep.launch, handler).with_discovery(discover);
     let mut buf = vec![0u8; MAX_PACKET_BYTES];
     let mut packets = 0u32;
     loop {
@@ -493,7 +544,11 @@ fn serve_agent<H: MetadataHandler + ?Sized>(
 }
 
 /// Accepts agent connections for ever, one thread each, at most [`MAX_AGENT_CONNECTIONS`] at once.
-pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, handler: &Arc<H>) {
+pub(crate) fn accept_loop<H: MetadataHandler + 'static>(
+    ep: &Arc<Endpoint>,
+    handler: &Arc<H>,
+    discover: Option<&Arc<dyn crate::pools::Discover>>,
+) {
     loop {
         let (conn, cred) = match ep.listener.accept() {
             Ok(c) => c,
@@ -509,11 +564,11 @@ pub(crate) fn accept_loop<H: MetadataHandler + 'static>(ep: &Arc<Endpoint>, hand
             tracing::warn!(peer_uid, "supervisor socket busy: connection closed unread");
             continue;
         }
-        let (ep2, h) = (Arc::clone(ep), Arc::clone(handler));
+        let (ep2, h, d) = (Arc::clone(ep), Arc::clone(handler), discover.cloned());
         let spawned = std::thread::Builder::new()
             .name("storage-scc".to_owned())
             .spawn(move || {
-                match serve_agent(&ep2, &*h, &conn, peer_uid) {
+                match serve_agent(&ep2, &*h, d.as_deref(), &conn, peer_uid) {
                     Ok(packets) => tracing::debug!(packets, "supervisor connection ended"),
                     Err(e) => tracing::warn!(error = %e, "supervisor connection closed"),
                 }
@@ -1374,6 +1429,9 @@ pub(crate) fn start(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
+    // S1.6 task 5: the storage discovery query reads the host under the signed catalog's cluster, as the pool opening
+    // does (zero without a catalog: IDs are never zero, so no descriptor reads as ours)
+    let cluster = catalog.cluster().map_or([0; 16], |c| *c.as_bytes());
     spawn(
         ProductHandler::new(
             authority.clone(),
@@ -1385,11 +1443,12 @@ pub(crate) fn start(
             time,
         )
         .with_statement_digest(statement_digest),
+        Arc::new(crate::pools::HostDiscovery::host(cluster)),
     );
 }
 
-/// [`start`]'s body over an already built handler.
-fn spawn(handler: ProductHandler) {
+/// [`start`]'s body over an already built handler and the discovery behind the storage discovery query.
+fn spawn(handler: ProductHandler, discover: Arc<dyn crate::pools::Discover>) {
     let launch = match SccLaunch::from_process() {
         Ok(l) => l,
         Err(e) => {
@@ -1418,7 +1477,7 @@ fn spawn(handler: ProductHandler) {
     let handler = Arc::new(handler);
     let spawned = std::thread::Builder::new()
         .name("storage-scc-accept".to_owned())
-        .spawn(move || accept_loop(&ep, &handler));
+        .spawn(move || accept_loop(&ep, &handler, Some(&discover)));
     if let Err(e) = spawned {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }

@@ -76,6 +76,9 @@ pub mod search;
 /// Role and provider upgrades, served for `native-dependency` only (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b):
 /// `/v1/system/service-upgrades`.
 pub mod service_upgrade;
+/// The node's storage discoveries (SEAM-17 §3.12 node routes; SEAM-04 §3.2 `StorageDiscovery`):
+/// `GET /v1/system/nodes/{node_id}/storage-discoveries`.
+pub mod storage_discoveries;
 /// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
 pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.

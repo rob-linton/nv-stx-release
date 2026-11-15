@@ -194,6 +194,9 @@ pub(crate) struct ClaimHost {
     /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
     /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
     pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    /// The storage role's SCC behind node `GET /v1/system/nodes/{node_id}/storage-discoveries` (S1.6 task 5): the
+    /// agent's one storage SCC handle; `None` until attached, and the route answers 503 `ERR_DEPENDENCY_UNAVAILABLE`.
+    pub(crate) storage_scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -358,6 +361,7 @@ impl ClaimHost {
                 cluster_verifier: None,
                 cluster_dispatch: None,
                 racks_dispatch: None,
+                storage_scc: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -632,6 +636,15 @@ impl ClaimHost {
         dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     ) -> Self {
         self.racks_dispatch = dispatch;
+        self
+    }
+
+    /// The storage role's SCC behind node `/storage-discoveries` (S1.6 task 5).
+    pub(crate) fn with_storage_scc(
+        mut self,
+        scc: Option<Arc<dyn super::cluster_session::StorageScc>>,
+    ) -> Self {
+        self.storage_scc = scc;
         self
     }
 

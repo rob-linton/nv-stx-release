@@ -832,6 +832,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.reservations.get" => node_reservations(&params, row.roles, &session, host),
         // G2-R1..R3: the startup inventory report (SEAM-11 §3.5), self only, for node.admin only
         "system.nodes.inventory.get" => node_inventory(&params, row.roles, &session, host),
+        // S1.6 task 5: storage's read-only discovery pass over the SCC, self only, for node.admin only
+        "system.nodes.storage_discoveries.get" => {
+            node_storage_discoveries(&params, row.roles, &session, host).await
+        }
         // G2-R4/R5: the node-local support bundle, for node.admin only
         "system.support_bundles.create" => support_bundle(&rq.body, &session, host),
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
@@ -1180,6 +1184,51 @@ fn node_inventory(
     match super::inventory::inventory_view(host.inventory.as_ref(), *host.node.as_bytes(), own) {
         Some(view) => json_200(&view),
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/storage-discoveries` (SEAM-17 §3.12 node routes, §3.21.1 `StorageDiscoveryReport`;
+/// S1.6 task 5): the node's storage discoveries, self only at node.admin, the guards before the source as for the
+/// inventory. The source is one `StorageDiscoveryQuery` to the storage role over the agent's storage SCC, off the
+/// runtime and bounded as every exchange on that session is (`cluster_session::SupervisorStorageScc`). No storage
+/// role, no answer in time, a failed pass or a report that breaks a field rule is 503, never an empty list (SEAM-17
+/// INV-MGT-04). No entity tag.
+async fn node_storage_discoveries(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    let Some(scc) = host.storage_scc.clone() else {
+        return unavailable();
+    };
+    match tokio::task::spawn_blocking(move || scc.storage_discovery()).await {
+        Ok(Ok(report)) if report.error.is_empty() => json_200(
+            &nv_stx_mgmt_api::storage_discoveries::NodeStorageDiscoveriesView::from_report(
+                own, &report,
+            ),
+        ),
+        // SEAM-17 INV-MGT-04: storage's failed pass is unavailable, never an empty list
+        Ok(Ok(report)) => {
+            tracing::warn!(
+                err.code = %report.error,
+                "storage discoveries: storage's discovery pass failed; answered 503"
+            );
+            unavailable()
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "storage discoveries: no answer from storage over the SCC; answered 503");
+            unavailable()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "storage discoveries: the SCC task did not finish; answered 503");
+            unavailable()
+        }
     }
 }
 

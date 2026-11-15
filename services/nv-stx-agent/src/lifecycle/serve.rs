@@ -1091,6 +1091,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )))
             // S1.18 issuer: the product realm's login (mgmt::cluster_login::ProductLogin over this storage SCC), late-bound
             .with_product_login_slot(product_login)
+            // S1.6 task 5: node /storage-discoveries asks storage's read-only discovery over the same storage SCC
+            // (503 until the storage launch above holds a launch the helper ran)
+            .with_storage_scc(Some(std::sync::Arc::clone(&storage_scc)
+                as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>))
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
             .with_cluster_dispatch(Some(std::sync::Arc::new(

@@ -899,6 +899,41 @@
           }
         }
       },
+      "NodeStorageDiscoveries": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/storage-discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; view v1, S1.6 task 5): nv-stx-mgmt-api `storage_discoveries::NodeStorageDiscoveriesView`, mapped from the report nv-stx-storage sent after one read-only SEAM-04 §3.2 discovery pass. discoveries is sorted by mount_ref, at most 64; truncated is true when the pass found more. Each discovery mirrors one SEAM-04 StorageDiscovery: fs_uuid and fs_uuid_source are null when no fs UUID was found (never guessed); transport is set for a host-exported attachment only; descriptor is the state at nv-stx/POOL.desc only (none, ours or foreign), never its bytes or IDs; excluded is the reason the device is never an enrollment candidate, or null. Every string is at most 256 bytes with no control character. observed_unix_ms, size_bytes and free_bytes are decimal strings. A response view: clients ignore members they do not know",
+        "required": ["node_id", "observed_unix_ms", "truncated", "discoveries"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "observed_unix_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "truncated": { "type": "boolean" },
+          "discoveries": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["mount_ref", "fs_uuid", "fs_uuid_source", "device_id_kind", "device_id", "device_serial", "attachment", "transport", "size_bytes", "free_bytes", "media_class", "descriptor", "occupied", "qualification", "excluded"],
+              "properties": {
+                "mount_ref": { "type": "string", "maxLength": 256 },
+                "fs_uuid": { "type": ["string", "null"], "maxLength": 256 },
+                "fs_uuid_source": { "type": ["string", "null"], "maxLength": 256 },
+                "device_id_kind": { "type": "string", "maxLength": 256 },
+                "device_id": { "type": "string", "maxLength": 256 },
+                "device_serial": { "type": "string", "maxLength": 256 },
+                "attachment": { "type": "string", "maxLength": 256 },
+                "transport": { "type": ["string", "null"], "maxLength": 256 },
+                "size_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "free_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "media_class": { "type": "string", "maxLength": 256 },
+                "descriptor": { "type": "string", "maxLength": 256 },
+                "occupied": { "type": "boolean" },
+                "qualification": { "type": "string", "maxLength": 256 },
+                "excluded": { "type": ["string", "null"], "maxLength": 256 }
+              }
+            }
+          }
+        }
+      },
       "AuditEventList": {
         "type": "object",
         "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",

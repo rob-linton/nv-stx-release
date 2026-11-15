@@ -581,6 +581,31 @@
       }
     },
     {
+      "operation": "system.nodes.storage_discoveries.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/storage-discoveries",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.storage_discoveries.get" },
+      "roles": ["node.admin"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeStorageDiscoveries",
+      "openapi": {
+        "summary": "This node's storage discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; SEAM-04 §3.2 StorageDiscovery; S1.6 task 5): the agent asks its nv-stx-storage role over the supervisor channel (StorageDiscoveryQuery, a bounded wait) and storage answers from one read-only discovery pass (SEAM-04 CT-PF-30: nothing is written, formatted or claimed). One entry per discovered mount, sorted by mount_ref, at most 64 (truncated true when the pass found more): mount_ref, fs_uuid and its source (null when none was found, never guessed), the device identity (device_id_kind, device_id in hex, device_serial), attachment and its transport, size_bytes and free_bytes (decimal strings), media_class, descriptor (the state at nv-stx/POOL.desc only: none, ours or foreign), occupied, qualification and excluded (the reason, or null); observed_unix_ms is storage's synchronised clock at the pass (\"0\" when it had none). Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no storage role launched, one that does not answer in time, a failed discovery pass or a report that breaks a field rule is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list. No ETag",
+        "success": { "status": 200, "description": "The node's storage discoveries" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.audit.list",
       "method": "GET",
       "path_template": "/v1/system/audit",
