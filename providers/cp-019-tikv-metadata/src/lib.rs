@@ -20,6 +20,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+/// S1.18 (C) slice 1: the T2 administrative audit append in the caller's transaction, with the SEAM-18 §3.9 head-lag
+/// bound.
+pub mod audit_t2;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
@@ -73,6 +76,10 @@ pub mod read_snapshot;
 pub mod record_value;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
+/// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
+pub mod scope_limits;
+/// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
+pub mod scope_usage;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

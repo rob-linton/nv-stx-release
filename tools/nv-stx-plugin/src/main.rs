@@ -51,12 +51,13 @@ nv-stx-plugin test [--dir <project>] [--host-only]\n       \
 nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--meta <key>=<value>]... [--content-type <type>] \
 [--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only] \
-[--body <file>, object.committed only]\n       \
+[--body <file>, object.committed only] [--webhook-destinations <file.toml>]\n       \
 nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
 [--config <file.json>] [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
 nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
 [--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
-nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>] \
+[--webhook-destinations <file.toml>]\n       \
 nv-stx-plugin core recover --session <ds_…> --card <nd_…> --inspect --ssh-host <host[:port]> \
 --ssh-key-file <0600 path> [--profile <nv-stxctl profile>] [--nv-stxctl <path>] [--json]";
 
