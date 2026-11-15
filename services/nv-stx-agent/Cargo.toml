@@ -31,8 +31,10 @@ bed-probe-root = []
 # `dev.faults.arm` arms a fault (in memory) instead of answering `unsupported_feature`. Off by default, in neither
 # `default` nor `generic`; adds no dependency. Such a build is `development_only = true` (per SEAM-19 §3.14):
 # `nv-stx-package`'s `is_development_only` and `nv-stx-build`'s `failpoint_feature` name `dev-failpoints`, so
-# `pack` marks it and `xtask dist` refuses it in any graph at a profile other than `dev` (INV-WS-15)
-dev-failpoints = []
+# `pack` marks it and `xtask dist` refuses it in any graph at a profile other than `dev` (INV-WS-15). S2.13 PR-3: it also
+# relays storage failpoints to nv-stx-storage over the SCC, so it enables nv-stx-mgmt-api's feature of the same name
+# (the `FaultArm`/`FaultDisarm` messages), which dist refuses alike.
+dev-failpoints = ["nv-stx-mgmt-api/dev-failpoints"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
