@@ -60,11 +60,16 @@ pub(in crate::exec) fn bed(tag: &str) -> Bed {
 
 /// [`bed`] whose segments roll over past `target` bytes.
 fn bed_sized(tag: &str, target: u64) -> Bed {
+    bed_of(tag, 6, target)
+}
+
+/// [`bed_sized`] with `n` pools (S4.12b A2: 7 for a 5+2 layout).
+fn bed_of(tag: &str, n: u8, target: u64) -> Bed {
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let mut roots = Vec::new();
     let mut stores = Vec::new();
     let mut pools = Vec::new();
-    for i in 0..6u8 {
+    for i in 0..n {
         let (p, a) = ([0x90 + i; 16], [0xA0 + i; 16]);
         let (root, store) = real_pool_sized(&format!("{tag}-{i}"), p, a, &ids, target);
         roots.push(root);
@@ -357,6 +362,23 @@ async fn publish_ready(
     let sha = *ready.sha256();
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
     let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
+    // S4.12b A2: a body over one page is published in chunks of 16 records, each its own commit and manifest
+    let chunks: Vec<nv_stx_object_io::pipeline::publication::ChunkIds> = (0
+        ..nv_stx_object_io::pipeline::publication::chunk_count(ready.receipts().len()))
+        .map(|i| {
+            let i = u8::try_from(i).unwrap();
+            nv_stx_object_io::pipeline::publication::ChunkIds {
+                commit_id: CommitId::from_bytes([
+                    0x62, i, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                ])
+                .unwrap(),
+                manifest_id: ManifestId::from_bytes([
+                    0x72, i, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                ])
+                .unwrap(),
+            }
+        })
+        .collect();
     let md = Mem::default();
     publish(
         &md,
@@ -372,7 +394,7 @@ async fn publish_ready(
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
-            chunks: &[],
+            chunks: &chunks,
             audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
@@ -1427,8 +1449,17 @@ fn ec_plan_of<'b>(
     bed: &'b Bed,
     ctx: &nv_stx_types::context::RequestContext,
 ) -> nv_stx_object_io::pipeline::ec::EcPlan<'b> {
+    ec_plan_with(bed, ctx, "4+2")
+}
+
+/// [`ec_plan_of`] under `layout` (`"k+m"`).
+fn ec_plan_with<'b>(
+    bed: &'b Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    layout: &str,
+) -> nv_stx_object_io::pipeline::ec::EcPlan<'b> {
     let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
-    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let layout = crate::ec::parse_layout(layout, true, bed.pools.len()).unwrap();
     let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
         .unwrap()
         .unwrap();
@@ -2223,8 +2254,8 @@ pub(in crate::exec) fn assert_three_copies(m: &Measured, records: usize, what: &
 /// plan is taken with `ec_limits`' even cut (2 stripes of 4 records of 2 MiB + 1), and the same independent
 /// measurement as the copies cases reads it as coded: 2 StripeDescriptor rows, 8 data and 4 parity records with one
 /// placement each, two records per pool by CP-014's scan, one copy of its bytes on disk (not 3), read back whole and
-/// with its first data record's pool lost. Bodies over one page of stripes (over 64 MiB) are still copied
-/// (`put_tests`' `ec_plain_case_a_route_multistripe`, through the route at a scaled record size).
+/// with its first data record's pool lost. S4.12b A2: bodies over one page of stripes (over 64 MiB) are coded too, in
+/// chunks (`put_tests`' `ec_plain_case_a_route_multistripe`, through the route at a scaled record size).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ec_plain_case_a_full_size_session_multistripe() {
     const BIG: usize = (16 << 20) + 1;
@@ -2680,9 +2711,23 @@ async fn put_striped(
     body: &[u8],
     tag: u8,
 ) -> (Mem, PutRequest, nv_stx_object_io::pipeline::put::PutReady) {
+    put_coded(bed, key, body, tag, 4, &EngineLimits::DEFAULT).await
+}
+
+/// [`put_striped`] under the layout `k + (pools - k)` with engine `limits` before the cut (S4.12b A2: 5+2 on seven
+/// pools at a scaled record size). A body over one page takes the stream lane at `begin` and, once coded, writes
+/// nothing on its stream.
+async fn put_coded(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    tag: u8,
+    k: u8,
+    limits: &EngineLimits,
+) -> (Mem, PutRequest, nv_stx_object_io::pipeline::put::PutReady) {
     let ctx = ctx();
     let req = put_req(body.len() as u64, key);
-    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    let limits = ec_limits(req.len, k, limits).unwrap();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
     let mut s = PutSession::begin(
         &ctx,
@@ -2693,7 +2738,20 @@ async fn put_striped(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
-    assert!(tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_of(bed, &ctx))).unwrap());
+    let over_one_page = s.planned() > 16;
+    assert_eq!(
+        s.stream().is_some(),
+        over_one_page,
+        "harness: the stream lane"
+    );
+    let layout = format!("{k}+{}", bed.pools.len() - usize::from(k));
+    assert!(
+        tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_with(bed, &ctx, &layout))).unwrap()
+    );
+    assert!(
+        s.stream().is_none(),
+        "a coded PUT writes nothing on a stream"
+    );
     let ready = feed(s, body, tag).await;
     let md = publish_ready(&ctx, &req, &ready).await;
     (md, req, ready)
@@ -2720,19 +2778,32 @@ async fn assert_striped(
     body: &[u8],
     stripes: usize,
 ) {
+    assert_stripes(bed, md, ready, body, stripes, 4, &EngineLimits::DEFAULT).await;
+}
+
+/// [`assert_striped`] for a layout `k + m` with `m` = the bed's pools beyond `k` (data record `i` on pool `i mod k`,
+/// parity `i` on pool `k + i`), cut from engine `limits`; bytes stored `(k + m) / k` of the body by the receipts and by
+/// the non-zero bytes on disk (and, at the product's record size, by the files' lengths as A1 measured).
+async fn assert_stripes(
+    bed: &Bed,
+    md: &Mem,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    body: &[u8],
+    stripes: usize,
+    k8: u8,
+    limits: &EngineLimits,
+) {
+    let k = usize::from(k8);
+    let n = bed.pools.len();
+    let m = n - k;
     let len = body.len();
-    let rs = usize::try_from(
-        ec_limits(len as u64, 4, &EngineLimits::DEFAULT)
-            .unwrap()
-            .record_size,
-    )
-    .unwrap();
-    assert_eq!(len.div_ceil(rs), stripes * 4, "the even cut: n x k records");
+    let rs = usize::try_from(ec_limits(len as u64, k8, limits).unwrap().record_size).unwrap();
+    assert_eq!(len.div_ceil(rs), stripes * k, "the even cut: n x k records");
     assert!(ready.copies().is_none(), "never copied");
     let pool = |i: usize| [0x90 + u8::try_from(i).unwrap(); 16];
-    assert_eq!(ready.receipts().len(), stripes * 4);
+    assert_eq!(ready.receipts().len(), stripes * k);
     for (i, r) in ready.receipts().iter().enumerate() {
-        assert_eq!(r.locator.pool_id, pool(i % 4), "data record {i}");
+        assert_eq!(r.locator.pool_id, pool(i % k), "data record {i}");
     }
     let rows = ready.ec().expect("acknowledged with its stripes");
     assert_eq!(rows.stripes().len(), stripes);
@@ -2745,18 +2816,23 @@ async fn assert_striped(
                 .iter()
                 .map(|r| r.locator.pool_id)
                 .collect::<Vec<_>>(),
-            vec![pool(4), pool(5)],
+            (k..n).map(pool).collect::<Vec<_>>(),
             "stripe {j}'s parity"
         );
         let d = decode_stripe_descriptor(s.descriptor()).unwrap();
         assert_eq!(
-            (d.coding_scheme, d.k, d.m, d.members.len()),
-            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2, 6),
+            (
+                d.coding_scheme,
+                usize::from(d.k),
+                usize::from(d.m),
+                d.members.len()
+            ),
+            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, m, n),
             "stripe {j}"
         );
         assert_eq!(d.stripe_id, *s.stripe_id().as_bytes(), "stripe {j}");
         assert_eq!(d.fragment_length, rs as u64, "stripe {j}");
-        let (a, b) = (j * 4 * rs, ((j + 1) * 4 * rs).min(len));
+        let (a, b) = (j * k * rs, ((j + 1) * k * rs).min(len));
         assert_eq!(d.stripe_data_length, (b - a) as u64, "stripe {j}");
         // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice
         assert_eq!(
@@ -2770,13 +2846,13 @@ async fn assert_striped(
                 "stripe {j}: never the whole object's"
             );
         }
-        let members: Vec<RecordId> = ready.receipts()[j * 4..j * 4 + 4]
+        let members: Vec<RecordId> = ready.receipts()[j * k..j * k + k]
             .iter()
             .chain(s.parity())
             .map(|r| r.record_id)
             .collect();
-        for (i, (m, id)) in d.members.iter().zip(&members).enumerate() {
-            assert_eq!(m.record_id, *id.as_bytes(), "stripe {j} member {i}");
+        for (i, (mm, id)) in d.members.iter().zip(&members).enumerate() {
+            assert_eq!(mm.record_id, *id.as_bytes(), "stripe {j} member {i}");
         }
         stored += s
             .parity()
@@ -2791,25 +2867,45 @@ async fn assert_striped(
         .sum::<usize>();
     assert_eq!(
         stored,
-        len + stripes * 2 * rs,
-        "data plus 2 parity per stripe"
+        len + stripes * m * rs,
+        "data plus m parity per stripe"
     );
+    let want = n as f64 / k as f64;
     let ratio = stored as f64 / len as f64;
-    assert!((1.5..1.6).contains(&ratio), "receipts: {ratio} x the body");
-    let disk: u64 = bed.roots.iter().map(|r| walk(&r.0)).sum();
-    let ratio = disk as f64 / len as f64;
-    assert!((1.5..1.6).contains(&ratio), "on disk: {ratio} x the body");
+    assert!(
+        (want..want + 0.1).contains(&ratio),
+        "receipts: {ratio} x the body"
+    );
+    // A1's file-length oracle, at the product's record size (a small body's ratio is dominated by CP-014's zero-ahead
+    // tail, zeros the lane writes past its last record: 6.2 MiB per pool for the 10 MiB 5+2 case)
+    if limits.record_size == EngineLimits::DEFAULT.record_size {
+        let disk: u64 = bed.roots.iter().map(|r| walk(&r.0)).sum();
+        let ratio = disk as f64 / len as f64;
+        assert!(
+            (want..want + 0.1).contains(&ratio),
+            "on disk: {ratio} x the body"
+        );
+    }
+    // S4.12b A2, at any record size: the non-zero bytes on disk (the pseudo-random body and its parity, plus record
+    // framing; padding and zero-ahead tails are zeros) are (k + m) / k of the body, less its own zero bytes (1 in 256)
+    let nonzero: u64 = bed.roots.iter().map(|r| nonzero_bytes(&r.0)).sum();
+    let ratio = nonzero as f64 / len as f64;
+    assert!(
+        (want * 0.99..want + 0.1).contains(&ratio),
+        "non-zero bytes on disk: {ratio} x the body"
+    );
     // CP-014's own scan: every pool holds one member of each stripe, and the members are where the receipts say
     let scanned = on_pools(bed).await;
     for (p, held) in scanned.iter().enumerate() {
         assert_eq!(held.len(), stripes, "pool {p}: one member per stripe");
     }
     for (i, r) in ready.receipts().iter().enumerate() {
-        assert!(scanned[i % 4].contains(&r.record_id), "data record {i}");
+        assert!(scanned[i % k].contains(&r.record_id), "data record {i}");
     }
     for s in rows.stripes() {
-        assert!(scanned[4].contains(&s.parity()[0].record_id));
-        assert!(scanned[5].contains(&s.parity()[1].record_id));
+        for (i, p) in s.parity().iter().enumerate() {
+            assert!(scanned[k + i].contains(&p.record_id));
+        }
     }
     // the published rows
     let descriptors = md.rows_of::<StripeDescriptorBody>();
@@ -2823,8 +2919,8 @@ async fn assert_striped(
     let entries = md.rows_of::<RecordDirectoryEntry>();
     assert_eq!(
         entries.len(),
-        stripes * 6,
-        "4 data and 2 parity entries per stripe"
+        stripes * n,
+        "k data and m parity entries per stripe"
     );
     for s in rows.stripes() {
         let mut on: Vec<(u32, Vec<u8>)> = entries
@@ -2847,25 +2943,57 @@ async fn assert_striped(
         on.sort_unstable();
         assert_eq!(
             on,
-            (0..6usize)
+            (0..n)
                 .map(|i| (u32::try_from(i).unwrap(), pool(i).to_vec()))
                 .collect::<Vec<_>>(),
-            "member i on pool i: six distinct pools"
+            "member i on pool i: k + m distinct pools"
         );
     }
+}
+
+/// The non-zero bytes of every file under `dir`.
+fn nonzero_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            if e.metadata().unwrap().is_dir() {
+                nonzero_bytes(&e.path())
+            } else {
+                std::fs::read(e.path())
+                    .unwrap()
+                    .iter()
+                    .filter(|b| **b != 0)
+                    .count() as u64
+            }
+        })
+        .sum()
 }
 
 /// A1 GET oracle: the whole object reads back exact; a range across each stripe boundary reads back exact; and with
 /// every pair of the six pools lost (15 pairs: each stripe loses the same two members) the whole object reads back
 /// exact, rebuilt stripe by stripe.
 async fn reads_striped(bed: &Bed, md: Mem, req: &PutRequest, body: &[u8], stripes: usize) {
+    reads_stripes(bed, md, req, body, stripes, 4).await;
+}
+
+/// [`reads_striped`] for stripes of `k` data records, with every pair of the bed's pools lost.
+async fn reads_stripes(
+    bed: &Bed,
+    md: Mem,
+    req: &PutRequest,
+    body: &[u8],
+    stripes: usize,
+    k: usize,
+) {
     let len = body.len();
-    let rs = len.div_ceil(stripes * 4);
+    let rs = len.div_ceil(stripes * k);
+    let n = bed.pools.len();
     let engine = engine(bed, md);
     let (got, e) = read(&engine, req, None, scopes_without(&bed.pools, &[])).await;
     assert!(e.is_none() && got == body, "whole: {e:?}");
     for j in 1..stripes {
-        let edge = j * 4 * rs;
+        let edge = j * k * rs;
         let range = (edge - 4321, edge + 5000);
         let (got, e) = read(&engine, req, Some(range), scopes_without(&bed.pools, &[])).await;
         assert!(
@@ -2873,8 +3001,8 @@ async fn reads_striped(bed: &Bed, md: Mem, req: &PutRequest, body: &[u8], stripe
             "across stripe boundary {j}: {e:?}"
         );
     }
-    for a in 0..6 {
-        for b in a + 1..6 {
+    for a in 0..n {
+        for b in a + 1..n {
             let (got, e) = read(&engine, req, None, scopes_without(&bed.pools, &[a, b])).await;
             assert!(
                 e.is_none() && got == body,
@@ -3066,6 +3194,21 @@ impl CountingStore {
         }
         Ok(())
     }
+    /// Waits (at most 5 s) until no read has reached the store for 200 ms: a refused degraded GET's rebuild may still
+    /// issue member reads after the GET returned its error (seen once in A3's PRESERVE: stripe 1's parity reads counted
+    /// with the next range's), so a count taken right after it would charge them to the next GET.
+    async fn settle(&self) {
+        let mut seen = self.reads.lock().unwrap().len();
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let now = self.reads.lock().unwrap().len();
+            if now == seen {
+                return;
+            }
+            seen = now;
+        }
+    }
+
     /// The distinct records read since the last call, and resets the count; `lost` becomes the next GET's losses.
     fn take(&self, lost: &[RecordId]) -> std::collections::BTreeSet<[u8; 16]> {
         *self.lost.lock().unwrap() = lost.to_vec();
@@ -3111,6 +3254,40 @@ impl EncodedStore for CountingStore {
     }
 }
 
+/// A GET engine over `md`'s rows whose store is a [`CountingStore`] over `bed`'s drives, with the test coder injected.
+fn counting_engine(bed: &Bed, md: Mem) -> (GetEngine<Snaps>, Arc<CountingStore>) {
+    let store = Arc::new(CountingStore {
+        inner: Arc::clone(&bed.set),
+        reads: Mutex::new(Vec::new()),
+        lost: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
+    });
+    let slots = nv_stx_kernel::resources::buffers::HostPool::new(
+        nv_stx_kernel::resources::buffers::PoolConfig {
+            slots: 8,
+            slot_bytes: crate::pools::GET_SLOT_BYTES,
+            align: 64,
+        },
+    )
+    .unwrap();
+    let engine = GetEngine::start(
+        Snaps(md),
+        Arc::clone(&store),
+        slots,
+        ReadConfig {
+            read_workers: 2,
+            verify_workers: 2,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    (engine, store)
+}
+
 /// S4.12b A3 (H1: multi-stripe GET and range rebuild need no change), on a 3-stripe body (33 MiB: 12 records of
 /// 2.75 MiB), the GET's every record read counted by its store:
 /// - ALLOW (1): a range inside stripe 1 reads exactly the stripe-1 data records it touches, and no member of stripe 0
@@ -3144,35 +3321,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
     let set = |ids: &[RecordId]| -> std::collections::BTreeSet<[u8; 16]> {
         ids.iter().map(|r| *r.as_bytes()).collect()
     };
-    let store = Arc::new(CountingStore {
-        inner: Arc::clone(&bed.set),
-        reads: Mutex::new(Vec::new()),
-        lost: Mutex::new(Vec::new()),
-        gate: Mutex::new(None),
-    });
-    let slots = nv_stx_kernel::resources::buffers::HostPool::new(
-        nv_stx_kernel::resources::buffers::PoolConfig {
-            slots: 8,
-            slot_bytes: crate::pools::GET_SLOT_BYTES,
-            align: 64,
-        },
-    )
-    .unwrap();
-    let engine = GetEngine::start(
-        Snaps(md),
-        Arc::clone(&store),
-        slots,
-        ReadConfig {
-            read_workers: 2,
-            verify_workers: 2,
-            decode_workers: 1,
-            depth: 4,
-            max_streams: 2,
-            readahead: 2,
-            respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
-        },
-    );
-    assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    let (engine, store) = counting_engine(&bed, md);
     let all = || scopes_without(&bed.pools, &[]);
     store.take(&[]);
 
@@ -3208,6 +3357,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
     let range = (4 * rs, 8 * rs);
     let (got, e) = read(&engine, &req, Some(range), all()).await;
     refused("(3) m + 1 of stripe 1 lost", &got, e);
+    store.settle().await;
     let read3 = store.take(&lost3);
     assert!(
         read3.is_subset(&members_of(1)),
@@ -3232,6 +3382,170 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
             read.is_disjoint(&set(&lost3)),
             "(3) PRESERVE {what}: a lost member was read: {read:?}"
         );
+    }
+}
+
+// ---- S4.12b A2: an erasure-coded body over one page (the stream lane), published in chunks of 16 records ----
+
+/// `md`'s rows in a fresh [`Mem`] (a second GET engine over the same publication).
+fn rows_copy(md: &Mem) -> Mem {
+    let m = Mem::default();
+    *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    m
+}
+
+/// The version is published in chunks: one ASSEMBLY root over `chunks` chunk entries, and `chunks` leaf pages of 16
+/// records each but the last, `records` in all (CP-019's rows, decoded by SEAM-04's own page codec).
+fn assert_chunked(md: &Mem, records: usize, chunks: usize) {
+    use nv_stx_format::manifest::{AuthTagPolicy, Entries, decode_manifest_page};
+    let pages: Vec<_> = md
+        .rows_of::<nv_stx_metadata::records::record_directory::ManifestPageBody>()
+        .iter()
+        .map(|p| decode_manifest_page(p.as_bytes(), AuthTagPolicy::Absent).unwrap())
+        .collect();
+    assert_eq!(pages.len(), chunks + 1, "the chunks' leaves and the root");
+    let roots: Vec<_> = pages.iter().filter(|p| p.assembly).collect();
+    assert_eq!(roots.len(), 1, "one ASSEMBLY root");
+    assert!(
+        matches!(&roots[0].entries, Entries::Part(e) if e.len() == chunks),
+        "the root names every chunk"
+    );
+    let mut leaves: Vec<usize> = pages
+        .iter()
+        .filter(|p| !p.assembly)
+        .map(|p| match &p.entries {
+            Entries::Leaf(e) => e.len(),
+            _ => panic!("a chunk is a leaf page"),
+        })
+        .collect();
+    leaves.sort_unstable();
+    let mut want = vec![16; chunks - 1];
+    want.push(records - 16 * (chunks - 1));
+    want.sort_unstable();
+    assert_eq!(leaves, want, "16 records per chunk, the last the rest");
+}
+
+/// S4.12b A2 ALLOW (plan row A2, Rob q125): 64 MiB + 1 at 4+2 on six real pools, one byte past one page, is no longer
+/// copied: `ec_limits`' even cut makes 5 stripes of 20 records of 3355444 bytes; the session takes the stream lane at
+/// `begin` and, coded, writes nothing on it; publication stages 2 chunks (16 + 4 records) under one ASSEMBLY root. A1's
+/// oracle holds per stripe: member `i` on pool `i` (receipts, directory placements, CP-014's scan), one placement each
+/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, its own group digest by the test's SHA-256 of its
+/// slice, 5 descriptor rows verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
+/// them) and with every one of the 15 pool pairs lost: exact bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with_every_pair_of_pools_lost()
+ {
+    let bed = bed("s412b-a2-64m1");
+    let body = body_of((64 << 20) + 1);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a2-64m1", &body, 0xC1).await;
+    assert_eq!(
+        (
+            ready.receipts().len(),
+            ready
+                .ec()
+                .unwrap()
+                .stripes()
+                .iter()
+                .map(|s| s.parity().len())
+                .sum::<usize>()
+        ),
+        (20, 10),
+        "20 data and 10 parity records"
+    );
+    assert_striped(&bed, &md, &ready, &body, 5).await;
+    assert_chunked(&md, 20, 2);
+    reads_striped(&bed, md, &req, &body, 5).await;
+}
+
+/// S4.12b A2 DENY (SEAM-05 INV-IO-12; plan row A3's rule over pages), on 64 MiB + 1 at 4+2 (5 stripes, 2 chunks):
+/// - (1) three pools lost (m + 1 members of every stripe): a whole GET and a GET of the second chunk's stripe 4 alone
+///   are refused `IO_INTEGRITY_FAILURE` with 0 bytes;
+/// - (2) with only stripe 4 (records 16..20, the second chunk) losing m + 1 = 3 members (data 0 and 1, parity 0, by a
+///   counting store), a GET of stripe 4 is refused `IO_INTEGRITY_FAILURE` with 0 bytes, having read only stripe 4's
+///   members; PRESERVE: ranges in stripe 0, in stripe 3 (the end of the first chunk) and over stripe 4's healthy data
+///   records read exact, reading no lost member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_deny_m_plus_1_members_of_a_second_chunk_stripe_lost_is_refused_with_no_byte() {
+    let bed = bed("s412b-a2-deny");
+    let len = (64usize << 20) + 1;
+    let body = body_of(len);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a2-deny", &body, 0xC2).await;
+    assert_chunked(&md, 20, 2);
+    let rs = len.div_ceil(20);
+
+    // (1) three pools lost
+    let engine3 = engine(&bed, rows_copy(&md));
+    for lost in [[0, 1, 2], [0, 4, 5], [3, 4, 5]] {
+        for (what, range) in [("whole", None), ("stripe 4", Some((16 * rs, len)))] {
+            let (got, e) = read(&engine3, &req, range, scopes_without(&bed.pools, &lost)).await;
+            refused(&format!("(1) pools {lost:?} lost, {what}"), &got, e);
+        }
+    }
+
+    // (2) m + 1 members of stripe 4 lost
+    let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    let parity: Vec<RecordId> = ready.ec().unwrap().stripes()[4]
+        .parity()
+        .iter()
+        .map(|r| r.record_id)
+        .collect();
+    let set = |ids: &[RecordId]| -> std::collections::BTreeSet<[u8; 16]> {
+        ids.iter().map(|r| *r.as_bytes()).collect()
+    };
+    let members4 = set(&[data[16], data[17], data[18], data[19], parity[0], parity[1]]);
+    let lost = [data[16], data[17], parity[0]];
+    let (engine, store) = counting_engine(&bed, md);
+    let all = || scopes_without(&bed.pools, &[]);
+    store.take(&lost);
+    let (got, e) = read(&engine, &req, Some((16 * rs, len)), all()).await;
+    refused("(2) m + 1 of stripe 4 lost", &got, e);
+    store.settle().await;
+    let read4 = store.take(&lost);
+    assert!(read4.is_subset(&members4), "(2) only stripe 4: {read4:?}");
+    for (what, range) in [
+        ("inside stripe 0", (5, 4 * rs - 5)),
+        (
+            "inside stripe 3, the first chunk's end",
+            (12 * rs + 7, 16 * rs - 3),
+        ),
+        ("stripe 4's healthy data", (18 * rs + 1, len)),
+    ] {
+        let (got, e) = read(&engine, &req, Some(range), all()).await;
+        assert!(
+            e.is_none() && got == body[range.0..range.1],
+            "(2) PRESERVE {what}: {e:?}"
+        );
+        let r = store.take(&lost);
+        assert!(
+            r.is_disjoint(&set(&lost)),
+            "(2) PRESERVE {what}: a lost member was read: {r:?}"
+        );
+    }
+}
+
+/// S4.12b A2 ALLOW, k that does not divide 16 (plan row A2's 5+2), at a scaled record size (256 KiB, so the debug
+/// build stays quick) on seven real pools: 10 MiB + 7 is 9 stripes of 45 records of 233018 bytes, published in 3 chunks
+/// (16, 16, 13 records), so stripes 3 (records 15..19) and 6 (30..34) span two chunks. Per stripe: member `i` on pool
+/// `i`, 0 copies, 1.4x bytes, its own group digest, 9 descriptor rows; GET whole, across every stripe boundary and with
+/// every one of the 21 pairs of the 7 pools lost: exact. DENY: three pools lost is refused with 0 bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_pair_of_seven_pools_lost()
+ {
+    let bed = bed_of("s412b-a2-5p2", 7, 1 << 26);
+    let limits = EngineLimits {
+        record_size: 256 << 10,
+        ..EngineLimits::DEFAULT
+    };
+    let body = body_of((10 << 20) + 7);
+    let (md, req, ready) = put_coded(&bed, b"s412b-a2-5p2", &body, 0xC3, 5, &limits).await;
+    assert_eq!(ready.receipts().len(), 45);
+    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits).await;
+    assert_chunked(&md, 45, 3);
+    let engine3 = engine(&bed, rows_copy(&md));
+    reads_stripes(&bed, md, &req, &body, 9, 5).await;
+    for lost in [[0, 1, 2], [4, 5, 6], [0, 3, 6]] {
+        let (got, e) = read(&engine3, &req, None, scopes_without(&bed.pools, &lost)).await;
+        refused(&format!("pools {lost:?} lost"), &got, e);
     }
 }
 

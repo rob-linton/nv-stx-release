@@ -692,7 +692,73 @@ mod fault_arm {
                 expires_ms: 60_000,
             },
             cleanup: FaultCleanup::OnSessionStop,
+            selector: None,
             critical_keys: Vec::new(),
+        }
+    }
+
+    /// S2.13 PR-3: key 8, the storage selector. ALLOW: it encodes to the reference map (key 8 = {1: ns, 2: bucket,
+    /// 3: prefix}) and round trips; DENY: an empty or 1025-byte prefix, a short ID, an unknown nested key or a text
+    /// prefix is refused. Its Debug prints the prefix's length, never its bytes.
+    #[test]
+    fn dev_fault_arm_selector_round_trips_and_is_bounded() {
+        use nv_stx_console_proto::envelope::FaultSelector;
+        use nv_stx_types::id::{BucketId, NamespaceId};
+        let mut a = arm();
+        a.selector = Some(FaultSelector {
+            namespace_id: NamespaceId::from_bytes([0x4E; 16]).unwrap(),
+            bucket_id: BucketId::from_bytes([0x14; 16]).unwrap(),
+            key_prefix: b"fp-".to_vec(),
+        });
+        let sel = |ns: DValue, bk: DValue, p: DValue| map(vec![(1, ns), (2, bk), (3, p)]);
+        let good = sel(
+            DValue::Bytes(vec![0x4E; 16]),
+            DValue::Bytes(vec![0x14; 16]),
+            DValue::Bytes(b"fp-".to_vec()),
+        );
+        let mut reference = arm_value();
+        reference.push((8, good));
+        let enc = a.encode().unwrap();
+        assert_eq!(enc, nv_stx_dcbor::encode(&map(reference)).unwrap());
+        assert_eq!(DevFaultArm::decode(&enc).unwrap(), a);
+        assert!(
+            !format!("{:?}", a.selector).contains("102, 112"),
+            "prefix bytes in Debug"
+        );
+        for bad in [
+            sel(
+                DValue::Bytes(vec![0x4E; 16]),
+                DValue::Bytes(vec![0x14; 16]),
+                DValue::Bytes(Vec::new()),
+            ),
+            sel(
+                DValue::Bytes(vec![0x4E; 16]),
+                DValue::Bytes(vec![0x14; 16]),
+                DValue::Bytes(vec![b'k'; 1025]),
+            ),
+            sel(
+                DValue::Bytes(vec![0x4E; 15]),
+                DValue::Bytes(vec![0x14; 16]),
+                DValue::Bytes(b"fp-".to_vec()),
+            ),
+            sel(
+                DValue::Bytes(vec![0x4E; 16]),
+                DValue::Bytes(vec![0x14; 16]),
+                t("fp-"),
+            ),
+            map(vec![
+                (1, DValue::Bytes(vec![0x4E; 16])),
+                (2, DValue::Bytes(vec![0x14; 16])),
+                (3, DValue::Bytes(b"fp-".to_vec())),
+                (4, u(1)),
+            ]),
+        ] {
+            let mut e = arm_value();
+            e.push((8, bad.clone()));
+            assert!(
+                DevFaultArm::decode(&nv_stx_dcbor::encode(&map(e)).unwrap()).is_err(),
+                "{bad:?}"
+            );
         }
     }
 
