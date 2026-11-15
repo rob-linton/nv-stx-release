@@ -331,6 +331,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_RECOVERY_RESUMED, &MGT_MEMBER),
         (kinds::MGT_RECOVERY_JOURNAL_REBUILT, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -441,6 +442,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtNamespaceSecurityProfileUpdated(_) => {
             kinds::MGT_NAMESPACE_SECURITY_PROFILE_UPDATED
         }
+        Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1143,6 +1145,16 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 matches!(m.encryption_kind, 1 | 2),
                 "details.encryption_kind",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtNamespaceLimitsUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new generations; a limits generation is appended, never skipped
+            ensure(
+                m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")

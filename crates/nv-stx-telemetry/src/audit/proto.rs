@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 524302, 524303, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -660,6 +660,9 @@ pub mod audit_details {
         /// 0x00070011 `mgt.namespace.security_profile_updated` (SEAM-17; KMS 2e (ii-a2)).
         #[prost(message, tag = "458769")]
         MgtNamespaceSecurityProfileUpdated(super::MgtNamespaceSecurityProfileUpdated),
+        /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
+        #[prost(message, tag = "458773")]
+        MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -921,6 +924,25 @@ pub struct MgtNamespaceSecurityProfileUpdated {
     pub encryption_kind: u32,
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "5")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtNamespaceLimitsUpdated` (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
+/// limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
+/// values, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceLimitsUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced generation (0: the namespace had none).
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// The new generation: `from_generation + 1`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
 }
 

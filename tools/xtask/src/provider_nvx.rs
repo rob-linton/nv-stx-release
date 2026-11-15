@@ -102,6 +102,8 @@ pub const INSTANCES: [Instance; 3] = [
         name: "cp-020",
         select: Selector::Cp("CP-020"),
         kind: ProductServiceKind::General,
+        // none: an installed older helper refuses a fragment for cp-020, and the release must install under any
+        // helper; the new helper creates nvstx-cp020 itself at cp-020's Start
         sysusers: None,
     },
     Instance {

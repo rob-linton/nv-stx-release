@@ -296,6 +296,22 @@ pub trait VersionLifecycleProvider: Send + Sync {
         }
     }
 
+    /// [`Self::admit_removal`] for a version DELETE whose verified token holds `RETENTION_BYPASS` when
+    /// `bypass_governance` is set (SEAM-06 §3.14.2: `s3:BypassGovernanceRetention` allowed and the header sent). A
+    /// GOVERNANCE retention then does not protect the version; a legal hold ON and a COMPLIANCE retention still do
+    /// (SEAM-06 §3.14). The default ignores the bypass, the safe side for a provider that does not implement it.
+    ///
+    /// # Errors
+    /// As [`Self::admit_removal`].
+    fn admit_removal_with(
+        &self,
+        lock: Option<&[u8]>,
+        bypass_governance: bool,
+    ) -> Result<(), NvStxError> {
+        let _ = bypass_governance;
+        self.admit_removal(lock)
+    }
+
     // ---- S4.6 Object Lock slice 2: the bucket's Object Lock configuration (owner rulings of 10 November 2026) ----
     //
     // The configuration is the provider's own bytes in the bucket's attachment (BucketRecord field 64, wrapped by core

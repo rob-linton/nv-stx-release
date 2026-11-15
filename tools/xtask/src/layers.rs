@@ -471,6 +471,9 @@ impl Layers {
                     || to == "nv-stx-identity"
                     // `dev --invoke`'s local-development launch, nv-stx-plugin only (SEAM-01 §3.3 L8 row, 1.0)
                     || (from.name == "nv-stx-plugin" && to == "nv-stx-extension")
+                    // `backup verify-object` decodes one NXBK object offline with the pure SEAM-24 codec (L2, no I/O),
+                    // nv-stxctl only (S4.18)
+                    || (from.name == "nv-stxctl" && to == "nv-stx-backup")
             }
             _ => false,
         };
@@ -7219,6 +7222,20 @@ mod tests {
         ] {
             let bad = ws(vec![test_pkg(from, json!({}), &[to])]);
             assert!(!only_edges(&bad, &l).ok(), "{from} -> {to}");
+        }
+    }
+
+    /// S4.18 L8 row: nv-stxctl may link nv-stx-backup (`backup verify-object`, the pure NXBK codec); no other tool may.
+    #[test]
+    fn l8_only_nv_stxctl_links_the_backup_codec() {
+        let l = layers();
+        // PRESERVE: the one listed edge
+        let ok = ws(vec![test_pkg("nv-stxctl", json!({}), &["nv-stx-backup"])]);
+        assert!(only_edges(&ok, &l).ok(), "{:?}", only_edges(&ok, &l));
+        // DENY: another tool
+        for from in ["nv-stx-plugin", "nv-stx-pdk-mcp"] {
+            let bad = ws(vec![test_pkg(from, json!({}), &["nv-stx-backup"])]);
+            assert!(!only_edges(&bad, &l).ok(), "{from} -> nv-stx-backup");
         }
     }
 
