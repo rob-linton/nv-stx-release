@@ -605,6 +605,8 @@ where
         let policy_generation = nv_stx_types::generation::PolicyGeneration::new(stripe0.get())
             .ok_or_else(|| error(md::MD_VALUE_MALFORMED))?;
         let snapshot = AuthzSnapshot {
+            // S4.7 slice 3: role bindings grant only the bucket limits so far, never a search's ListBucket
+            role_grants: None,
             scope: *scope,
             bucket: Some(bucket_id),
             policy_generation,

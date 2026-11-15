@@ -5093,6 +5093,9 @@ fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
         blocked: Cell<bool>,
     }
     impl PlanSources for Probe<'_> {
+        fn target_identity(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
         fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }

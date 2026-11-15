@@ -1031,8 +1031,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication)
-    assert_eq!(dispatch.len(), 1, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape
+    assert_eq!(dispatch.len(), 3, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -3786,6 +3786,57 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
             admin
         );
         assert!(r.as_of.as_str().starts_with("2025-"), "{:?}", r.as_of);
+    }
+}
+
+/// S4.17, the q122 follow-up: the lb's and storage's feed advisories (the data-stack sample's `STATUS=` read) appear in
+/// `GET /v1/readiness` `data.advisories`, an alert that never decides readiness.
+/// - ALLOW: data stack up, a stale feed on a role: `data` stays ready with no reason and lists `revocation_feed_stale`.
+/// - DENY (no masking either way): data stack down with the same advisory: still not ready, the advisory still shown;
+///   and an up stack whose roles name none lists none.
+#[test]
+fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
+    use crate::mgmt::data_stack::DataStack;
+    use nv_stx_config::readiness::AdvisoryCode;
+    let d = tmp("ready-adv");
+    for (i, (up, named)) in [
+        (true, vec![AdvisoryCode::RevocationFeedStale]),
+        (false, vec![AdvisoryCode::RevocationFeedStale]),
+        (true, vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
+        ));
+        let named2 = named.clone();
+        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(30), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let r: Readiness = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.data.ready, up, "{body}");
+        // an advisory never becomes a reason: an up stack has none, a down one only the empty host's own
+        if up {
+            assert!(r.data.reasons.is_empty(), "{body}");
+        }
+        assert!(
+            !r.data
+                .reasons
+                .iter()
+                .any(|x| x.starts_with("revocation_feed")),
+            "{body}"
+        );
+        assert_eq!(r.data.advisories, named, "{body}");
     }
 }
 

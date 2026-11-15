@@ -1,4 +1,5 @@
-//! The management-API transport of the `probes` (WP-D1-09 task 3): an HTTPS/1.1 `GET` over rustls on aws-lc-rs
+//! The management-API transport of the `probes` (WP-D1-09 task 3) and of the scenario `mgmt` steps: an HTTPS/1.1
+//! request (a `GET`, or any method with an optional JSON body and extra headers) over rustls on aws-lc-rs
 //! (INV-WS-10), verifying the agent against the given CA only (`s3load::tls::client`: no dangerous verifier, no OS
 //! store), one request per connection (the agent serves one per connection, SEAM-17 §3.10), and
 //! `Authorization: Bearer <session token>`.
@@ -21,6 +22,9 @@ use tokio_rustls::TlsConnector;
 
 /// The largest response body read.
 pub const MAX_BODY: u64 = 1 << 20;
+
+/// A verified TLS session with the management endpoint ([`HttpsClient::connect`]).
+pub type Conn = tokio_rustls::client::TlsStream<TcpStream>;
 
 /// The largest secret file read (a session token is far smaller).
 pub const MAX_SECRET_FILE: u64 = 4096;
@@ -240,29 +244,96 @@ impl HttpsClient {
     /// A bad path, a connect, TLS or I/O failure, or a response that is not HTTP/1.x within the bounds. No message
     /// contains the token.
     pub async fn get(&self, path: &str) -> Result<Response, String> {
-        if !path.starts_with('/') || !path.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Err(format!("bad path {path:?}"));
-        }
+        self.request("GET", path, &[], None).await
+    }
+
+    /// [`Self::connect`] then [`Self::send`]: one request on its own connection, bounded only by the caller.
+    ///
+    /// # Errors
+    /// Those of [`Self::connect`] and [`Self::send`].
+    pub async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        json_body: Option<&[u8]>,
+    ) -> Result<Response, String> {
+        let s = self.connect().await?;
+        self.send(s, method, path, headers, json_body).await
+    }
+
+    /// Opens a TCP connection to the endpoint and a TLS session that verifies it against the configured roots.
+    ///
+    /// # Errors
+    /// A bad host name, a connect failure or a failed TLS handshake.
+    pub async fn connect(&self) -> Result<Conn, String> {
         let name = ServerName::try_from(self.endpoint.host.clone())
             .map_err(|e| format!("{}: {e}", self.endpoint.host))?;
         let tcp = TcpStream::connect((self.endpoint.host.as_str(), self.endpoint.port))
             .await
             .map_err(|e| format!("connect {}: {e}", self.endpoint.authority()))?;
-        let mut s = TlsConnector::from(self.tls.clone())
+        TlsConnector::from(self.tls.clone())
             .connect(name, tcp)
             .await
-            .map_err(|e| format!("TLS {}: {e}", self.endpoint.authority()))?;
-        let head = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\n\
-             User-Agent: nv-stx-scenarios\r\nConnection: close\r\n\r\n",
+            .map_err(|e| format!("TLS {}: {e}", self.endpoint.authority()))
+    }
+
+    /// Sends one request on `s` (from [`Self::connect`]) with the bearer token, the extra `headers` and, when given,
+    /// `json_body` as `application/json`, and reads its response. A `POST`, `PUT` or `PATCH` without a body sends
+    /// `Content-Length: 0`.
+    ///
+    /// # Errors
+    /// A bad method, path or header, an I/O failure, or a response that is not HTTP/1.x within the bounds. No message
+    /// contains the token.
+    pub async fn send(
+        &self,
+        mut s: Conn,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        json_body: Option<&[u8]>,
+    ) -> Result<Response, String> {
+        if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+            return Err(format!("bad method {method:?}"));
+        }
+        if !path.starts_with('/') || !path.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            return Err(format!("bad path {path:?}"));
+        }
+        let mut head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\n\
+             User-Agent: nv-stx-scenarios\r\nConnection: close\r\n",
             self.endpoint.authority(),
             self.token.expose()
         );
+        for (k, v) in headers {
+            // a header can never end the head early or smuggle another one
+            if k.is_empty()
+                || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || !v.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            {
+                return Err(format!("bad header {k:?}"));
+            }
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        match json_body {
+            Some(b) => head.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            )),
+            None if matches!(method, "POST" | "PUT" | "PATCH") => {
+                head.push_str("Content-Length: 0\r\n");
+            }
+            None => {}
+        }
+        head.push_str("\r\n");
         s.write_all(head.as_bytes())
             .await
             .map_err(|e| format!("write: {e}"))?;
-        s.flush().await.map_err(|e| format!("write: {e}"))?;
         drop(head);
+        if let Some(b) = json_body {
+            s.write_all(b).await.map_err(|e| format!("write: {e}"))?;
+        }
+        s.flush().await.map_err(|e| format!("write: {e}"))?;
         let mut r = BufReader::new(s);
         let raw = http1::read_head(&mut r)
             .await
