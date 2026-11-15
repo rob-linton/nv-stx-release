@@ -2131,6 +2131,7 @@ const POOL: Genesis = Genesis {
     revoke_v1: false,
     software: true,
     pool: true,
+    manifest_auth: false,
 };
 /// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
 const REGISTRAR: &str = "namespace.key-domain-registrar";
