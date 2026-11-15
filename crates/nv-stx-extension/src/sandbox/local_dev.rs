@@ -29,7 +29,18 @@ use crate::rpc::proto;
 use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
+/// The broker egress [`LocalDevWorker::set_egress`] takes (S4.23 slice 2 piece A).
+pub use crate::broker::egress::Egress;
+/// The `https-webhook-v1` egress a `dev` run configures (feature `webhook-egress`).
+#[cfg(feature = "webhook-egress")]
+pub use crate::broker::egress::{
+    DestinationError, EgressNet, WebhookDestination, WebhookDestinations, WebhookEgress,
+};
 pub use crate::broker::handles::MemorySource;
+/// The types a `dev` run's webhook destinations are named with (S4.23 slice 2 piece A), so a tool needs no edge of its
+/// own to nv-stx-types.
+pub use nv_stx_types::generation::ConfigGeneration;
+pub use nv_stx_types::id::NamespaceId;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
 /// The declarations [`LocalDevWorker::set_metrics`] takes (WP-D2-02 slice 7).
 pub use crate::broker::metrics::{DeclaredMetric, DeclaredMetrics, MetricKind, MetricSetError};
@@ -302,6 +313,13 @@ impl LocalDevWorker {
         self.session.set_metrics(metrics);
     }
 
+    /// Gives the worker's session `egress` as its binding's broker egress (S4.23 slice 2 piece A): what
+    /// `egress_request` (0x0011) sends through, for [`DEV_BINDING`] in [`DEV_NAMESPACE`]. Without it the method answers
+    /// `EXT_UNSUPPORTED`; `egress:https-webhook-v1` must be granted either way.
+    pub fn set_egress(&mut self, egress: Box<dyn Egress>) {
+        self.session.set_egress(egress);
+    }
+
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
     /// failure (timeout, hook error or crash), never a pass. The invocation's correlation is 16 fresh random bytes (a
     /// local run gates no operation with a `ReconcileRef`); if the system random source fails, the gate fails with
@@ -505,13 +523,15 @@ impl LocalDevWorker {
 /// the package's declared metrics) and `metadata.read` (0x0002 `describe`, S3.2: the Source handle of the object an
 /// `object.pre-publish` or `object.committed` hook is invoked on) and `source.read` (0x0001 `read_range`, S3.2: the
 /// bytes of that object, from what [`LocalDevWorker::set_source_bytes`] holds; the hook mask keeps it to
-/// `object.committed`).
-pub const DEV_PLATFORM_CAPABILITIES: [&str; 5] = [
+/// `object.committed`) and `egress:https-webhook-v1` (0x0011 `egress_request`, S4.23 slice 2 piece A: through what
+/// [`LocalDevWorker::set_egress`] holds, else `EXT_UNSUPPORTED`).
+pub const DEV_PLATFORM_CAPABILITIES: [&str; 6] = [
     "log.emit",
     "state.private",
     "metric.emit",
     "metadata.read",
     "source.read",
+    "egress:https-webhook-v1",
 ];
 
 /// The binding a local-development run's metric events name (WP-D2-02 slice 7). SEAM-02 §3.2 refuses the all-zero
@@ -526,6 +546,15 @@ const DEV_BINDING_BYTES: [u8; 16] = {
     let mut b = [0u8; 16];
     b[15] = 1;
     b
+};
+
+/// The namespace a local-development run's binding is in (S4.23 slice 2 piece A): the smallest valid ID, text
+/// `ns_00000000000000000000000001`, as [`DEV_BINDING`]. Its webhook destinations are the ones a run configures for it;
+/// a destination configured for any other namespace is refused to the worker as if it did not exist.
+pub const DEV_NAMESPACE: NamespaceId = match NamespaceId::from_bytes(DEV_BINDING_BYTES) {
+    Ok(n) => n,
+    // a non-zero constant is a valid ID; a zero one would fail to compile here
+    Err(_) => unreachable!(),
 };
 
 /// A local-development run's approved metric set: `metrics` under [`DEV_BINDING`]. A set the verifier would refuse (a

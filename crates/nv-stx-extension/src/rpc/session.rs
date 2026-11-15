@@ -30,7 +30,9 @@
 //! `CommittedInput.job_handle`; 0x0009 `heartbeat` and 0x0008 `checkpoint` are allowed only in such an invocation and
 //! act only for that handle, answered from the coordinator's record (`EXT_LEASE_FENCED` once it no longer names the
 //! lease). A `HOST_RESULT` that would not fit the worker's
-//! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value.
+//! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value. S4.23 slice 2 piece A
+//! adds 0x0011 `egress_request`: its allowlist target is the profile its args name (`egress:https-webhook-v1`), and an
+//! allowed call goes to the binding's [`Egress`] given by `set_egress` (without one, `EXT_UNSUPPORTED`).
 //!
 //! `InvocationContext.correlation` (slice 5) is empty or 16 non-zero bytes (a SEAM-20 `ReconcileRef` ID); `invoke` and
 //! `notify` refuse any other value before anything is sent.
@@ -68,6 +70,7 @@ use super::hello::{Agreed, BrokerOffer, ConfigRefusal, HelloOffer, HelloRefusal,
 use super::proto;
 use super::recv::{self, ReadError};
 use crate::broker::allowlist::{Allowlist, CallDecision, CallGate};
+use crate::broker::egress::{self, Egress};
 use crate::broker::handles::{self, Handle, HandleKind, HandleTable, SourceBytes};
 use crate::broker::job::{self, JobLease};
 use crate::broker::metrics::{
@@ -206,6 +209,10 @@ pub struct BrokerSession<T: Transport> {
     /// The deadline of the invocation in flight, which bounds every send of it (`None`: between invocations). A worker
     /// that stops reading fills its socket; the broker's send then fails at this deadline instead of blocking.
     send_until: Option<Instant>,
+    /// The binding's broker egress (S4.23 slice 2 piece A); `None`: `egress_request` answers `EXT_UNSUPPORTED`.
+    egress: Option<Box<dyn Egress>>,
+    /// `egress_request` calls in the invocation in flight.
+    egress_calls: u32,
 }
 
 /// The next session's `HandleRef` tag (never 0).
@@ -311,6 +318,8 @@ const METHOD_EMIT_METRIC: u16 = 0x000A;
 const METHOD_CHECKPOINT: u16 = 0x0008;
 /// Host method 0x0009 `heartbeat` (SEAM-16 §3.12.4, job context; S3.4).
 const METHOD_HEARTBEAT: u16 = 0x0009;
+/// Host method 0x0011 `egress_request` (SEAM-16 §3.12.4, §3.24; S4.23 slice 2 piece A).
+const METHOD_EGRESS: u16 = 0x0011;
 /// The most bytes `heartbeat`'s args may have, checked before they are read (a 17-byte `HandleRef` and its tag).
 const HEARTBEAT_MAX_ARGS: usize = 64;
 /// The most bytes `checkpoint`'s args may have, checked before they are read: the progress and 64 bytes for the handle
@@ -386,6 +395,8 @@ impl<T: Transport> BrokerSession<T> {
             read_calls: 0,
             read_offset: 0,
             send_until: None,
+            egress: None,
+            egress_calls: 0,
         };
         let launch = proto::Launch {
             spawn_nonce: offer.spawn_nonce.to_vec(),
@@ -509,6 +520,14 @@ impl<T: Transport> BrokerSession<T> {
     /// `EXT_UNSUPPORTED`, never a fake success; the capability `metric.emit` is checked first either way.
     pub fn set_metrics(&mut self, metrics: DeclaredMetrics) {
         self.metrics = (!metrics.is_empty()).then_some(metrics);
+    }
+
+    /// Sets the broker egress of the binding this session serves (S4.23 slice 2 piece A): what `egress_request`
+    /// (0x0011) sends through. The egress knows the binding and its namespace, so the worker names only a destination.
+    /// Without one the method answers `EXT_UNSUPPORTED`, never a fake delivery; the capability `egress:<profile>` is
+    /// checked first either way.
+    pub fn set_egress(&mut self, egress: Box<dyn Egress>) {
+        self.egress = Some(egress);
     }
 
     /// Runs one metadata gate with `deadline`. `Err` is a gate failure handled by the subscription's failure
@@ -806,6 +825,7 @@ impl<T: Transport> BrokerSession<T> {
         self.describe_calls = 0;
         self.read_calls = 0;
         self.read_offset = 0;
+        self.egress_calls = 0;
         let inv = proto::Invoke {
             context: Some(context),
             input: Some(proto::HookInput { input: Some(input) }),
@@ -955,8 +975,16 @@ impl<T: Transport> BrokerSession<T> {
                 }
                 Ok(c) => match u16::try_from(c.method) {
                     Err(_) => Err("HOST_CALL method outside the u16 range"),
-                    // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched
-                    Ok(m) => Ok(match self.gate.check(&inv.allow, m, None) {
+                    // SEAM-16 INV-EXT-14: only methods the effective capability set allows are dispatched; a targeted
+                    // method's target (egress_request's profile) is read in place first, and args that do not give one
+                    // check with none, which a targeted method never passes
+                    Ok(m) => Ok(match self.gate.check(&inv.allow, m, target_of(m, c.args)) {
+                        CallDecision::Allow if m == METHOD_EGRESS => host_egress(
+                            c.args,
+                            self.egress.as_deref(),
+                            &mut self.egress_calls,
+                            &mut self.gate,
+                        ),
                         // WP-D2-02 slice 7: a name outside the approved set is a denial the gate counts
                         CallDecision::Allow if m == METHOD_READ_RANGE => {
                             Answer::ReplyData(host_read_range(
@@ -1662,6 +1690,66 @@ fn host_log(args: &[u8], inv: &InFlight, logs: &mut u32) -> Result<(), ExtError>
     Ok(())
 }
 
+/// The allowlist target of method `m`'s call: an `egress_request`'s profile, read in place, or `None` for every
+/// other method and for args that are over [`egress::MAX_ARGS`], do not read or carry an unknown critical extension.
+fn target_of(m: u16, args: &[u8]) -> Option<&str> {
+    if m != METHOD_EGRESS || args.len() > egress::MAX_ARGS {
+        return None;
+    }
+    match recv::read_egress_request_args(args) {
+        Ok(a) if !a.unknown_critical => Some(a.profile),
+        _ => None,
+    }
+}
+
+/// Host method 0x0011 `egress_request` (S4.23 slice 2 piece A), after the allowlist granted `egress:<profile>` for the
+/// profile the args name. In order: no egress answers `EXT_UNSUPPORTED`; past [`egress::CALLS_PER_INVOCATION`] calls in
+/// this invocation, args over [`egress::MAX_ARGS`] or that do not read, a destination name outside
+/// [`egress::name_ok`] or a body over [`egress::MAX_BODY`] are `EXT_WORKER_RESOURCE_EXCEEDED`; then the binding's
+/// [`Egress`] answers. Its `EXT_CAPABILITY_DENIED` (a destination the binding may not use) is a denial `gate` counts
+/// (the third ends the session), so probing destination names ends the worker as probing methods does. An answer is OK
+/// with an `EgressRequestValue` holding the destination's HTTP status.
+fn host_egress(
+    args: &[u8],
+    egress: Option<&dyn Egress>,
+    calls: &mut u32,
+    gate: &mut CallGate,
+) -> Answer {
+    let Some(egress) = egress else {
+        return Answer::Reply(Err(ExtError::Unsupported));
+    };
+    *calls = calls.saturating_add(1);
+    if *calls > egress::CALLS_PER_INVOCATION || args.len() > egress::MAX_ARGS {
+        return Answer::Reply(Err(ExtError::WorkerResourceExceeded));
+    }
+    // SEAM-16 INV-EXT-76: read in place; the body stays a borrowed slice of the receive buffer until it is sent
+    let a = match recv::read_egress_request_args(args) {
+        Ok(a)
+            if !a.unknown_critical
+                && egress::name_ok(a.destination)
+                && a.body.len() <= egress::MAX_BODY =>
+        {
+            a
+        }
+        Ok(_) | Err(_) => return Answer::Reply(Err(ExtError::WorkerResourceExceeded)),
+    };
+    // SEAM-16 INV-EXT-60: the worker's only way out; the broker dials under the binding's grant and signs itself
+    match egress.request(a.profile, a.destination, a.delivery_id, a.body) {
+        Ok(status) => Answer::Reply(Ok(proto::EgressRequestValue {
+            status: u32::from(status),
+            extensions: Default::default(),
+        }
+        .encode_to_vec())),
+        // SEAM-16 INV-EXT-14: a destination this binding may not use is a denial, counted toward the third
+        Err(ExtError::CapabilityDenied) => match gate.deny() {
+            CallDecision::Terminate(e) => Answer::Terminate(e),
+            CallDecision::Deny(e) => Answer::Reply(Err(e)),
+            CallDecision::Allow => Answer::Reply(Err(ExtError::CapabilityDenied)),
+        },
+        Err(e) => Answer::Reply(Err(e)),
+    }
+}
+
 /// Host method 0x000A `emit_metric` (WP-D2-02 slice 7), after the allowlist granted `metric.emit`. In order: no approved
 /// set answers `EXT_UNSUPPORTED`; past [`METRIC_CALLS_PER_INVOCATION`] calls in this invocation or args over
 /// [`METRIC_MAX_ARGS`] bytes (checked before they are read), args that do not read or carry an unknown critical
@@ -2190,6 +2278,208 @@ mod metric_tests {
             );
         }
         assert_eq!(rate.pending(), (0, 3));
+    }
+}
+
+/// S4.23 slice 2 piece A: 0x0011 `egress_request` at the session boundary, against a recording [`Egress`]. ALLOW: a
+/// granted profile reaches the egress with exactly the worker's destination, id and body, and its status comes back.
+/// DENY: the allowlist without `egress:https-webhook-v1` (or naming another profile) never reaches the egress; no egress
+/// is `EXT_UNSUPPORTED`; a destination the egress refuses is a counted denial (the third ends the session); bounds.
+#[cfg(test)]
+mod egress_tests {
+    #![allow(clippy::unwrap_used)] // unit tests; SEAM-01 §3.11
+
+    use std::sync::{Arc, Mutex};
+
+    use nv_stx_extension_api::capability::CapabilityName;
+
+    use super::*;
+    use crate::broker::egress::PROFILE_HTTPS_WEBHOOK_V1;
+
+    type Seen = Arc<Mutex<Vec<(String, String, String, Vec<u8>)>>>;
+
+    /// Records each request; answers 204 for `ours`, `EXT_CAPABILITY_DENIED` for anything else.
+    struct Recording(Seen);
+
+    impl Egress for Recording {
+        fn request(
+            &self,
+            profile: &str,
+            destination: &str,
+            delivery_id: &str,
+            body: &[u8],
+        ) -> Result<u16, ExtError> {
+            self.0.lock().unwrap().push((
+                profile.to_owned(),
+                destination.to_owned(),
+                delivery_id.to_owned(),
+                body.to_vec(),
+            ));
+            if destination == "ours" {
+                Ok(204)
+            } else {
+                Err(ExtError::CapabilityDenied)
+            }
+        }
+    }
+
+    fn args(profile: &str, destination: &str, id: &str, body: &[u8]) -> Vec<u8> {
+        proto::EgressRequestArgs {
+            profile: profile.to_owned(),
+            destination: destination.to_owned(),
+            delivery_id: id.to_owned(),
+            body: body.to_vec(),
+            extensions: Default::default(),
+        }
+        .encode_to_vec()
+    }
+
+    fn allow(caps: &[&str]) -> Allowlist {
+        let set = CapabilitySet::from_names(caps.iter().map(|c| CapabilityName::new(c).unwrap()));
+        Allowlist::compute(&set, false)
+    }
+
+    /// One call through the allowlist and the method, as `host_call` dispatches it: the decoded status on OK, or the
+    /// status and whether the session ends.
+    fn call(
+        allow: &Allowlist,
+        a: &[u8],
+        egress: Option<&dyn Egress>,
+        calls: &mut u32,
+        gate: &mut CallGate,
+    ) -> Result<u32, (ExtError, bool)> {
+        let answer = match gate.check(allow, METHOD_EGRESS, target_of(METHOD_EGRESS, a)) {
+            CallDecision::Allow => host_egress(a, egress, calls, gate),
+            CallDecision::Deny(e) => Answer::Reply(Err(e)),
+            CallDecision::Terminate(e) => Answer::Terminate(e),
+        };
+        match answer {
+            Answer::Reply(Ok(v)) => Ok(proto::EgressRequestValue::decode(v.as_slice())
+                .unwrap()
+                .status),
+            Answer::Reply(Err(e)) => Err((e, false)),
+            Answer::Terminate(e) => Err((e, true)),
+            Answer::ReplyData(_) => panic!("egress_request never answers with DATA"),
+        }
+    }
+
+    #[test]
+    fn a_granted_request_reaches_the_egress_and_answers_its_status() {
+        let seen = Seen::default();
+        let e = Recording(Arc::clone(&seen));
+        let (mut calls, mut gate) = (0, CallGate::default());
+        let a = allow(&["egress:https-webhook-v1"]);
+        let body = br#"{"specversion":"1.0"}"#;
+        assert_eq!(
+            call(
+                &a,
+                &args(PROFILE_HTTPS_WEBHOOK_V1, "ours", "ev-1", body),
+                Some(&e),
+                &mut calls,
+                &mut gate
+            ),
+            Ok(204)
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[(
+                PROFILE_HTTPS_WEBHOOK_V1.to_owned(),
+                "ours".to_owned(),
+                "ev-1".to_owned(),
+                body.to_vec()
+            )]
+        );
+    }
+
+    /// DENY: without `egress:https-webhook-v1`, or with only another profile granted, or naming another profile under
+    /// the granted one, the call is `EXT_CAPABILITY_DENIED` and the egress is never asked; the third denial ends the
+    /// session.
+    #[test]
+    fn the_allowlist_gates_the_profile_before_the_egress_is_asked() {
+        let seen = Seen::default();
+        let e = Recording(Arc::clone(&seen));
+        let ok = args(PROFILE_HTTPS_WEBHOOK_V1, "ours", "ev-1", b"{}");
+        let other = args("s3-replica-v1", "ours", "ev-1", b"{}");
+        for (caps, a) in [
+            (&["log.emit"][..], &ok),
+            (&["egress:s3-replica-v1"][..], &ok),
+            (&["egress:https-webhook-v1"][..], &other),
+        ] {
+            let (mut calls, mut gate) = (0, CallGate::default());
+            assert_eq!(
+                call(&allow(caps), a, Some(&e), &mut calls, &mut gate),
+                Err((ExtError::CapabilityDenied, false)),
+                "{caps:?}"
+            );
+        }
+        // malformed args give no target, so the targeted method is denied, not dispatched
+        let (mut calls, mut gate) = (0, CallGate::default());
+        let granted = allow(&["egress:https-webhook-v1"]);
+        assert_eq!(
+            call(&granted, &[0xff, 0xff], Some(&e), &mut calls, &mut gate),
+            Err((ExtError::CapabilityDenied, false))
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the egress was never asked"
+        );
+    }
+
+    /// DENY: no egress is `EXT_UNSUPPORTED`, never a fake delivery; a destination the egress refuses is a counted
+    /// denial and the third ends the session; past four calls in one invocation, an unnamed or malformed destination,
+    /// and a body over 32 KiB are `EXT_WORKER_RESOURCE_EXCEEDED` and never reach the egress.
+    #[test]
+    fn refusals_are_unsupported_counted_or_bounded() {
+        let a = allow(&["egress:https-webhook-v1"]);
+        let ok = args(PROFILE_HTTPS_WEBHOOK_V1, "ours", "ev-1", b"{}");
+        let (mut calls, mut gate) = (0, CallGate::default());
+        assert_eq!(
+            call(&a, &ok, None, &mut calls, &mut gate),
+            Err((ExtError::Unsupported, false))
+        );
+        let seen = Seen::default();
+        let e = Recording(Arc::clone(&seen));
+        let mut gate = CallGate::default();
+        let theirs = args(PROFILE_HTTPS_WEBHOOK_V1, "theirs", "ev-1", b"{}");
+        for end in [false, false, true] {
+            let mut calls = 0;
+            assert_eq!(
+                call(&a, &theirs, Some(&e), &mut calls, &mut gate),
+                Err((ExtError::CapabilityDenied, end))
+            );
+        }
+        let before = seen.lock().unwrap().len();
+        let (mut calls, mut gate) = (0, CallGate::default());
+        for _ in 0..egress::CALLS_PER_INVOCATION {
+            assert_eq!(call(&a, &ok, Some(&e), &mut calls, &mut gate), Ok(204));
+        }
+        assert_eq!(
+            call(&a, &ok, Some(&e), &mut calls, &mut gate),
+            Err((ExtError::WorkerResourceExceeded, false))
+        );
+        let big = vec![b'x'; egress::MAX_BODY + 1];
+        for bad in [
+            args(PROFILE_HTTPS_WEBHOOK_V1, "", "ev-1", b"{}"),
+            args(
+                PROFILE_HTTPS_WEBHOOK_V1,
+                "https://evil.example/",
+                "ev-1",
+                b"{}",
+            ),
+            args(PROFILE_HTTPS_WEBHOOK_V1, "Ours", "ev-1", b"{}"),
+            args(PROFILE_HTTPS_WEBHOOK_V1, "ours", "ev-1", &big),
+        ] {
+            let (mut calls, mut gate) = (0, CallGate::default());
+            assert_eq!(
+                call(&a, &bad, Some(&e), &mut calls, &mut gate),
+                Err((ExtError::WorkerResourceExceeded, false))
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before + egress::CALLS_PER_INVOCATION as usize,
+            "only the bounded calls reached the egress"
+        );
     }
 }
 

@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// [`valid_config`]'s values changed by `set`, parsed by this build's parser (another module's test of a start step
+/// that reads a key; S6.29 q121's start limits).
+pub(crate) fn config_with(
+    tag: &str,
+    set: impl FnOnce(&mut Value),
+) -> Result<StorageConfig, StorageConfigError> {
+    let mut v = values(tag);
+    set(&mut v);
+    parse_t(&file(v, ROLE))
+}
+
 /// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
 /// start's admission step.
 #[cfg(feature = "provider-cp-018")]

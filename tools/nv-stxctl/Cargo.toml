@@ -29,6 +29,8 @@ serde_json = { workspace = true }
 # S1.7 PR-3, `plugins upload`: SHA-256 of the manifest entry (the artifact digest) and of each chunk. [library], the
 # only crypto API (SEAM-01 §3.14) and already in the graph through rustls and nv-stx-identity; no reachable pub helper
 aws-lc-rs = { workspace = true }
+# S4.18, `backup verify-object`: the pure SEAM-24 §3.10.2 NXBK codec (L2, no I/O, no crypto: the digest comes from here)
+nv-stx-backup = { workspace = true }
 # S1.6 task 7, profiles (SEAM-17 §3.24.1): toml reads `config.toml` into a generic table that src/profile.rs checks key by
 # key, so no parser message can echo a value (the workspace pin's features: `std`, `parse`, `serde`, never `display`);
 # serde (derive) shapes `profile list|show --output json`. Both [library] and already in the graph through nv-stx-config
@@ -52,7 +54,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-02", "SEAM-13", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-23"]
+seams-consumed = ["SEAM-02", "SEAM-13", "SEAM-17", "SEAM-18", "SEAM-19", "SEAM-20", "SEAM-23", "SEAM-24"]
 layer          = "tool"
 role           = "tool"
 unsafe-policy  = "forbid"
