@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_metadata::records::cluster_membership::MemberState;
 
-use super::model::{Ev, Got, bucket_of};
+use super::model::{Cov, Ev, Got, bucket_of};
 
 /// A rule a run broke, at log index `at`.
 #[derive(Debug)]
@@ -170,7 +170,11 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 }
                 members = Some(new);
             }
-            Ev::Crash { .. } | Ev::Stop { .. } | Ev::Partition { .. } | Ev::Heal { .. } => {}
+            Ev::Crash { .. }
+            | Ev::Stop { .. }
+            | Ev::Partition { .. }
+            | Ev::Heal { .. }
+            | Ev::Cov { .. } => {}
         }
     }
     if let Some((node, vid)) = unpub.iter().find_map(|(n, s)| s.first().map(|v| (*n, *v))) {
@@ -217,6 +221,40 @@ pub(super) struct Counts {
     pub(super) stops: u64,
     pub(super) partitions: u64,
     pub(super) member_writes: u64,
+    pub(super) fast_passes: u64,
+    pub(super) handshakes_lapsed: u64,
+    pub(super) q4_races: u64,
+    pub(super) holds_replayed: u64,
+    pub(super) j1a_refusals: u64,
+    pub(super) acks_after_takeover: u64,
+    pub(super) mid_op_crashes: u64,
+}
+
+impl Counts {
+    /// Adds `o` (a seed's counts) to these.
+    pub(super) fn add(&mut self, o: &Self) {
+        let f = |a: &mut u64, b: u64| *a += b;
+        f(&mut self.one_sync_acks, o.one_sync_acks);
+        f(&mut self.two_sync_acks, o.two_sync_acks);
+        f(&mut self.deletes, o.deletes);
+        f(&mut self.contested_passed, o.contested_passed);
+        f(&mut self.contested_refused, o.contested_refused);
+        f(&mut self.reads_503, o.reads_503);
+        f(&mut self.delete_buckets, o.delete_buckets);
+        f(&mut self.crashes, o.crashes);
+        f(&mut self.media_lost, o.media_lost);
+        f(&mut self.starts, o.starts);
+        f(&mut self.stops, o.stops);
+        f(&mut self.partitions, o.partitions);
+        f(&mut self.member_writes, o.member_writes);
+        f(&mut self.fast_passes, o.fast_passes);
+        f(&mut self.handshakes_lapsed, o.handshakes_lapsed);
+        f(&mut self.q4_races, o.q4_races);
+        f(&mut self.holds_replayed, o.holds_replayed);
+        f(&mut self.j1a_refusals, o.j1a_refusals);
+        f(&mut self.acks_after_takeover, o.acks_after_takeover);
+        f(&mut self.mid_op_crashes, o.mid_op_crashes);
+    }
 }
 
 /// Counts what `log` exercised.
@@ -274,6 +312,15 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
             Ev::Stop { .. } => c.stops += 1,
             Ev::Partition { .. } => c.partitions += 1,
             Ev::Members { .. } => c.member_writes += 1,
+            Ev::Cov { what, .. } => match what {
+                Cov::FastPass => c.fast_passes += 1,
+                Cov::HandshakeLapsed => c.handshakes_lapsed += 1,
+                Cov::Q4Race => c.q4_races += 1,
+                Cov::HoldReplayed => c.holds_replayed += 1,
+                Cov::J1aRefused => c.j1a_refusals += 1,
+                Cov::AckAfterTakeover => c.acks_after_takeover += 1,
+                Cov::MidOpCrash => c.mid_op_crashes += 1,
+            },
             Ev::Heal { .. } => {}
         }
     }

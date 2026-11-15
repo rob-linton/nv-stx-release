@@ -68,12 +68,13 @@ impl Row {
         &self,
         decide: impl FnOnce(Option<(&MemberLease, u64)>) -> LeaseStep,
     ) -> Result<LeaseCas, NvStxError> {
+        // counted under the row's lock, so a test that saw the count reads the row after this call's write
+        let mut row = self.row.lock().unwrap();
         *self.calls.lock().unwrap() += 1;
         let next = std::mem::replace(&mut *self.next.lock().unwrap(), Next::Apply);
         if next == Next::Fail {
             return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
         }
-        let mut row = self.row.lock().unwrap();
         let answer = match decide(row.as_ref().map(|(r, rev)| (r, *rev))) {
             LeaseStep::Write {
                 row: new,

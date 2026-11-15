@@ -4,13 +4,22 @@
 //!
 //! Serial model (stated): each port call is one atomic step of the store, so the interleavings inside one TiKV
 //! transaction (a listing racing DeleteBucket's scan) are not explored here; CP-019's real-TiKV scenarios S42 and S43
-//! cover those. What does interleave: every `sleep` of the real code (the listing handshake, the read barrier's
-//! re-reads, a planned leave, a join's back-off) runs background steps of every live node (publications, ticks,
-//! refreshes, lease renewals) before the caller resumes.
+//! cover those.
+//!
+//! Interleaving (slice 2): each node's process runs its operations on its own lane, a thread that runs only while it
+//! holds the world's baton, so a run stays serial and seeded. Every port call (TSO, row read, rows, row write, lease
+//! and membership CAS) is a yield point: a drawn operation of another node may be started on its idle lane (a
+//! background round, a PUT, a GET or a DeleteBucket), the baton may pass to any lane with an operation in flight, and,
+//! with faults, this node may be cut off (the call fails) or crash before the call or after it committed (its answer
+//! lost). Every `sleep` of the real code also starts a background round on every idle lane (a node's refresh at most
+//! once per `REFRESH` on its own clock), and every one-sync ack a read of its key through another node. One operation
+//! per lane at a time: the tick thread of a node never runs alongside the same node's request (not modelled), and two
+//! processes of one node never coexist (the pool's exclusive `flock`, SEAM-04 INV-PF-36).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, md};
@@ -22,11 +31,20 @@ use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
 use super::super::membership::{Join, MembershipPort};
 use super::super::node_window::{
-    LEAVE_BOUND, NodeWindows, PendingPlaces, ROW_PERIOD, WindowClock, WindowPort,
+    LEASE, LEAVE_BOUND, MARGIN, NodeWindows, PendingPlaces, REFRESH, ROW_PERIOD, WindowClock,
+    WindowPort,
 };
 use super::super::writer_lease::{
     DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, WriterLease, renew_and_join,
 };
+
+/// A short lease (half the seeds) so a restarted process's one TTL wait ends within a run (`check_timing` holds).
+const SHORT_TTL_MS: u32 = 4_000;
+const SHORT_RENEW_MS: u32 = 1_500;
+/// At a port-call yield: the chance (%) to start another node's drawn operation, and the faults (per mille).
+const SPAWN_PCT: u64 = 30;
+const CUT_PERMILLE: u64 = 2;
+const CRASH_PERMILLE: u64 = 2;
 
 /// Buckets of the one namespace.
 pub(super) const NB: u8 = 3;
@@ -156,6 +174,31 @@ pub(super) enum Ev {
         writer: usize,
         entries: Vec<(usize, i32, u64)>,
     },
+    /// A coverage mark (no client outcome; the checker ignores it).
+    Cov {
+        node: usize,
+        what: Cov,
+    },
+}
+
+/// What a run reached, for the coverage floors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cov {
+    /// A read passed the cross-node barrier from the leased cache (`fast_pass`).
+    FastPass,
+    /// A listing handshake waited `LEASE + MARGIN` or more after its `L′`.
+    HandshakeLapsed,
+    /// The q90 Q4 race: a refresh whose snapshot `C` predates another node's committed listing (`C` below that row
+    /// write's `S`) published `seen` after that node's handshake read its `L′`.
+    Q4Race,
+    /// A restart held a bucket for a place its replay could not publish (`hold_replayed`).
+    HoldReplayed,
+    /// A listing write refused because its new bucket was Deleting (J1a).
+    J1aRefused,
+    /// A one-sync ack by a process whose lease acquire took over an older generation.
+    AckAfterTakeover,
+    /// A node crashed in the middle of an operation (before a port call, or after it committed).
+    MidOpCrash,
 }
 
 /// The store: one namespace's NodeWindow rows, the member lease rows, the membership record, the published objects
@@ -225,6 +268,15 @@ struct Slot {
     proc_: Mutex<Option<Proc>>,
     started: AtomicBool,
     incarnation: AtomicU64,
+    /// A PUT's `ensure_listed` is in flight; the `S` of the listing row write it committed (0: none yet) and the
+    /// handshake's `L′` read after it (0: none yet), with this node's clock then (µs), for the Q4 race mark.
+    listing: AtomicBool,
+    list_s: AtomicU64,
+    hs_l: AtomicU64,
+    hs_at_us: AtomicU64,
+    /// This node's clock (µs) at its tick thread's last refresh and last tick (paced at `REFRESH`, `ROW_PERIOD`).
+    refreshed_us: AtomicU64,
+    ticked_us: AtomicU64,
 }
 
 /// How a run is set up.
@@ -232,10 +284,28 @@ struct Slot {
 pub(super) struct Cfg {
     pub(super) seed: u64,
     pub(super) events: usize,
-    /// Crash, media loss, partition and planned leave are drawn.
+    /// Crash, media loss, partition and planned leave are drawn, between operations and at port calls.
     pub(super) faults: bool,
     /// Bite switch (sim driver only): a one-sync PUT skips the listing before its stamp.
     pub(super) skip_listing: bool,
+    /// Mutation switch (sim store only): a refresh's `seen` publish stores the row write's own TSO `S` instead of its
+    /// snapshot `C` (and `seen` never goes back down), the Q4 bug the oracle must catch.
+    pub(super) mutate_seen: bool,
+}
+
+/// An operation run on a node's lane.
+type Task = Box<dyn FnOnce(&World) + Send>;
+
+/// The unwind payload of a crashed process's operation (no panic hook runs for it).
+struct Crashed;
+
+/// The baton: which lane runs (`None`: the driver), the operation queued per lane, and which lanes have one in flight.
+struct Sched {
+    turn: Option<usize>,
+    task: Vec<Option<Task>>,
+    active: Vec<bool>,
+    quit: bool,
+    failed: Option<String>,
 }
 
 pub(super) struct World {
@@ -245,52 +315,72 @@ pub(super) struct World {
     now_us: AtomicU64,
     rng: Mutex<Rng>,
     log: Mutex<Vec<Ev>>,
-    in_bg: AtomicBool,
     nodes: Vec<Slot>,
     holders: Vec<NodeId>,
     next_vid: AtomicU64,
+    lease_ms: (u32, u32),
+    sched: Mutex<Sched>,
+    /// One per lane, then the driver's.
+    wake: Vec<Condvar>,
+    /// The end of the run: no fault and no new client operation at a yield.
+    draining: AtomicBool,
 }
 
-/// A node's ports onto the store; every call fails while the node is cut off.
+/// A node's ports onto the store; every call is a yield point and fails while the node is cut off.
 struct Port {
     w: Weak<World>,
     i: usize,
+    /// This process's lease acquire replaced another generation's row.
+    took_over: AtomicBool,
 }
 
 impl Port {
-    fn world(&self) -> Result<Arc<World>, NvStxError> {
+    /// One port call: the yield point first (another lane may run, a fault may land on this node), then the call
+    /// unless the node is cut off, then possibly a crash with the call committed.
+    fn call<T>(&self, f: impl FnOnce(&World) -> Result<T, NvStxError>) -> Result<T, NvStxError> {
         let w = self.w.upgrade().expect("world");
-        if w.nodes[self.i].cut.load(Ordering::Acquire) {
+        w.yield_at(self.i);
+        if w.cut(self.i) {
             return Err(md_err(md::MD_AUTHORITY_UNAVAILABLE));
         }
-        Ok(w)
+        let r = f(&w);
+        if w.fault_drawn(CRASH_PERMILLE) {
+            w.die(self.i);
+        }
+        r
     }
 }
 
 impl WindowPort for Port {
     fn tso(&self) -> Result<u64, NvStxError> {
-        let w = self.world()?;
-        let t = w.next_tso();
-        w.nodes[self.i].seen.fetch_max(t, Ordering::AcqRel);
-        Ok(t)
+        self.call(|w| {
+            let t = w.next_tso();
+            let s = &w.nodes[self.i];
+            s.seen.fetch_max(t, Ordering::AcqRel);
+            // the first TSO after this PUT's listing write is its handshake's L′
+            if s.listing.load(Ordering::Acquire)
+                && s.list_s.load(Ordering::Acquire) != 0
+                && s.hs_l.load(Ordering::Acquire) == 0
+            {
+                s.hs_l.store(t, Ordering::Release);
+                s.hs_at_us.store(us(w.node_now(self.i)), Ordering::Release);
+            }
+            Ok(t)
+        })
     }
     fn read(
         &self,
         _: &NamespaceScope,
         node: NodeId,
     ) -> Result<Option<(NodeWindow, u64)>, NvStxError> {
-        Ok(self
-            .world()?
-            .db()
-            .windows
-            .get(node.as_bytes().as_slice())
-            .cloned())
+        self.call(|w| Ok(w.db().windows.get(node.as_bytes().as_slice()).cloned()))
     }
     fn rows(&self, _: &NamespaceScope) -> Result<(u64, Vec<NodeWindow>), NvStxError> {
-        let w = self.world()?;
-        let ts = w.next_tso();
-        let rows = w.db().windows.values().map(|(r, _)| r.clone()).collect();
-        Ok((ts, rows))
+        self.call(|w| {
+            let ts = w.next_tso();
+            let rows = w.db().windows.values().map(|(r, _)| r.clone()).collect();
+            Ok((ts, rows))
+        })
     }
     fn write(
         &self,
@@ -298,26 +388,51 @@ impl WindowPort for Port {
         row: &NodeWindow,
         expected: Option<u64>,
     ) -> Result<u64, NvStxError> {
-        let w = self.world()?;
-        let mut db = w.db();
-        let stored = db.windows.get(&row.node).cloned();
-        if stored.as_ref().map(|(_, r)| *r) != expected {
-            return Err(md_err(md::MD_CONFLICT));
-        }
-        // J1a: a write that adds a bucket admits it only while the bucket is Active (atomic in this serial order)
-        for b in 0..NB {
-            let key = *bid(b).as_bytes();
-            if db.deleting[usize::from(b)]
-                && row.lists(&key)
-                && !stored.as_ref().is_some_and(|(s, _)| s.lists(&key))
-            {
+        self.call(|w| {
+            let mut db = w.db();
+            let stored = db.windows.get(&row.node).cloned();
+            if stored.as_ref().map(|(_, r)| *r) != expected {
+                return Err(md_err(md::MD_CONFLICT));
+            }
+            // J1a: a write that adds a bucket admits it only while the bucket is Active (atomic in this serial order)
+            let refused = (0..NB).any(|b| {
+                let key = *bid(b).as_bytes();
+                db.deleting[usize::from(b)]
+                    && row.lists(&key)
+                    && !stored.as_ref().is_some_and(|(s, _)| s.lists(&key))
+            });
+            if refused {
+                drop(db);
+                w.cov(self.i, Cov::J1aRefused);
                 return Err(md_err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND));
             }
-        }
-        let rev = expected.unwrap_or(0) + 1;
-        db.windows.insert(row.node.clone(), (row.clone(), rev));
-        Ok(rev)
+            let mut row = row.clone();
+            let stored_seen = stored.as_ref().map_or(0, |(s, _)| s.seen);
+            // only a refresh raises `seen` (its snapshot C); a listing or a tick keeps the one last published
+            let raced = row.seen > stored_seen && w.q4_race(self.i, row.seen);
+            if w.cfg.mutate_seen {
+                if row.seen > stored_seen {
+                    row.seen = row.s;
+                }
+                row.seen = row.seen.max(stored_seen);
+            }
+            let rev = expected.unwrap_or(0) + 1;
+            db.windows.insert(row.node.clone(), (row.clone(), rev));
+            drop(db);
+            let s = &w.nodes[self.i];
+            if s.listing.load(Ordering::Acquire) {
+                s.list_s.store(row.s, Ordering::Release);
+            }
+            if raced {
+                w.cov(self.i, Cov::Q4Race);
+            }
+            Ok(rev)
+        })
     }
+}
+
+fn us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap()
 }
 
 fn lease_answer(db: &mut Tikv, node: NodeId, step: LeaseStep) -> LeaseCas {
@@ -348,18 +463,29 @@ impl LeasePort for Port {
         ttl_ms: u32,
         renew_ms: u32,
     ) -> Result<LeaseCas, NvStxError> {
-        let w = self.world()?;
-        let mut db = w.db();
-        let stored = db.leases.get(node.as_bytes()).cloned();
-        let step = acquire_step(
-            stored.as_ref().map(|(r, v)| (r, *v)),
-            node.as_bytes(),
-            &instance,
-            ttl_ms,
-            renew_ms,
-        )
-        .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
-        Ok(lease_answer(&mut db, node, step))
+        self.call(|w| {
+            let mut db = w.db();
+            let stored = db.leases.get(node.as_bytes()).cloned();
+            let step = acquire_step(
+                stored.as_ref().map(|(r, v)| (r, *v)),
+                node.as_bytes(),
+                &instance,
+                ttl_ms,
+                renew_ms,
+            )
+            .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+            let a = lease_answer(&mut db, node, step);
+            if matches!(
+                a,
+                LeaseCas::Written {
+                    took_over: true,
+                    ..
+                }
+            ) {
+                self.took_over.store(true, Ordering::Release);
+            }
+            Ok(a)
+        })
     }
     fn renew(
         &self,
@@ -368,23 +494,24 @@ impl LeasePort for Port {
         generation: u64,
         expected: Option<u64>,
     ) -> Result<LeaseCas, NvStxError> {
-        let w = self.world()?;
-        let mut db = w.db();
-        let stored = db.leases.get(node.as_bytes()).cloned();
-        let step = renew_step(
-            stored.as_ref().map(|(r, v)| (r, *v)),
-            &instance,
-            generation,
-            expected,
-        )
-        .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
-        Ok(lease_answer(&mut db, node, step))
+        self.call(|w| {
+            let mut db = w.db();
+            let stored = db.leases.get(node.as_bytes()).cloned();
+            let step = renew_step(
+                stored.as_ref().map(|(r, v)| (r, *v)),
+                &instance,
+                generation,
+                expected,
+            )
+            .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+            Ok(lease_answer(&mut db, node, step))
+        })
     }
 }
 
 impl MembershipPort for Port {
     fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
-        Ok(self.world()?.db().members.clone())
+        self.call(|w| Ok(w.db().members.clone()))
     }
     fn put(
         &self,
@@ -392,29 +519,30 @@ impl MembershipPort for Port {
         expected: Option<u64>,
         new: &ClusterMembership,
     ) -> Result<u64, NvStxError> {
-        let w = self.world()?;
-        let rev = {
-            let mut db = w.db();
-            if db.members.as_ref().map(|(_, r)| *r) != expected {
-                return Err(md_err(md::MD_CONFLICT));
-            }
-            // M8, the rule CP-019's CAS applies: a writer changes only its own entry
-            check_own_change(db.members.as_ref().map(|(m, _)| m), new, writer.as_bytes())
-                .map_err(|_| md_err(md::MD_SCOPE_VIOLATION))?;
-            let rev = expected.unwrap_or(0) + 1;
-            db.members = Some((new.clone(), rev));
-            rev
-        };
-        let entries = new
-            .members
-            .iter()
-            .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
-            .collect();
-        w.push(Ev::Members {
-            writer: self.i,
-            entries,
-        });
-        Ok(rev)
+        self.call(|w| {
+            let rev = {
+                let mut db = w.db();
+                if db.members.as_ref().map(|(_, r)| *r) != expected {
+                    return Err(md_err(md::MD_CONFLICT));
+                }
+                // M8, the rule CP-019's CAS applies: a writer changes only its own entry
+                check_own_change(db.members.as_ref().map(|(m, _)| m), new, writer.as_bytes())
+                    .map_err(|_| md_err(md::MD_SCOPE_VIOLATION))?;
+                let rev = expected.unwrap_or(0) + 1;
+                db.members = Some((new.clone(), rev));
+                rev
+            };
+            let entries = new
+                .members
+                .iter()
+                .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
+                .collect();
+            w.push(Ev::Members {
+                writer: self.i,
+                entries,
+            });
+            Ok(rev)
+        })
     }
 }
 
@@ -448,6 +576,12 @@ impl World {
                 proc_: Mutex::new(None),
                 started: AtomicBool::new(false),
                 incarnation: AtomicU64::new(0),
+                listing: AtomicBool::new(false),
+                list_s: AtomicU64::new(0),
+                hs_l: AtomicU64::new(0),
+                hs_at_us: AtomicU64::new(0),
+                refreshed_us: AtomicU64::new(0),
+                ticked_us: AtomicU64::new(0),
             })
             .collect();
         // the bed's holders: the first nodes, and a late node seeded or not (it then adds its own entry)
@@ -455,6 +589,11 @@ impl World {
             .filter(|i| *i < FIRST || rng.below(2) == 0)
             .map(node_id)
             .collect();
+        let lease_ms = if rng.below(2) == 0 {
+            (DEFAULT_TTL_MS, DEFAULT_RENEW_MS)
+        } else {
+            (SHORT_TTL_MS, SHORT_RENEW_MS)
+        };
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             cfg,
@@ -462,15 +601,28 @@ impl World {
             now_us: AtomicU64::new(0),
             rng: Mutex::new(rng),
             log: Mutex::new(Vec::new()),
-            in_bg: AtomicBool::new(false),
             nodes,
             holders,
             next_vid: AtomicU64::new(1),
+            lease_ms,
+            sched: Mutex::new(Sched {
+                turn: None,
+                task: (0..SLOTS).map(|_| None).collect(),
+                active: vec![false; SLOTS],
+                quit: false,
+                failed: None,
+            }),
+            wake: (0..=SLOTS).map(|_| Condvar::new()).collect(),
+            draining: AtomicBool::new(false),
         })
     }
 
     fn db(&self) -> MutexGuard<'_, Tikv> {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sched(&self) -> MutexGuard<'_, Sched> {
+        self.sched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn next_tso(&self) -> u64 {
@@ -484,6 +636,10 @@ impl World {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(e);
+    }
+
+    fn cov(&self, node: usize, what: Cov) {
+        self.push(Ev::Cov { node, what });
     }
 
     fn log_len(&self) -> usize {
@@ -516,12 +672,183 @@ impl World {
         Duration::from_micros(s.offset_us + self.now_us.load(Ordering::Acquire) * s.rate / 1000)
     }
 
+    /// A drawn fault at a port call (faults on, not while draining).
+    fn fault_drawn(&self, permille: u64) -> bool {
+        self.cfg.faults && !self.draining.load(Ordering::Acquire) && self.below(1000) < permille
+    }
+
+    /// Whether node `b`'s refresh publishing snapshot `c` lands after another node's handshake `L′` whose listing
+    /// committed above `c` (the q90 Q4 race, [`Cov::Q4Race`]).
+    fn q4_race(&self, b: usize, c: u64) -> bool {
+        self.nodes.iter().enumerate().any(|(a, s)| {
+            a != b
+                && s.listing.load(Ordering::Acquire)
+                && s.hs_l.load(Ordering::Acquire) != 0
+                && c < s.list_s.load(Ordering::Acquire)
+        })
+    }
+
+    // ---- the baton ----
+
+    /// Lane `k`'s thread: runs each operation queued on it while it holds the baton, then hands the baton on.
+    fn worker(&self, k: usize) {
+        loop {
+            let task = {
+                let mut st = self.sched();
+                loop {
+                    if st.quit {
+                        return;
+                    }
+                    if st.turn == Some(k)
+                        && let Some(t) = st.task[k].take()
+                    {
+                        break t;
+                    }
+                    st = self.wake[k]
+                        .wait(st)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let r = catch_unwind(AssertUnwindSafe(|| task(self)));
+            let mut st = self.sched();
+            st.active[k] = false;
+            if let Err(p) = r
+                && !p.is::<Crashed>()
+            {
+                let what = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_default();
+                st.failed = Some(format!("lane {k} panicked: {what}"));
+                st.quit = true;
+                self.wake.iter().for_each(Condvar::notify_all);
+                return;
+            }
+            let next = self.draw_lane(&st);
+            self.hand(&mut st, next);
+        }
+    }
+
+    /// A lane with an operation in flight, drawn; `None` (the driver) when there is none.
+    fn draw_lane(&self, st: &Sched) -> Option<usize> {
+        let live: Vec<usize> = (0..SLOTS).filter(|k| st.active[*k]).collect();
+        (!live.is_empty()).then(|| live[usize::try_from(self.below(live.len() as u64)).unwrap()])
+    }
+
+    fn hand(&self, st: &mut Sched, to: Option<usize>) {
+        st.turn = to;
+        self.wake[to.unwrap_or(SLOTS)].notify_one();
+    }
+
+    /// Lane `me` passes the baton to a drawn lane in flight (itself included) and returns once it has it back.
+    fn switch(&self, me: usize) {
+        let mut st = self.sched();
+        let next = self.draw_lane(&st);
+        if next == Some(me) {
+            return;
+        }
+        self.hand(&mut st, next);
+        while st.turn != Some(me) {
+            if st.quit {
+                drop(st);
+                resume_unwind(Box::new(Crashed));
+            }
+            st = self.wake[me]
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Queues `t` on lane `j` when it has nothing in flight; it runs when the baton reaches it.
+    fn spawn(&self, j: usize, t: Task) -> bool {
+        let mut st = self.sched();
+        if st.active[j] {
+            return false;
+        }
+        st.task[j] = Some(t);
+        st.active[j] = true;
+        true
+    }
+
+    /// The driver: runs `tasks` on their lanes (all idle) and returns once no lane has anything in flight.
+    fn on_lanes(&self, tasks: Vec<(usize, Task)>) {
+        if tasks.is_empty() {
+            return;
+        }
+        for (j, t) in tasks {
+            assert!(self.spawn(j, t), "lane {j} busy at a driver step");
+        }
+        let mut st = self.sched();
+        let next = self.draw_lane(&st);
+        self.hand(&mut st, next);
+        while st.turn.is_some() && !st.quit {
+            st = self.wake[SLOTS]
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn on_lane(&self, i: usize, t: impl FnOnce(&World) + Send + 'static) {
+        self.on_lanes(vec![(i, Box::new(t))]);
+    }
+
+    /// The yield point before a port call of node `i`: maybe another node's drawn operation starts on its idle lane;
+    /// with faults, node `i` may be cut off or crash; then the baton may pass.
+    fn yield_at(&self, i: usize) {
+        if !self.draining.load(Ordering::Acquire) && self.chance(SPAWN_PCT) {
+            self.spawn_drawn(i);
+        }
+        if self.fault_drawn(CUT_PERMILLE) {
+            self.set_cut(i, true);
+        }
+        if self.fault_drawn(CRASH_PERMILLE) {
+            self.die(i);
+        }
+        self.switch(i);
+    }
+
+    /// Node `i`'s process crashes in the middle of an operation (its media lost with the usual chance): the operation
+    /// ends here.
+    fn die(&self, i: usize) -> ! {
+        let lost = self.chance(15);
+        if self.crash(i, lost) {
+            self.cov(i, Cov::MidOpCrash);
+        }
+        resume_unwind(Box::new(Crashed))
+    }
+
+    fn spawn_drawn(&self, i: usize) {
+        let j = usize::try_from(self.below(SLOTS as u64)).unwrap();
+        let key = u8::try_from(self.below(u64::from(NK))).unwrap();
+        let kind = self.below(100);
+        if j == i || self.proc_of(j).is_none() {
+            return;
+        }
+        let t: Task = match kind {
+            0..=59 => Box::new(move |w| w.bg_round(j)),
+            60..=79 => Box::new(move |w| w.put(j, key)),
+            80..=94 => Box::new(move |w| w.read(j, key, false)),
+            _ => Box::new(move |w| w.delete_bucket(j, bucket_of(key))),
+        };
+        self.spawn(j, t);
+    }
+
+    /// A sleep of node `i`: the time advances, every idle lane with a process starts a background round (a busy one may
+    /// publish: its publisher is another thread), then the baton may pass.
     fn sleep(&self, i: usize, d: Duration) {
-        let us = u64::try_from(d.as_micros()).unwrap();
         let rate = self.nodes[i].rate;
         self.now_us
-            .fetch_add((us * 1000).div_ceil(rate), Ordering::AcqRel);
-        self.background();
+            .fetch_add((us(d) * 1000).div_ceil(rate), Ordering::AcqRel);
+        for j in 0..SLOTS {
+            if self.proc_of(j).is_some()
+                && !self.spawn(j, Box::new(move |w| w.bg_round(j)))
+                && self.chance(30)
+            {
+                let _ = self.publish_one(j);
+            }
+        }
+        self.switch(i);
     }
 
     fn proc_of(&self, i: usize) -> Option<Proc> {
@@ -536,28 +863,27 @@ impl World {
         self.nodes[i].cut.load(Ordering::Acquire)
     }
 
-    /// One step of every live node's background threads, each drawn: a publication, a tick, a refresh, a renewal. Not
-    /// re-entered: a sleep inside it (a join's back-off) only advances the time.
-    fn background(&self) {
-        if self.in_bg.swap(true, Ordering::AcqRel) {
-            return;
+    /// One step of node `j`'s background threads, each drawn: a publication, a tick and a refresh (at most one per
+    /// `ROW_PERIOD` and per `REFRESH` on the node's clock, the tick thread's pace; a late one is drawn), a renewal.
+    fn bg_round(&self, j: usize) {
+        let Some(p) = self.proc_of(j) else { return };
+        if self.chance(30) {
+            self.publish_one(j);
         }
-        for j in 0..SLOTS {
-            let Some(p) = self.proc_of(j) else { continue };
-            if self.chance(30) {
-                self.publish_one(j);
-            }
-            if self.chance(50) {
-                p.win.tick(&*self.nodes[j].pool, due());
-            }
-            if self.chance(50) {
-                p.win.refresh(&scope(), &*self.nodes[j].pool);
-            }
-            if self.chance(3) {
-                self.renew(j);
-            }
+        let now = us(self.node_now(j));
+        let ticked = &self.nodes[j].ticked_us;
+        if now >= ticked.load(Ordering::Acquire) + us(ROW_PERIOD) && self.chance(80) {
+            ticked.store(now, Ordering::Release);
+            p.win.tick(&*self.nodes[j].pool, due());
         }
-        self.in_bg.store(false, Ordering::Release);
+        let last = &self.nodes[j].refreshed_us;
+        if now >= last.load(Ordering::Acquire) + us(REFRESH) && self.chance(80) {
+            last.store(now, Ordering::Release);
+            p.win.refresh(&scope(), &*self.nodes[j].pool);
+        }
+        if self.chance(3) {
+            self.renew(j);
+        }
     }
 
     /// Starts (first join, or restart after a crash or stop) node `i`: a new process, its replay (the pool's stamped
@@ -568,6 +894,7 @@ impl World {
         let port = Arc::new(Port {
             w: self.me.clone(),
             i,
+            took_over: AtomicBool::new(false),
         });
         let clock: Arc<dyn WindowClock> = Arc::new(Clock {
             w: self.me.clone(),
@@ -586,8 +913,8 @@ impl World {
                 true,
                 s.id,
                 instance,
-                DEFAULT_TTL_MS,
-                DEFAULT_RENEW_MS,
+                self.lease_ms.0,
+                self.lease_ms.1,
                 clock,
             )
             .require_join(),
@@ -598,6 +925,7 @@ impl World {
             empty: true,
         };
         s.seen.store(0, Ordering::Release);
+        s.listing.store(false, Ordering::Release);
         s.pool.lock().retain(|p| p.t != 0);
         while self.publish_one(i) {}
         // a place the replay could not publish keeps its bucket listed for a later start (`hold_replayed`)
@@ -607,6 +935,9 @@ impl World {
             .iter()
             .map(|p| bid(bucket_of(p.key)))
             .collect();
+        if !held.is_empty() {
+            self.cov(i, Cov::HoldReplayed);
+        }
         win.hold_replayed(held);
         win.ready();
         win.settle(&[scope()], &*s.pool);
@@ -674,14 +1005,13 @@ impl World {
         true
     }
 
-    fn tso_of(&self, i: usize) -> Option<u64> {
-        let p = self.proc_of(i)?;
+    fn tso_of(&self, p: &Proc) -> Option<u64> {
         WindowPort::tso(&*p.port).ok()
     }
 
     /// A two-sync write: stamped, published, then answered.
-    fn two_sync(&self, i: usize, key: u8, vid: u64, del: bool) {
-        let Some(t) = self.tso_of(i) else { return };
+    fn two_sync(&self, i: usize, p: &Proc, key: u8, vid: u64, del: bool) {
+        let Some(t) = self.tso_of(p) else { return };
         if self.publish(i, key, t, vid) {
             self.push(Ev::Ack {
                 node: i,
@@ -704,23 +1034,33 @@ impl World {
             return;
         }
         let vid = self.next_vid.fetch_add(1, Ordering::AcqRel);
-        let pool = &self.nodes[i].pool;
+        let s = &self.nodes[i];
+        let pool = &s.pool;
         if !p.lease.held_for_ack() {
-            return self.two_sync(i, key, vid, false);
+            return self.two_sync(i, &p, key, vid, false);
         }
-        let floor = self.nodes[i].seen.load(Ordering::Acquire);
+        let floor = s.seen.load(Ordering::Acquire);
         pool.lock().push(Place {
             key,
             floor,
             t: 0,
             vid,
         });
+        s.list_s.store(0, Ordering::Release);
+        s.hs_l.store(0, Ordering::Release);
+        s.listing.store(true, Ordering::Release);
         let listed = self.cfg.skip_listing || p.win.ensure_listed(&scope(), bid(b), &**pool);
+        s.listing.store(false, Ordering::Release);
+        if s.hs_l.load(Ordering::Acquire) != 0
+            && us(self.node_now(i)) >= s.hs_at_us.load(Ordering::Acquire) + us(LEASE + MARGIN)
+        {
+            self.cov(i, Cov::HandshakeLapsed);
+        }
         if !listed {
             pool.lock().retain(|q| q.vid != vid);
-            return self.two_sync(i, key, vid, false);
+            return self.two_sync(i, &p, key, vid, false);
         }
-        let Some(t) = self.tso_of(i) else {
+        let Some(t) = self.tso_of(&p) else {
             pool.lock().retain(|q| q.vid != vid);
             return;
         };
@@ -740,22 +1080,34 @@ impl World {
             del: false,
             one_sync: true,
         });
+        if p.port.took_over.load(Ordering::Acquire) {
+            self.cov(i, Cov::AckAfterTakeover);
+        }
+        // the client reads its write back through another node (the cross-node read S1 is about)
+        let j = (i + 1 + usize::try_from(self.below(SLOTS as u64 - 1)).unwrap()) % SLOTS;
+        if self.proc_of(j).is_some() {
+            self.spawn(j, Box::new(move |w| w.read(j, key, false)));
+        }
     }
 
     /// A DELETE of `key`: the cross-node barrier, then a two-sync delete marker.
     fn delete_object(&self, i: usize, key: u8) {
         let Some(p) = self.proc_of(i) else { return };
-        if self.cut(i)
-            || !p
-                .win
-                .hold_for(&scope(), bid(bucket_of(key)), READ_BOUND, &|d| {
-                    self.sleep(i, d)
-                })
-        {
+        if self.cut(i) || !self.barrier(i, &p, bucket_of(key)) {
             return;
         }
         let vid = self.next_vid.fetch_add(1, Ordering::AcqRel);
-        self.two_sync(i, key, vid, true);
+        self.two_sync(i, &p, key, vid, true);
+    }
+
+    /// The real cross-node barrier (`hold_for`, which tries `fast_pass` first: asked here too, with no yield between,
+    /// to mark a cache pass).
+    fn barrier(&self, i: usize, p: &Proc, b: u8) -> bool {
+        if p.win.fast_pass(&scope(), bid(b)) {
+            self.cov(i, Cov::FastPass);
+        }
+        p.win
+            .hold_for(&scope(), bid(b), READ_BOUND, &|d| self.sleep(i, d))
     }
 
     /// A GET of `key`: this node's own earlier pending writes of the key first (the sim's stand-in for
@@ -790,11 +1142,7 @@ impl World {
             waited += ROW_PERIOD;
         }
         let b = bucket_of(key);
-        if !p
-            .win
-            .hold_for(&scope(), bid(b), READ_BOUND, &|d| self.sleep(i, d))
-            || self.cut(i)
-        {
+        if !self.barrier(i, p, b) || self.cut(i) {
             return Got::Unavailable;
         }
         let db = self.db();
@@ -837,23 +1185,26 @@ impl World {
         self.push(Ev::DeleteBucket { node: i, bucket: b });
     }
 
-    fn crash(&self, i: usize, media_lost: bool) {
-        if self.nodes[i]
-            .proc_
+    /// The process of node `i` dies; `true` when one was running.
+    fn crash(&self, i: usize, media_lost: bool) -> bool {
+        let s = &self.nodes[i];
+        s.listing.store(false, Ordering::Release);
+        if s.proc_
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .is_none()
         {
-            return;
+            return false;
         }
         if media_lost {
-            self.nodes[i].pool.lock().clear();
+            s.pool.lock().clear();
         }
         self.push(Ev::Crash {
             node: i,
             media_lost,
         });
+        true
     }
 
     /// A planned stop: the real leave (it waits up to `LEAVE_BOUND` for pending places), then the process ends.
@@ -877,7 +1228,8 @@ impl World {
         }
     }
 
-    /// One drawn event (time first advances 0..120 ms).
+    /// One drawn event (time first advances 0..120 ms), run on its node's lane; operations other lanes start at its
+    /// yield points finish before the next event.
     fn step(&self) {
         self.now_us.fetch_add(self.below(120_000), Ordering::AcqRel);
         let i = usize::try_from(self.below(SLOTS as u64)).unwrap();
@@ -885,67 +1237,108 @@ impl World {
         let f = self.cfg.faults;
         let live = self.proc_of(i).is_some();
         match self.below(100) {
-            0..=21 => self.put(i, key),
-            22..=31 => {
-                let _ = self.publish_one(i);
-            }
-            32..=51 => self.read(i, key, false),
-            52..=56 => self.delete_object(i, key),
-            57..=64 => {
-                if let Some(p) = self.proc_of(i) {
-                    p.win.tick(&*self.nodes[i].pool, due());
+            0..=21 => self.on_lane(i, move |w| w.put(i, key)),
+            22..=31 => self.on_lane(i, move |w| {
+                let _ = w.publish_one(i);
+            }),
+            32..=51 => self.on_lane(i, move |w| w.read(i, key, false)),
+            52..=56 => self.on_lane(i, move |w| w.delete_object(i, key)),
+            57..=64 => self.on_lane(i, move |w| {
+                if let Some(p) = w.proc_of(i) {
+                    p.win.tick(&*w.nodes[i].pool, due());
                 }
-            }
-            65..=72 => {
-                if let Some(p) = self.proc_of(i) {
-                    p.win.refresh(&scope(), &*self.nodes[i].pool);
+            }),
+            65..=72 => self.on_lane(i, move |w| {
+                if let Some(p) = w.proc_of(i) {
+                    p.win.refresh(&scope(), &*w.nodes[i].pool);
                 }
-            }
-            73..=80 => self.renew(i),
-            81 => self.delete_bucket(i, bucket_of(key)),
+            }),
+            73..=80 => self.on_lane(i, move |w| w.renew(i)),
+            81 => self.on_lane(i, move |w| w.delete_bucket(i, bucket_of(key))),
             82..=84 if f => {
                 let lost = self.chance(15);
                 self.crash(i, lost);
             }
-            85..=88 if !live && !self.cut(i) => self.start(i),
+            // a restart may begin while the node is cut off (its replay then cannot publish: `hold_replayed`)
+            85..=88 if !live => self.on_lane(i, move |w| w.start(i)),
             89..=90 if f => self.set_cut(i, true),
             91..=94 => self.set_cut(i, false),
-            95 if f => self.leave(i),
+            95 if f => self.on_lane(i, move |w| w.leave(i)),
             _ => self.background(),
         }
     }
 
-    /// The run: the first nodes start, `events` drawn events, then the end: every node healed and (re)started, every
-    /// pool drained, leases renewed and rows refreshed; with no faults, a last read of every live key on every node.
+    /// A background round on every lane with a process.
+    fn background(&self) {
+        let tasks: Vec<(usize, Task)> = (0..SLOTS)
+            .filter(|j| self.proc_of(*j).is_some())
+            .map(|j| -> (usize, Task) { (j, Box::new(move |w: &World| w.bg_round(j))) })
+            .collect();
+        self.on_lanes(tasks);
+    }
+
+    fn failed(&self) -> bool {
+        self.sched().quit
+    }
+
+    /// The run: one thread per lane, the first nodes start, `events` drawn events, then the end (no fault and no new
+    /// client operation at a yield): every node healed and (re)started, every pool drained, leases renewed and rows
+    /// refreshed; with no faults, a last read of every live key on every node. A panic on a lane fails the run.
     pub(super) fn run(&self) {
+        struct Quit<'a>(&'a World);
+        impl Drop for Quit<'_> {
+            fn drop(&mut self) {
+                self.0.sched().quit = true;
+                self.0.wake.iter().for_each(Condvar::notify_all);
+            }
+        }
+        std::thread::scope(|sc| {
+            for k in 0..SLOTS {
+                sc.spawn(move || self.worker(k));
+            }
+            let _quit = Quit(self);
+            self.drive();
+        });
+        if let Some(f) = self.sched().failed.take() {
+            panic!("seed {:#x}: {f}", self.cfg.seed);
+        }
+    }
+
+    fn drive(&self) {
         for i in 0..FIRST {
-            self.start(i);
+            self.on_lane(i, move |w| w.start(i));
         }
         for _ in 0..self.cfg.events {
+            if self.failed() {
+                return;
+            }
             self.step();
         }
+        self.draining.store(true, Ordering::Release);
         for i in 0..SLOTS {
             self.set_cut(i, false);
             let started = self.nodes[i].started.load(Ordering::Acquire);
             if (started || !self.cfg.faults) && self.proc_of(i).is_none() {
-                self.start(i);
+                self.on_lane(i, move |w| w.start(i));
             }
         }
         for _ in 0..4 {
             self.now_us.fetch_add(200_000, Ordering::AcqRel);
             for i in 0..SLOTS {
-                while self.publish_one(i) {}
-                self.renew(i);
-                if let Some(p) = self.proc_of(i) {
-                    p.win.tick(&*self.nodes[i].pool, due());
-                    p.win.refresh(&scope(), &*self.nodes[i].pool);
-                }
+                self.on_lane(i, move |w| {
+                    while w.publish_one(i) {}
+                    w.renew(i);
+                    if let Some(p) = w.proc_of(i) {
+                        p.win.tick(&*w.nodes[i].pool, due());
+                        p.win.refresh(&scope(), &*w.nodes[i].pool);
+                    }
+                });
             }
         }
         if !self.cfg.faults {
             for i in 0..SLOTS {
                 for key in 0..NK {
-                    self.read(i, key, true);
+                    self.on_lane(i, move |w| w.read(i, key, true));
                 }
             }
         }

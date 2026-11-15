@@ -7,6 +7,14 @@
 //! loss), restart with replay, partition and heal of node to TiKV, a late node's join (seeded or absent), planned
 //! leave. Rules: S1, S2, S3, M8 on every run; L1 on the no-fault runs.
 //!
+//! Slice 2: each node runs on its own lane and every port call is a yield point, where other nodes' operations start
+//! and run and, with faults, this node is cut off or crashes mid-operation (`model`). That generates the q90 Q4 race
+//! (a refresh whose snapshot predates another node's listing publishes `seen` after that node's `L′`), counted by the
+//! coverage floor, and a refresh that publishes its row write's own TSO as `seen` breaks S1 on fixed seeds.
+//! Not modelled (stated): two processes of one node at once (the pool's `flock`, SEAM-04 INV-PF-36), and the place
+//! floor and own read-after-write through the real `BenchAck` (its place floor is the process-global
+//! `node_window::floor_now`, shared by every simulated node and every parallel test in the binary).
+//!
 //! Nightly: `NV_STX_SIM_SEEDS=10000 NV_STX_SIM_FROM=1000000 cargo test -p nv-stx-storage --features
 //! bed-config-source,bed-file-identity -- --ignored s623_p1_sim_nightly` (through remote-cargo).
 
@@ -33,8 +41,8 @@ fn seed(n: u64) -> u64 {
     n.wrapping_mul(0x9E37_79B9).wrapping_add(7)
 }
 
-/// Runs one seed; on a violation, the rule and the last events of the trace.
-fn run(cfg: Cfg) -> Result<(), String> {
+/// Runs one seed: its counts, or, on a violation, the rule and the last events of the trace.
+fn run(cfg: Cfg) -> Result<Counts, String> {
     let w = World::new(cfg);
     w.run();
     let log = w.log();
@@ -52,7 +60,32 @@ fn run(cfg: Cfg) -> Result<(), String> {
             let _ = writeln!(s, "  {n:4} {e:?}");
         }
         s
-    })
+    })?;
+    let mut c = Counts::default();
+    counts(&log, &mut c);
+    Ok(c)
+}
+
+/// Runs `f` on seeds `from..from + n` over a few threads (each seed's run is still serial and seeded); results in seed
+/// order.
+fn par<T: Send>(from: u64, n: u64, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let k = std::thread::available_parallelism().map_or(4, |p| p.get().min(8));
+    let f = &f;
+    let mut out: Vec<(u64, T)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..k)
+            .map(|c| {
+                s.spawn(move || {
+                    (from + c as u64..from + n)
+                        .step_by(k)
+                        .map(|x| (x, f(x)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    out.sort_by_key(|x| x.0);
+    out.into_iter().map(|x| x.1).collect()
 }
 
 fn cfg(seed: u64, faults: bool) -> Cfg {
@@ -61,29 +94,29 @@ fn cfg(seed: u64, faults: bool) -> Cfg {
         events: EVENTS,
         faults,
         skip_listing: false,
+        mutate_seen: false,
     }
 }
 
-/// S1, S2, S3 and M8 on the fixed seeds, with every fault drawn.
-#[test]
-fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
-    for n in 0..SEEDS {
-        if let Err(e) = run(cfg(seed(n), true)) {
-            panic!("{e}");
+/// Every seed of `from..from + n` holds the rules; the summed counts.
+fn all_hold(from: u64, n: u64, faults: bool) -> Counts {
+    let mut c = Counts::default();
+    for r in par(from, n, |x| run(cfg(seed(x), faults))) {
+        match r {
+            Ok(one) => c.add(&one),
+            Err(e) => panic!("{e}"),
         }
     }
+    c
 }
 
-/// The fixed seeds exercise what they claim to: every event kind, and reads that meet another node's acked
-/// unpublished write (both refused and, once it published during the wait, passed).
+/// S1, S2, S3 and M8 on the fixed seeds, with every fault drawn (between operations and at port calls), and the
+/// coverage floor: every event kind, reads that meet another node's acked unpublished write (refused and passed), and
+/// what slice 2 adds (cache passes, handshakes run out, the Q4 race, a restart's held bucket, J1a refusals, one-sync
+/// acks after a takeover, crashes inside an operation).
 #[test]
-fn s623_p1_sim_fixed_seeds_cover_every_event_and_contested_reads() {
-    let mut c = Counts::default();
-    for n in 0..SEEDS {
-        let w = World::new(cfg(seed(n), true));
-        w.run();
-        counts(&w.log(), &mut c);
-    }
+fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
+    let c = all_hold(0, SEEDS, true);
     let floors = [
         ("one-sync acks", c.one_sync_acks),
         ("two-sync acks", c.two_sync_acks),
@@ -97,6 +130,13 @@ fn s623_p1_sim_fixed_seeds_cover_every_event_and_contested_reads() {
         ("planned stops", c.stops),
         ("partitions", c.partitions),
         ("membership writes", c.member_writes),
+        ("cache passes", c.fast_passes),
+        ("handshakes run out", c.handshakes_lapsed),
+        ("Q4 races", c.q4_races),
+        ("held replayed buckets", c.holds_replayed),
+        ("J1a refusals", c.j1a_refusals),
+        ("one-sync acks after a takeover", c.acks_after_takeover),
+        ("crashes inside an operation", c.mid_op_crashes),
     ];
     for (what, n) in floors {
         assert!(n > 0, "the fixed seeds never exercised {what}: {c:?}");
@@ -107,29 +147,54 @@ fn s623_p1_sim_fixed_seeds_cover_every_event_and_contested_reads() {
 /// S2, S3 and M8 hold as well.
 #[test]
 fn s623_p1_sim_no_faults_every_node_joins_and_reads_settle() {
-    for n in 0..SEEDS {
-        if let Err(e) = run(cfg(seed(n), false)) {
-            panic!("{e}");
-        }
-    }
+    all_hold(0, SEEDS, false);
+}
+
+/// The first of the fixed seeds whose run under `broken` fails with a message containing one of `rules`, scanned in
+/// order in batches (a bite test needs one).
+fn first_broken(broken: impl Fn(Cfg) -> Cfg + Sync, rules: &[&str]) -> Option<String> {
+    let batch = 32;
+    (0..SEEDS).step_by(batch).find_map(|from| {
+        par(from, (SEEDS - from).min(batch as u64), |n| {
+            run(broken(cfg(seed(n), true))).err()
+        })
+        .into_iter()
+        .flatten()
+        .find(|e| rules.iter().any(|r| e.contains(r)))
+    })
 }
 
 /// The checker bites: with the sim driver's listing before the stamp switched off, S1 or S2 fails on some fixed seed.
 #[test]
 fn s623_p1_sim_checker_bites_without_listing_before_the_stamp() {
-    let broken = (0..SEEDS)
-        .filter_map(|n| {
-            run(Cfg {
-                skip_listing: true,
-                ..cfg(seed(n), true)
-            })
-            .err()
-        })
-        .filter(|e| e.contains(": S1 violated") || e.contains(": S2"))
-        .count();
+    let hit = first_broken(
+        |c| Cfg {
+            skip_listing: true,
+            ..c
+        },
+        &[": S1 violated", ": S2"],
+    );
     assert!(
-        broken > 0,
+        hit.is_some(),
         "no fixed seed broke S1 or S2 without the listing"
+    );
+}
+
+/// The oracle sees the Q4 race inside operations: with a refresh publishing its row write's own TSO as `seen` (not
+/// its snapshot), a handshake passes before the other node's cache holds the listing, and S1 fails on some fixed seed
+/// (4 of the 500 at slice 2: 18, 142, 223, 491).
+#[test]
+fn s623_p1_sim_checker_bites_on_seen_from_the_write_tso() {
+    let hit = first_broken(
+        |c| Cfg {
+            mutate_seen: true,
+            ..c
+        },
+        &[": S1 violated"],
+    );
+    assert!(
+        hit.is_some(),
+        "no fixed seed broke S1 with seen = the refresh write's own TSO"
     );
 }
 
@@ -148,14 +213,6 @@ fn s623_p1_sim_nightly() {
         env("NV_STX_SIM_SEEDS", 10_000),
         env("NV_STX_SIM_FROM", 1_000_000),
     );
-    for n in from..from + count {
-        if let Err(e) = run(cfg(seed(n), true)) {
-            panic!("{e}");
-        }
-    }
-    for n in from..from + count / 5 {
-        if let Err(e) = run(cfg(seed(n), false)) {
-            panic!("{e}");
-        }
-    }
+    all_hold(from, count, true);
+    all_hold(from, count / 5, false);
 }
