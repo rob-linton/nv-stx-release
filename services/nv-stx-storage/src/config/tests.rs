@@ -1934,6 +1934,80 @@ fn the_data_path_build_takes_the_metering_switch_and_it_is_off_by_default() {
     assert!(matches!(refused(v), StorageConfigError::Effective(_)));
 }
 
+/// S6.23 C1 (lane nv-stx3's condition 4): `[membership]` tunes the writer lease. ALLOW: absent, or an empty table, is
+/// the defaults (20 000 ms TTL, 5 000 ms renewal); tuned values inside the rule reach the validated config. DENY: a
+/// TTL plus 1 s at or above 60 s (SEAM-11 OD-TOP-07's failure-declaration minimum) is refused naming the TTL key; a renewal
+/// interval at or above TTL / 2, or 0, is refused naming the renewal key; another key in the table is an unknown key.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_c1_the_membership_lease_keys_default_and_refuse_both_bounds() {
+    let absent = parse_t(&file(values("lease-absent"), ROLE)).expect("valid");
+    assert_eq!(
+        (
+            absent.membership_lease_ttl_ms,
+            absent.membership_lease_renew_ms
+        ),
+        (20_000, 5_000)
+    );
+    let mut v = values("lease-empty");
+    v["membership"] = json!({});
+    let empty = parse_t(&file(v, ROLE)).expect("valid");
+    assert_eq!(
+        (
+            empty.membership_lease_ttl_ms,
+            empty.membership_lease_renew_ms
+        ),
+        (20_000, 5_000)
+    );
+    for (ttl, renew) in [(58_999u32, 29_000u32), (10_000, 4_999), (2_002, 1)] {
+        let mut v = values("lease-ok");
+        v["membership"] = json!({ "lease_ttl_ms": ttl, "lease_renew_ms": renew });
+        let c = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(
+            (c.membership_lease_ttl_ms, c.membership_lease_renew_ms),
+            (ttl, renew)
+        );
+    }
+    // DENY: TTL + 1 s >= 60 s (and a TTL no ack margin fits in)
+    for ttl in [59_000u32, 60_000, u32::MAX, 1_000] {
+        let mut v = values("lease-ttl-bad");
+        v["membership"] = json!({ "lease_ttl_ms": ttl, "lease_renew_ms": 1 });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_LEASE_TTL_KEY
+            ),
+            "{ttl}"
+        );
+    }
+    // DENY: renew >= TTL / 2, and 0 (the default TTL's half is 10 000)
+    for renew in [10_000u32, 15_000, 20_000, 0] {
+        let mut v = values("lease-renew-bad");
+        v["membership"] = json!({ "lease_renew_ms": renew });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field { key, .. } if key == MEMBERSHIP_LEASE_RENEW_KEY
+            ),
+            "{renew}"
+        );
+    }
+    let mut v = values("lease-unknown");
+    v["membership"] = json!({ "lease_ttl_ms": 20_000, "lease_ms": 5 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S6.23 C1: a build without the bed source (no cluster one-sync) refuses `[membership]` as an unknown key (exit 78).
+/// PRESERVE pair: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn a_build_without_the_bed_source_refuses_the_membership_keys() {
+    let mut v = values("lease-nobed");
+    v["membership"] = json!({ "lease_ttl_ms": 20_000 });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("lease-nobed-ok"), ROLE)).is_ok());
+}
+
 /// S6.25 item 1(b) (owner ruling STOP-4: bed builds only): a build without the data path refuses `[billing]` as an
 /// unknown key (exit 78), on or off. PRESERVE pair: the same values without it load.
 #[cfg(not(feature = "bed-config-source"))]

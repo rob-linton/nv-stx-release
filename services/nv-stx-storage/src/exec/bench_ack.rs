@@ -303,6 +303,13 @@ pub(crate) struct BenchAck {
     /// q90 Q2: this node's NodeWindow rows, set when the bed names more than one storage node.
     #[cfg(feature = "bed-config-source")]
     window: std::sync::OnceLock<Arc<super::node_window::NodeWindows>>,
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`), set at the start of a bed naming more than one
+    /// storage node, before any PUT is served. Unset (one storage node, or a product start, whose multi-holder
+    /// catalog takes two-sync for every PUT): every lease check passes.
+    #[cfg(feature = "bed-config-source")]
+    lease: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
+    /// S6.23 C1: eligible PUTs and Completes that found the writer lease not held at admission and took two-sync.
+    no_lease_two_sync: AtomicU64,
     /// S6.28 L0: the threads background publications run on, kept and reused ([`PublisherPool`]).
     pool: PublisherPool,
     /// S6.28 L1: the answered PUTs whose publications wait to share one transaction ([`Grouper`]).
@@ -1068,9 +1075,61 @@ impl BenchAck {
     /// E3b-2 HIGH-2 fix: a one-sync PUT calls this (through [`BenchPut::start`]) BEFORE it reads its permit view, so the
     /// order is place, then view (its TSO), then [`Self::issue`] under the lock. A refusal here means no early place:
     /// the PUT takes the normal path without reading a view for the early one.
+    ///
+    /// S6.23 C1 (check 1 of 2): on a cluster, a node that does not hold its writer lease takes no place (checked
+    /// before the lock): the PUT takes two-sync, counted ([`Self::no_lease_two_sync`]).
     pub(crate) fn admit(&self, bucket: BucketId, key: &[u8]) -> Option<Ticket> {
+        // SEAM-05 INV-IO-01: nothing is acked one-sync on a cluster without a held writer lease
+        if !self.lease_held() {
+            self.no_lease_two_sync();
+            return None;
+        }
         let mut s = self.lock();
         self.place(&mut s, bucket, key)
+    }
+
+    /// S6.23 C1: sets this process's writer lease (once; a second call is ignored). Set at the start, before any PUT
+    /// is served, on a bed naming more than one storage node.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_lease(&self, lease: Arc<super::writer_lease::WriterLease>) {
+        let _ = self.lease.set(lease);
+    }
+
+    /// S6.23 C1: whether this process may ack a one-sync write now ([`super::writer_lease::WriterLease::held_for_ack`]);
+    /// always on one storage node (no lease set) and in a build without the bed source (no cluster one-sync).
+    pub(crate) fn lease_held(&self) -> bool {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(l) = self.lease.get() {
+            return l.held_for_ack();
+        }
+        true
+    }
+
+    /// S6.23 C1 (check 2 of 2): an answer about to ack one-sync found the lease lapsed since its admission (counted with
+    /// the lease's lapses, one WARN).
+    pub(crate) fn note_ack_lapse(&self) {
+        #[cfg(feature = "bed-config-source")]
+        if let Some(l) = self.lease.get() {
+            l.note_ack_lapse();
+        }
+    }
+
+    /// S6.23 C1: an eligible PUT or Complete found no writer lease at admission and took two-sync.
+    fn no_lease_two_sync(&self) {
+        let n = self
+            .no_lease_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::debug!(n, "S6.23 C1: no writer lease; this write takes two-sync");
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// The count of [`Self::no_lease_two_sync`] (tests).
+    #[cfg(test)]
+    pub(crate) fn no_lease_count(&self) -> u64 {
+        self.no_lease_two_sync.load(Ordering::Relaxed)
     }
 
     /// The commit time of the one-sync PUT holding `ticket`, whose permit view (read after its place was taken,
@@ -1380,6 +1439,7 @@ impl BenchAck {
                 .answered_publications_lock_refused
                 .load(Ordering::Relaxed),
             orphaned_parts = ORPHANED_PARTS.load(Ordering::Relaxed),
+            no_lease_two_sync = self.no_lease_two_sync.load(Ordering::Relaxed),
             grouped = self.groups.grouped.load(Ordering::Relaxed),
             groups = self.groups.groups.load(Ordering::Relaxed),
             "BENCH CEILING counts"

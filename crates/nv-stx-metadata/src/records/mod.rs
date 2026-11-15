@@ -83,6 +83,9 @@ pub mod time_state;
 pub mod backup;
 // NodeWindow 0x1B: one node's pending one-sync buckets and settled mark (q90 Q1; pilot schema 0x0327).
 pub mod node_window;
+// MemberLease infrastructure 0x21: one storage node's writer lease and membership heartbeat (S6.23 slice C1; pilot
+// schema 0x033A; CP-019 bed-only access).
+pub mod member_lease;
 // P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
 pub mod cluster_bootstrap;
 // S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43

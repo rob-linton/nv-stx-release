@@ -53,6 +53,7 @@ const BODIES: &[(&str, u16)] = bodies![
     local_account::LocalCredentialBody,
     local_account::LoginNameEntry,
     local_account::ProductRealmBody,
+    member_lease::MemberLease,
     multipart::MultipartPart,
     multipart::MultipartUpload,
     namespace_fence::NamespaceFence,
