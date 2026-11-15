@@ -111,6 +111,12 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
         ),
+        // (S4.18 B4) the backup-policy create, relayed by CP-005 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backup_policy::CP_005,
+            backup_policy::OP_BACKUP_POLICY_CREATE,
+        ),
         // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
         // change; a tenant's change is not served (no transactional tenant audit stream yet)
         (
@@ -643,6 +649,9 @@ pub(crate) struct ProductHandler {
     /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
     /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
     staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::backup_development`]); never a request field.
+    backup_development: bool,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -1071,8 +1080,16 @@ impl ProductHandler {
             time,
             staged_release: None,
             staged_descriptor: None,
+            backup_development: false,
             statement_digest: None,
         }
+    }
+
+    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    #[must_use]
+    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
+        self.backup_development = on;
+        self
     }
 
     /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
@@ -1398,6 +1415,7 @@ impl MetadataHandler for ProductHandler {
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
             }
@@ -1439,8 +1457,10 @@ impl MetadataHandler for ProductHandler {
 /// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
 /// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
-// the merge of S2.7's staged release and S1.18's statement digest: eight inputs of the one start line in `serve.rs`
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the staged release (S2.7), a backup destination switch (S4.18 B4) and the bootstrap statement digest (S1.18) are all start-time inputs of the one handler"
+)]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
     catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
@@ -1449,6 +1469,7 @@ pub(crate) fn start(
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
     staged: Staged,
+    backup_development: bool,
     statement_digest: Option<[u8; 32]>,
 ) {
     if boot_epoch.is_none() {
@@ -1468,6 +1489,7 @@ pub(crate) fn start(
         )
         .with_staged_release(staged.release)
         .with_staged_descriptor(staged.descriptor)
+        .with_backup_development(backup_development)
         .with_statement_digest(statement_digest),
     );
 }
@@ -1516,6 +1538,7 @@ fn spawn(handler: ProductHandler) {
     }
 }
 
+pub(crate) mod backup_policy;
 pub(crate) mod descriptor;
 mod plugin_binding;
 mod tenant_installation;

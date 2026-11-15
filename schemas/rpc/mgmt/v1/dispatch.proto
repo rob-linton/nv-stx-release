@@ -71,8 +71,12 @@ message DispatchRequest {
   IdempotencyBinding idempotency = 9;
   bytes body = 10;
   uint64 deadline_unix_ms = 11;
-  // 12 = trace (TraceContext), 13 = development_epoch: defined by the slice that first fills them; numbers fixed,
-  // never reused.
+  // 12 = trace (TraceContext): defined by the slice that first fills it; number fixed, never reused.
+  // S4.18 B4 step 7: SEAM-02 DevelopmentEpoch of the accepting node when it is in development mode; 0 = production or
+  // not stated. Filled by the agent only, from its own persisted mode state; a handler may refuse a development-only
+  // input when it is 0, and it is never authority on its own (storage judges development from its own configuration).
+  // An inner hop leaves it 0.
+  uint64 development_epoch = 13;
   // KMS 2e (ii-a2) (nv-stx's SEAM-17/SEAM-02 ruling, 14 November 2026): the Principal 0x04 state_generation at which
   // the caller's cluster session was issued and verified; 0 = absent. Filled by the agent only, from a verified
   // cluster session; an inner hop carries the open dispatch's value unchanged (the agent compares, 0 = 0 included).

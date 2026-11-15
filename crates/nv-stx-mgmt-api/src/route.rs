@@ -407,4 +407,36 @@ mod tests {
         assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
         assert!(resolve("GET", "/v1/namespaces/ns_x/security-profile").is_none());
     }
+
+    /// S4.18 B4: the backup-policy create row is CP-005's (`backup`), at cluster authority only, with a required
+    /// Idempotency-Key and no If-Match (a create has no prior revision).
+    #[test]
+    fn the_backup_policy_create_row_is_a_cluster_backup_dispatch() {
+        use crate::discovery::ProviderRole;
+        let (r, ps) = resolve(
+            "POST",
+            "/v1/namespaces/ns_01h00000000000000000000000/backup-policies",
+        )
+        .unwrap();
+        assert_eq!(r.operation.0, "namespaces.backup_policies.create");
+        assert_eq!(
+            r.class,
+            RouteClass::ProductDispatch {
+                role: ProviderRole::Backup
+            }
+        );
+        assert_eq!(
+            r.authorities,
+            AuthoritySet {
+                node: false,
+                cluster: true
+            }
+        );
+        assert_eq!(r.idempotency, IdempotencyRule::Required);
+        assert_eq!(r.revision, RevisionRule::None);
+        assert_eq!(r.body, BodyKind::Json { max_bytes: 4096 });
+        assert_eq!(r.audit_code, Some(98));
+        assert_eq!(ps, vec![("namespace_id", "ns_01h00000000000000000000000")]);
+        assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies").is_none());
+    }
 }

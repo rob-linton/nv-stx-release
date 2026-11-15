@@ -1274,6 +1274,31 @@ details_schema = "audit-event.v1.proto#ConDevSessionFault"
 owner_seam     = "SEAM-23"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; SEAM-17 §3.18.6"
 
+# S4.18 B4 (SEAM-24 §3.19 L1122-1123; nv-stx3's SEAM-18 ruling of 14 November 2026): a namespace's backup policy
+# created, committed by CP-019 in the create's own transaction (T1, partition 0) with its Destination; the 0x0B
+# record and the 2xx AuditRef name this row. Details the policy, its generation, required flag, repository and
+# destination IDs and the Idempotency-Key's fingerprint; never a path, secret or credential.
+[[kind]]
+code           = 0x00090001
+name           = "bak.policy.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakPolicyCreated"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.policy.created)"
+
+# S4.18 B4 (SEAM-24 §3.19 L1123): the create's Destination grant, in the same transaction as bak.policy.created.
+# Details the destination, its SEAM-12 egress grant ID, its kind and the policy that names it; never grant material,
+# an address, a path or a credential.
+[[kind]]
+code           = 0x00090002
+name           = "bak.destination.granted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakDestinationGranted"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.destination.granted)"
+
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
 # `system.console_bindings.credentials_renew`; `sudo nv-stxctl console renew [--recovery]`, SEAM-23 §3.6.3, §3.6.4),

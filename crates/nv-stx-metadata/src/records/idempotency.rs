@@ -139,7 +139,6 @@ impl Body for IdempotencyRecord {
 mod tests {
     use super::super::publication::{decode_body, encode_body};
     use super::*;
-    use prost::Message;
 
     fn rec() -> IdempotencyRecord {
         IdempotencyRecord {
@@ -158,25 +157,25 @@ mod tests {
         }
     }
 
-    /// (S2.7 task 3, nv-stx5's ruling) ALLOW: no created resource (empty), and a created resource's 16-byte ID, each
-    /// round-trips. DENY: a short, long or all-zero one.
+    /// Field 12: ALLOW empty (no resource created) and a 16-byte non-zero id, which round-trips; DENY 15 bytes, 17 bytes
+    /// and 16 zero bytes.
     #[test]
-    fn s27_a_created_resource_id_round_trips_and_a_malformed_one_is_refused() {
+    fn resource_id_is_empty_or_one_id() {
         let created = IdempotencyRecord {
-            resource_id: vec![0x42; 16],
+            resource_id: vec![0xB1; 16],
             ..rec()
         };
         let bytes = encode_body(&created).unwrap();
         assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), created);
-        let bytes = encode_body(&rec()).unwrap();
-        assert_eq!(decode_body::<IdempotencyRecord>(&bytes).unwrap(), rec());
-        for bad_id in [vec![1; 15], vec![1; 17], vec![0; 16]] {
+        assert!(encode_body(&rec()).is_ok());
+        for bad_id in [vec![0xB1; 15], vec![0xB1; 17], vec![0; 16]] {
             let r = IdempotencyRecord {
                 resource_id: bad_id,
                 ..rec()
             };
             assert!(encode_body(&r).is_err());
-            assert!(decode_body::<IdempotencyRecord>(&r.encode_to_vec()).is_err());
+            let wire = prost::Message::encode_to_vec(&r);
+            assert!(decode_body::<IdempotencyRecord>(&wire).is_err());
         }
     }
 

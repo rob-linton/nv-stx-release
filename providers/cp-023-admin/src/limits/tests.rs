@@ -77,6 +77,9 @@ fn request(operation: &str, namespace: bool, if_match: Option<u64>) -> DispatchR
             actor_key_digest: vec![0xa7; 32],
         }),
         principal_state_generation: PSG,
+        development_epoch: 0,
+        path_params: Vec::new(),
+        query: Vec::new(),
     }
 }
 

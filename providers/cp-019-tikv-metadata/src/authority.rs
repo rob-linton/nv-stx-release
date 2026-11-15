@@ -73,6 +73,10 @@ use nv_stx_metadata::records::binding_settings::{
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::member_lease::{
+    LeaseStep, MemberLease, decode_member_lease, encode_member_lease, member_lease_key,
+};
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::node_window::NodeWindow;
@@ -1707,6 +1711,65 @@ fn node_window_value(
     Ok(v)
 }
 
+/// BED ONLY (S6.23 C1): what a MemberLease `0x21` acquire or renewal did ([`TikvAuthority::bed_acquire_member_lease`],
+/// [`TikvAuthority::bed_renew_member_lease`]).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberLeaseCas {
+    /// `row` was committed at record revision `revision`. `took_over`: an acquire that replaced another generation's
+    /// row (that holder's lease may still run for one TTL on its own clock).
+    Written {
+        /// The row written.
+        row: MemberLease,
+        /// Its record revision.
+        revision: u64,
+        /// An acquire over another generation's row.
+        took_over: bool,
+    },
+    /// The row names another generation or instance, is absent, or is at another revision: the holder's lease is lost;
+    /// nothing was written.
+    Conflict,
+    /// The row is fenced: nothing was written, and the holder stops for good.
+    Fenced,
+}
+
+/// BED ONLY (S6.23 C1): the pure half of a MemberLease write over the `stored` value bytes at `key`: the stored row is
+/// decoded (owner, family and node checked; a row that does not decode is refused, never overwritten), `decide` runs
+/// on it, and a write is encoded and read back through the reader's checks before it is returned. Answers the outcome
+/// and the value to put (`None`: nothing is written).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a stored or new row the codec refuses; `MD_KEY_MALFORMED` for a bad key.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn member_lease_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
+) -> Result<(MemberLeaseCas, Option<Vec<u8>>), MdError> {
+    let current = stored.map(|v| decode_member_lease(key, v)).transpose()?;
+    match decide(current.as_ref().map(|(r, rev)| (r, *rev)))? {
+        LeaseStep::Write {
+            row,
+            revision,
+            took_over,
+        } => {
+            let v = encode_member_lease(key, &row, revision)?;
+            // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+            decode_member_lease(key, &v)?;
+            Ok((
+                MemberLeaseCas::Written {
+                    row,
+                    revision,
+                    took_over,
+                },
+                Some(v),
+            ))
+        }
+        LeaseStep::Conflict => Ok((MemberLeaseCas::Conflict, None)),
+        LeaseStep::Fenced => Ok((MemberLeaseCas::Fenced, None)),
+    }
+}
+
 /// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
 /// INV-MD-41).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2061,6 +2124,107 @@ impl TikvAuthority {
             Err(e) => {
                 let _ = txn.rollback().await;
                 Err(e)
+            }
+        }
+    }
+
+    /// BED ONLY (S6.23 C1, the writer lease): acquires `node`'s MemberLease `0x21` row for the process `instance`, in
+    /// one optimistic transaction that reads the row and writes it at the next record revision with generation =
+    /// stored + 1 (1 when absent) and `renew_seq` 0 ([`member_lease_apply`] over `acquire_step`). Two processes
+    /// acquiring at once never both commit (the later commit is `MD_CONFLICT`). A fenced row is never acquired
+    /// ([`MemberLeaseCas::Fenced`]). The row stores no clock reading: the caller times its lease on its own monotonic
+    /// clock from before this call.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero node; `MD_VALUE_MALFORMED` for timing outside the rule or a stored row that does not
+    /// decode (never overwritten blindly); the metadata store's (a racing writer is `MD_CONFLICT`).
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_acquire_member_lease(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<MemberLeaseCas, MdError> {
+        let n = *node.as_bytes();
+        self.member_lease_cas(node, move |stored| {
+            nv_stx_metadata::records::member_lease::acquire_step(
+                stored, &n, &instance, ttl_ms, renew_ms,
+            )
+        })
+        .await
+    }
+
+    /// BED ONLY (S6.23 C1): renews `node`'s MemberLease row held by `(instance, generation)`, whose holder last wrote
+    /// revision `expected` (`None` after a write whose outcome it did not learn), in one optimistic transaction: the
+    /// row with `renew_seq + 1` at the next revision. Another generation or instance, no row or another revision is
+    /// [`MemberLeaseCas::Conflict`] and a fenced row [`MemberLeaseCas::Fenced`], both writing nothing.
+    ///
+    /// # Errors
+    /// As [`Self::bed_acquire_member_lease`].
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_renew_member_lease(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        generation: u64,
+        expected: Option<u64>,
+    ) -> Result<MemberLeaseCas, MdError> {
+        self.member_lease_cas(node, move |stored| {
+            nv_stx_metadata::records::member_lease::renew_step(
+                stored, &instance, generation, expected,
+            )
+        })
+        .await
+    }
+
+    /// The transaction of [`Self::bed_acquire_member_lease`] and [`Self::bed_renew_member_lease`]: read the row,
+    /// [`member_lease_apply`] `decide`, write and commit (or roll back with nothing written).
+    #[cfg(feature = "bed-config-source")]
+    async fn member_lease_cas(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        decide: impl FnOnce(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>,
+    ) -> Result<MemberLeaseCas, MdError> {
+        let key = member_lease_key(node.as_bytes())?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get(key.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (answer, write) = match member_lease_apply(&key, stored.as_deref(), decide) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let Some(value) = write else {
+            let _ = txn.rollback().await;
+            return Ok(answer);
+        };
+        if let Err(e) = txn.put(key, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        // a concurrent writer of the row surfaces here as MD_CONFLICT; an undetermined commit is the store's
+        // unavailable class: the holder then extends nothing and its next renewal re-reads the row by generation
+        match txn.commit().await {
+            Ok(_) => Ok(answer),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
             }
         }
     }

@@ -203,3 +203,75 @@ fn s47_5_role_binding_admin_bumps_its_namespace_stripes_and_reads_only_its_princ
         .unwrap();
     scope_violation(g.get::<NamespaceSecurityProfile>(&c0), "a 0xC0 get");
 }
+
+// (S4.18 B4 x S4.7 merge, XO check of 15 Nov) BackupPolicyAdmin (23) and RoleBindingAdmin (26) never reach each
+// other's rows: 23 gets no 0x43 binding and no NsPolicy 0x05 stripe; 26 gets no 0xB0 policy and no 0x0E destination.
+#[test]
+fn s418_backup_policy_and_role_binding_scopes_never_cross() {
+    use crate::authority::{BackupPolicyKey, DestinationKey};
+    use crate::records::backup_policy::BackupPolicy;
+    use crate::records::destination::Destination;
+    use nv_stx_types::id::BackupPolicyId;
+    let bp = MetadataScope::for_test_backup_policy_as(
+        tenant(),
+        ns(2),
+        CommitId::from_bytes([0x77; 16]).unwrap(),
+        deadline(),
+        actor(),
+    );
+    assert_eq!(bp.purpose(), ScopePurpose::BackupPolicyAdmin);
+    let mut g = ScopeGate::new(&bp).unwrap();
+    // ALLOW (the legitimate case still works): its own policy row
+    let pol = |s: &MetadataScope| {
+        BackupPolicyKey {
+            policy: BackupPolicyId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(s)
+        .unwrap()
+    };
+    g.get::<BackupPolicy>(&pol(&bp)).unwrap();
+    // DENY: 23 → 0x43 role bindings and the NsPolicy stripes
+    let rb = key(&bp);
+    scope_violation(g.get::<NamespaceRoleBinding>(&rb), "23: a 0x43 get");
+    scope_violation(
+        g.put::<NamespaceRoleBinding>(&rb, &row(RoleBindingState::Active, 1), Some(None)),
+        "23: a 0x43 insert",
+    );
+    scope_violation(g.scan_of::<NamespaceRoleBinding>(), "23: a 0x43 range read");
+    let stripe = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&bp)
+    .unwrap();
+    scope_violation(g.get::<PolicyStripe>(&stripe), "23: an NsPolicy stripe get");
+    scope_violation(
+        g.put(
+            &stripe,
+            &PolicyStripe {
+                policy_generation: 9,
+            },
+            None,
+        ),
+        "23: an NsPolicy stripe put",
+    );
+    // DENY: 26 → 0xB0 policy and 0x0E destination
+    let s = rb_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.get::<NamespaceRoleBinding>(&key(&s)).unwrap();
+    scope_violation(g.get::<BackupPolicy>(&pol(&s)), "26: a 0xB0 get");
+    scope_violation(
+        g.put::<BackupPolicy>(&pol(&s), &BackupPolicy::default(), Some(None)),
+        "26: a 0xB0 insert",
+    );
+    let dst = DestinationKey {
+        dest_id: [0xD5; 16],
+    }
+    .encode(&s)
+    .unwrap();
+    scope_violation(g.get::<Destination>(&dst), "26: a 0x0E get");
+    scope_violation(
+        g.put::<Destination>(&dst, &Destination::default(), Some(None)),
+        "26: a 0x0E insert",
+    );
+}

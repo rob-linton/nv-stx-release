@@ -601,6 +601,21 @@ def validate_member(name, m):
         need(m.get("to_version", 0) == m.get("from_version", 0) + 1, "details.to_version")
         need(m.get("encryption_kind", 0) in (1, 2), "details.encryption_kind")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_policy_created":
+        # S4.18 B4 (SEAM-24 §3.19): identifiers only; never a path, secret or credential
+        common_ok(m.get("common"))
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
+        need(m.get("generation", 0) >= 1, "details.generation")
+        need(id16(m.get("repository_id", b"")), "details.repository_id")
+        need(id16(m.get("dest_id", b"")), "details.dest_id")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "bak_destination_granted":
+        # S4.18 B4 (SEAM-24 §3.19): the egress grant by its 16-byte id, never grant material; a known kind
+        common_ok(m.get("common"))
+        need(id16(m.get("dest_id", b"")), "details.dest_id")
+        need(id16(m.get("egress_grant", b"")), "details.egress_grant")
+        need(m.get("destination_kind", 0) in (1,), "details.destination_kind")
+        need(id16(m.get("policy_id", b"")), "details.policy_id")
     elif name == "mgt_namespace_limits_updated":
         # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
         # fingerprint, never the key; no limit values
@@ -967,6 +982,9 @@ PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 # S2.7 task 3 slice 3: a bucket owner's plugin binding enable (action 108) and disable (109), T1 namespace stream
 K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE = 0x0008000E, 108
 K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE = 0x0008000F, 109
+# S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
+# §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
+K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
@@ -1609,7 +1627,7 @@ def goldens():
     # S2.7 task 3: CP-019 commits a bucket's plugin binding (generation 1, Active: its release staged here) for POST
     # /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings, its T1 record in outbox partition 0; actor the
     # bucket owner, target the bucket, action 107; IDs, the digest and the state code only
-    ev = base(84, K_BINDING_CREATED)
+    ev = base(86, K_BINDING_CREATED)
     ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
               actor={"principal": {"principal_id": PRINCIPAL}},
@@ -1641,7 +1659,7 @@ def goldens():
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
     # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
     tenant_scope = {"kind": 3, "tenant_id": TENANT}
-    ev = base(85, K_TENANT_INSTALLATION_CREATED)
+    ev = base(87, K_TENANT_INSTALLATION_CREATED)
     ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
               actor={"principal": {"principal_id": PRINCIPAL}},
@@ -1652,6 +1670,27 @@ def goldens():
         "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
         "allowed_hooks": bytes([1, 8]), "generation": 1}}
     g["kind-ext-tenant-installation-created"] = ev
+    # S4.18 B4: CP-019 creates a namespace's backup policy and its DevelopmentLoopback Destination for POST
+    # /v1/namespaces/{namespace_id}/backup-policies: two T1 records in the create's own transaction, outbox partition 0;
+    # actor the dispatch's principal, target the namespace, action 98, origin http-cluster
+    policy_id, repository_id = bytes.fromhex("62700000000000000000000000000081"), bytes.fromhex("62720000000000000000000000000081")
+    dest_id, egress_grant = bytes.fromhex("64650000000000000000000000000081"), bytes.fromhex("65670000000000000000000000000081")
+    for n, kind, resource_kind, rid, member, details in (
+            (84, K_BAK_POLICY_CREATED, "backup_policy", policy_id, "bak_policy_created", {
+                "common": common("namespaces.backup_policies.create", origin=2), "policy_id": policy_id,
+                "generation": 1, "required": False, "repository_id": repository_id, "dest_id": dest_id,
+                "key_fingerprint": bytes.fromhex("a1b2c3d401020305")}),
+            (85, K_BAK_DESTINATION_GRANTED, "backup_destination", dest_id, "bak_destination_granted", {
+                "common": common("namespaces.backup_policies.create", origin=2), "dest_id": dest_id,
+                "egress_grant": egress_grant, "destination_kind": 1, "policy_id": policy_id})):
+        ev = base(n, kind)
+        ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+                  source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+                  actor={"principal": {"principal_id": PRINCIPAL}},
+                  target={"scope": dict(profile_ns), "resource_kind": resource_kind, "resource_id": rid},
+                  action=BACKUP_POLICY_CREATE, request_id=REQ, trace_id=REQ)
+        ev["details"] = {member: details}
+        g["kind-" + member.replace("_", "-")] = ev
     # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
     # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
     ev = base(83, K_NS_LIMITS_UPDATED)
@@ -2046,6 +2085,17 @@ def refusals(g):
     mutate("refuse-namespace-profile-key-not-fingerprint", "kind-mgt-namespace-security-profile-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsp].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S4.18 B4: a backup record with a zero policy, generation 0, an egress grant that is not a 16-byte id, or an
+    # unspecified destination kind
+    mutate("refuse-bak-policy-zero-id", "kind-bak-policy-created", "Invalid(details.policy_id)",
+           lambda e: e["details"]["bak_policy_created"].update(policy_id=bytes(16)))
+    mutate("refuse-bak-policy-generation-0", "kind-bak-policy-created", "Invalid(details.generation)",
+           lambda e: e["details"]["bak_policy_created"].update(generation=0))
+    mutate("refuse-bak-destination-grant-material", "kind-bak-destination-granted", "Invalid(details.egress_grant)",
+           lambda e: e["details"]["bak_destination_granted"].update(egress_grant=b"https://grant.example/x"))
+    mutate("refuse-bak-destination-kind-unspecified", "kind-bak-destination-granted",
+           "Invalid(details.destination_kind)",
+           lambda e: e["details"]["bak_destination_granted"].update(destination_kind=0))
     # WP-D3-19 task 2: a limits record skipping a generation, or carrying anything but the key's 8-byte fingerprint
     nsl = "mgt_namespace_limits_updated"
     mutate("refuse-namespace-limits-skipped-generation", "kind-mgt-namespace-limits-updated",
