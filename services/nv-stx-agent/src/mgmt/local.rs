@@ -164,6 +164,9 @@ pub(crate) struct ClaimHost {
     /// The CP-006 provider's last export report (S4.22 S2b-2), left by its supervisor and read only by
     /// `GET /v1/system/observability/config`: empty until a supervisor with an export context attaches one.
     pub(crate) cp006_export: super::observability_store::ExportStatus,
+    /// S4.22 S4: the host's R2 audit delivery, whose per-sink cursors `GET /v1/system/observability/config` reports;
+    /// `None` until attached (no `r2` member is shown then).
+    pub(crate) audit_export: Option<Arc<super::audit_export::AuditExportHost>>,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -337,6 +340,7 @@ impl ClaimHost {
                 cp020: super::providers::ProviderStatus::not_installed(),
                 cp006: super::providers::ProviderStatus::not_installed(),
                 cp006_export: super::observability_store::ExportStatus::default(),
+                audit_export: None,
                 devmode: None,
                 console: None,
                 data_stack: None,
@@ -511,6 +515,15 @@ impl ClaimHost {
         status: super::observability_store::ExportStatus,
     ) -> Self {
         self.cp006_export = status;
+        self
+    }
+
+    /// The host reporting the R2 cursors of `audit` (S4.22 S4), the one the CP-006 session serves.
+    pub(crate) fn with_audit_export(
+        mut self,
+        audit: Option<Arc<super::audit_export::AuditExportHost>>,
+    ) -> Self {
+        self.audit_export = audit;
         self
     }
 
