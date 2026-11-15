@@ -22,7 +22,9 @@ use serde_json::Value;
 use super::dev::device;
 use super::{PASSWORD, ask, client, login};
 use crate::api::actions::{self, ROUTE_ACTIONS, Required};
-use crate::api::dev::{CardRead, FaultPath, card_read_path, fault_path};
+use crate::api::dev::{
+    CardRead, DeploymentPath, FaultPath, card_read_path, deployment_path, fault_path,
+};
 use crate::store::tests::scratch;
 use crate::store::{ConsoleStore, Rec, TxnError};
 use crate::{TLS_CERT_FILE, init, prepare};
@@ -152,7 +154,7 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
         let new_session = serde_json::json!({
             "cards": [card],
             "workspace": "ws-openapi",
-            "permitted_operations": ["builds", "artifacts", "runs", "bundles", "core_bootstraps", "faults"],
+            "permitted_operations": ["builds", "artifacts", "runs", "bundles", "core_bootstraps", "faults", "deployments"],
         });
         let (st, body) = ask(request("POST", "/dev/v1/sessions", &admin, Some(&new_session)))
             .await
@@ -185,6 +187,9 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                     "action": {"delay": {"ms": 5}}, "trigger": "always",
                     "lifetime": {"max_hits": 1, "expires_ms": 60000},
                 }),
+                "deployments" => {
+                    serde_json::json!({"artifact_digest": digest, "artifact_kind": "core", "target": card})
+                }
                 "core-bootstraps" => serde_json::json!({
                     "host_key_fingerprint": format!("SHA256:{}", "Ab1+/".repeat(8) + "xyz"),
                     "account": "ubuntu", "artifact_digest": digest,
@@ -219,7 +224,16 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
             let path = concrete(template, &ds, &card, &digest);
             let what = format!("{m} {template}");
             let body = (m == "POST").then(|| create_body(template));
-            let (st, out) = ask(request(m, &path, &admin, body.as_ref())).await.unwrap();
+            let mut req = request(m, &path, &admin, body.as_ref());
+            if m == "POST" && template.ends_with("/deployments") {
+                // a deployment is a deployment job: its create takes an Idempotency-Key
+                req = req.replacen(
+                    "host: localhost\r\n",
+                    "host: localhost\r\nidempotency-key: ik-openapi-deploy-0001\r\n",
+                    1,
+                );
+            }
+            let (st, out) = ask(req).await.unwrap();
             if planned(op) {
                 held += 1;
                 let got: Value = serde_json::from_str(&out).unwrap();
@@ -247,9 +261,22 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert_eq!(st, 404, "{what}: {out}");
                 continue;
             }
+            if let Some(DeploymentPath::Item(s, dj)) = deployment_path(&path) {
+                // routed by the parser api.rs dispatches on; answered 404 here only because no deployment exists: the
+                // card delegates `dev` only, so the create below is CON_ACTION_NOT_DELEGATED and records nothing
+                assert_eq!((s, dj), (ds.as_str(), "x1"), "{what}");
+                assert_eq!(m, "GET", "{what}");
+                assert_eq!(st, 404, "{what}: {out}");
+                continue;
+            }
             if template.ends_with("/faults") && m == "POST" {
                 let got: Value = serde_json::from_str(&out).unwrap();
                 assert_eq!((st, got["detail_code"].clone()), (403, "CON_TARGET_MISMATCH".into()), "{what}");
+            }
+            if template.ends_with("/deployments") && m == "POST" {
+                // the handler's own refusal: the card's binding does not delegate core_upgrade
+                let got: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!((st, got["detail_code"].clone()), (403, "CON_ACTION_NOT_DELEGATED".into()), "{what}");
             }
             assert_ne!(st, 404, "{what}: a served operation is routed: {out}");
             if (200..300).contains(&st) {
@@ -258,10 +285,10 @@ fn every_served_dev_v1_operation_is_routed_and_every_planned_one_is_not() {
                 assert!(op["responses"][st.to_string()].is_object(), "{what}: {st} undocumented: {out}");
             }
         }
-        // 19 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
-        // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, and the four
-        // D/faults operations since S2.13 WP-D1-13
-        assert_eq!((served, held), (33, 15));
+        // 12 planned: the whole D/debug-sessions family is retired by q78 (SEAM-17 owner ruling, 10 November 2026), the
+        // four D/runs operations are served since WP-D1-09, D/reset and D/reseed since WP-D1-04 task 5, the four
+        // D/faults operations since S2.13 WP-D1-13, and the three D/deployments operations since S2.6
+        assert_eq!((served, held), (36, 12));
         server.abort();
     });
     let _ = std::fs::remove_dir_all(&d);
