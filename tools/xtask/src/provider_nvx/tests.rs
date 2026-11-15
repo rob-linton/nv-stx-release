@@ -851,3 +851,163 @@ fn the_platform_reader_takes_the_fixture_format() {
         assert!(platform_from_json(&extra).is_err(), "{f}: unknown key");
     }
 }
+
+// ------------------------------------------------------------------------------------------------ CT-DEP-13
+
+/// `sign` with each part chosen: the release statement signed by `publisher` under `pub_id`, and the provenance
+/// envelope over `prov` (`None`: no provenance envelope at all).
+fn sign_parts(
+    request: &Value,
+    unsigned: &[u8],
+    pub_id: &str,
+    publisher: &Ed25519KeyPair,
+    prov: Option<&[u8]>,
+    k: &Keys,
+) -> Vec<u8> {
+    let mbytes = b64_decode(request["manifest"].as_str().unwrap()).unwrap();
+    let m: Value = serde_json::from_slice(&mbytes).unwrap();
+    let rel = jcs(&json!({
+        "schema": "nv-stx.release-statement.v1", "artifact_digest": request["artifact_digest"],
+        "artifact_kind": m["artifact_kind"], "name": m["name"], "version": m["version"],
+        "security_version": m["security_version"], "release_id": m["release_id"]
+    }))
+    .unwrap();
+    let mut out = unsigned[..unsigned.len() - 1024].to_vec();
+    out.extend(tar_entry(
+        "signatures/000.dsse.json",
+        &envelope(RELEASE_STATEMENT_TYPE, &rel, pub_id, publisher),
+    ));
+    if let Some(p) = prov {
+        out.extend(tar_entry(
+            "signatures/001.dsse.json",
+            &envelope(PROVENANCE_TYPE, p, BLD_KEY_ID, &k.builder),
+        ));
+    }
+    out.extend([0u8; 1024]);
+    out
+}
+
+/// CT-DEP-13 at unit level (SEAM-19 §10; S5.3, WP-D4-03's DEV-4 part): the production policy matrix over one
+/// release produced by `package-provider` and signed as `nvx-sign.py` signs it. ALLOW: the valid signed artifact is
+/// admitted. DENY, each with exactly its one `DEP_*` code: unsigned, wrong signer, wrong kind for the signer, revoked
+/// digest, revoked key, stale freshness, missing provenance, mismatched provenance, `development_only = true` and a
+/// `security_version` below the floor. The oracle is the real verifier (`production_verify`); each mutant changes one
+/// input, the policy or the artifact.
+#[test]
+fn ct_dep_13_the_production_policy_matrix() {
+    let k = keys();
+    let (pv, policy) = fixture_policy(&k);
+    let (unsigned, req, _) = produce(instance("cp-023").unwrap(), &dist(CP023), "ct-dep-13");
+    let prov = b64_decode(req["provenance"].as_str().unwrap()).unwrap();
+    let signed = sign(&req, &unsigned, &k);
+    let (pf, budget) = platform();
+    let at = |blob: &[u8], p: &TrustPolicy, t: u64| {
+        production_verify(blob, p, &pf, budget, t, None).unwrap()
+    };
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut v = pv.clone();
+        edit(&mut v);
+        TrustPolicy::from_json(&serde_json::to_vec(&v).unwrap()).unwrap()
+    };
+    // ALLOW
+    let v = at(&signed, &policy, now()).unwrap_or_else(|e| panic!("valid refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+
+    let digest = req["artifact_digest"].as_str().unwrap().to_owned();
+    let name =
+        serde_json::from_slice::<Value>(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+            .unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let throwaway = Ed25519KeyPair::from_seed_unchecked(&sha256(b"ct-dep-13 throwaway")).unwrap();
+    let other =
+        crate::core_nvx::provenance("other.nvx", &"00".repeat(32), &"ab".repeat(20), &ids())
+            .unwrap();
+    let expires = pv["freshness"]["expires_at_s"].as_u64().unwrap();
+    let (dev_unsigned, dev_req) = produce_edited(&dist(CP023), "ct-dep-13-dev", |m| {
+        m["development_only"] = json!(true);
+    });
+    let cases: Vec<(&str, DepCode, Vec<u8>, TrustPolicy, u64)> = vec![
+        (
+            "unsigned",
+            DepCode::SignatureRequired,
+            unsigned.clone(),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong signer",
+            DepCode::SignerNotTrusted,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &throwaway, Some(&prov), &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong kind for the signer",
+            DepCode::SignerNotTrusted,
+            signed.clone(),
+            edited(&|v| {
+                v["publishers"][0]["allowed_kinds"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|x| x != "provider")
+            }),
+            now(),
+        ),
+        (
+            "revoked digest",
+            DepCode::ArtifactRevoked,
+            signed.clone(),
+            edited(&|v| v["freshness"]["revoked_digests"] = json!([digest])),
+            now(),
+        ),
+        (
+            "revoked key",
+            DepCode::ArtifactRevoked,
+            signed.clone(),
+            edited(&|v| v["freshness"]["revoked_keys"] = json!([PUB_KEY_ID])),
+            now(),
+        ),
+        (
+            "stale freshness",
+            DepCode::RevocationStale,
+            signed.clone(),
+            policy.clone(),
+            expires + 1,
+        ),
+        (
+            "missing provenance",
+            DepCode::ProvenanceInvalid,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &k.publisher, None, &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "mismatched provenance",
+            DepCode::ProvenanceInvalid,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &k.publisher, Some(&other), &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "development_only",
+            DepCode::DevOnlyArtifact,
+            sign(&dev_req, &dev_unsigned, &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "security_version below the floor",
+            DepCode::RollbackRefused,
+            signed.clone(),
+            edited(&|v| v["freshness"]["min_security_version"] = json!({ name.clone(): 2 })),
+            now(),
+        ),
+    ];
+    for (what, want, blob, p, t) in cases {
+        let (code, detail) = refusal(at(&blob, &p, t));
+        assert_eq!(code, want, "{what}: {detail}");
+    }
+}
