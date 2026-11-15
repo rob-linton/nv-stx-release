@@ -251,6 +251,8 @@ impl SshRecoveryRequest {
                 card,
                 host_key_sha256: self.host_key_sha256,
                 account: self.account,
+                // filled from the card's registration inside the create transaction
+                management_key_fingerprint: String::new(),
                 actions: self.actions,
             })
     }
@@ -261,6 +263,8 @@ struct SshRecoveryView {
     card: String,
     host_key_sha256: String,
     account: String,
+    /// The card's registered management-key fingerprint (`nvfp1:…`).
+    management_key_fingerprint: String,
     actions: Vec<OsActionKind>,
 }
 
@@ -376,6 +380,7 @@ fn view(x: &DevSession) -> SessionView {
             card: r.card.clone(),
             host_key_sha256: r.host_key_sha256.clone(),
             account: r.account.clone(),
+            management_key_fingerprint: r.management_key_fingerprint.clone(),
             actions: r.actions.clone(),
         }),
     }
@@ -577,6 +582,14 @@ pub(crate) async fn create(
                 || e.sessions.iter().filter(|x| live(x, now)).count() >= MAX_LIVE
             {
                 return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            // the scope pins the card's registered management key, read here under the same lock as the admission
+            let mut rec = rec;
+            if let Some(s) = rec.ssh_recovery.as_mut() {
+                s.management_key_fingerprint = e
+                    .device(&s.card)
+                    .map(|d| d.fingerprint.clone())
+                    .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
             }
             let answer = view(&rec);
             // con.dev_session.created (audit code 62): the session and its pinned cards, in the session's order

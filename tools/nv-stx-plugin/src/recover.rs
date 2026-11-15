@@ -13,11 +13,13 @@
 //! 3. ssh runs only as the scope's account, with the caller's key file (a regular file owned by the caller with no
 //!    group or other access; only its path goes on argv, after `-i`), no agent, no config file, no control socket and
 //!    no password or keyboard-interactive fallback.
-//! 4. Read-only commands only (tasks 2-3): `cat` of the supervision state file (its `node_id` must equal `--card`; its
-//!    mode and management-key fingerprint are reported); when the file is absent (after a reboot, `/run` is tmpfs)
-//!    `systemctl list-units 'nv-stx-*' --all --no-pager`, reported as `source: static-profile`; then `systemctl
-//!    status` and a bounded `journalctl` of `nv-stx-agent.service`. A state file naming another node stops before the
-//!    inspection. No restart in this slice (task 4).
+//! 4. Read-only commands only (tasks 2-3): `cat` of the supervision state file. Its `node_id` must equal `--card`,
+//!    its `mode` must be `development`, its `management_key_fingerprint` must equal the one the console pinned from
+//!    the card's registration, and its `development_epoch` must equal the session's pin for the card when it has one.
+//!    A mismatch stops before the inspection (`permission_denied`). When the file is absent (after a reboot, `/run` is
+//!    tmpfs) `systemctl list-units 'nv-stx-*' --all --no-pager` runs instead, reported as `source: static-profile`
+//!    with `node_verified: false`; then `systemctl status` and a bounded `journalctl` of `nv-stx-agent.service`. No
+//!    restart in this slice (task 4).
 //! 5. The inspection is recorded as an `OsActionRecord` through `nv-stxctl console dev os-actions report` (SEAM-23
 //!    §3.20.4); a failed record is reported and the command exits non-zero.
 //!
@@ -238,13 +240,25 @@ fn bounded(b: &[u8]) -> (String, bool) {
     )
 }
 
-/// The unexpired, active session's SSH scope for `card`: (pinned fingerprint, account).
+/// What the session grants for one card: whom SSH may reach and what the card must say about itself.
+struct Grant {
+    /// The pinned SSH host key fingerprint (`SHA256:…`).
+    pin: String,
+    /// The login account.
+    account: String,
+    /// The card's registered management-key fingerprint (`nvfp1:…`).
+    management_key: String,
+    /// The session's development epoch pin for the card, if it has one yet.
+    epoch: Option<String>,
+}
+
+/// The unexpired, active session's SSH scope for `card`.
 ///
 /// # Errors
 /// A refusal: the session is not active or has expired (`state_conflict`); the card is not the session's, the session
 /// grants no SSH recovery, its scope names another card or does not allow `inspect` (`permission_denied`); the scope
 /// is not in the console's forms (`validation_failed`).
-fn gate(session: &Value, card: &str, now: &str) -> Result<(String, String), Failure> {
+fn gate(session: &Value, card: &str, now: &str) -> Result<Grant, Failure> {
     let state = session["state"].as_str().unwrap_or("unknown");
     if state != "active" {
         return Err(Failure::new(
@@ -298,12 +312,61 @@ fn gate(session: &Value, card: &str, now: &str) -> Result<(String, String), Fail
         && account
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
-    if !pin_ok || !account_ok {
+    let management_key = scope["management_key_fingerprint"]
+        .as_str()
+        .unwrap_or_default();
+    let key_ok = management_key
+        .strip_prefix("nvfp1:")
+        .is_some_and(|k| !k.is_empty());
+    if !pin_ok || !account_ok || !key_ok {
         return Err(Failure::invalid(
             "the session's SSH recovery scope is not in the console's forms",
         ));
     }
-    Ok((pin.to_owned(), account.to_owned()))
+    let epoch = session["development_epochs"].as_array().and_then(|pins| {
+        pins.iter()
+            .find(|p| p["node_id"].as_str() == Some(card))
+            .and_then(|p| p["development_epoch"].as_str())
+            .map(str::to_owned)
+    });
+    Ok(Grant {
+        pin: pin.to_owned(),
+        account: account.to_owned(),
+        management_key: management_key.to_owned(),
+        epoch,
+    })
+}
+
+/// Why the card's own supervision state does not match the session (SEAM-19 §3.22 recovery rule: the card's
+/// `node_id`, management-key fingerprint and mode must match the assigned session), or `None` when it does. The
+/// epoch is compared only once the session has pinned one for the card.
+fn state_mismatch(v: &Value, card: &str, g: &Grant) -> Option<String> {
+    if v["node_id"].as_str() != Some(card) {
+        return Some(format!("names node {}, not {card}", v["node_id"]));
+    }
+    if v["mode"].as_str() != Some("development") {
+        return Some(format!("names mode {}, not development", v["mode"]));
+    }
+    if v["management_key_fingerprint"].as_str() != Some(g.management_key.as_str()) {
+        return Some(format!(
+            "names management key {}, not the registered {}",
+            v["management_key_fingerprint"], g.management_key
+        ));
+    }
+    if let Some(pin) = &g.epoch {
+        let on_card = match &v["development_epoch"] {
+            Value::String(e) => Some(e.clone()),
+            Value::Number(e) => Some(e.to_string()),
+            _ => None,
+        };
+        if on_card.as_deref() != Some(pin.as_str()) {
+            return Some(format!(
+                "names development epoch {}, not the session's {pin}",
+                v["development_epoch"]
+            ));
+        }
+    }
+    None
 }
 
 /// The key file is a regular file (not a symlink) owned by `uid` with no group or other access.
@@ -497,8 +560,9 @@ pub(crate) fn run_recover(
     let now = Rfc3339Millis::from_unix_millis(now_ms)
         .ok_or_else(|| Failure::internal("the clock is out of range"))?;
     let session = ctl(r, a, &["console", "dev", "sessions", "show", &a.session])?;
-    let (pin, account) = gate(&session, &a.card, now.as_str())?;
-    let known = pinned_keys(r, &a.host, a.port, &pin)?;
+    let grant = gate(&session, &a.card, now.as_str())?;
+    let account = grant.account.clone();
+    let known = pinned_keys(r, &a.host, a.port, &grant.pin)?;
     let kh = dir.0.join("known_hosts");
     if kh.display().to_string().contains(char::is_whitespace) {
         return Err(Failure::internal(format!(
@@ -538,15 +602,14 @@ pub(crate) fn run_recover(
                     "development_epoch": v["development_epoch"],
                     "management_key_fingerprint": v["management_key_fingerprint"],
                 });
-                node_verified = v["node_id"].as_str() == Some(a.card.as_str());
-                if !node_verified {
-                    failure = Some(Failure::new(
-                        ErrorKind::PermissionDenied,
-                        format!(
-                            "{STATE_FILE} names node {}, not {}: inspection stopped",
-                            v["node_id"], a.card
-                        ),
-                    ));
+                match state_mismatch(&v, &a.card, &grant) {
+                    None => node_verified = true,
+                    Some(why) => {
+                        failure = Some(Failure::new(
+                            ErrorKind::PermissionDenied,
+                            format!("{STATE_FILE} {why}: inspection stopped"),
+                        ));
+                    }
                 }
             }
             Err(e) => {
@@ -609,7 +672,7 @@ pub(crate) fn run_recover(
         "session_id": a.session,
         "card": a.card,
         "action": "inspect",
-        "target": {"host": a.host, "port": a.port, "account": account, "host_key_sha256": pin, "host_key_verified": true},
+        "target": {"host": a.host, "port": a.port, "account": account, "host_key_sha256": grant.pin, "host_key_verified": true, "management_key_fingerprint": grant.management_key},
         "unit": AGENT_UNIT,
         "source": source,
         "node_verified": node_verified,

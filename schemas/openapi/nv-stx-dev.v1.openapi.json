@@ -526,12 +526,13 @@
         "description": "A session's SSH recovery scope as stored",
         "type": "object",
         "additionalProperties": false,
-        "required": ["account", "actions", "card", "host_key_sha256"],
+        "required": ["account", "actions", "card", "host_key_sha256", "management_key_fingerprint"],
         "properties": {
           "account": {"type": "string"},
           "actions": {"type": "array", "items": {"type": "string", "enum": ["inspect", "restart"]}},
           "card": {"description": "SEAM-02 NodeId text form", "type": "string"},
-          "host_key_sha256": {"type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"}
+          "host_key_sha256": {"type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"},
+          "management_key_fingerprint": {"description": "The card's registered management-key fingerprint (nvfp1:...), copied from its registration when the session is created; recovery tooling refuses a card whose supervision state names another", "type": "string"}
         }
       },
       "SessionView": {

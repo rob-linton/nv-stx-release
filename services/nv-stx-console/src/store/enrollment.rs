@@ -358,6 +358,9 @@ pub(crate) struct SshRecoveryScope {
     pub(crate) host_key_sha256: String,
     /// The login account on the card.
     pub(crate) account: String,
+    /// The card's management-key fingerprint (`nvfp1:…`), copied from its registration when the session is created,
+    /// never from the request: the tool refuses a card whose own supervision state names another (SEAM-19 §3.22).
+    pub(crate) management_key_fingerprint: String,
     /// The allowed actions: a non-empty set, in the order given.
     pub(crate) actions: Vec<OsActionKind>,
 }

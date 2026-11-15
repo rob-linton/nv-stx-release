@@ -2,10 +2,12 @@
 //! §3.18.5 `SshRecoveryScope`: card host identity pin, account, allowed actions).
 //!
 //! - ALLOW: a create with a valid scope stores it and every read returns it (the card filled in from a one-card
-//!   session; named explicitly in a two-card one); a create without one returns `null`; both survive a store reopen.
+//!   session; named explicitly in a two-card one), with the named card's own registered management-key fingerprint
+//!   (XO M1 ruling, #2548); a create without one returns `null`; both survive a store reopen.
 //! - DENY: an account that is not a login name, a fingerprint not in OpenSSH's SHA-256 form, an empty or repeated
-//!   action list, an unknown action, a card outside the session, no card in a two-card session and an extra member (a
-//!   key) are each 400 `ERR_MALFORMED_MESSAGE`, and none writes a session.
+//!   action list, an unknown action, a card outside the session, no card in a two-card session, an extra member (a
+//!   key) and a client-chosen management-key fingerprint are each 400 `ERR_MALFORMED_MESSAGE`, and none writes a
+//!   session.
 //! - An old stored session record, written before the field existed, still loads (with no scope), and a session
 //!   without a scope still encodes without the member.
 
@@ -64,7 +66,11 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
             Ok((
                 vec![
                     Rec::Device(device(&card, &["dev"])),
-                    Rec::Device(device(&other, &["dev"])),
+                    Rec::Device({
+                        let mut d = device(&other, &["dev"]);
+                        d.fingerprint = "nvfp1:other".to_owned();
+                        d
+                    }),
                     Rec::Device(device(&outside, &["dev"])),
                 ],
                 (),
@@ -107,6 +113,8 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
         let mut extra = valid();
         // a plain marker, not key material
         extra["private_key"] = json!("canary-ssh-private-key-7e31b0");
+        // the pinned management key comes from the card's registration only, never from the client
+        let chosen = with("management_key_fingerprint", json!("nvfp1:other"));
         let cases: Vec<(&str, Vec<&str>, Value)> = vec![
             ("an account with a shell metacharacter", vec![c], with("account", json!("ubuntu;id"))),
             ("an upper-case account", vec![c], with("account", json!("Ubuntu"))),
@@ -122,6 +130,7 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
             ("a card that is no node ID", vec![c], with("card", json!("bf3"))),
             ("no card in a two-card session", vec![c, o], valid()),
             ("a key beside the scope", vec![c], extra),
+            ("a client-chosen management-key fingerprint", vec![c], chosen),
         ];
         for (what, cards, scope) in cases {
             let (st, body) = ask(post(&admin, &create(&cards, Some(scope)))).await.unwrap();
@@ -144,7 +153,8 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
         let created: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             created["ssh_recovery"],
-            json!({"card": card, "host_key_sha256": fingerprint(), "account": "ubuntu", "actions": ["inspect"]})
+            json!({"card": card, "host_key_sha256": fingerprint(), "account": "ubuntu",
+                "management_key_fingerprint": "nvfp1:test", "actions": ["inspect"]})
         );
         let one = created["session_id"].as_str().unwrap().to_owned();
         let (st, body) = ask(get(&format!("{SESSIONS}/{one}"), &admin)).await.unwrap();
@@ -157,7 +167,10 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
             .unwrap();
         assert_eq!(st, 201, "{body}");
         let two_view: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(two_view["ssh_recovery"], scope);
+        // the named card's own key, not the session's first card's
+        let mut stored = scope.clone();
+        stored["management_key_fingerprint"] = json!("nvfp1:other");
+        assert_eq!(two_view["ssh_recovery"], stored);
         let two = two_view["session_id"].as_str().unwrap().to_owned();
 
         // ALLOW: no scope is null
@@ -190,9 +203,14 @@ fn a_session_stores_and_returns_its_ssh_recovery_scope_and_a_malformed_scope_is_
     );
     let two = scope_of(&two).unwrap();
     assert_eq!(
-        (two.card.as_str(), two.actions.as_slice()),
+        (
+            two.card.as_str(),
+            two.management_key_fingerprint.as_str(),
+            two.actions.as_slice()
+        ),
         (
             other.as_str(),
+            "nvfp1:other",
             [OsActionKind::Restart, OsActionKind::Inspect].as_slice()
         )
     );
@@ -225,6 +243,7 @@ fn an_old_session_record_without_the_scope_still_loads_and_a_session_without_one
         "card": "nd_00000000000000000000000001",
         "host_key_sha256": fingerprint(),
         "account": "ubuntu",
+        "management_key_fingerprint": "nvfp1:test",
         "actions": ["inspect", "restart"]
     });
     let y: DevSession = serde_json::from_value(new.clone()).unwrap();

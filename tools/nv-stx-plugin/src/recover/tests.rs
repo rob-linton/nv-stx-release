@@ -30,7 +30,9 @@ fn session() -> Value {
         "state": "active",
         "cards": [card()],
         "expires_at": "2099-01-01T00:00:00.000Z",
-        "ssh_recovery": {"card": card(), "host_key_sha256": pin(), "account": "ubuntu", "actions": ["inspect"]}
+        "development_epochs": [{"node_id": card(), "development_epoch": "3"}],
+        "ssh_recovery": {"card": card(), "host_key_sha256": pin(), "account": "ubuntu",
+            "management_key_fingerprint": "nvfp1:abc", "actions": ["inspect"]}
     })
 }
 
@@ -187,6 +189,17 @@ fn deny_a_scope_that_does_not_allow_inspect() {
     let (e, f) = refused("no-inspect", s, |_| {});
     assert_eq!(e.kind, ErrorKind::PermissionDenied, "{e}");
     assert_eq!(f.programs(), ["nv-stxctl"]);
+}
+
+#[test]
+fn deny_a_scope_without_the_registered_management_key() {
+    for fp in [Value::Null, json!(""), json!("nvfp1:"), json!("SHA256:abc")] {
+        let mut s = session();
+        s["ssh_recovery"]["management_key_fingerprint"] = fp.clone();
+        let (e, f) = refused("no-mk", s, |_| {});
+        assert_eq!(e.kind, ErrorKind::ValidationFailed, "{fp}: {e}");
+        assert_eq!(f.programs(), ["nv-stxctl"]);
+    }
 }
 
 #[test]
@@ -403,25 +416,80 @@ fn an_absent_state_file_falls_back_to_the_unit_list_and_reports_the_static_profi
     cleanup(&a);
 }
 
+/// DENY (XO M1 ruling, #2548): a card whose own supervision state names another node, a mode other than
+/// development, another management key or another development epoch than the session pins is never inspected.
 #[test]
-fn a_state_file_naming_another_node_stops_before_the_inspection() {
-    let a = args("other-node");
-    let mut f = Fake::new(session());
-    f.state = ran(
-        0,
-        &json!({"node_id": other_card(), "mode": "development"}).to_string(),
-    );
-    let out = run_recover(&a, &mut f, NOW_MS).unwrap();
-    assert_eq!(
-        out.failure.as_ref().map(|x| x.kind),
-        Some(ErrorKind::PermissionDenied)
-    );
-    assert_eq!(out.report["node_verified"], false);
-    assert_eq!(f.remote_commands(), [CAT_STATE]);
-    // nothing was inspected, so nothing is recorded against the session's card
-    assert_eq!(f.programs().last(), Some(&"ssh"));
-    assert_eq!(out.report["os_action"]["recorded"], false);
-    cleanup(&a);
+fn a_state_file_naming_another_node_mode_management_key_or_epoch_stops_before_the_inspection() {
+    let good = json!({"node_id": card(), "mode": "development", "development_epoch": "3",
+        "management_key_fingerprint": "nvfp1:abc"});
+    let with = |k: &str, v: Value| {
+        let mut s = good.clone();
+        s[k] = v;
+        s
+    };
+    for (what, state) in [
+        ("another node", with("node_id", json!(other_card()))),
+        (
+            "production mode",
+            with("mode", json!("production_ineligible")),
+        ),
+        ("no mode", with("mode", Value::Null)),
+        (
+            "another management key",
+            with("management_key_fingerprint", json!("nvfp1:zzz")),
+        ),
+        (
+            "no management key",
+            with("management_key_fingerprint", Value::Null),
+        ),
+        ("another epoch", with("development_epoch", json!("4"))),
+        (
+            "another epoch as a number",
+            with("development_epoch", json!(4)),
+        ),
+    ] {
+        let a = args("state-mismatch");
+        let mut f = Fake::new(session());
+        f.state = ran(0, &state.to_string());
+        let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+        cleanup(&a);
+        assert_eq!(
+            out.failure.as_ref().map(|x| x.kind),
+            Some(ErrorKind::PermissionDenied),
+            "{what}"
+        );
+        assert_eq!(out.report["node_verified"], false, "{what}");
+        assert_eq!(f.remote_commands(), [CAT_STATE], "{what}");
+        // nothing was inspected, so nothing is recorded against the session's card
+        assert_eq!(f.programs().last(), Some(&"ssh"), "{what}");
+        assert_eq!(out.report["os_action"]["recorded"], false, "{what}");
+    }
+}
+
+/// ALLOW: an epoch written as a number matches the session's decimal pin, and a session with no epoch pin for the
+/// card yet compares node, mode and management key only.
+#[test]
+fn a_matching_state_file_passes_with_a_numeric_epoch_or_no_epoch_pin() {
+    let mut unpinned = session();
+    unpinned["development_epochs"] = json!([]);
+    for (what, session, epoch) in [
+        ("a numeric epoch", session(), json!(3)),
+        ("no epoch pin", unpinned, json!("9")),
+    ] {
+        let a = args("match");
+        let mut f = Fake::new(session);
+        f.state = ran(
+            0,
+            &json!({"node_id": card(), "mode": "development", "development_epoch": epoch,
+                "management_key_fingerprint": "nvfp1:abc"})
+            .to_string(),
+        );
+        let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+        cleanup(&a);
+        assert!(out.failure.is_none(), "{what}: {:?}", out.failure);
+        assert_eq!(out.report["node_verified"], true, "{what}");
+        assert_eq!(f.remote_commands(), [CAT_STATE, STATUS, JOURNAL], "{what}");
+    }
 }
 
 #[test]
