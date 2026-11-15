@@ -40,7 +40,9 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# S4.4 slice 1 (WP-D3-04): it also names CP-017 (already in `default`, `generic` and `bed-config-source`), whose
+# compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs.
+data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
@@ -158,6 +160,9 @@ nv-stx-fabric-transport = { workspace = true, optional = true }
 # provider crate, as in nv-stx-lb
 serde = { workspace = true }
 tracing = { workspace = true }
+# S6.28 q126 (lab build only, measurement-only): the vendored TiKV client's prometheus counters, gathered by
+# exec::tso_prof; the same 0.13 crate the client links (Cargo.lock), so `prometheus::gather` reads its default registry
+prometheus = { version = "0.13", default-features = false }
 # D9-1a §9 (start, bind, READY): the runtime's select loop on the stop signals and the watchdog tick; rustix's safe
 # socket, poll and flock API for the two local listeners and the runtime-dir lock (`process` for the tests' SIGTERM).
 # Both [library], already in the graph (nv-stx-runtime, nv-stx-transport, nv-stx-extension). `sync` (D9 EXEC E2a): the

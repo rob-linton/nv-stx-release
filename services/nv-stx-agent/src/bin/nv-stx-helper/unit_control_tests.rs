@@ -250,11 +250,56 @@ struct Rec {
     drained_when_called: Vec<bool>,
     service_dropin_at_start: Vec<Option<String>>,
     status: i32,
+    /// When set, `systemd-sysusers --inline` is applied to this root's account files ([`apply_sysusers_line`]).
+    accounts_root: Option<PathBuf>,
+}
+
+/// What `systemd-sysusers --inline <line>` does to `root`'s `/etc/passwd` and `/etc/group` for a `u` line: creates the
+/// account and its same-named group (uid and gid 984) unless the account exists; files stay 0644.
+pub(super) fn apply_sysusers_line(root: &Path, line: &str) {
+    let mut f = line.split_whitespace();
+    assert_eq!(
+        f.next(),
+        Some("u"),
+        "the stand-in applies u lines only: {line}"
+    );
+    let name = f.next().unwrap();
+    let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap();
+    if passwd.lines().any(|l| l.starts_with(&format!("{name}:"))) {
+        return;
+    }
+    let group = std::fs::read_to_string(root.join("etc/group")).unwrap();
+    let nl = |s: &str| {
+        if s.is_empty() || s.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        }
+    };
+    std::fs::write(
+        root.join("etc/passwd"),
+        format!(
+            "{passwd}{}{name}:x:984:984::/:/usr/sbin/nologin\n",
+            nl(&passwd)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/group"),
+        format!("{group}{}{name}:x:984:\n", nl(&group)),
+    )
+    .unwrap();
+    for p in ["etc/passwd", "etc/group"] {
+        mode(&root.join(p), 0o644);
+    }
 }
 
 impl Systemctl for Rec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.calls.push(call);
+        if let (Call::SysusersInline(line), Some(root)) = (call, &self.accounts_root) {
+            apply_sysusers_line(root, line);
+        }
         if matches!(call, Call::StartSocket(_)) {
             self.service_dropin_at_start
                 .push(std::fs::read_to_string(&self.service_dropin).ok());
@@ -543,6 +588,134 @@ fn s22_5db1_allow_start_on_the_latest_active_record_with_exec_start_from_the_rel
     assert_eq!(read_journal_epoch(&b.host).unwrap().get(), EPOCH);
 }
 
+/// ALLOW, journal-decided cp-020 in the state an older helper leaves after installing it (plugin first, then core):
+/// its activating then active `0x8032` records and its release's provider entrypoint are present, but no management
+/// unit file and no `nvstx-cp020` account (its release carries no fragment), only nvstx-lb's. This helper's Start
+/// applies the account line first (`systemd-sysusers --inline`, the stand-in creating it), writes the management
+/// socket's unit file and the drop-ins, starts the management socket before the nvpv/1 socket, and the service
+/// drop-in names nv-stx-lb's uid (read from `/etc/passwd`) as the host and the agent's as the agent. node.toml is not
+/// read.
+#[test]
+fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
+    const EP20: &str = "nv-stx-cp-020-rack-telemetry";
+    let b = bed_of(
+        None,
+        &manifest("provider", "product-service-provider", EP20, &files(EP20)),
+    );
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\nnvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"),
+        &format!("{CP023_GR}\nnvstx-lb:x:986:\n"),
+    );
+    let mgmt_unit = b
+        .dir
+        .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket");
+    assert!(
+        !mgmt_unit.exists(),
+        "the older helper wrote no management unit"
+    );
+    let exe = b.state.join(format!("releases/{}/bin/{EP20}", b.name));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/cp-020");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{}", b.name), inst.join("active")).unwrap();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                mode_record(2, EPOCH, 1),
+                install_of(3, "cp-020", b.digest.0, InstallationState::Activating),
+                install_of(ACTIVE_SEQ, "cp-020", b.digest.0, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    let row = &INTERIM_PROVIDER_UNITS[2];
+    let m = row.mgmt.as_ref().unwrap();
+    put(
+        &b,
+        &request(
+            row.socket,
+            "start",
+            &b.digest.to_string(),
+            EPOCH,
+            ACTIVE_SEQ,
+        ),
+    );
+    let mut r = Rec {
+        service_dropin: dropin(&b, row.service),
+        accounts_root: Some(b.dir.clone()),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    let line = row.helper_account.unwrap();
+    assert_eq!(
+        r.calls,
+        [
+            Call::SysusersInline(line),
+            Call::DaemonReload,
+            Call::StartMgmtSocket(m),
+            Call::StartSocket(row)
+        ]
+    );
+    assert_eq!(
+        Call::SysusersInline(line).argv(),
+        [
+            "/usr/bin/systemd-sysusers",
+            "--inline",
+            "u nvstx-cp020 - \"nv-stx provider cp-020\" - -"
+        ]
+    );
+    assert!(
+        std::fs::read_to_string(b.dir.join("etc/passwd"))
+            .unwrap()
+            .contains("\nnvstx-cp020:x:984:984:"),
+        "the account was created"
+    );
+    assert!(mgmt_unit.exists());
+    let agent = b.host.agent.clone().unwrap().uid;
+    assert_ne!(agent, 986);
+    let want = format!(
+        "[Service]\nExecStart={}\nUser=nvstx-cp020\nGroup=nvstx-cp020\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={}\n\
+         Environment=NVSTX_PROVIDER_HOST_UID=986\nEnvironment=NVSTX_PROVIDER_AGENT_UID={agent}\n\
+         Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
+         [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n",
+        exec_start_of(&b, &format!("bin/{EP20}")),
+        b.name
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.service)).unwrap(),
+        want
+    );
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-cp020\nSocketGroup=nvstx-lb\n"
+    );
+    let unit = std::fs::read_to_string(
+        b.dir
+            .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket"),
+    )
+    .unwrap();
+    assert!(
+        unit.contains("\nSocketUser=nvstx-cp020\nSocketGroup=nvstx-agent\n"),
+        "{unit}"
+    );
+    assert!(
+        unit.contains("\nListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock\n"),
+        "{unit}"
+    );
+    // a stopped management socket unlinks its file, like the nvpv/1 template's (no stale socket in /run)
+    assert!(unit.contains("\nRemoveOnStop=yes\n"), "{unit}");
+    assert!(unit.contains("\nSocketMode=0660\n"), "{unit}");
+    assert!(!unit.contains("[Install]"), "{unit}");
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
 /// S2.2 5d-b-1 ALLOW: Stop on a latest record that is not active (removed, failed, revoked, activating) stops the
 /// socket then the service and writes no drop-in. It needs neither node.toml, nor the admitted release, nor the epoch.
 #[test]
@@ -723,20 +896,118 @@ fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
     assert_eq!(read_journal_epoch(&b.host), Ok(DevelopmentEpoch::FIRST));
 }
 
+/// S2.3 (the core updater's authority): the `0x8041` record a request's `journal_seq` names is read from the frame at
+/// that seq; a seq holding another record type or no frame is `None`; a damaged `0x8041` payload is refused.
+#[test]
+fn the_core_upgrade_record_at_a_journal_seq_is_read_whole() {
+    use nv_stx_config::upgrade_record::{
+        self as urec, CheckResult, Drain, PlanCheckRecord, StateCode,
+    };
+    let r = CoreUpgradeRecord {
+        upgrade_id: "op_01h00000000000000000000002".parse().unwrap(),
+        to_digest: [9; 32],
+        from_digest: [0; 32],
+        expected_core_generation: 0,
+        expected_config_generation: 0,
+        expected_development_epoch: std::num::NonZeroU64::new(5).unwrap(),
+        state: StateCode::Started,
+        dep_code: None,
+        drain: Drain::NotRequired,
+        checks: std::array::from_fn(|_| PlanCheckRecord {
+            result: CheckResult::Pass,
+            detail: None,
+        }),
+        loaded_digest_after_restart: None,
+    };
+    let frame = |seq: u64, payload: Vec<u8>| {
+        encode(
+            seq,
+            FLAG_BATCH_START | FLAG_BATCH_END,
+            urec::RECORD_TYPE,
+            urec::PAYLOAD_VERSION,
+            payload,
+        )
+    };
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                mode_record(2, 5, 1),
+                frame(3, urec::encode(&r).unwrap()),
+            ]
+            .concat(),
+        )],
+    );
+    let j = read_host_journal(&b.host).unwrap();
+    assert_eq!(j.epoch().unwrap().get(), 5);
+    assert_eq!(j.core_upgrade_at(3), Ok(Some(r)));
+    assert_eq!(j.core_upgrade_at(2), Ok(None), "seq 2 is the 0x8050 record");
+    assert_eq!(j.core_upgrade_at(9), Ok(None), "no frame at seq 9");
+
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [header(1), mode_record(2, 5, 1), frame(3, vec![0xa1, 0x63])].concat(),
+        )],
+    );
+    let e = read_host_journal(&b.host)
+        .unwrap()
+        .core_upgrade_at(3)
+        .unwrap_err();
+    assert!(
+        !e.transient && e.detail.contains("0x8041 record at seq 3"),
+        "{}",
+        e.detail
+    );
+}
+
 // DENY: the unit and the record
 
 /// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
-/// record), for Start and Stop. Since the merge with #1808 the helper's units come from the compiled provider-unit
-/// table, which has no cp-020 row, so the cp-020 unit is refused by the unit rule before the record is read (the
-/// expectation this merge changed: it was "unit instance cp-020 is not the instance cp-023").
+/// record, with a cp-020 record in the journal so the journal decides cp-020), for Start and Stop. cp-020 has a
+/// compiled unit row (its management socket), so its unit passes the unit rule and is refused by the record binding,
+/// the expectation from before the merge with #1808. cp-006, hostable with no row, is still refused by the unit rule.
 #[test]
 fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
     for op in ["start", "stop"] {
         let b = bed();
+        write_journal(
+            &b,
+            &[(
+                1,
+                [
+                    journal(&b, EPOCH),
+                    install_of(5, "cp-020", b.digest.0, InstallationState::Active),
+                ]
+                .concat(),
+            )],
+        );
         put(
             &b,
             &request(
                 "nv-stx-provider@cp-020.socket",
+                op,
+                &b.digest.to_string(),
+                EPOCH,
+                ACTIVE_SEQ,
+            ),
+        );
+        denied(&b, "unit instance cp-020 is not the instance cp-023");
+        assert!(
+            !b.dir
+                .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket")
+                .exists()
+        );
+        let b = bed();
+        put(
+            &b,
+            &request(
+                "nv-stx-provider@cp-006.socket",
                 op,
                 &b.digest.to_string(),
                 EPOCH,
@@ -1696,10 +1967,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     // even with an account named as %i would format it
     accounts(
         &b.dir,
-        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp020:x:988:\n",
+        "nvstx-cp006:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp006:x:988:\n",
     );
-    for instance in ["cp-020", "cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -1712,9 +1983,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
         Some(("nvstx-cp023", "nvstx-cp023"))
     );
+    // cp-020's row (its management socket) has its §3.2 account
     assert_eq!(
         nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
-        None
+        Some(("nvstx-cp020", "nvstx-cp020"))
     );
     // S4.22 S2a: cp-006 is hostable but its unit drop-ins are packaging (out of the slice), so it has none either
     assert_eq!(

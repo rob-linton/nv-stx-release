@@ -529,6 +529,7 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+        need(m.get("authority") in (None, "node", "cluster"), "details.authority")
     elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
         # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
         common_ok(m.get("common"))
@@ -595,6 +596,12 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_version", 0) == m.get("from_version", 0) + 1, "details.to_version")
         need(m.get("encryption_kind", 0) in (1, 2), "details.encryption_kind")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_namespace_limits_updated":
+        # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
+        # fingerprint, never the key; no limit values
+        common_ok(m.get("common"))
+        need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
@@ -948,6 +955,8 @@ K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 # S4.7 slice 5: the tenant root's namespace role-binding create (action 95) and revoke (96); no details message
 K_RB_CREATED, ROLE_BINDINGS_CREATE = 0x00070012, 95
 K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
+# WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
+K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -1555,6 +1564,18 @@ def goldens():
                   target={"scope": dict(profile_ns), "resource_kind": "role_binding", "resource_id": b"\xb1" * 16},
                   action=action, request_id=REQ)
         g[name] = ev
+    # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
+    # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
+    ev = base(83, K_NS_LIMITS_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=NAMESPACE_LIMITS_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_limits_updated": {
+        "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
+        "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-limits-updated"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -1962,6 +1983,13 @@ def refusals(g):
     mutate("refuse-namespace-profile-key-not-fingerprint", "kind-mgt-namespace-security-profile-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsp].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # WP-D3-19 task 2: a limits record skipping a generation, or carrying anything but the key's 8-byte fingerprint
+    nsl = "mgt_namespace_limits_updated"
+    mutate("refuse-namespace-limits-skipped-generation", "kind-mgt-namespace-limits-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][nsl].update(to_generation=3))
+    mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

@@ -10,9 +10,14 @@
 //!   tries every usable key of that capability (retired members excluded by
 //!   [`VerifiedTrustBundle::member_keys`]); exactly one must verify (OD-ID-30 (a), as decisions). No match and an
 //!   ambiguous match both refuse.
-//! - **The payload is strict.** Keys 1-10 are all required; any other key, a wrong type, an empty or over-long name
+//! - **The payload is strict.** Keys 1-12 are all required; any other key, a wrong type, an empty or over-long name
 //!   refuses the whole statement. It carries names only: storage mints the tenant, namespace and principal IDs and
 //!   checks the names against the SEAM-02 rules before writing anything.
+//! - **The root's login (P9, S1.18).** Keys 11 `root_login` and 12 `root_password_phc` give the root principal's local
+//!   account: a login name and an Argon2id PHC verifier, never a password. This codec bounds their lengths only;
+//!   storage canonicalises the login and checks the verifier against the SEAM-14 §3.4 policy bounds before its latch,
+//!   then writes the root's PrincipalByLoginName `0x05` and LocalCredential `0x25` with the tenant rows. Neither field
+//!   is ever printed: [`TenantBootstrap`]'s `Debug` redacts both (SEAM-14 INV-AUZ-41, INV-AUZ-42).
 //! - **Bound to the cluster and to a short window.** `trust_domain` and `cluster_id` must equal the bundle's, and the
 //!   statement holds only while `issued_at_ms <= now_ms < not_after_ms`, with `not_after_ms - issued_at_ms` at most
 //!   [`MAX_LIFETIME_MS`]. No clock is read: `now_ms` is the caller's trusted time (SEAM-06; P8).
@@ -56,7 +61,11 @@ const K_BUCKET_NAME: u64 = 7;
 const K_NONCE: u64 = 8;
 const K_ISSUED_AT_MS: u64 = 9;
 const K_NOT_AFTER_MS: u64 = 10;
-const KEYS: [u64; 10] = [
+const K_ROOT_LOGIN: u64 = 11;
+const K_ROOT_PASSWORD_PHC: u64 = 12;
+/// The longest root password verifier, in bytes (SEAM-14 §3.19's verifier bound, as the stored LocalCredential's).
+pub const MAX_PHC_LEN: usize = 128;
+const KEYS: [u64; 12] = [
     K_VERSION,
     K_TRUST_DOMAIN,
     K_CLUSTER_ID,
@@ -67,10 +76,12 @@ const KEYS: [u64; 10] = [
     K_NONCE,
     K_ISSUED_AT_MS,
     K_NOT_AFTER_MS,
+    K_ROOT_LOGIN,
+    K_ROOT_PASSWORD_PHC,
 ];
 
-/// The statement's fields (payload keys 2-10; key 1 is the version, always 1).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The statement's fields (payload keys 2-12; key 1 is the version, always 1).
+#[derive(Clone, PartialEq, Eq)]
 pub struct TenantBootstrap {
     /// The bundle's trust domain (`prod` or `dev-<id>`).
     pub trust_domain: String,
@@ -90,6 +101,28 @@ pub struct TenantBootstrap {
     pub issued_at_ms: u64,
     /// It is refused at or after this time, Unix ms.
     pub not_after_ms: u64,
+    /// The root principal's login name, as the signer wrote it (storage canonicalises it). Never printed.
+    pub root_login: String,
+    /// The root's Argon2id PHC verifier (`$argon2id$v=19$m=…,t=…,p=…$<salt>$<hash>`), never a password. Never printed.
+    pub root_password_phc: String,
+}
+
+impl core::fmt::Debug for TenantBootstrap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-41: a login name never reaches a log
+        // SEAM-14 INV-AUZ-42: a verifier never reaches a log
+        f.debug_struct("TenantBootstrap")
+            .field("trust_domain", &self.trust_domain)
+            .field("cluster_id", &self.cluster_id)
+            .field("tenant_name", &self.tenant_name)
+            .field("namespace_name", &self.namespace_name)
+            .field("principal_name", &self.principal_name)
+            .field("bucket_name", &self.bucket_name)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("not_after_ms", &self.not_after_ms)
+            .field("root_login_len", &self.root_login.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A statement that verified under a trust bundle at the caller's time. Only [`verify_bootstrap`] builds one.
@@ -198,8 +231,12 @@ fn check_rules(s: &TenantBootstrap) -> Result<(), BootstrapError> {
         &s.namespace_name,
         &s.principal_name,
         &s.bucket_name,
+        &s.root_login,
     ] {
         check_name(n)?;
+    }
+    if s.root_password_phc.is_empty() || s.root_password_phc.len() > MAX_PHC_LEN {
+        return Err(BootstrapError::Malformed("root verifier empty or too long"));
     }
     if s.not_after_ms <= s.issued_at_ms || s.not_after_ms - s.issued_at_ms > MAX_LIFETIME_MS {
         return Err(BootstrapError::LifetimeTooLong);
@@ -223,6 +260,11 @@ fn encode_payload(s: &TenantBootstrap) -> DValue {
         (DValue::Uint(K_NONCE), DValue::Bytes(s.nonce.to_vec())),
         (DValue::Uint(K_ISSUED_AT_MS), DValue::Uint(s.issued_at_ms)),
         (DValue::Uint(K_NOT_AFTER_MS), DValue::Uint(s.not_after_ms)),
+        (DValue::Uint(K_ROOT_LOGIN), text(&s.root_login)),
+        (
+            DValue::Uint(K_ROOT_PASSWORD_PHC),
+            text(&s.root_password_phc),
+        ),
     ])
 }
 
@@ -306,6 +348,8 @@ fn decode_payload(payload: &DValue) -> Result<TenantBootstrap, BootstrapError> {
         nonce: b16(entries, K_NONCE)?,
         issued_at_ms: uint(entries, K_ISSUED_AT_MS)?,
         not_after_ms: uint(entries, K_NOT_AFTER_MS)?,
+        root_login: text(entries, K_ROOT_LOGIN)?,
+        root_password_phc: text(entries, K_ROOT_PASSWORD_PHC)?,
     };
     check_rules(&s)?;
     Ok(s)
@@ -338,6 +382,29 @@ pub fn verify_bootstrap(
         return Err(BootstrapError::Expired);
     }
     Ok(v)
+}
+
+/// The domain-separation label of [`bootstrap_realm_id`] (P9 9b-3b; nv-stx5's SEAM-03 ruling of 14 November 2026).
+pub const BOOTSTRAP_REALM_LABEL: &[u8] = b"nv-stx/bootstrap/realm/v1";
+
+/// (P9 9b-3b) The first product realm's id for a bootstrap statement's payload digest (the value the ClusterBootstrap
+/// latch records, [`VerifiedBootstrap::payload_digest`] or [`verify_bootstrap_digest`]): the first 16 bytes of
+/// SHA-256(`BOOTSTRAP_REALM_LABEL` ‖ digest), through the SEAM-02 constructor (never all-zero). Deterministic, so
+/// every start with the same statement names the same realm and a resume never mints a second one; not a secret
+/// (nv-stx5's ruling of 14 November 2026: domain-separated, never the digest itself). The one implementation: storage's
+/// first-tenant rows and the agent's realm read (nv-stx8's ProductLogin) both call it.
+///
+/// # Errors
+/// `InvalidId` if the 16 bytes are all zero (probability 2^-128).
+pub fn bootstrap_realm_id(
+    payload_digest: &[u8; 32],
+) -> Result<nv_stx_types::id::RealmId, nv_stx_types::error::DomainError> {
+    let mut input = Vec::with_capacity(BOOTSTRAP_REALM_LABEL.len() + payload_digest.len());
+    input.extend_from_slice(BOOTSTRAP_REALM_LABEL);
+    input.extend_from_slice(payload_digest);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest(&SHA256, &input).as_ref()[..16]);
+    nv_stx_types::id::RealmId::from_bytes(b)
 }
 
 /// (P9 9b-2; XO ruling of 10 November 2026) The payload digest of a statement that passes every check of

@@ -24,7 +24,9 @@ int main(void) {
   EXPECT_EQ(sizeof(nvstx_name_t), 32);
   EXPECT_EQ(sizeof(nvstx_ctx_config_t), 56);
   EXPECT_EQ(offsetof(nvstx_ctx_config_t, fault_seed), 48);
-  EXPECT_EQ(sizeof(nvstx_engine_config_t), 32);
+  EXPECT_EQ(sizeof(nvstx_engine_config_t), 56);                                     /* ABI 1.1 */
+  EXPECT_EQ(offsetof(nvstx_engine_config_t, endpoint_family), NVSTX_ENGINE_CONFIG_SIZE_V1_0);
+  EXPECT_EQ(offsetof(nvstx_engine_config_t, endpoint_addr), 40);
   EXPECT_EQ(sizeof(nvstx_fence_result_t), 40);
   EXPECT_EQ(sizeof(nvstx_counter_t), 24);
   EXPECT_EQ(sizeof(nvstx_log_record_t), 160);

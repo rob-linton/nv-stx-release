@@ -2,7 +2,8 @@
 //!
 //! Skeleton created by WP-M0-02 (SEAM-01 §3.1-§3.2). Contract: SEAM-01 (crate boundary rules only; the code implements the seams in `seams-consumed`).
 //! So far: [`LocalDevPlacement`], the `local-dev` allocation slice of DEV-0 (SEAM-11 §3.20, §9; WP-D0-15 task 5). It
-//! proposes; `nv-stx-kernel`'s placement guard decides.
+//! proposes; `nv-stx-kernel`'s placement guard decides. [`pick_home`] (WP-D3-05 slice 1) scores which of the pools the
+//! guard already admitted a write takes first.
 #![forbid(unsafe_code)]
 
 use nv_stx_topology::placement::{
@@ -92,6 +93,71 @@ impl PlacementPolicy for LocalDevPlacement {
     ) -> Result<AllocationProposal, PlacementError> {
         // one node: there is nowhere to move a slot to
         Err(PlacementError::RelocationUnsupported)
+    }
+}
+
+/// The near-best band, in percent of the best headroom: pools at or above `100 - NEAR_BEST_BAND_PCT` percent of it
+/// share the home rotation (SEAM-11 §3.21 `near_best_band_pct`, MVP §12 L895, applied to pool headroom).
+pub const NEAR_BEST_BAND_PCT: u8 = 10;
+
+/// What a [`HomePick`] was based on.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeBasis {
+    /// The rotation over the known, active pools whose headroom after the write is within the near-best band.
+    Headroom,
+    /// No pool's capacity is known and has room below high-water: the plain rotation over every pool.
+    RoundRobin,
+}
+
+/// The pool a write takes first, as an index into the caller's pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomePick {
+    /// The index, below the `n` given to [`pick_home`] (0 when `n` is 0).
+    pub index: usize,
+    /// What it was based on.
+    pub basis: HomeBasis,
+}
+
+/// The bytes `pool` keeps below high-water after `need` more, or `None` when it is no candidate: not active, of
+/// unknown or inconsistent size, or past high-water after the write.
+fn headroom(pool: &PoolCapacityView, need: u64) -> Option<u128> {
+    if pool.state != PoolState::Active || pool.usable_bytes == 0 {
+        return None;
+    }
+    let used = pool.usable_bytes.checked_sub(pool.free_bytes)?;
+    let high = u128::from(pool.usable_bytes) * u128::from(POOL_HIGH_WATER_PCT) / 100;
+    high.checked_sub(u128::from(used) + u128::from(need))
+}
+
+/// Filter-then-score (WP-D3-05 task 1) over `n` pools a write may already use: the pool it takes first. `view(i)` is
+/// pool `i`'s capacity as last read, `None` when unknown or stale. The candidates are the active pools with room for
+/// `need` below high-water; among those whose headroom is within [`NEAR_BEST_BAND_PCT`] of the best, the first at or
+/// after `cursor % n` wins. With no candidate, `cursor % n`: the plain rotation. Pure and deterministic; `view` is
+/// called at most `2n` times.
+pub fn pick_home(
+    n: usize,
+    view: impl Fn(usize) -> Option<PoolCapacityView>,
+    need: u64,
+    cursor: usize,
+) -> HomePick {
+    let start = cursor % n.max(1);
+    let score = |i: usize| view(i).and_then(|p| headroom(&p, need));
+    // SEAM-11 INV-TOP-27: a pool whose capacity is unknown or stale is never counted as room
+    let Some(best) = (0..n).filter_map(score).max() else {
+        return HomePick {
+            index: start,
+            basis: HomeBasis::RoundRobin,
+        };
+    };
+    let floor = best * u128::from(100 - NEAR_BEST_BAND_PCT);
+    let index = (0..n)
+        .map(|k| (start + k) % n)
+        .find(|&i| score(i).is_some_and(|h| h * 100 >= floor))
+        .unwrap_or(start);
+    HomePick {
+        index,
+        basis: HomeBasis::Headroom,
     }
 }
 
