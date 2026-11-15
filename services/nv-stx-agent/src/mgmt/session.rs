@@ -687,6 +687,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::observability::update_route(s, head, &session, host, request).await;
     }
+    // S1.6 part 3: the config apply checks node.admin, Idempotency-Key and If-Match before it reads a body that may
+    // exceed 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::config::APPLY_PATH
+    {
+        return config_apply_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -780,6 +791,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.get" => system_config(&session, host).await,
         // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
         "system.config.export" => system_config_export(&rq.body, &session, host),
+        // served above, before the body is read (S1.6 part 3)
+        "system.config.apply" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -2244,9 +2257,9 @@ async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
 }
 
 /// `GET /v1/system/config` (S5c, view v1; SEAM-17 §3.22): the node's configuration state for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
-/// the package verifier's own admission mode, and the footprint the footprint route's body.
+/// `node.admin` session: the applied desired document's `generation` and `desired` (`"0"` and `null` while none has
+/// been applied; S1.6 part 3), development as readiness's projection, the verification policy the package verifier's
+/// own admission mode, and the footprint the footprint route's body.
 async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
@@ -2257,15 +2270,60 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         host.footprint.as_ref(),
         host.devmode.as_deref(),
         host.packages.as_deref(),
+        host.desired.as_deref(),
     )
     .await
 }
 
+/// `POST /v1/system/config/apply` (`system.config.apply`, S1.6 part 3; SEAM-17 §3.22 interim), in this order:
+/// node.admin (the session is verified by the caller: 401 before this), Idempotency-Key, no query, at most one
+/// If-Match (two are 412), the body within [`nv_stx_mgmt_api::config::MAX_APPLY_BYTES`] (413), then
+/// [`super::desired_config::DesiredConfigHost::apply`]. Every refusal journals nothing.
+async fn config_apply_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => return Answer::Refused(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, nv_stx_mgmt_api::config::MAX_APPLY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.desired.as_deref() {
+        Some(store) => store.apply(
+            session.principal_id,
+            &key,
+            if_match.as_deref(),
+            &body,
+            request,
+        ),
+        // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
 /// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1): the redacted desired document for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `document` is `null`. It takes no body (empty or `{}`) and changes nothing.
+/// `node.admin` session: the applied document's `generation` and `document` (`"0"` and `null` while none has been
+/// applied; S1.6 part 3). It takes no body (empty or `{}`) and changes nothing.
 fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    use nv_stx_mgmt_api::config::{NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigExport};
+    use nv_stx_mgmt_api::config::NodeConfigExport;
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
@@ -2277,13 +2335,18 @@ fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> A
     if !empty {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
     }
-    // SEAM-17 INV-MGT-13: never a secret value; v1 has no document, so nothing to redact yet
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(store) = host.desired.as_deref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // SEAM-17 INV-MGT-13: never a secret value; the interim document holds none (apply refuses a secret-looking key
+    // or value), so it is exported as applied
+    let (generation, document) = store.view();
     json_200(&NodeConfigExport {
         node_id: host.node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        document: NoDesiredDocument::NONE,
+        generation,
+        document,
     })
 }
 
@@ -2294,11 +2357,14 @@ pub(crate) async fn config_view(
     footprint: Option<&Arc<crate::footprint::FootprintHost>>,
     devmode: Option<&crate::devmode::DevMode>,
     packages: Option<&package::PackageHost>,
+    desired: Option<&super::desired_config::DesiredConfigHost>,
 ) -> Answer {
-    use nv_stx_mgmt_api::config::{
-        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
-    };
+    use nv_stx_mgmt_api::config::{EpochText, NodeConfigView, VerificationPolicyView};
     use nv_stx_package::verify::AdmissionMode;
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(desired) = desired else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
     // SEAM-17 INV-MGT-34: no footprint host, or a report that cannot be built, is never an empty report (INV-MGT-44)
     let Some(f) = footprint else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
@@ -2325,12 +2391,12 @@ pub(crate) async fn config_view(
             }
         }
     };
+    let (generation, desired) = desired.view();
     json_200(&NodeConfigView {
         node_id: node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        desired: NoDesiredDocument::NONE,
+        generation,
+        desired,
         development: development_of(devmode),
         verification_policy,
         footprint,

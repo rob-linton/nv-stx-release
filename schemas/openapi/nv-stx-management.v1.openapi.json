@@ -936,12 +936,28 @@
         "required": ["namespace_id", "encryption_default", "revision"],
         "type": "object"
       },
+      "NodeConfigApplied": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/apply's answer (S1.6 part 3): nv-stx-mgmt-api `config::ConfigApplied`. generation is the applied document's ConfigGeneration (from \"1\") as a canonical decimal string; services the roles the document names, in document order",
+        "properties": {
+          "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "services": {
+            "items": { "enum": ["kms", "storage", "lb"], "type": "string" },
+            "maxItems": 3,
+            "type": "array"
+          }
+        },
+        "required": ["generation", "services"],
+        "type": "object"
+      },
       "NodeConfigExport": {
         "additionalProperties": false,
-        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
+        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3). Never carries a secret value: apply refuses a secret-looking key or value, and a later section's certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
         "properties": {
           "authority_scope": { "enum": ["node"], "type": "string" },
-          "document": { "type": "null" },
+          "document": {
+            "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }]
+          },
           "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         },
@@ -950,10 +966,12 @@
       },
       "NodeConfigView": {
         "additionalProperties": false,
-        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present and null in v1 (no document applied; the typed document arrives with apply); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
+        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3; an unreadable journal is 503, never \"0\"); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
         "properties": {
           "authority_scope": { "enum": ["node"], "type": "string" },
-          "desired": { "type": "null" },
+          "desired": {
+            "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }]
+          },
           "development": {
             "additionalProperties": false,
             "properties": {
@@ -995,6 +1013,27 @@
           "verification_policy",
           "footprint"
         ],
+        "type": "object"
+      },
+      "NodeDesiredDocument": {
+        "additionalProperties": false,
+        "description": "The node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): nv-stx-mgmt-api `config::DesiredDocumentView`, checked by nv-stx-config `desired_config::check_document`. The services section only; every other §3.22 section (network, roles, topology_tags, observability, certificates, resource_policy, console_channel, upgrade_policy) is refused as planned. values are inside the effective-config canonical subset (integers only, printable ASCII strings), every dotted key path a SEAM-19 §3.10 key, no key naming a share, secret, password, token or private value and no PEM block; the role's own schema checks them at its start. At most 61440 canonical bytes",
+        "properties": {
+          "services": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "service": { "enum": ["kms", "storage", "lb"], "type": "string" },
+                "values": { "type": "object" }
+              },
+              "required": ["service", "values"],
+              "type": "object"
+            },
+            "maxItems": 3,
+            "type": "array"
+          }
+        },
+        "required": ["services"],
         "type": "object"
       },
       "NodeInventory": {
@@ -4343,6 +4382,68 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/config/apply": {
+      "post": {
+        "operationId": "system.config.apply",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/NodeDesiredDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeConfigApplied" } }
+            },
+            "description": "The generation now in force and the roles the document names (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal generation now in force, `\"<generation>\"`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Apply this node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): the services section only, each entry a role the helper launches (kms, storage, lb; each at most once) and its values (integers only, printable ASCII strings, SEAM-19 §3.10 keys: no mode, epoch, unsigned or debug key; no key naming a share, secret, password, token or private value and no PEM block), at most 61440 canonical bytes. Every other §3.22 section is 501 ERR_FEATURE_PLANNED naming it; an ill-formed field is 422 MGT_FIELD_INVALID naming its fixed path, never its value. Guard order: an unrestricted node.admin session (401, 403), Idempotency-Key (400), no query (422), at most one If-Match, the body at most 61440 bytes (413), a replay of the key (the first answer; another body is 409), If-Match on the current generation, \"<generation>\" and \"0\" before the first apply (missing 428, stale 412), the document, then one fdatasynced batch of the next generation's 0x8081 NodeDesiredConfig record and its J1 mgt.config.applied audit record (action 97). The agent writes each named role's effective configuration (services/<role>/current.json) before it next launches that role; nothing is converged at once",
+        "x-nv-stx-action": "mgmt:system.config.apply",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 61440,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
