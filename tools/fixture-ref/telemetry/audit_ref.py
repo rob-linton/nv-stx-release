@@ -529,6 +529,7 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+        need(m.get("authority") in (None, "node", "cluster"), "details.authority")
     elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
         # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
         common_ok(m.get("common"))
