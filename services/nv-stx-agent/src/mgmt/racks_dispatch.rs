@@ -13,6 +13,8 @@
 //!   idempotency binding (a read). CP-020 has no host methods: a nested request is a protocol violation.
 //! - **Answer.** CP-020's 200 body is the snapshot as it is (a read: no `audit_ref`, no ETag). A dispatch that never
 //!   left, or left and got no answer (nothing is changed by a read), is 503 `EXT_PROVIDER_UNAVAILABLE`.
+//! - **The stream** (`.../racks/stream`, [`STREAM_OPERATION`]) takes the same authorization ([`RacksDispatch::authorize`],
+//!   the snapshot's read action), once per connection, and then sends one dispatch per tick ([`super::racks_stream`]).
 
 use std::sync::Arc;
 
@@ -35,18 +37,36 @@ use super::cluster_dispatch::{
 use super::cluster_session::StorageScc;
 use super::cluster_session::evaluate::{self, PathTarget};
 
-/// The route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
+/// The snapshot route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
 pub(crate) const OPERATION: &str = "namespaces.observability.racks.read";
 
-/// The agent's side of the racks routes: CP-020's management session and storage's SCC.
+/// The stream route's operation (the registry row's, and CP-020's `RACKS_STREAM_OPERATION`;
+/// [`super::racks_stream`]).
+pub(crate) const STREAM_OPERATION: &str = "namespaces.observability.racks.stream";
+
+/// The agent's side of the racks routes: CP-020's management session and storage's SCC, and the open streams.
 pub(crate) struct RacksDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
+    pub(crate) streams: super::racks_stream::RacksStreams,
 }
 
 impl RacksDispatch {
     pub(crate) fn new(handler: Arc<dyn RouteHandler>, storage: Arc<dyn StorageScc>) -> Self {
-        Self { handler, storage }
+        Self {
+            handler,
+            storage,
+            streams: super::racks_stream::RacksStreams::new(
+                super::racks_stream::RacksTiming::PRODUCTION,
+            ),
+        }
+    }
+
+    /// The same, with the stream's clocks `timing` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_timing(mut self, timing: super::racks_stream::RacksTiming) -> Self {
+        self.streams = super::racks_stream::RacksStreams::new(timing);
+        self
     }
 
     /// Runs `input` for the verified `session` as request `request` (module docs); `reresolve` verifies the session
@@ -62,9 +82,29 @@ impl RacksDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        // SEAM-17 INV-MGT-34: the stream is answered by `racks_stream::open`, never as a one-shot read
+        if input.row.operation.0 != OPERATION {
+            return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+        }
+        let outer = self.authorize(session, reresolve, input, request)?;
+        self.send(&outer)
+    }
+
+    /// The authorization half of [`Self::run`] for either racks row: the evaluate on [home tenant, path namespace],
+    /// and on its explicit ALLOW the `DispatchRequest` to send (no body). Blocking.
+    ///
+    /// # Errors
+    /// As [`Self::run`], less `EXT_PROVIDER_UNAVAILABLE` (nothing is sent).
+    pub(crate) fn authorize(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<DispatchRequest, Refused> {
         let row = input.row;
-        // SEAM-17 INV-MGT-34: the snapshot is the one racks row served; another is planned (501), never a no-op
-        if row.operation.0 != OPERATION {
+        // SEAM-17 INV-MGT-34: the snapshot and the stream are the racks rows served; another is planned (501)
+        if row.operation.0 != OPERATION && row.operation.0 != STREAM_OPERATION {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         }
         let Audience::ClusterMgmt(cluster) = session.audience else {
@@ -115,7 +155,7 @@ impl RacksDispatch {
             },
             authority,
         };
-        let outer = DispatchRequest {
+        Ok(DispatchRequest {
             request_id: request.as_bytes().to_vec(),
             operation: row.operation.0.to_owned(),
             target_chain: vec![
@@ -136,13 +176,20 @@ impl RacksDispatch {
             // the agent has no wall clock (XO ruling TT-A1): CP-020's session deadline bounds it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             principal_state_generation: permit.principal_state_generation(),
-        };
+        })
+    }
+
+    /// Sends one authorized `outer` to CP-020's management session and maps its answer. Blocking.
+    ///
+    /// # Errors
+    /// `EXT_PROVIDER_UNAVAILABLE` when no answer came; CP-020's refusal code.
+    pub(crate) fn send(&self, outer: &DispatchRequest) -> Result<Routed, Refused> {
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!("racks route: CP-020 sent a nested request; session closed");
             NestedAnswer::Violation("CP-020 has no host methods")
         };
-        match self.handler.dispatch(&outer, &mut no_relay) {
+        match self.handler.dispatch(outer, &mut no_relay) {
             Ok(r) if r.status == 200 => Ok(Routed::Ok(200, r.body, None)),
             Ok(r) => Ok(Routed::Problem(
                 u16::try_from(r.status).unwrap_or(500),
