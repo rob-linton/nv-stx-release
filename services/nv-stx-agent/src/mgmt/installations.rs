@@ -53,7 +53,12 @@
 //!   `state` is the effective one: it follows the provider unit and never claims what the node does not have (ADMIN
 //!   §3 L103; SEAM-16 owner ruling). The unit edge is the next slice.
 //! - **The view** (S2.2 task 5b): `GET …/{installation_id}` ([`view`]) answers the installation, effective and desired
-//!   state and its revision as the `ETag`.
+//!   state and its revision as the `ETag`. The SEAM-17 owner's view-only ruling (16 November 2026): `state` and
+//!   `desired_state` keep the record's truth, and two derived fields say whether the run set selects it: `current`
+//!   (the installation [`current_installation`] names for its instance, through
+//!   `nv_stx_config::provider_run::selection`) and `superseded_by` (the current installation, only when this one is not
+//!   current and the current one is `active`). An `active` installation with no active successor reads
+//!   `current: false` with no `superseded_by` and is logged at `warn`, never refused.
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -74,9 +79,12 @@
 //!   (`activating` or an install pending, a failed or revoked installation's live provider) is `409`
 //!   `EXT_INSTALLATION_ACTIVE`, with nothing journalled. One batch: the `0x8032` version-3 `removed` record (the
 //!   removal: principal, key, teardown, release files kept; no key 8, since `removed` implies the desired state: the
-//!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` with a provider
-//!   session up from the release its `plugin_installation` operation (`running`), and `ext.installation.removed`
-//!   (action 76). The 200 follows its `fdatasync`. With a session up, the route then hands the teardown to the provider
+//!   view derives `desired_state: removed` from the removal and never reads a stored one), for `drain` of the current
+//!   installation with a provider session up its `plugin_installation` operation (`running`), and
+//!   `ext.installation.removed` (action 76). The 200 follows its `fdatasync`. The removal of an installation that is
+//!   not current is journal-only (the SEAM-17 owner's view-only ruling, 16 November 2026): no operation and no
+//!   teardown, even when its digest is the running release's. With the current installation's session up, the route
+//!   then hands the teardown to the provider
 //!   set (S2.2 task 5d-b-3, `ProviderSet::note_removal`): `drain` sends `SHUTDOWN` and waits up to the drain grace
 //!   before the helper's Stop, and the operation ends `succeeded`, or `failed` `EXT_PROVIDER_STOP_FORCED` when the
 //!   provider was stopped without closing its session in time (plan A4: the removal record and its audit are already
@@ -1256,6 +1264,28 @@ pub(crate) fn view(
         } else {
             pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
         };
+        // the SEAM-17 owner's view-only ruling (16 November 2026): the run set's own selection, derived, never stored
+        let selection = provider_run::selection(
+            records.iter().map(|(_, r)| r),
+            latest.instance.as_str(),
+            id,
+        );
+        let (current, superseded_by) = match selection {
+            provider_run::Selection::Current => (true, None),
+            provider_run::Selection::SupersededBy(by) => (false, Some(by)),
+            provider_run::Selection::Unselected(selected) => {
+                // an active installation no active one supersedes: told, never an error
+                if latest.state == InstallationState::Active {
+                    tracing::warn!(
+                        f.installation_id = %id.to_text(),
+                        f.instance = latest.instance.as_str(),
+                        f.selected_installation_id = selected.map(|s| s.to_text()).as_deref().unwrap_or("none"),
+                        "installations: an active installation is not the selected one and no active installation supersedes it"
+                    );
+                }
+                (false, None)
+            }
+        };
         let view = InstallationView {
             installation_id: id,
             target_instance: latest.instance.as_str().to_owned(),
@@ -1268,6 +1298,8 @@ pub(crate) fn view(
             } else {
                 latest.desired.name().to_owned()
             },
+            current,
+            superseded_by,
             revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
             dep_code: latest.dep_code.clone(),
             state_reason,
@@ -1672,12 +1704,15 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     };
     // S2.2 task 5d-b-3: the provider to drain is the session up on the instance of an active installation that is its
     // instance's current one (the supervisor admits only the release the instance's active link names, the current
-    // installation's), or any session up from its own release
-    let current = current_installation(records.iter().map(|(_, r)| r), latest.instance.as_str())
-        .map(|(current, _)| current)
-        == Some(a.id);
-    let drains =
-        latest.state == InstallationState::Active && (running || (up.is_some() && current));
+    // installation's). The SEAM-17 owner's view-only ruling (16 November 2026): the removal of an installation that is
+    // not current is journal-only, with no drain operation and no teardown handed to the provider set, even when its
+    // digest equals the running release's (a reinstall from the same release): that session is the current one's
+    let current = provider_run::selection(
+        records.iter().map(|(_, r)| r),
+        latest.instance.as_str(),
+        a.id,
+    ) == provider_run::Selection::Current;
+    let drains = latest.state == InstallationState::Active && current && up.is_some();
     if pending || !removable {
         tracing::info!(
             f.installation_id = %a.id.to_text(),
@@ -1780,6 +1815,7 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
         f.generation = latest.generation,
         f.prior_state = latest.state.name(),
         f.teardown = a.teardown.name(),
+        current,
         drains,
         "plugin installation removed; its release files are kept, reclaim pending"
     );

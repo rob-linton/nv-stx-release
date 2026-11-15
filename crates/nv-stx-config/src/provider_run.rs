@@ -21,6 +21,9 @@
 //!   `[providers] hosted` ([`Fold::run_set`]), so a bed or development card without installations runs as before.
 //! - **Fail closed (A1).** [`fold`] refuses the whole journal on the first `0x8032` frame that does not decode: an
 //!   unreadable journal is never "no record, so node.toml". The caller starts nothing new on that refusal.
+//! - **The view's selection** ([`selection`]): whether an installation is its instance's current one, or which
+//!   active installation supersedes it, read through [`current_installation`] (the installation view's `current` and
+//!   `superseded_by`; the SEAM-17 owner's view-only ruling of 16 November 2026).
 //! - **The unit** is `nv-stx-provider@<instance>.socket`, `<instance>` an entry of the closed `HOSTABLE_PROVIDERS`
 //!   list ([`provider_socket_instance`]); an instance token is never part of a provider unit.
 
@@ -90,6 +93,52 @@ pub fn current_installation<'r>(
         }
     }
     current
+}
+
+/// Where one installation stands against its instance's selection ([`selection`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// It is the installation the run set selects for its instance ([`current_installation`]).
+    Current,
+    /// Another installation is selected, and that one's latest record is `active`: this one is superseded by it.
+    SupersededBy(InstallationId),
+    /// It is not selected, and no `active` installation is: the selected one (`Some`) is no longer `active` (removed
+    /// or revoked), or none of the instance's installations was ever active (`None`).
+    Unselected(Option<InstallationId>),
+}
+
+/// How installation `id` of `instance` stands against the run set's selection, over `records` in journal order (the
+/// SEAM-17 owner's view-only ruling of 16 November 2026): the installation view's `current` and `superseded_by`. The
+/// selection is [`current_installation`], the one rule the run set, the stop set and the helper read, called here and
+/// never restated. It is the selection, not liveness: a selected installation whose provider is down, or whose desired
+/// state is disabled, is still [`Selection::Current`].
+#[must_use]
+pub fn selection<'r>(
+    records: impl IntoIterator<Item = &'r InstallationRecord>,
+    instance: &str,
+    id: InstallationId,
+) -> Selection {
+    let mine: Vec<&InstallationRecord> = records
+        .into_iter()
+        .filter(|r| r.instance.as_str() == instance)
+        .collect();
+    match current_installation(mine.iter().copied(), instance) {
+        Some((selected, _)) if selected == id => Selection::Current,
+        Some((selected, _)) => {
+            // the selected installation's own latest record, never the instance's newest
+            let active = mine
+                .iter()
+                .rev()
+                .find(|r| r.installation_id == selected)
+                .is_some_and(|r| r.state == InstallationState::Active);
+            if active {
+                Selection::SupersededBy(selected)
+            } else {
+                Selection::Unselected(Some(selected))
+            }
+        }
+        None => Selection::Unselected(None),
+    }
 }
 
 /// The instance of a provider socket unit name: exactly `nv-stx-provider@<instance>.socket`, `<instance>` in the closed
@@ -769,5 +818,65 @@ mod tests {
         ] {
             assert_eq!(provider_socket_instance(unit), None, "{unit}");
         }
+    }
+
+    /// The SEAM-17 owner's view-only ruling (16 November 2026): [`selection`] reads [`current_installation`]. A (gen 1)
+    /// is replaced by B (gen 2) from the same release: B is current (disabled too), A is superseded by B, whatever A's
+    /// own later records are. Once B is removed or revoked, B is still the selection and A is unselected with no active
+    /// successor. A failed installation C that was never active is never current. No record of the instance at all
+    /// (or only another instance's) is unselected with nothing selected.
+    #[test]
+    fn selection_reads_the_run_sets_current_installation() {
+        use InstallationState::{Active, Failed, Revoked};
+        let a = inst(0xa1, "cp-023", 1, Active);
+        let b = inst(0xb2, "cp-023", 2, Active);
+        let c = inst(0xc3, "cp-023", 3, Failed);
+        let other = inst(0xd4, "cp-020", 9, Active);
+        let (ida, idb, idc) = (a.installation_id, b.installation_id, c.installation_id);
+        let recs = [a.clone(), other.clone(), b.clone(), disabled(a), c];
+        assert_eq!(selection(&recs, "cp-023", idb), Selection::Current);
+        assert_eq!(
+            selection(&recs, "cp-023", ida),
+            Selection::SupersededBy(idb)
+        );
+        assert_eq!(
+            selection(&recs, "cp-023", idc),
+            Selection::SupersededBy(idb)
+        );
+        // the selection, not the desired state: B disabled is still current
+        let mut off = recs.to_vec();
+        off.push(disabled(b.clone()));
+        assert_eq!(selection(&off, "cp-023", idb), Selection::Current);
+        assert_eq!(selection(&off, "cp-023", ida), Selection::SupersededBy(idb));
+        // B removed or revoked: still the selection; A has no active successor
+        for gone in [
+            removed_from(&b),
+            InstallationRecord {
+                floor: Some(2),
+                ..inst(0xb2, "cp-023", 2, Revoked)
+            },
+        ] {
+            let mut after = recs.to_vec();
+            after.push(gone);
+            assert_eq!(selection(&after, "cp-023", idb), Selection::Current);
+            assert_eq!(
+                selection(&after, "cp-023", ida),
+                Selection::Unselected(Some(idb))
+            );
+        }
+        // never active: nothing selected
+        let failed = [inst(0xc3, "cp-023", 1, Failed), other.clone()];
+        assert_eq!(
+            selection(&failed, "cp-023", idc),
+            Selection::Unselected(None)
+        );
+        assert_eq!(
+            selection([&other], "cp-023", ida),
+            Selection::Unselected(None)
+        );
+        assert_eq!(
+            selection(&recs, "cp-020", other.installation_id),
+            Selection::Current
+        );
     }
 }
