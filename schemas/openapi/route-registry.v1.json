@@ -606,6 +606,31 @@
       }
     },
     {
+      "operation": "system.nodes.platform_baseline.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/platform-baseline",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.platform_baseline.get" },
+      "roles": ["node.admin", "node.operator", "node.read-only"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodePlatformBaseline",
+      "openapi": {
+        "summary": "This node's platform baseline (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.10, §3.26 view v1; S1.6 task 5): source preset, the admitted resource preset's ID (<name>@<revision>) and its budget.platform_baseline as the agent admitted it at start (memory_bytes as a decimal string, reserved_cpus as an a-b,c list when the preset names any, the baseline service names, and the recorded measurement with its evidence reference when the preset has one); declaration and coexistence_report are null in v1. The preset baseline has no revision and no ETag. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no admitted preset, or one without a platform_baseline, is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200",
+        "success": { "status": 200, "description": "The node's platform baseline" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "system.audit.list",
       "method": "GET",
       "path_template": "/v1/system/audit",

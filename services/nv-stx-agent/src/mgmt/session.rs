@@ -836,6 +836,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.storage_discoveries.get" => {
             node_storage_discoveries(&params, row.roles, &session, host).await
         }
+        // S1.6 task 5: the admitted preset's platform baseline (SEAM-26 §3.10, §3.26), self only, for the row's roles
+        "system.nodes.platform_baseline.get" => {
+            node_platform_baseline(&params, row.roles, &session, host)
+        }
         // G2-R4/R5: the node-local support bundle, for node.admin only
         "system.support_bundles.create" => support_bundle(&rq.body, &session, host),
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
@@ -1230,6 +1234,27 @@ async fn node_storage_discoveries(
             unavailable()
         }
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26 view v1; S1.6
+/// task 5, the SEAM-26 owner's ruling of 16 November 2026): the admitted preset's `budget.platform_baseline`, held
+/// from the agent's start and never re-read here. Self only, then the row's roles (node.admin, node.operator,
+/// node.read-only), the guards before the source. No preset baseline held is 503, never an empty 200 (SEAM-17
+/// INV-MGT-04). No entity tag: the preset baseline has no revision.
+fn node_platform_baseline(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(held) = host.platform_baseline.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&nv_stx_mgmt_api::platform_baseline::NodePlatformBaselineView::from_preset(own, held))
 }
 
 /// `POST /v1/system/support-bundles` (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21; owner rulings G2-R4, G2-R5): the

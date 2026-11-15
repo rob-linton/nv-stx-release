@@ -934,6 +934,36 @@
           }
         }
       },
+      "NodePlatformBaseline": {
+        "type": "object",
+        "description": "GET /v1/system/nodes/{node_id}/platform-baseline (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.10, §3.26; view v1, S1.6 task 5, SEAM-26 owner ruling of 16 November 2026): nv-stx-mgmt-api `platform_baseline::NodePlatformBaselineView`. source is preset: preset_baseline is the admitted resource preset's budget.platform_baseline (SEAM-19 §3.8), held from the agent's start, and preset_id is that preset's <name>@<revision>. The preset baseline carries no revision and no ETag. declaration and coexistence_report are always present and null in v1. memory_bytes is a decimal string; reserved_cpus is the a-b,c CPU list and is absent when the preset names none; measurement is absent when the preset has none, and its evidence is the reference the preset holds (an ID or digest), never inline content. A response view: clients ignore members they do not know",
+        "required": ["node_id", "source", "preset_id", "declaration", "preset_baseline", "coexistence_report"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "source": { "type": "string", "enum": ["preset"] },
+          "preset_id": { "type": "string", "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "maxLength": 128 },
+          "declaration": { "type": ["object", "null"], "description": "An operator declaration (SEAM-26 §3.10); always null in view v1" },
+          "preset_baseline": {
+            "type": "object",
+            "required": ["memory_bytes", "services"],
+            "properties": {
+              "memory_bytes": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+              "reserved_cpus": { "type": "string", "maxLength": 256 },
+              "services": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1, "maxLength": 64 } },
+              "measurement": {
+                "type": "object",
+                "required": ["cpu_millicores_idle", "method", "evidence"],
+                "properties": {
+                  "cpu_millicores_idle": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                  "method": { "type": "string", "minLength": 1, "maxLength": 256 },
+                  "evidence": { "type": "string", "minLength": 1, "maxLength": 256 }
+                }
+              }
+            }
+          },
+          "coexistence_report": { "type": ["object", "null"], "description": "The last coexistence report (SEAM-26 §3.10); always null in view v1" }
+        }
+      },
       "AuditEventList": {
         "type": "object",
         "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",

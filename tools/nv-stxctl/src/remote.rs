@@ -26,6 +26,8 @@
 //!   `GET /v1/system/nodes/{node_id}/inventory`, the ID taken from readiness when absent;
 //! - `node storage-discoveries show [--node <node_id>]` (S1.6 task 5): what storage's read-only discovery pass found,
 //!   `GET /v1/system/nodes/{node_id}/storage-discoveries`, the ID taken from readiness when absent;
+//! - `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10): the admitted preset's platform
+//!   baseline, `GET /v1/system/nodes/{node_id}/platform-baseline`, the ID taken from readiness when absent;
 //! - `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles`; the bundle goes
 //!   to stdout, or with `--output-file` into a new file of mode 0600 (an existing path is refused before anything is
 //!   sent, and the file is written only after a 2xx). `--output` already names the table|json rendering, so the
@@ -223,6 +225,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node reservations show [--node <node_id>]\n          \
      node inventory show [--node <node_id>]\n          \
      node storage-discoveries show [--node <node_id>]\n          \
+     platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
      system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
@@ -323,6 +326,11 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     (
         "node storage-discoveries show",
         "system.nodes.storage_discoveries.get",
+    ),
+    ("platform baseline show", "discovery.readiness.get"),
+    (
+        "platform baseline show",
+        "system.nodes.platform_baseline.get",
     ),
     ("system health show", "discovery.system_health.get"),
     (
@@ -536,6 +544,10 @@ pub(crate) enum Command {
     /// `GET /v1/system/nodes/{node_id}/storage-discoveries`; `None` reads the ID from readiness. The table is
     /// [`storage_discoveries_table`]'s rows.
     NodeStorageDiscoveries(Option<String>),
+    /// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10):
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline`; `None` reads the ID from readiness. The table is
+    /// [`platform_baseline_table`]'s key/value rows.
+    PlatformBaseline(Option<String>),
     /// `system support-bundle create [--output-file <path>]` (G2-R4): `POST /v1/system/support-bundles` with an empty
     /// body; the bundle to stdout, or into the new 0600 file `output_file`.
     SupportBundleCreate {
@@ -706,6 +718,7 @@ impl Command {
             Command::NodeStorageDiscoveries(None) => {
                 Some(Command::NodeStorageDiscoveries(Some(id)))
             }
+            Command::PlatformBaseline(None) => Some(Command::PlatformBaseline(Some(id))),
             _ => None,
         }
     }
@@ -1088,6 +1101,61 @@ pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `platform baseline show` table (S1.6 task 5; SEAM-26 §3.10, view v1): key/value rows NODE, SOURCE, PRESET (the
+/// admitted preset's `<name>@<revision>`), then the preset baseline's MEMORY (the exact byte integer the body carries),
+/// RESERVED-CPUS, SERVICES (comma-separated), IDLE-MILLICORES, METHOD and EVIDENCE (the measurement's reference), then
+/// DECLARATION and COEXISTENCE-REPORT (`-` for null, as v1 always has them). An absent or null value is `-`; a control
+/// character is shown as `?`, so a value cannot add a row. Members the view does not know are ignored; `None` when the
+/// body is not the view, and the raw body is printed instead.
+pub(crate) fn platform_baseline_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::platform_baseline::NodePlatformBaselineView =
+        serde_json::from_slice(body).ok()?;
+    let cell = |s: &str| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        }
+    };
+    let set = |o: &Option<serde_json::Value>| {
+        if o.as_ref().is_some_and(|v| !v.is_null()) {
+            "(set)".to_owned()
+        } else {
+            "-".to_owned()
+        }
+    };
+    let b = &v.preset_baseline;
+    let m = b.measurement.as_ref();
+    let rows = [
+        ("NODE", cell(&v.node_id)),
+        ("SOURCE", cell(&v.source)),
+        ("PRESET", cell(&v.preset_id)),
+        ("MEMORY", cell(&b.memory_bytes)),
+        (
+            "RESERVED-CPUS",
+            cell(b.reserved_cpus.as_deref().unwrap_or_default()),
+        ),
+        ("SERVICES", cell(&b.services.join(","))),
+        (
+            "IDLE-MILLICORES",
+            m.map_or_else(|| "-".to_owned(), |m| m.cpu_millicores_idle.to_string()),
+        ),
+        ("METHOD", cell(m.map_or("", |m| m.method.as_str()))),
+        ("EVIDENCE", cell(m.map_or("", |m| m.evidence.as_str()))),
+        ("DECLARATION", set(&v.declaration)),
+        ("COEXISTENCE-REPORT", set(&v.coexistence_report)),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `node reservations show` table (G1-R2, view v1): key/value rows NODE, BUDGET (the staging budget the agent
 /// enforces), RESERVED (what open upload sessions hold of it) and SESSIONS, the byte counts as the exact integers the
 /// body carries. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
@@ -1395,6 +1463,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeStorageDiscoveries(Some(id)) => {
             Some(nv_stx_mgmt_api::storage_discoveries::storage_discoveries_path(id))
         }
+        Command::PlatformBaseline(Some(id)) => Some(
+            nv_stx_mgmt_api::platform_baseline::platform_baseline_path(id),
+        ),
         Command::SystemAuditList { page_size, cursor } => Some(with_query(
             AUDIT_PATH,
             &[
@@ -1448,6 +1519,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
         | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None)
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::FamilyStatus(_)
@@ -2098,6 +2170,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "storage-discoveries", "show"], None) => {
             Command::NodeStorageDiscoveries(node_flag.map(node_id).transpose()?)
         }
+        (["platform", "baseline", "show"], None) => {
+            Command::PlatformBaseline(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
             output_file: output_file.map(PathBuf::from),
@@ -2441,7 +2516,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
-                 `node storage-discoveries show [--node <node_id>]`, \
+                 `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
                  `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
@@ -2536,12 +2611,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | Command::NodeReservations(_)
                 | Command::NodeInventory(_)
                 | Command::NodeStorageDiscoveries(_)
+                | Command::PlatformBaseline(_)
         )
     {
         return Err(
             "--node belongs to `node ownership list`, `node topology show`, \
-                    `node resource-policy get`, `node reservations show`, `node inventory show` and \
-                    `node storage-discoveries show` only"
+                    `node resource-policy get`, `node reservations show`, `node inventory show`, \
+                    `node storage-discoveries show` and `platform baseline show` only"
                 .to_owned(),
         );
     }
@@ -3328,7 +3404,8 @@ pub(crate) fn run_paced(
         | Command::NodeResourcePolicy(None)
         | Command::NodeReservations(None)
         | Command::NodeInventory(None)
-        | Command::NodeStorageDiscoveries(None) => {
+        | Command::NodeStorageDiscoveries(None)
+        | Command::PlatformBaseline(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -3808,6 +3885,7 @@ pub(crate) fn run_paced(
                     Command::NodeReservations(_) => reservations_table(&body),
                     Command::NodeInventory(_) => inventory_table(&body),
                     Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
+                    Command::PlatformBaseline(_) => platform_baseline_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),

@@ -58,6 +58,9 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's platform baseline as the admitted preset states it (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26):
+/// `GET /v1/system/nodes/{node_id}/platform-baseline`.
+pub mod platform_baseline;
 /// The node's package staging reservations (SEAM-17 §3.12 node routes):
 /// `GET /v1/system/nodes/{node_id}/reservations`.
 pub mod reservations;

@@ -144,6 +144,11 @@ pub(crate) struct ClaimHost {
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    /// The admitted preset's ID and `budget.platform_baseline`, taken once at start, behind
+    /// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-26 §3.10, §3.26; S1.6 task 5); `None` until attached or
+    /// when the preset has no baseline, and the route answers 503, never an empty 200.
+    pub(crate) platform_baseline:
+        Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
     /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
     /// until attached, and the route answers 503, never invented tags.
     pub(crate) topology: Option<NodeTopologySource>,
@@ -345,6 +350,7 @@ impl ClaimHost {
                 desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
+                platform_baseline: None,
                 topology: None,
                 resource_policy: None,
                 inventory: None,
@@ -463,6 +469,15 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host with the admitted preset's platform baseline (SEAM-26 §3.10; S1.6 task 5), taken once at start.
+    pub(crate) fn with_platform_baseline(
+        mut self,
+        baseline: Option<nv_stx_mgmt_api::platform_baseline::AdmittedPresetBaseline>,
+    ) -> Self {
+        self.platform_baseline = baseline;
         self
     }
 

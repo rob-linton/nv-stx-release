@@ -907,6 +907,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node storage-discoveries show",
             get(Command::NodeStorageDiscoveries(Some(ND.to_owned()))),
         ),
+        // S1.6 task 5: platform baseline show without --node reads readiness first, then the item
+        (
+            "platform baseline show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "platform baseline show",
+            get(Command::PlatformBaseline(Some(ND.to_owned()))),
+        ),
         // G2-R4: the bundle's POST, the head run_with sends
         (
             "system support-bundle create",
@@ -6064,6 +6073,118 @@ fn the_storage_discoveries_verb_parses_renders_and_runs() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "sd-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A platform baseline view v1 body (S1.6 task 5): a measurement whose method holds a control character, and an
+/// unknown member at two levels.
+const PB: &str = r#"{"node_id":"nd_00000000000000000000000001","source":"preset","preset_id":"dev-combined-bf3-b3220@2","declaration":null,"preset_baseline":{"memory_bytes":"4294967296","reserved_cpus":"0-1","services":["ovs-vswitchd","kubelet","doca-telemetry-service","dmsd"],"measurement":{"cpu_millicores_idle":350,"method":"pidstat\u001b[2J","evidence":"sha256:00ff"},"later":1},"coexistence_report":null,"later":2}"#;
+
+/// `platform baseline show [--node <node_id>]` (S1.6 task 5; SEAM-26 §3.10). ALLOW: it parses with and without
+/// `--node`; without it the run sends readiness, then `GET /v1/system/nodes/<id>/platform-baseline`, and prints the
+/// key/value rows of the preset baseline (the exact byte count, the services comma-separated, a control character as
+/// `?`, the two v1 nulls as `-`; an absent measurement as `-`); `--output json` prints the body unchanged. DENY: a bad
+/// `--node`, an extra word, a missing verb or another verb's option is a usage error; a 401 prints the raw problem and
+/// exits 3, never a table.
+#[test]
+fn the_platform_baseline_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["platform", "baseline", "show"]),
+        Ok(Command::PlatformBaseline(None))
+    );
+    assert_eq!(
+        parse(&["platform", "baseline", "show", "--node", ND]),
+        Ok(Command::PlatformBaseline(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["platform", "baseline", "show", "--node", "x"][..],
+        &["platform", "baseline", "show", ND],
+        &["platform", "baseline"],
+        &["platform", "baseline", "declare"],
+        &["platform", "baseline", "show", "--output-file", "/tmp/x"],
+        &["platform", "baseline", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("platform baseline show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::PlatformBaseline(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/platform-baseline"))
+    );
+    assert_eq!(get_target(&Command::PlatformBaseline(None)), None);
+    let t = platform_baseline_table(PB.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["NODE", "nd_00000000000000000000000001"],
+            vec!["SOURCE", "preset"],
+            vec!["PRESET", "dev-combined-bf3-b3220@2"],
+            vec!["MEMORY", "4294967296"],
+            vec!["RESERVED-CPUS", "0-1"],
+            vec![
+                "SERVICES",
+                "ovs-vswitchd,kubelet,doca-telemetry-service,dmsd"
+            ],
+            vec!["IDLE-MILLICORES", "350"],
+            vec!["METHOD", "pidstat?[2J"],
+            vec!["EVIDENCE", "sha256:00ff"],
+            vec!["DECLARATION", "-"],
+            vec!["COEXISTENCE-REPORT", "-"],
+        ]
+    );
+    // the preset baseline is never shown as a declaration
+    assert!(!t.contains("(set)"), "{t}");
+    // no reserved CPUs and no measurement: their rows are `-`
+    let bare = PB
+        .replacen(r#""reserved_cpus":"0-1","#, "", 1)
+        .replacen(
+            r#","measurement":{"cpu_millicores_idle":350,"method":"pidstat\u001b[2J","evidence":"sha256:00ff"}"#,
+            "",
+            1,
+        );
+    assert!(!bare.contains("measurement") && !bare.contains("reserved_cpus"));
+    let tb = platform_baseline_table(bare.as_bytes()).unwrap();
+    for key in ["RESERVED-CPUS", "IDLE-MILLICORES", "METHOD", "EVIDENCE"] {
+        assert!(
+            tb.lines()
+                .any(|l| l.split_whitespace().collect::<Vec<_>>() == [key, "-"]),
+            "{key}: {tb}"
+        );
+    }
+    assert_eq!(platform_baseline_table(br#"{"x":1}"#), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/platform-baseline HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(None),
+        Output::Table,
+        vec![(200, ready), (200, PB.to_owned())],
+        "pb-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, PB.to_owned())],
+        "pb-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, PB.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::PlatformBaseline(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "pb-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());

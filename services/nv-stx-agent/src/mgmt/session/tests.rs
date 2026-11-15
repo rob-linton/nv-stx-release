@@ -36,6 +36,8 @@ mod discoveries;
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
 mod g2;
+/// S1.6 task 5: the node platform baseline from the admitted preset (SEAM-26 §3.10).
+mod platform_baseline;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -999,7 +1001,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
     // 66 = S1.6 task 5's POST /v1/system/config/validate (65 + 1)
     // 67 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (66 + 1)
-    assert_eq!(ops.len(), 67, "the routes this host serves: {ops:?}");
+    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (67 + 1)
+    assert_eq!(ops.len(), 68, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
