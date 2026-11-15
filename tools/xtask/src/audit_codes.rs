@@ -102,7 +102,13 @@ pub const CODES: &[(u32, &str)] = &[
     (101, "namespaces.limits.update"),
     // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
-    // 103-106 are on open PR branches and 107-109 are plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
+    // S5.5 slice 2: the XO's number register, 15 November 2026
+    (103, "local.identity.rotate_mk"),
+    // S5.5 slice 2, the console renew (the XO's number, 15 November 2026)
+    (104, "system.console_bindings.credentials_renew"),
+    // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
+    (105, "local.development.requalify"),
+    // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
     // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
     (110, "local.audit.external_evidence.create"),
 ];

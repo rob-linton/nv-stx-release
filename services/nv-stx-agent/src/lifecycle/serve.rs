@@ -821,6 +821,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
+    // S2.12, per SEAM-19 §3.22: the supervision state file in the agent's state directory, at READY and then after every
+    // durable mode transition, so SSH/OS recovery can prove the card even after this process has crashed. Without the
+    // mode state (fail closed above) a file left by an earlier run is removed, never left to name a stale state
+    let publisher = crate::supervision_state::Publisher::new(
+        root.clone(),
+        node.node_id.to_text(),
+        node.fingerprint.display(),
+    );
+    match devmode.as_ref() {
+        Some(dm) => dm.publish_supervision_state(publisher, "ready"),
+        None => publisher.withdraw_logged("ready without the mode state"),
+    }
     // WP-D0-04 task 7: management and data readiness, kept apart per role (INV-DEP-31). No role runs under the agent
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
     // unconfigured. STATUS= is display only (SEAM-19 L547)
@@ -998,6 +1010,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         })
         .map(std::sync::Arc::new)
     };
+    // S5.5 (WP-D4-05): a requalification reads the package host's signature facts and the attester's verified device
+    // decision, live; without them every fact is unknown and the node stays production_ineligible
+    if let Some(dev) = devmode.as_deref() {
+        dev.set_requalification_facts(std::sync::Arc::new(crate::devmode::LiveFacts {
+            packages: claim_host.packages.clone(),
+            attester: attester.clone(),
+        }));
+    }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
     let service_decisions = attester.as_ref().and_then(|a| {

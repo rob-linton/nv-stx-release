@@ -289,6 +289,24 @@ impl IdentityFloors {
     /// # Errors
     /// [`FloorError::Damaged`] for the first rule broken, including a MAC that does not verify under `mac_key`.
     pub fn decode(bytes: &[u8], payload_version: u16, mac_key: &[u8; 32]) -> Res<Self> {
+        let (floors, tag) = Self::decode_fields(bytes, payload_version)?;
+        // SEAM-13 INV-ID-12: floors whose MAC does not verify are never trusted (tamper evidence, §3.3)
+        let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
+        hmac::verify(&key, &mac_input(&floors.body())?, &tag)
+            .map_err(|_| FloorError::Damaged("floor_mac does not verify"))?;
+        Ok(floors)
+    }
+
+    /// Decodes the prior floors a verified `0x8010` rotation record carries ([`crate::node_ref`]): every rule of
+    /// [`IdentityFloors::decode`] except the MAC, which is under the destroyed `MK`. Crate-private: only the rotation
+    /// record's decoder calls it, and its result is trusted only after the new `MK`'s signature verifies
+    /// ([`crate::node_ref::SignedNodeIdentityRef::verify`]).
+    pub(crate) fn decode_carried(bytes: &[u8]) -> Res<Self> {
+        Self::decode_fields(bytes, PAYLOAD_VERSION).map(|(f, _)| f)
+    }
+
+    /// The strict field decode; returns the floors and the unchecked `floor_mac`.
+    fn decode_fields(bytes: &[u8], payload_version: u16) -> Res<(Self, [u8; 32])> {
         if payload_version != PAYLOAD_VERSION {
             return Err(FloorError::Damaged("payload_version is not 1"));
         }
@@ -384,11 +402,7 @@ impl IdentityFloors {
                 .ok_or(FloorError::Damaged("floor_mac is missing"))?,
             "floor_mac is not a 32-byte bstr",
         )?;
-        // SEAM-13 INV-ID-12: floors whose MAC does not verify are never trusted (tamper evidence, §3.3)
-        let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
-        hmac::verify(&key, &mac_input(&floors.body())?, &tag)
-            .map_err(|_| FloorError::Damaged("floor_mac does not verify"))?;
-        Ok(floors)
+        Ok((floors, tag))
     }
 }
 

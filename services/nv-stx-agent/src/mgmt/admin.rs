@@ -58,7 +58,7 @@ use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
 use nv_stx_net::error::NetError;
 use nv_stx_net::registry::{ListenerId, ListenerSpec, ListenerTransport};
 use nv_stx_types::ArtifactDigest;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::listener::{request_id, request_line};
 use super::local::{
@@ -66,7 +66,9 @@ use super::local::{
     valid_idempotency_key,
 };
 use super::package::{CoreUpdateRefusal, PackageHost, Reprovision};
-use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
+use crate::devmode::audit::{
+    ACTION_DISABLE, ACTION_ENABLE, ACTION_REQUALIFY, ACTION_ROTATE_MK, ACTION_UNROUTED,
+};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
 
 pub(crate) mod evidence;
@@ -77,12 +79,19 @@ pub(crate) const ADMIN_LOCAL: ListenerId = ListenerId(0x0006);
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
-/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable), whatever
-/// the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an attempt (WP-D1-04 task 6).
+/// `development requalify` (S5.5, WP-D4-05): `ProductionIneligible → Production` once every requirement is met.
+pub(crate) const REQUALIFY_PATH: &str = "/local/v1/development/requalify";
+/// `identity rotate-mk` (S5.5 slice 2): the SEAM-13 §3.5 `MK` recovery rotation of a `ProductionIneligible` node.
+pub(crate) const ROTATE_MK_PATH: &str = "/local/v1/identity/rotate-mk";
+/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable, 105
+/// requalify, 103 rotate-mk), whatever the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an
+/// attempt (WP-D1-04 task 6).
 pub(crate) fn development_action(path: &str) -> Option<u32> {
     match path {
         ENABLE_PATH => Some(ACTION_ENABLE),
         DISABLE_PATH => Some(ACTION_DISABLE),
+        REQUALIFY_PATH => Some(ACTION_REQUALIFY),
+        ROTATE_MK_PATH => Some(ACTION_ROTATE_MK),
         _ => None,
     }
 }
@@ -253,11 +262,20 @@ struct CoreUpdateBody {
     artifact: String,
 }
 
-/// The disable body.
+/// The disable body; the requalify body is the same (a reason only: every requirement is read live, never sent).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DisableBody {
     reason: String,
+}
+
+/// The `identity rotate-mk` answer: the new key epoch and the new `MK`'s `nvfp1:` fingerprint, for the out-of-band
+/// approval at the verifier (SEAM-13 §3.5), and that the agent must restart to present the new key.
+#[derive(Serialize)]
+struct RotatedMk {
+    key_epoch: u64,
+    mk_fingerprint: String,
+    restart_required: bool,
 }
 
 /// The response bytes for one request from `peer` read from `input` (`None`: close, render nothing).
@@ -420,12 +438,39 @@ fn handle(
                 reason: b.reason,
             },
         )
-    } else {
+    } else if action == ACTION_DISABLE {
         let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
         if !printable(&b.reason) {
             return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
         }
         dev.disable(peer, &b.reason)
+    } else if action == ACTION_REQUALIFY {
+        let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
+        if !printable(&b.reason) {
+            return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
+        }
+        dev.requalify(peer, &b.reason)
+    } else if action == ACTION_ROTATE_MK {
+        let b: DisableBody = serde_json::from_value(value).map_err(|_| malformed())?;
+        if !printable(&b.reason) {
+            return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
+        }
+        return match dev.rotate_mk(peer, &b.reason) {
+            Ok(f) => serde_json::to_vec(&RotatedMk {
+                key_epoch: f.key_epoch.get(),
+                mk_fingerprint: f.mk_fingerprint.display(),
+                restart_required: true,
+            })
+            .map(Reply::Accepted)
+            .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
+            Err(Refused::Entry { reasons, mode }) => Err(Answer::Entry(reasons, mode.as_str())),
+            Err(Refused::NotInDevelopment) => {
+                Err(Answer::Problem(mgt::MGT_DEV_MODE_REQUIRED, None))
+            }
+            Err(Refused::Code(c)) => Err(Answer::Problem(c, None)),
+        };
+    } else {
+        return Err(Answer::Problem(err::ERR_INTERNAL, None));
     };
     match outcome {
         Ok(_) => {
