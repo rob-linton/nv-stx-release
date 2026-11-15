@@ -1477,6 +1477,13 @@ async fn start_and_serve(
                 Some(w) => match crate::exec::put_admit::supervised(w) {
                     Ok(s) => {
                         let host = host.with_gate(s.gate.clone(), w.release_digest, None);
+                        // S3.8 slice 4 (`[dev_worker] get_admit`): the same supervised worker answers get.admit on
+                        // every GET's resolved version, a required gate before any byte (INV-EXT-23)
+                        let host = if w.get_admit {
+                            host.with_get_admit(s.gate.clone(), w.release_digest)
+                        } else {
+                            host
+                        };
                         // S3.8 slice 3 (`[dev_worker] pre_publish`): the same supervised worker answers
                         // object.pre-publish at W5; its answers mint receipts on this node, so no node refuses the start
                         let host = if w.pre_publish {
