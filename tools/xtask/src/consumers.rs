@@ -393,6 +393,15 @@ pub fn manifest_verdicts(
     (rerun_verdicts(&reached, &m.consumer_runs), unowned)
 }
 
+/// Whether a consumer verdict fails the gate (XO ruling N1 on #2619): only an off-card consumer, one whose registered
+/// rerun is a cargo command (CP-007/CP-008, the hosted CP-007 run, pdk-probe). A consumer that needs a bed or the card
+/// (the S3 scenarios, run by `nv-stx-scenarios`) is reported as owed, never failed.
+pub fn fails_gate(v: &serde_json::Value) -> bool {
+    v["rerun"]
+        .as_str()
+        .is_some_and(|r| r.split_whitespace().next() == Some("cargo"))
+}
+
 /// The `evidence validate` gate (ci; WP-D4-02 task 7): for each verification manifest the change adds or modifies
 /// (`evidence::manifests_counted`, so manifests already on main are never judged), the reached regression consumers
 /// with no `Pass` rerun, as `(manifest, verdict)`. No counted manifest: empty, and the workspace is not loaded. A
@@ -427,8 +436,9 @@ pub fn changed_manifest_gaps(
 }
 
 /// The rerun verdict of each reached regression consumer (WP-D4-02 task 7): `rerun` when a `consumer_runs` entry
-/// names its registered `rerun` command ([`names_rerun`]) or is exactly its id, with outcome `Pass`; `not-pass` when
-/// one names it with any other outcome (a NO DATA rerun is never a pass); `missing` when none names it.
+/// names its registered `rerun` command ([`names_rerun`]) with outcome `Pass`; `not-pass` when one names it with any
+/// other outcome (a NO DATA rerun is never a pass); `missing` when none names it. A bare consumer id names no command
+/// and never counts (XO, #2619 L1).
 pub fn rerun_verdicts(
     reached: &[serde_json::Value],
     runs: &[crate::evidence::ConsumerRun],
@@ -440,7 +450,7 @@ pub fn rerun_verdicts(
             let rerun = c["rerun"].as_str().unwrap_or_default().trim();
             let named: Vec<&crate::evidence::ConsumerRun> = runs
                 .iter()
-                .filter(|r| names_rerun(&r.test, rerun) || r.test.trim() == id)
+                .filter(|r| names_rerun(&r.test, rerun))
                 .collect();
             let pass = named.iter().find(|r| r.outcome == "Pass");
             let (verdict, run) = match (pass, named.first()) {
@@ -582,7 +592,8 @@ mod tests {
         );
     }
 
-    // WP-D4-02 task 7: a reached consumer counts as rerun only with a Pass run naming its command or id.
+    // WP-D4-02 task 7: a reached consumer counts as rerun only with a Pass run naming its command; a bare id with
+    // outcome Pass names no command and never counts (XO, #2619 L1).
     #[test]
     fn wp_d4_02_task_7_rerun_verdicts_need_a_pass_run_per_reached_consumer() {
         let reached = [
@@ -593,7 +604,8 @@ mod tests {
         ];
         let runs = [
             run(" cargo test -p a ", "Pass"),
-            run("b", "ProductFailure"),
+            run("cargo test -p b: 3 failed", "ProductFailure"),
+            run("c", "Pass"),
             run("d", "NoData"),
             run("cargo test -p d", "Pass"),
             run("cargo test -p cc", "Pass"),
@@ -652,6 +664,31 @@ mod tests {
             (Some("cp-007-validator"), Some("missing"))
         );
         assert_eq!(unowned, ["PLANS/README.md"]);
+
+        // XO ruling N1: on the committed registry, the cargo-rerun consumers fail the gate and the bed or card
+        // scenarios are only owed.
+        let as_json = |c: &RegressionConsumer| json!({"id": c.id, "rerun": c.rerun});
+        for c in &reg {
+            let off_card = c.rerun.trim_start().starts_with("cargo ");
+            assert_eq!(fails_gate(&as_json(c)), off_card, "{}", c.id);
+        }
+        for id in [
+            "cp-007-validator",
+            "cp-008-derived-output",
+            "cp-007-hosted",
+            "pdk-probe",
+        ] {
+            let c = reg.iter().find(|c| c.id == id).expect(id);
+            assert!(fails_gate(&as_json(c)), "{id} fails the gate");
+        }
+        for id in ["s3-put-get-head-delete", "s3-two-namespace-isolation"] {
+            let c = reg.iter().find(|c| c.id == id).expect(id);
+            assert!(!fails_gate(&as_json(c)), "{id} is only owed");
+        }
+        assert!(
+            !fails_gate(&json!({"id": "x"})),
+            "no rerun command: never failed"
+        );
     }
 
     fn ids(v: &serde_json::Value) -> Vec<String> {
