@@ -5109,6 +5109,7 @@ mod put_admit_gate {
                 release_digest: digest,
                 slot: None,
                 committed: false,
+                pre_publish: false,
             })
             .unwrap();
             let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
