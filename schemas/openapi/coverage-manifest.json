@@ -275,12 +275,15 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "planned",
-      "operations": ["namespaces.backup_policies.create"],
+      "operations": ["namespaces.backup_policies.create", "namespaces.backup_policies.verify"],
       "tests": [
         "the_backup_policy_create_row_is_a_cluster_backup_dispatch",
         "s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin",
         "s418_b4_only_cp005_names_the_backup_policy_create",
-        "s418_b4_a_create_row_needs_no_if_match_but_still_a_key"
+        "s418_b4_a_create_row_needs_no_if_match_but_still_a_key",
+        "the_backup_policy_verify_row_is_a_non_mutating_cluster_backup_dispatch",
+        "s418_b3a_the_verify_dispatch_is_non_mutating_and_carries_the_policy",
+        "s418_b3a_repository_get_relays_only_the_open_verifys_own_target"
       ],
       "requirement_refs": ["COV API-B21", "SEAM-17 §3.2 ProductDispatch", "SEAM-24 §3.5 BackupPolicy", "SEAM-24 §3.9 DestinationProfile"],
       "notes": "POST /v1/namespaces/{namespace_id}/backup-policies (namespaces.backup_policies.create, S4.18 B4): ProductDispatch(Backup) (CP-005) at cluster authority only. The agent relays the row to CP-005's management session; CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy. Only destination kind development_loopback, and only when storage's own development gate is on. The feature stays planned (a ProductDispatch row never makes its feature implemented; the served document omits it) until CP-005's create handler and a bed run land. Planned: list, get, update, delete, pause, resume, status; backups and restores."
