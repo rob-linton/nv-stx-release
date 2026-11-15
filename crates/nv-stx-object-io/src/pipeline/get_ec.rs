@@ -114,6 +114,10 @@ impl StripeCache {
     ///
     /// # Errors
     /// A metadata failure of the snapshot ([`md`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the plan's snapshot and request, the coder, the repair queue, the record's stripe and entry, sealed"
+    )]
     pub(super) async fn stripe_of<Sn: ReadSnapshot>(
         &mut self,
         snap: &mut Sn,
