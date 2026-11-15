@@ -28,6 +28,12 @@
 //!   (The SEAM-14 rule, the existence-oracle fix) No object (no head, the selector finds no version, a token naming
 //!   none) is `false`, "Other", so a missing key decides as another's key does; a delete marker compares its own owner.
 //!   Absent is the read-error fallback only, and it is never `false`: the owner is then unknown, never guessed.
+//! - **Container** (S4.7 folder ACL slice C, request field 9 `container`, the SEAM-03 owner's ruling of 16 November
+//!   2026): a delimiter listing of prefix `P` (ending in `/`) asks `P`'s own chain, every prefix of `P` ending in `/`
+//!   INCLUDING `P` ([`FolderChain::container_of`]), with the same one-batch point reads and the nearest present
+//!   folder's descriptor and the caller's mapping. No owner and no version is read: fields 12-14 are never answered.
+//!   A container with a `version_id`, or a `P` not ending in `/` (or a chain that is not exactly `P`'s), is refused
+//!   `MD_KEY_MALFORMED` before any read ([`ShapeReject::is_key_malformed`]).
 //! - **Pin** (S4.7 task 3, the answer oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`, the
 //!   orchestrator's MAJOR M1 fix, shape agreed with the SEAM-03 owner): what the head selected for the owner
 //!   comparison, present exactly when field 12 is and the version was selected through the head (no `version_id`: the
@@ -65,10 +71,17 @@ pub struct ChainTooLong;
 /// the length of each ancestor, shortest first; ancestor `i` is `key[..lengths[i]]`. The fields are private, so every
 /// value holds the module's request rules: it is built only by [`FolderChain::of`] (nv-stx-lb) or
 /// [`FolderChain::from_wire`] (the broker's decode). The default is the empty chain (nothing asked).
+///
+/// (S4.7 folder ACL slice C, request field 9 `container`, the SEAM-03 owner's ruling of 16 November 2026) A container
+/// chain ([`FolderChain::container_of`], [`FolderChain::container_from_wire`]) is a listed prefix `P` ending in `/`
+/// and every prefix of it ending in `/`, `P` itself INCLUDED (the self-exclusion of [`FolderChain::of`] is lifted on
+/// this path only): the nearest present one is `P`'s own folder or its nearest explicit ancestor. It reads no owner
+/// and no version.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FolderChain {
     key: Vec<u8>,
     lengths: Vec<u16>,
+    container: bool,
 }
 
 impl core::fmt::Debug for FolderChain {
@@ -77,14 +90,76 @@ impl core::fmt::Debug for FolderChain {
         f.debug_struct("FolderChain")
             .field("key_len", &self.key.len())
             .field("count", &self.lengths.len())
+            .field("container", &self.container)
             .finish()
     }
 }
 
 impl FolderChain {
+    /// (S4.7 folder ACL slice C) The container chain of listed prefix `prefix`: every prefix of it that ends in
+    /// [`FOLDER_SEPARATOR`], shortest first, `prefix` itself last (`a/b/` has `a/` and `a/b/`).
+    ///
+    /// # Errors
+    /// [`ChainTooLong`] for a prefix that is no container (empty, or not ending in `/`), one over [`FOLDER_KEY_MAX`]
+    /// bytes or not UTF-8, and one with more than [`FOLDER_PREFIXES_MAX`] separators: refused, never truncated.
+    pub fn container_of(prefix: &[u8]) -> Result<Self, ChainTooLong> {
+        if prefix.last() != Some(&FOLDER_SEPARATOR)
+            || prefix.len() > FOLDER_KEY_MAX
+            || core::str::from_utf8(prefix).is_err()
+        {
+            return Err(ChainTooLong);
+        }
+        let mut lengths = Vec::new();
+        for (i, b) in prefix.iter().enumerate() {
+            if *b == FOLDER_SEPARATOR {
+                // (SEAM-14 §3.14) the decision never rests on a partial ancestor set
+                if lengths.len() == FOLDER_PREFIXES_MAX {
+                    return Err(ChainTooLong);
+                }
+                lengths.push(u16::try_from(i.saturating_add(1)).map_err(|_| ChainTooLong)?);
+            }
+        }
+        Ok(Self {
+            key: prefix.to_vec(),
+            lengths,
+            container: true,
+        })
+    }
+
+    /// (S4.7 folder ACL slice C) The container chain a request carries with field 9 set: the chain rules of
+    /// [`FolderChain::from_wire`], and then the container's own (the SEAM-03 owner's ruling): `folder_key` is a listed
+    /// prefix ending in `/`, and the lengths are exactly [`FolderChain::container_of`]'s, the prefix itself included.
+    ///
+    /// # Errors
+    /// A `ShapeReject`, [`ShapeReject::is_key_malformed`] for the container's own rules (`MD_KEY_MALFORMED`).
+    pub fn container_from_wire(key: Vec<u8>, lengths: &[u32]) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-34: (the SEAM-03 owner's ruling) a container is a prefix ending in '/': else nothing is read
+        if key.last() != Some(&FOLDER_SEPARATOR) {
+            return Err(ShapeReject::key(OP, "a container prefix not ending in '/'"));
+        }
+        let chain = Self::from_wire(key, lengths)?;
+        // SEAM-03 INV-MD-34: the listed prefix and each of its own prefixes, once: the nearest present is never chosen
+        // from a partial set
+        match Self::container_of(&chain.key) {
+            Ok(whole) if whole.lengths == chain.lengths => Ok(whole),
+            _ => Err(ShapeReject::key(
+                OP,
+                "a container chain that is not the listed prefix's own prefixes",
+            )),
+        }
+    }
+
+    /// (S4.7 folder ACL slice C, request field 9) Whether this is a listed prefix's container chain (the prefix itself
+    /// included, no owner read) rather than an object key's ancestors.
+    #[must_use]
+    pub fn is_container(&self) -> bool {
+        self.container
+    }
+
     /// The candidate explicit ancestors of object `key`: every strict prefix of the key that ends in
     /// [`FOLDER_SEPARATOR`], shortest first (`a/b/c` has `a/` and `a/b/`; `a` has none, and `a/` has none, the key
-    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept).
+    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept). The object path
+    /// keeps this exclusion; only a listing's [`FolderChain::container_of`] includes the prefix itself (S4.7 slice C).
     ///
     /// # Errors
     /// [`ChainTooLong`] for a key with more than [`FOLDER_PREFIXES_MAX`] candidates, refused and never truncated, and
@@ -111,6 +186,7 @@ impl FolderChain {
         Ok(Self {
             key: key.to_vec(),
             lengths,
+            container: false,
         })
     }
 
@@ -153,7 +229,11 @@ impl FolderChain {
             out.push(u16::try_from(len).map_err(|_| reject("a folder length past the key"))?);
             previous = len;
         }
-        Ok(Self { key, lengths: out })
+        Ok(Self {
+            key,
+            lengths: out,
+            container: false,
+        })
     }
 
     /// The number of ancestors.

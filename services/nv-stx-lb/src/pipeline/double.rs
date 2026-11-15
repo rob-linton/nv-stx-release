@@ -211,6 +211,8 @@ pub(crate) struct Double {
     pub(crate) mappings: Vec<MappingRow>,
     /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
     pub(crate) folder_requests: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// (S4.7 folder ACL slice C) Every `ReadPolicyState`'s field 9 (`container`), in order.
+    pub(crate) container_requests: Mutex<Vec<bool>>,
     /// (S4.7 task 3) The object versions' `owner_principal`s `ReadPolicyState` compares with the caller's principal, as
     /// CP-019 reads them (the double holds no version rows of its own, so a test seeds the PUT caller here).
     pub(crate) object_owners: Vec<OwnerRow>,
@@ -640,6 +642,7 @@ impl Double {
             refolder: None,
             mappings: Vec::new(),
             folder_requests: Mutex::new(Vec::new()),
+            container_requests: Mutex::new(Vec::new()),
             object_owners: Vec::new(),
             version_requests: Mutex::new(Vec::new()),
             head: Mutex::new((None, None)),
@@ -1209,6 +1212,10 @@ impl Double {
             .collect();
         self.folder_requests.lock().unwrap().push(prefixes.clone());
         self.version_requests.lock().unwrap().push(req.version_id);
+        self.container_requests
+            .lock()
+            .unwrap()
+            .push(req.folder_chain.is_container());
         let name = req.bucket.clone().unwrap_or_default();
         let gate = index >= self.folders_from
             && a.bucket.is_some()
@@ -1285,6 +1292,10 @@ impl Double {
                     valid_until_ms: 0,
                 })
         });
+        // (S4.7 folder ACL slice C) a listing's container ask reads no owner and no version (fields 12-14 unanswered)
+        if req.folder_chain.is_container() {
+            return;
+        }
         // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only, compared with
         // the caller's principal (no mapping of the owner is consulted); a caller with no principal, or no seeded
         // owner, answers an unknown owner

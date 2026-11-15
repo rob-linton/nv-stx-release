@@ -2980,3 +2980,328 @@ fn s47_folder_put_complete_pin_moved_head_and_hello_bit() {
         assert_eq!(completes_seen(&seen), vec![None], "no pin field");
     }
 }
+
+// --- S4.7 folder ACL slice C: ListObjects, ListObjectsV2 and ListObjectVersions in a folder bucket ------------------
+
+/// `FILE_LIST_DIRECTORY` (MS-DTYP: the bit of `FILE_READ_DATA` on a directory).
+const LIST_DIR: u32 = 1;
+
+/// A listing of bucket `own` by the owner, with this (sorted) query.
+fn list_q(query: &str) -> Vec<u8> {
+    signed_query_at("GET", NAME, "/own", query, &[], OWNER_KEY, SECRET, 0)
+}
+
+/// The folder bucket `own` (gate open, the owner mapped to [`user`]) with these folder rows; `listed`: ListObjects
+/// answers one object.
+fn list_world(rows: Vec<double::FolderRow>, listed: bool) -> Double {
+    let mut d = folder_world(sd(&[]), true);
+    d.folders = rows;
+    d.list_entry = listed;
+    d
+}
+
+/// The registered message of `S3_FOLDER_LIST_UNSUPPORTED`, as the `<Message>` element carries it.
+fn folder_list_message(a: &Answer) -> String {
+    message(a).replace("&quot;", "\"")
+}
+
+/// DENY (the XO's slice C ruling): in a bucket with folder security, every listing that is not one container's is
+/// refused before any ListObjects, 400 `InvalidRequest` carrying the registered message (never a bare AccessDenied):
+/// a recursive ListObjectsV2 at the root, one under a folder with no delimiter, a delimiter "/" listing of a prefix not
+/// ending in "/", another delimiter, and ListObjectVersions and ListObjects v1 with no delimiter. The bucket's folders
+/// grant the owner everything, so nothing but the rule refuses. A product deny still stands first: another principal's
+/// recursive listing is 403 AccessDenied.
+#[test]
+fn s47_folder_list_a_recursive_root_listing_in_a_folder_bucket_is_refused_with_its_message() {
+    let open = sd(&[(ALLOW, OI | CI, 0x001F_01FF, user())]);
+    let queries = [
+        "list-type=2",
+        "list-type=2&prefix=dir%2F",
+        "delimiter=%2F&list-type=2&prefix=dir",
+        "delimiter=-&list-type=2&prefix=dir%2F",
+        "versions",
+        "prefix=dir%2F",
+    ];
+    let reqs = queries.iter().map(|q| (NAME, list_q(q))).collect();
+    let (a, d) = answers(
+        "p-s47-list-recursive",
+        list_world(vec![row(b"dir/", 7, open)], true),
+        directory(NAME),
+        true,
+        reqs,
+    );
+    let want = "Recursive or non-delimiter listing is not yet supported in a bucket with folder security; list with \
+                delimiter \"/\"";
+    for (q, a) in queries.iter().zip(&a) {
+        assert_refused(a, 400, "InvalidRequest", q);
+        assert_eq!(
+            a.code.error(),
+            Some(nv_stx_errors::s3::S3_FOLDER_LIST_UNSUPPORTED),
+            "{q}"
+        );
+        assert_eq!(folder_list_message(a), want, "{q}: the clear message");
+    }
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        0,
+        "refused before any listing"
+    );
+    // a recursive listing sends no container ask: nothing to read at a recursive prefix
+    assert!(
+        d.container_requests.lock().unwrap().iter().all(|c| !c),
+        "no field 9 on a recursive listing"
+    );
+    // the product deny first: another principal's recursive listing is the evaluator's 403, not the folder refusal
+    let other = signed_query_at(
+        "GET",
+        NAME,
+        "/own",
+        "list-type=2",
+        &[],
+        OTHER_KEY,
+        OTHER_SECRET,
+        0,
+    );
+    let (a, _) = one(
+        "p-s47-list-recursive-product",
+        list_world(vec![], true),
+        other,
+    );
+    assert_refused(&a, 403, "AccessDenied", "the product deny stands first");
+    assert_eq!(a.code.error(), Some(auz::AUZ_DENIED));
+}
+
+/// DENY: a delimiter "/" listing of `dir/`, whose descriptor denies the owner `FILE_LIST_DIRECTORY` container-
+/// inheritably, is refused 403 AccessDenied (the evaluator's rendering) before any ListObjects, and so is its subfolder
+/// `dir/sub/` (no record of its own: `dir/`'s at level 1). ALLOW on the same bucket: with the grant instead, both list
+/// and are served, the decision binds `dir/`'s guard at its generation, and read #2 carried the container ask (field
+/// 9) of each listed prefix, the prefix itself included, while read #1 named none. The root of the folder bucket (an
+/// empty prefix, where no folder record can exist) is decided by the product layer alone, and lists.
+#[test]
+fn s47_folder_list_a_folder_denying_file_list_directory_is_refused_and_a_grant_lists() {
+    let dir_q = "delimiter=%2F&list-type=2&prefix=dir%2F";
+    let sub_q = "delimiter=%2F&list-type=2&prefix=dir%2Fsub%2F";
+    let denies = sd(&[
+        (DENY, CI, LIST_DIR, user()),
+        (ALLOW, OI | CI, 0x001F_01FF, user()),
+    ]);
+    let (a, d) = answers(
+        "p-s47-list-deny",
+        list_world(vec![row(b"dir/", 7, denies)], true),
+        directory(NAME),
+        true,
+        vec![(NAME, list_q(dir_q)), (NAME, list_q(sub_q))],
+    );
+    for (what, a) in [("dir/", &a[0]), ("dir/sub/", &a[1])] {
+        assert_refused(a, 403, "AccessDenied", what);
+        assert_eq!(a.code.error(), Some(auz::AUZ_DENIED), "{what}");
+    }
+    assert_eq!(d.calls(double::LIST_OBJECTS), 0, "nothing listed");
+
+    let grants = sd(&[(ALLOW, CI, LIST_DIR, user())]);
+    let (a, d, p) = answers_probed(
+        "p-s47-list-allow",
+        list_world(vec![row(b"dir/", 7, grants)], true),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, list_q(dir_q)),
+            (NAME, list_q(sub_q)),
+            (NAME, list_q("delimiter=%2F&list-type=2")),
+        ],
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    for (what, a) in [("dir/", &a[0]), ("dir/sub/", &a[1]), ("the root", &a[2])] {
+        let body = String::from_utf8(a.response.body.clone()).unwrap();
+        assert_eq!(
+            (a.response.status, a.stage),
+            (200, Stage::Served),
+            "ALLOW {what}: {body}"
+        );
+        assert!(
+            body.contains(&format!("<Key>{}</Key>", double::LIST_ENTRY_KEY)),
+            "{what} lists: {body}"
+        );
+    }
+    assert_eq!(d.calls(double::LIST_OBJECTS), 3);
+    for (i, pairs) in p.accepted.iter().take(2).enumerate() {
+        assert!(
+            pairs.contains(&(dir_guard(), 7)),
+            "listing {i} binds the folder at its guard generation: {pairs:?}"
+        );
+    }
+    assert!(
+        !p.accepted[2]
+            .iter()
+            .any(|(k, _)| matches!(k, nv_stx_types::PolicyGuardKey::Folder { .. })),
+        "the root binds no folder"
+    );
+    // reads #1 and #2 of each listing: read #2 asked the listed prefix's own chain, with field 9
+    let sent = d.folder_requests.lock().unwrap().clone();
+    let containers = d.container_requests.lock().unwrap().clone();
+    assert_eq!(
+        sent,
+        vec![
+            vec![],
+            vec![b"dir/".to_vec()],
+            vec![],
+            vec![b"dir/".to_vec(), b"dir/sub/".to_vec()],
+            vec![],
+            vec![],
+        ]
+    );
+    assert_eq!(containers, vec![false, true, false, true, false, false]);
+}
+
+/// ALLOW (the SEAM-03 owner's ruling): the listed prefix's OWN folder row decides, over its ancestor's. `dir/` denies the
+/// owner `FILE_LIST_DIRECTORY` container-inheritably; `dir/sub/` has its own record granting it (not inheritable). A
+/// delimiter listing of `dir/sub/` lists (its own row, level 0) and binds both folders; one of `dir/` is still refused.
+#[test]
+fn s47_folder_list_the_listed_prefixs_own_row_is_chosen_over_its_ancestors() {
+    let parent = sd(&[(DENY, CI, LIST_DIR, user())]);
+    let own = sd(&[(ALLOW, 0, LIST_DIR, user())]);
+    let (a, d, p) = answers_probed(
+        "p-s47-list-own",
+        list_world(
+            vec![row(b"dir/", 7, parent), row(b"dir/sub/", 9, own)],
+            true,
+        ),
+        directory(NAME),
+        true,
+        vec![
+            (
+                NAME,
+                list_q("delimiter=%2F&list-type=2&prefix=dir%2Fsub%2F"),
+            ),
+            (NAME, list_q("delimiter=%2F&list-type=2&prefix=dir%2F")),
+        ],
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "ALLOW the listed prefix's own row"
+    );
+    assert_refused(&a[1], 403, "AccessDenied", "the parent's own deny");
+    let sub_guard = nv_stx_types::PolicyGuardKey::Folder {
+        bucket: own_id(),
+        prefix: nv_stx_types::FolderPrefix::new(b"dir/sub/").unwrap(),
+    };
+    assert!(
+        p.accepted[0].contains(&(dir_guard(), 7)) && p.accepted[0].contains(&(sub_guard, 9)),
+        "both Present folders are bound: {:?}",
+        p.accepted[0]
+    );
+    assert_eq!(d.calls(double::LIST_OBJECTS), 1);
+}
+
+/// PRESERVE: a bucket that never had a folder lists exactly as before slice C. A recursive ListObjectsV2, a recursive
+/// ListObjectVersions and a delimiter listing under a prefix are all served, and no `ReadPolicyState` carries a chain or
+/// field 9 (read #1 found no folder, so read #2 sent no container ask).
+#[test]
+fn s47_folder_list_a_bucket_that_never_had_a_folder_lists_recursively_as_before() {
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d, p) = answers_probed(
+        "p-s47-list-never",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, list_q("list-type=2")),
+            (NAME, list_q("versions")),
+            (NAME, list_q("delimiter=%2F&list-type=2&prefix=dir%2F")),
+        ],
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    for (i, a) in a.iter().enumerate() {
+        assert_eq!(
+            (a.response.status, a.stage),
+            (200, Stage::Served),
+            "PRESERVE listing {i}"
+        );
+    }
+    assert!(
+        d.folder_requests.lock().unwrap().iter().all(Vec::is_empty),
+        "no chain sent"
+    );
+    assert!(
+        d.container_requests.lock().unwrap().iter().all(|c| !c),
+        "no field 9 sent"
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        6,
+        "two reads per listing, as before"
+    );
+}
+
+/// (Slice C review H1) ListMultipartUploads takes no delimiter, so it lists upload keys across every folder.
+/// - DENY: in a folder bucket whose folders grant the owner everything, the owner's `GET /?uploads` is refused 400
+///   `S3_FOLDER_LIST_UNSUPPORTED` before any ListUploads, as a recursive ListObjects is.
+/// - ALLOW: in a bucket that never had a folder, the same request is served, with one ListUploads.
+#[test]
+fn s47_folder_list_multipart_uploads_in_a_folder_bucket_is_refused_and_lists_without_folders() {
+    let open = sd(&[(ALLOW, OI | CI, 0x001F_01FF, user())]);
+    let (a, d) = one(
+        "p-s47-list-uploads-deny",
+        list_world(vec![row(b"dir/", 7, open)], true),
+        list_q("uploads"),
+    );
+    assert_refused(&a, 400, "InvalidRequest", "uploads in a folder bucket");
+    assert_eq!(
+        a.code.error(),
+        Some(nv_stx_errors::s3::S3_FOLDER_LIST_UNSUPPORTED)
+    );
+    assert_eq!(
+        d.calls(double::LIST_UPLOADS),
+        0,
+        "refused before any listing"
+    );
+
+    let (a, d) = one("p-s47-list-uploads-allow", world(), list_q("uploads"));
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "PRESERVE: a bucket that never had a folder lists its uploads"
+    );
+    assert_eq!(d.calls(double::LIST_UPLOADS), 1);
+}
+
+/// Existence (SEAM-14): a caller denied a folder listing gets the same answer, byte for byte, whether or not the listed
+/// folder has a record of its own (here one with the same deny) and whether or not objects exist under it, and the same
+/// as the product deny of another principal: 403 AccessDenied, decided before any ListObjects, so nothing about the
+/// folder's contents reaches the response.
+#[test]
+fn s47_folder_list_a_denied_caller_learns_nothing_of_the_folder_or_its_objects() {
+    let q = "delimiter=%2F&list-type=2&prefix=dir%2Fsub%2F";
+    let denies = || sd(&[(DENY, CI, LIST_DIR, user())]);
+    let mut outs = Vec::new();
+    for (tag, rows, listed) in [
+        ("p-s47-list-ex-none", vec![row(b"dir/", 7, denies())], false),
+        (
+            "p-s47-list-ex-objects",
+            vec![row(b"dir/", 7, denies())],
+            true,
+        ),
+        (
+            "p-s47-list-ex-folder",
+            vec![row(b"dir/", 7, denies()), row(b"dir/sub/", 9, denies())],
+            true,
+        ),
+    ] {
+        let (a, d) = one(tag, list_world(rows, listed), list_q(q));
+        assert_refused(&a, 403, "AccessDenied", tag);
+        assert_eq!(d.calls(double::LIST_OBJECTS), 0, "{tag}: nothing listed");
+        outs.push(masked(&a));
+    }
+    assert!(outs.windows(2).all(|w| w[0] == w[1]), "the same bytes");
+    let other = signed_query_at("GET", NAME, "/own", q, &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (product, _) = one("p-s47-list-ex-product", list_world(vec![], true), other);
+    assert_refused(&product, 403, "AccessDenied", "the product deny");
+    assert_eq!(
+        masked(&product),
+        outs[0],
+        "the same AccessDenied as the product's"
+    );
+}

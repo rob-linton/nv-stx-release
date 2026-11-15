@@ -33,6 +33,9 @@
 //!    CreateMultipartUpload of a new key ([`WindowsRequest::AddFile`]) checks `FILE_ADD_FILE` on its parent container
 //!    only; an overwrite checks [`PUT_OVERWRITE_RIGHTS`] (`FILE_WRITE_DATA`) on the object's own descriptor, inherited
 //!    with the owner of the version it replaces ([`WindowsRequest::Object`]);
+//!    (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) a delimiter listing of a folder prefix
+//!    ([`WindowsRequest::List`]) checks [`FILE_LIST_DIRECTORY`] on that prefix's own container descriptor
+//!    ([`container_descriptor`]: its own record at level 0, else the nearest ancestor's at the prefix's level);
 //! 6. [`compose`]: a product deny stands first; a Windows deny stands whatever the product allows (INV-AUZ-23).
 use nv_stx_auth::AuthError;
 use nv_stx_auth::decision::DecisionEffect;
@@ -53,6 +56,11 @@ pub const FILE_ADD_FILE: u32 = rights::FILE_WRITE_DATA;
 /// (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED]) The right an overwrite of an existing object requests of
 /// that object's own descriptor: `FILE_WRITE_DATA`.
 pub const PUT_OVERWRITE_RIGHTS: u32 = rights::FILE_WRITE_DATA;
+
+/// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) `FILE_LIST_DIRECTORY`, the container right a delimiter
+/// listing of a folder requests of that folder (MS-DTYP §2.4.3: the same bit as `FILE_READ_DATA`, `0x1`, which it
+/// means on a directory).
+pub const FILE_LIST_DIRECTORY: u32 = rights::FILE_READ_DATA;
 
 /// (S4.7 task 3) Who owns the object read, relative to the caller: SEAM-03 `ReadPolicyState`'s `caller_is_owner`
 /// (the version's `owner_principal` compared with the caller's principal).
@@ -142,6 +150,12 @@ pub enum WindowsRequest {
     /// descriptor yet, so its owner plays no part. Its overwrite is [`WindowsRequest::Object`]`(`
     /// [`PUT_OVERWRITE_RIGHTS`]`)`.
     AddFile,
+    /// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED] "LIST: FILE_LIST_DIRECTORY on the prefix") A delimiter
+    /// listing of prefix `P` (ending in `/`): [`FILE_LIST_DIRECTORY`] on `P`'s own container descriptor
+    /// ([`container_descriptor`]): `P`'s own FolderSecurity record when it has one (the folder is the nearest, at
+    /// level 0), else the container `P` is below its nearest explicit ancestor (`NearestFolder::depth` levels: the
+    /// separators of `P` after that ancestor's prefix). A container's owner is unknown, so no owner plays a part.
+    List,
 }
 
 impl WindowsRequest {
@@ -152,6 +166,7 @@ impl WindowsRequest {
             Self::Object(mask) => mask,
             Self::Delete => rights::DELETE,
             Self::AddFile => FILE_ADD_FILE,
+            Self::List => FILE_LIST_DIRECTORY,
         }
     }
 }
@@ -272,6 +287,11 @@ pub fn windows_layer_for(
         // the group rule, no token) denies, as the object side's does for an overwrite
         WindowsRequest::AddFile => {
             parent_side(&i, folder.depth, FILE_ADD_FILE).map(WindowsLayer::Checked)
+        }
+        // SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) the listed container itself, `depth` levels below the folder
+        // (0: the folder is the listed prefix's own); its refusal (an inherit fault, the group rule, no token) denies
+        WindowsRequest::List => {
+            parent_side(&i, folder.depth, FILE_LIST_DIRECTORY).map(WindowsLayer::Checked)
         }
     }
 }

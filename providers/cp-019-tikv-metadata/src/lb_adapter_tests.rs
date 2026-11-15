@@ -3602,6 +3602,170 @@ mod policy_state {
         assert!(raw(&adapter_both(), &m, &stand, &lb(), &bytes).is_ok());
     }
 
+    // --- S4.7 folder ACL slice C: a listing's container ask (request field 9, the SEAM-03 owner's ruling) ----------
+
+    fn with_container(mut r: ReadPolicyState, prefix: &[u8]) -> ReadPolicyState {
+        r.folder_chain = nv_stx_metadata::lb_adapter::FolderChain::container_of(prefix).unwrap();
+        r
+    }
+
+    fn folder_row_key(owner: (u8, u8), b: u8, prefix: &[u8]) -> Vec<u8> {
+        nv_stx_metadata::authority::FolderSecurityKey {
+            bucket: bucket(b),
+            prefix: prefix.to_vec(),
+        }
+        .encode_in(&ns(owner))
+        .unwrap()
+    }
+
+    /// ALLOW: a container ask for `a/b/` reads `a/` and `a/b/` itself in one batch, and the listed prefix's OWN row is
+    /// the nearest (its descriptor, not the ancestor's, is answered and read), with the caller's mapping. No owner or
+    /// version row is read and fields 12-14 are not answered, even with an object at the prefix's own key. With `a/b/`
+    /// absent, the nearest present ancestor `a/` answers instead (the container one level below it).
+    #[test]
+    fn s47_folder_list_the_prefixs_own_row_wins_over_its_ancestor_and_no_owner_is_read() {
+        use nv_stx_metadata::lb_adapter::FolderRead;
+        use nv_stx_metadata::records::identity_mapping::SidState;
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/b/", (0x5B, 2, 6), Some(b"inner"));
+        plant_mapping(
+            &mut m,
+            NS_A,
+            0x50,
+            &account_sid(1001),
+            Some((0x50, SidState::Active)),
+        );
+        // a directory-marker object at the listed prefix's own key: a container ask never reads it
+        let head = plant_head(&mut m, NS_A, PHOTOS, b"a/b/", 0x71, false);
+        let r = with_container(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/b/");
+        reset_counts(&m);
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert!(a.bucket_has_folders);
+        assert_eq!(a.folders.len(), 2, "a/ and a/b/ itself");
+        assert!(matches!(a.folders[0].read, FolderRead::Present { .. }));
+        assert!(
+            a.folders[0].descriptor.is_none(),
+            "the ancestor is not the nearest"
+        );
+        let d = a.folders[1]
+            .descriptor
+            .as_ref()
+            .expect("the listed prefix's own row");
+        assert_eq!(
+            (d.generation.get(), d.canonical.as_slice()),
+            (2, &b"inner"[..])
+        );
+        assert!(
+            a.caller_mapping.is_some(),
+            "the caller's mapping rides along"
+        );
+        assert_eq!(
+            (a.caller_is_owner, a.evaluated_selection),
+            (None, None),
+            "fields 12-14 are never answered for a container"
+        );
+        assert_eq!(m.reads_of(&head), 0, "no owner or version row is read");
+        assert_eq!(m.reads_of(&folder_row_key(NS_A, PHOTOS, b"a/b/")), 1);
+        let outer = nv_stx_metadata::authority::SecurityDescriptorKey {
+            descriptor: nv_stx_types::id::DescriptorId::from_bytes([0x5A; 16]).unwrap(),
+        }
+        .encode_in(&ns(NS_A))
+        .unwrap();
+        assert_eq!(m.reads_of(&outer), 0, "only the nearest descriptor is read");
+        // the listed prefix absent: its nearest present ancestor answers
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(a.folders[1].read, FolderRead::Absent);
+        let d = a.folders[0]
+            .descriptor
+            .as_ref()
+            .expect("the ancestor is the nearest");
+        assert_eq!(d.canonical.as_slice(), &b"outer"[..]);
+        assert_eq!((a.caller_is_owner, a.evaluated_selection), (None, None));
+    }
+
+    /// DENY (`MD_KEY_MALFORMED`, before any read, the SEAM-03 owner's ruling): a container ask with a `version_id`, a
+    /// listed prefix not ending in '/', an empty one, and a chain without the listed prefix itself. PRESERVE: the same
+    /// chains without field 9 are an object ask, answered.
+    #[test]
+    fn s47_folder_list_container_with_a_version_or_bad_prefix_is_md_key_malformed() {
+        use nv_stx_types::Cbe as _;
+        let m = seeded();
+        let stand = Stand { tenant: true };
+        let photos = || {
+            nv_stx_metadata::lb_adapter::wire::encode_read_policy_state(&req(
+                0x45,
+                7,
+                vec![PolicyGuardKey::NsPolicy { stripe: 3 }],
+                Some(b"photos"),
+            ))
+            .unwrap()
+        };
+        const CONTAINER: [u8; 2] = [0x48, 0x01];
+        let null = nv_stx_types::PublicVersionId::Null.to_cbe_vec();
+        let mut version = vec![0x42, u8::try_from(null.len()).unwrap()];
+        version.extend_from_slice(&null);
+        let container_ok = append_chain(photos(), b"a/b/", &[2, 4]);
+        for (what, bytes) in [
+            (
+                "a version_id beside it",
+                [container_ok.clone(), version.clone(), CONTAINER.to_vec()].concat(),
+            ),
+            (
+                "a listed prefix not ending in '/'",
+                [append_chain(photos(), b"a/b", &[2]), CONTAINER.to_vec()].concat(),
+            ),
+            ("no listed prefix", [photos(), CONTAINER.to_vec()].concat()),
+            (
+                "the listed prefix itself missing",
+                [append_chain(photos(), b"a/b/", &[2]), CONTAINER.to_vec()].concat(),
+            ),
+        ] {
+            assert_eq!(
+                raw(&adapter_both(), &m, &stand, &lb(), &bytes).map_err(|e| e.code()),
+                Err(md::MD_KEY_MALFORMED),
+                "{what}"
+            );
+        }
+        assert_eq!(
+            m.snapshots.load(Ordering::SeqCst),
+            0,
+            "refused before any read"
+        );
+        // PRESERVE: the well-formed container is answered, and so is the version beside an object chain
+        let ok = [container_ok.clone(), CONTAINER.to_vec()].concat();
+        assert!(raw(&adapter_both(), &m, &stand, &lb(), &ok).is_ok());
+        let object = [container_ok, version].concat();
+        assert!(raw(&adapter_both(), &m, &stand, &lb(), &object).is_ok());
+    }
+
+    /// PRESERVE: an object read still excludes the key itself. A GET of the directory-marker key `a/b/` asks `a/` only:
+    /// the folder row at `a/b/` is never read, and `a/`'s descriptor decides (as before slice C).
+    #[test]
+    fn s47_folder_list_an_object_read_still_excludes_its_own_key() {
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"outer"));
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/b/", (0x5B, 2, 6), Some(b"inner"));
+        let r = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/b/");
+        assert!(!r.folder_chain.is_container());
+        reset_counts(&m);
+        let a = call(&adapter_both(), &m, &Stand { tenant: true }, &lb(), &r).unwrap();
+        assert_eq!(a.folders.len(), 1, "a/ only");
+        assert_eq!(
+            a.folders[0]
+                .descriptor
+                .as_ref()
+                .map(|d| d.canonical.clone()),
+            Some(b"outer".to_vec())
+        );
+        assert_eq!(m.reads_of(&folder_row_key(NS_A, PHOTOS, b"a/b/")), 0);
+    }
+
     /// S4.7 measurement (XO: a zero-folder GET must not regress; no assertion on time): the broker's own time for one
     /// GetObject read #2 (every guard kind, the owned bucket, the key `dir/sub/k`'s two candidate prefixes) on a bucket
     /// that never had a folder, over the in-memory store; 5 repeats of 2,000 calls, each repeat's p50, p99 and mean on

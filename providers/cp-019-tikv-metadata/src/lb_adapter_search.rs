@@ -130,6 +130,9 @@ pub(super) struct Admitted {
     pub(super) bucket: BucketId,
     policy_generation: NonZeroU64,
     hits: HitAuthz,
+    /// (S4.7 folder ACL slice C) the bucket record's `folders_ever`, read in the admitting snapshot: a search in a
+    /// bucket that ever had a folder is refused until per-hit folder filtering (slice D, OD-AUZ-11)
+    folders_ever: bool,
 }
 
 /// The one facet field v1 serves (SEAM-03 §3.11 field 1).
@@ -341,6 +344,13 @@ where
                     tracing::error!(code = ?e.code(), "md.broker: search refused on malformed stored state");
                 }
             })?;
+        // SEAM-14 INV-AUZ-18 (S4.7 folder ACL slice C): hits are filtered by the product layer only, so a bucket that
+        // ever had a folder is not searched until per-hit folder filtering (slice D, OD-AUZ-11), fail closed. The refusal
+        // comes after admission, so a denied or absent bucket still answers concealed (no folder-bucket oracle)
+        if admitted.folders_ever {
+            tracing::debug!("md.broker: a search of a bucket with folder security; refused");
+            return Err(error(err::ERR_FEATURE_DISABLED));
+        }
         if let Some(q) = query {
             return self
                 .indexed_search(&mut snap, &scope, &admitted, s, q, now, &binding)
@@ -576,11 +586,13 @@ where
             BucketSel::Name(name, name_key) => {
                 read_bucket(snap, scope, name.as_str().as_bytes(), name_key)
                     .await?
-                    .map(|(bucket, policy, _versioning, _folders_ever)| (bucket, policy))
+                    .map(|(bucket, policy, _versioning, folders_ever)| {
+                        (bucket, policy, folders_ever)
+                    })
             }
             BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,
         };
-        let Some((bucket, policy)) = found else {
+        let Some((bucket, policy, folders_ever)) = found else {
             return Err(concealed());
         };
         let bucket_id = bucket.context.bucket;
@@ -666,6 +678,7 @@ where
                     action: ActionId::from_str("s3:GetObject")
                         .map_err(|_| error(err::ERR_INTERNAL))?,
                 },
+                folders_ever,
             }),
             // SEAM-14 INV-AUZ-18: a denied bucket answers as an absent one (and so does any effect but Allow)
             _ => Err(concealed()),

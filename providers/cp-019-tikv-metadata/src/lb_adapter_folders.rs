@@ -30,6 +30,11 @@
 //!   (including a key created or deleted): that read is then refused `MD_SELECTION_MOVED` and serves nothing, so a
 //!   `CREATOR OWNER` decision on one selection never serves another.
 //!
+//! - (S4.7 folder ACL slice C, the SEAM-03 owner's ruling of 16 November 2026) A listing's container ask (request
+//!   field 9) names its listed prefix's own chain, the prefix included: the same one-batch point reads, the nearest
+//!   present folder's descriptor and the caller's mapping, and no owner or version row (`object` is `None`), so fields
+//!   12-14 are never answered. Its shape rules are the decode's (`MD_KEY_MALFORMED` before any read).
+//!
 //! Every key derives from the endpoint's scope (INV-MD-02), so another namespace's bucket of the same name, its
 //! folders and its mappings are other keys and simply absent here (SEAM-14 INV-AUZ-26).
 use core::num::NonZeroU64;
@@ -172,8 +177,9 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     second.extend(subject_key.clone());
     // (S4.7 task 3) the owner read's first row (the head, or a token's version) rides this batch: no round trip of its
     // own. A caller with no principal owns nothing, so nothing of the owner is read for it, nor for a creation
-    if let (Some(_), Some(object)) = (principal, &object) {
-        second.extend(owner_first_key(scope, bucket, object));
+    // (S4.7 folder ACL slice C) a listing's container ask has no object: nothing of an owner is read
+    if let (Some(_), Some(o)) = (principal, object.as_ref()) {
+        second.extend(owner_first_key(scope, bucket, o));
     }
     snap.prime(second, MIXED_VALUE_MAX).await?;
     // SEAM-14 INV-AUZ-27: the descriptor at exactly the generation the folder names, else stale or torn: fail closed
@@ -202,8 +208,10 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     };
     // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have; a caller
     // with no principal reads nothing more and answers an unknown owner
+    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask answers no owner and no
+    // selection (fields 12-14 are never answered for it)
     let owner = match (principal, object) {
-        (Some(p), Some(object)) => caller_is_owner(snap, scope, bucket, object, p).await,
+        (Some(p), Some(o)) => caller_is_owner(snap, scope, bucket, o, p).await,
         _ => None,
     };
     Ok(FolderReads {
