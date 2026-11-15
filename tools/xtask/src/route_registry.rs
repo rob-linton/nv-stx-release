@@ -1765,12 +1765,29 @@ mod tests {
         let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
         let audit_rule = "a POST, PUT, PATCH or DELETE row needs an audit_code";
         let (_, sessions) = CREDENTIAL_ISSUE[0];
+        // the real row: the shared racks read action (SHARED_ACTIONS) and a registry that declares {namespace_id}
+        let errs = |rows: &[String]| {
+            let doc = reg(rows).replacen(
+                r#""path_params":{"item_id":{"type":"string"}}"#,
+                r#""path_params":{"item_id":{"type":"string"},"namespace_id":{"type":"string"}}"#,
+                1,
+            );
+            match generate_from(&doc, FRAME) {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            }
+        };
         let pd = |method: &str, path: &str, audit: &str, idem: &str| {
             dispatch_row_raw(
                 "namespaces.observability.racks.sessions.create",
                 method,
                 path,
                 r#","role":"rack_telemetry""#,
+            )
+            .replacen(
+                r#""fixed":"mgmt:namespaces.observability.racks.sessions.create""#,
+                r#""fixed":"mgmt:namespaces.observability.racks.read""#,
+                1,
             )
             .replacen(
                 r#""audit_code":null"#,
