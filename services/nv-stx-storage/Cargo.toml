@@ -16,9 +16,9 @@ provider-cp-018 = ["dep:nv-stx-cp-018-authz"]
 # (S1.18 verifier step 4) `cluster-session-mint`: the read-only grant one `internal.auz.session_resolve` dispatch reads
 # its 0x29, 0x28 and 0x04 rows under (`scc_session`); granted to this package in SEAM-01 [kernel-features]
 provider-cp-019 = ["dep:nv-stx-cp-019-tikv-metadata", "nv-stx-kernel/namespace-profile-mint", "nv-stx-kernel/cluster-session-mint"]
-default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
+default = ["provider-cp-013", "provider-cp-014", "provider-cp-015", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
 # SEAM-01 0.14 §3.22 (D35, XO ruling R-H): the named feature set of a `generic-host` build; no NVIDIA code (CP-015)
-generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant"]
+generic = ["provider-cp-013", "provider-cp-014", "provider-cp-016", "provider-cp-017", "provider-cp-018", "provider-cp-019", "data-path", "first-tenant", "provider-version-lifecycle"]
 # P9 9b-2: the first-tenant driver (`src/first_tenant.rs`) and the kernel's `bootstrap-mint` funnel, granted to this
 # crate alone in SEAM-01 `[kernel-features]`; it needs CP-019's latch
 first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
@@ -102,8 +102,9 @@ dev-failpoints = []
 # (`nv_stx_build::graph::failpoint_feature`); no release set names it.
 failpoints-pf = ["nv-stx-cp-014-xfs-store?/failpoints"]
 # S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
-# be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
-# PutBucketVersioning is 501 and every bucket stays unversioned.
+# be versioned. In `default` and `generic`, so every dist build ships it (XO, 15 November 2026: the durability gate that
+# held it out under XO D2 of 9 November closed with #2500, S6.25). A build without it answers every PutBucketVersioning
+# 501 and keeps every bucket unversioned.
 provider-version-lifecycle = ["dep:nv-stx-version-lifecycle-reference"]
 
 [dependencies]
@@ -150,7 +151,7 @@ nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 # `dev-gate` only (bed): the development gate provider's HookDispatcher
 nv-stx-dev-gate = { workspace = true, optional = true }
-# `provider-version-lifecycle` only: the reference versioning provider (S4.6 slice 2)
+# `provider-version-lifecycle` (in default and generic): the reference versioning provider (S4.6 slice 2)
 nv-stx-version-lifecycle-reference = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no

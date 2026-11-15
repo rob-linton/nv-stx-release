@@ -8,8 +8,8 @@
 //! `ERR_PROVIDER_UNAVAILABLE` (503); never a successful configuration that does nothing.
 //!
 //! The provider is static, in this process (SEAM-16 INV-EXT-17, XO ruling Q1): at most one per node, chosen at build
-//! time. Only the `provider-version-lifecycle` feature installs one (the reference provider), and no default, generic
-//! or dist build enables it.
+//! time. Only the `provider-version-lifecycle` feature installs one (the reference provider); `default` and `generic`
+//! enable it, so every dist build ships versioning (XO, 15 November 2026, once #2500 closed S6.25's durability gate).
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_extension_api::version_lifecycle::{

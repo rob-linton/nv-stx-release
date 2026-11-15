@@ -140,9 +140,9 @@ pub(crate) use md5x::configure_workers as configure_md5_workers;
 /// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026).
 /// PutBucketVersioning likewise (S4.6 slice 1): its oracles are CP-021's `put_bucket_versioning_args` and
 /// `parse_versioning`, authorized as `s3:PutBucketVersioning` on the bucket target, and dispatched as a `Bucket` target
-/// whose node version-lifecycle provider decides. No build installs one, so storage answers it 501 and no bucket is
-/// ever versioned: the unversioned answers above hold while storage's `versioning::installed()` is `None` (the
-/// tripwire `the_default_build_answers_501_not_installed`).
+/// whose node version-lifecycle provider decides. Storage's `default` and `generic` builds install the reference
+/// provider (15 November 2026), so a bucket can be versioned; GetBucketVersioning and the listings read the bucket
+/// record's real state (below, and `list`), never an assumed Unversioned.
 /// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
 /// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
 /// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
