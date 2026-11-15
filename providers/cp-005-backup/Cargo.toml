@@ -28,6 +28,11 @@ nv-stx-types = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# S4.18 B3a verify: the pure SEAM-24 NXBK verify `nv-stxctl backup verify-object` calls (L2, no I/O, no crypto), and the
+# workspace crypto provider for its SHA-256, its ES256 check and the trust anchor's on-curve parse (SEAM-01 §3.14: the
+# only crypto API; already in this crate's graph through nv-stx-runtime). No crate enters the lock file
+nv-stx-backup = { workspace = true }
+aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
 # tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An

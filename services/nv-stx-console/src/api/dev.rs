@@ -2209,6 +2209,9 @@ fn wire_arm(seq: NonZeroU32, r: &FaultRequest) -> Option<wire::DevFaultArm> {
             FaultCleanup::Auto => wire::FaultCleanup::Auto,
             FaultCleanup::OnSessionStop => wire::FaultCleanup::OnSessionStop,
         },
+        // S2.13 PR-3: D/faults does not take a storage selector yet, so a storage point is refused at the card
+        // (ERR_MALFORMED_MESSAGE) until it does
+        selector: None,
         critical_keys: Vec::new(),
     };
     arm.validate().ok().map(|()| arm)
