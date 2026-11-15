@@ -632,7 +632,9 @@ pub trait EncodedStore: Send + Sync + 'static {
     /// scope's allocation, in a segment other than the lost copy's, and answers its [`RelocatedRecord`] only after the
     /// copy's `fdatasync` (INV-PF-11). Before any write: the scope's checks as for [`EncodedStore::relocate`] (RELOCATE,
     /// READ and WRITE; INV-PF-09), `replaces` in the scope's allocation, the recomputed payload CRC equal to
-    /// `expected_payload_crc32c` (INV-PF-20), and the copy at `replaces` must NOT read: if it opens and verifies, there
+    /// `expected_payload_crc32c` (INV-PF-20), when the lost copy's header still verifies its kind, representation,
+    /// logical length, staging lease and TLVs equal to `rec`'s (else `PF_OWNERSHIP_MISMATCH`), and the copy at
+    /// `replaces` must NOT read: if it opens and verifies, there
     /// is nothing to repair and the call is refused `PF_REPAIR_NOT_NEEDED`, writing nothing. Only a missing segment
     /// or pool, an I/O error or a failed checksum counts as lost; any other refusal of that read (another owner,
     /// domain or format) is returned as it is. Copies go through buffers (INV-PF-08).

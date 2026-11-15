@@ -3868,7 +3868,9 @@ mod s412b_c0_kind3 {
 /// writes a repair's rebuilt copy of one record under the same ID, only when the replaced copy is lost. The pool's
 /// segment files are the oracle for "nothing written".
 /// - DENY: a healthy copy is `PF_REPAIR_NOT_NEEDED`; a scope without RELOCATE, or a locator of another allocation, is
-///   `PF_OWNERSHIP_MISMATCH`; a payload whose CRC is not the expected one is `PF_CHECKSUM_MISMATCH`. Nothing written.
+///   `PF_OWNERSHIP_MISMATCH`; a payload whose CRC is not the expected one is `PF_CHECKSUM_MISMATCH`; with the prefix
+///   intact and only the payload flipped, another representation, kind or TLV set is `PF_OWNERSHIP_MISMATCH` (owner
+///   ruling M2). Nothing written.
 /// - ALLOW: one payload byte flipped on disk, or the whole segment file removed: the record is rewritten with the same
 ///   ID, kind, staging lease and TLVs into a new segment, and reads back as the rebuilt bytes.
 #[test]
@@ -3930,6 +3932,16 @@ fn rewrite_record_repairs_only_a_lost_copy_keeping_its_identity() {
     let mut wrong = rewrite(&w[0], &receipts[0]);
     wrong.expected_payload_crc32c ^= 1;
     refused(&mv, wrong, pf::PF_CHECKSUM_MISMATCH);
+    // the prefix still verifies (only the payload is flipped): another representation, kind or TLV set is refused
+    let mut other_repr = rewrite(&w[0], &receipts[0]);
+    other_repr.representation.representation_version += 1;
+    refused(&mv, other_repr, pf::PF_OWNERSHIP_MISMATCH);
+    let mut other_kind = rewrite(&w[0], &receipts[0]);
+    other_kind.kind = RecordKind::EcFragment;
+    refused(&mv, other_kind, pf::PF_OWNERSHIP_MISMATCH);
+    let mut other_tlvs = rewrite(&w[0], &receipts[0]);
+    other_tlvs.tlvs = &[];
+    refused(&mv, other_tlvs, pf::PF_OWNERSHIP_MISMATCH);
     // the record that still verifies is never rewritten, even beside a corrupt one
     refused(&mv, rewrite(&w[1], &receipts[1]), pf::PF_REPAIR_NOT_NEEDED);
 

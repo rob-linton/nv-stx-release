@@ -2122,7 +2122,9 @@ impl XfsStore {
     /// # Errors
     /// The scope's refusals as for [`XfsStore::relocate_blocking`]; `PF_OWNERSHIP_MISMATCH` for a locator outside this
     /// pool and allocation or in an unreleased stream's segment; `PF_CHECKSUM_MISMATCH` when the payload's CRC is not
-    /// `expected_payload_crc32c`; `PF_REPAIR_NOT_NEEDED` when the replaced copy still reads and verifies; the read's
+    /// `expected_payload_crc32c`; `PF_OWNERSHIP_MISMATCH` when the replaced copy's header still verifies and its kind,
+    /// representation, logical length, staging lease or TLVs differ from `rec`'s (INV-PF-20; owner ruling M2);
+    /// `PF_REPAIR_NOT_NEEDED` when the replaced copy still reads and verifies; the read's
     /// own error when it fails for a reason other than loss; then the write's errors. Nothing is written on any
     /// refusal before the write.
     pub fn rewrite_record_blocking(
@@ -2169,23 +2171,51 @@ impl XfsStore {
             Err(e) => return Err(NvStxError::builder(pf::PF_IO).source(e).build()),
         };
         if present {
+            let lost = |e: &PfError| {
+                e.code() == pf::PF_CHECKSUM_MISMATCH
+                    || e.code() == pf::PF_TORN_RECORD
+                    || e.code() == pf::PF_IO
+            };
+            let req = ReadRequest {
+                record_id: rec.record_id,
+                security_domain: rec.security_domain,
+                locator: from,
+                range: None,
+            };
+            // the prefix alone first: when the stored header still verifies (only the payload is damaged), the rebuilt
+            // record must carry exactly its non-physical fields (owner ruling M2, 16 November 2026)
+            let prefix = self.open_for_read(scope, &req).and_then(|reader| {
+                let mut scratch = ReadScratch::default();
+                reader.read_range(
+                    &from,
+                    rec.record_id.as_bytes(),
+                    0,
+                    &mut [],
+                    self.reg.as_ref(),
+                    &mut scratch,
+                )?;
+                scratch.header().cloned().ok_or_else(mismatch)
+            });
+            match prefix {
+                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs
+                Ok(h) => {
+                    if h.kind != rec.kind
+                        || Representation::of(&h) != rec.representation
+                        || h.logical_length != rec.logical_length
+                        || h.staging_lease_id != *rec.staging_lease.as_bytes()
+                        || h.tlvs.as_slice() != rec.tlvs
+                    {
+                        return Err(mismatch());
+                    }
+                }
+                Err(e) if lost(&e) => {}
+                Err(e) => return Err(e),
+            }
             let overflow = || NvStxError::builder(pf::PF_LENGTH_OVERFLOW).build();
             let mut buf = vec![0u8; usize::try_from(from.span_len).map_err(|_| overflow())?];
-            match self.read_blocking(
-                scope,
-                ReadRequest {
-                    record_id: rec.record_id,
-                    security_domain: rec.security_domain,
-                    locator: from,
-                    range: None,
-                },
-                &mut buf,
-            ) {
+            match self.read_blocking(scope, req, &mut buf) {
                 Ok(_) => return Err(NvStxError::builder(pf::PF_REPAIR_NOT_NEEDED).build()),
-                Err(e)
-                    if e.code() == pf::PF_CHECKSUM_MISMATCH
-                        || e.code() == pf::PF_TORN_RECORD
-                        || e.code() == pf::PF_IO => {}
+                Err(e) if lost(&e) => {}
                 Err(e) => return Err(e),
             }
         }
