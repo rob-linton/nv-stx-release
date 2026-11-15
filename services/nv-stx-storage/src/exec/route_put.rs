@@ -1942,23 +1942,27 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         let writes = &writes;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
-            .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
-                let mut bytes = 0u64;
-                for w in rx {
-                    let at = Instant::now();
-                    let t = super::spans::Timer::start();
-                    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
-                    let len = w.len();
-                    let wrote = rt.block_on(w.write_to(ingest, session, at));
-                    if let Ok(mut f) = writes.lock() {
-                        f.add(t, wrote.is_ok());
+            // D36 #110 follow-up (measurement only): the thread's own collector takes its drive span lines, folded into
+            // the Dispatch's after the join
+            .spawn_scoped(sc, move || {
+                super::spans::collect(|| -> Result<u64, PutRefused> {
+                    let mut bytes = 0u64;
+                    for w in rx {
+                        let at = Instant::now();
+                        let t = super::spans::Timer::start();
+                        // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+                        let len = w.len();
+                        let wrote = rt.block_on(w.write_to(ingest, session, at));
+                        if let Ok(mut f) = writes.lock() {
+                            f.add(t, wrote.is_ok());
+                        }
+                        wrote?;
+                        let n = u64::try_from(len).unwrap_or(u64::MAX);
+                        meter.record(n, at.elapsed());
+                        bytes = bytes.saturating_add(n);
                     }
-                    wrote?;
-                    let n = u64::try_from(len).unwrap_or(u64::MAX);
-                    meter.record(n, at.elapsed());
-                    bytes = bytes.saturating_add(n);
-                }
-                Ok(bytes)
+                    Ok(bytes)
+                })
             });
         let Ok(worker) = worker else {
             return (BodyStop::NoThread, Some(Ok(0)));
@@ -1998,7 +2002,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         };
         // the queue closes, the ingest thread writes what it holds and ends
         drop(tx);
-        (stop, worker.join().ok())
+        (stop, worker.join().ok().map(super::spans::fold_back))
     });
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);
