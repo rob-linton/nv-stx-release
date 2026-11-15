@@ -1,5 +1,11 @@
 //! S5.8 slice 1: the group-to-model mapping, rendered and linted as delivery would.
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::type_complexity
+)]
 
 use super::*;
 use crate::haproxy::{lint, render};

@@ -106,7 +106,10 @@ fn deny_a_revoked_expired_foreign_or_misscoped_binding() {
         not_after_ns: Some(NOW),
         ..held(ResourceScope::System)
     };
-    assert_eq!(ask(SYS, false, &read(), &[expiring.clone()]), DENIED);
+    assert_eq!(
+        ask(SYS, false, &read(), std::slice::from_ref(&expiring)),
+        DENIED
+    );
     assert_eq!(
         system_permission(who(0x50), SYS, false, &read(), &[expiring], NOW - 1),
         by_binding()
