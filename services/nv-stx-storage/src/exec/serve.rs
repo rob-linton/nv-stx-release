@@ -2353,6 +2353,27 @@ pub(crate) fn kept_bucket_gate(
     Ok(())
 }
 
+/// S6.25 slice 1 (review M1, re-graded HIGH: an acked write lost): a PutBucketVersioning of `bucket` on this node while
+/// it holds an answered PUT this process keeps unpublished for a later start (the [`kept_bucket_gate`] set). Its
+/// ticket is released, so [`super::bench_ack::versioning_drain`] cannot wait for it; if the change committed, a later
+/// PUT of its key could publish first and that start's replay would call the kept write Superseded and drop it, an
+/// acknowledged version S3 versioning keeps as noncurrent. Refused uncommitted until a start publishes it (or a DELETE of
+/// its key withdraws it).
+///
+/// # Errors
+/// `MD_CONFLICT` (retry with backoff, effect none): the bucket holds an acknowledged write not yet published.
+pub(crate) fn kept_versioning_gate(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if given_up.holds_bucket(bucket) {
+        return Err(NvStxError::builder(md::MD_CONFLICT)
+            .effect(Effect::None)
+            .build());
+    }
+    Ok(())
+}
+
 /// q79 C5: the chunks of each given-up chained PUT in `withdraw`, each under a kernel-minted `gc.handoff` event ID
 /// (SEAM-02 0x0022) and the DELETE's advisory time; `None` on an entropy failure, which refuses the DELETE (never a
 /// substitute ID, SEAM-02 INV-DM-24).
@@ -4868,6 +4889,17 @@ impl<S: ExecSource> SessionExec<S> {
         )) {
             let status = engine_status(&e);
             tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+            return failure(status, &e);
+        }
+        // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
+        // answered PUT this process keeps unpublished for a later start
+        if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
+            let status = engine_status(&e);
+            tracing::warn!(
+                status = status.name(),
+                code = %e.code(),
+                "exec: bucket versioning refused: the bucket holds an answered PUT this node keeps unpublished for a later start"
+            );
             return failure(status, &e);
         }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
