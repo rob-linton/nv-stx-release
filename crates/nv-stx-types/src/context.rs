@@ -1650,6 +1650,85 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     }
 }
 
+/// (WP-D3-19 task 2, S4.19 slice (b)) A storage instance's authority to read and write one tenant's or one namespace's
+/// configured limits document (SEAM-03 LimitsConfig `0x09`, administrative, under the owning tenant) for a
+/// `metadata.tenant_limits.*` or `metadata.namespace_limits.*` dispatch that CP-023 forwarded over the supervisor
+/// channel. Like [`NamespaceProfileGrant`] it is NOT a [`RequestContext`] and names no principal: who may set the limit
+/// is CP-019's owner check, in the write's own transaction (SEAM-21 §3.5, SEAM-14 INV-AUZ-62), and the grant only binds
+/// the write to an admitted storage instance, now, and to the target the live view knows. The fields are private and the one constructor takes the kernel's
+/// [`crate::MintToken`] behind `mint-context` (`nv_stx_kernel::authority::mint_limits_admin_grant`).
+///
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::LimitsAdminGrant;
+/// let _ = LimitsAdminGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::LimitsAdminGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::LimitsAdminGrant>();
+/// fn t(g: &nv_stx_types::context::LimitsAdminGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct LimitsAdminGrant {
+    tenant: crate::id::TenantId,
+    /// `Some`: a namespace's document, the namespace live and of `tenant`; `None`: the tenant's own.
+    namespace: Option<crate::id::NamespaceId>,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl LimitsAdminGrant {
+    /// The kernel's constructor; its caller checked the target against the live view.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        tenant: crate::id::TenantId,
+        namespace: Option<crate::id::NamespaceId>,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant,
+            namespace,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The tenant whose administrative scope holds the document.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The namespace whose document it is, or `None` for the tenant's own.
+    pub fn namespace(&self) -> Option<crate::id::NamespaceId> {
+        self.namespace
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for LimitsAdminGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LimitsAdminGrant")
+            .field("tenant", &self.tenant)
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (S1.18 cluster session verifier, step 3; SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4) A
 /// storage instance's authority to read, for ONE `internal.auz.session_resolve` dispatch from the agent, exactly the
 /// administrative rows one cluster session check needs: the CredentialHashIndex `0x29` row of an access-token hash,
