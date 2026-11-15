@@ -11,6 +11,12 @@
 //! Then it writes into `out-dir` what a storage client needs (`root.der`, `client.der`, `client.key` 0600, a scratch
 //! PKCS#8 test key that only this bed's root certifies, `admission.cose`, and `bed.txt`: one `name=hex` line per ID),
 //! prints `READY` on stdout and serves until its stdin closes, when it stops serve and removes its scratch directory.
+//!
+//! (S4.3 PR-B) While it serves, each stdin line is one offline change to the authority's key state, applied with serve
+//! stopped (SIGTERM, then the state store opened with the officer share as serve opens it) and serve restarted on the
+//! same socket: `rotate` adds the genesis key's next version (`Active`; the previous one becomes `DecryptOnly`, SEAM-22
+//! INV-KMS-20), a fresh KEK wrapped under the namespace's NRK; `retire <n>` moves version `n` from `DecryptOnly` to
+//! `Retired`. The bed answers `OK` once serve is back at `READY=1`, or `ERR <reason>` with serve still restarted.
 //! Never packaged (SEAM-01 INV-WS-50): an example, built only on request.
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +30,7 @@
 mod test_fixtures;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
@@ -87,6 +93,23 @@ struct Serve(Child);
 
 impl Drop for Serve {
     fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Serve {
+    /// Stops serve with SIGTERM (it removes its socket and closes the state store) and reaps it; killed past 10 s.
+    fn stop(&mut self) {
+        let pid = rustix::process::Pid::from_child(&self.0);
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -170,69 +193,73 @@ fn main() {
     let mut d = adm.decision(fixture.node, ServiceRole::Storage, client_spki_sha256);
     d.common.audience = vec!["peers".to_owned(), "kms".to_owned()];
     let admission = adm.sign(&d);
-    // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument
-    let child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
-        .arg(&serve_bin)
-        .arg(&share)
-        .arg("serve")
-        .arg("--state-dir")
-        .arg(&state_dir)
-        .arg("--ausk-public")
-        .arg(&ausk_public)
-        .args(["--share-fd", "3"])
-        .args(["--separation", "dpu"])
-        .arg("--cert-chain")
-        .arg(&cert_chain)
-        .arg("--key-file")
-        .arg(&key_file)
-        .arg("--client-ca")
-        .arg(&client_ca)
-        .args(["--client-uid", &own.uid().to_string()])
-        .args(["--client-group", &group_name(own.gid())])
-        .arg("--socket")
-        .arg(&socket)
-        .arg("--admission-signers")
-        .arg(&signers_file)
-        .arg("--admission-trust-domain")
-        .arg(root.trust_domain())
-        .arg("--admission-cluster-id")
-        .arg(hex(&cluster))
-        .env("NOTIFY_SOCKET", &notify_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut serve = Serve(child);
-    let started = Instant::now();
-    let mut buf = [0u8; 256];
-    loop {
-        match notify.recv(&mut buf) {
-            Ok(n) if buf[..n].split(|b| *b == b'\n').any(|l| l == b"READY=1") => break,
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => panic!("harness: NOTIFY_SOCKET: {e}"),
-        }
-        if let Some(status) = serve.0.try_wait().unwrap() {
-            panic!("nv-stx-kms serve exited before READY=1: {status}");
+    let start_serve = || {
+        // SEAM-22 INV-KMS-13: the share reaches serve only on an inherited descriptor, never as an argument
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"share=$1; shift; exec "$0" "$@" 3<"$share""#)
+            .arg(&serve_bin)
+            .arg(&share)
+            .arg("serve")
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--ausk-public")
+            .arg(&ausk_public)
+            .args(["--share-fd", "3"])
+            .args(["--separation", "dpu"])
+            .arg("--cert-chain")
+            .arg(&cert_chain)
+            .arg("--key-file")
+            .arg(&key_file)
+            .arg("--client-ca")
+            .arg(&client_ca)
+            .args(["--client-uid", &own.uid().to_string()])
+            .args(["--client-group", &group_name(own.gid())])
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--admission-signers")
+            .arg(&signers_file)
+            .arg("--admission-trust-domain")
+            .arg(root.trust_domain())
+            .arg("--admission-cluster-id")
+            .arg(hex(&cluster))
+            .env("NOTIFY_SOCKET", &notify_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut serve = Serve(child);
+        let started = Instant::now();
+        let mut buf = [0u8; 256];
+        loop {
+            match notify.recv(&mut buf) {
+                Ok(n) if buf[..n].split(|b| *b == b'\n').any(|l| l == b"READY=1") => break,
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("harness: NOTIFY_SOCKET: {e}"),
+            }
+            if let Some(status) = serve.0.try_wait().unwrap() {
+                panic!("nv-stx-kms serve exited before READY=1: {status}");
+            }
+            assert!(
+                started.elapsed() < READY_WITHIN,
+                "harness: no READY=1 from serve within {READY_WITHIN:?}"
+            );
         }
         assert!(
-            started.elapsed() < READY_WITHIN,
-            "harness: no READY=1 from serve within {READY_WITHIN:?}"
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket(),
+            "kms.local is bound before READY=1"
         );
-    }
-    assert!(
-        fs::symlink_metadata(&socket)
-            .unwrap()
-            .file_type()
-            .is_socket(),
-        "kms.local is bound before READY=1"
-    );
+        serve
+    };
+    let mut serve = start_serve();
     let put =
         |name: &str, bytes: &[u8], mode: u32| write_file(&Path::new(&out).join(name), bytes, mode);
     put("root.der", root.certificate().as_ref(), 0o644);
@@ -259,9 +286,121 @@ fn main() {
     let mut stdout = io::stdout();
     stdout.write_all(b"READY\n").unwrap();
     stdout.flush().unwrap();
-    // serve until the test closes our stdin (or exits); then `serve` and `scratch` drop: serve stopped, state removed
-    let mut sink = Vec::new();
-    let _ = io::stdin().read_to_end(&mut sink);
+    // serve until the test closes our stdin (or exits), applying each command line between a stop and a restart; then
+    // `serve` and `scratch` drop: serve stopped, state removed
+    let mut versions = 1u64;
+    for line in io::stdin().lines() {
+        let Ok(line) = line else { break };
+        serve.stop();
+        drop(serve);
+        let answer = apply(&state_dir, &fixture, line.trim(), &mut versions);
+        serve = start_serve();
+        let reply = match answer {
+            Ok(()) => "OK\n".to_owned(),
+            Err(e) => format!("ERR {e}\n"),
+        };
+        stdout.write_all(reply.as_bytes()).unwrap();
+        stdout.flush().unwrap();
+    }
     drop(serve);
     drop(scratch);
+}
+
+/// (S4.3 PR-B) Applies one stdin command (module docs) to the stopped authority's state under `state_dir`; `versions`
+/// is the genesis key's newest version, advanced by `rotate`.
+fn apply(
+    state_dir: &Path,
+    f: &test_fixtures::Fixture,
+    cmd: &str,
+    versions: &mut u64,
+) -> Result<(), String> {
+    use nv_stx_kms_core::hierarchy::{KEY_LEN, kwp_ctx_v1_wrap};
+    use nv_stx_kms_core::policy::{AuditIndex, KeyVersionState};
+    use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
+    use nv_stx_kms_core::seal::unseal::open_store;
+    use nv_stx_kms_core::state::records::{KeyMaterialRef, WRAP_ALG_KMS_KWP_CTX_V1};
+    use nv_stx_kms_core::state::{EntryContext, OpenOptions, VersionCreate};
+    use nv_stx_kms_proto::keyref::{KeyRef, KeyVersion};
+    use nv_stx_kms_proto::lease_types::AuthorityStamp;
+    use nv_stx_kms_proto::registry::SigAlg;
+    use nv_stx_types::id::{KeyAuthorityId, KmsMemberId};
+    let m = UnsealManifest::from_cbe_bytes(
+        &fs::read(state_dir.join("unseal/manifest.v1")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .ok_or("no AuSK signature")?
+        .signer_key_id;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: &f.ausk_public,
+    }];
+    let authority = KeyAuthorityId::from_bytes(m.authority_id.0).map_err(|e| format!("{e:?}"))?;
+    let opts = OpenOptions::new(
+        authority,
+        ReleaseFloor {
+            artifact_name: "nv-stx-kms".to_owned(),
+            security_version: 1,
+        },
+    );
+    let opened = open_store(
+        &state_dir.join("state"),
+        &opts,
+        &pinned,
+        &m,
+        &f.all_shares(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let next = opened.applied.commit_index() + 1;
+    let e = EntryContext {
+        stamp: AuthorityStamp::new(1, next, KmsMemberId::from_bytes(f.member).unwrap()),
+        audit: AuditIndex(next),
+        now: test_fixtures::test_now(),
+    };
+    let mut words = cmd.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("rotate"), None) => {
+            let n = *versions + 1;
+            let kek = KeyRef::new(authority, f.domain, f.key_id, KeyVersion::new(n).unwrap());
+            let mut material = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+            aws_lc_rs::rand::SecureRandom::fill(&SystemRandom::new(), material.as_mut_slice())
+                .unwrap();
+            let create = opened
+                .roots
+                .with_nrk(&f.scope, |nrk_ref, nrk| VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: kwp_ctx_v1_wrap(
+                            nrk,
+                            &test_fixtures::kek_ctx(&kek, nrk_ref),
+                            material.as_slice(),
+                        )
+                        .unwrap(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: Some(*nrk_ref),
+                    export_permitted: true,
+                })
+                .ok_or("the namespace has no roots here")?;
+            opened
+                .store
+                .add_version(&e, &f.scope, &f.key_id, &create)
+                .map_err(|e| format!("{e:?}"))?;
+            *versions = n;
+            Ok(())
+        }
+        (Some("retire"), Some(v)) => {
+            let v = KeyVersion::new(v.parse().map_err(|_| "a version number")?)
+                .map_err(|e| format!("{e:?}"))?;
+            opened
+                .store
+                .transition_version(&e, &f.scope, &f.key_id, v, KeyVersionState::Retired, None)
+                .map_err(|e| format!("{e:?}"))?;
+            Ok(())
+        }
+        _ => Err(format!("unknown command {cmd:?}")),
+    }
 }

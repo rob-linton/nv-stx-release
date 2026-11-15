@@ -525,6 +525,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
             manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -646,6 +647,45 @@ impl ReadSnapshot for Snap {
                     })
                 })
                 .transpose()
+        });
+        std::future::ready(out)
+    }
+    /// (S4.3 PR-B) The §3.7b range read over the copied rows: the range builder's bounds, then each row's decode and
+    /// R9 check, as CP-019's `ScopedSnapshot::scan`.
+    fn scan<R: SnapshotRecord>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<nv_stx_metadata::authority::ScanRows<R>, MdError>> + Send
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        let out = nv_stx_metadata::authority::snapshot_range::<R>(
+            &self.scope,
+            r,
+            limit,
+            std::time::Instant::now(),
+        )
+        .and_then(|range| {
+            self.rows
+                .range(range.start..range.end)
+                .take(limit as usize)
+                .map(|(k, (revision, body))| {
+                    let record = R::decode_body(body, R::SCHEMA_VERSION)?;
+                    assert!(
+                        record.owns_key(k).unwrap(),
+                        "harness: R9 holds for a stored row"
+                    );
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect()
         });
         std::future::ready(out)
     }

@@ -2102,6 +2102,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 commit_id: self.commit_id,
                 manifest_id: self.manifest_id,
                 receipts: ready.receipts(),
+                key_refs: ready.key_refs(),
                 // B4: a part is never inline (it begins with `PutSession::begin`)
                 inline: None,
                 etag: prepared.etag.clone(),
@@ -2230,6 +2231,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             commit_id: self.commit_id,
             manifest_id: self.manifest_id,
             receipts: ready.receipts(),
+            key_refs: ready.key_refs(),
             inline: ready.inline(),
             etag: prepared.etag.clone(),
             committed_at_ns,

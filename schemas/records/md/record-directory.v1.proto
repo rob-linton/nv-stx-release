@@ -89,3 +89,15 @@ message RecordPin {
   int64 created_ns = 2;               // writer clock, ns since the Unix epoch; >= 0; informational, never ordering
   optional int64 expires_ns = 3;      // absent = held until released; when present, > created_ns
 }
+
+// S4.3 PR-B (SEAM-03 §3.6.3 L817; SEAM-04 OD-PF-18 (b)): the SupersedingEnvelope `0x26` body v1 (`schema_id` 0x033A,
+// `schema_version` 1), key `0x26 ‖ record_id ‖ key_id:id128 ‖ inv_u64(key_version)`: a same-profile rewrap's new
+// envelope of one record; the record and its segment are never rewritten. R9: the key's key_id and key_version are the
+// ones key_ref names.
+message SupersedingEnvelope {
+  bytes key_context = 1;        // the record's KEY_CONTEXT TLV value, 40 bytes
+  bytes wrapped_dek_value = 2;  // the new WRAPPED_DEK TLV value, 1..=512 bytes
+  bytes key_ref = 3;            // SEAM-15 KeyRef v1, 96 bytes; its key_id and version are the key's
+  uint64 commit_ts = 4;         // created_stamp.commit_ts: the writing transaction's start ts; never 0
+  uint64 at_ms = 5;             // created_stamp.at_ms: writer clock, Unix ms; informational, never ordering
+}

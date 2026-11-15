@@ -54,6 +54,8 @@ pub mod reclaim;
 pub mod reconcile;
 pub mod removed_event;
 pub mod retention;
+// S4.3 PR-B: a same-profile rewrap's SupersedingEnvelope rows (the key half stays with the caller)
+pub mod rewrap;
 // WP-M0-20 4c slice 2b: the record sealer and opener an encrypted bucket's PUT and GET take (implemented outside the core)
 pub mod seal;
 pub mod stage;

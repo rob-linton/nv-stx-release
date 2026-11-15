@@ -346,6 +346,7 @@ async fn publish_ready(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
@@ -1066,6 +1067,7 @@ async fn put_into(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
@@ -2142,6 +2144,7 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for EcPlainXorOpener {
         &self,
         _ctx: &nv_stx_types::context::RequestContext,
         _header: &nv_stx_format::record::RecordHeaderV1,
+        _superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
@@ -2277,6 +2280,7 @@ async fn put_copied_into(
             commit_id: commit,
             manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
             receipts: ready.receipts(),
+            key_refs: &[],
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: i64::from(tag),
