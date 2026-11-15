@@ -128,6 +128,11 @@ message PolicyStateAnswer {
   repeated FolderAnswer folders = 9;
   // S4.7: read only when at least one folder is present; absent: no mapping (or no present folder). Groups are not held.
   CallerSidMapping caller_mapping = 10;
+  // S4.7 slice 3: the verified caller's own Active NamespaceRoleBinding 0x43 rows in the endpoint's namespace
+  // (principal subjects; groups not held), each the stored role-binding.v1 body (schema 0x0E01) verbatim, read in this
+  // snapshot and fenced by NsPolicy / BucketPolicy(b). At most 32; more, a revoked or a malformed body is refused. A
+  // namespace whose 0x43 family is over the read bound (256) answers none: refused, never truncated.
+  repeated bytes role_bindings = 11;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

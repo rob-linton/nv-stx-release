@@ -12,6 +12,7 @@
 pub mod billing;
 pub mod plugin_binding;
 pub mod provider;
+pub mod role_bindings;
 pub mod security_profile;
 pub mod tenant_installation;
 

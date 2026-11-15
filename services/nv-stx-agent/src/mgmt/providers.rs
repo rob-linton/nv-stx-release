@@ -1950,17 +1950,51 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             .and_then(Option::as_ref)
             .map(|s| Arc::clone(&s.control))
             .ok_or(RouteFailure::NotSent)?;
-        let mut held = control
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // the admitted release of the session held now (its supervisor set it before storing the session)
-        let digest = self
-            .running_release(CP023.instance)
-            .ok_or(RouteFailure::NotSent)?;
-        let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
-        super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
+        route_on(
+            &control,
+            CP023_SESSION_WAIT,
+            || self.running_release(CP023.instance),
+            request,
+            relay,
+        )
     }
+}
+
+/// The bound on a routed request's wait for CP-023's session, on the monotonic clock. The route runs inside the
+/// listener's 10 s request deadline (`listener::HEAD_TIMEOUT`, which covers the whole request and its handler) after the
+/// cluster session check, whose SCC exchange is bounded by 4 s per packet (`cluster_session`'s `SCC_TIMEOUT`); 4 s here
+/// keeps the two waits inside that deadline. The idle watcher holds the session only for a peek once a second
+/// ([`ROUTE_WATCH`]), so a wait past 4 s means another routed dispatch holds it (up to `ROUTE_DEADLINE`, 30 s): the
+/// request is answered 503 rather than queued behind it, and the blocking threads stay bounded.
+const CP023_SESSION_WAIT: Duration = Duration::from_secs(4);
+
+/// One routed request on `control`'s session, after a wait for it of at most `wait` ([`CP023_SESSION_WAIT`] in
+/// production): past it, [`RouteFailure::NotSent`] (503 `EXT_PROVIDER_UNAVAILABLE`), with nothing sent and neither
+/// `digest` nor `relay` called. `digest` gives the admitted release of the session held (its supervisor set it before
+/// storing the session).
+fn route_on(
+    control: &Control,
+    wait: Duration,
+    digest: impl FnOnce() -> Option<[u8; 32]>,
+    request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+    relay: &mut dyn FnMut(
+        &[u8; 32],
+        nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+    ) -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure> {
+    use super::cluster_dispatch::RouteFailure;
+    // bounded on the monotonic clock: never an unbounded wait behind another routed dispatch
+    let Some(mut held) = super::cluster_session::lock_within(&control.session, wait) else {
+        tracing::warn!(
+            provider = CP023.instance,
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "cluster dispatch: CP-023's session stayed busy past the wait; answered 503 with nothing sent"
+        );
+        return Err(RouteFailure::NotSent);
+    };
+    let digest = digest().ok_or(RouteFailure::NotSent)?;
+    let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
+    super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
 }
 
 fn liveness(mut watch: UnixStream) -> String {

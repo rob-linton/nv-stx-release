@@ -85,6 +85,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             tenant_installation::OP_INSTALLATION_CREATE,
         ),
+        // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_REVOKE,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -512,10 +523,31 @@ fn grant_for<L: nv_stx_kernel::authority::LiveAuthority>(
     live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
     local: &nv_stx_kernel::authority::LocalService,
 ) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
+    grant_for_op(
+        nv_stx_types::context::NamespaceAdminOp::SecurityProfileUpdate,
+        scope,
+        deadline_unix_ms,
+        clock,
+        live,
+        local,
+    )
+}
+
+/// [`grant_for`] for the dispatch's allowlisted operation `op` (S4.7 slice 5): the grant carries it, and only that
+/// operation's metadata scope can be built from it.
+fn grant_for_op<L: nv_stx_kernel::authority::LiveAuthority>(
+    op: nv_stx_types::context::NamespaceAdminOp,
+    scope: nv_stx_types::NamespaceScope,
+    deadline_unix_ms: u64,
+    clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
     let deadline = deadline_of(deadline_unix_ms, clock)?;
     let live = live(scope)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
-    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline) {
+    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline, op)
+    {
         Ok(g) => Ok(g),
         Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
         Err(e) => {
@@ -1112,11 +1144,14 @@ impl ProductHandler {
             if_match,
             body,
         } = input;
-        let md_scope = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
+        // the grant was minted for this operation (`grant_for`), so this never refuses
+        let Ok(md_scope) = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
             grant,
             commit,
             caller.principal,
-        );
+        ) else {
+            return refuse(err::ERR_INTERNAL);
+        };
         let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
             actor: caller.principal,
             key_fingerprint: caller.fingerprint,
@@ -1216,16 +1251,23 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
-        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-        let admission = self.own.admitted_now().ok();
-        Ok(crate::scc_session::AdmissionLive {
-            local: self.local,
-            admission,
-        })
+        Ok(session_live(&self.own, self.local))
     }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+}
+
+/// `ProductHandler::live`'s answer over storage's shared own admission `own` (the one the feed watch alerts on).
+/// q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+/// SEAM-13 INV-ID-09: expired, revoked or invalid is `admission: None`, and the kernel refuses the grant.
+pub(crate) fn session_live(
+    own: &crate::acceptor::OwnAdmission,
+    local: nv_stx_kernel::authority::LocalService,
+) -> crate::scc_session::AdmissionLive {
+    crate::scc_session::AdmissionLive {
+        local,
+        admission: own.admitted_now().ok(),
     }
 }
 
@@ -1244,6 +1286,8 @@ impl MetadataHandler for ProductHandler {
             OP_PROFILE_UPDATE => self.update(&id, request),
             plugin_binding::OP_BINDING_CREATE => self.create_binding(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
+            role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
+            role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1340,6 +1384,8 @@ fn spawn(handler: ProductHandler) {
 pub(crate) mod descriptor;
 mod plugin_binding;
 mod tenant_installation;
+// S4.7 slice 5: the role-binding create and revoke
+mod role_binding;
 
 #[cfg(test)]
 mod tests;

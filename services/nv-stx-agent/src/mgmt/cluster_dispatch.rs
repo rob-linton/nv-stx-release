@@ -311,24 +311,24 @@ pub(crate) fn outer_request(
     {
         return Err(Refused::Status(err::ERR_LIMIT_EXCEEDED, 413));
     }
-    let (if_match_text, if_match) = if row.revision == RevisionRule::Create {
-        // (S2.7 task 3; SEAM-17 owners, 14 November 2026) a create has no revision yet: an If-Match sent names a
-        // revision no resource has, so it fails as a stale one would (412), never ignored; the required
-        // Idempotency-Key below makes the retry safe instead
-        match input.if_match {
-            Ok(None) => (None, None),
-            Ok(Some(_)) | Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind; (S4.7 slice 5) a row
+    // with no revision rule carries none, whatever the request sent; (S2.7 task 3; SEAM-17 owners, 14 November 2026) a
+    // create has no revision yet: an If-Match sent names a revision no resource has, so it fails as a stale one would
+    // (412), never ignored; the required Idempotency-Key below makes the retry safe instead
+    let if_match_text = match (row.revision, input.if_match) {
+        (RevisionRule::Create, Ok(None)) => None,
+        (RevisionRule::Create, Ok(Some(_)) | Err(())) | (_, Err(())) => {
+            return Err(Refused::Code(err::ERR_REVISION_CONFLICT));
         }
-    } else {
-        // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
-        let text = match input.if_match {
-            Ok(Some(t)) => t,
-            Ok(None) => return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED)),
-            Err(()) => return Err(Refused::Code(err::ERR_REVISION_CONFLICT)),
-        };
-        let rev = revision_of(text).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT))?;
-        (Some(text), Some(rev))
+        (RevisionRule::IfMatchRequired, Ok(Some(t))) => Some(t),
+        (RevisionRule::IfMatchRequired, Ok(None)) => {
+            return Err(Refused::Code(err::ERR_PRECONDITION_REQUIRED));
+        }
+        (RevisionRule::None, Ok(_)) => None,
     };
+    let if_match = if_match_text
+        .map(|t| revision_of(t).ok_or(Refused::Code(err::ERR_REVISION_CONFLICT)))
+        .transpose()?;
     // SEAM-20 INV-ERR-24: the key is required on this route and judged before anything runs (§3.16)
     let key = match input.idempotency_key {
         Ok(Some(k)) => k,

@@ -68,6 +68,8 @@ const BODIES: &[(&str, u16)] = bodies![
     policy_state::BucketRecord,
     policy_state::PolicyDocument,
     policy_state::S3CredentialById,
+    role_binding::NamespaceRoleBinding,
+    role_binding::RoleBinding,
     principal_mirror::PrincipalMirror,
     publication::ObjectHead,
     publication::ObjectVersion,

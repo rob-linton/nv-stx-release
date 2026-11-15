@@ -208,9 +208,15 @@ impl UnitSource {
 
     /// Whether the account of the [`SUPERVISED_UNITS`] unit of `role` is installed in the passwd file.
     pub(crate) fn role_installed(&self, role: ServiceRole) -> bool {
+        self.installed_in(&SUPERVISED_UNITS, role)
+    }
+
+    /// Whether the account of the `table` unit of `role` is installed in the passwd file (the storage launch reads
+    /// [`ADMISSION_UNITS`]' storage row: the helper's `role_eligible` account); a test's fixed map ignores `table`.
+    pub(crate) fn installed_in(&self, table: &[SupervisedUnit], role: ServiceRole) -> bool {
         match self {
             UnitSource::Passwd(path) => Self::entries(path).is_some_and(|entries| {
-                SUPERVISED_UNITS
+                table
                     .iter()
                     .filter(|u| u.role == role)
                     .any(|u| entries.iter().any(|e| e.name == u.account))

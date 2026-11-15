@@ -2629,7 +2629,8 @@ pub(crate) fn connect_and_run(
                 }
             }
         };
-        // boxed: the scenario future holds every scope it builds (clippy large_futures)
+        // boxed: the scenario future holds every scope it builds and outgrew clippy's large_futures bound when
+        // MetadataScope gained a field (S4.7 slice 5)
         tokio::time::timeout(limit, Box::pin(all))
             .await
             .unwrap_or_else(|_| {
@@ -5677,6 +5678,7 @@ async fn s12_bed_seed_bucket_policy_state(
                     .map_err(|err| format!("guard set {err:?}"))?;
                 Ok(PolicySnapshot {
                     guards,
+                    role_grants: None,
                     scope: e,
                     bucket: Some(bucket),
                     policy_generation: ans.namespace_authority.policy_generation,

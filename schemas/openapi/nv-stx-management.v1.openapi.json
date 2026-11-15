@@ -2108,6 +2108,36 @@
         "required": ["reason"],
         "type": "object"
       },
+      "RoleBindingCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-bindings (S4.7 slice 5, API-B14; SEAM-03 NamespaceRoleBinding 0x43): the principal of the tenant to grant and the built-in namespace role (SEAM-14 §3.9). The binding has namespace scope, no expiry, no conditions and is not delegable",
+        "properties": {
+          "principal_id": { "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "role": { "enum": ["namespace.admin", "namespace.key-admin"], "type": "string" }
+        },
+        "required": ["principal_id", "role"],
+        "type": "object"
+      },
+      "RoleBindingRevoke": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-binding-revocations (S4.7 slice 5, API-B14): the binding of this namespace to revoke. It is kept, Revoked, never deleted",
+        "properties": {
+          "role_binding_id": { "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        "required": ["role_binding_id"],
+        "type": "object"
+      },
+      "RoleBindingView": {
+        "additionalProperties": false,
+        "description": "A namespace role binding as recorded (S4.7 slice 5, API-B14): its ID, its state and its revision (the binding's generation), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "properties": {
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "role_binding_id": { "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "state": { "enum": ["active", "revoked"], "type": "string" }
+        },
+        "required": ["role_binding_id", "state", "revision"],
+        "type": "object"
+      },
       "SearchPage": {
         "description": "One page of POST /v1/search in key order ((size, key) order for a size search): nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "properties": {
@@ -3272,6 +3302,122 @@
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/role-binding-revocations": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.role_bindings.revoke",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingRevoke" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingView" } }
+            },
+            "description": "The binding as recorded: its ID, state revoked and its revision"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Revoke a role binding of this namespace, named in the body (S4.7 slice 5; SEAM-03 NamespaceRoleBinding 0x43). Cluster authority only; the tenant's root alone may call it (403 otherwise); a binding the namespace does not hold is 404. The binding is kept, Revoked, never deleted; revoking a revoked binding changes nothing. Every revoke advances the namespace policy generation. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:namespaces.role_bindings.revoke",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/role-bindings": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.role_bindings.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RoleBindingView" } }
+            },
+            "description": "The binding as recorded: its ID, state active and revision 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Grant a principal of the tenant a built-in namespace role on this namespace (S4.7 slice 5; SEAM-14 §3.9 roles namespace.admin and namespace.key-admin; SEAM-03 NamespaceRoleBinding 0x43; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023). Cluster authority only. The tenant's root alone may call it (403 otherwise); the principal must be Active and homed in the tenant (404 otherwise); a namespace holds at most 255 bindings in its lifetime, revoked ones included (409 MD_BOUND_EXCEEDED). Every grant advances the namespace policy generation. Idempotency-Key is required",
+        "x-nv-stx-action": "mgmt:namespaces.role_bindings.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B14",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/security-profile": {
       "parameters": [

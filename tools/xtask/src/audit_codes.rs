@@ -94,9 +94,11 @@ pub const CODES: &[(u32, &str)] = &[
     (92, "dev.sessions.faults.remove"),
     (93, "namespaces.security_profile.update"),
     (94, "dev.faults.disarm_all_at_start"),
-    // S2.7 task 3 slice 1 (nv-stx3's SEAM-18 allocation of 14 November 2026: the next free codes on main)
-    (95, "namespaces.buckets.plugin_bindings.create"),
-    (96, "tenants.plugin_installations.create"),
+    (95, "namespaces.role_bindings.create"),
+    (96, "namespaces.role_bindings.revoke"),
+    // S2.7 task 3 slice 1 (the next free codes after #2382's 95 and 96, renumbered at the merge from 95 and 96)
+    (97, "namespaces.buckets.plugin_bindings.create"),
+    (98, "tenants.plugin_installations.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

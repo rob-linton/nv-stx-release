@@ -547,3 +547,46 @@ fn s27_create_routes_conceal_other_tenants_and_system_principals() {
         Refused::Code(err::ERR_REVISION_CONFLICT)
     );
 }
+
+/// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
+/// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
+/// refuses a missing one (428), and several tags are refused on either row (412).
+#[test]
+fn s47_5_a_row_without_a_revision_rule_dispatches_without_if_match() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/role-bindings";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.operation.0, "namespaces.role_bindings.create");
+    let body = br#"{"principal_id":"pr_01h00000000000000000000036","role":"namespace.admin"}"#;
+    let at = |if_match| RouteInput {
+        row,
+        path,
+        params: &p,
+        if_match,
+        idempotency_key: Ok(Some(KEY)),
+        body,
+    };
+    for sent in [None, Some("\"r9\"")] {
+        let o = outer_request(&session(), &at(Ok(sent)), &rid()).unwrap();
+        assert_eq!(o.if_match, None, "{sent:?}");
+        assert_eq!(o.operation, "namespaces.role_bindings.create");
+        assert_eq!(o.target_chain.len(), 2);
+    }
+    // the binding digest does not depend on a tag the row ignores
+    let a = outer_request(&session(), &at(Ok(None)), &rid()).unwrap();
+    let b = outer_request(&session(), &at(Ok(Some("\"r9\""))), &rid()).unwrap();
+    assert_eq!(a.idempotency, b.idempotency);
+    assert_eq!(
+        outer_request(&session(), &at(Err(())), &rid()).unwrap_err(),
+        Refused::Code(err::ERR_REVISION_CONFLICT)
+    );
+    let pp = params();
+    assert_eq!(
+        outer_request(
+            &session(),
+            &input(&pp, Ok(None), Ok(Some(KEY)), BODY),
+            &rid()
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+}

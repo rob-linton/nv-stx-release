@@ -98,7 +98,7 @@ struct DefaultBody {
 }
 
 /// The `[tenant, namespace]` a chain names, or `None` for any other chain.
-fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
+pub(crate) fn target_of(chain: &[ScopeRef]) -> Option<ProfileTarget> {
     let [t, n] = chain else { return None };
     if t.kind != ScopeKind::Tenant as i32 || n.kind != ScopeKind::Namespace as i32 {
         return None;
