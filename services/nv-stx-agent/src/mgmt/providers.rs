@@ -59,6 +59,7 @@ use nv_stx_extension_api::provider_channel::host::{
     ChannelError, FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
 };
 use nv_stx_telemetry::export::channel::{self as export_channel, BodyError};
+use nv_stx_telemetry::export::r2;
 
 use super::metrics_read::SystemMetricSource;
 use super::observability_store::{ExportReport, ExportStatus, ObservabilityHost};
@@ -334,6 +335,8 @@ pub(crate) struct ExportContext {
     pub(crate) producer_instance: u64,
     /// `service.instance.id`: the node ID's text form.
     pub(crate) service_instance_id: String,
+    /// S4.22 S4: R2 audit delivery (`audit_batches`, `audit_ack`); `None` leaves both methods undeclared.
+    pub(crate) audit: Option<Arc<super::audit_export::AuditExportHost>>,
 }
 
 impl std::fmt::Debug for ExportContext {
@@ -2025,7 +2028,12 @@ fn serve_export(ctx: &ExportContext, control: &Control) -> String {
     let Some(Some(family)) = family else {
         return "the session did not negotiate nv-stx.telemetry-export.v1".to_owned();
     };
-    let methods = [(family, export_channel::METHOD_METRICS_SNAPSHOT)];
+    // S4.22 S4: the R2 methods are declared only when the host serves audit delivery
+    let mut methods = vec![(family, export_channel::METHOD_METRICS_SNAPSHOT)];
+    if ctx.audit.is_some() {
+        methods.push((family, r2::METHOD_AUDIT_BATCHES));
+        methods.push((family, r2::METHOD_AUDIT_ACK));
+    }
     let mut carried = 0u64;
     while !control.stopped() {
         let mut held = lock();
@@ -2063,7 +2071,16 @@ fn serve_export(ctx: &ExportContext, control: &Control) -> String {
         match session.next_request(EXPORT_WAIT, EXPORT_FRAME, &methods) {
             Ok(Incoming::Idle) => {}
             Ok(Incoming::Request(req)) => {
-                let answer = snapshot_answer(ctx, &req.body);
+                let answer = match (req.method, ctx.audit.as_deref()) {
+                    // SEAM-18 INV-TEL-06: R2 delivery only through the audit host, never the metrics answer
+                    (r2::METHOD_AUDIT_BATCHES, Some(a)) => {
+                        super::audit_export::batches_answer(a, &req.body)
+                    }
+                    (r2::METHOD_AUDIT_ACK, Some(a)) => {
+                        super::audit_export::ack_answer(a, &req.body)
+                    }
+                    _ => snapshot_answer(ctx, &req.body),
+                };
                 if let Err(e) = session.respond(req, answer) {
                     return format!("RESPONSE failed: {e:?}");
                 }
