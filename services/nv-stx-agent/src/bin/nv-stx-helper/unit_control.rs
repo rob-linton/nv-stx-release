@@ -95,6 +95,7 @@ use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
 use nv_stx_config::provider_run::{self, Fold};
 use nv_stx_config::role_activation::{self, ActivationState, RoleFold};
+use nv_stx_config::upgrade_record::{self, CoreUpgradeRecord};
 use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
@@ -393,6 +394,26 @@ impl HostJournal {
         Ok(epoch)
     }
 
+    /// The `0x8041 CoreUpgrade` record committed at `seq`, if that frame is one: the record a core-update request's
+    /// `journal_seq` names (SEAM-19 §3.18 "U re-verifies digest + epoch"). A frame at `seq` of another type is `None`;
+    /// a `0x8041` frame that does not decode is refused, never skipped.
+    pub(crate) fn core_upgrade_at(&self, seq: u64) -> Result<Option<CoreUpgradeRecord>, Refusal> {
+        let Some(f) = self.frames.iter().find(|f| f.seq == seq) else {
+            return Ok(None);
+        };
+        if f.record_type != upgrade_record::RECORD_TYPE {
+            return Ok(None);
+        }
+        upgrade_record::decode(&f.payload, f.payload_version)
+            .map(Some)
+            .map_err(|e| {
+                Refusal::refused(format!(
+                    "{}: the 0x8041 record at seq {seq}: {e} (newer than this reader supports, or damage)",
+                    self.dir_shown
+                ))
+            })
+    }
+
     /// The `0x8032` installation records; the first one that does not decode refuses them all (A1).
     pub(crate) fn installations(&self) -> Result<Fold, Refusal> {
         provider_run::fold(self.frames.iter().map(|f| {
@@ -457,10 +478,18 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
 ///   compaction has a product caller;
 /// - more than [`MAX_JOURNAL_BYTES`] of segments or [`MAX_JOURNAL_ENTRIES`] directory entries is refused.
 pub(crate) fn read_host_journal(h: &Host) -> Result<HostJournal, Refusal> {
+    read_host_journal_beneath(&h.root, &h.root_path)
+}
+
+/// [`read_host_journal`] beneath `root` (shown as `root_path`), for a caller with no [`Host`] (the core updater).
+pub(crate) fn read_host_journal_beneath(
+    root: &OwnedFd,
+    root_path: &std::path::Path,
+) -> Result<HostJournal, Refusal> {
     let rel = format!("{}/{JOURNAL_SUBDIR}", AGENT_HOME.trim_start_matches('/'));
-    let dir_shown = h.root_path.join(&rel).display().to_string();
+    let dir_shown = root_path.join(&rel).display().to_string();
     let shown = |name: &str| format!("{dir_shown}/{name}");
-    let dir = match fsview::open_dir(&h.root, &rel) {
+    let dir = match fsview::open_dir(root, &rel) {
         Ok(d) => d,
         Err(Errno::NOENT) => {
             return Err(Refusal::refused(format!(
