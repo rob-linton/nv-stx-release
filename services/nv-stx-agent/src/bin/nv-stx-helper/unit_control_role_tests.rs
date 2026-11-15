@@ -967,6 +967,7 @@ fn b0_role_start_binding_through_the_production_journal_reader() {
         development_epoch: DevelopmentEpoch::new(EPOCH).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     })
     .unwrap();
     let segment = [

@@ -37,6 +37,7 @@ pub mod seam_migrate;
 pub mod seam_stamp;
 pub mod seams;
 pub mod secrets;
+pub mod service_nvx;
 pub mod unsafe_check;
 pub mod util;
 pub mod vendor_pins;
@@ -96,6 +97,11 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
+  package-service --nvx --role kms --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+       --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
+                                    the unsigned role-service .nvx (kms-service: binary, shipped unit, build
+                                    record, SBOM) of one dist output and its signing-request.json for
+                                    tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
@@ -161,7 +167,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// The `--nvx` flags of `package-core` and `package-provider` (values SEAM-19 gives no default for).
+/// The `--nvx` flags of `package-core`, `package-provider` and `package-service` (values SEAM-19 gives no default for).
 fn nvx_opts(args: &[String], cmd: &str) -> Result<core_nvx::NvxOpts> {
     let need =
         |n: &str| flag(args, n).ok_or_else(|| anyhow::anyhow!("{cmd} --nvx needs {n}\n{USAGE}"));
@@ -307,6 +313,27 @@ pub fn run(args: &[String]) -> Result<bool> {
                     out,
                     deployment_profile: flag(args, "--deployment-profile"),
                     nvx: nvx_opts(args, "package-provider")?,
+                },
+            )
+        }
+        Some("package-service") => {
+            if !has("--nvx") {
+                bail!("package-service writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(role), Some(dist), Some(out)) =
+                (flag(args, "--role"), dir("--dist"), dir("--out"))
+            else {
+                bail!("package-service needs --role, --dist and --out\n{USAGE}")
+            };
+            service_nvx::run(
+                &root,
+                &service_nvx::Opts {
+                    role,
+                    dist,
+                    out,
+                    deployment_profile: flag(args, "--deployment-profile"),
+                    nvx: nvx_opts(args, "package-service")?,
                 },
             )
         }
