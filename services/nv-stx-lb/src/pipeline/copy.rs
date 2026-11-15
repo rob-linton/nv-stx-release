@@ -443,7 +443,7 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<(Side, LbReadPlan), Failed> {
         match self.copy_source_plan(c, &src).await {
             Err(e)
-                if src.decided.evaluated_generation.is_some()
+                if src.decided.evaluated_selection.is_some()
                     && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED =>
             {
                 // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation

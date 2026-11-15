@@ -630,7 +630,7 @@ impl MetaClient {
                 "an owner answer treated as unknown: the ResolveRead pin is not negotiated"
             );
             answer.caller_is_owner = None;
-            answer.evaluated_generation = None;
+            answer.evaluated_selection = None;
         }
         Ok(answer)
     }
@@ -678,9 +678,9 @@ impl MetaClient {
             )
         })?;
         // S4.7 task 3 (the SEAM-03 co-owner's condition 1): a pin only on a session that negotiated bit 24
-        // `meta.resolve-pin`; an older storage would drop field 8 and serve whatever its head selects, so the call is
+        // `meta.resolve-pin`; an older storage would drop fields 8/9 and serve whatever its head selects, so the call is
         // refused here and never sent (and never sent again without the pin)
-        let need = if req.expected_generation.is_some() {
+        let need = if req.expected_selection.is_some() {
             FeatureSet::EMPTY.with(Feature::META_RESOLVE_PIN)
         } else {
             FeatureSet::EMPTY

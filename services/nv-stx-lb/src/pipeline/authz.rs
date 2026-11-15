@@ -33,7 +33,8 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_metadata::authority::{stripe_from_digest, stripe_hash_input};
 use nv_stx_metadata::lb_adapter::{
-    FolderChain, FolderRead, GuardRead, ListedBucket, PolicyStateAnswer, ReadPolicyState,
+    EvaluatedSelection, FolderChain, FolderRead, GuardRead, ListedBucket, PolicyStateAnswer,
+    ReadPolicyState,
 };
 use nv_stx_s3::op::{S3OperationId, VerifiedRequestEvidence};
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
@@ -1146,11 +1147,12 @@ pub(crate) struct Decided {
     /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
     /// (the kernel issuer's `issue_governance_bypass`, which checks it again, in the relay). `None` for every other request.
     pub(crate) bypass_governance: Option<AcceptedDecision>,
-    /// (S4.7 task 3, the M1 pin) The generation whose owner resolved `CREATOR OWNER` in this decision (SEAM-03
-    /// `PolicyStateAnswer.evaluated_generation`, [`owner_pin`]): every `ResolveRead` of the read this decision
-    /// authorizes carries it as `expected_generation`, so it serves that version or nothing. `None`: nothing to pin (no
+    /// (S4.7 task 3, the M1 pin) What the head selected when its owner resolved `CREATOR OWNER` in this decision
+    /// (SEAM-03 `PolicyStateAnswer.evaluated_selection`, [`owner_pin`]): a version, or `NoVersion` for no object (then
+    /// the owner was "Other"). Every `ResolveRead` of the read this decision authorizes carries it as
+    /// `expected_selection`, so it serves that version, or still nothing, or nothing at all. `None`: nothing to pin (no
     /// owner answer used, or a `Versioned` token).
-    pub(crate) evaluated_generation: Option<nv_stx_types::id::InternalGenerationId>,
+    pub(crate) evaluated_selection: Option<EvaluatedSelection>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1347,23 +1349,24 @@ pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
     u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
 }
 
-/// (S4.7 task 3, the M1 pin) The owner answer read #2 may be used with, and the generation its `ResolveRead` must pin.
+/// (S4.7 task 3, the M1 pin) The owner answer read #2 may be used with, and the selection its `ResolveRead` must pin.
 /// - A `versionId` CP-021 refuses: the owner is unknown and nothing is pinned.
 /// - A `Versioned` token: the token already names the generation, so the owner answer stands and nothing more is
 ///   pinned (SEAM-03 never answers field 13 for it).
-/// - The current version, or `Null`: the owner answer stands only beside the generation SEAM-03 compared it on (field
-///   13), which the read then pins; without it (an older storage, or bit 24 not negotiated, where the meta client
-///   already dropped both) the owner is unknown. The lb never uses an owner answer it cannot pin.
+/// - The current version, or `Null`: the owner answer stands only beside what SEAM-03 compared it on (the oneof of
+///   fields 13/14: a version, or `NoVersion` for no object, which answers "Other"), which the read then pins; without
+///   it (an older storage, or bit 24 not negotiated, where the meta client already dropped both) the owner is unknown.
+///   The lb never uses an owner answer it cannot pin.
 pub(crate) fn owner_pin(
     ask: &FolderAsk,
     answer: &PolicyStateAnswer,
-) -> (Option<bool>, Option<nv_stx_types::id::InternalGenerationId>) {
+) -> (Option<bool>, Option<EvaluatedSelection>) {
     if !ask.version_known || answer.caller_is_owner.is_none() {
         return (None, None);
     }
     match ask.version_sent() {
         Some(PublicVersionId::Versioned(_)) => (answer.caller_is_owner, None),
-        None | Some(PublicVersionId::Null) => match answer.evaluated_generation {
+        None | Some(PublicVersionId::Null) => match answer.evaluated_selection {
             Some(g) => (answer.caller_is_owner, Some(g)),
             None => (None, None),
         },
@@ -1563,7 +1566,7 @@ pub(crate) fn decide(
             .and_then(|p| p.document.clone()),
         bucket_versioning: answer.bucket_versioning,
         // S4.7 task 3: whenever the answer carried a usable field 13 (a GET, HEAD, copy source or lineage source)
-        evaluated_generation: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
+        evaluated_selection: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
     })
 }
 

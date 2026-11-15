@@ -32,7 +32,8 @@ use nv_stx_metadata::lb_adapter::{
     ResolveRead, SigningKey, UserMetadataEntry,
 };
 use nv_stx_metadata::lb_adapter::{
-    CallerSidMapping, FolderAnswer, FolderChain, FolderDescriptor, FolderRead, SidRowState,
+    CallerSidMapping, EvaluatedSelection, FolderAnswer, FolderChain, FolderDescriptor, FolderRead,
+    SidRowState,
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
@@ -276,7 +277,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         caller_mapping: None,
         role_bindings: Vec::new(),
         caller_is_owner: None,
-        evaluated_generation: None,
+        evaluated_selection: None,
     }
 }
 
@@ -333,7 +334,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         caller_mapping: None,
         role_bindings: Vec::new(),
         caller_is_owner: None,
-        evaluated_generation: None,
+        evaluated_selection: None,
     }
 }
 
@@ -378,7 +379,7 @@ fn resolve_read(id_range: bool) -> ResolveRead {
         range: id_range.then(|| ByteRange::new(0, 100).unwrap()),
         window_pages: if id_range { 16 } else { 4 },
         lineage_aware: false,
-        expected_generation: None,
+        expected_selection: None,
     }
 }
 
@@ -779,7 +780,27 @@ fn run(c: &Case) -> Result<(), String> {
                         valid_until_ms: 0,
                     }),
                     caller_is_owner: Some(c.name == "policy-state-answer-folders-owner-pinned"),
-                    evaluated_generation: Some(eval_gen()),
+                    evaluated_selection: Some(EvaluatedSelection::Version(eval_gen())),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
+                // S4.7 task 3, the existence-oracle fix: no object is field 12 false beside field 14
+                "policy-state-answer-folders-owner-none" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    bucket_has_folders: true,
+                    folders: vec![absent_folder(), present_folder(0x5D, 2, 5, true)],
+                    caller_mapping: Some(CallerSidMapping {
+                        sid: caller_sid(),
+                        sid_row: SidRowState::Active,
+                        valid_from_ms: 1_700_000_000_000,
+                        valid_until_ms: 0,
+                    }),
+                    caller_is_owner: Some(false),
+                    evaluated_selection: Some(EvaluatedSelection::NoVersion),
                     ..policy_answer(Some(bucket_context(false)))
                 },
                 "policy-state-answer-folders-closed" => PolicyStateAnswer {
@@ -807,7 +828,11 @@ fn run(c: &Case) -> Result<(), String> {
             want.lineage_aware = c.name == "resolve-read-lineage-aware";
             // S4.7 task 3, the M1 pin: field 8 beside Current or Null
             if c.name.starts_with("resolve-read-pinned") {
-                want.expected_generation = Some(eval_gen());
+                want.expected_selection = Some(EvaluatedSelection::Version(eval_gen()));
+            }
+            // the existence-oracle fix: field 9, pinned to nothing
+            if c.name == "resolve-read-pinned-none" {
+                want.expected_selection = Some(EvaluatedSelection::NoVersion);
             }
             if c.name == "resolve-read-pinned-null" {
                 want.version = PublicVersionSelector::Null;
@@ -908,7 +933,10 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // rr-expected-*)
     // S4.7 task 3, the lineage pin (LineageSource field 5 generation, required) adds four rejects
     // (pl-source-generation-*); the existing lineage cases carry it
-    assert_eq!((ok.len(), bad.len()), (47, 213), "case set changed");
+    // S4.7 task 3, the existence-oracle fix (the oneofs: answer field 14 evaluated_none, request field 9 expected_none)
+    // adds two ok cases (a no-object answer, a ResolveRead pinned to nothing) and five rejects (pa-evalnone-*,
+    // rr-expected-none-*)
+    assert_eq!((ok.len(), bad.len()), (49, 218), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1478,10 +1506,12 @@ fn s47_creator_owner_version_and_caller_is_owner_rejects_are_refused_for_their_o
     }
 }
 
-/// S4.7 task 3, the M1 pin, against the independent reference: every `pa-evalgen-*` and `rr-expected-*` reject is
-/// refused for its own reason, and with answer field 13, or request field 8, taken out of the very same bytes each
-/// decodes, so no other rule refused it. PRESERVE: field 13 rides last in tag order (`6a 10` + 16 bytes) and field 8
-/// of ResolveRead likewise (`42 10` + 16 bytes), so neither moves an earlier byte; writers refuse what readers refuse.
+/// S4.7 task 3, the M1 pin and the existence-oracle fix, against the independent reference: every `pa-evalgen-*`,
+/// `pa-evalnone-*` and `rr-expected-*` reject is refused for its own reason, and with the answer's oneof (field 13 or
+/// 14), or the request's (field 8 or 9), taken out of the very same bytes each decodes, so no other rule refused it.
+/// DENY at decode: `evaluated_none = false`, `expected_none = false`, a zero generation. PRESERVE: field 13 rides last
+/// in tag order (`6a 10` + 16 bytes), field 14 too (`70 01`), and field 8 of ResolveRead likewise (`42 10` + 16 bytes,
+/// or field 9 `48 01`), so none moves an earlier byte; writers refuse what readers refuse.
 #[test]
 fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
     use nv_stx_metadata::lb_adapter::wire::pb;
@@ -1500,14 +1530,39 @@ fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
         by("resolve-read-pinned"),
         [by("resolve-read"), field_8].concat()
     );
+    assert_eq!(
+        by("resolve-read-pinned-none"),
+        [by("resolve-read"), vec![0x48, 0x01]].concat()
+    );
+    // field 12 false, then field 14 true
+    let none = by("policy-state-answer-folders-owner-none");
+    assert_eq!(&none[none.len() - 4..], &[0x60, 0x00, 0x70, 0x01]);
     let rejects: Vec<&Case> = all
         .iter()
         .filter(|c| {
-            !c.ok && (c.name.starts_with("pa-evalgen-") || c.name.starts_with("rr-expected-"))
+            !c.ok
+                && (c.name.starts_with("pa-evalgen-")
+                    || c.name.starts_with("pa-evalnone-")
+                    || c.name.starts_with("rr-expected-"))
         })
         .collect();
-    assert_eq!(rejects.len(), 11, "the M1 pin rejects");
+    assert_eq!(rejects.len(), 16, "the M1 pin and no-version rejects");
     for (name, why) in [
+        // the existence-oracle fix: the no-version member is `true` only, beside an owner of `false` only
+        ("pa-evalnone-false", "evaluated_none is false"),
+        (
+            "pa-evalnone-owner-true",
+            "evaluated_none beside caller_is_owner true",
+        ),
+        (
+            "pa-evalnone-without-owner",
+            "evaluated_generation without caller_is_owner",
+        ),
+        ("rr-expected-none-false", "expected_none is false"),
+        (
+            "rr-expected-none-with-id",
+            "expected_generation beside a named version",
+        ),
         (
             "pa-evalgen-behind-closed-gate",
             "evaluated_generation behind a closed gate",
@@ -1557,11 +1612,8 @@ fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
         let e = if c.op == "resolve-read" {
             let e = decode_resolve_read(&c.bytes).unwrap_err();
             let mut w = pb::ResolveReadRequest::decode(c.bytes.as_slice()).unwrap();
-            assert!(
-                w.expected_generation.is_some(),
-                "{name}: field 8 is written"
-            );
-            w.expected_generation = None;
+            assert!(w.expected.is_some(), "{name}: field 8 or 9 is written");
+            w.expected = None;
             assert!(
                 decode_resolve_read(&w.encode_to_vec()).is_ok(),
                 "{name}: refused for another rule"
@@ -1571,11 +1623,8 @@ fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
             let req = request_for(&c.ctx);
             let e = decode_policy_state_answer(&c.bytes, &req).unwrap_err();
             let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
-            assert!(
-                w.evaluated_generation.is_some(),
-                "{name}: field 13 is written"
-            );
-            w.evaluated_generation = None;
+            assert!(w.evaluated.is_some(), "{name}: field 13 or 14 is written");
+            w.evaluated = None;
             assert!(
                 decode_policy_state_answer(&w.encode_to_vec(), &req).is_ok(),
                 "{name}: refused for another rule"
@@ -1585,16 +1634,37 @@ fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
         assert_eq!(e.why, why, "{name}");
     }
     // writers refuse what readers refuse
-    let mut rr = resolve_read(true);
-    rr.expected_generation = Some(eval_gen());
-    assert!(encode_resolve_read(&rr).is_err(), "a pin beside a token");
-    rr.version = PublicVersionSelector::Current;
-    assert!(encode_resolve_read(&rr).is_ok(), "a pin beside Current");
+    for pin in [
+        EvaluatedSelection::Version(eval_gen()),
+        EvaluatedSelection::NoVersion,
+    ] {
+        let mut rr = resolve_read(true);
+        rr.expected_selection = Some(pin);
+        assert!(encode_resolve_read(&rr).is_err(), "{pin:?} beside a token");
+        rr.version = PublicVersionSelector::Current;
+        assert!(encode_resolve_read(&rr).is_ok(), "{pin:?} beside Current");
+    }
+    // no object has no owner: NoVersion beside true is refused, beside false written
+    let mut none = policy_answer(Some(bucket_context(false)));
+    none.bucket_has_folders = true;
+    none.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
+    none.evaluated_selection = Some(EvaluatedSelection::NoVersion);
+    none.caller_is_owner = Some(true);
+    let rp = request_for("read-policy-state-folders");
+    assert!(
+        encode_policy_state_answer(&none, &rp).is_err(),
+        "NoVersion beside true"
+    );
+    none.caller_is_owner = Some(false);
+    assert!(
+        encode_policy_state_answer(&none, &rp).is_ok(),
+        "NoVersion beside false"
+    );
     let versioned = request_for("read-policy-state-folders-version");
     let mut a = policy_answer(Some(bucket_context(false)));
     a.bucket_has_folders = true;
     a.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
-    a.evaluated_generation = Some(eval_gen());
+    a.evaluated_selection = Some(EvaluatedSelection::Version(eval_gen()));
     assert!(
         encode_policy_state_answer(&a, &request_for("read-policy-state-folders")).is_err(),
         "a pin without an owner"

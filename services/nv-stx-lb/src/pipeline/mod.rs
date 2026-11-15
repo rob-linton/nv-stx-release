@@ -1897,7 +1897,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // pinned ResolveRead run once more (never an unpinned read); a second move is the answer, SlowDown 503
                 // by its kind
                 let pin_moved = |e: &S3Error| {
-                    decided.evaluated_generation.is_some()
+                    decided.evaluated_selection.is_some()
                         && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED
                 };
                 let answered = match answered {

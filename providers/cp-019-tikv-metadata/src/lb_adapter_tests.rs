@@ -2961,8 +2961,8 @@ mod policy_state {
         let (no_version, missing_token) = s47_owner_and_trips(&m, &token_ask);
         assert_eq!(
             (no_object, no_version),
-            (None, None),
-            "no object: the owner is unknown"
+            (Some(false), Some(false)),
+            "no object: Other, never unknown (the existence-oracle fix)"
         );
         let head = plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
         let current = plant_version(
@@ -3043,12 +3043,14 @@ mod policy_state {
         assert_eq!(ask(s47_versioned(0x70)), Some(true), "the caller's own");
     }
 
-    /// DENY inputs (the SEAM-03 owner's condition 2: absent is the only fallback, never `false`, and the answer still
-    /// succeeds): a token naming a delete marker, one naming no version, one naming a null-kind version, a current
-    /// version that is a delete marker, a malformed version row and a malformed head row each answer `None`, beside the
-    /// caller's mapping.
+    /// (The SEAM-14 rule, the existence-oracle fix graded MAJOR by the XO) No object is "Other", `Some(false)`, never
+    /// unknown: a token naming no version, or naming a null-kind version (concealed), answers `Some(false)`; a delete
+    /// marker is a version like any other, so a token naming one, and a current version that is one, compare the
+    /// marker's own owner (0x5E's, so `false` for the caller 0x50). DENY inputs (the SEAM-03 owner's condition 2: absent
+    /// is the read-error fallback, never `false`, and the answer still succeeds): a malformed version row and a malformed
+    /// head row each answer `None`, beside the caller's mapping.
     #[test]
-    fn s47_creator_owner_unknown_owners_answer_absent() {
+    fn s47_creator_owner_no_object_is_other_and_read_errors_answer_absent() {
         use nv_stx_metadata::records::publication::PublicVersionKind;
         let _l = callsite_lock();
         let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
@@ -3107,17 +3109,25 @@ mod policy_state {
         // PRESERVE: a live version named by a token is compared (0x5E's, so false), and 0x5F's beside it
         assert_eq!(ask(&m, s47_versioned(0x71)), Some(false));
         assert_eq!(ask(&m, s47_versioned(0x74)), Some(false));
-        assert_eq!(ask(&m, s47_versioned(0x72)), None, "a delete marker");
+        assert_eq!(
+            ask(&m, s47_versioned(0x72)),
+            Some(false),
+            "a delete marker: its own owner"
+        );
         assert_eq!(
             ask(&m, None),
-            None,
-            "the current version is a delete marker"
+            Some(false),
+            "the current version is a delete marker: its own owner"
         );
-        assert_eq!(ask(&m, s47_versioned(0x75)), None, "no such version");
+        assert_eq!(
+            ask(&m, s47_versioned(0x75)),
+            Some(false),
+            "no such version: no object, Other"
+        );
         assert_eq!(
             ask(&m, s47_versioned(0x73)),
-            None,
-            "a token naming a null-kind version"
+            Some(false),
+            "a token naming a null-kind version: concealed, so no object"
         );
         // a version row that fails its §3.5 checks answers no owner, never a failed answer
         let bad = plant_version(
@@ -3144,8 +3154,9 @@ mod policy_state {
 
     /// DENY inputs, bounded: a caller with no principal (its credential's index gone) owns nothing, so nothing of the
     /// object is read and the owner is `None`; an object planted in namespace B under A's bucket ID and key is another
-    /// key, never read through A's endpoint, so A answers `None` (SEAM-14 INV-AUZ-26). PRESERVE: with the index the same
-    /// caller owns the same object.
+    /// key, never read through A's endpoint, so A finds no object there and answers `Some(false)`, "Other" (SEAM-14
+    /// INV-AUZ-26; the existence-oracle fix), never B's owner. PRESERVE: with the index the same caller owns the same
+    /// object.
     #[test]
     fn s47_creator_owner_no_principal_and_another_namespace_answer_absent() {
         use nv_stx_metadata::records::publication::PublicVersionKind;
@@ -3218,7 +3229,11 @@ mod policy_state {
                 version_id: v,
                 ..chain(all_kinds())
             };
-            assert_eq!(s47_owner_and_trips(&m, &r).0, None, "{v:?}: B's object");
+            assert_eq!(
+                s47_owner_and_trips(&m, &r).0,
+                Some(false),
+                "{v:?}: B's object is no object of A's"
+            );
             assert_eq!(
                 (m.reads_of(&b_head), m.reads_of(&b_version)),
                 (0, 0),
@@ -3356,16 +3371,19 @@ mod policy_state {
         }
     }
 
-    /// S4.7 task 3, the M1 pin (answer field 13 `evaluated_generation`; graded MAJOR by the orchestrator, shape agreed
-    /// with the SEAM-03 owners). Beside an answered owner, the generation the comparison used, exactly when the head
-    /// selected it:
+    /// S4.7 task 3, the M1 pin (the answer oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`;
+    /// graded MAJOR by the orchestrator, shape agreed with the SEAM-03 owners). Beside an answered owner, what the head
+    /// selected for the comparison, exactly when the head selected:
     /// - ALLOW: the current version (no `version_id`) answers the head's current generation beside `Some(true)`; `Null`
     ///   answers the head's null version beside its own owner (`Some(false)`, another principal's);
-    /// - a `Versioned` token answers no field 13 (its generation is already the request's own);
-    /// - DENY input: an unknown owner (the current version a delete marker) answers neither field 12 nor field 13.
+    /// - a `Versioned` token answers no oneof (its generation is already the request's own);
+    /// - (the existence-oracle fix) a delete marker as the current version is a version like any other: its own owner
+    ///   compared and `Version(marker)` pinned; a key with no head answers `Some(false)` and `NoVersion`, for the current
+    ///   and the null version alike, and `Some(false)` with no oneof for a token.
     #[test]
     fn s47_creator_owner_pin_the_answer_names_the_generation_the_head_selected() {
         use nv_stx_metadata::authority::ObjectHeadKey;
+        use nv_stx_metadata::lb_adapter::EvaluatedSelection::{NoVersion, Version};
         use nv_stx_metadata::records::publication::{
             EntryKind, HeadSummary, ObjectHead, PublicVersionKind,
         };
@@ -3404,7 +3422,7 @@ mod policy_state {
         );
         m.put(
             s,
-            head,
+            head.clone(),
             &ObjectHead {
                 current: vec![0x71; 16],
                 current_kind: EntryKind::Object as i32,
@@ -3438,24 +3456,37 @@ mod policy_state {
                 },
             )
             .unwrap();
-            (a.caller_is_owner, a.evaluated_generation)
+            (a.caller_is_owner, a.evaluated_selection)
         };
         assert_eq!(
             ask(&m, None),
-            (Some(true), Some(s47_gen(0x71))),
+            (Some(true), Some(Version(s47_gen(0x71)))),
             "the current version: the head's current generation"
         );
         assert_eq!(
             ask(&m, Some(nv_stx_types::PublicVersionId::Null)),
-            (Some(false), Some(s47_gen(0x72))),
+            (Some(false), Some(Version(s47_gen(0x72)))),
             "the null version: the head's null generation"
         );
         assert_eq!(
             ask(&m, s47_versioned(0x71)),
             (Some(true), None),
-            "a token pins itself: no field 13"
+            "a token pins itself: no oneof"
         );
-        // DENY input: the current version a delete marker, so no owner and no pin
+        // no head: no object, so "Other" and NoVersion, never unknown
+        let kept = m.map.remove(&head).unwrap();
+        assert_eq!(
+            ask(&m, None),
+            (Some(false), Some(NoVersion)),
+            "a missing head, the current version"
+        );
+        assert_eq!(
+            ask(&m, Some(nv_stx_types::PublicVersionId::Null)),
+            (Some(false), Some(NoVersion)),
+            "a missing head, the null version"
+        );
+        m.map.insert(head, kept);
+        // the current version a delete marker (put by the caller 0x50): its owner compared, its generation pinned
         plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x73, true);
         plant_version(
             &mut m,
@@ -3467,7 +3498,11 @@ mod policy_state {
             PublicVersionKind::Versioned,
             0x50,
         );
-        assert_eq!(ask(&m, None), (None, None), "an unknown owner pins nothing");
+        assert_eq!(
+            ask(&m, None),
+            (Some(true), Some(Version(s47_gen(0x73)))),
+            "a delete marker: its own owner, its generation"
+        );
     }
 
     /// One protobuf varint.

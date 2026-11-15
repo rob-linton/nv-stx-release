@@ -15,16 +15,20 @@
 //!   token is one point read of its ObjectVersion `0x11`; the current version (or `Null`) is two, the ObjectHead
 //!   `0x10` then the version it names. The first of these (the token's version, or the head) rides the descriptor's
 //!   batch, so the comparison costs at most one round trip of its own (the version after a head) and none for a token.
-//!   No IdentityMapping or SID row of the owner is read. Absent is the only fallback: a caller with no principal, no
-//!   head or version, a delete marker, a token naming a null-kind version, or a read error on any of these rows
-//!   answers no owner (logged by code only), never `false`, never a guess and never a failed answer.
+//!   No IdentityMapping or SID row of the owner is read. (The SEAM-14 rule, the existence-oracle fix graded MAJOR by
+//!   the XO) No object is "Other", `false`: no head, a head that selects nothing, or a token naming no `Versioned`
+//!   version of this key, so a missing key decides exactly as another's key does. A delete marker compares the
+//!   marker's own `owner_principal`. Absent is the read-error fallback only: a caller with no principal, or a read
+//!   error on any of these rows (including a head naming a version row that is not there), answers no owner (logged by
+//!   code only), never `false`, never a guess and never a failed answer.
 //! - (S4.7 task 3, the M1 pin: graded MAJOR by the orchestrator, shape agreed with the SEAM-03 owner) Beside an
 //!   answered owner whose version the head selected (no `version_id`: `head.current`; `Null`: `head.null_version`, or
-//!   `head.current` on a never-versioned bucket), the generation compared ([`FolderReads::evaluated_generation`],
-//!   answer field 13). None for a `Versioned` token, which names its generation itself. nv-stx-lb pins it into
-//!   `ResolveRead` (`expected_generation`, `lb_adapter_resolve`), whose own snapshot may select another version if a
-//!   writer moved the head in between: that read is then refused `MD_SELECTION_MOVED` and serves nothing, so a
-//!   `CREATOR OWNER` grant on one version never serves another.
+//!   `head.current` on a never-versioned bucket), what it selected ([`FolderReads::evaluated_selection`], the answer
+//!   oneof of fields 13/14): the version compared, an object or a delete marker, or `NoVersion`. None for a `Versioned`
+//!   token, which names its generation itself. nv-stx-lb pins it into `ResolveRead` (`expected_selection`,
+//!   `lb_adapter_resolve`), whose own snapshot may select something else if a writer moved the head in between
+//!   (including a key created or deleted): that read is then refused `MD_SELECTION_MOVED` and serves nothing, so a
+//!   `CREATOR OWNER` decision on one selection never serves another.
 //!
 //! Every key derives from the endpoint's scope (INV-MD-02), so another namespace's bucket of the same name, its
 //! folders and its mappings are other keys and simply absent here (SEAM-14 INV-AUZ-26).
@@ -35,7 +39,7 @@ use nv_stx_metadata::authority::{
     ObjectVersionKey, S3CredentialByIdKey, S3CredentialKey, SecurityDescriptorKey, SidLookupKey,
 };
 use nv_stx_metadata::lb_adapter::{
-    CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState,
+    CallerSidMapping, EvaluatedSelection, FolderAnswer, FolderDescriptor, FolderRead, SidRowState,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::folder_security::{FolderSecurity, SecurityDescriptorBody};
@@ -43,9 +47,7 @@ use nv_stx_metadata::records::identity_mapping::{
     IdentityMapping, SidLookup, SidState, SubjectKind,
 };
 use nv_stx_metadata::records::policy_state::{S3CredentialById, Versioning};
-use nv_stx_metadata::records::publication::{
-    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind,
-};
+use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion, PublicVersionKind};
 use nv_stx_types::id::{BucketId, CredentialId, DescriptorId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{FolderPrefix, NamespaceScope, PublicVersionId};
@@ -68,14 +70,14 @@ pub(super) struct FolderReads {
     pub(super) folders: Vec<FolderAnswer>,
     pub(super) caller_mapping: Option<CallerSidMapping>,
     pub(super) caller_is_owner: Option<bool>,
-    /// (S4.7 task 3, the M1 pin) The generation `caller_is_owner` compared when the head selected it; `None` beside a
-    /// token and whenever `caller_is_owner` is.
-    pub(super) evaluated_generation: Option<InternalGenerationId>,
+    /// (S4.7 task 3, the M1 pin) What the head selected for `caller_is_owner`'s comparison; `None` beside a token and
+    /// whenever `caller_is_owner` is.
+    pub(super) evaluated_selection: Option<EvaluatedSelection>,
 }
 
-/// (S4.7 task 3) An answered owner comparison: whether the caller owns the version, and the generation the head
-/// selected for it (`None` for a token, which names its own).
-type Owner = (bool, Option<InternalGenerationId>);
+/// (S4.7 task 3) An answered owner comparison: whether the caller owns the version, and what the head selected for it
+/// (`None` for a token, which names its own).
+type Owner = (bool, Option<EvaluatedSelection>);
 
 /// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping and (S4.7 task 3)
 /// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate.
@@ -191,17 +193,18 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         folders: answers,
         caller_mapping: caller,
         caller_is_owner: owner.map(|(is, _)| is),
-        // SEAM-03 INV-MD-34: (the M1 pin) only beside an answered owner, and only for a head-selected version
-        evaluated_generation: owner.and_then(|(_, g)| g),
+        // SEAM-03 INV-MD-34: (the M1 pin) only beside an answered owner, and only for a head selection
+        evaluated_selection: owner.and_then(|(_, g)| g),
     })
 }
 
 /// (S4.7 task 3) Whether the caller owns the object, for [`read_folders`], in its snapshot and scope: the
 /// `owner_principal` of the version `object` names compared with `caller`, the verified credential's principal. No
-/// identity row is read. Absent is the only fallback (the SEAM-03 owner's condition 2): an object that is not there,
-/// and a read error on its head or version row, answer `None` (the owner is unknown, so nv-stx-lb drops a `CREATOR
-/// OWNER` allow and refuses a `CREATOR OWNER` deny), never `Some(false)`, never a failed answer and never a guess.
-/// (S4.7 task 3, the M1 pin) Beside the comparison, the generation the head selected for it, if it did.
+/// identity row is read. An object that is not there is `Some(false)` (the SEAM-14 "no object is Other" rule). Absent
+/// is the read-error fallback (the SEAM-03 owner's condition 2): a read error on its head or version row answers `None`
+/// (the owner is unknown, so nv-stx-lb drops a `CREATOR OWNER` allow and refuses a `CREATOR OWNER` deny), never
+/// `Some(false)`, never a failed answer and never a guess. (S4.7 task 3, the M1 pin) Beside the comparison, what the
+/// head selected for it, if the head selected.
 async fn caller_is_owner<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
@@ -243,9 +246,10 @@ fn owner_first_key(
 }
 
 /// The reads behind [`caller_is_owner`]: for a token, its version (primed by [`read_folders`], so no round trip); for
-/// the current or the null version, the head (primed) and then the version it names (one round trip). `Ok(None)`: the
-/// owner is unknown. (S4.7 task 3, the M1 pin) The generation is answered beside the comparison only when the head
-/// selected it: nv-stx-lb pins exactly that one into its `ResolveRead`.
+/// the current or the null version, the head (primed) and then the version it names (one round trip). No object is
+/// `Some(false)` (the SEAM-14 rule); `Ok(None)`: the owner is unknown (a torn read). (S4.7 task 3, the M1 pin) What the
+/// head selected is answered beside the comparison only when the head selected: nv-stx-lb pins exactly that into its
+/// `ResolveRead`.
 async fn owner_rows<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
@@ -253,8 +257,13 @@ async fn owner_rows<P: PolicySnapshot>(
     object: OwnerAsk<'_>,
     caller: [u8; 16],
 ) -> Result<Option<Owner>, MdError> {
+    // SEAM-03 INV-MD-34: (the SEAM-14 rule, the existence-oracle fix) no object is "Other", decided exactly as another
+    // principal's object, so a missing key answers as an existing one does; through the head, `NoVersion` is pinned
+    const NO_OBJECT_BY_HEAD: Owner = (false, Some(EvaluatedSelection::NoVersion));
+    const NO_OBJECT_BY_TOKEN: Owner = (false, None);
     // the chain's key is the request's one object key (1..=1,024 bytes of UTF-8, which the decode held)
     let key = ObjectKey::from_wire_bytes(object.key).map_err(|_| malformed())?;
+    let by_head = !matches!(object.version, Some(PublicVersionId::Versioned(_)));
     // SEAM-02 INV-DM-06: a token is a candidate generation, read under this request's own (scope, bucket, exact key),
     // so a token of another key, bucket or namespace finds no version (1 read). The current and the null version go
     // through the head (2 reads), exactly as `build_plan` selects them
@@ -267,7 +276,7 @@ async fn owner_rows<P: PolicySnapshot>(
             }
             .encode_in(scope)?;
             let Some(head) = read_record::<ObjectHead, _>(snap, head_key).await? else {
-                return Ok(None);
+                return Ok(Some(NO_OBJECT_BY_HEAD));
             };
             let selected = if object.version.is_none() {
                 head.current
@@ -277,8 +286,12 @@ async fn owner_rows<P: PolicySnapshot>(
                 // a head written before `null_version` on a never-versioned bucket: every version is the null one
                 head.current
             } else {
-                return Ok(None);
+                Vec::new()
             };
+            // a head that selects nothing (no current version, or no null version) is no object, as `build_plan`
+            if selected.is_empty() {
+                return Ok(Some(NO_OBJECT_BY_HEAD));
+            }
             let Some(g) = <[u8; 16]>::try_from(selected.as_slice())
                 .ok()
                 .and_then(|g| InternalGenerationId::from_bytes(g).ok())
@@ -295,19 +308,18 @@ async fn owner_rows<P: PolicySnapshot>(
     }
     .encode_in(scope)?;
     let Some(version) = read_record::<ObjectVersion, _>(snap, version_key).await? else {
-        return Ok(None);
+        // a token naming no version of this key is no object; a head naming a row that is not there is a torn read
+        return Ok((!by_head).then_some(NO_OBJECT_BY_TOKEN));
     };
-    // a delete marker has no object to read, so no owner is resolved for it
-    if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
-        return Ok(None);
-    }
     // SEAM-03 INV-MD-34: a token names a Versioned version only (`build_plan`'s fail-closed rule): a null-kind version
-    // named by a token is concealed there, so its owner is none here
-    if matches!(object.version, Some(PublicVersionId::Versioned(_)))
+    // named by a token is concealed there, so it is no object here
+    if !by_head
         && PublicVersionKind::try_from(version.public_version) != Ok(PublicVersionKind::Versioned)
     {
-        return Ok(None);
+        return Ok(Some(NO_OBJECT_BY_TOKEN));
     }
+    // (the SEAM-14 rule) a delete marker is a version like any other: its own owner_principal is compared and, through
+    // the head, its generation pinned
     // SEAM-03 INV-MD-34: (the SEAM-14 owner's ruling) principals are compared, never SIDs; a stored owner that is not
     // a 16-byte principal is malformed, so the owner is unknown, never "someone else"
     let owner: [u8; 16] = version
@@ -316,8 +328,7 @@ async fn owner_rows<P: PolicySnapshot>(
         .try_into()
         .map_err(|_| malformed())?;
     // SEAM-03 INV-MD-34: (the M1 pin) a token's generation is the request's own, so only a head selection is answered
-    let selected =
-        (!matches!(object.version, Some(PublicVersionId::Versioned(_)))).then_some(generation);
+    let selected = by_head.then_some(EvaluatedSelection::Version(generation));
     Ok(Some((owner == caller, selected)))
 }
 

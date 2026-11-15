@@ -452,12 +452,25 @@ pub struct ResolveRead {
     /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
     /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
     pub lineage_aware: bool,
-    /// (S4.7 task 3, field 8; the M1 pin) The generation `ReadPolicyState` answered in `evaluated_generation` for the
-    /// same selector (`Current` or `Null` only; refused beside `Id`). CP-019 compares it with the generation its own
-    /// snapshot's head selects and, when they differ, refuses `MD_SELECTION_MOVED` and serves nothing (never the
-    /// pinned older version). `None` behaves exactly as before the field. Sent only on a session that negotiated
-    /// SEAM-08 bit 24 `meta.resolve-pin`.
-    pub expected_generation: Option<InternalGenerationId>,
+    /// (S4.7 task 3, the oneof of fields 8 `expected_generation` and 9 `expected_none`; the M1 pin) The selection
+    /// `ReadPolicyState` answered in `evaluated_selection` for the same selector (`Current` or `Null` only; refused
+    /// beside `Id`). CP-019 compares it with what its own snapshot's head selects: a version for `Version(g)`, the same
+    /// one; nothing for `NoVersion`, still nothing (then the usual no-such-key answer). Any difference refuses
+    /// `MD_SELECTION_MOVED` and serves nothing (never the pinned older version). `None` behaves exactly as before the
+    /// fields. Sent only on a session that negotiated SEAM-08 bit 24 `meta.resolve-pin`.
+    pub expected_selection: Option<EvaluatedSelection>,
+}
+
+/// (S4.7 task 3, the M1 pin and the existence-oracle fix) What a head selection found, as `ReadPolicyState` answered it
+/// beside `caller_is_owner` (answer oneof fields 13/14) and as nv-stx-lb pins it into `ResolveRead` (request oneof
+/// fields 8/9). Never a magic generation: "no version" is its own variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluatedSelection {
+    /// The head selected this version (an object or a delete marker), whose `owner_principal` was compared.
+    Version(InternalGenerationId),
+    /// The head selected nothing (no head, no current version, or no null version): no object, so the caller is not
+    /// its owner (`caller_is_owner` is `Some(false)`, the SEAM-14 "Other" rule, never unknown).
+    NoVersion,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -472,7 +485,7 @@ impl core::fmt::Debug for ResolveRead {
             .field("window_pages", &self.window_pages)
             .field("lineage_aware", &self.lineage_aware)
             // SEAM-18 INV-TEL-10: whether a pin rides, never the generation
-            .field("pinned", &self.expected_generation.is_some())
+            .field("pinned", &self.expected_selection.is_some())
             .finish()
     }
 }
@@ -492,8 +505,7 @@ impl ResolveRead {
             return Err(ShapeReject::shape(OP, "window_pages outside 1..=16"));
         }
         // SEAM-03 INV-MD-34: (S4.7 task 3) a named version is already pinned; a second pin beside it is malformed
-        if self.expected_generation.is_some()
-            && matches!(self.version, PublicVersionSelector::Id(_))
+        if self.expected_selection.is_some() && matches!(self.version, PublicVersionSelector::Id(_))
         {
             return Err(ShapeReject::shape(
                 OP,
@@ -1852,15 +1864,19 @@ pub struct PolicyStateAnswer {
     pub role_bindings: Vec<crate::records::role_binding::NamespaceRoleBinding>,
     /// (S4.7 task 3, wire field 12) Whether the object's owner (the `owner_principal` of the version the request's
     /// `version_id` names, or of the current version) is the verified caller's principal, compared in the same
-    /// snapshot and namespace as `caller_mapping` and only when a folder is `Present`. `None`: the owner is unknown,
-    /// which is never `Some(false)`. Used only to resolve `CREATOR OWNER` inside nv-stx-lb's Windows layer.
+    /// snapshot and namespace as `caller_mapping` and only when a folder is `Present`. (The SEAM-14 rule, the
+    /// existence-oracle fix) No object (no head, the selector finds no version, or a token naming no version) is
+    /// `Some(false)`, "Other", so a missing key and another's key decide alike; a delete marker compares the marker's
+    /// own owner. `None` is a read error only: the owner is unknown, which is never `Some(false)`. Used only to resolve
+    /// `CREATOR OWNER` inside nv-stx-lb's Windows layer.
     pub caller_is_owner: Option<bool>,
-    /// (S4.7 task 3, wire field 13; the orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner) The
-    /// `InternalGenerationId` whose `owner_principal` `caller_is_owner` compared, when the version was selected through
-    /// the head (the request named no version, or `Null`). `None` beside a `Versioned` token (already pinned) and
-    /// whenever `caller_is_owner` is `None`. nv-stx-lb pins it into `ResolveRead` (`expected_generation`), so the
-    /// version served is the one whose owner was compared, or nothing.
-    pub evaluated_generation: Option<InternalGenerationId>,
+    /// (S4.7 task 3, the wire oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`; the
+    /// orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner) What the head selected for the comparison,
+    /// when the version was selected through the head (the request named no version, or `Null`): the version whose
+    /// `owner_principal` `caller_is_owner` compared, or `NoVersion` (then `caller_is_owner` is `Some(false)`). `None`
+    /// beside a `Versioned` token (already pinned) and whenever `caller_is_owner` is `None`. nv-stx-lb pins it into
+    /// `ResolveRead` (`expected_selection`), so what is served is what the owner was compared on, or nothing.
+    pub evaluated_selection: Option<EvaluatedSelection>,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1944,7 +1960,7 @@ impl PolicyStateAnswer {
             self.bucket_has_folders,
             &self.folders,
             self.caller_is_owner,
-            self.evaluated_generation.is_some(),
+            self.evaluated_selection,
             request.version_id,
         )
     }

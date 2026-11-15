@@ -223,8 +223,13 @@ pub(crate) struct Double {
     /// `ResolveRead` arrives, before it is answered (another writer's PUT landing between the caller's policy read and
     /// its ResolveRead): the head then selects the new generation, put by the given principal.
     pub(crate) overwrites: Mutex<Vec<(nv_stx_types::id::InternalGenerationId, [u8; 16])>>,
-    /// (S4.7 task 3, the M1 pin) Every plan-serving `ResolveRead`'s `expected_generation`, in order.
-    pub(crate) expected_requests: Mutex<Vec<Option<nv_stx_types::id::InternalGenerationId>>>,
+    /// (S4.7 task 3, the M1 pin) Every plan-serving `ResolveRead`'s `expected_selection`, in order.
+    pub(crate) expected_requests:
+        Mutex<Vec<Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>>>,
+    /// (S4.7 task 3, the existence-oracle fix) The key has no head (no object) until an overwrite lands
+    /// ([`Double::overwrites`]): a head-selected policy read answers "Other" (`Some(false)`) and `NoVersion`, and a
+    /// plan-serving `ResolveRead` answers CP-019's concealed no-such-key refusal (`ERR_CONCEALED_NOT_FOUND`).
+    pub(crate) missing: Mutex<bool>,
     /// (S4.7 task 3) Storage offers no bit 24 `meta.resolve-pin` (a storage before the pin).
     pub(crate) no_resolve_pin: bool,
     /// (S4.7 task 3, the lineage pin) Heads of other keys, as they stand when their policy is read: (namespace, bucket
@@ -634,6 +639,7 @@ impl Double {
             head: Mutex::new((None, None)),
             overwrites: Mutex::new(Vec::new()),
             expected_requests: Mutex::new(Vec::new()),
+            missing: Mutex::new(false),
             no_resolve_pin: false,
             key_heads: Vec::new(),
             omit_evaluated: false,
@@ -799,22 +805,31 @@ impl Double {
                 self.expected_requests
                     .lock()
                     .unwrap()
-                    .push(asked.expected_generation);
+                    .push(asked.expected_selection);
                 {
                     let mut queued = self.overwrites.lock().unwrap();
                     if !queued.is_empty() {
                         let (g, by) = queued.remove(0);
                         *self.head.lock().unwrap() = (Some(g), Some(by));
+                        // (the existence-oracle fix) a key created: it has a head now
+                        *self.missing.lock().unwrap() = false;
                     }
                 }
-                let (head_generation, _) = self.head_now();
-                let moved = asked
-                    .expected_generation
-                    .is_some_and(|g| g != head_generation)
-                    && !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
+                let missing = *self.missing.lock().unwrap();
+                let selected = if missing {
+                    nv_stx_metadata::lb_adapter::EvaluatedSelection::NoVersion
+                } else {
+                    nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(self.head_now().0)
+                };
+                let by_head = !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
+                let moved = by_head && asked.expected_selection.is_some_and(|e| e != selected);
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
                     None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
+                    // (the existence-oracle fix) no head: CP-019's concealed miss, pinned to nothing or not
+                    None if missing && by_head => {
+                        refusal(RESOLVE_READ, nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND)
+                    }
                     // S4.6 slice 2: the key's current version is a delete marker (SEAM-03's golden marker plan)
                     None if self.serves_marker => {
                         let req =
@@ -1198,7 +1213,7 @@ impl Double {
         a.folders = Vec::new();
         a.caller_mapping = None;
         a.caller_is_owner = None;
-        a.evaluated_generation = None;
+        a.evaluated_selection = None;
         if !gate {
             return;
         }
@@ -1274,11 +1289,22 @@ impl Double {
         // (S4.7 task 3, the M1 pin) the current version is the head's now: after an overwrite ([`Double::overwrites`]),
         // its writer's; and beside an answered owner of a head-selected version (no version_id, or Null), the generation
         // compared, as CP-019's field 13 (the double's head names one generation for both)
-        let (mut head_generation, overwritten_by) = self.head_now();
+        let (head_generation, overwritten_by) = self.head_now();
+        let mut selected =
+            nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(head_generation);
         let mut owner = match (req.version_id, overwritten_by) {
             (None, Some(by)) => Some(by),
             _ => seeded,
         };
+        // (S4.7 task 3, the existence-oracle fix) no head: no object, so the caller is "Other" and nothing is selected
+        let missing = *self.missing.lock().unwrap()
+            && !matches!(
+                req.version_id,
+                Some(nv_stx_types::PublicVersionId::Versioned(_))
+            );
+        if missing {
+            selected = nv_stx_metadata::lb_adapter::EvaluatedSelection::NoVersion;
+        }
         // (S4.7 task 3, the lineage pin) another key's head, as it stands now, for a head-selected version
         if let (None | Some(nv_stx_types::PublicVersionId::Null), Some(h)) = (
             req.version_id,
@@ -1286,16 +1312,20 @@ impl Double {
                 ns.as_slice() == namespace && *b == name && k.as_slice() == req.folder_chain.key()
             }),
         ) {
-            head_generation = h.3;
+            selected = nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(h.3);
             owner = Some(h.4);
         }
-        a.caller_is_owner = principal.and_then(|p| owner.map(|o| o == p));
-        a.evaluated_generation = match req.version_id {
+        a.caller_is_owner = if missing {
+            principal.map(|_| false)
+        } else {
+            principal.and_then(|p| owner.map(|o| o == p))
+        };
+        a.evaluated_selection = match req.version_id {
             Some(nv_stx_types::PublicVersionId::Versioned(_)) => None,
             None | Some(nv_stx_types::PublicVersionId::Null) => a
                 .caller_is_owner
                 .filter(|_| !self.omit_evaluated)
-                .map(|_| head_generation),
+                .map(|_| selected),
         };
     }
 

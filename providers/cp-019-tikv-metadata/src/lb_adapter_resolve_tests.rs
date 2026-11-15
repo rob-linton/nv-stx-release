@@ -524,7 +524,7 @@ fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) ->
         range: None,
         window_pages: 1,
         lineage_aware: false,
-        expected_generation: None,
+        expected_selection: None,
     }
 }
 
@@ -2965,7 +2965,7 @@ fn s35_a_plan_encoded_past_the_meta_1_bound_is_refused_never_truncated() {
 fn s47_creator_owner_pin_a_matching_generation_serves_and_a_moved_head_refuses_unread() {
     let fx = fixture();
     let pinned = |r: ResolveRead, g: u8| ResolveRead {
-        expected_generation: Some(gen_(g)),
+        expected_selection: Some(EvaluatedSelection::Version(gen_(g))),
         ..r
     };
     let null_req = || {
@@ -3051,14 +3051,64 @@ fn s47_creator_owner_pin_a_matching_generation_serves_and_a_moved_head_refuses_u
         Some(md::MD_SELECTION_MOVED)
     );
     // PRESERVE: no field, as before (the shape refuses a pin beside a named version before any read)
-    assert_eq!(req().expected_generation, None);
-    let named = ResolveRead {
-        expected_generation: Some(gen_(0x77)),
-        ..req_with(
-            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
-            KEY,
-            PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
-        )
+    assert_eq!(req().expected_selection, None);
+    for pin in [
+        EvaluatedSelection::Version(gen_(0x77)),
+        EvaluatedSelection::NoVersion,
+    ] {
+        let named = ResolveRead {
+            expected_selection: Some(pin),
+            ..req_with(
+                ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+                KEY,
+                PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+            )
+        };
+        assert!(wire::encode_resolve_read(&named).is_err(), "{pin:?}");
+    }
+}
+
+/// S4.7 task 3, the existence-oracle fix (request field 9 `expected_none`; ruled by the SEAM-03 and SEAM-14 owners,
+/// graded MAJOR by the XO), security-relevant (CREATOR OWNER on a missing key decides as "Other").
+/// ALLOW: pinned to nothing and still nothing (no head), the answer is exactly the unpinned read's no-such-key refusal.
+/// DENY: pinned to nothing but a key created since (the head now selects a version) is `MD_SELECTION_MOVED`, serving
+/// nothing; pinned to a version but the key deleted since (no head) is `MD_SELECTION_MOVED` too, never the miss.
+#[test]
+fn s47_creator_owner_pin_no_version_matches_only_a_missing_key() {
+    let fx = fixture();
+    let none = ResolveRead {
+        expected_selection: Some(EvaluatedSelection::NoVersion),
+        ..req()
     };
-    assert!(wire::encode_resolve_read(&named).is_err());
+    let ad = adapter(&fx, store_with(&[]));
+    let unpinned = ask(&ad, &lb(), &req()).err();
+    assert!(
+        unpinned.is_some() && unpinned != Some(md::MD_SELECTION_MOVED),
+        "no head: the no-such-key answer {unpinned:?}"
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &none).err(),
+        unpinned,
+        "ALLOW: still nothing, the same answer"
+    );
+    assert_eq!(
+        ask(
+            &ad,
+            &lb(),
+            &ResolveRead {
+                expected_selection: Some(EvaluatedSelection::Version(gen_(0x77))),
+                ..req()
+            }
+        )
+        .err(),
+        Some(md::MD_SELECTION_MOVED),
+        "DENY: the version evaluated is gone"
+    );
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    assert!(ask(&ad, &lb(), &req()).is_ok(), "the key now exists");
+    assert_eq!(
+        ask(&ad, &lb(), &none).err(),
+        Some(md::MD_SELECTION_MOVED),
+        "DENY: a key created since serves nothing"
+    );
 }

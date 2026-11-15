@@ -290,7 +290,8 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
-                        versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None, evaluated=None):
+                        versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None, evaluated=None,
+                        evaluated_none=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
@@ -303,7 +304,9 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     S4.7 task 3: `is_owner` is field 12 (`optional bool caller_is_owner`): None: no field 12; True or False: that
     value, written even when False (explicit presence: false is not the unknown owner).
     S4.7 task 3 (the M1 pin): `evaluated` is field 13 (`optional bytes evaluated_generation`, an InternalGenerationId):
-    None: no field 13; bytes: those bytes (16 when valid)."""
+    None: no field 13; bytes: those bytes (16 when valid). `evaluated_none` is field 14 (`bool evaluated_none`, the
+    other member of the same `oneof evaluated`): None: no field 14; True or False: that value, written even when False
+    (a set oneof member is written whatever its value; the decoder refuses False)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -324,7 +327,8 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     c = b"" if caller is None else f_present(10, caller)
     om = b"" if is_owner is None else key(12, 0) + varint(1 if is_owner else 0)
     eg = b"" if evaluated is None else f_present(13, evaluated)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg
+    en = b"" if evaluated_none is None else key(14, 0) + varint(1 if evaluated_none else 0)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -337,16 +341,18 @@ def lb_ctx(guards=None):
 
 
 def resolve_read(ctx=b"default", bucket=BUCKET, key_=b"photos/cat.jpg", version=None, rng=None, window=4, aware=False,
-                 expected=None):
+                 expected=None, expected_none=None):
     """`aware`: S3.5 slice 3a field 7 `lineage_aware`, a proto3 bool (omitted when false).
-    `expected`: S4.7 task 3 (the M1 pin) field 8 `optional bytes expected_generation`, written when not None."""
+    `expected`: S4.7 task 3 (the M1 pin) field 8 `bytes expected_generation`, written when not None; `expected_none`
+    field 9 `bool expected_none`, the other member of the same `oneof expected`, written when not None (even False)."""
     ctx = lb_ctx() if ctx == b"default" else ctx
     version = sel_current() if version is None else version
     c = b"" if ctx is None else f_present(1, ctx)
     r = b"" if rng is None else f_present(5, rng)
     e = b"" if expected is None else f_present(8, expected)
+    en = b"" if expected_none is None else key(9, 0) + varint(1 if expected_none else 0)
     return (c + f_bytes(2, bucket) + f_bytes(3, key_) + f_bytes(4, version) + r + f_varint(6, window)
-            + f_varint(7, 1 if aware else 0) + e)
+            + f_varint(7, 1 if aware else 0) + e + en)
 
 
 def instance_ref(iid=INSTANCE, gen=2):
@@ -561,6 +567,8 @@ def cases():
         ("policy-state-answer-folders-owner-pinned", PA, "read-policy-state-folders", "the current version: field 12 true and field 13, the generation the head selected (S4.7 task 3 pin)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN)),
         ("policy-state-answer-folders-owner-pinned-null", PA, "read-policy-state-folders-null", "versionId=null: field 12 false and field 13 (S4.7 task 3 pin)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated=EVAL_GEN)),
         ("resolve-read-pinned", RR, "-", "the current version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN)),
+        ("policy-state-answer-folders-owner-none", PA, "read-policy-state-folders", "no object: field 12 false and field 14 evaluated_none, the head selected nothing (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True)),
+        ("resolve-read-pinned-none", RR, "-", "the current version pinned to nothing: field 9 expected_none (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=True)),
         ("resolve-read-pinned-null", RR, "-", "the null version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(version=sel_null(), expected=EVAL_GEN)),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
@@ -646,6 +654,11 @@ def cases():
         ("pa-evalgen-15", PA, "read-policy-state-folders", "evaluated_generation of 15 bytes (S4.7 task 3 pin)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN[:15])),
         ("pa-evalgen-17", PA, "read-policy-state-folders", "evaluated_generation of 17 bytes (S4.7 task 3 pin)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN + b"\x4e")),
         ("pa-evalgen-zero", PA, "read-policy-state-folders", "evaluated_generation all zero (S4.7 task 3 pin)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=bytes(16))),
+        ("pa-evalnone-false", PA, "read-policy-state-folders", "evaluated_none written false (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=False)),
+        ("pa-evalnone-owner-true", PA, "read-policy-state-folders", "evaluated_none beside caller_is_owner true: no object has no owner (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated_none=True)),
+        ("pa-evalnone-without-owner", PA, "read-policy-state-folders", "evaluated_none with no caller_is_owner beside it (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), evaluated_none=True)),
+        ("rr-expected-none-false", RR, "-", "expected_none written false (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=False)),
+        ("rr-expected-none-with-id", RR, "-", "expected_none beside a named version (S4.7 task 3, the existence-oracle fix)", resolve_read(version=sel_id(), expected_none=True)),
         ("rr-expected-15", RR, "-", "expected_generation of 15 bytes (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN[:15])),
         ("rr-expected-17", RR, "-", "expected_generation of 17 bytes (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN + b"\x4e")),
         ("rr-expected-zero", RR, "-", "expected_generation all zero (S4.7 task 3 pin)", resolve_read(expected=bytes(16))),

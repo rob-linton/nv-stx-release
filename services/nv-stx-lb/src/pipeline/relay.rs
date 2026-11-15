@@ -661,10 +661,10 @@ impl<C: MonotonicClock> Pipeline<C> {
     }
 
     /// [`Self::resolve_request_of`] for the decision `decided` of the request whose evidence is `ev` (a lineage
-    /// source's own decision included). (S4.7 task 3, the M1 pin) A decision that resolved `CREATOR OWNER` on the
-    /// version the head selected (`Decided::evaluated_generation`) pins that generation for `Current` and `Null`, so
-    /// CP-019 serves it or refuses `MD_SELECTION_MOVED`, never another version under that owner's grant. A named
-    /// version (`Id`) is pinned by its token and carries none.
+    /// source's own decision included). (S4.7 task 3, the M1 pin) A decision that resolved `CREATOR OWNER` on what the
+    /// head selected (`Decided::evaluated_selection`: a version, or `NoVersion` for a missing key) pins it for `Current`
+    /// and `Null`, so CP-019 serves that version (or still answers no such key) or refuses `MD_SELECTION_MOVED`, never
+    /// another version under that owner's decision. A named version (`Id`) is pinned by its token and carries none.
     pub(crate) fn resolve_request_for(
         ev: &VerifiedRequestEvidence,
         decided: &Decided,
@@ -693,8 +693,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S3.5 slice 3a: this lb guards a lineage version's reads itself ([`Pipeline::guard_lineage`]), and its
             // DELETE needs the plan, so CP-019 plans the version instead of refusing it
             lineage_aware: true,
-            expected_generation: decided
-                .evaluated_generation
+            expected_selection: decided
+                .evaluated_selection
                 .filter(|_| !matches!(version, PublicVersionSelector::Id(_))),
         }
     }
@@ -908,7 +908,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         // S4.7 task 3 (the M1 pin): a pinned GET never takes the unresolved hint path; it is routed by its pinned plan
         let hint = (pool.targets() > 1
             && r.p.op() == S3OperationId::GetObject
-            && r.decided.evaluated_generation.is_none())
+            && r.decided.evaluated_selection.is_none())
         .then(|| {
             super::holder_hint::slot(r.authority.scope(), &r.decided.bucket.bucket, key_bytes)
         });
@@ -1287,7 +1287,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // S4.7 task 3 (the M1 pin): a decision that resolved CREATOR OWNER on the version the head selected is
             // read only through a ResolveRead pinned to that generation (the resolved path below), never the worker's
             // own unresolved selection, which could be a version another writer put since
-            _ if r.decided.evaluated_generation.is_some() => None,
+            _ if r.decided.evaluated_selection.is_some() => None,
             None | Some(IfMatch::Any) => Some(Vec::new()),
             Some(IfMatch::Tags(t)) => match t.as_slice() {
                 [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),

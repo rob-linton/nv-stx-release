@@ -4850,7 +4850,7 @@ async fn s11_resolve_read(
             range: None,
             window_pages: 1,
             lineage_aware: true,
-            expected_generation: None,
+            expected_selection: None,
         })
     };
     // PRESERVE: A's endpoint

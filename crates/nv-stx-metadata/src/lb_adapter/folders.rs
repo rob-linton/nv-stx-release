@@ -25,13 +25,17 @@
 //!   refused): whether the `owner_principal` of the version `version_id` names (absent: the current version) is the
 //!   caller's principal, compared under the caller mapping's conditions (a `Present` folder, the same snapshot and
 //!   namespace). No identity row of the owner is read. A request names a version only beside a non-empty chain.
-//!   Absent is the only fallback, and it is never `false`: the owner is then unknown, never guessed.
-//! - **Pin** (S4.7 task 3, answer field 13 `evaluated_generation`, the orchestrator's MAJOR M1 fix, shape agreed with
-//!   the SEAM-03 owner): the `InternalGenerationId` the owner comparison used, present exactly when field 12 is and the
-//!   version was selected through the head (no `version_id`: the head's current version; `Null`: its null version or
-//!   the unversioned-current rule). Absent for a `Versioned` token, which already names its generation. Gated like
-//!   field 12. nv-stx-lb pins it into `ResolveRead` (request field 8 `expected_generation`), so the version it serves is
-//!   the one whose owner was compared, or nothing.
+//!   (The SEAM-14 rule, the existence-oracle fix) No object (no head, the selector finds no version, a token naming
+//!   none) is `false`, "Other", so a missing key decides as another's key does; a delete marker compares its own owner.
+//!   Absent is the read-error fallback only, and it is never `false`: the owner is then unknown, never guessed.
+//! - **Pin** (S4.7 task 3, the answer oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`, the
+//!   orchestrator's MAJOR M1 fix, shape agreed with the SEAM-03 owner): what the head selected for the owner
+//!   comparison, present exactly when field 12 is and the version was selected through the head (no `version_id`: the
+//!   head's current version; `Null`: its null version or the unversioned-current rule). Field 13 is that version's
+//!   `InternalGenerationId` (an object or a delete marker); field 14 (`true` only) says the head selected nothing, beside
+//!   `false` only. Absent for a `Versioned` token, which already names its generation. Gated like field 12. nv-stx-lb
+//!   pins it into `ResolveRead` (request oneof field 8 `expected_generation` / field 9 `expected_none`), so what it
+//!   serves is what the owner was compared on, or nothing.
 use core::num::NonZeroU64;
 
 use nv_stx_types::FolderPrefix;
@@ -341,19 +345,21 @@ pub(crate) fn check_caller_is_owner(
     Ok(())
 }
 
-/// (S4.7 task 3, the M1 pin) The rules of answer field 13 against its answer and request: gated exactly like field 12
+/// (S4.7 task 3, the M1 pin) The rules of the answer's oneof (field 13 `evaluated_generation`, field 14
+/// `evaluated_none`; the reasons name the oneof by field 13) against its answer and request: gated exactly like field 12
 /// (an open gate and a `Present` folder), only beside a field 12, and never for a request naming a `Versioned` token
-/// (whose generation is already pinned). [`check_caller_is_owner`] has already held field 12's rules.
+/// (whose generation is already pinned); `NoVersion` only beside `caller_is_owner = false` (no object has no owner).
+/// [`check_caller_is_owner`] has already held field 12's rules.
 pub(crate) fn check_evaluated_generation(
     bucket_has_folders: bool,
     folders: &[FolderAnswer],
     caller_is_owner: Option<bool>,
-    evaluated: bool,
+    evaluated: Option<super::EvaluatedSelection>,
     version_id: Option<nv_stx_types::PublicVersionId>,
 ) -> Result<(), ShapeReject> {
-    if !evaluated {
+    let Some(evaluated) = evaluated else {
         return Ok(());
-    }
+    };
     // SEAM-03 INV-MD-34: the pin travels only with the owner comparison it records
     if !bucket_has_folders {
         return Err(reject("evaluated_generation behind a closed gate"));
@@ -372,6 +378,10 @@ pub(crate) fn check_evaluated_generation(
         Some(nv_stx_types::PublicVersionId::Versioned(_))
     ) {
         return Err(reject("evaluated_generation for a named version"));
+    }
+    // SEAM-03 INV-MD-34: (the SEAM-14 "no object is Other" rule) nothing selected has no owner, never the caller
+    if evaluated == super::EvaluatedSelection::NoVersion && caller_is_owner == Some(true) {
+        return Err(reject("evaluated_none beside caller_is_owner true"));
     }
     Ok(())
 }

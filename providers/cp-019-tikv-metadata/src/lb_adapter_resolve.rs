@@ -13,8 +13,10 @@
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
 //! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
 //!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders. (S4.7 task 3, the M1 pin) With
-//!    `expected_generation` (field 8, `Current` or `Null` only), the generation the head selects must equal it, else
-//!    `MD_SELECTION_MOVED` before the version's rows are read: nothing is served, never the pinned older version;
+//!    `expected_selection` (the oneof of field 8 `expected_generation` and field 9 `expected_none`, `Current` or `Null`
+//!    only), what the head selects must be the same: that version, or still nothing (then the usual concealed answer).
+//!    Any difference is `MD_SELECTION_MOVED` before the version's rows are read: nothing is served, never the pinned
+//!    older version;
 //! 7. the plan, its token sealed by the adapter's long-lived `TokenSealer`, `check_shape` and encode.
 
 use core::num::NonZeroU64;
@@ -29,9 +31,9 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::lb_adapter::wire;
 use nv_stx_metadata::lb_adapter::{
-    CandidateHolder, LB_READ_PLAN_ENCODED_MAX, LayoutTag, LbReadPlan, LbVerifiedContext,
-    LineageSource, PageSummary, ReadPlanToken, TagEntry, UserMetadataEntry, bucket_name_ok,
-    release_state_from_code,
+    CandidateHolder, EvaluatedSelection, LB_READ_PLAN_ENCODED_MAX, LayoutTag, LbReadPlan,
+    LbVerifiedContext, LineageSource, PageSummary, ReadPlanToken, TagEntry, UserMetadataEntry,
+    bucket_name_ok, release_state_from_code,
 };
 use nv_stx_metadata::read_plan::{self, ReadPlanPayload};
 use nv_stx_metadata::records::derived_artifact::DerivedArtifact;
@@ -87,7 +89,7 @@ async fn prime_resolve<P: PolicySnapshot>(
         generation,
         &guard_keys,
         Vec::new(),
-        req.expected_generation,
+        req.expected_selection,
     )
     .await
 }
@@ -113,9 +115,10 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
     .await
 }
 
-/// [`prime_object_read`] for a read pinned to `pin` (S4.7 task 3, the M1 pin; `ResolveRead`'s `expected_generation`):
+/// [`prime_object_read`] for a read pinned to `pin` (S4.7 task 3, the M1 pin; `ResolveRead`'s `expected_selection`):
 /// round 2 primes the head's current version only when it is the pinned one, so a pin the head no longer selects
-/// reads no row of the version that replaced it (the read is then refused before any version row).
+/// (another version, or `NoVersion` where a version now is) reads no row of what replaced it (the read is then refused
+/// before any version row).
 #[allow(
     clippy::too_many_arguments,
     reason = "prime_object_read's seven and the pin; a struct for one private helper adds nothing"
@@ -128,7 +131,7 @@ async fn prime_object_read_pinned<P: PolicySnapshot>(
     generation: Option<InternalGenerationId>,
     guard_keys: &[PolicyGuardKey],
     extra: Vec<Vec<u8>>,
-    pin: Option<InternalGenerationId>,
+    pin: Option<EvaluatedSelection>,
 ) -> Result<(), MdError> {
     let version_keys = |generation: InternalGenerationId| {
         [
@@ -180,7 +183,7 @@ async fn prime_object_read_pinned<P: PolicySnapshot>(
         && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
             .ok()
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-        && pin.is_none_or(|p| p == generation)
+        && pin.is_none_or(|p| p == EvaluatedSelection::Version(generation))
     {
         second.extend(version_keys(generation));
     }
@@ -639,7 +642,9 @@ where
         let generation = match req.version {
             PublicVersionSelector::Id(t) => t.generation(),
             PublicVersionSelector::Current | PublicVersionSelector::Null => {
-                let head = read_record::<ObjectHead, _>(
+                // what the head selects, `None` for nothing (no head, or an empty selection); a selected id that does
+                // not parse is malformed and refused as before
+                let selected = match read_record::<ObjectHead, _>(
                     snap,
                     ObjectHeadKey {
                         bucket: req.bucket,
@@ -648,38 +653,51 @@ where
                     .encode_in(scope)?,
                 )
                 .await?
-                .ok_or_else(concealed)?;
-                let selected = if req.version != PublicVersionSelector::Null {
-                    head.current
-                } else if !head.null_version.is_empty() {
-                    head.null_version
-                } else {
-                    // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned bucket
-                    // (#1705's served case): there every version is the null version, so it is the current one. The
-                    // record is read in this snapshot; versioning never returns to Unversioned. On any other bucket
-                    // the empty null version stays concealed
-                    let record = read_record::<BucketRecord, _>(
-                        snap,
-                        BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
-                    )
-                    .await?
-                    .ok_or_else(concealed)?;
-                    if record.versioning == Versioning::Unversioned as i32 {
-                        head.current
-                    } else {
-                        Vec::new()
+                {
+                    None => None,
+                    Some(head) => {
+                        let selected = if req.version != PublicVersionSelector::Null {
+                            head.current
+                        } else if !head.null_version.is_empty() {
+                            head.null_version
+                        } else {
+                            // SEAM-03 INV-MD-34: a head written before slice 3a set `null_version` on a never-versioned
+                            // bucket (#1705's served case): there every version is the null version, so it is the
+                            // current one. The record is read in this snapshot; versioning never returns to
+                            // Unversioned. On any other bucket (or none) the empty null version stays concealed
+                            let record = read_record::<BucketRecord, _>(
+                                snap,
+                                BucketRecordKey { bucket: req.bucket }.encode_in(scope)?,
+                            )
+                            .await?;
+                            match record {
+                                Some(r) if r.versioning == Versioning::Unversioned as i32 => {
+                                    head.current
+                                }
+                                _ => Vec::new(),
+                            }
+                        };
+                        if selected.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                InternalGenerationId::from_bytes(id16(&selected)?)
+                                    .map_err(|_| malformed())?,
+                            )
+                        }
                     }
                 };
-                if selected.is_empty() {
-                    return Err(concealed());
-                }
-                let selected =
-                    InternalGenerationId::from_bytes(id16(&selected)?).map_err(|_| malformed())?;
-                // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) the generation nv-stx-lb's ReadPolicyState compared the
-                // owner on must be the one this snapshot's head selects for the same selector. A writer moved it in
-                // between: refused before the version's row is read, so nothing is served, and never the pinned
-                // older version, which may be in reclaim or below the GC safe point. Absent: as before the field
-                if req.expected_generation.is_some_and(|g| g != selected) {
+                // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) what nv-stx-lb's ReadPolicyState compared the owner on
+                // must be what this snapshot's head selects for the same selector: the same version, or still nothing.
+                // A writer moved it in between (another version, a key created, a key deleted): refused before the
+                // version's row is read, so nothing is served, and never the pinned older version, which may be in
+                // reclaim or below the GC safe point. Absent: as before the fields
+                let moved = match (req.expected_selection, selected) {
+                    (None, _) | (Some(EvaluatedSelection::NoVersion), None) => false,
+                    (Some(EvaluatedSelection::Version(g)), Some(s)) => g != s,
+                    (Some(_), _) => true,
+                };
+                if moved {
                     // SEAM-18 INV-TEL-10: the code only, never the key or a generation
                     tracing::info!(
                         code = ?md::MD_SELECTION_MOVED,
@@ -687,7 +705,8 @@ where
                     );
                     return Err(error(md::MD_SELECTION_MOVED));
                 }
-                selected
+                // the head absent, or selecting nothing, is the concealed answer (expected nothing included)
+                selected.ok_or_else(concealed)?
             }
         };
         // (iii) the version: absent answers as `resolve` does (M3; INV-MD-34)

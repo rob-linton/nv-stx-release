@@ -13,7 +13,7 @@
 //!    the lineage pin, graded MAJOR by the XO) for a source read through its head (no version ID, or `null`), an
 //!    answer that compared the caller with an owner (`caller_is_owner`, field 12) must name the generation it compared
 //!    (field 13), and that generation must be the source's own (`LineageSource` field 5, the version the plan's
-//!    snapshot found Released), else `MD_SELECTION_MOVED` (503 SlowDown): the owner decided is always the owner of the
+//!    snapshot found Released), else `MD_SELECTION_MOVED` (503 SlowDown; field 14 `NoVersion` too, the source gone): the owner decided is always the owner of the
 //!    bytes the derived output came from, never a later overwrite's. A fresh plan, from the client's retry, is what
 //!    follows a move, so nothing is re-decided here. No owner answered (no folder, no caller principal, a closed gate,
 //!    or a storage without HELLO bit 24): no compare. A Versioned source is exact already;
@@ -26,7 +26,7 @@
 
 use nv_stx_errors::{ErrorCode, RetryClass, auz, ext, md};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{LbReadPlan, LineageSource};
+use nv_stx_metadata::lb_adapter::{EvaluatedSelection, LbReadPlan, LineageSource};
 use nv_stx_s3::adapter::S3Error;
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
@@ -187,7 +187,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(auz::AUZ_DENIED);
         }
         // S4.7 task 3, the lineage pin: before any decision, so no owner of another version is ever decided on
-        owner_pinned_to(source, answer.caller_is_owner, answer.evaluated_generation)?;
+        owner_pinned_to(source, answer.caller_is_owner, answer.evaluated_selection)?;
         authz::decide(&parts, &answer).map(|_| ())
     }
 }
@@ -198,21 +198,22 @@ impl<C: MonotonicClock> Pipeline<C> {
 /// - no owner answered (field 12 absent: no folder, no caller principal, a closed gate, or no HELLO bit 24): yes, no
 ///   pin is needed and the folder layer treats the owner as unknown;
 /// - an owner answered for a source read through its head (no version ID, or `null`): only beside field 13 naming the
-///   source's own generation; field 13 absent, or naming another version (the source overwritten since the plan's
-///   snapshot), is `MD_SELECTION_MOVED`, a 503 SlowDown the client retries with a fresh plan.
+///   source's own generation; the oneof absent, naming another version (the source overwritten since the plan's
+///   snapshot), or `NoVersion` (field 14: the source vanished since the plan) is `MD_SELECTION_MOVED`, a 503 SlowDown
+///   the client retries with a fresh plan.
 ///
 /// # Errors
 /// `MD_SELECTION_MOVED` as above.
 pub(super) fn owner_pinned_to(
     source: &LineageSource,
     caller_is_owner: Option<bool>,
-    evaluated: Option<nv_stx_types::id::InternalGenerationId>,
+    evaluated: Option<EvaluatedSelection>,
 ) -> Result<(), ErrorCode> {
     if matches!(source.version_id, Some(PublicVersionId::Versioned(_))) || caller_is_owner.is_none()
     {
         return Ok(());
     }
-    if evaluated == Some(source.generation) {
+    if evaluated == Some(EvaluatedSelection::Version(source.generation)) {
         return Ok(());
     }
     // SEAM-18 INV-TEL-10: the code and which case only, never the source's bucket, key, principal or generation

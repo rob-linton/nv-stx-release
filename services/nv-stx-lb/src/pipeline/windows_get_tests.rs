@@ -10,6 +10,7 @@
 use prost::Message as _;
 
 use super::*;
+use nv_stx_metadata::lb_adapter::EvaluatedSelection::{NoVersion, Version};
 
 /// `FILE_READ_DATA`.
 const READ: u32 = 1;
@@ -710,8 +711,9 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
     // head-selected version only: so the answer is checked against the worst-case request naming `null` (its version
     // field is shorter than a token's, and the request's own bound is checked above with the token)
     answer.caller_is_owner = Some(true);
-    answer.evaluated_generation =
-        Some(nv_stx_types::id::InternalGenerationId::from_bytes([0xFF; 16]).unwrap());
+    answer.evaluated_selection = Some(Version(
+        nv_stx_types::id::InternalGenerationId::from_bytes([0xFF; 16]).unwrap(),
+    ));
     let mut null_req = req.clone();
     null_req.version_id = Some(nv_stx_types::PublicVersionId::Null);
     // the answer is checked against the worst-case request (one answer per prefix)
@@ -1065,7 +1067,8 @@ fn s47_creator_owner_an_explicit_version_resolves_its_own_owner() {
 /// deny, then explicit allows for A ([`user`]) and for B (`S-1-5-21-111-222-333-2002`); the object put by A:
 /// - ALLOW: B's GET and HEAD (the deny names the owner A, never B, so it is left out for B);
 /// - DENY: A's GET (the deny names A's own SID, ahead of A's allow);
-/// - DENY: with the owner unknown (no version row answered), the deny cannot be resolved, so B is refused as well.
+/// - DENY: with the owner unknown (a read error on the owner's rows: the double answers no owner), the deny cannot be
+///   resolved, so B is refused as well.
 #[test]
 fn s47_creator_owner_another_owners_deny_leaves_a_third_party_allowed() {
     let canonical = || {
@@ -1142,7 +1145,7 @@ fn s47_creator_owner_pin_deny_an_overwrite_after_the_policy_read_serves_no_byte_
     );
     assert_eq!(
         *d.expected_requests.lock().unwrap(),
-        vec![Some(double::golden_generation())],
+        vec![Some(Version(double::golden_generation()))],
         "one ResolveRead, pinned to v1, the version whose owner was compared"
     );
     let (a, d) = answers(
@@ -1155,7 +1158,7 @@ fn s47_creator_owner_pin_deny_an_overwrite_after_the_policy_read_serves_no_byte_
     assert_head_denied(&a[0], "A's HEAD after B's overwrite");
     assert_eq!(
         *d.expected_requests.lock().unwrap(),
-        vec![Some(double::golden_generation())]
+        vec![Some(Version(double::golden_generation()))]
     );
 }
 
@@ -1180,7 +1183,10 @@ fn s47_creator_owner_pin_deny_a_head_that_moves_again_is_503_slowdown() {
     );
     assert_eq!(
         *d.expected_requests.lock().unwrap(),
-        vec![Some(double::golden_generation()), Some(pin_gen(0x92))],
+        vec![
+            Some(Version(double::golden_generation())),
+            Some(Version(pin_gen(0x92)))
+        ],
         "two ResolveReads, each pinned to the version its decision compared; no unpinned fallback"
     );
 }
@@ -1205,7 +1211,7 @@ fn s47_creator_owner_pin_allow_an_unchanged_head_is_served_with_no_extra_round_t
     assert!(written.ends_with(SERVED_BYTES), "the body: {written:?}");
     assert_eq!(
         *d.expected_requests.lock().unwrap(),
-        vec![Some(double::golden_generation())]
+        vec![Some(Version(double::golden_generation()))]
     );
     assert_eq!(
         (
@@ -1228,7 +1234,7 @@ fn s47_creator_owner_pin_allow_an_unchanged_head_is_served_with_no_extra_round_t
     assert_head_served(&a, "A's HEAD, no folder");
     assert_eq!(
         *pinned.expected_requests.lock().unwrap(),
-        vec![Some(double::golden_generation())]
+        vec![Some(Version(double::golden_generation()))]
     );
     assert_eq!(*unpinned.expected_requests.lock().unwrap(), vec![None]);
     assert_eq!(
@@ -1447,8 +1453,8 @@ fn s47_creator_owner_lineage_an_unchanged_source_is_served_with_no_source_resolv
     assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
 }
 
-/// The compare itself, case by case (nv-stx5's (a), (b) and (c); a Versioned source is exact already): which answers a
-/// source may be decided on.
+/// The compare itself, case by case (nv-stx5's (a), (b) and (c); a Versioned source is exact already; a `NoVersion`
+/// answer, the source gone since the plan, is a move too): which answers a source may be decided on.
 #[test]
 fn s47_creator_owner_lineage_the_compare_follows_fields_12_and_13() {
     use nv_stx_types::version::{PublicVersionId, VersionToken};
@@ -1478,18 +1484,24 @@ fn s47_creator_owner_lineage_the_compare_follows_fields_12_and_13() {
         );
         // (b) another generation
         assert_eq!(
-            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(other)),
+            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(Version(other))),
             moved,
             "{what} (b)"
         );
+        // the source vanished since the plan (field 14, beside "Other")
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(false), Some(NoVersion)),
+            moved,
+            "{what} NoVersion"
+        );
         // the source's own generation
         assert_eq!(
-            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(g)),
+            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(Version(g))),
             Ok(()),
             "{what} same"
         );
         assert_eq!(
-            crate::pipeline::lineage::owner_pinned_to(s, Some(false), Some(g)),
+            crate::pipeline::lineage::owner_pinned_to(s, Some(false), Some(Version(g))),
             Ok(()),
             "{what} same, not owner"
         );
@@ -1504,5 +1516,134 @@ fn s47_creator_owner_lineage_the_compare_follows_fields_12_and_13() {
         crate::pipeline::lineage::owner_pinned_to(&versioned, Some(true), None),
         Ok(()),
         "Versioned: exact already"
+    );
+}
+
+// --- S4.7 task 3, the existence-oracle fix (graded MAJOR by the XO; ruled by the SEAM-03 and SEAM-14 owners): no object
+// is "Other", never unknown, and the pin holds "nothing" exactly as it holds a version ---------------------------------
+
+/// The `CREATOR OWNER` deny ahead of explicit read allows for A ([`user`]) and for B (`S-1-5-21-111-222-333-2002`).
+fn creator_owner_deny_then_allows() -> Vec<u8> {
+    sd(&[
+        (DENY, OI, READ, creator_owner()),
+        (ALLOW, OI, READ, user()),
+        (ALLOW, OI, READ, acct(2002)),
+    ])
+}
+
+/// `d` with its key `own/dir/k` missing (no head) until an overwrite lands.
+fn missing_key(d: Double) -> Double {
+    *d.missing.lock().unwrap() = true;
+    d
+}
+
+/// The rendered error document of `a` with its request and host IDs taken out (they differ per request by design).
+fn error_body(a: &Answer) -> String {
+    let wire = String::from_utf8_lossy(&render::frame(&a.response, a.head_only, !a.keep_alive))
+        .into_owned();
+    let body = wire
+        .split("\r\n\r\n")
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    let cut = |s: &str, tag: &str| match (s.find(&format!("<{tag}>")), s.find(&format!("</{tag}>")))
+    {
+        (Some(a), Some(b)) => format!("{}{}", &s[..a], &s[b..]),
+        _ => s.to_string(),
+    };
+    cut(&cut(&body, "RequestId"), "HostId")
+}
+
+/// DENY, no oracle: under a folder whose only read grant is `CREATOR OWNER`, B asking for a key A owns and B asking for
+/// a key that does not exist are the same refusal, a caller denied by policy: 403 `AccessDenied` with the same code
+/// and the same error document (request IDs aside), and the same HEAD. Before the fix a missing key's owner was
+/// unknown, which a `CREATOR OWNER` deny turned into a 403 where another's existing key answered 200 (the oracle the
+/// next test closes); here both are "Other".
+#[test]
+fn s47_creator_owner_oracle_a_missing_key_and_anothers_key_are_the_same_403() {
+    let (exists, _, written) = served_get(
+        "p-s47or-exists",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        as_other("GET", ""),
+    );
+    let (missing, d, missing_written) = served_get(
+        "p-s47or-missing",
+        missing_key(creator_owner_world(Vec::new())),
+        as_other("GET", ""),
+    );
+    assert_refused(&exists, 403, "AccessDenied", "B, A's key");
+    assert_refused(&missing, 403, "AccessDenied", "B, no such key");
+    assert_eq!(exists.code, missing.code, "the same code");
+    assert_eq!(
+        error_body(&exists),
+        error_body(&missing),
+        "the same document"
+    );
+    assert!(no_served_byte(&written) && no_served_byte(&missing_written));
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        0,
+        "decided before any read: nothing tells the key's absence"
+    );
+    let (h_exists, _) = one(
+        "p-s47or-exists-head",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        as_other("HEAD", ""),
+    );
+    let (h_missing, _) = one(
+        "p-s47or-missing-head",
+        missing_key(creator_owner_world(Vec::new())),
+        as_other("HEAD", ""),
+    );
+    assert_head_denied(&h_exists, "B's HEAD, A's key");
+    assert_head_denied(&h_missing, "B's HEAD, no such key");
+}
+
+/// ALLOW (the oracle itself): beside a `CREATOR OWNER` deny, B's own allow reads a key that does not exist and is never
+/// created: B is "Other" (the deny names the owner, and there is none), so the decision allows, the `ResolveRead` is
+/// pinned to `NoVersion`, still nothing is there, and B gets the plain 404 `NoSuchKey`, as for a key A owns B gets the
+/// object (200), never the 403 an unknown owner gave. One ResolveRead, pinned to nothing.
+#[test]
+fn s47_creator_owner_oracle_an_unchanged_missing_key_is_404_for_a_reader() {
+    let (a, d, written) = served_get(
+        "p-s47or-404",
+        missing_key(creator_owner_world_of(
+            creator_owner_deny_then_allows(),
+            Vec::new(),
+        )),
+        as_other("GET", ""),
+    );
+    assert_refused(&a, 404, "NoSuchKey", "B's GET of a key that does not exist");
+    assert!(no_served_byte(&written));
+    assert_eq!(*d.expected_requests.lock().unwrap(), vec![Some(NoVersion)]);
+    assert_eq!(d.calls(double::RESOLVE_READ), 1, "one pinned ResolveRead");
+    // and A's key, for B: the object
+    let (a, _, written) = served_get(
+        "p-s47or-200",
+        creator_owner_world_of(creator_owner_deny_then_allows(), vec![put_by(None, OWNER)]),
+        as_other("GET", ""),
+    );
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+}
+
+/// DENY: a key created between the policy read and the `ResolveRead`. B is decided as "Other" on the missing key (its
+/// own allow beside the `CREATOR OWNER` deny), its `ResolveRead` pinned to `NoVersion`; B's own PUT lands first, so
+/// CP-019 finds a version where none was (`MD_SELECTION_MOVED`, nothing served). The retry decides on the new owner, B
+/// itself, whose `CREATOR OWNER` deny now applies: 403, no byte, and no second ResolveRead.
+#[test]
+fn s47_creator_owner_oracle_a_key_created_after_the_policy_read_serves_nothing() {
+    let d = missing_key(creator_owner_world_of(
+        creator_owner_deny_then_allows(),
+        Vec::new(),
+    ));
+    d.overwrites.lock().unwrap().push((pin_gen(0x93), OTHER));
+    let (a, d, written) = served_get("p-s47or-created", d, as_other("GET", ""));
+    assert_refused(&a, 403, "AccessDenied", "B after its own key appeared");
+    assert!(no_served_byte(&written), "no byte: {written:?}");
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![Some(NoVersion)],
+        "one ResolveRead, pinned to nothing; the retry denied before any read"
     );
 }
