@@ -109,7 +109,8 @@ pub struct TenantBootstrap {
 
 impl core::fmt::Debug for TenantBootstrap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        // SEAM-14 INV-AUZ-41, INV-AUZ-42: a login name and a verifier never reach a log
+        // SEAM-14 INV-AUZ-41: a login name never reaches a log
+        // SEAM-14 INV-AUZ-42: a verifier never reaches a log
         f.debug_struct("TenantBootstrap")
             .field("trust_domain", &self.trust_domain)
             .field("cluster_id", &self.cluster_id)
