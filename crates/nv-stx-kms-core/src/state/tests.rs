@@ -61,7 +61,8 @@ use crate::state::records::{
     AuthorityRecord, BepRecord, DestroyIntent, DestroyStage, KeyClass, KeyLineageRecord,
     KeyMaterialRef, KeyPolicyRecord, KeyVersionRecord, MAX_SEAL_NONCES, NamespaceKeyDomainRecord,
     OfficerPolicy, PolicyPool, PolicyRate, PolicySignature, RevocationClass, RevocationReason,
-    RevocationRecord, StoreMetaRecord, TrustDomain, VersionSealLog, WRAP_ALG_KMS_KWP_CTX_V1,
+    RevocationRecord, SecurityDomainRecord, StoreMetaRecord, TrustDomain, VersionSealLog,
+    WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
     EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
@@ -892,6 +893,34 @@ fn small_record_codecs() {
     let bytes = round_trip(&bep_rec());
     common_refusals::<BepRecord>(&bytes);
     refused_at::<BepRecord>(&bytes, 20, &[0, 0], RecordError::Invalid("suite_code"));
+
+    // 0x2211 (slice 2c): golden bytes (struct code, schema 1, the security domain, suite code and version), the
+    // shared refusals, and suite 0x0000 and `none` refused on both sides
+    let sdr = SecurityDomainRecord {
+        security_domain: sd(),
+        suite_code: 0x0202,
+        suite_version: 1,
+    };
+    let bytes = round_trip(&sdr);
+    let mut want = vec![0x22, 0x11, 0x00, 0x01];
+    want.extend_from_slice(sd().as_bytes());
+    want.extend([0x02, 0x02, 0x00, 0x01]);
+    assert_eq!(bytes, want);
+    common_refusals::<SecurityDomainRecord>(&bytes);
+    refused_at::<SecurityDomainRecord>(&bytes, 20, &[0, 0], RecordError::Invalid("suite_code"));
+    refused_at::<SecurityDomainRecord>(
+        &bytes,
+        20,
+        &[0x02, 0x01],
+        RecordError::Invalid("suite_code"),
+    );
+    for suite_code in [0, 0x0201] {
+        let bad = SecurityDomainRecord { suite_code, ..sdr };
+        assert_eq!(
+            bad.to_record_bytes().unwrap_err(),
+            RecordError::Invalid("suite_code")
+        );
+    }
 
     let lb = AssignmentRecord {
         admitted_role: ServiceRole::Lb,
