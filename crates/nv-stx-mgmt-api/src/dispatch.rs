@@ -16,7 +16,7 @@
 //!   plugin binding) is not a scope: its ID travels in `path_params` as the path's canonical text, which the handler
 //!   re-parses to its typed ID, and neither `path_params` nor `query` ever reaches an authorization evaluate.
 //! - **Parameter bounds.** `path_params`: at most [`MAX_PATH_PARAMS`], each name once, a name matching
-//!   `[a-z][a-z0-9_]{0,63}`, a value of 1..=[`MAX_PATH_PARAM_VALUE_BYTES`] printable ASCII bytes without `/`. `query`:
+//!   `[a-z][a-z0-9_]{0,63}`, a value of 1..=[`MAX_PATH_PARAM_VALUE_BYTES`] visible ASCII bytes (0x21..=0x7E: no space) without `/`. `query`:
 //!   at most [`MAX_PARAMS`], a name of 1..=[`MAX_PARAM_NAME_BYTES`] bytes, a value of at most [`MAX_PARAM_VALUE_BYTES`].
 //!   Any violation, in either field, is the one [`DispatchRefusal::Params`] ([`params_breach`] names the field and the
 //!   bound). At an inner hop it is an agent defect, refused as `ERR_MALFORMED_MESSAGE` with a warn naming the field and
@@ -537,7 +537,7 @@ pub struct ParamsBreach {
 /// (S5.8 slice 1, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7.
 ///
 /// - **`path_params`:** at most [`MAX_PATH_PARAMS`] entries; names unique and matching `[a-z][a-z0-9_]{0,63}`; values
-///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII (0x21..=0x7E) with no `/`.
+///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of visible ASCII (0x21..=0x7E: no space) with no `/`.
 /// - **`query`:** at most [`MAX_PARAMS`] entries; names 1..=[`MAX_PARAM_NAME_BYTES`] bytes; values at most
 ///   [`MAX_PARAM_VALUE_BYTES`] bytes.
 ///
