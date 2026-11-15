@@ -30,6 +30,11 @@
 //! 5. `REQUEST` `UnwrapDeks` → the whole-entry rows and per-item checks of SEAM-22 §3.10 "Remote unwrap"; each granted
 //!    item is unwrapped through CP-022 under the KMS's own version record and derived `WrapContext v1`, and the answer
 //!    carries one DEK or status per item (`SECRET_BODY` when a DEK is carried). Nothing is written for it.
+//! 6. (S4.3) `REQUEST` `RewrapEnvelopes` → the whole-entry rows and per-item checks of SEAM-22 §3.10 "Same-profile
+//!    rewrap"; each granted item's DEK is moved through CP-022 from its `DecryptOnly` source version to the `Active`
+//!    target under the KMS's own version records and the two derived `WrapContext v1`, inside one custody call, and the
+//!    answer carries one new WRAPPED_DEK value or status per item (never `SECRET_BODY`: no DEK leaves the KMS). Nothing
+//!    is written for it.
 //!
 //! **Material.** An `AcquireLease` grant carries none (the genesis policy admits only `prewrapped-pool`). Pool DEKs
 //! leave only as above; every DEK the server holds sits in a locked slot until it is copied into a wiped frame buffer.
@@ -57,7 +62,8 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{NegotiatedSecurity, PeerAuthAlg, TlsProfile, verify_negotiated};
 use nv_stx_kms_core::policy::{
     AuditIndex, AuditReserveTier, DenyDetail, DenyRow, KeyVersionState, LeaseDecision, LeaseKind,
-    LeaseProposal, LeaseRecord, Recipient, SessionFacts, StateView, UnwrapItem, decide_lease,
+    LeaseProposal, LeaseRecord, Recipient, RewrapGrant, RewrapItem, SessionFacts, StateView,
+    UnwrapItem, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
 use nv_stx_kms_core::state::store::NamespaceRoots;
@@ -581,8 +587,8 @@ impl Session<'_> {
         Ok((ack, admitted))
     }
 
-    /// One request (`AcquireLease`, `IssueDekBatch` or `UnwrapDeks`): the decision over the store's view, as a
-    /// `RESPONSE` body.
+    /// One request (`AcquireLease`, `IssueDekBatch`, `UnwrapDeks` or `RewrapEnvelopes`): the decision over the store's
+    /// view, as a `RESPONSE` body.
     fn answer(&self, a: &Admitted, req: &wire::Request, body: &[u8]) -> wire::Response {
         // a request names the session's own scope (SEAM-15 §3.12.1); the codec tied the key domain to it
         if req.scope != a.scope {
@@ -596,6 +602,9 @@ impl Session<'_> {
                 ("IssueDekBatch", self.issue_dek_batch(a, req, b))
             }
             Some(wire::request::Body::UnwrapDeks(u)) => ("UnwrapDeks", self.unwrap_deks(a, req, u)),
+            Some(wire::request::Body::RewrapEnvelopes(r)) => {
+                ("RewrapEnvelopes", self.rewrap_envelopes(a, req, r))
+            }
             None => return refusal(KeyStatus::ProtocolViolation, None),
         };
         match r {
@@ -1061,6 +1070,137 @@ impl Session<'_> {
             )),
         })
     }
+
+    /// One `RewrapEnvelopes` (SEAM-22 §3.10 "Same-profile rewrap"): the whole-entry rows and the per-item checks decide
+    /// over the store's view; each granted item's DEK is moved through CP-022 from the source version to the target
+    /// under the KMS's own version records and the two `WrapContext v1` the decision derived (never a context, key ID
+    /// or version record the client named). The new WRAPPED_DEK keeps the item's `wrap_alg` and release mode, names
+    /// the target version, and carries neither `KEY_RECORD_SIG_ALG` nor `RELEASE_TRANSPORT` (no key was released).
+    /// Nothing is written: no lease record exists for this kind, and no K1 store exists yet (module docs).
+    fn rewrap_envelopes(
+        &self,
+        a: &Admitted,
+        req: &wire::Request,
+        r: &wire::RewrapEnvelopes,
+    ) -> Result<wire::Response, String> {
+        let domain = r.domain().map_err(|e| format!("domain: {e}"))?;
+        let to = r.to_version().map_err(|e| format!("to_version: {e}"))?;
+        let mut items = Vec::with_capacity(r.items.len());
+        for i in &r.items {
+            let (key_context, wrapped) = i.parts().map_err(|e| format!("item: {e}"))?;
+            items.push(RewrapItem {
+                key_context,
+                wrapped_dek_value: wrapped.to_vec(),
+            });
+        }
+        let scope: NamespaceScope = *domain.scope();
+        let at = qualified_now(a.node)?;
+        let proposal = LeaseProposal {
+            request_id: request_id(req)?,
+            body_digest: [0u8; 32],
+            // not read for this kind
+            lease_id: LeaseId::from_bytes(random16()?).map_err(|e| format!("lease id: {e:?}"))?,
+            session: self.facts(a, scope, &at)?,
+            kind: LeaseKind::Rewrap {
+                to,
+                items: items.clone(),
+            },
+            domain,
+            selector: KeySelector::CurrentForWrite,
+            // the KMS unwraps the source and wraps the target (SEAM-22 §3.10 "Same-profile rewrap")
+            ops: KeyOps::WRAP.union(KeyOps::UNWRAP),
+            mode: ReleaseMode::PrewrappedPool,
+            requested_ttl_ms: 0,
+            leader_received_at: at,
+        };
+        let applied = *self
+            .auth
+            .applied
+            .lock()
+            .map_err(|_| "the entry lock is poisoned")?;
+        let index = applied.checked_add(1).ok_or("entry index overflow")?;
+        let store = self.auth.store()?;
+        let view = store
+            .view(self.auth.view_ctx(index, at))
+            .map_err(|e| format!("store view: {e}"))?;
+        let decided = match decide_lease(&view, &proposal) {
+            LeaseDecision::Rewrapped { items, .. } => items,
+            LeaseDecision::Denied(status, detail) => {
+                if let Some(fault) = view.fault() {
+                    tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
+                }
+                tracing::info!(status = status.name(), row = ?detail.row, "RewrapEnvelopes refused");
+                return Ok(refusal(status, Some(detail)));
+            }
+            other => return Err(format!("a Rewrap decided as {other:?}")),
+        };
+        let record = |key: &nv_stx_kms_proto::keyref::KeyRef| {
+            view.version_record(&scope, key.key_id(), key.version())
+                .map_err(|e| {
+                    tracing::error!(code = e.code().unwrap_or("-"), error = %e, "a store read failed");
+                    KeyStatus::KeyUnavailable
+                })
+                .and_then(|r| r.ok_or(KeyStatus::KeyUnavailable))
+        };
+        let rewrap_one = |item: &RewrapItem, grant: RewrapGrant| -> Result<Vec<u8>, KeyStatus> {
+            let mut wd = WrappedDek::from_bytes(&item.wrapped_dek_value)
+                .map_err(|_| KeyStatus::EnvelopeInvalid)?;
+            let (source, target) = (record(&grant.source)?, record(&grant.target)?);
+            // SEAM-15 INV-KEY-14: (nv-stx7's condition) both contexts are the decision's, derived from the KMS's
+            // records and the checked envelope, never taken from the request
+            let moved = pool::rewrap(
+                &self.auth.roots,
+                &source,
+                grant.source_context,
+                &wd.wrapped,
+                &target,
+                grant.target_context,
+            )?;
+            wd.key_version = grant.target.version();
+            wd.wrapped = moved.to_vec();
+            wd.release_mode = grant.release_mode;
+            wd.sig_alg = None;
+            wd.release_transport = None;
+            wd.to_bytes().map_err(|_| KeyStatus::KeyUnavailable)
+        };
+        let mut outcomes = Vec::with_capacity(decided.len());
+        let mut granted = 0u32;
+        for (item, outcome) in items.iter().zip(decided) {
+            // the step is for audit and tests; the client receives the status only
+            let result = outcome
+                .map_err(|refused| refused.status)
+                .and_then(|grant| rewrap_one(item, grant));
+            outcomes.push(wire::RewrappedEnvelope {
+                outcome: Some(match result {
+                    Ok(value) => {
+                        granted = granted.saturating_add(1);
+                        wire::rewrapped_envelope::Outcome::WrappedDekValue(value)
+                    }
+                    Err(status) => {
+                        wire::rewrapped_envelope::Outcome::Status(u32::from(status.code()))
+                    }
+                }),
+            });
+        }
+        if let Some(fault) = view.fault() {
+            return Err(format!("store read: {fault}"));
+        }
+        // SEAM-15 INV-KEY-27: counts only, never a key byte
+        tracing::info!(
+            items = outcomes.len(),
+            granted,
+            to = to.get(),
+            entry = index,
+            "RewrapEnvelopes answered"
+        );
+        Ok(wire::Response {
+            status: u32::from(KeyStatus::Ok.code()),
+            error: None,
+            body: Some(wire::response::Body::RewrappedEnvelopes(
+                wire::RewrapEnvelopesResult { items: outcomes },
+            )),
+        })
+    }
 }
 
 /// The request's `KeyRequestId` (the codec checked it is 16 non-zero bytes).
@@ -1076,7 +1216,7 @@ fn request_id(req: &wire::Request) -> Result<KeyRequestId, String> {
 /// custody session per call, bound to the version's namespace. A version with other material (a decision-only
 /// provider handle, a destroyed key) or wrapped under another NRK or construction releases nothing.
 mod pool {
-    use nv_stx_kms_core::custody::{PoolDek, SecretSlot, WrapContext};
+    use nv_stx_kms_core::custody::{KEY_WRAP_V1_WRAPPED_LEN, PoolDek, SecretSlot, WrapContext};
     use nv_stx_kms_core::state::records::KeyVersionRecord;
     use nv_stx_kms_core::state::store::NamespaceRoots;
     use nv_stx_kms_proto::registry::KeyStatus;
@@ -1118,13 +1258,34 @@ mod pool {
         }
     }
 
+    /// One pool DEK moved from `source`'s KEK under `source_ctx` to `target`'s KEK under `target_ctx`, inside one
+    /// custody call: the new wrap only. A build without CP-022 rewraps nothing: `PROFILE_UNSUPPORTED`.
+    pub(super) fn rewrap(
+        roots: &NamespaceRoots,
+        source: &KeyVersionRecord,
+        source_ctx: WrapContext,
+        wrapped: &[u8],
+        target: &KeyVersionRecord,
+        target_ctx: WrapContext,
+    ) -> Result<[u8; KEY_WRAP_V1_WRAPPED_LEN], KeyStatus> {
+        #[cfg(feature = "provider-cp-022")]
+        {
+            imp::rewrap(roots, source, source_ctx, wrapped, target, target_ctx)
+        }
+        #[cfg(not(feature = "provider-cp-022"))]
+        {
+            let _ = (roots, source, source_ctx, wrapped, target, target_ctx);
+            Err(KeyStatus::ProfileUnsupported)
+        }
+    }
+
     #[cfg(feature = "provider-cp-022")]
     mod imp {
         use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
         use nv_stx_kms_core::custody::{
-            CustodyProviderId, KMS_KWP_CTX_V1, NamespaceSession, PoolDek, PoolKek,
-            ProviderCredentialRef, ProviderOperation, ProviderResult, SecretSlot, WrapContext,
-            kek_wrap_context,
+            CustodyProviderId, KEY_WRAP_V1_WRAPPED_LEN, KMS_KWP_CTX_V1, NamespaceScope,
+            NamespaceSession, PoolDek, PoolKek, ProviderCredentialRef, ProviderOperation,
+            ProviderResult, SecretSlot, WrapContext, kek_wrap_context,
         };
         use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
         use nv_stx_kms_core::state::store::NamespaceRoots;
@@ -1133,37 +1294,73 @@ mod pool {
         /// The custody provider ID of a pool session (in memory only; nothing persists it).
         const POOL_SESSION_PROVIDER: [u8; 16] = *b"nvstx-kms-pool-1";
 
-        fn with_session<R>(
-            roots: &NamespaceRoots,
-            record: &KeyVersionRecord,
-            op: impl FnOnce(&mut NamespaceSession, PoolKek<'_>) -> Result<R, KeyStatus>,
-        ) -> Result<R, KeyStatus> {
+        /// `record`'s KEK, lent for one call: its `Software` form under the namespace's NRK and the NRK's slot.
+        fn lend<'a>(
+            roots: &'a NamespaceRoots,
+            record: &'a KeyVersionRecord,
+        ) -> Result<PoolKek<'a>, KeyStatus> {
             let kek = record.key;
-            let scope = kek.domain().scope();
-            let (nrk, slot) = roots.nrk_slot(scope).ok_or(KeyStatus::KeyUnavailable)?;
+            let (nrk, slot) = roots
+                .nrk_slot(kek.domain().scope())
+                .ok_or(KeyStatus::KeyUnavailable)?;
             let KeyMaterialRef::Software { blob } = &record.material else {
                 return Err(KeyStatus::KeyUnavailable);
             };
             if record.wrapped_under != Some(*nrk) || record.wrap_alg != KMS_KWP_CTX_V1 {
                 return Err(KeyStatus::KeyUnavailable);
             }
+            Ok(PoolKek {
+                kek,
+                root: *nrk,
+                nrk: slot,
+                kek_blob: blob,
+                kek_ctx: kek_wrap_context(&kek, nrk),
+            })
+        }
+
+        /// A custody session bound to `scope`.
+        fn open(scope: &NamespaceScope) -> Result<NamespaceSession, KeyStatus> {
             let provider = LocalSoftwareProvider::new(
                 CustodyProviderId::from_bytes(POOL_SESSION_PROVIDER)
                     .map_err(|_| KeyStatus::KeyUnavailable)?,
             );
-            let mut session =
-                NamespaceSession::open(&provider, scope, &ProviderCredentialRef::None)
-                    .map_err(|e| e.key_status())?;
-            op(
-                &mut session,
-                PoolKek {
-                    kek,
-                    root: *nrk,
-                    nrk: slot,
-                    kek_blob: blob,
-                    kek_ctx: kek_wrap_context(&kek, nrk),
-                },
-            )
+            NamespaceSession::open(&provider, scope, &ProviderCredentialRef::None)
+                .map_err(|e| e.key_status())
+        }
+
+        fn with_session<R>(
+            roots: &NamespaceRoots,
+            record: &KeyVersionRecord,
+            op: impl FnOnce(&mut NamespaceSession, PoolKek<'_>) -> Result<R, KeyStatus>,
+        ) -> Result<R, KeyStatus> {
+            let kek = lend(roots, record)?;
+            let mut session = open(kek.kek.domain().scope())?;
+            op(&mut session, kek)
+        }
+
+        pub(super) fn rewrap(
+            roots: &NamespaceRoots,
+            source: &KeyVersionRecord,
+            source_ctx: WrapContext,
+            wrapped: &[u8],
+            target: &KeyVersionRecord,
+            target_ctx: WrapContext,
+        ) -> Result<[u8; KEY_WRAP_V1_WRAPPED_LEN], KeyStatus> {
+            let (source, target) = (lend(roots, source)?, lend(roots, target)?);
+            // one session: the custody check binds both KEKs to its namespace and to one lineage
+            let mut session = open(target.kek.domain().scope())?;
+            match session.execute(ProviderOperation::RewrapPoolDek {
+                source,
+                source_ctx,
+                wrapped,
+                target,
+                target_ctx,
+            }) {
+                Ok(ProviderResult::PoolRewrapped { wrapped, .. }) => Ok(wrapped),
+                Ok(_) => Err(KeyStatus::KeyUnavailable),
+                // a tampered or foreign wrap does not authenticate: the item's ENVELOPE_INVALID
+                Err(e) => Err(e.key_status()),
+            }
         }
 
         pub(super) fn issue(
