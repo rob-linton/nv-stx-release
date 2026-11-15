@@ -356,8 +356,12 @@ const BOOTSTRAP_MINT: &str = "bootstrap-mint";
 const BOOTSTRAP_MINT_GRANTEE: &str = "nv-stx-storage";
 /// The kernel's first-tenant funnel, the one file that draws the pair.
 const BOOTSTRAP_FUNNEL: &str = "src/bootstrap.rs";
-/// The funnel's functions: the pair's draw and (9b-2) the system-scope bootstrap grant.
-const BOOTSTRAP_FUNNEL_FNS: [&str; 2] = ["draw_first_tenant_ids", "mint_cluster_bootstrap_grant"];
+/// The funnel's functions: the pair's draw, (9b-2) the system-scope bootstrap grant and (9b-3) its tenant-rows form.
+const BOOTSTRAP_FUNNEL_FNS: [&str; 3] = [
+    "draw_first_tenant_ids",
+    "mint_cluster_bootstrap_grant",
+    "mint_first_tenant_rows_grant",
+];
 /// The kinds only [`BOOTSTRAP_FUNNEL`] draws.
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
@@ -5468,6 +5472,14 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S1.18 cluster session issuer (SEAM-03 owner's rulings Q2 and Q3 of 13 November 2026): the account lookup's
+    // read-only grant and the session issue's write grant, built only by the kernel's
+    // `mint_cluster_account_lookup_grant` and `mint_cluster_session_issue_grant` (kernel feature `cluster-session-mint`)
+    ("ClusterAccountLookupGrant", "mint"),
+    ("ClusterSessionIssueGrant", "mint"),
+    // S4.21 evaluate (SEAM-03 owner's ruling of 14 November 2026, item 1): the read-only namespace authorization grant,
+    // built only by the kernel's `mint_namespace_authz_read_grant` (kernel feature `cluster-session-mint`)
+    ("NamespaceAuthzReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
