@@ -6,6 +6,9 @@
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
+//! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
+//!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -187,6 +190,7 @@ use nv_stx_types::id::{
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
+mod call;
 mod family;
 
 /// The usage line.
@@ -198,6 +202,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -280,6 +285,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
     ("api matrix", "discovery.openapi.get"),
+    ("api call system.upgrades.list", "system.upgrades.list"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -393,6 +399,8 @@ const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 pub(crate) enum Command {
     /// `health show`.
     HealthShow,
+    /// `api call <operation> [<param>...]` (S2.14): one registry route, [`call`].
+    Call(call::Call),
     /// `node footprint`.
     NodeFootprint,
     /// `plugins upload <file> [--resume <upload_id>]`.
@@ -1328,7 +1336,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Logout
         | Command::TrustUpdate { .. }
         | Command::AccountCreate { .. }
-        | Command::AccountDisable { .. } => None,
+        | Command::AccountDisable { .. }
+        | Command::Call(_) => None,
     }
 }
 
@@ -1802,8 +1811,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 | ["service-upgrades", "plan" | "start", _]
                 | ["upgrades", "plan" | "start", _]
         );
+    // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
+    let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
+        && !calling
         && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
@@ -2238,11 +2250,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
+        (["api", "call", operation, params @ ..], None) => Command::Call(call::parse(
+            operation,
+            params,
+            file,
+            if_match,
+            valid_key(key)?,
+        )?),
         (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, `api call <operation> [<param>...]`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
@@ -3310,6 +3329,48 @@ pub(crate) fn run_paced(
                 Err(_) => return EXIT_INTERNAL,
             };
             (client.search_head(payload.len()), false)
+        }
+        // S2.14: one registry row; the body from its 0600 file, the key the caller's or one from the OS CSPRNG
+        Command::Call(c) => {
+            let len = match &c.body {
+                Some((file, bound)) => {
+                    payload = match read_secret_file(file, owned) {
+                        Ok(t) => t.into_bytes(),
+                        Err(e) => {
+                            let _ = writeln!(err, "nv-stxctl: {e}");
+                            return EXIT_USAGE;
+                        }
+                    };
+                    if payload.len() > *bound {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: {} is larger than {bound} bytes",
+                            file.display()
+                        );
+                        return EXIT_USAGE;
+                    }
+                    Some(payload.len())
+                }
+                None => None,
+            };
+            let key = if c.keyed {
+                match c.key.clone().map_or_else(idem::generate, Ok) {
+                    Ok(k) => Some(k),
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {e}");
+                        return EXIT_INTERNAL;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(k) = &key {
+                replay = Some(call::replay_line(c, k));
+            }
+            (
+                client.route_head(c.method, &c.path, c.if_match, key.as_deref(), len),
+                c.method != nv_stx_mgmt_api::route::Method::Get,
+            )
         }
         // no body, no side effect: the export is a read
         Command::ConfigExport => (export_request(&host, token.as_deref(), USER_AGENT), false),
