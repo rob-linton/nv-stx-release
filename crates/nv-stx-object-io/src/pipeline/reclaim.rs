@@ -56,8 +56,8 @@ use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
     ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
-    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions, VersionReleaseRowKey,
-    Versioned, commit_placed,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{
@@ -408,6 +408,19 @@ impl Obj<'_> {
 
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// S4.12b M3 (SEAM-14 owner nv-stx7's ruling M1, 16 November 2026): a scrub context's scope
+/// ([`ScopePurpose::ParityScrub`]) never retires, sweeps, compacts or trims, whatever its caller decided.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scrub scope.
+pub fn refuse_scrub(scope: &MetadataScope) -> Result<(), NvStxError> {
+    // SEAM-03 INV-MD-02: the scrub scope is read-only but for a repair's placement switch
+    if scope.purpose() == ScopePurpose::ParityScrub {
+        return Err(refuse(nv_stx_errors::md::MD_SCOPE_VIOLATION));
+    }
+    Ok(())
 }
 
 /// A scanned record's directory entry, found through its RecordOwner `0x2B` intent (D37 key layout K-2): the intent
@@ -1174,6 +1187,7 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let t0 = std::time::Instant::now();
     if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
         tracing::debug!(target: STEP, step = "retire-inline", inline_us = us_since(t0), rows = dropped, "io.reclaim: step");
@@ -2004,6 +2018,7 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     // q79 C8d (nv-stx's ruling (c)): another node may hold an answered, unpublished Complete of the upload, whose pinned
     // parts no metadata names yet: wait (`None`) before any locked read, so the gate's snapshot follows the barrier
     if live.remote_pending(scope, u.bucket).await {
@@ -2185,6 +2200,12 @@ pub const COMPACT_READS_PER_PASS: usize = 4096;
 /// copy live records into the same allocation.
 pub const COMPACTION_OPS: StoreOps = StoreOps::RECLAIM
     .union(StoreOps::RELOCATE)
+    .union(StoreOps::READ)
+    .union(StoreOps::WRITE);
+
+/// S4.12b M3 (nv-stx7's ruling M1): the store ops a member or copy repair needs (`rewrite_record`): RELOCATE with READ
+/// and WRITE, never RECLAIM. A scrub context's relocation scope carries these only, so its pool refuses every unlink.
+pub const REPAIR_OPS: StoreOps = StoreOps::RELOCATE
     .union(StoreOps::READ)
     .union(StoreOps::WRITE);
 
@@ -2529,6 +2550,7 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
+    refuse_scrub(scope)?;
     let floor = reclaim_floor(scope);
     apply_sweep_floored(
         md,
@@ -2649,6 +2671,7 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
     c: &CompactSegment,
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -2801,6 +2824,7 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.is_live(c.lease) {
         return Ok(None);
     }
@@ -2986,6 +3010,7 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match replaced_part_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -3556,6 +3581,7 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match part_pages_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -3677,6 +3703,7 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
         return Ok(None);
     }
@@ -3783,6 +3810,7 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let check = Recheck::Answered(c, commit);
     let records = {
         let mut txn = md
@@ -3871,6 +3899,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Consumed, NvStxError> {
+    refuse_scrub(scope)?;
     let ck = OutboxConsumerKey {
         consumer_id: RECLAIM_CONSUMER.into(),
         partition,
@@ -4228,6 +4257,7 @@ pub async fn trim_outbox<M: MetadataAuthority>(
     now_ns: i64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Trimmed, NvStxError> {
+    refuse_scrub(scope)?;
     let cutoff = now_ns.saturating_sub(OUTBOX_RETENTION_NS);
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))

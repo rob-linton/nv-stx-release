@@ -543,11 +543,15 @@ fn reclaim_scope(
 ) -> Option<StoreScope> {
     let s = ctx.scope();
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling M1) a scrub context's relocation scope carries the repair ops only,
+    // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
+    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = if a.gate.current().is_ok() {
-        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
-    } else {
-        StoreOps::RECLAIM
+    let ops = match (a.gate.current().is_ok(), scrub) {
+        (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
+        (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
+        (false, false) => StoreOps::RECLAIM,
+        (false, true) => StoreOps::READ,
     };
     scope_of(a, ctx, capability, ops)
 }

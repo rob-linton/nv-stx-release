@@ -38,7 +38,8 @@ use nv_stx_object_io::pipeline::ec::ParityCoder;
 use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
-    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from, trim_outbox,
+    REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from,
+    trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_copy, repair_member};
 use nv_stx_types::context::RequestContext;
@@ -533,7 +534,7 @@ impl Reclaimer {
                     continue;
                 }
                 let Some(rc) = pairs.into_iter().map(|(_, rc)| rc).find(|rc| {
-                    *rc.allocation.as_bytes() == allocation && rc.ops.contains(COMPACTION_OPS)
+                    *rc.allocation.as_bytes() == allocation && rc.ops.contains(REPAIR_OPS)
                 }) else {
                     tracing::warn!(
                         stripe = ?i.stripe,
@@ -561,7 +562,7 @@ impl Reclaimer {
                     .map(|(r, _)| r);
                 let rc = pairs.iter().map(|(_, rc)| rc).find(|rc| {
                     *rc.allocation.as_bytes() == c.replaces.allocation_id
-                        && rc.ops.contains(COMPACTION_OPS)
+                        && rc.ops.contains(REPAIR_OPS)
                 });
                 let (Some(read), Some(rc)) = (read, rc) else {
                     tracing::warn!(
