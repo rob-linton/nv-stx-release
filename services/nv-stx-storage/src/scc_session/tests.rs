@@ -245,6 +245,8 @@ struct Deps {
     rt: tokio::runtime::Runtime,
     /// (S4.21) The namespaces the verified catalog knows, each under its own tenant.
     known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
+    /// (S5.8 slice 1, part I) The system-home root an authority record names (`None`: none, the product's answer).
+    system_root: Mutex<Option<PrincipalId>>,
 }
 
 impl Deps {
@@ -259,6 +261,7 @@ impl Deps {
                 .build()
                 .unwrap(),
             known: Mutex::new(Vec::new()),
+            system_root: Mutex::new(None),
         }
     }
     fn counts(&self) -> (usize, usize, usize) {
@@ -336,6 +339,9 @@ impl SessionResolveDeps for Deps {
     }
     fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
         self.known.lock().unwrap().contains(scope)
+    }
+    fn system_root(&self) -> Option<PrincipalId> {
+        *self.system_root.lock().unwrap()
     }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
@@ -800,3 +806,7 @@ fn s118_step4_the_hash_never_appears_in_any_log() {
 // S4.21: `internal.auz.evaluate` through the same session and store
 #[path = "evaluate_tests.rs"]
 mod evaluate_tests;
+
+// S5.8 slice 1, SEAM-14 part I: `internal.auz.evaluate` over the `[System]` target, the same session and store
+#[path = "evaluate_system_tests.rs"]
+mod evaluate_system_tests;
