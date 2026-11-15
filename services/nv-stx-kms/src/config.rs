@@ -270,7 +270,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<ServeArgs, String> {
 /// itself is read without following a symlink, at most [`MAX_FILE_BYTES`].
 pub(crate) fn load(path: &Path) -> Result<ServeArgs, String> {
     let max = u64::try_from(MAX_FILE_BYTES).unwrap_or(u64::MAX);
-    // SEAM-19 §3.10: `current.json -> effective-<gen>.json`, exactly one sibling link
+    // Per SEAM-19 §3.10: `current.json -> effective-<gen>.json`, exactly one sibling link
     let file = nv_stx_runtime::effective_file::resolve_config(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = crate::serve::read_input(&file, max, false)?;

@@ -145,7 +145,7 @@ pub fn install(
     let path = dir.join(&name);
     let current = current_generation(dir)?;
     match fs::read(&path) {
-        // SEAM-19 §3.10: a generation is immutable
+        // Per SEAM-19 §3.10: a generation is immutable
         Ok(existing) if existing != bytes => {
             return Err(refused(format!("{name} exists with other bytes")));
         }
@@ -158,7 +158,7 @@ pub fn install(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    // SEAM-19 §3.10: reapplying earlier settings is a new generation, never a rollback
+    // Per SEAM-19 §3.10: reapplying earlier settings is a new generation, never a rollback
     if let Some(c) = current
         && generation < c
     {
