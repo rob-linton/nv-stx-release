@@ -798,6 +798,8 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
         "system.footprint.get" => footprint(row.roles, &session, host).await,
+        // S1.6 task 5: the facts the other routes report, in one bounded list, for the row's roles (diagnostics)
+        "system.diagnostics.get" => system_diagnostics(row.roles, &session, host),
         // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
         "system.config.get" => system_config(&session, host).await,
         // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
@@ -1826,6 +1828,43 @@ fn system_health(host: &ClaimHost) -> Answer {
         &host_services(host),
         &node::empty_host_roles(),
     ))
+}
+
+/// `GET /v1/system/diagnostics` (SEAM-17 §3.12, node-scoped and bounded; S1.6 task 5, the SEAM-17 owner's ruling of 16
+/// November 2026, view v1): the row's roles (node.admin, node.operator) first, then one list built from the very
+/// values the other routes serve: [`host_services`] (as `/services`), `node::empty_host_roles` (as `/roles`), the
+/// [`system_health`] inventory over those two, the three provider supervisors' states and whether a storage SCC handle
+/// is held. No SCC message is sent and nothing is read from disk. The health source is unavailable when the display
+/// clock has no RFC 3339 form (its one fallible input); with no source at all the answer is 503, never an empty 200
+/// (SEAM-17 INV-MGT-04). No entity tag.
+fn system_diagnostics(roles: &[&str], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::diagnostics::{DiagnosticsSources, NodeDiagnosticsView};
+    if let Err(r) = host.require_any_role(v, roles) {
+        return Answer::Refused(r);
+    }
+    let now = host.now_ms();
+    let services = host_services(host);
+    let node_roles = node::empty_host_roles();
+    let health = host.wall(now).ok().map(|as_of| {
+        discovery::SystemHealth::of(host.node.to_text(), as_of, &services, &node_roles)
+    });
+    let providers = [
+        (node::CP023_PROVIDER_SERVICE, host.provider.get().as_str()),
+        (node::CP020_PROVIDER_SERVICE, host.cp020.get().as_str()),
+        (node::CP006_PROVIDER_SERVICE, host.cp006.get().as_str()),
+    ];
+    // SEAM-17 INV-MGT-04: presence only; the storage role is never queried here
+    let sources = DiagnosticsSources {
+        services: Some(services.as_slice()),
+        roles: Some(node_roles.as_slice()),
+        health: health.as_ref(),
+        providers: Some(providers.as_slice()),
+        storage_scc: Some(host.storage_scc.is_some()),
+    };
+    match NodeDiagnosticsView::build(host.node.to_text(), host.wall_unix_ms(now), &sources) {
+        Ok(view) => json_200(&view),
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
 }
 
 /// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`

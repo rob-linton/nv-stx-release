@@ -935,6 +935,11 @@ fn cli_calls_resolve_to_their_operations() {
             events_request("h:1", None, "t", Some("7")).unwrap(),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        // S1.6 task 5: one GET, no readiness first
+        (
+            "system diagnostics show",
+            get(Command::SystemDiagnosticsShow),
+        ),
         ("system metrics", get(Command::SystemMetrics)),
         (
             "system observability validate",
@@ -6185,6 +6190,99 @@ fn the_platform_baseline_verb_parses_renders_and_runs() {
         Output::Table,
         vec![(401, PROBLEM.to_owned())],
         "pb-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// A diagnostics view v1 body (S1.6 task 5): a detail with a space, a name with a control character, and an unknown
+/// member at two levels.
+const DIAG: &str = r#"{"node_id":"nd_00000000000000000000000001","observed_unix_ms":"1762400000123","components":[{"name":"cluster","kind":"health","state":"not_associated","detail":"dependency"},{"name":"nv-stx-provider@cp-023","kind":"provider","state":"running","later":1},{"name":"st\u001b[2Jorage","kind":"scc","state":"connected"},{"name":"nv-stx-agent","kind":"service","state":"running","detail":"nv-stx-agent.service and more"}],"later":2}"#;
+
+/// `system diagnostics show` (S1.6 task 5). ALLOW: it parses; the run sends one `GET /v1/system/diagnostics` (no
+/// readiness first) and prints KIND, NAME, STATE, DETAIL rows in the body's order (an absent detail as `-`, a control
+/// character as `?`, a space kept only in DETAIL), with a `(truncated)` line for a truncated view; `--output json`
+/// prints the body unchanged. DENY: an extra word, a missing verb, `--node` or another verb's option is a usage error;
+/// a 401 prints the raw problem and exits 3, never a table.
+#[test]
+fn the_diagnostics_verb_parses_renders_and_runs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["system", "diagnostics", "show"]),
+        Ok(Command::SystemDiagnosticsShow)
+    );
+    for bad in [
+        &["system", "diagnostics"][..],
+        &["system", "diagnostics", "show", "x"],
+        &["system", "diagnostics", "list"],
+        &["system", "diagnostics", "show", "--node", ND],
+        &["system", "diagnostics", "show", "--page-size", "1"],
+        &["system", "diagnostics", "show", "--output-file", "/tmp/x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system diagnostics show"));
+    assert_eq!(
+        get_target(&Command::SystemDiagnosticsShow).as_deref(),
+        Some("/v1/system/diagnostics")
+    );
+    let t = diagnostics_table(DIAG.as_bytes()).unwrap();
+    // the first three columns hold no space; DETAIL, the last, is the rest of the line
+    let rows: Vec<Vec<String>> = t
+        .lines()
+        .map(|l| {
+            let mut w: Vec<String> = l.split_whitespace().take(3).map(str::to_owned).collect();
+            let rest = l.split_whitespace().skip(3).collect::<Vec<_>>().join(" ");
+            w.push(rest);
+            w
+        })
+        .collect();
+    let want: Vec<Vec<&str>> = vec![
+        vec!["KIND", "NAME", "STATE", "DETAIL"],
+        vec!["health", "cluster", "not_associated", "dependency"],
+        vec!["provider", "nv-stx-provider@cp-023", "running", "-"],
+        vec!["scc", "st?[2Jorage", "connected", "-"],
+        vec![
+            "service",
+            "nv-stx-agent",
+            "running",
+            "nv-stx-agent.service and more",
+        ],
+    ];
+    assert_eq!(rows, want, "{t}");
+    assert!(!t.contains("(truncated)"), "{t}");
+    let cut = DIAG.replacen(r#","later":2}"#, r#","truncated":true}"#, 1);
+    assert_ne!(cut, DIAG);
+    assert!(
+        diagnostics_table(cut.as_bytes())
+            .unwrap()
+            .ends_with("(truncated)\n")
+    );
+    assert_eq!(diagnostics_table(br#"{"x":1}"#), None);
+
+    let item = "GET /v1/system/diagnostics HTTP/1.1".to_owned();
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Table,
+        vec![(200, DIAG.to_owned())],
+        "diag-table",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, t.into_bytes());
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Json,
+        vec![(200, DIAG.to_owned())],
+        "diag-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, DIAG.as_bytes());
+    let (code, out, lines) = run_seq(
+        Command::SystemDiagnosticsShow,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "diag-401",
     );
     assert_eq!((code, lines), (3, vec![item]));
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());

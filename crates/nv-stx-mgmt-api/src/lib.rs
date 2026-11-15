@@ -20,6 +20,9 @@ pub mod config;
 pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
+/// The node's diagnostics, one bounded list of facts the agent already reports (SEAM-17 §3.12; S1.6 task 5):
+/// `GET /v1/system/diagnostics`.
+pub mod diagnostics;
 /// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
 pub mod discovery;
 /// The `nv-stx.mgmt-handler.v1` dispatch bodies (SEAM-17 §3.2.1): `DispatchRequest` and `DispatchResponse`.

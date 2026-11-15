@@ -21,7 +21,7 @@ use crate::mgmt::cluster_session::SupervisorStorageScc;
 const LAUNCH: u8 = 0x5d;
 
 /// What the stand-in storage answers a query with: a report for the query's request ID, or nothing at all.
-type Reply = Arc<dyn Fn(u64) -> Option<StorageDiscoveryReport> + Send + Sync>;
+pub(super) type Reply = Arc<dyn Fn(u64) -> Option<StorageDiscoveryReport> + Send + Sync>;
 
 /// One SCC session to the stand-in storage role; counts the queries it was sent.
 struct FakeStorage {
@@ -65,7 +65,7 @@ impl SccTransport for FakeStorage {
 }
 
 /// The agent's storage SCC handle, launched, dialling the stand-in that answers with `reply`.
-fn storage(reply: Reply) -> (Arc<SupervisorStorageScc>, Arc<AtomicUsize>) {
+pub(super) fn storage(reply: Reply) -> (Arc<SupervisorStorageScc>, Arc<AtomicUsize>) {
     let queries = Arc::new(AtomicUsize::new(0));
     let q2 = Arc::clone(&queries);
     let scc = SupervisorStorageScc::launched(

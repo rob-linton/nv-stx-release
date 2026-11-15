@@ -270,6 +270,31 @@
       }
     },
     {
+      "operation": "system.diagnostics.get",
+      "method": "GET",
+      "path_template": "/v1/system/diagnostics",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.diagnostics.get" },
+      "roles": ["node.admin", "node.operator"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeDiagnostics",
+      "openapi": {
+        "summary": "This node's diagnostics, node-scoped and bounded (SEAM-17 §3.12; ADMIN §1.1 L31, §3 L104; view v1, S1.6 task 5): one list of the facts the agent already reports on its other routes, built by the same code: the services list (kind service), the role list (role), the health inventory's components and dependencies (health), the supervised provider processes' states (provider) and whether the agent holds a storage SCC (scc: connected or absent; no query is sent). Sorted by kind then name, at most 128 components (truncated true when there were more). A source that is not available reads one component with state unavailable, never omitted; no source at all is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200. Needs an unrestricted session of an account holding node.admin or node.operator (diagnostics)",
+        "success": { "status": 200, "description": "The node's diagnostics" },
+        "problems": [401, 403, 500, 503]
+      }
+    },
+    {
       "operation": "system.config.get",
       "method": "GET",
       "path_template": "/v1/system/config",

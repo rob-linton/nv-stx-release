@@ -964,6 +964,30 @@
           "coexistence_report": { "type": ["object", "null"], "description": "The last coexistence report (SEAM-26 §3.10); always null in view v1" }
         }
       },
+      "NodeDiagnostics": {
+        "type": "object",
+        "description": "GET /v1/system/diagnostics (SEAM-17 §3.12, node-scoped and bounded; view v1, S1.6 task 5, SEAM-17 owner ruling of 16 November 2026): nv-stx-mgmt-api `diagnostics::NodeDiagnosticsView`. Facts the agent already holds and reports on its other routes, built by the same code; no SCC message, file, log or journal is read. kind service: the services list (state its word, detail the unit); role: the role list (not_assigned, ready or not_ready); health: the health inventory's components (state pass, fail or not_assigned, detail the component kind) and dependencies (detail dependency); provider: the supervised provider processes (the services list's words); scc: the storage SCC, named storage, connected or absent. A source that is not available reads one component {kind, name the source, state unavailable}. Sorted by kind then name, at most 128; truncated is present and true only when there were more. detail is at most 256 printable ASCII bytes, only text another route already publishes. observed_unix_ms is the agent's wall clock (display only), a decimal string. A response view: clients ignore members they do not know",
+        "required": ["node_id", "observed_unix_ms", "components"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "observed_unix_ms": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "components": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "required": ["name", "kind", "state"],
+              "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["service", "role", "health", "provider", "scc"] },
+                "state": { "type": "string" },
+                "detail": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[ -~]+$" }
+              }
+            }
+          },
+          "truncated": { "type": "boolean", "const": true }
+        }
+      },
       "AuditEventList": {
         "type": "object",
         "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",

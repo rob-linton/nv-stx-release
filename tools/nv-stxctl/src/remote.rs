@@ -20,6 +20,8 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `system diagnostics show` (S1.6 task 5): the node's diagnostics, one bounded list of what the services, roles and
+//!   health routes report plus the provider and storage SCC states, `GET /v1/system/diagnostics`;
 //! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
 //! - `node inventory show [--node <node_id>]` (G2-R1): the node's inventory report,
@@ -227,6 +229,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node storage-discoveries show [--node <node_id>]\n          \
      platform baseline show [--node <node_id>]   (the admitted preset's platform baseline)\n          \
      system health show\n          \
+     system diagnostics show   (services, roles, health, providers and the storage SCC in one list)\n          \
      system support-bundle create [--output-file <path>]   (stdout, or a new 0600 file; an existing path is refused)\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      system logs list [--page-size <n>] [--cursor <cursor>] [--min-level error|warn|info]\n          \
@@ -333,6 +336,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.nodes.platform_baseline.get",
     ),
     ("system health show", "discovery.system_health.get"),
+    ("system diagnostics show", "system.diagnostics.get"),
     (
         "system support-bundle create",
         "system.support_bundles.create",
@@ -573,6 +577,9 @@ pub(crate) enum Command {
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `system diagnostics show` (S1.6 task 5): `GET /v1/system/diagnostics`. The table is [`diagnostics_table`]'s
+    /// rows.
+    SystemDiagnosticsShow,
     /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8): `GET /v1/system/audit` with the query words
     /// given. The table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR; the next cursor goes to stderr.
     SystemAuditList {
@@ -1101,6 +1108,55 @@ pub(crate) fn storage_discoveries_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `system diagnostics show` table (S1.6 task 5, view v1): a header row KIND, NAME, STATE, DETAIL, then one row per
+/// component in the body's order (sorted by kind, then name); an absent detail is `-`, a control character is shown as
+/// `?` (and a space as `?` outside DETAIL, the last column), so a value cannot add a row or a column, and a truncated
+/// view ends with a `(truncated)` line. Members the view does not know are ignored; `None` when the body is not the
+/// view, and the raw body is printed instead.
+pub(crate) fn diagnostics_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::diagnostics::NodeDiagnosticsView = serde_json::from_slice(body).ok()?;
+    let cell = |s: &str, space_ok: bool| -> String {
+        if s.is_empty() {
+            "-".to_owned()
+        } else {
+            s.chars()
+                .map(|c| {
+                    if c.is_control() || (!space_ok && c.is_whitespace()) {
+                        '?'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        }
+    };
+    let mut rows: Vec<[String; 4]> = vec![["KIND", "NAME", "STATE", "DETAIL"].map(str::to_owned)];
+    for c in &v.components {
+        rows.push([
+            cell(&c.kind, false),
+            cell(&c.name, false),
+            cell(&c.state, false),
+            cell(c.detail.as_deref().unwrap_or_default(), true),
+        ]);
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    if v.truncated {
+        s.push_str("(truncated)\n");
+    }
+    Some(s)
+}
+
 /// The `platform baseline show` table (S1.6 task 5; SEAM-26 §3.10, view v1): key/value rows NODE, SOURCE, PRESET (the
 /// admitted preset's `<name>@<revision>`), then the preset baseline's MEMORY (the exact byte integer the body carries),
 /// RESERVED-CPUS, SERVICES (comma-separated), IDLE-MILLICORES, METHOD and EVIDENCE (the measurement's reference), then
@@ -1458,6 +1514,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::SystemDiagnosticsShow => {
+            Some(nv_stx_mgmt_api::diagnostics::DIAGNOSTICS_PATH.to_owned())
+        }
         Command::NodeReservations(Some(id)) => Some(reservations_path(id)),
         Command::NodeInventory(Some(id)) => Some(nv_stx_mgmt_api::inventory::inventory_path(id)),
         Command::NodeStorageDiscoveries(Some(id)) => {
@@ -2174,6 +2233,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             Command::PlatformBaseline(node_flag.map(node_id).transpose()?)
         }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["system", "diagnostics", "show"], None) => Command::SystemDiagnosticsShow,
         (["system", "support-bundle", "create"], None) => Command::SupportBundleCreate {
             output_file: output_file.map(PathBuf::from),
         },
@@ -2517,7 +2577,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
                  `node storage-discoveries show [--node <node_id>]`, `platform baseline show [--node <node_id>]`, \
-                 `system health show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
+                 `system health show`, `system diagnostics show`, `system support-bundle create [--output-file <path>]`, `system audit list [--page-size <n>] [--cursor <cursor>]`, \
                  `system logs list [--page-size <n>] [--cursor <cursor>] [--min-level <level>]`, \
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
                  `system observability validate --file <sinks.json>`, \
@@ -3886,6 +3946,7 @@ pub(crate) fn run_paced(
                     Command::NodeInventory(_) => inventory_table(&body),
                     Command::NodeStorageDiscoveries(_) => storage_discoveries_table(&body),
                     Command::PlatformBaseline(_) => platform_baseline_table(&body),
+                    Command::SystemDiagnosticsShow => diagnostics_table(&body),
                     Command::SystemLogsList { .. } => logs_table(&body),
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
