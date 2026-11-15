@@ -3,6 +3,11 @@
 //! S4.18 B1: the process and its two sockets ([`provider`]): `nv-stx.recovery.v1` with its host nv-stx-storage, and
 //! `nv-stx.mgmt-handler.v1` with nv-stx-agent. Object verification is `nv_stx_backup::verify::verify_object`, the
 //! function `nv-stxctl backup verify-object` calls; the verify job that calls it here arrives in S4.18 B3.
+//!
+//! S4.18 B4 step 7: the management session routes the agent's `ProductDispatch(Backup)` rows ([`route`]):
+//! `namespaces.backup_policies.create` ([`backup_policies`]).
 #![forbid(unsafe_code)]
 
+pub mod backup_policies;
 pub mod provider;
+pub mod route;

@@ -394,6 +394,8 @@ fn device() -> Arc<DeviceDecision> {
         issued_at_ms: now(),
         not_after_ms: now() + 3_600_000,
         signer: MEMBER,
+        key_epoch: 1,
+        production: true,
     })
 }
 

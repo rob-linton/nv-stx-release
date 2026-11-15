@@ -6831,11 +6831,65 @@ mod bed_rerun {
                 ec.as_ref().is_some_and(|w| w.coded.is_some())
             }
 
+            /// S4.12b A1 through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on six real CP-014 pools
+            /// with the PUT arm's own wiring, at a scaled record size: a 1000-byte body with `record_size = 200` is
+            /// more than one stripe (`ceil(1000 / 4) = 250 > 200`; before A1 it was `MultiStripe` and 3 copies) and is
+            /// now coded as 2 stripes of the even cut (8 records of 125 bytes): 2 StripeDescriptor rows, 8 data and 4
+            /// parity records, one placement each, two records per pool by CP-014's scan, one copy of its bytes on
+            /// disk, read back whole and with its first data record's pool lost.
+            #[test]
+            fn s412b_a1_route_two_stripes_at_a_scaled_record_size() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A2);
+                let bed = six_pools("s412b-a1-route");
+                let (r, md) = ec_plain_route_put(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 200,
+                        ..RECORD_PATH
+                    },
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring(&bed, &a.ctx, a.placement, true);
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.coded && m.descriptors == 2, "two stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (8, 4), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![2; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
+            }
+
             /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
             /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
-            /// size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the same `MultiStripe`
-            /// test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
-            /// `ec_plain_case_a_full_size_session_multistripe`). ALLOW and GET-LOSS (Rob q125): acknowledged as 5
+            /// size. S4.12b A1: `MultiStripe` now means more stripes than one manifest page holds (the stream lane, A2's
+            /// slice), so the 1000-byte body is cut with `record_size = 50`: 5 stripes of 4, 20 records, over the page's
+            /// 16 (at the 4 MiB default: a body over 64 MiB). ALLOW and GET-LOSS (Rob q125): acknowledged as 20
             /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
             /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
             #[test]
@@ -6850,31 +6904,31 @@ mod bed_rerun {
                     .build()
                     .unwrap();
                 let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits).map(|_| ()),
+                    Err(nv_stx_object_io::pipeline::ec::EcPlain::MultiStripe),
+                    "harness: more stripes than one page"
+                );
                 let bed = six_pools("ecp-a-route");
                 let mut plan_built = false;
-                let (r, md) = ec_plain_route_put(
-                    &rt,
-                    &body,
-                    EngineLimits {
-                        record_size: 200,
-                        ..RECORD_PATH
-                    },
-                    |a| {
-                        let (store, scope, ec, stripe) =
-                            route_wiring(&bed, &a.ctx, a.placement, true);
-                        plan_built = wiring_coded(&ec);
-                        Wiring {
-                            store,
-                            scope,
-                            stripe: Some(stripe),
-                            ec,
-                        }
-                    },
-                );
+                let (r, md) = ec_plain_route_put(&rt, &body, limits, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    plan_built = wiring_coded(&ec);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
                 assert!(plan_built, "harness: the arm built the stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 5, "(a) MultiStripe through the route");
+                assert_three_copies(&m, 20, "(a) MultiStripe through the route");
             }
 
             /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
@@ -7412,13 +7466,11 @@ mod bed_rerun {
 
             /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
             /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
-            /// bytes, larger than one stripe (`ec_limits` answers `MultiStripe`), is never coded and never one copy:
+            /// bytes, larger than one stripe (k x the record size), is never coded and never one copy:
             /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
             /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
             #[test]
             fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
-                use nv_stx_object_io::pipeline::ec::{EcPlain, ec_limits};
-
                 use crate::exec::serve::drive_tests::ec_tests::{
                     assert_three_copies, ec_plain_measure,
                 };
@@ -7427,9 +7479,10 @@ mod bed_rerun {
                     record_size: 128,
                     ..RECORD_PATH
                 };
-                assert_eq!(
-                    ec_limits(1000, 4, &limits).map(|_| ()),
-                    Err(EcPlain::MultiStripe),
+                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
+                // over one stripe (k x the record size) on its own
+                assert!(
+                    1000 > 4 * limits.record_size,
                     "harness: the part is over one stripe"
                 );
                 let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
@@ -10123,6 +10176,201 @@ mod bed_rerun {
                     "the early arm's port, never the normal path's"
                 );
                 assert_eq!(held.seen().len(), 1, "published once");
+            }
+
+            /// S6.23 C1, the writer lease on a cluster (a lease installed on the process's `BenchAck`), checked at the
+            /// admission and immediately before the ack, on a fake clock.
+            #[cfg(feature = "bed-config-source")]
+            mod writer_lease {
+                use super::*;
+
+                use crate::exec::node_window::WindowClock;
+                use crate::exec::writer_lease::{
+                    DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, Renewal, WriterLease,
+                };
+                use nv_stx_types::id::NodeId;
+
+                /// A clock that moves only when told.
+                #[derive(Default)]
+                struct Clock(Mutex<Duration>);
+
+                impl WindowClock for Clock {
+                    fn now(&self) -> Duration {
+                        *self.0.lock().unwrap()
+                    }
+                    fn sleep(&self, d: Duration) {
+                        *self.0.lock().unwrap() += d;
+                    }
+                }
+
+                /// A metadata store that grants every write of the lease row.
+                struct Grant;
+
+                impl LeasePort for Grant {
+                    fn acquire(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        _: u32,
+                        _: u32,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation: 1,
+                            revision: 1,
+                            took_over: false,
+                        })
+                    }
+                    fn renew(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        generation: u64,
+                        _: Option<u64>,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation,
+                            revision: 2,
+                            took_over: false,
+                        })
+                    }
+                }
+
+                /// A one-sync `BenchAck` on a cluster whose lease is written at clock 0 when `renewed`, else never.
+                fn leased(renewed: bool) -> (Arc<BenchAck>, Arc<Clock>) {
+                    let clock = Arc::new(Clock::default());
+                    let lease = Arc::new(WriterLease::with_clock(
+                        true,
+                        NodeId::from_bytes([0x4E; 16]).unwrap(),
+                        [0xA1; 16],
+                        DEFAULT_TTL_MS,
+                        DEFAULT_RENEW_MS,
+                        Arc::clone(&clock) as Arc<dyn WindowClock>,
+                    ));
+                    if renewed {
+                        assert_eq!(lease.renew_once(&Grant), Renewal::Renewed);
+                    }
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_lease(lease);
+                    (ack, clock)
+                }
+
+                /// ALLOW: a held lease at the admission and at the ack: the PUT is acked one-sync (answered while its
+                /// publication is held), nothing counted as a lapse or a no-lease two-sync.
+                #[test]
+                fn c1_a_held_lease_acks_one_sync() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    *clock.0.lock().unwrap() = Duration::from_millis(18_900);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("a held lease acks");
+                    assert!(c.audit.clone().unwrap().required, "one-sync");
+                    assert!(held.seen().is_empty(), "answered before its publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1);
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1);
+                    assert_eq!(
+                        held.seen()[0].0.as_bytes().as_slice(),
+                        committed_put(&c).commit_id.as_slice()
+                    );
+                    assert_eq!((sync.count(), ack.no_lease_count()), (0, 0));
+                }
+
+                /// DENY (check 2): the lease lapses between the admission (held) and the ack (the clock moves past
+                /// TTL - margin after the permit view is read). The answer is outcome unknown (`IO_COMMIT_AMBIGUOUS`,
+                /// effect unknown, retry `reconcile`, `ReconcileRef::Commit` naming the write), never Ok and never a
+                /// definite failure; its durable carrier is still handed to its publication, whose place stays held
+                /// until it ran, and that publication commits exactly the answered commit (the key reads back).
+                /// Falsification: without the check the PUT is answered Ok one-sync with no lease.
+                #[test]
+                fn c1_a_lease_lapsed_before_the_ack_answers_unknown_and_still_publishes() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    let store = MemStore::default();
+                    let lapse = Arc::clone(&clock);
+                    crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            *lapse.0.lock().unwrap() = Duration::from_millis(19_000);
+                        }));
+                    });
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let f = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .expect_err("DENY: no one-sync ack without a held lease");
+                    assert_eq!(
+                        clock.now(),
+                        Duration::from_millis(19_000),
+                        "harness: the lease lapsed after the admission"
+                    );
+                    assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_eq!(f.error.effect(), Effect::Unknown);
+                    assert_eq!(f.error.retry(), nv_stx_errors::RetryClass::Reconcile);
+                    assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                    let Some(ReconcileRef::Commit { commit_id }) = f.error.reconcile() else {
+                        panic!("no reconcile identity: {:?}", f.error.reconcile());
+                    };
+                    let commit_id = *commit_id;
+                    // the carrier was durable before the answer, and the place is still held by its publication
+                    assert_eq!(
+                        store.metas.lock().unwrap().len(),
+                        1,
+                        "harness: past the flush"
+                    );
+                    assert!(held.seen().is_empty(), "harness: the publication is held");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1, "the place was released");
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let seen = held.seen();
+                    assert_eq!(seen.len(), 1, "the lapsed write was never published");
+                    assert_eq!(u128::from_be_bytes(*seen[0].0.as_bytes()), commit_id);
+                    assert_eq!(ack.counts(), (1, 0), "its publication committed");
+                    assert_eq!(sync.count(), 0, "never the normal path");
+                }
+
+                /// DENY (check 1): a lease not held at the admission (required, never written) takes no place: the PUT
+                /// takes two-sync (published before its answer on the normal path), counted.
+                #[test]
+                fn c1_no_lease_at_the_admission_takes_two_sync_and_is_counted() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let (ack, _clock) = leased(false);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("two-sync succeeds");
+                    assert_eq!(sync.count(), 1, "published on the normal path");
+                    assert!(held.seen().is_empty(), "no background publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 0);
+                    assert_eq!(ack.no_lease_count(), 1, "counted");
+                    assert!(!committed_put(&c).commit_id.is_empty());
+                }
             }
 
             /// A background port whose publication answers another commit than the one asked: the early arm turns that

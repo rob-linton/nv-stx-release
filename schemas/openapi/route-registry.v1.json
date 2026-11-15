@@ -1324,6 +1324,32 @@
       }
     },
     {
+      "operation": "system.console_bindings.credentials_renew",
+      "method": "POST",
+      "path_template": "/v1/system/console-bindings/{binding_id}/credentials/renew",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.credentials_renew" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 104,
+      "request_schema": "RenewConsoleCredentialRequest",
+      "response_schema": "RegisterConsoleAccepted",
+      "openapi": {
+        "summary": "Renew credential (SEAM-17 §3.17.2, §3.17.1 kind 3; SEAM-23 §3.6.3, §3.6.4; S5.5 slice 2): node-root on agent.mgmt.local re-authorizes an active or revoked binding at the same console, body {recovery} (true exactly after an MK recovery rotation). Journals a reauthorization claim and its J1 con.binding.requested (action 104), sends the device-authorization create with prior_binding (and recovery: true), and answers 202 with the user code and fingerprint to approve; the redeem keeps binding_generation and installs credential_generation + 1 for the current MK. Reserves nothing. An unknown or malformed binding ID is the concealed 404; another binding active, or this one pending, transferring or removed, is 409",
+        "success": { "status": 202, "description": "The re-authorization is waiting for the console administrator's approval" },
+        "problems": [400, 403, 404, 409, 413, 500, 502, 503]
+      }
+    },
+    {
       "operation": "system.plugin_packages.uploads.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-packages/uploads",
@@ -2102,6 +2128,32 @@
       "openapi": {
         "summary": "Revoke a role binding of this namespace, named in the body (S4.7 slice 5; SEAM-03 NamespaceRoleBinding 0x43). Cluster authority only; the tenant's root alone may call it (403 otherwise); a binding the namespace does not hold is 404. The binding is kept, Revoked, never deleted; revoking a revoked binding changes nothing. Every revoke advances the namespace policy generation. Idempotency-Key is required",
         "success": { "status": 200, "description": "The binding as recorded: its ID, state revoked and its revision" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backup_policies.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 98,
+      "request_schema": "BackupPolicyCreate",
+      "response_schema": "BackupPolicyCreated",
+      "openapi": {
+        "summary": "Create a namespace's backup policy and its destination (S4.18 B4; SEAM-24 §3.5, §3.9; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the cluster session check runs before routing (OD-MGT-27) and the agent relays the row to CP-005's management session. CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy in one owner-checked transaction with their audit rows. Only destination kind development_loopback is accepted, and only when storage's own development gate is on (501 BAK_DESTINATION_NOT_QUALIFIED otherwise). Idempotency-Key is required; a replay answers the first result",
+        "success": { "status": 201, "description": "The policy was created; its ID, with ETag revision 1" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
       }
     },
