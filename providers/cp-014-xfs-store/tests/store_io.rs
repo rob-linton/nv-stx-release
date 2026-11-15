@@ -4011,6 +4011,37 @@ fn s44_scrub_reports_a_bad_segment_header_and_errs_on_a_missing_file() {
     assert_eq!(e.code(), pf::PF_OWNERSHIP_MISMATCH);
 }
 
+/// S4.4 slice 3 (XO, q134): a segment whose header never became durable (a crash between `Lane::create`'s create and
+/// its header `fdatasync`) is reported as nothing, as replay settles it as absent.
+/// - ALLOW: a 100-byte file, and a 4 KiB all-zero (torn) header followed by 8 KiB of zeros: 0 entries, not `changed`.
+/// - PRESERVE: the same torn header followed by one non-zero byte (records were written after it) is still reported.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s44_scrub_reports_nothing_for_a_segment_whose_header_never_became_durable() {
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    // a sibling of the sealed segment (same first byte, so the same `s/<ss>/` directory)
+    let mut seg = rs[0].locator.segment_id;
+    seg[15] ^= 0xff;
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    for bytes in [vec![0x11u8; 100], vec![0u8; 4096 + 8192]] {
+        std::fs::write(&path, &bytes).unwrap();
+        let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+        assert_eq!(
+            (v.corrupt.len(), v.changed),
+            (0, false),
+            "len {}",
+            bytes.len()
+        );
+    }
+    let mut bytes = vec![0u8; 4096 + 8192];
+    bytes[4096 + 100] = 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(v.corrupt.len(), 1, "PRESERVE: {v:?}");
+    assert_eq!(v.corrupt[0].offset, 0);
+}
+
 /// S4.4 slice 3, `failpoints` builds.
 /// - M1: `pf.scrub.read_eio` armed for the segment with 2 hits fails record 2's payload read: exactly one entry, record
 ///   2's ID and offset, `PF_IO`; record 1 verified and the walk stopped there.

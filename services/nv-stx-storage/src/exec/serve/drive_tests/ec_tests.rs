@@ -2118,6 +2118,36 @@ async fn s44_scrub_counts_and_holds_a_segment_whose_header_fails() {
     assert_eq!(got, (1, 1, true, 0), "(corrupt, counter, held, candidates)");
 }
 
+/// S4.4 slice 3 (XO, q134): two segment files a crash cut short before their header became durable sit beside the
+/// source segment when a fresh scrubber (a restart) runs: one shorter than the header block, one an all-zero header
+/// followed by zeros. Nothing is counted or held, and CP-017 still proposes the source segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_reports_nothing_for_segments_whose_header_never_became_durable() {
+    let (corrupt, total, held, candidates) = scrub_after("s44-undurable", |m| {
+        for (last, len) in [(0xa1u8, 100usize), (0xa2, 4096 + 8192)] {
+            let mut id = m.source.segment_id;
+            id[15] = last;
+            let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
+            let fill = if len < 4096 { 0x11 } else { 0 };
+            std::fs::write(
+                m.source_file.with_file_name(format!("{name}.seg")),
+                vec![fill; len],
+            )
+            .unwrap();
+        }
+    })
+    .await;
+    assert_eq!(
+        (corrupt, total, held),
+        (0, 0, false),
+        "(corrupt, counter, held)"
+    );
+    assert!(
+        candidates >= 1,
+        "CP-017 still proposes the source segment: {candidates}"
+    );
+}
+
 /// S4.4 slice 3 (M1, b): CP-014's `pf.scrub.read_eio` fails the scrub's first payload read of the segment (EIO): one
 /// corrupt record counted, the segment held, CP-017 proposes 0 candidates after.
 #[cfg(feature = "failpoints-pf")]

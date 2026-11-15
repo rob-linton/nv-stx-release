@@ -2552,7 +2552,21 @@ pub fn verify_segment(
         read_exact_at(fd, &mut image, 0).map(|()| image)
     };
     let (seg, ident, len) = open()?;
+    // SEAM-04 INV-PF-13: Lane::create makes the header block durable before any record, so a file shorter than the
+    // header block, or a torn header with only zeros after it, is a create a crash cut short. It holds no record and
+    // replay settles it as absent; scrub reports nothing for it, so no restart raises a false alarm or a hold.
+    let block = u64::try_from(SEGMENT_HEADER_LEN).map_err(|_| overflow())?;
+    if len < block {
+        return Ok(SegmentVerify::default());
+    }
     let image = read_header(seg.as_fd());
+    if let Ok(img) = &image
+        && decode_segment_header(img, DecodeOptions::default())
+            .is_err_and(|e| is_torn(e.error_code()))
+        && zero_to_eof(seg.as_fd(), block, len).unwrap_or(false)
+    {
+        return Ok(SegmentVerify::default());
+    }
     let out = match &image {
         Ok(image) => walk_segment(seg.as_fd(), image, len, allocation, segment_id, owner, reg)?,
         Err(e) => SegmentVerify {
