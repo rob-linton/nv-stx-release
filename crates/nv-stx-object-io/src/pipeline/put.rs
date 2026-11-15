@@ -1449,34 +1449,58 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     fn seal_record(
         &mut self,
         record_id: RecordId,
-        mut buf: Vec<u8>,
+        buf: Vec<u8>,
     ) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
-        let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let before = data_header(
-            *self.scope.tenant.as_bytes(),
-            *self.scope.namespace.as_bytes(),
-            *self.security_domain.as_bytes(),
-            *record_id.as_bytes(),
-            len,
-            vec![self.profile_context.clone()],
-        );
-        let mut header = before.clone();
         let sealer = self
             .sealer
             .as_mut()
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
-        sealer.seal(&mut header, &mut buf)?;
-        check_sealed(&before, &header)?;
-        let representation = Representation {
-            encryption: ReprTag {
-                code: header.encryption_code,
-                version: header.encryption_version,
-            },
-            ..RAW
-        };
-        Ok((representation, buf, header.tlvs))
+        seal_record_with(
+            sealer.as_mut(),
+            &self.scope,
+            self.security_domain,
+            &self.profile_context,
+            record_id,
+            buf,
+        )
     }
+}
+
+/// [`PutSession::seal_record`] on the session's parts (S4.12b C1: the EC writer holds them borrowed apart): seals one
+/// record's buffer in place with `sealer` under the record's own header, checks the sealer's word, and returns the
+/// record's representation, its sealed bytes and its TLVs.
+///
+/// # Errors
+/// The sealer's refusal, or `check_sealed`'s (SEAM-05 INV-IO-09: never written raw).
+pub(super) fn seal_record_with(
+    sealer: &mut (dyn RecordSealer + '_),
+    scope: &StoreScope,
+    security_domain: SecurityDomainId,
+    profile_context: &Tlv,
+    record_id: RecordId,
+    mut buf: Vec<u8>,
+) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
+    let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let before = data_header(
+        *scope.tenant.as_bytes(),
+        *scope.namespace.as_bytes(),
+        *security_domain.as_bytes(),
+        *record_id.as_bytes(),
+        len,
+        vec![profile_context.clone()],
+    );
+    let mut header = before.clone();
+    // SEAM-05 INV-IO-09: the record is sealed before any byte of it is written, or the PUT fails
+    sealer.seal(&mut header, &mut buf)?;
+    check_sealed(&before, &header)?;
+    let representation = Representation {
+        encryption: ReprTag {
+            code: header.encryption_code,
+            version: header.encryption_version,
+        },
+        ..RAW
+    };
+    Ok((representation, buf, header.tlvs))
 }
 
 /// The header of a raw kind-1 data record of `len` bytes as a sealer receives it (every AAD field set, the physical

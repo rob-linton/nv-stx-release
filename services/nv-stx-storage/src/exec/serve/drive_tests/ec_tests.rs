@@ -2427,6 +2427,76 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
     }
 }
 
+/// S4.12b C1 on A1's multi-stripe cut, ALLOW: a sealed 16 MiB + 1 PUT of a StorageFormatVersion 2 namespace is 2 sealed
+/// 4+2 stripes (A1's oracle: placement, 1.5x, each stripe's own descriptor and plaintext group digest), each stripe's
+/// parity escrowing its own 4 members; a GET through the AAD-checking opener reads it whole, across the stripe boundary
+/// and with every pair of pools lost. DENY: three pools lost releases nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_two_stripe_put_reads_with_every_pair_of_pools_lost() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-2s");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body_of((16 << 20) + 1);
+    let req = put_req(body.len() as u64, b"ec-c1-2s");
+    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(tokio::task::block_in_place(|| s.set_ec(&enc, ec_plan_of(&bed, &enc))).unwrap());
+    let ready = feed(s, &body, 0xC2).await;
+    assert!(
+        ready
+            .receipts()
+            .iter()
+            .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    assert_striped(&bed, &md, &ready, &body, 2).await;
+    let rs = body.len().div_ceil(8);
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    let edge = 4 * rs;
+    for range in [None, Some((edge - 4321, edge + 5000))] {
+        let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, &[])).await;
+        let want = range.map_or(&body[..], |(a, b)| &body[a..b]);
+        assert!(e.is_none() && got == want, "{range:?}: {e:?}");
+    }
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == body,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("[0, 1, 4]", &got, e);
+}
+
 /// A whole-object PUT of `body` at `key` written as 3 copies (Rob q125: `exec::ec::copy_plan` from home pool 0, so on
 /// pools 0, 1 and 2) at `record_size`, published into `md` beside the PUTs before it, at generation
 /// `[generation; 16]`, with record, lease, commit and event IDs tagged `tag`. Returns the request and its record IDs

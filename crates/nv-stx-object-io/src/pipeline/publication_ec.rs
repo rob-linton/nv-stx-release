@@ -86,7 +86,11 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         .receipts
         .iter()
         .any(|r| Some(r.representation) != data_repr)
-        || ec.parity.iter().any(|p| p.representation != RAW)
+        || ec
+            .stripes
+            .iter()
+            .flat_map(|s| &s.parity)
+            .any(|p| p.representation != RAW)
     {
         return Err(bad());
     }

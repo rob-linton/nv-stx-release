@@ -34,7 +34,7 @@ use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, refuse,
+    answered_all, bind_store_scope, refuse, seal_record_with,
 };
 
 /// An EC session's plan and the stripes written so far, in object order.
@@ -218,32 +218,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .map(super::Payload::into_flat)
             .collect();
         let rs = usize::try_from(self.record_size).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record first,
-        // under its own record ID (in its AAD), and the parity is computed over the ciphertext, so a member rebuilt from
-        // the stripe is exactly the ciphertext its tag covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
-        let mut sealed: Vec<SealedMember> = Vec::new();
-        let payloads = if self.sealer.is_some() {
-            let mut out = Vec::with_capacity(payloads.len());
-            for p in payloads {
-                let record_id = ids.record_id()?;
-                let (representation, buf, tlvs) = self.seal_record(record_id, p)?;
-                sealed.push(SealedMember {
-                    record_id,
-                    representation,
-                    tlvs,
-                });
-                out.push(buf);
-            }
-            out
-        } else {
-            payloads
-        };
         let Self {
             ec,
             receipts,
             security_domain,
             profile_context,
             staging_lease,
+            sealer,
+            scope,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
@@ -280,6 +262,35 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .try_fold(0u64, |a, p| a.checked_add(u64::try_from(p.len()).ok()?))
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record (after
+        // the group digest, which is of the plaintext as for a raw stripe) under its own record ID, in its AAD; the
+        // parity is computed over the ciphertext, so a member rebuilt from the stripe is exactly the ciphertext its tag
+        // covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
+        let mut sealed: Vec<SealedMember> = Vec::new();
+        let payloads = match sealer.as_mut() {
+            Some(sealer) => {
+                let mut out = Vec::with_capacity(payloads.len());
+                for p in payloads {
+                    let record_id = ids.record_id()?;
+                    let (representation, buf, tlvs) = seal_record_with(
+                        sealer.as_mut(),
+                        scope,
+                        *security_domain,
+                        profile_context,
+                        record_id,
+                        p,
+                    )?;
+                    sealed.push(SealedMember {
+                        record_id,
+                        representation,
+                        tlvs,
+                    });
+                    out.push(buf);
+                }
+                out
+            }
+            None => payloads,
+        };
         // the data records are lent to the coder and come back (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4); the
         // last data fragment is zero-padded to rs for the computation only (a copy of that one record when it is
         // short), and is written unpadded
@@ -314,9 +325,6 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let escrow = if sealed.is_empty() {
             None
         } else {
-            let stripe_data_length = payloads
-                .iter()
-                .try_fold(0u64, |n, p| n.checked_add(self_len(p.len()).ok()?));
             let (coding_scheme, coding_matrix_version) = s.coder.scheme();
             Some(ParityEscrow {
                 fragment: EcFragment {
@@ -326,8 +334,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     k: s.k,
                     m: s.m,
                     fragment_index: s.k,
-                    stripe_data_length: stripe_data_length
-                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                    stripe_data_length: data_length,
                     fragment_length: rs64,
                     stripe_generation: 1,
                     topology_generation: s.topology_generation,
