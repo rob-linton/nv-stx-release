@@ -714,10 +714,13 @@
         "additionalProperties": false,
         "properties": {
           "access_token": { "description": "`nvx1a_...`, returned once", "type": "string" },
-          "refresh_token": { "description": "`nvx1r_...`, returned once", "type": "string" },
+          "refresh_token": {
+            "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)",
+            "type": "string"
+          },
           "session": { "$ref": "#/components/schemas/SessionView" }
         },
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "type": "object"
       },
       "MeView": {
@@ -3070,7 +3073,7 @@
         "security": [],
         "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
         "x-nv-stx-action": "mgmt:auth.sessions.create",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["node", "cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B03",

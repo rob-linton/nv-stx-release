@@ -295,10 +295,10 @@
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "properties": {
           "access_token": { "type": "string", "description": "`nvx1a_...`, returned once" },
-          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once" },
+          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)" },
           "session": { "$ref": "#/components/schemas/SessionView" }
         }
       },

@@ -24,7 +24,7 @@
       "operation": "auth.sessions.create",
       "method": "POST",
       "path_template": "/v1/auth/sessions",
-      "authorities": ["node"],
+      "authorities": ["node", "cluster"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:auth.sessions.create" },
       "roles": [],

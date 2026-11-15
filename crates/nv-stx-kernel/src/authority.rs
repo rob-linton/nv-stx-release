@@ -47,8 +47,8 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceProfileGrant,
-    OutboxScanGrant, OutboxScanPass,
+    ClusterAccountLookupGrant, ClusterSessionIssueGrant, ClusterSessionReadGrant, LimitsAdminGrant,
+    NamespaceAdminOp, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1427,6 +1427,73 @@ pub fn mint_cluster_session_read_grant(
     // CLUSTER_SESSION_GRANT_MAX, whatever deadline the caller passes
     let deadline = deadline.earliest(Deadline::after(now, CLUSTER_SESSION_GRANT_MAX));
     Ok(ClusterSessionReadGrant::mint(&SEAL, local.issuer, deadline))
+}
+
+/// The checks every `cluster-session-mint` grant shares: an admitted storage instance, now, and a deadline not yet
+/// spent, cut to [`CLUSTER_SESSION_GRANT_MAX`] whatever the caller passes.
+#[cfg(feature = "cluster-session-mint")]
+fn cluster_grant_deadline(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<Deadline, DomainError> {
+    storage_admitted_now(live, local)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: (nv-stx5's rulings Q2 and Q3) the grant lives no longer than the dispatch, and never more than
+    // CLUSTER_SESSION_GRANT_MAX (5 s), whatever deadline the caller passes
+    Ok(deadline.earliest(Deadline::after(now, CLUSTER_SESSION_GRANT_MAX)))
+}
+
+/// S1.18 cluster session issuer (SEAM-03 owner nv-stx5's ruling Q2 of 13 November 2026; kernel feature
+/// `cluster-session-mint`, granted to nv-stx-storage alone): the [`ClusterAccountLookupGrant`] one
+/// `internal.auz.account_lookup` dispatch reads its four account rows under (`MetadataScope::for_cluster_account_lookup`).
+/// Storage's supervisor endpoint mints it only for a dispatch from the agent role (host origin), once per dispatch,
+/// and never caches or reuses it. It names no principal, tenant or namespace; its actor is this storage instance.
+///
+/// # Errors
+/// As [`mint_cluster_session_read_grant`].
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else (nv-stx5's ruling Q2)
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_cluster_account_lookup_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<ClusterAccountLookupGrant, DomainError> {
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(ClusterAccountLookupGrant::mint(
+        &SEAL,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// S1.18 cluster session issuer (SEAM-03 owner nv-stx5's ruling Q3 of 13 November 2026; kernel feature
+/// `cluster-session-mint`, granted to nv-stx-storage alone): the [`ClusterSessionIssueGrant`] one
+/// `internal.auz.session_issue` dispatch writes one cluster session under (`MetadataScope::for_cluster_session_issue`).
+/// Storage's supervisor endpoint mints it only for a dispatch from the agent role (host origin) that is a real issue
+/// (never for a probe), once per dispatch, and never caches or reuses it. It names no principal, tenant or namespace;
+/// its actor is this storage instance.
+///
+/// # Errors
+/// As [`mint_cluster_session_read_grant`].
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now; nothing else (nv-stx5's ruling Q3)
+#[cfg(feature = "cluster-session-mint")]
+pub fn mint_cluster_session_issue_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    deadline: Deadline,
+) -> Result<ClusterSessionIssueGrant, DomainError> {
+    let deadline = cluster_grant_deadline(live, local, deadline)?;
+    Ok(ClusterSessionIssueGrant::mint(
+        &SEAL,
+        local.issuer,
+        deadline,
+    ))
 }
 
 /// S6.25 (F) (SEAM-14 ruling item 2 and condition 1): re-check `grant` against the live view before ONE page. It passes
@@ -2988,6 +3055,56 @@ mod tests {
             let g = mint_cluster_session_read_grant(&l, &local(), near).unwrap();
             assert_eq!(g.deadline(), near);
             assert_eq!(g.minted_by(), local().issuer);
+        }
+
+        /// S1.18 issuer (nv-stx5's rulings Q2 and Q3): the account lookup's and the session issue's grants are minted
+        /// under the same checks as the read grant. DENY: an lb instance and a storage instance with no live admission
+        /// are refused, a stale admission and a spent deadline too, and a minute's deadline is cut to the 5 s cap.
+        /// ALLOW: an admitted storage instance mints both, actor itself, the dispatch's own deadline inside the cap.
+        #[cfg(feature = "cluster-session-mint")]
+        #[test]
+        fn s118_issuer_grants_are_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            for (live, who, d, want) in [
+                (&lb_admitted, lb(), deadline(), DomainError::ScopeMismatch),
+                (&live(), local(), deadline(), DomainError::ScopeMismatch),
+                (&stale, local(), deadline(), DomainError::StaleGeneration),
+                (&l, local(), spent, DomainError::StaleGeneration),
+            ] {
+                assert_eq!(
+                    mint_cluster_account_lookup_grant(live, &who, d).unwrap_err(),
+                    want
+                );
+                assert_eq!(
+                    mint_cluster_session_issue_grant(live, &who, d).unwrap_err(),
+                    want
+                );
+            }
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let g = mint_cluster_account_lookup_grant(&l, &local(), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            let g = mint_cluster_session_issue_grant(&l, &local(), far).unwrap();
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + CLUSTER_SESSION_GRANT_MAX)
+            );
+            // PRESERVE on the same fixtures
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_cluster_account_lookup_grant(&l, &local(), near).unwrap();
+            assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
+            let g = mint_cluster_session_issue_grant(&l, &local(), near).unwrap();
+            assert_eq!((g.deadline(), g.minted_by()), (near, local().issuer));
         }
 
         /// S6.25 (F) DENY (e): a grant is refused at revalidation once the namespace epoch or the policy generation
