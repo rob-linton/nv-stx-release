@@ -255,9 +255,22 @@
       "interface_class": "public-management",
       "stage": "M1",
       "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B19"]
+      "operations": ["system.ingress_groups.get", "system.ingress_groups.frontend_config"],
+      "tests": [
+        "s58_f_allow_get_answers_the_groups_json_and_etag",
+        "s58_f_allow_frontend_config_answers_lint_clean_text_and_its_digest",
+        "s58_f_deny_another_target_or_caller_before_any_forward",
+        "s58_f_deny_an_unparseable_group_is_the_concealed_unknown",
+        "s58_f_deny_an_unknown_frontend_or_unrenderable_group_answers_no_text",
+        "s58_f_deny_a_managed_frontend_is_planned_with_no_text",
+        "s58_f_deny_a_missing_or_invalid_frontend_query",
+        "s58_f_a_bad_stored_answer_is_internal_and_store_refusals_pass_through",
+        "s58_f_both_operations_are_served",
+        "s58_e_an_unknown_or_unparseable_group_is_concealed",
+        "s58_path_params_query_and_the_system_chain"
+      ],
+      "requirement_refs": ["COV API-B19", "SEAM-12 §3.10", "SEAM-12 INV-NET-07", "SEAM-17 §3.2 ProductDispatch", "SEAM-14 §3.9"],
+      "notes": "S5.8 slice 1 (WP-D4-08 task 1), read-only: GET /v1/system/ingress-groups/{ingress_group_id} and GET .../frontend-config?frontend=<token>, ProductDispatch(ProductAdmin) (CP-023) at cluster authority only, forwarded to CP-019 over storage's SCC (metadata.ingress_group.get, the IngressGroup 0x0B record, SEAM-12 IngressGroupNet v1). The target chain is [System(cluster)] (dispatch ScopeKind System = 4); authorization is storage's internal.auz.evaluate over the system target for mgmt:system.ingress_groups.read, held by the built-in system.infrastructure-admin (SEAM-14), and the system-home root holds it implicitly. frontend-config serves CustomerManaged frontends only (the SEAM-12 L1183 pull; Managed is 501 ERR_FEATURE_PLANNED until agent-managed reload), renders the group at its IngressRevision and answers the text with its SHA-256; a group that does not render is NET_FRONTEND_RENDER_INVALID with no text. Planned, not user-callable: the agent's cluster dispatch of the System chain is part H, and records are written only by a bed seed (part J); the PUT, member, routing-policy, capacity and health routes follow once a system audit stream exists."
     },
     {
       "feature_id": "API-B20",

@@ -131,8 +131,48 @@ fn binding() -> IdempotencyBinding {
     }
 }
 
+/// (S5.8 slice 1) The reference's `SYSTEM` case: `minimal()` with a `[System(cluster)]` chain, `ingress_group_id` and
+/// `frontend=fe1`.
+fn system() -> DispatchRequest {
+    use nv_stx_mgmt_api::dispatch::Param;
+    DispatchRequest {
+        target_chain: vec![ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: (0x21u8..=0x30).collect(),
+        }],
+        path_params: vec![Param {
+            name: "ingress_group_id".into(),
+            value: "ig_0123456789abcdefghjkmnpqrs".into(),
+        }],
+        query: vec![Param {
+            name: "frontend".into(),
+            value: "fe1".into(),
+        }],
+        ..minimal()
+    }
+}
+
 fn expected_request(name: &str) -> DispatchRequest {
+    use nv_stx_mgmt_api::dispatch::Param;
+    let p = |n: &str, v: &str| Param {
+        name: n.into(),
+        value: v.into(),
+    };
     match name {
+        "req-system-params" => system(),
+        "req-path-params-8" => DispatchRequest {
+            path_params: (0..7)
+                .map(|i| p(&format!("p{i}"), &" ~".repeat(64)))
+                .chain([p(&format!("a{}", "_".repeat(63)), "x")])
+                .collect(),
+            ..system()
+        },
+        "req-query-16" => DispatchRequest {
+            query: std::iter::repeat_n(p("q", ""), 15)
+                .chain([p(&"n".repeat(64), &"v".repeat(1024))])
+                .collect(),
+            ..system()
+        },
         "req-update" => update(),
         "req-minimal" | "req-unknown-fields" => minimal(),
         "req-if-match-zero" => DispatchRequest {
@@ -190,7 +230,20 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-op-dash"
         | "req-op-129" => DispatchRefusal::Operation,
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
-        | "req-chain-9" => DispatchRefusal::TargetChain,
+        | "req-chain-9" | "req-chain-kind-3" => DispatchRefusal::TargetChain,
+        "req-path-params-9"
+        | "req-path-param-name-upper"
+        | "req-path-param-name-digit"
+        | "req-path-param-name-65"
+        | "req-path-param-repeated"
+        | "req-path-param-slash"
+        | "req-path-param-control"
+        | "req-path-param-empty"
+        | "req-path-param-129"
+        | "req-query-17"
+        | "req-query-name-empty"
+        | "req-query-name-65"
+        | "req-query-value-1025" => DispatchRefusal::Params,
         "req-deadline-zero" => DispatchRefusal::Deadline,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
@@ -268,8 +321,9 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 10);
-    assert_eq!(count("request", false), 33);
+    // (S5.8 slice 1: + 3 accepted and 14 refused cases of fields 5-7, the System chain at kind 4)
+    assert_eq!(count("request", true), 13);
+    assert_eq!(count("request", false), 47);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -651,14 +705,17 @@ fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
     );
 }
 
-/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling of 15 November 2026): request fields 6 `path_params` and 7 `query`, and the
-/// `[System]` chain. ALLOW: a `[System(cluster)]` chain with one path parameter and one query parameter round-trips at
-/// their wire numbers (6 and 7, length-delimited), and each bound is met exactly. DENY: more than 16 entries, an empty
-/// or 65-byte name and a 1025-byte value, in either field.
+/// S5.8 slice 1 (nv-stx3's SEAM-17 rulings of 15 and 16 November 2026): request fields 6 `path_params` and 7 `query`,
+/// and the `[System]` chain (System = 4). ALLOW: a `[System(cluster)]` chain with one path parameter and one query
+/// parameter round-trips at their wire numbers (6 and 7, length-delimited), and each field's bounds are met exactly.
+/// DENY, each one `DispatchRefusal::Params` naming its field: 9 path parameters, a bad or repeated name, a `/`, a
+/// non-printable byte, an empty or 129-byte value; 17 query entries, an empty or 65-byte query name, a 1025-byte query
+/// value.
 #[test]
 fn s58_path_params_query_and_the_system_chain() {
     use nv_stx_mgmt_api::dispatch::{
-        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, Param,
+        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
+        MAX_PATH_PARAMS, Param, ParamsField, check_params,
     };
     let p = |n: &str, v: &str| Param {
         name: n.into(),
@@ -678,41 +735,88 @@ fn s58_path_params_query_and_the_system_chain() {
     assert!(raw.windows(2).any(|w| w == [0x32, 24]));
     assert!(raw.windows(2).any(|w| w == [0x3a, 15]));
     assert_eq!(decode_request(&raw), Ok(ok.clone()));
-    assert_eq!(ScopeKind::System as i32, 3);
-    let at = DispatchRequest {
-        path_params: vec![
+    // nv-stx3's ruling change (16 November 2026): System = 4; 3 is Bucket's (#2394), never System's
+    assert_eq!(ScopeKind::System as i32, 4);
+    assert!(ScopeKind::try_from(3).is_err());
+    // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte printable values (space and
+    // `~` included); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
+    let long_name = format!("a{}", "_".repeat(MAX_PARAM_NAME_BYTES - 1));
+    let mut path_at: Vec<Param> = (0..MAX_PATH_PARAMS - 1)
+        .map(|i| {
             p(
-                &"n".repeat(MAX_PARAM_NAME_BYTES),
-                &"v".repeat(MAX_PARAM_VALUE_BYTES)
-            );
-            MAX_PARAMS
-        ],
-        query: vec![p("q", ""); MAX_PARAMS],
+                &format!("p{i}"),
+                &" ~".repeat(MAX_PATH_PARAM_VALUE_BYTES / 2),
+            )
+        })
+        .collect();
+    path_at.push(p(&long_name, "x"));
+    let mut query_at = vec![p("q", ""); MAX_PARAMS - 2];
+    query_at.push(p(&"N".repeat(MAX_PARAM_NAME_BYTES), "v"));
+    query_at.push(p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)));
+    let at = DispatchRequest {
+        path_params: path_at,
+        query: query_at,
         ..ok.clone()
     };
     assert_eq!(check_request(&at), Ok(()));
-    let bad: [Vec<Param>; 4] = [
-        vec![p("q", "v"); MAX_PARAMS + 1],
-        vec![p("", "v")],
-        vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")],
-        vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+    assert_eq!(decode_request(&at.encode_to_vec()), Ok(at.clone()));
+    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), "v"))
+        .collect();
+    let bad_path: [(&str, Vec<Param>); 12] = [
+        ("9 entries", nine),
+        ("uppercase name", vec![p("Ingress", "v")]),
+        ("leading digit", vec![p("1a", "v")]),
+        ("hyphen", vec![p("ingress-group", "v")]),
+        ("empty name", vec![p("", "v")]),
+        ("65-byte name", vec![p(&format!("{long_name}x"), "v")]),
+        ("repeated name", vec![p("a", "v"), p("a", "w")]),
+        ("slash", vec![p("a", "ig_x/y")]),
+        ("tab", vec![p("a", "ig\tx")]),
+        ("DEL", vec![p("a", "ig\u{7f}")]),
+        ("empty value", vec![p("a", "")]),
+        (
+            "129-byte value",
+            vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
+        ),
     ];
-    for b in bad {
-        for r in [
-            DispatchRequest {
-                path_params: b.clone(),
+    let bad_query: [(&str, Vec<Param>); 4] = [
+        ("17 entries", vec![p("q", "v"); MAX_PARAMS + 1]),
+        ("empty name", vec![p("", "v")]),
+        (
+            "65-byte name",
+            vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")],
+        ),
+        (
+            "1025-byte value",
+            vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+        ),
+    ];
+    let cases = bad_path
+        .into_iter()
+        .map(|(why, b)| {
+            let r = DispatchRequest {
+                path_params: b,
                 ..ok.clone()
-            },
-            DispatchRequest {
-                query: b.clone(),
+            };
+            (why, r, ParamsField::PathParams)
+        })
+        .chain(bad_query.into_iter().map(|(why, b)| {
+            let r = DispatchRequest {
+                query: b,
                 ..ok.clone()
-            },
-        ] {
-            assert_eq!(check_request(&r), Err(DispatchRefusal::Params));
-            assert_eq!(
-                decode_request(&r.encode_to_vec()),
-                Err(DispatchRefusal::Params)
-            );
-        }
+            };
+            (why, r, ParamsField::Query)
+        }));
+    for (why, r, field) in cases {
+        assert_eq!(check_request(&r), Err(DispatchRefusal::Params), "{why}");
+        assert_eq!(
+            decode_request(&r.encode_to_vec()),
+            Err(DispatchRefusal::Params),
+            "{why}"
+        );
+        assert_eq!(check_params(&r.path_params, &r.query), Err(field), "{why}");
     }
+    assert_eq!(ParamsField::PathParams.path(), "path_params");
+    assert_eq!(ParamsField::Query.path(), "query");
 }

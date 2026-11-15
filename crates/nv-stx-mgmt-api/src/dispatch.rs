@@ -37,12 +37,16 @@ pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
 pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 /// Longest `target_chain`.
 pub const MAX_TARGET_CHAIN: usize = 8;
-/// (S5.8 slice 1) Most entries in `path_params`, and in `query`.
+/// (S5.8 slice 1) Most entries in `query`.
 pub const MAX_PARAMS: usize = 16;
-/// (S5.8 slice 1) Longest parameter `name`, in bytes (at least 1).
+/// (S5.8 slice 1) Longest parameter `name`, in bytes (at least 1), in `path_params` and in `query`.
 pub const MAX_PARAM_NAME_BYTES: usize = 64;
-/// (S5.8 slice 1) Longest parameter `value`, in bytes.
+/// (S5.8 slice 1) Longest `query` `value`, in bytes.
 pub const MAX_PARAM_VALUE_BYTES: usize = 1024;
+/// (S5.8 slice 1, nv-stx3's second ruling of 16 November 2026) Most entries in `path_params`.
+pub const MAX_PATH_PARAMS: usize = 8;
+/// (S5.8 slice 1, nv-stx3's second ruling) Longest `path_params` `value`, in bytes (at least 1).
+pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 /// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
@@ -81,7 +85,8 @@ pub struct DispatchRequest {
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
     /// (S5.8 slice 1, nv-stx3's SEAM-17 ruling of 15 November 2026) The route's path parameters that are not scopes, as
-    /// matched, in path order (for example `ingress_group_id`); at most [`MAX_PARAMS`].
+    /// matched, in path order (for example `ingress_group_id`); at most [`MAX_PATH_PARAMS`], each per
+    /// [`check_params`]. A handler re-parses every typed ID it reads and requires its canonical round trip.
     #[prost(message, repeated, tag = "6")]
     pub path_params: Vec<Param>,
     /// (S5.8 slice 1) The route's query parameters, validated by the agent against the row's query schema, in request
@@ -143,8 +148,8 @@ pub struct ScopeRef {
     pub id: Vec<u8>,
 }
 
-/// (S5.8 slice 1) One path or query parameter (`nvstx.mgmt.dispatch.v1.Param`): a `name` of 1..=[`MAX_PARAM_NAME_BYTES`]
-/// bytes and a `value` of at most [`MAX_PARAM_VALUE_BYTES`].
+/// (S5.8 slice 1) One path or query parameter (`nvstx.mgmt.dispatch.v1.Param`); its bounds depend on the field that
+/// holds it ([`check_params`]).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Param {
     /// The parameter's name.
@@ -363,8 +368,10 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
-    /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026): the cluster's system scope; its id is the cluster ID.
-    System = 3,
+    // 3 is `Bucket` (#2394), not declared on this branch: a 3 decodes as unknown and is refused.
+    /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
+    /// #2394): the cluster's system scope; its id is the cluster ID.
+    System = 4,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -432,7 +439,8 @@ pub enum DispatchRefusal {
     Idempotency,
     /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
     AuditRef,
-    /// (S5.8 slice 1) `path_params` or `query` has more than [`MAX_PARAMS`] entries, or an entry breaks its bounds.
+    /// (S5.8 slice 1) `path_params` or `query` breaks a bound of [`check_params`]; one refusal for either field
+    /// ([`ParamsField`] names which, for the `MGT_FIELD_INVALID` rendering).
     Params,
 }
 
@@ -476,6 +484,73 @@ fn id_ok(id: &[u8]) -> bool {
     id.len() == REQUEST_ID_LEN && id.iter().any(|b| *b != 0)
 }
 
+/// (S5.8 slice 1) Which parameter field broke a bound of [`check_params`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamsField {
+    /// Request field 6.
+    PathParams,
+    /// Request field 7.
+    Query,
+}
+
+impl ParamsField {
+    /// The field path a `MGT_FIELD_INVALID` problem names (never the offending value).
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::PathParams => "path_params",
+            Self::Query => "query",
+        }
+    }
+}
+
+/// (S5.8 slice 1, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7.
+///
+/// - **`path_params`:** at most [`MAX_PATH_PARAMS`] entries; names unique and matching `[a-z][a-z0-9_]{0,63}`; values
+///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII (0x20..=0x7E) with no `/`.
+/// - **`query`:** at most [`MAX_PARAMS`] entries; names 1..=[`MAX_PARAM_NAME_BYTES`] bytes; values at most
+///   [`MAX_PARAM_VALUE_BYTES`] bytes.
+///
+/// The agent renders a refusal as `MGT_FIELD_INVALID` naming [`ParamsField::path`], never the value; a handler that
+/// decodes a body breaking them refuses it as [`DispatchRefusal::Params`].
+///
+/// # Errors
+/// The first field that breaks a bound, `path_params` before `query`.
+pub fn check_params(path_params: &[Param], query: &[Param]) -> Result<(), ParamsField> {
+    let name_ok = |n: &str| {
+        let b = n.as_bytes();
+        (1..=MAX_PARAM_NAME_BYTES).contains(&b.len())
+            && b.first().is_some_and(u8::is_ascii_lowercase)
+            && b.iter()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+    };
+    let value_ok = |v: &str| {
+        (1..=MAX_PATH_PARAM_VALUE_BYTES).contains(&v.len())
+            && v.bytes().all(|c| (0x20..=0x7e).contains(&c) && c != b'/')
+    };
+    let unique = path_params
+        .iter()
+        .enumerate()
+        .all(|(i, p)| path_params.iter().take(i).all(|q| q.name != p.name));
+    if path_params.len() > MAX_PATH_PARAMS
+        || !unique
+        || !path_params
+            .iter()
+            .all(|p| name_ok(&p.name) && value_ok(&p.value))
+    {
+        return Err(ParamsField::PathParams);
+    }
+    if query.len() > MAX_PARAMS
+        || !query.iter().all(|p| {
+            (1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len())
+                && p.value.len() <= MAX_PARAM_VALUE_BYTES
+        })
+    {
+        return Err(ParamsField::Query);
+    }
+    Ok(())
+}
+
 /// Checks every field rule of a request (the schema header).
 ///
 /// # Errors
@@ -509,13 +584,8 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
         return Err(DispatchRefusal::TargetChain);
     }
-    let param_ok = |p: &Param| {
-        (1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len()) && p.value.len() <= MAX_PARAM_VALUE_BYTES
-    };
-    for params in [&r.path_params, &r.query] {
-        if params.len() > MAX_PARAMS || !params.iter().all(param_ok) {
-            return Err(DispatchRefusal::Params);
-        }
+    if check_params(&r.path_params, &r.query).is_err() {
+        return Err(DispatchRefusal::Params);
     }
     if r.idempotency
         .as_ref()
