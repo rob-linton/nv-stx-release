@@ -11,6 +11,9 @@
 //!   `nv_stx_identity::bootstrap::bootstrap_realm_id` and checked against an independent (Python hashlib) vector; a
 //!   resume that finds the tenant rows but not the realm row adds it; a realm row with other content is `Config` with
 //!   nothing written.
+//! - (root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25 are written in the same commit, the
+//!   stored verifier checked by nv-stx-auth's own verify; a resume adds a missing account once; an account with other
+//!   content is `Config` with nothing written; a malformed verifier or login is refused before the latch.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -216,7 +219,24 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// (P9 root login) The test root's password and its verifier, computed once by nv-stx-auth's own hash at the policy
+/// floor (cheapest admitted parameters), so the stored 0x25 is checked by `PasswordPolicy::verify`, an independent path.
+const PASSWORD: &[u8] = b"correct-horse-battery-staple";
+fn phc() -> &'static str {
+    static PHC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PHC.get_or_init(|| {
+        nv_stx_auth::local::PasswordPolicy::FLOOR
+            .hash(&nv_stx_auth::local::SecretBytes::new_password(PASSWORD).unwrap())
+            .unwrap()
+            .as_str()
+            .to_owned()
+    })
+}
+
 fn write(store: &Store, t: u8, name: &str, e: &mut Counter) -> Result<TenantInsert, StartRefused> {
+    let Ok(account) = root_account("acme-admin", phc()) else {
+        panic!("the test account is valid")
+    };
     let (local, live) = as_admitted(admission());
     rt().block_on(write_tenant_rows(
         store,
@@ -225,6 +245,7 @@ fn write(store: &Store, t: u8, name: &str, e: &mut Counter) -> Result<TenantInse
         [0xD5; 32],
         tid(t),
         &TenantName::parse(name).unwrap(),
+        &account,
         e,
         step_deadline(),
     ))
@@ -241,8 +262,8 @@ fn p9_9b3_allow_t1_writes_the_tenant_rows_once_and_resumes_on_the_same_root() {
         TenantInsert::Inserted
     );
     let rows = store.rows.lock().unwrap().clone();
-    // the latch, 0x01, 0x02, 0x04 and (9b-3b) the first ProductRealm 0x03
-    assert_eq!(rows.len(), 5);
+    // the latch, 0x01, 0x02, 0x04, (9b-3b) the first ProductRealm 0x03 and (root login) the root's 0x05 and 0x25
+    assert_eq!(rows.len(), 7);
     let realm = ProductRealmBody::decode_body(&rows[&realm_key()], 1).unwrap();
     assert_eq!(
         (realm.realm_id, realm.state),
@@ -260,8 +281,11 @@ fn p9_9b3_allow_t1_writes_the_tenant_rows_once_and_resumes_on_the_same_root() {
         write(&store, 0x0A, "acme", &mut other).unwrap(),
         TenantInsert::AlreadyCreated
     );
-    assert_eq!(other.0, 9, "a resume never draws a second root");
-    assert_eq!(drawn, 1);
+    assert_eq!(
+        other.0, 9,
+        "a resume never draws a second root or credential"
+    );
+    assert_eq!(drawn, 2, "one root PrincipalId and one CredentialId");
     assert_eq!(*store.rows.lock().unwrap(), rows);
 }
 
@@ -370,4 +394,184 @@ fn p9_9b3_deny_t1_rows_when_the_name_is_held_by_another_tenant() {
         "{r:?}"
     );
     assert_eq!(*store.rows.lock().unwrap(), before);
+}
+
+// ---- P9 root login: the root's 0x05 and 0x25 in T1's transaction --------------------------------------------------
+
+/// The PrincipalByLoginName `0x05` key of `acme-admin` in [`REALM_D5`]: `01 20 00 05 ‖ realm ‖ esc(login)`.
+fn login_key() -> Vec<u8> {
+    nv_stx_metadata::authority::LoginNameKey {
+        realm_id: REALM_D5,
+        login: b"acme-admin".to_vec(),
+    }
+    .key_bytes()
+    .unwrap()
+}
+
+/// The one LocalCredential `0x25` row (prefix `01 20 01 ‖ t ‖ 25`).
+fn credential_row(rows: &BTreeMap<Vec<u8>, Vec<u8>>, t: u8) -> (Vec<u8>, LocalCredentialBody) {
+    let mut p = vec![0x01, 0x20, 0x01];
+    p.extend([t; 16]);
+    p.push(0x25);
+    let found: Vec<_> = rows.iter().filter(|(k, _)| k.starts_with(&p)).collect();
+    assert_eq!(found.len(), 1, "one 0x25 row");
+    let (k, v) = found[0];
+    (k.clone(), LocalCredentialBody::decode_body(v, 1).unwrap())
+}
+
+/// ALLOW: T1 writes the root's 0x05 (System: its principal, credential and home) and 0x25 (at `Tenant(t)`: the realm,
+/// the statement's verifier, generation 1, Active, no forced change), both naming the root the TenantRecord names; the
+/// stored verifier matches the root's password under nv-stx-auth's own verify, and not another password.
+#[test]
+fn p9_root_allow_t1_writes_the_root_login_account() {
+    let store = Store::default();
+    latch(&store, 0x0A);
+    write(&store, 0x0A, "acme", &mut Counter(0)).unwrap();
+    let rows = store.rows.lock().unwrap().clone();
+    let entry = LoginNameEntry::decode_body(&rows[&login_key()], 1).unwrap();
+    let mut k01 = vec![0x01, 0x20, 0x01];
+    k01.extend([0x0A; 16]);
+    k01.push(0x01);
+    let rec = TenantRecord::decode_body(&rows[&k01], 1).unwrap();
+    assert_eq!(entry.principal_id, rec.root_principal);
+    assert_eq!(entry.home_tenant_id, vec![0x0A; 16]);
+    let (key, cred) = credential_row(&rows, 0x0A);
+    assert!(
+        key.ends_with(
+            &[
+                rec.root_principal.as_slice(),
+                entry.credential_id.as_slice()
+            ]
+            .concat()
+        )
+    );
+    assert_eq!(cred.credential_id, entry.credential_id);
+    assert_eq!(cred.principal_id, rec.root_principal);
+    assert_eq!(cred.realm_id, REALM_D5.to_vec());
+    assert_eq!(
+        (cred.generation, cred.must_change, cred.state),
+        (1, false, CREDENTIAL_ACTIVE)
+    );
+    let policy = nv_stx_auth::local::PasswordPolicy::FLOOR;
+    let stored = PhcString::from_stored(cred.verifier.clone());
+    assert!(matches!(
+        policy.verify(
+            &stored,
+            &nv_stx_auth::local::SecretBytes::submitted(PASSWORD)
+        ),
+        nv_stx_auth::local::Verified::Match { .. }
+    ));
+    assert_eq!(
+        policy.verify(
+            &stored,
+            &nv_stx_auth::local::SecretBytes::submitted(b"another-password-entirely")
+        ),
+        nv_stx_auth::local::Verified::Mismatch
+    );
+}
+
+/// ALLOW: a resume whose rows predate the account (no 0x05, no 0x25) adds both and draws one credential; a resume that
+/// finds 0x05 but not 0x25 reuses the credential 0x05 names and draws nothing.
+#[test]
+fn p9_root_allow_a_resume_adds_a_missing_account_once() {
+    let store = Store::default();
+    latch(&store, 0x0A);
+    write(&store, 0x0A, "acme", &mut Counter(0)).unwrap();
+    let full = store.rows.lock().unwrap().clone();
+    let (k25, _) = credential_row(&full, 0x0A);
+    {
+        let mut r = store.rows.lock().unwrap();
+        r.remove(&login_key()).unwrap();
+        r.remove(&k25).unwrap();
+    }
+    let mut e = Counter(9);
+    write(&store, 0x0A, "acme", &mut e).unwrap();
+    assert_eq!(e.0, 10, "one CredentialId drawn, no root");
+    assert_eq!(store.rows.lock().unwrap().len(), full.len());
+
+    let k25 = credential_row(&store.rows.lock().unwrap().clone(), 0x0A).0;
+    store.rows.lock().unwrap().remove(&k25).unwrap();
+    let before = store.rows.lock().unwrap().clone();
+    let entry = LoginNameEntry::decode_body(&before[&login_key()], 1).unwrap();
+    let mut e = Counter(20);
+    write(&store, 0x0A, "acme", &mut e).unwrap();
+    assert_eq!(e.0, 20, "the credential 0x05 names is reused");
+    let after = store.rows.lock().unwrap().clone();
+    assert_eq!(
+        credential_row(&after, 0x0A).1.credential_id,
+        entry.credential_id
+    );
+}
+
+/// DENY: a second bootstrap never overwrites an account. A 0x05 for the login naming another principal, or a 0x25 with
+/// another verifier, is `Config` and the store is unchanged (the tenant rows of a fresh attempt are not written either).
+#[test]
+fn p9_root_deny_an_account_with_other_content_writes_nothing() {
+    // 0x05 of another principal, planted before T1: nothing of T1 is written
+    let store = Store::default();
+    latch(&store, 0x0A);
+    let mut body = Vec::new();
+    LoginNameEntry {
+        principal_id: vec![0x99; 16],
+        credential_id: vec![0x98; 16],
+        home_tenant_id: vec![0x0A; 16],
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    store.rows.lock().unwrap().insert(login_key(), body);
+    let before = store.rows.lock().unwrap().clone();
+    let r = write(&store, 0x0A, "acme", &mut Counter(0));
+    assert!(
+        matches!(&r, Err(StartRefused::Config(m)) if m.contains("first root account")),
+        "{r:?}"
+    );
+    assert_eq!(*store.rows.lock().unwrap(), before);
+
+    // a 0x25 whose verifier differs (another password set since): a re-run refuses and changes nothing
+    let store = Store::default();
+    latch(&store, 0x0A);
+    write(&store, 0x0A, "acme", &mut Counter(0)).unwrap();
+    let rows = store.rows.lock().unwrap().clone();
+    let (k25, mut cred) = credential_row(&rows, 0x0A);
+    cred.verifier = cred.verifier.replace("m=19456", "m=19457");
+    let mut body = Vec::new();
+    cred.encode_body(&mut body).unwrap();
+    store.rows.lock().unwrap().insert(k25, body);
+    let before = store.rows.lock().unwrap().clone();
+    let r = write(&store, 0x0A, "acme", &mut Counter(9));
+    assert!(
+        matches!(&r, Err(StartRefused::Config(m)) if m.contains("first root account")),
+        "{r:?}"
+    );
+    assert_eq!(*store.rows.lock().unwrap(), before);
+}
+
+/// DENY, before the latch (`run` checks the statement's account with the tenant name): a verifier that is not an
+/// Argon2id v1.3 PHC within the SEAM-14 §3.4 floor..ceiling, and a login outside the §3.3 grammar, are `Config`.
+/// ALLOW: the floor-policy verifier and a grammar login. The errors name no byte of either.
+#[test]
+fn p9_root_deny_a_malformed_verifier_or_login_before_the_latch() {
+    assert!(root_account("acme-admin", phc()).is_ok());
+    let below_floor = phc().replace("m=19456", "m=1024");
+    let argon2i = phc().replace("$argon2id$", "$argon2i$");
+    let no_salt = "$argon2id$v=19$m=65536,t=3,p=1$aGFzaA";
+    for bad in [
+        below_floor.as_str(),
+        argon2i.as_str(),
+        no_salt,
+        "plaintext-password-123",
+    ] {
+        let r = root_account("acme-admin", bad);
+        assert!(
+            matches!(&r, Err(StartRefused::Config(m)) if m.contains("root verifier") && !m.contains(bad)),
+            "{bad}"
+        );
+    }
+    for bad in ["Acme-Admin", "-admin", "", "admin root"] {
+        let r = root_account(bad, phc());
+        assert!(
+            matches!(&r, Err(StartRefused::Config(m)) if m.contains("root login")),
+            "{bad:?}"
+        );
+    }
 }

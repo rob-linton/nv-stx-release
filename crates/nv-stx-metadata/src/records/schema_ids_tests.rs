@@ -25,6 +25,7 @@ fn type_name(path: &str) -> &str {
 
 /// Every `Body` impl of this crate.
 const BODIES: &[(&str, u16)] = bodies![
+    admin_audit::AdminAuditHead,
     backup::BackupCoverage,
     backup::BackupKeyDependency,
     bucket_limits::BucketLimitsDocument,
@@ -50,6 +51,7 @@ const BODIES: &[(&str, u16)] = bodies![
     job::Job,
     job::JobIdempotencyEntry,
     job::JobQueueEntry,
+    limits_config::LimitsConfigDocument,
     local_account::LocalCredentialBody,
     local_account::LoginNameEntry,
     local_account::ProductRealmBody,
