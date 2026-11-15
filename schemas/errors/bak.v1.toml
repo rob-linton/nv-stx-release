@@ -1,0 +1,31 @@
+x-nv-stx-seam = "SEAM-24"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-24 backup-recovery codes, domain 0x18 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5 reserves 0x18
+# for BAK and names this file). PARTIAL DOMAIN. Meanings, kinds and retry classes: the SEAM-24 §6.1 table. Each code is
+# registered at its §6.1 code position (codes counted, not rows, the retired BAK_RPO_LAG_EXCEEDED included), so
+# completion is additive: no ordinal here moves.
+# - Ordinal 17, BAK_REPOSITORY_INTEGRITY, the seventeenth §6.1 code: `nv-stxctl backup verify-object` raises it when a
+#   repository object's digest, header CRC, field rules or signed trailer do not verify (S4.18 task 3; the
+#   `nv_stx_backup::container` codec); CP-005's verify job, restore and import raise it from the same function later.
+#   Effect `none`: verification reads and writes nothing.
+# Every other ordinal stays open until its first raiser registers it at its own §6.1 position; ordinal 14 is the
+# retired BAK_RPO_LAG_EXCEEDED and is never registered. Messages name no tenant, namespace, repository or object key.
+# Names, ordinals and kinds are append-only (INV-ERR-03). `cargo xtask codegen` (generator `errors-registry`) validates
+# this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/bak.rs; never edit the generated file by hand.
+
+domain = 0x18
+prefix = "BAK"
+
+[[code]]
+name           = "BAK_REPOSITORY_INTEGRITY"
+ordinal        = 17
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bak.repository_integrity"
+message        = "A repository object failed verification: its signature, digest, checksum or format did not verify."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] checksum verification before publish (MVP §14 L1011); SEAM-24 §6.1 row 17 (integrity_failure, no) and §6.2 corrupt repository object; SEAM-20 §3.5 domain 0x18"

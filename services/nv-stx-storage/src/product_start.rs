@@ -124,8 +124,8 @@ pub(crate) struct ProductStart {
 
 /// A configured statement after its check (step 4).
 pub(crate) enum Checked {
-    /// Verified in its window.
-    Current(VerifiedBootstrap),
+    /// Verified in its window (boxed: the statement carries the root's login and verifier, P9 root login).
+    Current(Box<VerifiedBootstrap>),
     /// Expired, every other check passed: its payload digest only.
     Expired([u8; 32]),
 }
@@ -151,7 +151,7 @@ pub(crate) fn check_statement(
     now_ms: u64,
 ) -> Result<Checked, BootstrapError> {
     match verify_bootstrap(bytes, bundle, now_ms) {
-        Ok(v) => Ok(Checked::Current(v)),
+        Ok(v) => Ok(Checked::Current(Box::new(v))),
         // an expired statement is never acted on (XO ruling, 10 November 2026): its digest may only match a latch
         Err(BootstrapError::Expired) => {
             Ok(Checked::Expired(verify_bootstrap_digest(bytes, bundle)?))

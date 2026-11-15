@@ -351,6 +351,8 @@ fn check_redeemed_refuses_each_broken_200_with_its_code() {
         node_id: node,
         g: 4,
         identity: "localhost".to_owned(),
+        credential_generation: 1,
+        key_epoch: 1,
     };
     let ceiling = ActionGroup::DEFAULT_CEILING.to_vec();
     let expect = RedeemExpect {

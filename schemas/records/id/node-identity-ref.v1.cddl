@@ -1,0 +1,40 @@
+; x-nv-stx-seam: SEAM-13
+; x-nv-stx-seam-version: 1.0
+;
+; SEAM-13 §3.5 the MK rotation record: the payload of SEAM-19 host-journal record 0x8010 NodeIdentityRef (critical;
+; SEAM-17 §3.13.1 row NodeIdentity), payload_version 1. Payload ruled by the SEAM-17/-19 co-owner, 15 November 2026;
+; the bytes are SEAM-13's. One SEAM-02 §3.16b `nvstx-dcbor-v1` map with uint keys, decoded strictly: an unknown key (at
+; either level), a missing required key, a non-canonical encoding or another payload_version is refused, never skipped.
+; Field numbers are append-only. Codec: crates/nv-stx-identity/src/node_ref.rs. Independent reference and vectors:
+; tools/fixture-ref/node_identity_ref_ref.py, crates/nv-stx-identity/tests/vectors/node-identity-ref-v1.txt.
+;
+; sig = ECDSA P-256 SHA-256, fixed r || s, by the NEW MK over
+;   "nv-stx/node-identity-ref/v1" || 0x00 || dcbor(the map of keys 1-5 and 7).
+; A record is trusted only when it verifies under the current MK and key 3 is that MK's NodeFingerprint over key 1.
+;
+; prior_history_sha256 = SHA-256("nv-stx/identity-floors-history/v1" || 0x00 ||
+;   for each 0x8013 frame before the rotation, in sequence order: u64_be(seq) || u32_be(len) || payload).
+;
+; Rules beyond the CDDL: node_id is never all zero; activation (reason 1) is key_epoch 1 with no prior; a rotation
+; (reason 2 or 3) has a prior, key_epoch = prior.key_epoch + 1 and another fingerprint; prior_floors is an
+; identity-floors-v1 payload (its floor_mac is under the old MK and is not checked: the new MK's signature
+; authenticates it) naming the same node_id, prior.key_epoch and prior.mk_fingerprint.
+
+node-identity-ref-v1 = {
+  1 => bstr .size 16,          ; node_id
+  2 => uint .ge 1,             ; key_epoch (the new MK's)
+  3 => bstr .size 32,          ; mk_fingerprint (§3.5 NodeFingerprint of the new MK)
+  4 => rotation-reason,
+  ? 5 => prior-identity,       ; absent exactly at activation
+  6 => bstr .size 64,          ; sig
+  7 => uint,                   ; issued_at_ms (informational, never authorizing)
+}
+
+rotation-reason = 1 / 2 / 3    ; activation / recovery_rotation (Recovery class) / continuity_rotation
+
+prior-identity = {
+  1 => uint .ge 1,             ; key_epoch (the old MK's)
+  2 => bstr .size 32,          ; mk_fingerprint (the old MK's)
+  3 => bstr,                   ; prior_floors: the last 0x8013 payload before the rotation, verbatim
+  4 => bstr .size 32,          ; prior_history_sha256
+}
