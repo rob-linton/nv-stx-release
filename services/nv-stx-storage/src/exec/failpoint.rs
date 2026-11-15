@@ -223,7 +223,7 @@ fn ext_owned(item: &str) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct ExtArms {
     #[cfg(feature = "dev-failpoints")]
-    arms: Vec<(nv_stx_extension::supervisor::CallFault, Vec<u8>)>,
+    arms: Vec<nv_stx_extension::supervisor::FaultArm>,
 }
 
 #[cfg(feature = "dev-worker")]
@@ -232,26 +232,43 @@ impl ExtArms {
     pub(crate) fn from_env() -> Self {
         std::env::var(ENV).map_or_else(|_| Self::default(), |spec| Self::parse(&spec))
     }
+
+    /// A start with no `[dev_worker]` table: the `ext.*` items of [`ENV`] have no supervisor to arm, so each is logged
+    /// as dropped, never silently ignored.
+    pub(crate) fn warn_unused() {
+        let Ok(spec) = std::env::var(ENV) else { return };
+        for item in spec.split(',').map(str::trim).filter(|s| ext_owned(s)) {
+            tracing::warn!(
+                item,
+                "bed failpoint dropped: ext.* points act on the [dev_worker] supervisor, and none is configured"
+            );
+        }
+    }
 }
 
 #[cfg(all(feature = "dev-worker", feature = "dev-failpoints"))]
 impl ExtArms {
-    /// The `ext.*` items of `spec`, in order (logged as armed).
+    /// The `ext.*` items of `spec` (`<name>[@<hook>]=<prefix>`, [`nv_stx_extension::supervisor::FaultArm::parse`]), in
+    /// order, each logged as armed; an item that does not parse (an unknown point or hook, an empty prefix) is logged as
+    /// an error and arms nothing.
     pub(crate) fn parse(spec: &str) -> Self {
-        use nv_stx_extension::supervisor::CallFault;
+        use nv_stx_extension::supervisor::FaultArm;
         let mut arms = Vec::new();
         for item in spec.split(',').map(str::trim).filter(|s| ext_owned(s)) {
-            match item
-                .split_once('=')
-                .and_then(|(n, prefix)| Some((CallFault::parse(n)?, prefix)))
-            {
-                Some((p, prefix)) if !prefix.is_empty() => {
-                    tracing::warn!(failpoint = p.name(), prefix, "bed failpoint armed");
-                    arms.push((p, prefix.as_bytes().to_vec()));
+            match FaultArm::parse(item) {
+                Ok(a) => {
+                    tracing::warn!(
+                        failpoint = a.fault.name(),
+                        hook = a.hook.map_or("any", |h| h.name()),
+                        prefix = %String::from_utf8_lossy(&a.prefix),
+                        "bed failpoint armed"
+                    );
+                    arms.push(a);
                 }
-                _ => tracing::warn!(
+                Err(reason) => tracing::error!(
                     item,
-                    "bed failpoint ignored: not <name>=<non-empty key prefix>"
+                    reason,
+                    "bed failpoint refused: not <name>[@<catalogue hook>]=<non-empty key prefix>; nothing armed"
                 ),
             }
         }
@@ -349,19 +366,35 @@ mod tests {
         );
     }
 
-    /// S3.7: in a `dev-worker` + `dev-failpoints` build the `ext.*` items arm the worker supervisor by key prefix, beside
-    /// the W6 arms and without changing them; an unknown `ext.*` name or an empty prefix arms nothing.
+    /// S3.7: in a `dev-worker` + `dev-failpoints` build the `ext.*` items arm the worker supervisor by key prefix, for
+    /// every hook or (`@<hook>`) one catalogue hook, beside the W6 arms and without changing them. DENY: an unknown
+    /// `ext.*` name, an unknown hook or an empty prefix arms nothing.
     #[cfg(all(feature = "dev-worker", feature = "dev-failpoints"))]
     #[test]
-    fn the_ext_failpoints_arm_the_supervisor_by_key_prefix() {
-        use nv_stx_extension::supervisor::CallFault;
-        let spec = "ext.hook.timeout=c4fault-admit/, io.w6.before_commit=fpb-, ext.worker.kill=c4fault-pp/, \
-                    ext.worker.kill=, ext.outbox.duplicate=x/";
+    fn the_ext_failpoints_arm_the_supervisor_by_hook_and_key_prefix() {
+        use nv_stx_extension::supervisor::{CallFault, FaultArm};
+        use nv_stx_extension_api::hooks::HookId;
+        let spec = "ext.hook.timeout=c4fault-admit/, io.w6.before_commit=fpb-, \
+                    ext.worker.kill@object.pre-publish=c4fault-pp/, ext.worker.kill=, ext.outbox.duplicate=x/, \
+                    ext.hook.timeout@get.admit=c4fault-get/, ext.worker.kill@object.prepublish=c4fault-typo/";
         assert_eq!(
             ExtArms::parse(spec).arms,
             vec![
-                (CallFault::HookTimeout, b"c4fault-admit/".to_vec()),
-                (CallFault::WorkerKill, b"c4fault-pp/".to_vec()),
+                FaultArm {
+                    fault: CallFault::HookTimeout,
+                    hook: None,
+                    prefix: b"c4fault-admit/".to_vec(),
+                },
+                FaultArm {
+                    fault: CallFault::WorkerKill,
+                    hook: HookId::from_name("object.pre-publish"),
+                    prefix: b"c4fault-pp/".to_vec(),
+                },
+                FaultArm {
+                    fault: CallFault::HookTimeout,
+                    hook: HookId::from_name("get.admit"),
+                    prefix: b"c4fault-get/".to_vec(),
+                },
             ]
         );
         // PRESERVE: the W6 parser keeps its own arm and takes none of the ext items

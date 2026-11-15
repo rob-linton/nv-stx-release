@@ -13854,6 +13854,275 @@ mod pre_publish_w5 {
     }
 }
 
+// =====================================================================================================================
+// WP-D2-08 slice 2 (S3.8): the reference plugin CP-007's object.pre-publish gate at W5 on a real PUT
+// =====================================================================================================================
+
+#[cfg(feature = "dev-worker")]
+mod cp007_pre_publish {
+    use nv_stx_errors::ext;
+
+    use super::*;
+    use crate::exec::pre_publish::PrePublishGate;
+
+    /// User metadata as (name, value) bytes.
+    type Metadata = Vec<(Vec<u8>, Vec<u8>)>;
+
+    /// One PUT of "abc" (`text/csv`, user metadata `md`) through `PutExec` with `gate` as its pre-publish gate: `Ok` is
+    /// the user metadata of the one publication (what the version's commit writes), `Err` the refusal's status and
+    /// code, after checking that the refusal is W5's and that nothing was published.
+    fn put(gate: &PrePublishGate, md: &[(&str, &str)]) -> Result<Metadata, (RpcStatus, ErrorCode)> {
+        put_through(gate, md, None)
+    }
+
+    /// [`put`]; with `admit_first`, the same PUT's `put.admit` runs first on `gate`'s dispatcher under the admitted
+    /// context, as the PutObject arm runs it, must admit the PUT, and is followed by the call `admit_first` (S3.7).
+    fn put_through(
+        gate: &PrePublishGate,
+        md: &[(&str, &str)],
+        admit_first: Option<&dyn Fn()>,
+    ) -> Result<Metadata, (RpcStatus, ErrorCode)> {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+        set_attempt(&mut env, 1);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put_with builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put_with targets a PUT")
+        };
+        t.content_type = b"text/csv".to_vec();
+        t.user_metadata = md
+            .iter()
+            .map(|(name, value)| px::UserMetadataEntry {
+                name: name.as_bytes().to_vec(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect();
+        let target = t.clone();
+        let a = admitted(fx.admit(&env, fx.at(1)));
+        if let Some(after) = admit_first {
+            assert_eq!(
+                crate::exec::put_admit::run(
+                    &*gate.gate,
+                    Some(gate.package),
+                    false,
+                    &a.ctx,
+                    &target
+                ),
+                Ok(()),
+                "put.admit refused the PUT"
+            );
+            after();
+        }
+        let mut put = accept(&fx, a, &store, Seq(0xC1));
+        put.set_pre_publish(Some(gate.clone()));
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        match run(&fx, &mut put, &permit_abc(), &publisher) {
+            PutAnswer::Completed(c) => {
+                assert_eq!(
+                    committed_put(&c).commit_id,
+                    put.commit_id().as_bytes().to_vec()
+                );
+                let seen = publisher.seen.borrow();
+                assert_eq!(seen.len(), 1, "published once");
+                Ok(seen[0].metadata.user_metadata.clone())
+            }
+            PutAnswer::Refused(r) => {
+                assert_eq!(r.check, PutCheck::PrePublish, "{r:?}");
+                nothing_published(&put, &publisher);
+                Err((r.status, r.error.code()))
+            }
+            other => panic!("neither Completed nor Refused: {other:?}"),
+        }
+    }
+
+    /// S3.7 (the XO's MAJOR on #2582 MED-1): `ext.worker.kill@object.pre-publish` on the PUT's key, on the
+    /// `[dev_worker]` route with the real CP-007 worker answering both hooks of each PUT:
+    /// - the PUT's `put.admit` is untouched: it admits the PUT, on the worker that is then asked its pre-publish;
+    /// - its `object.pre-publish` is killed mid-call: `EXT_WORKER_CRASHED` at W5, nothing published, the worker gone;
+    /// - the next PUT is served by a fresh worker (its `put.admit` admits; its pre-publish is killed again);
+    /// - PRESERVE: a kill armed on another hook leaves a full PUT alone, and `put.admit` alone on the armed key is
+    ///   admitted on one worker.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-failpoints")]
+    #[test]
+    fn s37_a_pre_publish_qualified_kill_leaves_put_admit_alone_and_fires_at_pre_publish() {
+        use nv_stx_extension::supervisor::{LocalDevLauncher, SupervisedGate, WorkerKey};
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s37-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        let valid = [
+            ("classification", "internal"),
+            ("dataset-id", "ds-7"),
+            ("record-count", "42"),
+        ];
+        let gate_with = |spec: &str| {
+            Arc::new(
+                crate::exec::failpoint::ExtArms::parse(spec).apply(SupervisedGate::new(
+                    LocalDevLauncher::new(exe.clone(), scratch.clone()).unwrap(),
+                    WorkerKey {
+                        binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                        generation: 1,
+                        digest,
+                    },
+                )),
+            )
+        };
+        let pp = |s: &Arc<SupervisedGate<LocalDevLauncher>>| PrePublishGate {
+            gate: s.clone(),
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        // PRESERVE: a kill armed on another hook (put.inspect, never dispatched here) leaves a full PUT alone
+        let other = gate_with("ext.worker.kill@put.inspect=k");
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put_through(&pp(&other), &valid, Some(&|| ())), Ok(want));
+        drop(other);
+        // the fixture's object key is `k`: arm the kill on its pre-publish only
+        let s = gate_with("ext.worker.kill@object.pre-publish=k");
+        let gate = pp(&s);
+        let pid = || s.supervisor().worker_pid();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let record = || seen.borrow_mut().push(pid());
+        // two armed PUTs: each put.admit admits (and is recorded), each pre-publish is killed with nothing published
+        for _ in 0..2 {
+            assert_eq!(
+                put_through(&gate, &valid, Some(&record)),
+                Err((RpcStatus::Failed, ext::EXT_WORKER_CRASHED))
+            );
+            assert_eq!(pid(), None, "the killed worker was kept");
+        }
+        let seen = seen.into_inner();
+        let [Some(pid1), Some(pid2)] = seen[..] else {
+            panic!("put.admit ran on no worker: {seen:?}")
+        };
+        // a fresh worker served the second PUT's put.admit; the first one's was killed at its pre-publish
+        assert_ne!(pid1, pid2);
+        for p in [pid1, pid2] {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{p}")).exists(),
+                "the killed worker {p} is still there"
+            );
+        }
+        // PRESERVE: put.admit alone on the armed key is admitted, twice on one fresh worker, never killed
+        let ctx = crate::exec::tests::put_admit_gate::put_ctx();
+        let t = px::PutTarget {
+            content_type: b"text/csv".to_vec(),
+            user_metadata: valid
+                .iter()
+                .map(|(n, v)| px::UserMetadataEntry {
+                    name: n.as_bytes().to_vec(),
+                    value: v.as_bytes().to_vec(),
+                })
+                .collect(),
+            ..px::PutTarget::default()
+        };
+        assert_eq!(
+            crate::exec::put_admit::run(&*gate.gate, Some(digest), false, &ctx, &t),
+            Ok(())
+        );
+        let pid3 = pid().expect("a fresh worker serves put.admit on the armed key");
+        assert!(pid3 != pid1 && pid3 != pid2);
+        assert_eq!(
+            crate::exec::put_admit::run(&*gate.gate, Some(digest), false, &ctx, &t),
+            Ok(())
+        );
+        assert_eq!(
+            pid(),
+            Some(pid3),
+            "put.admit on the armed key replaced the worker"
+        );
+        drop(gate);
+        drop(s);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+
+    fn pairs(md: &[(&str, &str)]) -> Metadata {
+        md.iter()
+            .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .collect()
+    }
+
+    /// WP-D2-08 slice 2 (S3.8): the checked-in `plugins/cp-007-validator`, built from the nested `plugins/` workspace
+    /// with its committed lock, answers `object.pre-publish` for a PutObject's exact candidate at W5, and storage's
+    /// recheck, prefix and refusal mapping (`exec/pre_publish.rs`) turn its answer into the publication.
+    /// - ALLOW: metadata that matches CP-007's schema publishes once, carrying the request's own metadata plus the
+    ///   proposal stored as `x-nvstx-plugin-dev-schema-version: 1`, in name order.
+    /// - DENY: a missing required key, a non-integer `record-count` and a `classification` outside its enum are each
+    ///   CP-007's veto at pre-publish (`EXT_HOOK_DENIED`), with nothing published. On a full PUT `put.admit` refuses
+    ///   the same metadata first (the same schema); W5 is driven here without it, so the veto is pre-publish's own.
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[test]
+    fn s3_8_cp007_pre_publish_proposes_schema_version_or_denies_with_nothing_published() {
+        let (exe, digest) = crate::exec::tests::put_admit_gate::build_cp007();
+        let scratch =
+            std::env::temp_dir().join(format!("nvstx-storage-s3-8-pp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir(&scratch).unwrap();
+        // storage's own `[dev_worker]` route: the supervised gate serve.rs installs for `pre_publish = true`
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            pre_publish: true,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
+        let gate = PrePublishGate {
+            gate: worker,
+            package: digest,
+            optional: false,
+            receipts: None,
+        };
+        // ALLOW
+        let valid = [
+            ("classification", "internal"),
+            ("dataset-id", "ds-7"),
+            ("record-count", "42"),
+        ];
+        let mut want = pairs(&valid);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put(&gate, &valid), Ok(want));
+        // DENY: each kind of mismatch is CP-007's veto at pre-publish, and nothing is published
+        for md in [
+            &[("classification", "public")][..],
+            &[
+                ("classification", "public"),
+                ("dataset-id", "ds-7"),
+                ("record-count", "many"),
+            ][..],
+            &[("classification", "secret"), ("dataset-id", "ds-7")][..],
+        ] {
+            assert_eq!(
+                put(&gate, md),
+                Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
+                "{md:?}"
+            );
+        }
+        // ALLOW after a veto: the worker still serves
+        let again = [("classification", "restricted"), ("dataset-id", "ds-8")];
+        let mut want = pairs(&again);
+        want.push((b"x-nvstx-plugin-dev-schema-version".to_vec(), b"1".to_vec()));
+        assert_eq!(put(&gate, &again), Ok(want));
+        drop(gate);
+        let _ = std::fs::remove_dir_all(scratch);
+    }
+}
+
 /// WP-D2-02 slice 2 (the XO's HIGH on L4): a client PUT whose `x-amz-meta-*` names a binding's `x-nvstx-plugin-*`
 /// namespace is refused at accept, before any byte, with no gate bound (DENY); a PUT with ordinary metadata, including
 /// a name that only contains the text, is accepted (ALLOW).

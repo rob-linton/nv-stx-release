@@ -5618,6 +5618,7 @@ mod put_admit_gate {
             release_digest: DIGEST,
             slot: None,
             committed: false,
+            pre_publish: false,
         })
         .unwrap();
         assert_eq!(
@@ -5683,6 +5684,7 @@ mod put_admit_gate {
             release_digest,
             slot: None,
             committed: false,
+            pre_publish: false,
         };
         let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
             user_metadata: md
@@ -5728,19 +5730,11 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(scratch);
     }
 
-    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
-    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
-    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
-    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
-    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
-    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
-    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
-    /// - ALLOW after a veto: the same worker still serves.
-    ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Builds the checked-in `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock
+    /// (`--offline --locked`) into `target/s3-8-cp007`: the worker executable and the SHA-256 of its bytes. Every S3.8
+    /// test builds into the same directory, so cargo's own lock serialises their builds.
     #[cfg(feature = "dev-worker")]
-    #[test]
-    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+    pub(super) fn build_cp007() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cp007 = root.join("plugins/cp-007-validator");
         assert!(
@@ -5768,6 +5762,23 @@ mod put_admit_gate {
         digest.copy_from_slice(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
         );
+        (exe, digest)
+    }
+
+    /// WP-D2-08 slice 1 (S3.8): the reference plugin CP-007 validating a PUT's user metadata through storage's own
+    /// `[dev_worker]` gate (`supervised_gate`, the bed route). The test builds the checked-in
+    /// `plugins/cp-007-validator` from the nested `plugins/` workspace with its committed lock (`--offline --locked`),
+    /// pins its bytes, and sends PutObjects to the worker the supervisor starts.
+    /// - ALLOW: metadata that matches CP-007's schema continues, with and without the optional integer key.
+    /// - DENY: a missing required key, an empty one, a value outside the `classification` enum and a non-integer
+    ///   `record-count` are each CP-007's veto (`EXT_HOOK_DENIED`).
+    /// - ALLOW after a veto: the same worker still serves.
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s3_8_cp007_validates_put_metadata_through_the_supervised_worker() {
+        let (exe, digest) = build_cp007();
         let scratch =
             std::env::temp_dir().join(format!("nvstx-storage-s3-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
@@ -5778,6 +5789,7 @@ mod put_admit_gate {
             release_digest: digest,
             slot: None,
             committed: false,
+            pre_publish: false,
         })
         .unwrap();
         let with = |md: &[(&str, &str)]| px::PutTarget {

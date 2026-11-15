@@ -500,29 +500,82 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
     );
 }
 
+/// An arm of `fault` for any hook on `prefix`.
+#[cfg(feature = "dev-failpoints")]
+fn arm(fault: CallFault, prefix: &[u8]) -> FaultArm {
+    FaultArm {
+        fault,
+        hook: None,
+        prefix: prefix.to_vec(),
+    }
+}
+
 /// S3.7: the failpoints' names are SEAM-20 §3.28's, an empty prefix arms nothing, and a call is matched by its object
-/// key's prefix only (no key, no match). No worker is involved: nothing is signalled.
+/// key's prefix and, for a qualified arm, its hook (no key, no match). No worker is involved: nothing is signalled.
 #[cfg(feature = "dev-failpoints")]
 #[test]
-fn s37_failpoints_are_named_and_armed_by_object_key_prefix_only() {
+fn s37_failpoints_are_named_and_armed_by_hook_and_object_key_prefix() {
     assert_eq!(CallFault::HookTimeout.name(), "ext.hook.timeout");
     assert_eq!(CallFault::WorkerKill.name(), "ext.worker.kill");
     for f in CallFault::ALL {
         assert_eq!(CallFault::parse(f.name()), Some(f));
     }
     assert_eq!(CallFault::parse("ext.outbox.duplicate"), None);
+    let pre = HookId::from_name("object.pre-publish").unwrap();
     let (_, s) = supervisor();
     let s = s.with_failpoints(vec![
-        (CallFault::HookTimeout, Vec::new()),
-        (CallFault::WorkerKill, b"k/".to_vec()),
-        (CallFault::HookTimeout, b"t/".to_vec()),
+        arm(CallFault::HookTimeout, b""),
+        FaultArm {
+            hook: Some(pre),
+            ..arm(CallFault::WorkerKill, b"pp/")
+        },
+        arm(CallFault::WorkerKill, b"k/"),
+        arm(CallFault::HookTimeout, b"t/"),
     ]);
-    assert_eq!(s.faults.len(), 2, "an empty prefix armed");
-    assert_eq!(s.fault_at(Some(b"k/a")), Some(CallFault::WorkerKill));
-    assert_eq!(s.fault_at(Some(b"t/a")), Some(CallFault::HookTimeout));
+    assert_eq!(s.faults.len(), 3, "an empty prefix armed");
+    assert_eq!(
+        s.fault_at(hook(), Some(b"k/a")),
+        Some(CallFault::WorkerKill)
+    );
+    assert_eq!(s.fault_at(pre, Some(b"t/a")), Some(CallFault::HookTimeout));
+    // a qualified arm acts on its hook only
+    assert_eq!(s.fault_at(pre, Some(b"pp/a")), Some(CallFault::WorkerKill));
+    assert_eq!(s.fault_at(hook(), Some(b"pp/a")), None);
     // PRESERVE: another key, or a call on no object, is never matched
-    assert_eq!(s.fault_at(Some(b"x/k/a")), None);
-    assert_eq!(s.fault_at(None), None);
+    assert_eq!(s.fault_at(hook(), Some(b"x/k/a")), None);
+    assert_eq!(s.fault_at(hook(), None), None);
+}
+
+/// S3.7: the bed form `<name>[@<hook>]=<prefix>`. The unqualified form arms every hook; a qualified one names a
+/// catalogue hook. DENY: an unknown hook, an unknown point, an empty prefix and an item without `=` arm nothing.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s37_a_fault_arm_parses_the_qualified_and_unqualified_forms() {
+    let pre = HookId::from_name("object.pre-publish").unwrap();
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill=c4/"),
+        Ok(arm(CallFault::WorkerKill, b"c4/"))
+    );
+    assert_eq!(
+        FaultArm::parse("ext.worker.kill@object.pre-publish=c4fault-pp/"),
+        Ok(FaultArm {
+            hook: Some(pre),
+            ..arm(CallFault::WorkerKill, b"c4fault-pp/")
+        })
+    );
+    assert_eq!(
+        FaultArm::parse("ext.hook.timeout@get.admit=c4fault-get/").map(|a| a.hook),
+        Ok(HookId::from_name("get.admit"))
+    );
+    for bad in [
+        "ext.worker.kill@object.pre-publsh=c4/",
+        "ext.worker.kill@=c4/",
+        "ext.outbox.duplicate=c4/",
+        "ext.worker.kill@put.admit=",
+        "ext.worker.kill",
+    ] {
+        assert!(FaultArm::parse(bad).is_err(), "{bad}");
+    }
 }
 
 /// S3.7 on the real SDK worker (the `seccomp_worker` example), through the supervisor's one call site:
@@ -557,8 +610,8 @@ fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker()
     std::thread::spawn(move || {
         let gate = SupervisedGate::new(LocalDevLauncher::new(exe, s2).unwrap(), k1)
             .with_failpoints(vec![
-                (CallFault::HookTimeout, b"fp-t/".to_vec()),
-                (CallFault::WorkerKill, b"fp-k/".to_vec()),
+                arm(CallFault::HookTimeout, b"fp-t/"),
+                arm(CallFault::WorkerKill, b"fp-k/"),
             ]);
         let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
         let call = |object: &[u8]| {

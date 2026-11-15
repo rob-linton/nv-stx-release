@@ -82,7 +82,8 @@ fn preserve_a_fresh_project_checks_and_the_extension_reads_back() {
 }
 
 /// WP-D2-01 task 2: the checked-in first-party CP-007 validator, a member of the nested `plugins/` workspace, checks
-/// with its workspace's lockfile and toolchain pin, and its extension reads back with both template hooks.
+/// with its workspace's lockfile and toolchain pin, and its extension reads back with both template hooks and the
+/// `object.pre-publish` gate WP-D2-08 slice 2 adds.
 #[test]
 fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
     let p = Path::new(concat!(
@@ -106,7 +107,9 @@ fn preserve_the_first_party_cp007_validator_checks_in_the_nested_workspace() {
     );
     let text = v["extension"].to_string();
     assert!(
-        text.contains("\"put.admit\"") && text.contains("\"head.admit\""),
+        text.contains("\"put.admit\"")
+            && text.contains("\"head.admit\"")
+            && text.contains("\"object.pre-publish\""),
         "{text}"
     );
     assert_eq!(
