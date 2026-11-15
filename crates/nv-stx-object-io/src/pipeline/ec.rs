@@ -15,9 +15,14 @@
 //!
 //! Rob q125 (14 November 2026): anything this slice does not code (a body larger than `k` records of the record size,
 //! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed or
-//! stream-lane session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one
+//! stream-lane session, a multipart part over one stripe, a node without `m + 2` write pools) is never written as one
 //! copy: it is written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug
 //! with its [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//!
+//! S4.12 D1: the plan's `k` is the stripe's own. With fewer write pools than the layout's `k + m` (but at least `m +
+//! 2`), the host plans a narrower `k' = n - m` stripe that keeps all `m` parity; every size rule here ([`ec_limits`],
+//! the session's cut, the descriptor, publication, the GET rebuild and reclaim) takes `k` from the plan or the
+//! descriptor, never from the layout.
 //!
 //! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
 //! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
@@ -89,8 +94,9 @@ pub trait ParityCoder: Send + Sync {
     ) -> Result<CoderBufs, NvStxError>;
 }
 
-/// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments, the
-/// injected coder, and `k + m` distinct pools with each its kernel-minted WRITE scope (member `i` on `pools[i]`).
+/// The node's EC layout for one PUT ([`super::put::PutSession::set_ec`]): `k` data and `m` parity fragments (S4.12 D1:
+/// `k` is this stripe's own, narrower than the layout's on a node with fewer write pools; `m` never is), the injected
+/// coder, and `k + m` distinct pools with each its kernel-minted WRITE scope (member `i` on `pools[i]`).
 pub struct EcPlan<'s> {
     pub k: u8,
     pub m: u8,
@@ -129,7 +135,8 @@ pub enum EcPlain {
     /// The target is neither a whole-object PUT nor (S4.12 B1) an UploadPart, or the bench path's early answer would
     /// publish without the stripe.
     NotWholeObject,
-    /// Fewer pools take the namespace's writes than `k + m`, or the placement generation is 0.
+    /// Fewer pools take the namespace's writes than `m + 2` (S4.12 D1: with `m + 2 ..= k + m - 1` the host plans a
+    /// narrower `k' = n - m` stripe), or the placement generation is 0.
     Pools,
 }
 

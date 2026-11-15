@@ -415,5 +415,6 @@ pub(super) fn place_pool(
     allocations
 }
 
+// S4.12 D1: its `Disk` capacity fake also drives a pool past high-water under the EC tests (`drive_tests::ec_tests`)
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
