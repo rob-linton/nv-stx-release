@@ -32,8 +32,9 @@ mod status;
 pub use budget::{PoolUnfit, RegistrationBudget};
 pub use device::Device;
 pub use engine::{
-    Codec, Completion, EC_MATRIX_CAUCHY_GF256, Engine, EngineConfig, EngineKind, FenceMode,
-    FenceOutcome, Op, TaskId,
+    CUOBJ_ABI_MINOR, CUOBJ_MAX_SGE, CUOBJ_MAX_TASK_BYTES, CUOBJ_MAX_TOKEN_LEN, Codec, Completion,
+    CuObjToken, EC_MATRIX_CAUCHY_GF256, Engine, EngineConfig, EngineKind, FenceMode, FenceOutcome,
+    Op, TaskId, check_cuobj,
 };
 pub use ffi::{OwnedBuffer, RegistrableMemory};
 pub use region::{Access, OwnerTag, RangeRef, Region, check_range};
