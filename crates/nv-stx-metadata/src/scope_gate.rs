@@ -85,11 +85,11 @@ use crate::authority::{
     FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX,
     FAMILY_JOB_QUEUE_INDEX, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
     FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
-    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_SESSION,
-    FAMILY_TENANT_INSTALLATION, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
-    FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope, OutboxConsumerKey,
-    PrincipalKey, PublicationMarkerKey, Record, RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose,
-    TenantRecordKey, Versioned,
+    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRODUCT_REALM,
+    FAMILY_SESSION, FAMILY_TENANT_INSTALLATION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
+    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
+    STRIPE_SCOPE_NAMESPACE, ScopePurpose, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -153,6 +153,18 @@ pub fn admin_audit_rights(family: u8, op: FamilyOp) -> bool {
     )
 }
 
+/// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
+/// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
+/// (P9 9b-3b) ProductRealm `0x03`, whose keys are system-scope. CP-019's `header_of` and its in-memory double stamp by
+/// this one rule (nv-stx5's ruling).
+pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
+    purpose == ScopePurpose::ClusterBootstrap
+        && matches!(
+            family,
+            FAMILY_CLUSTER_BOOTSTRAP | FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM
+        )
+}
+
 /// The purpose-level family table: whether `op` on (`domain`, `family`) is admitted under `purpose` before the cursor
 /// rules ([`ScopeGate::put`]). Every purpose that does not [`restricts`] admits everything (unchanged behaviour).
 pub fn family_admitted(
@@ -166,9 +178,19 @@ pub fn family_admitted(
         return true;
     }
     if purpose == ScopePurpose::ClusterBootstrap {
-        // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch only (nv-stx5, Q1)
+        // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
+        // ruling of 13 November 2026) T1's three tenant rows and (P9 9b-3b) the first ProductRealm `0x03`, point gets and
+        // writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's
+        // (`own_key`, `put`)
         return domain == DomainClass::Administrative
-            && family == FAMILY_CLUSTER_BOOTSTRAP
+            && matches!(
+                family,
+                FAMILY_CLUSTER_BOOTSTRAP
+                    | FAMILY_TENANT_RECORD
+                    | FAMILY_TENANT_NAME_INDEX
+                    | FAMILY_PRINCIPAL
+                    | FAMILY_PRODUCT_REALM
+            )
             && matches!(op, Get | Put);
     }
     if purpose == ScopePurpose::ClusterSessionRead {
@@ -326,9 +348,19 @@ pub struct ScopeGate {
     /// `BindingAdmin` (nv-stx5's condition 5): the scope's deadline, checked at every gate call; `None` for every other
     /// purpose (their transactions check the deadline as before).
     deadline: Option<nv_stx_errors::Deadline>,
+    /// `ClusterBootstrap` under a grant that carries the latched tenant (P9 9b-3): that tenant's administrative header
+    /// (`01 20 01 ‖ tenant`), the one header its TenantRecord `0x01` and root Principal `0x04` keys may have.
+    boot_tenant_header: Option<Vec<u8>>,
     /// `RoleBindingAdmin` (S4.7 slice 5): each `0x43` row this transaction point-read, with its value and revision
     /// (`None`: absent), the base a revoke's compare-and-set must move from.
     bindings: Vec<(Vec<u8>, BindingSeen)>,
+}
+
+/// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
+fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
+    let mut k = crate::key::KeyBuf::administrative(scope, FAMILY_CLUSTER_BOOTSTRAP)?.finish()?;
+    k.pop();
+    Ok(k)
 }
 
 /// The `NamespaceProfileAdmin` outbox partition: the namespace-level partition 0 (`OutboxEventDraft::partition`).
@@ -383,17 +415,19 @@ impl ScopeGate {
             (Some(t), Some(n)) => ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?
                 .as_bytes()
                 .to_vec(),
-            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte
-            (None, None) if scope.purpose() == ScopePurpose::ClusterBootstrap => {
-                let mut k = crate::key::KeyBuf::administrative(
-                    crate::key::AdminScope::System,
-                    FAMILY_CLUSTER_BOOTSTRAP,
-                )?
-                .finish()?;
-                k.pop();
-                k
+            // (P9 9b-1) the system administrative header `01 20 00`: the latch key less its family byte; (9b-3) also
+            // under the tenant-rows scope, for the latch re-read and TenantNameIndex 0x02
+            (_, None) if scope.purpose() == ScopePurpose::ClusterBootstrap => {
+                admin_header(AdminScope::System)?
             }
             _ => Vec::new(),
+        };
+        // (P9 9b-3) the latched tenant's administrative header `01 20 01 ‖ tenant`, for its 0x01 and its root's 0x04
+        let boot_tenant_header = match (scope.purpose(), scope.tenant_id(), n) {
+            (ScopePurpose::ClusterBootstrap, Some(t), None) => {
+                Some(admin_header(AdminScope::Tenant(*t.as_bytes()))?)
+            }
+            _ => None,
         };
         let profile_idem = match (scope.purpose(), scope.profile_actor()) {
             (p, Some(actor))
@@ -471,6 +505,7 @@ impl ScopeGate {
             binding,
             installations,
             deadline,
+            boot_tenant_header,
             bindings: Vec::new(),
         })
     }
@@ -621,7 +656,21 @@ impl ScopeGate {
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
-        if self.header.is_empty() || !key.starts_with(self.header.as_slice()) || !named {
+        // (P9 9b-3, nv-stx5's ruling) the bootstrap scope: 0x2B and 0x02 under the system header, 0x01 and 0x04 under
+        // the latched tenant's header only (none without a latched tenant); a forged header is refused here
+        let header = match (self.purpose, family) {
+            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) => {
+                self.boot_tenant_header.as_deref().unwrap_or_default()
+            }
+            // (P9 9b-3b) 0x03 as 0x02: the system header, under a latched-tenant grant only
+            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM)
+                if self.boot_tenant_header.is_none() =>
+            {
+                &[]
+            }
+            _ => self.header.as_slice(),
+        };
+        if header.is_empty() || !key.starts_with(header) || !named {
             return Err(violation());
         }
         Ok(())
@@ -786,6 +835,19 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
+        // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites
+        if self.purpose == ScopePurpose::ClusterBootstrap
+            && matches!(
+                R::FAMILY,
+                FAMILY_TENANT_RECORD
+                    | FAMILY_TENANT_NAME_INDEX
+                    | FAMILY_PRINCIPAL
+                    | FAMILY_PRODUCT_REALM
+            )
+            && expected != Some(None)
+        {
+            return Err(violation());
+        }
         // SEAM-03 INV-MD-02: (S2.7 task 3, nv-stx5's conditions 2 and 4) under BindingAdmin the same for the idempotency
         // record and the outbox; a binding row or head row is written as the binding protocol needs (R23)
         let binding_row =

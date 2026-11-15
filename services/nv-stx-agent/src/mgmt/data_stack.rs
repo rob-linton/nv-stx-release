@@ -10,9 +10,15 @@
 //! (sampled again before every attempt), the live session (which reconnects at once when the sample changes from what
 //! its HELLO sent, so the console sees a stack that stops or starts mid-session without a manual reconnect), and the
 //! card's own `GET /v1/readiness` `data`. The agent's sampler re-reads the units every [`SAMPLE_EVERY`].
+//!
+//! S4.17 (operator ruling q122 follow-up): the same sample reads the revocation-feed advisories nv-stx-lb and
+//! nv-stx-storage name in their systemd `STATUS=` line ([`role_advisories`]), so `GET /v1/readiness` lists them in
+//! `data.advisories`. They are alerts only: they never change the verdict above and never add a reason.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use nv_stx_config::readiness::AdvisoryCode;
 
 use tokio::sync::watch;
 
@@ -26,6 +32,9 @@ pub(crate) const METADATA_UNITS: [&str; 2] = ["nv-stx-tikv.service", "nv-stx-pd.
 /// What the channel calls before each HELLO: whether the data stack is up now.
 pub(crate) type DataStackProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What the sample reads the role units' advisories with.
+pub(crate) type AdvisoryProbe = Arc<dyn Fn() -> Vec<AdvisoryCode> + Send + Sync>;
+
 /// The host's probe: [`data_ready`] over `systemctl show`.
 pub(crate) fn host_probe() -> DataStackProbe {
     Arc::new(|| data_ready(&crate::footprint::HostSources))
@@ -38,25 +47,55 @@ pub(crate) const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 pub(crate) struct DataStack {
     probe: DataStackProbe,
     seen: watch::Sender<Option<bool>>,
+    advisory_probe: AdvisoryProbe,
+    /// S4.17: the role units' advisories at the last sample (empty before the first).
+    advisories: Mutex<Vec<AdvisoryCode>>,
 }
 
 impl DataStack {
-    /// A state sampled with `probe`.
+    /// A state sampled with `probe`, naming no advisories.
+    #[cfg(test)]
     pub(crate) fn new(probe: DataStackProbe) -> Arc<Self> {
+        Self::with_advisories(probe, Arc::new(Vec::new))
+    }
+
+    /// A state sampled with `probe`, reading the role units' advisories with `advisory_probe`.
+    pub(crate) fn with_advisories(
+        probe: DataStackProbe,
+        advisory_probe: AdvisoryProbe,
+    ) -> Arc<Self> {
         Arc::new(Self {
             probe,
             seen: watch::Sender::new(None),
+            advisory_probe,
+            advisories: Mutex::new(Vec::new()),
         })
     }
 
-    /// The host's state ([`host_probe`]).
+    /// The host's state ([`host_probe`], and [`role_advisories`] over `systemctl show`).
     pub(crate) fn host() -> Arc<Self> {
-        Self::new(host_probe())
+        Self::with_advisories(
+            host_probe(),
+            Arc::new(|| role_advisories(&crate::footprint::HostSources)),
+        )
+    }
+
+    /// S4.17: the role units' advisories at the last sample.
+    pub(crate) fn advisories(&self) -> Vec<AdvisoryCode> {
+        self.advisories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Runs the probe (blocking: `systemctl` children), records the sample, and returns it. A changed sample wakes
     /// every [`DataStack::subscribe`]r.
     pub(crate) fn sample(&self) -> bool {
+        let advisories = (self.advisory_probe)();
+        *self
+            .advisories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = advisories;
         let now = (self.probe)();
         self.seen.send_if_modified(|v| {
             let changed = *v != Some(now);
@@ -113,6 +152,33 @@ fn unit(src: &dyn FootprintSources, name: &str) -> Option<(bool, bool)> {
         }
     }
     Some((load? == "loaded", active? == "active"))
+}
+
+/// S4.17: the advisories the role units ([`REQUIRED_UNITS`]) name in their `STATUS=` line
+/// ([`AdvisoryCode::from_status`]), in [`AdvisoryCode::ALL`] order without repeats. Only an `active` unit counts (a
+/// stopped unit's last `StatusText` is stale); a unit systemd cannot report, or a reply that does not parse, names none.
+pub(crate) fn role_advisories(src: &dyn FootprintSources) -> Vec<AdvisoryCode> {
+    let mut named = Vec::new();
+    for u in REQUIRED_UNITS {
+        let Ok(out) = src.systemctl_show(u, &["ActiveState", "StatusText"]) else {
+            continue;
+        };
+        let (mut active, mut status) = (false, None);
+        for line in out.lines() {
+            if let Some(v) = line.strip_prefix("ActiveState=") {
+                active = v == "active";
+            } else if let Some(v) = line.strip_prefix("StatusText=") {
+                status = Some(v);
+            }
+        }
+        if let (true, Some(text)) = (active, status) {
+            named.extend(AdvisoryCode::from_status(text));
+        }
+    }
+    AdvisoryCode::ALL
+        .into_iter()
+        .filter(|a| named.contains(a))
+        .collect()
 }
 
 /// Whether the card's data stack is up: every required unit loaded and active, and every installed metadata unit
@@ -269,6 +335,106 @@ mod tests {
         assert!(rx.has_changed().unwrap());
         assert_eq!(*rx.borrow_and_update(), Some(false));
         assert_eq!(ds.last(), Some(false));
+    }
+
+    /// A fake systemd for [`role_advisories`]: each unit's `ActiveState` and `StatusText` reply (`None`: the call
+    /// fails); an unlisted unit is inactive with no status.
+    struct Status(BTreeMap<&'static str, Option<String>>);
+
+    impl FootprintSources for Status {
+        fn read_file(&self, _: &Path) -> io::Result<String> {
+            Err(io::Error::other("not a source here"))
+        }
+        fn systemctl_show(&self, unit: &str, props: &[&str]) -> io::Result<String> {
+            assert_eq!(props, ["ActiveState", "StatusText"]);
+            match self.0.get(unit) {
+                Some(Some(out)) => Ok(out.clone()),
+                Some(None) => Err(io::Error::other("systemctl show exited non-zero")),
+                None => Ok("ActiveState=inactive\nStatusText=\n".to_owned()),
+            }
+        }
+        fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+            Err("missing")
+        }
+        fn monotonic_ms(&self) -> Option<u64> {
+            None
+        }
+        fn wall_unix_millis(&self) -> Option<u64> {
+            None
+        }
+        fn path_exists(&self, _: &Path) -> bool {
+            false
+        }
+    }
+
+    fn show(active: &str, status: &str) -> Option<String> {
+        Some(format!("ActiveState={active}\nStatusText={status}\n"))
+    }
+
+    /// S4.17 (q122 follow-up): the lb's and storage's STATUS= advisories reach the agent.
+    /// - ALLOW: a stale feed on the lb and the lifetime advisory on storage are both read, once each, in `ALL` order,
+    ///   from the roles' real line shapes.
+    /// - DENY: a stopped unit's stale text, a failing `systemctl` call, an unknown name and a line without the part
+    ///   name nothing.
+    #[test]
+    fn s4_17_the_role_units_status_advisories_are_read_and_only_from_active_units() {
+        use AdvisoryCode::*;
+        let units = Status(BTreeMap::from([
+            (
+                "nv-stx-lb.service",
+                show("active", "serving; advisories: revocation_feed_stale"),
+            ),
+            (
+                "nv-stx-storage.service",
+                show(
+                    "active",
+                    "serving; t2 ok; advisories: revocation_feed_stale, \
+                     revocation_feed_staleness_not_below_admission_lifetime; data=ready",
+                ),
+            ),
+        ]));
+        assert_eq!(
+            role_advisories(&units),
+            vec![
+                RevocationFeedStale,
+                RevocationFeedStalenessNotBelowAdmissionLifetime
+            ]
+        );
+        let quiet = Status(BTreeMap::from([
+            (
+                "nv-stx-lb.service",
+                show("inactive", "serving; advisories: revocation_feed_stale"),
+            ),
+            ("nv-stx-storage.service", None),
+        ]));
+        assert!(role_advisories(&quiet).is_empty());
+        let unknown = Status(BTreeMap::from([
+            (
+                "nv-stx-lb.service",
+                show("active", "serving; advisories: revocation_feed_gone"),
+            ),
+            (
+                "nv-stx-storage.service",
+                show("active", "serving; data=ready"),
+            ),
+        ]));
+        assert!(role_advisories(&unknown).is_empty());
+    }
+
+    /// S4.17: the sample records the advisories beside the verdict, and they never change it.
+    #[test]
+    fn s4_17_the_sample_keeps_the_advisories_and_they_never_change_the_verdict() {
+        let ds = DataStack::with_advisories(
+            Arc::new(|| false),
+            Arc::new(|| vec![AdvisoryCode::RevocationFeedStale]),
+        );
+        assert!(
+            ds.advisories().is_empty(),
+            "nothing before the first sample"
+        );
+        assert!(!ds.sample());
+        assert_eq!(ds.last(), Some(false));
+        assert_eq!(ds.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
     }
 
     /// The units are the supervision profile's role units (the profile is what packaging installs; an independent

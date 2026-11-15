@@ -15,9 +15,13 @@
 //! each sink's retry schedule (1 s to 5 min, jittered), reported as `state`, `backlog_bytes`, `dropped_batches` and
 //! `next_retry_unix_ms` in the sink status.
 //!
-//! Not yet: R2 audit delivery (`audit_batches`, `audit_ack`; S4), and a spool kept across a provider restart.
+//! S4.22 S4 adds R2 audit delivery ([`audit`]): the host methods `audit_batches` and `audit_ack`, each batch posted
+//! to its `siem` sink under the sink's grant only, never through the metrics spool.
+//!
+//! Not yet: a spool kept across a provider restart.
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod export;
 pub mod http;
 pub mod provider;

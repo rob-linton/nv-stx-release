@@ -3797,6 +3797,57 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
+/// S4.17, the q122 follow-up: the lb's and storage's feed advisories (the data-stack sample's `STATUS=` read) appear in
+/// `GET /v1/readiness` `data.advisories`, an alert that never decides readiness.
+/// - ALLOW: data stack up, a stale feed on a role: `data` stays ready with no reason and lists `revocation_feed_stale`.
+/// - DENY (no masking either way): data stack down with the same advisory: still not ready, the advisory still shown;
+///   and an up stack whose roles name none lists none.
+#[test]
+fn s4_17_role_feed_advisories_show_in_readiness_and_never_decide_it() {
+    use crate::mgmt::data_stack::DataStack;
+    use nv_stx_config::readiness::AdvisoryCode;
+    let d = tmp("ready-adv");
+    for (i, (up, named)) in [
+        (true, vec![AdvisoryCode::RevocationFeedStale]),
+        (false, vec![AdvisoryCode::RevocationFeedStale]),
+        (true, vec![]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0.join(format!("h{i}")), *node(30).as_bytes()).unwrap(),
+        ));
+        let named2 = named.clone();
+        let ds = DataStack::with_advisories(Arc::new(move || up), Arc::new(move || named2.clone()));
+        ds.sample();
+        let h = Arc::new(
+            ClaimHost::open(j, node(30), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_data_stack(Some(ds)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let r: Readiness = serde_json::from_str(&body).unwrap();
+        assert_eq!(r.data.ready, up, "{body}");
+        // an advisory never becomes a reason: an up stack has none, a down one only the empty host's own
+        if up {
+            assert!(r.data.reasons.is_empty(), "{body}");
+        }
+        assert!(
+            !r.data
+                .reasons
+                .iter()
+                .any(|x| x.starts_with("revocation_feed")),
+            "{body}"
+        );
+        assert_eq!(r.data.advisories, named, "{body}");
+    }
+}
+
 /// `GET /v1/readiness` lists `agent.recovery.local` only once the recovery socket is bound (WP-D1-18 slice 1b):
 /// DENY: before the bind (or when it failed: no group) it is absent; ALLOW: after `set_bound` it is listed, and the
 /// other listeners are unchanged.
