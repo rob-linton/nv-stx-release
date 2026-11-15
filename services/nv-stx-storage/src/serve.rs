@@ -1002,6 +1002,7 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
                         .bootstrap

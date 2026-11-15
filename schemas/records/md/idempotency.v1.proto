@@ -31,4 +31,5 @@ message IdempotencyRecord {
   uint32 audit_partition = 9;      // that row's outbox partition, < OUTBOX_PARTITIONS (256)
   uint64 audit_commit_order = 10;  // that row's commit order, >= 1
   int64 committed_unix_ms = 11;    // when the writer committed it (advisory; retention runs from it), > 0
+  bytes resource_id = 12;          // 16 B ID of the resource the mutation created, which a replay answers; empty when none
 }
