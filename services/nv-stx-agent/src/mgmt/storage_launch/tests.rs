@@ -203,6 +203,7 @@ fn card(admitted: Result<ArtifactDigest, String>) -> Card {
         copies: copies(&rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
     };
     Card {
         rt,
@@ -528,6 +529,7 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         copies: copies(&c.rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
     };
     assert!(matches!(launcher.launch(A), Launched::NotHeld(_)));
     assert!(c.requests().is_empty());

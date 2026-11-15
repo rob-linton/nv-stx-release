@@ -124,6 +124,9 @@ pub(crate) struct StorageLauncher {
     pub(crate) copies: Arc<LaunchCopies>,
     pub(crate) node: NodeId,
     pub(crate) epoch: EpochSource,
+    /// S1.6 part 3: where the role's effective configuration is written before each launch
+    /// (`super::desired_config::RoleConfig::install`); `None` writes nothing (the launch as before S1.6 part 3).
+    pub(crate) config: Option<super::desired_config::RoleConfig>,
 }
 
 impl StorageLauncher {
@@ -154,6 +157,13 @@ impl StorageLauncher {
         let Some(seq) = head.filter(|s| *s != 0) else {
             return self.not_held("the host journal has no committed record".into());
         };
+        // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
+        // role never starts on a configuration it was not given, so a failed write launches nothing
+        if let Some(c) = &self.config
+            && let Err(why) = c.install(STORAGE_ROLE.0, &artifact)
+        {
+            return self.not_held(why);
+        }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
             Err(e) => return self.not_held(format!("no instance token: {e}")),

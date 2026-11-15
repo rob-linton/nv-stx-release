@@ -107,6 +107,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
+#[cfg(feature = "dev-gate")]
+mod repository_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -4983,7 +4987,8 @@ impl<S: ExecSource> SessionExec<S> {
     /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
     /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
     /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
-    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    /// stores the state the provider admitted against the record read for update. `default` and `generic` install the
+    /// reference provider (S4.6, 15 November 2026).
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
@@ -5171,7 +5176,7 @@ impl<S: ExecSource> SessionExec<S> {
         let done = delete_commit(
             self.host.meta.authority(),
             &self.host.rt,
-            self.host.failpoints.at(&key),
+            self.host.failpoints.at(&a.ctx, bucket, &key),
             &self.host.reclaim,
             &self.host.sealer,
             cap,

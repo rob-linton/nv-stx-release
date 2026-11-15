@@ -481,6 +481,15 @@ impl EncodedStore for OpenPool {
     ) -> Result<Vec<nv_stx_encoded_store::store::RelocatedRecord>, PfError> {
         self.store.relocate(scope, plan).await
     }
+
+    // S4.12b R1-S: forwarded, or the trait's default would refuse every repair on an open pool
+    async fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: nv_stx_encoded_store::store::RewriteRecord<'_>,
+    ) -> Result<nv_stx_encoded_store::store::RelocatedRecord, PfError> {
+        self.store.rewrite_record(scope, rec).await
+    }
 }
 
 /// Why a configured pool row is not opened (§8a). `as_str` is the name in the refusal log line.

@@ -1199,6 +1199,163 @@ fn kms2e_ii_a2_a_replay_answers_byte_identically_and_a_concurrent_loser_may_retr
     );
 }
 
+// =====================================================================================================================
+// S2.13 PR-3: storage failpoints over the SCC (the SEAM-17/19 owner's ruling of 13 November 2026)
+// =====================================================================================================================
+
+/// A hand-laid `FaultArm` (tag 7) holding only a 20-byte id, so a build without the decoder can be fed one.
+fn raw_fault_arm() -> Vec<u8> {
+    let mut p = vec![0x3a, 0x16, 0x0a, 0x14];
+    p.extend([0x5a; 20]);
+    p
+}
+
+/// The one `FaultResult` of an answer.
+fn fault_result(n: Next) -> scc::FaultResult {
+    match n {
+        Next::Answer(a) => match a.as_slice() {
+            [ScBody::FaultResult(r)] => r.clone(),
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Condition 2: the capability is offered only by a dev-failpoints build (ALLOW there, DENY in a release build).
+#[test]
+fn hello_ack_offers_dev_faults_only_in_a_dev_failpoints_build() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = Session::new(&l, &h);
+    let Next::Answer(a) = s.on_packet(&packet(ScBody::Hello(Hello::current()))) else {
+        panic!("closed")
+    };
+    let [ScBody::HelloAck(ack)] = a.as_slice() else {
+        panic!("{a:?}")
+    };
+    let checked = check_hello_ack(&token(), Role::Storage, ack).unwrap();
+    assert_eq!(
+        scc::may_relay_dev_faults(&checked),
+        cfg!(feature = "dev-failpoints")
+    );
+}
+
+/// Condition 2 (the ruling's TEST on a release build): an unknown body on an open session, here a `FaultArm` that a
+/// build without dev-failpoints has no decoder for, is answered with a typed refusal (REFUSED, ERR_UNSUPPORTED, empty
+/// id), changes nothing, and the session continues; never a silent no-op, never a close. Both builds refuse a truly
+/// unknown tag the same way.
+#[test]
+fn an_unknown_body_gets_a_typed_refusal_and_the_session_continues() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let mut unknown = vec![vec![0x7a, 0x02, 0x08, 0x01]];
+    if cfg!(not(feature = "dev-failpoints")) {
+        unknown.push(raw_fault_arm());
+        // a FaultDisarm with `all` set
+        unknown.push(vec![0x42, 0x02, 0x10, 0x01]);
+    }
+    for p in unknown {
+        let r = fault_result(s.on_packet(&p));
+        assert_eq!(r.state, scc::FaultState::Refused as i32, "{p:02x?}");
+        assert_eq!(r.error_code, "ERR_UNSUPPORTED");
+        assert!(r.id.is_empty() && r.hits == 0 && r.cleared == 0);
+    }
+    // the session is still open and still serves (PRESERVE)
+    let r = send(
+        &mut s,
+        RID,
+        HandlerRole::Metadata,
+        &cp023(),
+        &request(OP_PROFILE_UPDATE, RID),
+    );
+    assert_eq!(r.status, 200);
+    // before Hello an unknown body still closes the session unanswered
+    let mut fresh = Session::new(&l, &h);
+    assert!(matches!(fresh.on_packet(&raw_fault_arm()), Next::Close(_)));
+}
+
+/// A dev-failpoints build: the session arms, reports and disarms through the registry it holds.
+#[cfg(feature = "dev-failpoints")]
+mod dev_faults {
+    use super::*;
+    use crate::exec::failpoint::DevFaults;
+    use nv_stx_mgmt_api::scc::{FaultArm, FaultDisarm, FaultSelector, FaultState, fault_id};
+
+    fn arm(point: &str) -> FaultArm {
+        FaultArm {
+            id: fault_id([0x5A; 16], 9).to_vec(),
+            failpoint: point.to_owned(),
+            selector: Some(FaultSelector {
+                namespace_id: vec![0x4E; 16],
+                bucket_id: vec![0x42; 16],
+                key_prefix: b"fp-".to_vec(),
+            }),
+            max_hits: 5,
+            expires_ms: 60_000,
+            request_id: vec![0x61; 16],
+        }
+    }
+
+    fn disarm(id: Vec<u8>) -> FaultDisarm {
+        FaultDisarm {
+            id,
+            all: false,
+            request_id: vec![0x62; 16],
+        }
+    }
+
+    #[test]
+    fn a_fault_arm_arms_and_a_disarm_removes_it() {
+        let (l, h) = (launch(), Recorder::default());
+        let reg = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&reg));
+        let a = arm("io.w6.before_commit");
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultArm(a.clone()))));
+        assert_eq!(
+            (r.state, r.id.clone()),
+            (FaultState::Armed as i32, a.id.clone())
+        );
+        assert_eq!(reg.live(std::time::Instant::now()), 1);
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultDisarm(disarm(a.id.clone())))));
+        assert_eq!(r.state, FaultState::Disarmed as i32);
+        assert_eq!(reg.live(std::time::Instant::now()), 0);
+        assert_eq!(h.count(), 0, "no handler ran");
+    }
+
+    /// Condition 3: storage refuses a point it does not compile, whatever the agent sent; nothing is armed.
+    #[test]
+    fn a_fault_arm_for_a_point_storage_does_not_compile_is_refused() {
+        let (l, h) = (launch(), Recorder::default());
+        let reg = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&reg));
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultArm(arm(
+            "mgt.journal.after_append_before_fsync",
+        )))));
+        assert_eq!(r.state, FaultState::Refused as i32);
+        assert_eq!(r.error_code, "ERR_UNSUPPORTED");
+        assert_eq!(reg.live(std::time::Instant::now()), 0);
+    }
+
+    /// The ruling's extra TEST: a disarm after a storage restart (a fresh process registry) is a no-op answering "not
+    /// armed".
+    #[test]
+    fn a_disarm_after_a_restart_answers_not_armed() {
+        let (l, h) = (launch(), Recorder::default());
+        let a = arm("io.w7.after_ack");
+        let before = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&before));
+        fault_result(s.on_packet(&packet(ScBody::FaultArm(a.clone()))));
+        // the restart: a new process, a new registry, a new session
+        let after = Arc::new(DevFaults::default());
+        let mut s = opened(&l, &h).with_faults(Arc::clone(&after));
+        let r = fault_result(s.on_packet(&packet(ScBody::FaultDisarm(disarm(a.id.clone())))));
+        assert_eq!(
+            (r.state, r.hits, r.id),
+            (FaultState::NotArmed as i32, 0, a.id)
+        );
+        assert_eq!(after.live(std::time::Instant::now()), 0);
+    }
+}
+
 /// (ruling C) CP-019's owner check refuses with one `AUZ_DENIED` whatever failed (not the root, a moved generation, a
 /// tenant or principal not Active, a row absent or undecodable): storage answers it as the concealed 403, never a 5xx,
 /// with no AuditRef; the success beside it still carries one.
