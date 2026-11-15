@@ -11,7 +11,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-21"]
+seams-consumed = ["SEAM-03", "SEAM-04", "SEAM-12", "SEAM-13", "SEAM-14", "SEAM-18", "SEAM-21"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
@@ -40,6 +40,10 @@ nv-stx-errors = { workspace = true }
 nv-stx-format = { workspace = true }
 # D36 WP-D0-14 S2-min-a: the SEAM-03 §3.7a traits, key and value codecs (L2) and SEAM-02 IDs (L1), lower layers
 nv-stx-metadata = { workspace = true }
+# S1.18 (C) slice 1 (SEAM-18 §3.7 T2, §3.9): the T2 append decodes the newest Administrative AuditBatch 0x22 with
+# SEAM-18's batch decoder (its `last_audit_seq` is `sealed_through`) and classifies the head lag with the one §3.9
+# classifier `audit::reserve::tier_of` (L5 -> L1, pure codec, no I/O)
+nv-stx-telemetry = { workspace = true }
 nv-stx-types    = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
@@ -85,8 +89,6 @@ serde_json = { workspace = true }
 # D36 WP-D0-14 S2-min-a: `MetadataScope::for_test` for the isolation unit tests and the `tikv-pd-fit authority`
 # scenarios. SEAM-01 INV-WS-40: sealed by layers.toml [mint.dev-only] to this [dev-dependencies] edge only.
 nv-stx-metadata = { workspace = true, features = ["test-doubles"] }
-# the bed-audit-read example decodes and verifies SEAM-18 AuditBatch chains (test tooling; WP-D0-11 (e) slice 2c-2)
-nv-stx-telemetry = { workspace = true }
 # the `authority` scenarios drive the async TiKV client on a runtime of their own (tikv-client enables rt-multi-thread)
 tokio      = { workspace = true, features = ["rt-multi-thread", "time"] }
 
