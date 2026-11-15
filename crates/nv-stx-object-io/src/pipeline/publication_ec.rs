@@ -3,6 +3,7 @@
 //! stripes) writes them all in the one version transaction; a body over one page (S4.12b A2, published in chunks of 16
 //! records) writes each stripe's rows in the transaction of the chunk that holds its last data record, so a chunk
 //! transaction carries at most its 16 records' stripes, bounded by the chunk width, never by the object.
+//! S4.12 B1: a coded multipart part writes the same rows in its part commit (`super::super::multipart::commit_part`).
 //!
 //! - every data record's RecordDirectory `0x22` entry names its stripe (`stripe = {stripe_id, member_index}`): data
 //!   record `i` is member `i mod k` of stripe `i / k`, in the transaction that writes the record's entry (for a stripe
@@ -24,12 +25,12 @@ use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
-/// The stripes' rows agree with the publication before any transaction: a whole-object PUT of exactly `n × k` data
-/// records (not inline; S4.12b A2: one page, or chunks), every descriptor decodes, belongs to the request's tenant and
-/// namespace, and names its own `k` data receipts in order and then its `m` parity receipts; the stripes are distinct
-/// and their data lengths add up to the body. Group digests (SEAM-04 owner ruling 1(c)): a one-stripe body's is the
-/// body's own digest (the verdict's); a stripe of a body of several stripes has its own, never zero and never the whole
-/// object's.
+/// The stripes' rows agree with the publication before any transaction: a whole-object PUT or (S4.12 B1) a multipart
+/// part of exactly `n × k` data records (not inline; S4.12b A2: one page, or chunks), every descriptor decodes, belongs
+/// to the request's tenant and namespace, and names its own `k` data receipts in order and then its `m` parity
+/// receipts; the stripes are distinct and their data lengths add up to the PUT's or part's length. Group digests
+/// (SEAM-04 owner ruling 1(c)): a one-stripe body's is the body's own digest (the verdict's, a part's own); a stripe of
+/// a body of several stripes has its own, never zero and never the whole body's.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).

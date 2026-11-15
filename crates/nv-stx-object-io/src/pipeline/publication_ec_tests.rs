@@ -419,3 +419,79 @@ fn s412b_a2_deny_a_crash_after_a_chunk_leaves_only_unreferenced_staging_and_its_
         );
     }
 }
+
+/// S4.12b A2 x B1 (merge of #2511 into #2519): a published chunked PUT's version is an ASSEMBLY over its chunks, which
+/// B1's reclaim reads as one record group per chunk; at 5+2 over 40 records stripes 3 (records 15..19) and 6 (30..34)
+/// span two chunks. ALLOW: once an overwrite supersedes the version, its retire flips every data entry and the parity
+/// entries of all 8 stripes, the spanning ones included (40 + 16 rows), and drops every stripe's descriptor. DENY of
+/// the per-chunk-group reading this guards against: stripes 3 and 6 would keep their parity `Protected` (52 rows).
+#[test]
+fn s412b_a2_retiring_a_chunked_5_2_version_frees_the_parity_of_stripes_spanning_chunks() {
+    let ctx = context();
+    let md = Mem::default();
+    // the reclaimer retires only in a bucket whose row says Unversioned (or Suspended): fail closed without one
+    set_versioning(&md, &ctx, Versioning::Unversioned);
+    let c = Case::new(0x12, 0x62, &[RS; 40]);
+    let ec = rows_k(&ctx, &c.receipts, 5, own);
+    let chunks = owned_chunks(chunk_count(c.receipts.len()));
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    req.ec = Some(&ec);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    // the overwrite that supersedes it (generation 0x17: its record 0xB8 is past the 40 records 0x90..=0xB7)
+    run_v(&md, &ctx, &Case::new(0x17, 0x67, &[10])).unwrap();
+    let maintenance = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(30),
+        ),
+    );
+    let next = std::sync::atomic::AtomicU8::new(1);
+    let flipped = block_on(crate::pipeline::reclaim::retire(
+        &md,
+        &maintenance,
+        &crate::pipeline::reclaim::Superseded {
+            bucket: c.put.bucket,
+            key: c.put.key.clone(),
+            generation: c.put.generation,
+            root: None,
+        },
+        1_000,
+        || {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(CommitId::from_bytes([0x5D, n, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+        },
+    ))
+    .unwrap();
+    assert_eq!(flipped, 56, "40 data and 8 x 2 parity rows");
+    let entry = |id: RecordId| read::<RecordDirectoryEntry>(&md, &ctx, &c.dir_key(id));
+    for (j, s) in ec.stripes().iter().enumerate() {
+        for p in s.parity() {
+            assert_eq!(
+                entry(p.record_id).unwrap().record.protection_state,
+                ProtectionState::Retiring as i32,
+                "stripe {j}'s parity retiring"
+            );
+        }
+        assert!(
+            read::<StripeDescriptorBody>(
+                &md,
+                &ctx,
+                &StripeDescriptorKey {
+                    stripe: s.stripe_id(),
+                },
+            )
+            .is_none(),
+            "stripe {j}'s descriptor dropped"
+        );
+    }
+    for r in &c.receipts {
+        assert_eq!(
+            entry(r.record_id).unwrap().record.protection_state,
+            ProtectionState::Retiring as i32,
+            "{:?} retiring",
+            r.record_id
+        );
+    }
+}

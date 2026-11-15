@@ -624,7 +624,7 @@ fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> 
         Store::open_settled(d, *node(last).as_bytes()).unwrap(),
     ));
     let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
-    h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
+    h.product_login = super::ProductLoginSlot::attached(product.map(|p| p as Arc<dyn LocalLogin>));
     Arc::new(h)
 }
 
@@ -5743,7 +5743,8 @@ fn system_metrics_needs_node_admin_and_serves_only_system_scope() {
             .unwrap()
             .0
             .with_metrics(Some(agent_metrics(SMAPS_BOTH)));
-        hp.product_login = Some(product.clone() as Arc<dyn LocalLogin>);
+        hp.product_login =
+            super::ProductLoginSlot::attached(Some(product.clone() as Arc<dyn LocalLogin>));
         Arc::new(hp)
     };
     claim(&hp, "admin");

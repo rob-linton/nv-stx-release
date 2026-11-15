@@ -1,12 +1,15 @@
 //! q79 C2 (design note S6.19-q79-design-chunked, SEAM-05 order (a) along the chain, lane nv-stx's ruling on #2200): a
 //! chunked body (a stream-lane PUT of more than 16 records) is held as a chain. PRESERVE: the last record of every chunk
-//! but the final one is written alone with a `CHUNK_LINK` naming its chunk's earlier records (ID, locator, payload
-//! SHA-256) and the previous link, only once both have receipts; the final record is held and handed over with the
-//! chain's tail (chunk count, the final chunk's identities, the last link) and only the final chunk's earlier digests.
+//! but the final one is written alone with a `CHUNK_LINK` naming its chunk's earlier records (ID, locator, and since q79
+//! slice 3 the logical length and whole-payload CRC-32C: link v2) and the previous link, only once both have receipts;
+//! the final record is held and handed over with the chain's tail (chunk count, the final chunk's identities, the last
+//! link) and only the final chunk's earlier entries.
 //! DENY: a short body, a wrong identity count or a session already written is never chained; a failed write fails the
 //! PUT and nothing is handed over, so no carrier is ever written.
 use super::*;
-use nv_stx_format::object_meta::{ChunkLink, TLV_CHUNK_LINK, TLV_OBJECT_META};
+use nv_stx_format::object_meta::{
+    ChunkLink, EntryCheck, MetaEarlierRecord, TLV_CHUNK_LINK, TLV_OBJECT_META,
+};
 
 const REC: usize = 4096;
 
@@ -28,10 +31,13 @@ fn chained_session<'s>(
     .unwrap()
 }
 
-fn sha(b: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref());
-    out
+/// q79 slice 3: the entry check of record bytes `b`, from an oracle independent of the receipts: its length and the
+/// byte-table reference CRC-32C (`crc32c_table`, never the hot path's `crc32c`).
+fn crc_check(b: &[u8]) -> EntryCheck {
+    EntryCheck::Crc {
+        logical_length: b.len() as u64,
+        payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, b),
+    }
 }
 
 /// Record `i`'s bytes of body `b`.
@@ -47,9 +53,10 @@ fn links(n: usize) -> Vec<usize> {
 /// PRESERVE: bodies of 32 (2 chunks, the final one of 16 records), 33 (3 chunks, the final one the carrier alone: no
 /// earlier digest, L1 on #2200) and 40 records (3 chunks). Every link record is written in a call of its own, carries
 /// one `CHUNK_LINK` (no other record carries one, none an OBJECT_META), names chunk k's identities and its 15 earlier
-/// records (IDs, the store's locators, each record's own SHA-256) and, past chunk 0, the previous link (its ID,
-/// locator and SHA-256). The final record is never written by the session; `finish_deferred` hands it over with every
-/// other receipt in object order and the chain's tail, and its write completes the body.
+/// records (IDs, the store's locators, each record's own length and CRC-32C, checked against the bytes by the reference
+/// CRC: link v2) and, past chunk 0, the previous link (its ID, locator, length and CRC-32C). The final record is never
+/// written by the session; `finish_deferred` hands it over with every other receipt in object order and the chain's
+/// tail, and its write completes the body.
 #[test]
 fn q79_c2_each_link_record_names_its_chunk_and_the_previous_link() {
     static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
@@ -96,6 +103,8 @@ fn q79_c2_each_link_record_names_its_chunk_and_the_previous_link() {
                 assert!(alone.contains(&i), "{n}: link {i} is written alone");
                 assert_eq!(link.len(), 1, "{n}: {i}");
                 assert_eq!(link[0].flags, TLV_CRITICAL | TLV_IN_AAD);
+                // q79 slice 3: the writer emits CHUNK_LINK v2 only
+                assert_eq!(link[0].value.get(8..10), Some(&[2u8, 0][..]), "{n}: v2");
                 let l = ChunkLink::decode(&link[0].value).expect("a well-formed link");
                 let k = i / 16;
                 assert_eq!(l.chunk_index as usize, k, "{n}");
@@ -107,8 +116,8 @@ fn q79_c2_each_link_record_names_its_chunk_and_the_previous_link() {
                     assert_eq!(&e.record_id, r.record_id.as_bytes());
                     assert_eq!(e.locator, r.locator);
                     assert_eq!(
-                        e.sha256,
-                        sha(rec(&b, k * 16 + j)),
+                        e.check,
+                        crc_check(rec(&b, k * 16 + j)),
                         "{n}: record {}",
                         k * 16 + j
                     );
@@ -124,7 +133,7 @@ fn q79_c2_each_link_record_names_its_chunk_and_the_previous_link() {
                             i - 16
                         );
                         assert_eq!(p.locator, r.locator);
-                        assert_eq!(p.sha256, sha(rec(&b, i - 16)));
+                        assert_eq!(p.check, crc_check(rec(&b, i - 16)));
                     }
                 }
             }
@@ -138,13 +147,19 @@ fn q79_c2_each_link_record_names_its_chunk_and_the_previous_link() {
             &chain.prev.record_id,
             receipts[last_link].record_id.as_bytes()
         );
-        assert_eq!(chain.prev.sha256, sha(rec(&b, last_link)));
+        assert_eq!(chain.prev.check, crc_check(rec(&b, last_link)));
         let start = (chunks - 1) * 16;
-        let want: Vec<[u8; 32]> = (start..n - 1).map(|i| sha(rec(&b, i))).collect();
+        let want: Vec<MetaEarlierRecord> = (start..n - 1)
+            .map(|i| MetaEarlierRecord {
+                record_id: *receipts[i].record_id.as_bytes(),
+                locator: receipts[i].locator,
+                check: crc_check(rec(&b, i)),
+            })
+            .collect();
         assert_eq!(
-            held.earlier_sha256(),
+            held.earlier(),
             &want[..],
-            "{n}: the final chunk's earlier digests only"
+            "{n}: the final chunk's earlier entries only"
         );
         assert_eq!(held.payload, rec(&b, n - 1), "{n}");
         let id = RecordId::from_bytes([0xF7; 16]).unwrap();

@@ -20,9 +20,13 @@
 //!
 //! Rob q125 (14 November 2026): anything this slice does not code (a body of more records than its publication holds,
 //! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed
-//! session, a multipart part, a node without `k + m` write pools) is never written as one copy: it is
+//! session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one copy: it is
 //! written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug with its
 //! [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//!
+//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
+//! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
+//! Complete references its manifest unchanged.
 
 use std::sync::Arc;
 
@@ -128,7 +132,8 @@ pub enum EcPlain {
     /// The session is not a fresh whole-object body written as records on the shared lane (held, striped, a stream
     /// lane, already fed).
     Session,
-    /// The PUT is a multipart part, or the bench path's early answer would publish without the stripe.
+    /// The target is neither a whole-object PUT nor (S4.12 B1) an UploadPart, or the bench path's early answer would
+    /// publish without the stripe.
     NotWholeObject,
     /// Fewer pools take the namespace's writes than `k + m`, or the placement generation is 0.
     Pools,
