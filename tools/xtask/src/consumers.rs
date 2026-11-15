@@ -321,9 +321,193 @@ pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether a recorded run's `test` text names the registered `rerun` command: every token of the command, other than
+/// a `<placeholder>`, appears in the run's tokens in order (manifests record commands with extra flags such as
+/// `--locked`, more `-p` packages and a result suffix). Tokens compare whole, after trailing `:`, `,`, `;` or `.` is
+/// trimmed, so `-p a` never matches `-p ab`.
+pub fn names_rerun(test: &str, rerun: &str) -> bool {
+    let want: Vec<&str> = rerun
+        .split_whitespace()
+        .filter(|t| !(t.starts_with('<') && t.ends_with('>')))
+        .collect();
+    if want.is_empty() {
+        return false;
+    }
+    let mut have = test
+        .split_whitespace()
+        .map(|t| t.trim_end_matches([':', ',', ';', '.']));
+    want.iter().all(|w| have.any(|h| h == *w))
+}
+
+/// The rerun verdict of each reached regression consumer (WP-D4-02 task 7): `rerun` when a `consumer_runs` entry
+/// names its registered `rerun` command ([`names_rerun`]) or is exactly its id, with outcome `Pass`; `not-pass` when
+/// one names it with any other outcome (a NO DATA rerun is never a pass); `missing` when none names it.
+pub fn rerun_verdicts(
+    reached: &[serde_json::Value],
+    runs: &[crate::evidence::ConsumerRun],
+) -> Vec<serde_json::Value> {
+    reached
+        .iter()
+        .map(|c| {
+            let id = c["id"].as_str().unwrap_or_default();
+            let rerun = c["rerun"].as_str().unwrap_or_default().trim();
+            let named: Vec<&crate::evidence::ConsumerRun> = runs
+                .iter()
+                .filter(|r| names_rerun(&r.test, rerun) || r.test.trim() == id)
+                .collect();
+            let pass = named.iter().find(|r| r.outcome == "Pass");
+            let (verdict, run) = match (pass, named.first()) {
+                (Some(r), _) => ("rerun", Some(*r)),
+                (None, Some(r)) => ("not-pass", Some(*r)),
+                (None, None) => ("missing", None),
+            };
+            json!({
+                "id": id,
+                "rerun": rerun,
+                "because": c["because"],
+                "verdict": verdict,
+                "run_id": run.map(|r| r.run_id.as_str()),
+                "outcome": run.map(|r| r.outcome.as_str()),
+            })
+        })
+        .collect()
+}
+
+/// `cargo xtask consumers --manifest PATH` (WP-D4-02 task 7; MVP §18 L1270, L1274): the registered regression
+/// consumers the manifest's `modified_files` reach, worked out from the registry and the dependency graph (not from
+/// the manifest's own `existing_consumers`), each with its rerun verdict against `consumer_runs`. False when any is
+/// `missing` or `not-pass`.
+#[allow(clippy::print_stdout)] // CLI output
+pub fn run_manifest(root: &Path, path: &str) -> Result<bool> {
+    let p = Path::new(path);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("consumers --manifest: {path:?} must be a path inside the repository, without `..`");
+    }
+    let text = std::fs::read_to_string(root.join(p)).with_context(|| format!("reading {path}"))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).with_context(|| format!("{path}: not JSON"))?;
+    if v.get("schema").and_then(|s| s.as_str()) != Some(crate::evidence::VERIFICATION_MANIFEST) {
+        bail!(
+            "{path}: not a {} record",
+            crate::evidence::VERIFICATION_MANIFEST
+        );
+    }
+    let m: crate::evidence::VerificationManifest = serde_json::from_value(v)
+        .with_context(|| format!("{path}: not a valid verification manifest"))?;
+    let ws = Workspace::load(root)?;
+    let registry = load_registry(&ws, root)?;
+    let (changed, _) = packages_of(&ws, root, &m.modified_files);
+    let reached = for_changes(&ws, root, &registry, &changed, &m.modified_files);
+    let verdicts = rerun_verdicts(&reached, &m.consumer_runs);
+    let gaps = verdicts.iter().filter(|v| v["verdict"] != "rerun").count();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "manifest": path,
+            "command": format!("cargo xtask consumers --manifest {path}"),
+            "modified_files": m.modified_files.len(),
+            "regression_consumers": verdicts,
+            "not_rerun": gaps,
+        }))?
+    );
+    Ok(gaps == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(test: &str, outcome: &str) -> crate::evidence::ConsumerRun {
+        crate::evidence::ConsumerRun {
+            test: test.to_owned(),
+            run_id: format!("log/{test}"),
+            outcome: outcome.to_owned(),
+        }
+    }
+
+    // A recorded command names the registered one with extra flags, packages and a result suffix; a package whose
+    // name only starts with the registered one, or a missing token, does not.
+    #[test]
+    fn wp_d4_02_task_7_a_recorded_command_names_the_registered_rerun_token_by_token() {
+        let pdk = "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-pdk-probe";
+        assert!(names_rerun(
+            "cargo test --locked --manifest-path plugins/Cargo.toml -p nv-stx-pdk-probe: 6 passed, exit 0",
+            pdk
+        ));
+        assert!(names_rerun(
+            "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-cp-007-validator -p nv-stx-pdk-probe",
+            pdk
+        ));
+        assert!(!names_rerun(
+            "cargo test --manifest-path plugins/Cargo.toml -p nv-stx-pdk-probe-x",
+            pdk
+        ));
+        assert!(!names_rerun("cargo test -p nv-stx-pdk-probe", pdk));
+        assert!(names_rerun(
+            "nv-stx-scenarios scenario run tests/scenarios/s3/a.toml --endpoint 127.0.0.1:9000",
+            "nv-stx-scenarios scenario run tests/scenarios/s3/a.toml --endpoint <ip:port>"
+        ));
+        assert!(!names_rerun("anything", "<only-a-placeholder>"));
+    }
+
+    // WP-D4-02 task 7: a reached consumer counts as rerun only with a Pass run naming its command or id.
+    #[test]
+    fn wp_d4_02_task_7_rerun_verdicts_need_a_pass_run_per_reached_consumer() {
+        let reached = [
+            json!({"id": "a", "rerun": "cargo test -p a", "because": ["a changed"]}),
+            json!({"id": "b", "rerun": "cargo test -p b", "because": ["b changed"]}),
+            json!({"id": "c", "rerun": "cargo test -p c", "because": ["c changed"]}),
+            json!({"id": "d", "rerun": "cargo test -p d", "because": ["d changed"]}),
+        ];
+        let runs = [
+            run(" cargo test -p a ", "Pass"),
+            run("b", "ProductFailure"),
+            run("d", "NoData"),
+            run("cargo test -p d", "Pass"),
+            run("cargo test -p cc", "Pass"),
+        ];
+        let got: Vec<(String, String)> = rerun_verdicts(&reached, &runs)
+            .iter()
+            .map(|v| {
+                (
+                    v["id"].as_str().expect("id").to_owned(),
+                    v["verdict"].as_str().expect("verdict").to_owned(),
+                )
+            })
+            .collect();
+        let want = [
+            ("a", "rerun"),
+            ("b", "not-pass"),
+            ("c", "missing"),
+            ("d", "rerun"),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(i, v)| (i.to_owned(), v.to_owned())).to_vec()
+        );
+    }
+
+    // The reached set comes from the registry and the graph: a manifest that changes a CP-007 source but names no
+    // consumer and reruns nothing still owes the CP-007 rerun; naming that rerun as Pass clears it.
+    #[test]
+    fn wp_d4_02_task_7_a_manifest_owes_the_cp_007_rerun_its_change_reaches() {
+        let root = crate::root();
+        let ws = Workspace::load(&root).expect("workspace metadata loads (harness)");
+        let reg = load_registry(&ws, &root).expect("the committed registry is valid");
+        let files = vec!["plugins/cp-007-validator/src/main.rs".to_owned()];
+        let (pkgs, _) = packages_of(&ws, &root, &files);
+        let reached = for_changes(&ws, &root, &reg, &pkgs, &files);
+        let cmd = reached[0]["rerun"].as_str().expect("rerun").to_owned();
+        let none = rerun_verdicts(&reached, &[]);
+        assert_eq!(none.len(), 1, "{none:?}");
+        assert_eq!(none[0]["id"], "cp-007-validator");
+        assert_eq!(none[0]["verdict"], "missing");
+        let done = rerun_verdicts(&reached, &[run(&cmd, "Pass")]);
+        assert_eq!(done[0]["verdict"], "rerun", "{done:?}");
+    }
 
     fn ids(v: &serde_json::Value) -> Vec<String> {
         v["regression_consumers"]

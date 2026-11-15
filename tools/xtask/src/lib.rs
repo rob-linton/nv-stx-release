@@ -80,6 +80,9 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
+  consumers --manifest PATH         the regression consumers a verification manifest's modified_files reach, each
+                                    with a Pass rerun in its consumer_runs or listed as missing/not-pass (fails
+                                    then; WP-D4-02 task 7)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
   evidence validate PATH            validate build records and verification manifests (§3.20)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
@@ -225,6 +228,8 @@ pub fn run(args: &[String]) -> Result<bool> {
         Some("consumers") => match (args.get(1).map(String::as_str), args.get(2)) {
             (Some("--since"), Some(rev)) => consumers::run_since(&root, rev),
             (Some("--since"), None) => bail!("consumers --since needs a REV"),
+            (Some("--manifest"), Some(path)) => consumers::run_manifest(&root, path),
+            (Some("--manifest"), None) => bail!("consumers --manifest needs a PATH"),
             (Some(s), _) => consumers::run(&root, s),
             (None, _) => bail!("consumers needs a SYMBOL or --since REV"),
         },
