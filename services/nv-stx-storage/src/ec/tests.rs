@@ -314,6 +314,16 @@ fn ec_layout_rules() {
     );
     assert_eq!(parse_layout("4+2", true, 6), Ok(EcLayout { k: 4, m: 2 }));
     assert_eq!(parse_layout("14+2", true, 16), Ok(EcLayout { k: 14, m: 2 }));
+    // q125 (#2413 review M1): m + 1 copies must fit one directory entry's placements. DENY: m = 8 (8+8, inside the
+    // 16-member bound) is refused at config load; ALLOW: m = 7 is the largest m whose m + 1 copies fit
+    let max = nv_stx_metadata::records::record_directory::MAX_PLACEMENTS;
+    assert_eq!(max, 8, "the SEAM-03 directory bound this rule derives from");
+    assert!(
+        parse_layout("8+8", true, 16)
+            .unwrap_err()
+            .starts_with("m must be at most 7")
+    );
+    assert_eq!(parse_layout("9+7", true, 16), Ok(EcLayout { k: 9, m: 7 }));
 }
 
 /// The setup of a layout with its coder. DENY: a layout with no coder refuses the start, naming the keys; a coder of
