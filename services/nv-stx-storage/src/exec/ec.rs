@@ -1,12 +1,14 @@
 //! S4.12 slice 1: one PUT's EC plan over the node's pools (`ec_layout`, [`crate::ec`]), and the record sizing that cuts a
-//! one-stripe body into exactly `k` records.
+//! body of `n` stripes into exactly `n × k` records (S4.12b A1, `ec_limits`' even cut; A2: over one page too, published
+//! in chunks).
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
-//! (more than one stripe, a multipart part, a sealed or stream-lane session, one that cuts into fewer than `k` records,
-//! an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `k + m` pools take the
-//! namespace's writes) is written as `m + 1` full copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer
-//! than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written
-//! with fewer copies. An empty body writes no record, and an inline body PD keeps `m + 1` replicas of stays inline.
+//! (more records than its publication holds, a multipart part over one stripe or of at most the inline size, a sealed
+//! session, one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, or a
+//! node where fewer than `k + m` pools take the namespace's writes) is written as `m + 1` full copies on `m + 1` distinct
+//! pools ([`EcWiring::copies`]); with fewer than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503
+//! SlowDown`) before any byte, never written with fewer copies. An empty body writes no record, and an inline body PD
+//! keeps `m + 1` replicas of stays inline. S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is.
 
 use std::sync::Arc;
 
@@ -128,12 +130,15 @@ pub(crate) struct EcChoice<'a> {
     pub(crate) copies: Option<Copies<'a>>,
 }
 
-/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of one stripe keeps its plan and takes
-/// records of `ceil(len / k)` bytes. Every other PUT under the layout keeps `limits` and is copied (Rob q125): a part
-/// (`NotWholeObject`), a body over one stripe (`MultiStripe`), one that cuts into fewer than `k` records (`TooSmall`)
-/// or a node without the stripe's pools. An inline-sized body stays inline only when PD keeps at least `m + 1` replicas
-/// ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with `inline_max = 0` and copied. The bench start's
-/// one-sync hold is not taken under the layout (`route_put`), so a coded or copied PUT is never held.
+/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of `n` stripes keeps its plan and takes
+/// records of `ceil(len / (n × k))` bytes (S4.12b A1; A2: over one page too); (S4.12 B1) an UploadPart of one stripe
+/// keeps its plan and takes records of `ceil(len / k)` bytes. Every other PUT under the layout keeps `limits` and is
+/// copied (Rob q125): any other target (`NotWholeObject`), a body of more records than its publication holds
+/// (`MultiStripe`) or a part over one stripe (`MultiStripe`, B2), one that cuts into fewer than `k` records or a part of
+/// at most the inline size (`TooSmall`), or a node without the stripe's pools. An inline-sized body stays inline only
+/// when PD keeps at least `m + 1` replicas ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with
+/// `inline_max = 0` and copied. The bench start's one-sync hold is not taken under the layout (`route_put`), so a coded
+/// or copied PUT is never held.
 pub(crate) fn limits<'a>(
     ec: Option<EcWiring<'a>>,
     admitted: &Admitted,
@@ -162,8 +167,11 @@ pub(crate) fn limits<'a>(
             limits,
         )
     };
-    let len = match &admitted.target {
-        AdmittedTarget::Put { declared_len, .. } => *declared_len,
+    // S4.12 B1 (plan row (b)): an UploadPart of at most one stripe is coded as a whole PUT is, its stripe rows committed
+    // with its part (`multipart::commit_part`); a larger part is still copied (`MultiStripe`, B2)
+    let (len, part) = match &admitted.target {
+        AdmittedTarget::Put { declared_len, .. } => (*declared_len, false),
+        AdmittedTarget::Part { declared_len, .. } => (*declared_len, true),
         _ => return not_coded(copies, limits, EcPlain::NotWholeObject),
     };
     // an empty body writes no record (`PutExec::set_copies` leaves it as it is)
@@ -175,6 +183,11 @@ pub(crate) fn limits<'a>(
             },
             limits,
         );
+    }
+    // a part is never inline (`PutExec::accept_with`): one at most the inline size is a tiny part, copied as the plan's
+    // `TooSmall` (S4.12 plan (b)), its record size unchanged
+    if part && len <= limits.inline_max {
+        return not_coded(copies, limits, EcPlain::TooSmall);
     }
     if len <= limits.inline_max {
         let need = u64::from(w.m).saturating_add(1);
@@ -208,6 +221,10 @@ pub(crate) fn limits<'a>(
         return not_coded(copies, limits, EcPlain::Pools);
     };
     match ec_limits(len, plan.k, &limits) {
+        // S4.12 B1: a part of more than one stripe is still copied (B2 codes it)
+        Ok(l) if part && len.div_ceil(l.record_size) > u64::from(plan.k) => {
+            not_coded(copies, limits, EcPlain::MultiStripe)
+        }
         Ok(l) => (
             EcChoice {
                 coded: Some(plan),

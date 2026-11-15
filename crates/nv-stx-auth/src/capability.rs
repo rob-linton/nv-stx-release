@@ -110,7 +110,8 @@ impl CapKind {
             Self::ObjectStage => CapOps::STAGE.0 | CapOps::PUBLISH.0,
             Self::ObjectPublish => CapOps::PUBLISH.0,
             Self::MetadataRead => CapOps::HEAD.0 | CapOps::LIST.0,
-            Self::ObjectDelete => CapOps::DELETE.0,
+            // (S4.6) DELETE, alone or with RETENTION_BYPASS for a version DELETE's GOVERNANCE bypass (check_ops)
+            Self::ObjectDelete => CapOps::DELETE.0 | CapOps::RETENTION_BYPASS.0,
             Self::BucketAdmin => CapOps::BUCKET_ADMIN.0,
             // TAG or LEGAL_HOLD, never both (check_ops; the SEAM-14 owner's condition 1 for legal hold)
             // (S4.6 Object Lock slice 2) or RETENTION, alone or with RETENTION_BYPASS
@@ -465,6 +466,14 @@ fn check_ops(kind: CapKind, ops: CapOps) -> Result<(), AuthError> {
         && ops != CapOps::LEGAL_HOLD
         && ops != CapOps::RETENTION
         && ops != CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
+    {
+        return Err(invalid());
+    }
+    // SEAM-14 INV-AUZ-68: (S4.6, SEAM-06 §3.14.2) an ObjectDelete token is DELETE, or DELETE | RETENTION_BYPASS for a
+    // version DELETE whose GOVERNANCE bypass was allowed; the bypass bit never rides alone
+    if kind == CapKind::ObjectDelete
+        && ops != CapOps::DELETE
+        && ops != CapOps::DELETE.with(CapOps::RETENTION_BYPASS)
     {
         return Err(invalid());
     }

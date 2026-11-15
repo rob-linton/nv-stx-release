@@ -253,11 +253,14 @@ pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: b
 /// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
 pub(super) fn version_policy()
 -> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
-    #[cfg(any(test, feature = "bed-config-source"))]
+    // S4.6 (XO, 15 November 2026): the same gate as the versioning module itself (`exec.rs`), so a release build's
+    // PUT publishes under the installed provider; a bed-only gate here left an Enabled bucket's PUT 501 in every dist
+    // build even with the provider installed
+    #[cfg(any(test, feature = "data-path"))]
     {
         super::versioning::object_policy()
     }
-    #[cfg(not(any(test, feature = "bed-config-source")))]
+    #[cfg(not(any(test, feature = "data-path")))]
     {
         None
     }
@@ -1020,8 +1023,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
     }
 
-    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
-    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// S4.12 slice 1: writes this PUT as erasure-coded stripes (`PutSession::set_ec`, which applies it only to a whole
+    /// body of `n × k` records, S4.12b A2 over one page too, never to a held, chained or striped one); called right after
     /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
     ///
     /// # Errors
@@ -1041,6 +1044,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if on && self.deferring_last {
             self.deferring = false;
             self.deferring_last = false;
+        }
+        // S4.12b A2: a coded body over one page writes nothing on its stream (its stripes go to each pool's shared lane),
+        // so it has no stream segment to name or reclaim when it ends (`stream_release`); its abandoned records are
+        // orphans for CP-017's sweep, as a one-page coded PUT's are
+        if on {
+            self.stream = self.ingest.as_ref().and_then(PutSession::stream);
         }
         Ok(on)
     }
@@ -2128,7 +2137,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                ec: None,
+                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                ec: ready.ec(),
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),
                 release: None,

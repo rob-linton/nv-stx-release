@@ -977,7 +977,7 @@ fn both_hosted_are_independent_both_ways() {
     let p20 = Cp020::start(&b, exe020_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1016,7 +1016,7 @@ fn both_hosted_are_independent_both_ways() {
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &["cp-023"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06] = set.statuses();
+    let [s23, s20, s06, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1071,12 +1071,29 @@ fn the_cp006_entry_is_agent_hosted_on_its_nvpv_socket() {
         (Path::new("/"), &["var", "lib", "nv-stx"][..], 0)
     );
     assert_eq!(HOSTED[2], &CP006);
+    // S4.18 B4: CP-005's management session, CP-020's shape (exclusive, on provider-mgmt/cp-005/mgmt.sock)
+    assert_eq!(HOSTED[3], &CP005);
+    assert_eq!(CP005, CP005_SHAPE);
+    assert_eq!(CP005.socket, "provider-mgmt/cp-005/mgmt.sock");
+    assert_eq!(CP005.release, ("cp-005", "nv-stx-cp-005-backup"));
     assert_eq!(
         HOSTED.map(|s| s.instance),
-        ["cp-023", "cp-020", "cp-006"],
+        ["cp-023", "cp-020", "cp-006", "cp-005"],
         "an independent spelling of the closed list"
     );
 }
+
+/// S4.18 B4: CP-005's entry, spelled out independently of the table (CP-020's shape on its own socket).
+const CP005_SHAPE: ProviderSpec = ProviderSpec {
+    instance: "cp-005",
+    account: "nvstx-cp005",
+    family: ("nv-stx.mgmt-handler.v1", 1),
+    release: ("cp-005", "nv-stx-cp-005-backup"),
+    socket: "provider-mgmt/cp-005/mgmt.sock",
+    unit_socket: "providers/cp-005/nvpv.sock",
+    exclusive: true,
+    thread: "nvstx-cp005-supervisor",
+};
 
 /// DENY: not named by `[providers]`, CP-006 is `not_installed`, no supervisor runs and its `nvpv.sock` is never dialled
 /// (zero accepts on a counting listener), alone and through the provider set with the other two hosted; the paired
@@ -1092,7 +1109,7 @@ fn cp006_not_hosted_is_not_installed_and_its_socket_is_never_touched() {
     assert!(sup.is_none());
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [_, _, s06] = set.statuses();
+    let [_, _, s06, _] = set.statuses();
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(status.get().as_str(), "not_installed");
     assert_eq!(s06.get().as_str(), "not_installed");
@@ -1116,7 +1133,7 @@ fn cp006_hosted_with_a_provider_on_its_socket_is_running() {
     let p = fake_cp006(&b, exe006_digest(), &[(CP006_FAMILY, 1)]);
     let set = provider_set(&b, uid, &["cp-006"]);
     set.reconcile(&journal_of(Vec::new(), false));
-    let [s23, s20, s06] = set.statuses();
+    let [s23, s20, s06, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "ALLOW: hosted and up is running"
@@ -1396,7 +1413,7 @@ fn s22_5db1_the_provider_set_follows_the_run_set() {
     let uid = own_uid(&b);
     let p23 = Provider::start(&b, exe_digest(), uid);
     let set = provider_set(&b, uid, &[]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert_eq!(set.state("cp-023"), ProviderState::NotInstalled);
     set.apply(&Ok(RunSet::from([(
         "cp-023",
@@ -1442,7 +1459,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     bad.payload = vec![0xff];
     let set = provider_set(&b, uid, &["cp-023", "cp-020"]);
     set.reconcile(&journal_of(vec![bad.clone()], false));
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert!(never_running(&s23, Duration::from_millis(600)));
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     assert_eq!(s20.get(), ProviderState::NotInstalled);
@@ -1477,11 +1494,7 @@ fn s22_5db1_a1_an_undecodable_0x8032_frame_starts_nothing_and_keeps_what_runs() 
     fresh.reconcile(&journal_of(Vec::new(), true));
     assert_eq!(
         fresh.statuses().map(|s| s.get()),
-        [
-            ProviderState::NotInstalled,
-            ProviderState::NotInstalled,
-            ProviderState::NotInstalled
-        ]
+        [ProviderState::NotInstalled; HOSTED_N]
     );
     set.stop_all();
     assert!(
@@ -1560,7 +1573,7 @@ fn s22_5db1_a_refused_start_is_reissued_by_reconcile_and_the_second_starts_it() 
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1713,7 +1726,7 @@ fn s22_5db_a_revoked_or_failed_record_with_a_live_socket_is_stopped_and_unsuperv
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -1916,7 +1929,7 @@ fn s22_5db_a_replaced_installations_records_trigger_no_stop() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2104,7 +2117,7 @@ fn s22_5db_a_requested_reconcile_runs_at_the_next_tick() {
     set.set_stopper(stopper(&asked, true));
     set.start_restarts(Arc::clone(&journal), no_starts());
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2179,7 +2192,7 @@ fn s22_5db_a_disabled_current_installation_is_stopped_and_an_enable_starts_it_ag
         }),
     );
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -2612,7 +2625,7 @@ fn running_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     assert!(
         wait_for(&s23, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's hand-encoded HELLO is admitted"
@@ -2779,7 +2792,7 @@ fn cp006_exporting_from_seq_4(
     )));
     let journal: Arc<Mutex<dyn Journal>> = frames.clone();
     set.reconcile(&journal);
-    let [_, _, s06] = set.statuses();
+    let [_, _, s06, _] = set.statuses();
     assert!(
         wait_for(&s06, ProviderState::Running, Duration::from_secs(5)),
         "harness: the stub's CP-006 HELLO is admitted"
@@ -2923,7 +2936,7 @@ fn a_revoke_without_an_in_process_mode_is_cancelled() {
     set.reconcile(&journal);
     let stop = seen_at(&log, Seen::Stop(9), Duration::from_secs(5)).expect("no Stop");
     assert!(stop.duration_since(t0) < Duration::from_secs(1));
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     assert_eq!(s23.get(), ProviderState::NotInstalled);
     std::thread::sleep(Duration::from_millis(200));
     assert!(
@@ -3080,7 +3093,7 @@ fn s22_5db1_a_stale_socket_file_is_missing_and_its_start_is_reissued() {
     );
     let cp023: HostedInstance = "cp-023".parse().unwrap();
     assert_eq!(asked.lock().unwrap()[..2], [(cp023, 4), (cp023, 4)]);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert!(wait_for(
         &s23,
         ProviderState::Running,
@@ -3212,7 +3225,7 @@ fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
             true
         }),
     );
-    let [s23, _, _] = set.statuses();
+    let [s23, _, _, _] = set.statuses();
     let until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < until {
         assert!(!set.any_missing(), "a HELLO failure was flagged missing");
@@ -3261,12 +3274,14 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     let digest_read = AtomicBool::new(false);
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
             digest_read.store(true, Ordering::SeqCst);
             Some([0xD7; 32])
         },
+        nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
         &request,
         &mut relay,
     );
@@ -3284,12 +3299,14 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     // ALLOW: the lock is free: the wait passes at once
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
             digest_read.store(true, Ordering::SeqCst);
             Some([0xD7; 32])
         },
+        nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin,
         &request,
         &mut relay,
     );

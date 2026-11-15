@@ -20,6 +20,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+/// S1.18 (C) slice 1: the T2 administrative audit append in the caller's transaction, with the SEAM-18 §3.9 head-lag
+/// bound.
+pub mod audit_t2;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
@@ -36,6 +39,9 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S1.18 cluster session issuer: the account lookup (`0x03` → `0x05` → `0x04` + `0x25`, one snapshot) and the session
+/// issue (`0x25` and `0x04` for update, then the `0x28` and `0x29` inserts, one transaction).
+pub mod cluster_issue;
 /// S1.18 cluster session verifier, step 3: the read-only `0x29` → `0x28` → `0x04` lookup of one access-token hash and
 /// its conversion to nv-stx-auth's cluster types.
 pub mod cluster_session;
@@ -51,11 +57,16 @@ pub mod identity_admin;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
+/// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
+/// scope.
+pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
+pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
@@ -68,6 +79,10 @@ pub mod read_snapshot;
 pub mod record_value;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
+/// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
+pub mod scope_limits;
+/// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
+pub mod scope_usage;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;

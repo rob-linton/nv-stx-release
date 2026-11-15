@@ -2,8 +2,8 @@
 //! SEAM-16 `nv-stx.version-lifecycle.v1` class (operator directive of 3 November 2026: versioning is a provider, never
 //! core).
 //!
-//! It is linked only under nv-stx-storage's `provider-version-lifecycle` feature, which no default, generic or dist
-//! build enables. Every decision is a pure table lookup: no I/O, no state.
+//! It is linked under nv-stx-storage's `provider-version-lifecycle` feature, which `default` and `generic` (and so every
+//! dist build) enable since 15 November 2026 (XO, after #2500 closed S6.25). Every decision is a pure table lookup: no I/O, no state.
 //!
 //! | State | PUT | DELETE (no `versionId`) |
 //! |---|---|---|
@@ -361,6 +361,22 @@ impl VersionLifecycleProvider for ReferenceVersioning {
             (LegalHold::Off, None) => Ok(()),
         }
     }
+
+    fn admit_removal_with(
+        &self,
+        lock: Option<&[u8]>,
+        bypass_governance: bool,
+    ) -> Result<(), NvStxError> {
+        // S4.6 (SEAM-06 §3.14.2): the bypass lifts GOVERNANCE only, whatever its date; a hold ON and COMPLIANCE never yield
+        match state_of(lock)? {
+            (LegalHold::Off, Some(r))
+                if bypass_governance && r.mode == RetentionMode::Governance =>
+            {
+                Ok(())
+            }
+            _ => self.admit_removal(lock),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +707,28 @@ mod tests {
         assert_eq!(
             p.admit_removal(Some(&gov)).unwrap_err().code(),
             lk::LK_RETENTION_ACTIVE
+        );
+        // S4.6 (SEAM-06 §3.14.2): the bypass lifts GOVERNANCE only; COMPLIANCE and a hold ON never yield to it
+        assert!(p.admit_removal_with(Some(&gov), true).is_ok());
+        assert_eq!(
+            p.admit_removal_with(Some(&gov), false).unwrap_err().code(),
+            lk::LK_RETENTION_ACTIVE
+        );
+        assert_eq!(
+            p.admit_removal_with(Some(&ret_only), true)
+                .unwrap_err()
+                .code(),
+            lk::LK_COMPLIANCE_IMMUTABLE
+        );
+        let gov_held = p
+            .set_legal_hold(Some(&gov), LegalHold::On)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            p.admit_removal_with(Some(&gov_held), true)
+                .unwrap_err()
+                .code(),
+            lk::LK_LEGAL_HOLD_ACTIVE
         );
         assert_eq!(p.set_retention(Some(&gov), None).unwrap(), None);
         assert_eq!(

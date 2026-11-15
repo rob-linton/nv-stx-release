@@ -1,5 +1,7 @@
 //! `nv-stx-worker-launch` of the lb role (S2.7, SEAM-16 OD-EXT-04 (a); SEAM-16 §12.2 R-20): a second bin target of the
-//! `nv-stx-lb` package, installed with the lb role as `roles/lb/active/bin/nv-stx-worker-launch` and run only as
+//! `nv-stx-lb` package, cargo name `nv-stx-lb-worker-launch` (never the storage bin's `nv-stx-worker-launch`: two bins of
+//! one output name race in one target directory, cargo #6313; a train union lost its test step to that race on
+//! 14 Nov 2026), installed with the lb role as `roles/lb/active/bin/nv-stx-worker-launch` and run only as
 //! `ExecStart` of an `nvstx-lbworker@<uid>.service` instance, under the lb slot uid systemd set (never root). It
 //! accepts lb slots only (`LbSlotUid`, [1065536, 1069631]); storage's launcher accepts storage slots only. The unit binds
 //! the lb's broker socket `/run/nv-stx/lbworkers/<uid>.sock` at the launcher's fixed path. The argv, the checks and

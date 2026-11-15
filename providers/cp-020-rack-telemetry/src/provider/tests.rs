@@ -820,3 +820,199 @@ fn a_management_loop_that_ends_or_panics_fails_the_process() {
         LoopsEnded::Failed("the nvpv loop panicked")
     );
 }
+
+// S4.21: the racks snapshot on the management session ([`mgmt_handle`]).
+
+/// A routed racks snapshot request for `chain` (raw scope refs) with `body`.
+fn racks_route(chain: Vec<nv_stx_mgmt_api::dispatch::ScopeRef>, body: &[u8]) -> Vec<u8> {
+    prost::Message::encode_to_vec(&nv_stx_mgmt_api::dispatch::DispatchRequest {
+        request_id: vec![0x16; 16],
+        operation: RACKS_SNAPSHOT_OPERATION.to_owned(),
+        target_chain: chain,
+        body: body.to_vec(),
+        deadline_unix_ms: nv_stx_mgmt_api::dispatch::DEADLINE_NO_WALL_CLOCK,
+        ..Default::default()
+    })
+}
+
+fn chain_of(s: &Scope) -> Vec<nv_stx_mgmt_api::dispatch::ScopeRef> {
+    use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
+    vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: s.tenant.to_vec(),
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: s.namespace.to_vec(),
+        },
+    ]
+}
+
+/// The snapshot document of one routed answer.
+fn snapshot(st: &SharedState, request: &[u8], now: Instant) -> Value {
+    let encoded =
+        mgmt_handle(st, 0, nv_stx_mgmt_api::dispatch::METHOD_ROUTE, request, now).unwrap();
+    let r = nv_stx_mgmt_api::dispatch::decode_response(&encoded).unwrap();
+    assert_eq!(r.status, 200);
+    assert!(r.audit_ref.is_empty() && r.etag_revision.is_none());
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+/// S4.21: an empty ring is a valid snapshot that says what it does not hold: no view, no retained range, and every
+/// section CP-020 has no source for `unavailable` with a reason, never an empty list.
+#[test]
+fn s421_an_empty_ring_is_a_valid_snapshot_with_honest_absences() {
+    let st: SharedState = Arc::new(Mutex::new(state()));
+    let v = snapshot(&st, &racks_route(chain_of(&scope_a()), b""), Instant::now());
+    assert_eq!(v["schema"], SNAPSHOT_SCHEMA);
+    assert_eq!(v["scope"]["tenant_id"], text(&scope_a().tenant, true));
+    assert_eq!(
+        v["scope"]["namespace_id"],
+        text(&scope_a().namespace, false)
+    );
+    assert_eq!(v["baseline_epoch"], format!("{EPOCH:016x}"));
+    assert_eq!(v["retained"], Value::Null);
+    assert_eq!(v["view"], Value::Null);
+    assert_eq!(v["generated_at"], Value::Null);
+    assert_eq!(v["clock"], json!({"state": "unavailable"}));
+    for section in [
+        "topology",
+        "dictionary",
+        "assignment",
+        "placement",
+        "publishers",
+    ] {
+        assert_eq!(v[section]["state"], "unavailable", "{section}");
+        assert!(v[section]["reason"].is_string(), "{section}");
+    }
+    // the cursor is this scope's own and resumes with nothing missed
+    let c = v["cursor"].as_str().unwrap().to_owned();
+    let mut guard = st.lock().unwrap();
+    let r = resume(&mut guard, &scope_a(), Some(&c), Instant::now());
+    assert_eq!(r["outcome"], "resumed");
+    assert!(entry_seqs(&r).is_empty());
+}
+
+/// S4.21: after closed intervals, the snapshot's view is the newest retained entry, its range the ring's, and its
+/// cursor resumes after it; another scope's activity never shows (SEAM-18 INV-TEL-09).
+#[test]
+fn s421_a_snapshot_shows_the_newest_closed_interval_of_its_own_scope_only() {
+    let mut s = state();
+    let t0 = Instant::now();
+    let after = feed(&mut s, t0, 1..=4, &[scope_a()]);
+    let st: SharedState = Arc::new(Mutex::new(s));
+    let later = after + SECOND * 5;
+    let v = snapshot(&st, &racks_route(chain_of(&scope_a()), b""), later);
+    let to = v["retained"]["to_seq"].as_str().unwrap().to_owned();
+    assert_eq!(v["view"]["seq"].as_str().unwrap(), to);
+    // the independent read: the plain resume from the start, whose last entry is the newest retained interval
+    let all = resume(&mut st.lock().unwrap(), &scope_a(), None, later);
+    assert_eq!(all["more"], false);
+    assert_eq!(
+        &v["view"],
+        all["entries"].as_array().unwrap().last().unwrap()
+    );
+    assert_eq!(
+        v["retained"]["seconds"].as_u64().unwrap(),
+        to.parse::<u64>().unwrap()
+            - v["retained"]["from_seq"]
+                .as_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+            + 1
+    );
+    let c = v["cursor"].as_str().unwrap().to_owned();
+    let r = resume(&mut st.lock().unwrap(), &scope_a(), Some(&c), later);
+    assert!(
+        entry_seqs(&r).is_empty(),
+        "the cursor is past the newest entry: {r}"
+    );
+    // scope B saw nothing: no view, no range
+    let b = snapshot(&st, &racks_route(chain_of(&scope_b()), b""), later);
+    assert_eq!(
+        (b["view"].clone(), b["retained"].clone()),
+        (Value::Null, Value::Null)
+    );
+}
+
+/// S4.21 DENY: the scope comes from the target chain only. A body naming another scope is ignored; a chain that is
+/// not exactly `[tenant, namespace]`, a zero ID or a body that does not decode is `ERR_MALFORMED_MESSAGE`; another
+/// operation or method is planned.
+#[test]
+fn s421_the_scope_is_the_chain_only_and_a_bad_chain_or_request_is_refused() {
+    use nv_stx_mgmt_api::dispatch::{METHOD_ROUTE, ScopeKind, ScopeRef};
+    let mut s = state();
+    let after = feed(&mut s, Instant::now(), 1..=3, &[scope_b()]);
+    let st: SharedState = Arc::new(Mutex::new(s));
+    let smuggled = serde_json::to_vec(&json!({
+        "tenant_id": text(&scope_b().tenant, true),
+        "namespace_id": text(&scope_b().namespace, false),
+    }))
+    .unwrap();
+    let v = snapshot(&st, &racks_route(chain_of(&scope_a()), &smuggled), after);
+    assert_eq!(
+        v["scope"]["namespace_id"],
+        text(&scope_a().namespace, false)
+    );
+    assert_eq!(
+        v["view"],
+        Value::Null,
+        "scope B's data never answers scope A's chain"
+    );
+    // PRESERVE: scope B's own chain sees its data
+    let b = snapshot(&st, &racks_route(chain_of(&scope_b()), b""), after);
+    assert!(b["view"].is_object());
+    let tenant_only = vec![chain_of(&scope_a()).remove(0)];
+    let swapped: Vec<ScopeRef> = chain_of(&scope_a()).into_iter().rev().collect();
+    let zero = vec![
+        ScopeRef {
+            kind: ScopeKind::Tenant as i32,
+            id: scope_a().tenant.to_vec(),
+        },
+        ScopeRef {
+            kind: ScopeKind::Namespace as i32,
+            id: vec![0; 16],
+        },
+    ];
+    let mut three = chain_of(&scope_a());
+    three.push(chain_of(&scope_b()).remove(1));
+    for chain in [Vec::new(), tenant_only, swapped, zero, three] {
+        assert_eq!(
+            mgmt_handle(
+                &st,
+                0,
+                METHOD_ROUTE,
+                &racks_route(chain.clone(), b""),
+                after
+            ),
+            Err(INVALID_STATUS),
+            "{chain:?}"
+        );
+    }
+    assert_eq!(
+        mgmt_handle(&st, 0, METHOD_ROUTE, b"\xff\xff", after),
+        Err(INVALID_STATUS)
+    );
+    let mut other =
+        nv_stx_mgmt_api::dispatch::decode_request(&racks_route(chain_of(&scope_a()), b"")).unwrap();
+    other.operation = "namespaces.security_profile.update".to_owned();
+    let other = prost::Message::encode_to_vec(&other);
+    assert_eq!(
+        mgmt_handle(&st, 0, METHOD_ROUTE, &other, after),
+        Err(NO_METHOD_STATUS)
+    );
+    for (family, method) in [(0, 2), (0, 0x0101), (1, METHOD_ROUTE)] {
+        assert_eq!(
+            mgmt_handle(
+                &st,
+                family,
+                method,
+                &racks_route(chain_of(&scope_a()), b""),
+                after
+            ),
+            Err(NO_METHOD_STATUS)
+        );
+    }
+}

@@ -43,6 +43,10 @@ nv-stx-types        = { workspace = true }
 # WP-D3-21 slice 1: the accept loop logs refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log
 # with tracing::). Already in this crate's graph through nv-stx-runtime
 tracing             = { workspace = true }
+# S4.21: the management session's routed `DISPATCH` (SEAM-17 §3.2.1 `nv-stx.mgmt-handler.v1`, `METHOD_ROUTE`): the
+# `DispatchRequest` decoded and checked, the `DispatchResponse` encoded (CP-023's edge; L2 below L5)
+nv-stx-mgmt-api     = { workspace = true }
+prost               = { workspace = true }
 
 [features]
 # The QUIC/WebTransport publisher stack. Off by default: CI and the empty core never build it (SEAM-18 OD-TEL-06).

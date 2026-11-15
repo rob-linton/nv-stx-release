@@ -30,6 +30,9 @@ use crate::mgmt::cluster_session::{
     ClusterVerifier, Monotonic, OP_SESSION_RESOLVE, SupervisorStorageScc,
 };
 
+// S1.18 issuer (P4): the cluster realm's login, end to end on this module's stand-in storage
+mod login;
+
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
 const T0: u64 = 1_800_000_000_000;
@@ -220,6 +223,7 @@ struct Cp023(Mutex<HostSession>);
 impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
     fn dispatch(
         &self,
+        role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
@@ -228,7 +232,7 @@ impl crate::mgmt::cluster_dispatch::RouteHandler for Cp023 {
             -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
     ) -> Result<DispatchResponse, crate::mgmt::cluster_dispatch::RouteFailure> {
         let mut s = self.0.lock().unwrap();
-        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP023_DIGEST, request, relay)
+        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP023_DIGEST, role, request, relay)
     }
 }
 
@@ -598,6 +602,93 @@ fn a_node_token_or_another_clusters_session_is_refused() {
     assert_reached_route(status, &body);
 }
 
+/// The interim verify route's `POST` (S4.18 B3a) with `authorization`, no Idempotency-Key and no If-Match.
+fn verify_post(authorization: Option<&str>) -> Vec<u8> {
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    let body = r#"{"seq":"1","trust_anchor":"AA=="}"#;
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "POST /v1/namespaces/ns_01h00000000000000000000035/backup-policies/{policy}/verify HTTP/1.1\r\n\
+         host: node\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// S4.18 B3a (the verify route ruled 15 November 2026, condition 6). DENY: on `agent.mgmt` (node authority) the verify
+/// row is misdirected, 421 `MGT_AUTHORITY_MISMATCH`, before any lookup or handler; on `agent.mgmt.cluster` a node
+/// session's token is the 401 `AUZ_TOKEN_INVALID`. ALLOW: the cluster session's token passes the check and reaches the
+/// route without an Idempotency-Key (non-mutating); with no CP-005 session attached that is 503
+/// `EXT_PROVIDER_UNAVAILABLE`, and the answer carries `cache-control: no-store`.
+#[test]
+fn s418_b3a_the_verify_route_is_cluster_only_and_needs_a_cluster_token() {
+    let d = tmp("cluster-verify");
+    let tok = access();
+    let (h, seen) = cluster_host(&d.0, 47, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
+    claim(&h, "admin");
+    let node_token = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask_on(&h, Authority::Node, &verify_post(Some(&node_token)));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (421, "MGT_AUTHORITY_MISMATCH"),
+        "{body}"
+    );
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        0,
+        "421 before any lookup"
+    );
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &verify_post(Some(&node_token)));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (401, "AUZ_TOKEN_INVALID"),
+        "{body}"
+    );
+    let (status, head, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &verify_post(Some(&format!("Bearer {}", tok.text()))),
+    );
+    assert_reached_route(status, &body);
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    // (SEAM-17 owner nv-stx's ruling (a), 16 November 2026, condition 4) an Idempotency-Key is ignored, never recorded:
+    // the same call carrying one reaches the route alike and leaves every file of the node's state byte-identical
+    let files = |root: &std::path::Path| {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if let Ok(bytes) = std::fs::read(&p) {
+                    out.insert(p, bytes);
+                }
+            }
+        }
+        out
+    };
+    let before = files(d.0.as_path());
+    assert!(!before.is_empty());
+    let keyed = String::from_utf8(verify_post(Some(&format!("Bearer {}", tok.text()))))
+        .unwrap()
+        .replacen(
+            "content-type:",
+            &format!("idempotency-key: {KEY}\r\ncontent-type:"),
+            1,
+        );
+    let (status, head, body) = ask_on(&h, Authority::Cluster, keyed.as_bytes());
+    assert_reached_route(status, &body);
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    assert_eq!(
+        files(d.0.as_path()),
+        before,
+        "the node's state is byte-identical"
+    );
+}
+
 /// TT-A1. DENY: a stale session (access expired a minute before storage's reading) and one expiring exactly at the
 /// reading's upper bound are 401 `AUZ_TOKEN_EXPIRED`. ALLOW: the same session one millisecond past the upper bound
 /// passes, judged at the given `upper_ms` (no elapsed time).
@@ -766,7 +857,7 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     let ask = |want: u16, n: usize| {
         for _ in 0..n {
             let (status, _, body) =
-                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                     patch_as(&h, Some(&bearer))
                 });
             assert_eq!(status, want, "{body}");
@@ -785,7 +876,7 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     let passed = |n: usize| {
         for _ in 0..n {
             let (status, _, body) =
-                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                     patch_as(&h, Some(&bearer))
                 });
             assert_reached_route(status, &body);
@@ -916,6 +1007,46 @@ fn a_suspended_principal_and_a_moved_generation_answer_like_an_unknown_token() {
 /// Every event's level, target, message and fields as text (all levels).
 struct Capture(Arc<Mutex<String>>);
 
+impl Capture {
+    /// A capture into `log`, with [`interest_everywhere`] in force.
+    fn on(log: Arc<Mutex<String>>) -> Self {
+        interest_everywhere();
+        Self(log)
+    }
+}
+
+/// Harness: tracing caches each callsite's interest process-wide, computed for the dispatchers live when a thread
+/// first reaches it. A parallel test that reaches a callsite with no subscriber can cache it as never, so a scoped
+/// [`Capture`] later misses its event (seen once on the builder: the success `info!` absent from the log test's capture
+/// in a parallel run, present when the test ran alone; nv-stx-storage `exec::tests::Capture` records the same race).
+/// A process-wide default that keeps every callsite's interest on, and discards what no scoped subscriber takes, closes
+/// it; the scoped capture still sees exactly its own threads' events (the blocking pool inherits it per request).
+fn interest_everywhere() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(Discard);
+    });
+    // a callsite cached before the default existed is recomputed with it
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// The process-wide default of [`interest_everywhere`]: interested in everything, keeps nothing.
+struct Discard;
+
+impl tracing::Subscriber for Discard {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 struct Fields<'a>(&'a mut String);
 impl tracing::field::Visit for Fields<'_> {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -994,7 +1125,7 @@ fn the_token_and_its_hash_never_reach_a_log() {
         let d = tmp("cluster-logs");
         let (h, _) = cluster_host(&d.0, 51, 0, LAUNCH, answer);
         let (status, _, body) =
-            tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+            tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                 patch_as(&h, Some(&bearer))
             });
         if want == 0 {
@@ -1241,3 +1372,7 @@ fn kms2e_ii_a2_the_scc_queue_is_bounded() {
         "a Busy one sent nothing"
     );
 }
+
+// S4.21: the racks snapshot route through the real listeners
+#[path = "racks.rs"]
+mod racks;

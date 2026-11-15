@@ -105,6 +105,9 @@ pub(crate) struct NodeTopologySource {
     pub(crate) tags: nv_stx_config::bootstrap::Topology,
 }
 
+/// A refused login's fold key: the listener it arrived on and the throttle's source key.
+pub(crate) type LoginFoldKey = (super::session_audit::LoginListener, Vec<u8>);
+
 /// What the claim route needs: the node realm's claim and accounts over the host journal, and the in-memory sessions.
 pub(crate) struct ClaimHost {
     bootstrap: Bootstrap<JournalBootstrapStore>,
@@ -115,9 +118,11 @@ pub(crate) struct ClaimHost {
     policy: PasswordPolicy,
     /// The node realm's local login (S1.5 PR-3): the authenticator over the same store, and its attempt throttle.
     pub(crate) node_login: super::session::NodeLogin,
-    /// The product realm's login, reached only through CP-023 (S1.17 task 4). It is `None` until that dispatch exists,
-    /// so a `Cluster` login fails closed (SEAM-14 INV-AUZ-04). Tests inject a double.
-    pub(crate) product_login: Option<Arc<dyn super::session::LocalLogin>>,
+    /// The product realm's login on `agent.mgmt.cluster` (S1.17 task 4; S1.18 issuer: `cluster_login::ProductLogin`,
+    /// over storage's SCC). Unset until the start-time realm confirm (`super::realm_confirm`, S1.18 wiring) has the
+    /// realm storage confirmed from its own bootstrap statement, so a `Cluster` login fails closed until then (SEAM-14
+    /// INV-AUZ-04). Tests attach one.
+    pub(crate) product_login: super::session::ProductLoginSlot,
     /// The packages store behind the upload routes (S1.7 PR-1); `None` when it could not be opened at start.
     pub(crate) packages: Option<Arc<super::package::PackageHost>>,
     /// The footprint report's host behind `GET /v1/system/footprint` (EX-D0-11); `None` until attached.
@@ -182,6 +187,9 @@ pub(crate) struct ClaimHost {
     /// The ProductDispatch routes of a verified cluster session (KMS 2e (ii-a2)): CP-023's session and storage's SCC;
     /// `None` until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE`.
     pub(crate) cluster_dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
+    /// The racks routes of a verified cluster session (S4.21): CP-020's management session and storage's SCC; `None`
+    /// until attached, and those routes answer 503 `EXT_PROVIDER_UNAVAILABLE` after their authorization.
+    pub(crate) racks_dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
     /// The device attestation loop (WP-D3-17 L1), behind readiness's `device_attestation_*` reasons; `None` when
     /// `node.toml` has no `[identity]`.
     pub(crate) attester: Option<Arc<crate::attest::Attester>>,
@@ -206,11 +214,12 @@ pub(crate) struct ClaimHost {
     recovery_refusals: Mutex<super::claim_audit::RefusalFold>,
     /// The recovery policy behind `POST|GET /local/v1/recovery/policy` (WP-D1-18 slice 1a), over the same journal.
     pub(crate) recovery: Arc<crate::recovery::policy::RecoveryHost>,
-    /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
-    login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
-    login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// The refused logins' folds, one per kind, keyed by the listener (S1.18: the authority is part of the key) and the
+    /// throttle's source key (SEAM-18 §3.7).
+    login_failed: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
+    login_throttled: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
     /// A `complete` refused because the authentication provider was unavailable (WP-D3-07 slice 4b).
-    login_unavailable: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    login_unavailable: Mutex<super::claim_audit::RefusalFold<LoginFoldKey>>,
     /// The development-route attempts' fold on this socket, keyed by (uid, action) (WP-D1-04 task 6).
     dev_refusals: Mutex<super::claim_audit::RefusalFold<(u32, u32)>>,
     /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
@@ -314,7 +323,7 @@ impl ClaimHost {
                 realm,
                 policy: PasswordPolicy::DEFAULT,
                 node_login,
-                product_login: None,
+                product_login: super::session::ProductLoginSlot::default(),
                 packages: None,
                 footprint: None,
                 metrics: None,
@@ -336,6 +345,7 @@ impl ClaimHost {
                 kms_relay: None,
                 cluster_verifier: None,
                 cluster_dispatch: None,
+                racks_dispatch: None,
                 attester: None,
                 service_decisions: None,
                 authn: None,
@@ -574,12 +584,42 @@ impl ClaimHost {
         self
     }
 
+    /// The product realm's login of `agent.mgmt.cluster` (S1.18 issuer: [`super::cluster_login::ProductLogin`]),
+    /// attached at once (tests; production fills the slot late, [`Self::with_product_login_slot`]).
+    #[cfg(test)]
+    pub(crate) fn with_product_login(
+        mut self,
+        login: Option<Arc<dyn super::session::LocalLogin>>,
+    ) -> Self {
+        self.product_login = super::session::ProductLoginSlot::attached(login);
+        self
+    }
+
+    /// The product realm's login slot, filled late by the start-time realm confirm (S1.18 wiring,
+    /// [`super::realm_confirm::start`]).
+    pub(crate) fn with_product_login_slot(
+        mut self,
+        slot: super::session::ProductLoginSlot,
+    ) -> Self {
+        self.product_login = slot;
+        self
+    }
+
     /// The dispatch of `agent.mgmt.cluster`'s ProductDispatch routes (KMS 2e (ii-a2)).
     pub(crate) fn with_cluster_dispatch(
         mut self,
         dispatch: Option<Arc<super::cluster_dispatch::ClusterDispatch>>,
     ) -> Self {
         self.cluster_dispatch = dispatch;
+        self
+    }
+
+    /// The dispatch of `agent.mgmt.cluster`'s racks routes (S4.21).
+    pub(crate) fn with_racks_dispatch(
+        mut self,
+        dispatch: Option<Arc<super::racks_dispatch::RacksDispatch>>,
+    ) -> Self {
+        self.racks_dispatch = dispatch;
         self
     }
 
@@ -735,8 +775,8 @@ impl ClaimHost {
                 .lock()
                 .map(|mut f| f.drain())
                 .unwrap_or_default();
-            for (source, suppressed) in held {
-                match self.write_login_refused(r, &source, suppressed) {
+            for ((listener, source), suppressed) in held {
+                match self.write_login_refused(r, listener, &source, suppressed) {
                     Ok(()) => written = written.saturating_add(1),
                     Err(e) => tracing::warn!(
                         f.refusal = ?r,
@@ -754,7 +794,7 @@ impl ClaimHost {
     fn login_fold(
         &self,
         r: super::session_audit::LoginRefusal,
-    ) -> &Mutex<super::claim_audit::RefusalFold<Vec<u8>>> {
+    ) -> &Mutex<super::claim_audit::RefusalFold<LoginFoldKey>> {
         match r {
             super::session_audit::LoginRefusal::Failed => &self.login_failed,
             super::session_audit::LoginRefusal::Throttled => &self.login_throttled,
@@ -762,38 +802,47 @@ impl ClaimHost {
         }
     }
 
-    /// Writes one refused-login record `r` of `source` carrying `suppressed`, through the audit-only door.
+    /// Writes one refused-login record `r` of `source` on `listener` carrying `suppressed`, through the audit-only door.
     fn write_login_refused(
         &self,
         r: super::session_audit::LoginRefusal,
+        listener: super::session_audit::LoginListener,
         source: &[u8],
         suppressed: u32,
     ) -> Result<(), StoreError> {
         let at = self.store.now_unix_ns().ok_or(StoreError::Unavailable)?;
-        let (_, _, bytes) =
-            super::session_audit::refused_record(*self.node.as_bytes(), at, r, source, suppressed)
-                .map_err(|_| StoreError::Unavailable)?;
+        let (_, _, bytes) = super::session_audit::refused_record(
+            *self.node.as_bytes(),
+            at,
+            r,
+            listener,
+            source,
+            suppressed,
+        )
+        .map_err(|_| StoreError::Unavailable)?;
         self.store.append_audit_bytes(&bytes)
     }
 
-    /// Folds a refused login from `source` and writes its J1 record when it opens the source's window (SEAM-18 §3.7):
-    /// at most one record per source and kind per window, and `FOLD_KEYS + 1` per kind, so a guesser buys at most one
-    /// `fdatasync` per source per window. Called after the answer was written, so a refused login's answer and timing
-    /// never wait on the journal. Blocking: at most one `fdatasync`.
-    pub(crate) fn login_refused(&self, r: super::session_audit::LoginRefusal, source: &[u8]) {
+    /// Folds a refused login from `source` on `listener` and writes its J1 record when it opens the (listener,
+    /// source) window (SEAM-18 §3.7): at most one record per listener, source and kind per window, and `FOLD_KEYS + 1`
+    /// per kind, so a guesser buys at most one `fdatasync` per source per window. Called after the answer was written,
+    /// so a refused login's answer and timing never wait on the journal. Blocking: at most one `fdatasync`.
+    pub(crate) fn login_refused(
+        &self,
+        r: super::session_audit::LoginRefusal,
+        listener: super::session_audit::LoginListener,
+        source: &[u8],
+    ) {
         let now = self.now_ms();
         let fold = self.login_fold(r);
-        let Some(suppressed) = fold
-            .lock()
-            .ok()
-            .and_then(|mut f| f.note(source.to_vec(), now))
-        else {
+        let key: LoginFoldKey = (listener, source.to_vec());
+        let Some(suppressed) = fold.lock().ok().and_then(|mut f| f.note(key.clone(), now)) else {
             return;
         };
-        if let Err(e) = self.write_login_refused(r, source, suppressed) {
+        if let Err(e) = self.write_login_refused(r, listener, source, suppressed) {
             // its count is carried into the source's next record, never dropped uncounted
             if let Ok(mut f) = fold.lock() {
-                f.unwritten(&source.to_vec(), suppressed);
+                f.unwritten(&key, suppressed);
             }
             tracing::warn!(
                 f.refusal = ?r,
@@ -993,7 +1042,7 @@ impl ClaimHost {
         let l = NodeLifetimes::DEFAULT;
         Ok(LoginResponse {
             access_token: Secret::new(issued.access.text()),
-            refresh_token: Secret::new(refresh.text()),
+            refresh_token: Some(Secret::new(refresh.text())),
             session: self.session_view(
                 sid,
                 principal,
@@ -1295,6 +1344,16 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await
     {
+        // S5.5 slice 2: the console renew awaits the console's create; its journal batches are short and synchronous
+        // (the register route's pattern), so it runs here rather than on a blocking thread
+        Ok(Ok(Input::RenewCredential { id, body })) => match host.console.as_ref() {
+            // SEAM-17 INV-MGT-34: no console store on this host is an error, never a silent success
+            None => Err(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+            Some(c) => c
+                .reauthorize(&id, &body, peer, rq)
+                .await
+                .map(Done::Accepted),
+        },
         Ok(Ok(input)) => {
             // every handler reads or writes the journal under its lock: off the async workers
             let host = Arc::clone(host);
@@ -1316,6 +1375,8 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
                     .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
                     .and_then(|c| c.unregister(&id, peer, &rq))
                     .map(|_| Done::NoContent),
+                // served above, never here
+                Input::RenewCredential { .. } => Err(Refusal::problem(err::ERR_INTERNAL)),
             })
             .await
             {
@@ -1372,6 +1433,8 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
             )
         }
         Ok(Done::NoContent) => Some(response(204, reason(204), "application/json", &[])),
+        // the console renew's 202 (the user code and fingerprint the operator approves with; never the device code)
+        Ok(Done::Accepted(body)) => Some(response(202, "Accepted", "application/json", &body)),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -1430,10 +1493,15 @@ enum Input {
     /// `DELETE /v1/system/console-bindings/{binding_id}`: the binding ID as the path names it (checked by the
     /// handler, so a malformed one is the concealed 404 an unknown one gets).
     Unregister(String),
+    /// `POST /v1/system/console-bindings/{binding_id}/credentials/renew` (S5.5 slice 2): the binding ID as the path
+    /// names it (checked by the handler) and the body, unparsed.
+    RenewCredential { id: String, body: Vec<u8> },
 }
 
 /// A handler's answer.
 enum Done {
+    /// The console renew's `202` body.
+    Accepted(Vec<u8>),
     Claimed(Box<ClaimResponse>),
     Renewed(ClaimInfoResponse),
     /// The development-mode view's body (200).
@@ -1534,6 +1602,50 @@ async fn read_request<S: AsyncRead + Unpin>(
             }
             _ => Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
         };
+    }
+    // S5.5 slice 2: the console renew (SEAM-17 §3.17.2 "Renew credential"; registry row
+    // system.console_bindings.credentials_renew, LocalOnly): node-root on this socket only, a small JSON body, no key
+    if method == "POST"
+        && let Some(id) = path
+            .strip_prefix(super::console::CONSOLE_BINDINGS_ITEM_PREFIX)
+            .and_then(|r| r.strip_suffix(super::console::reauth::RENEW_SUFFIX))
+    {
+        // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route
+        if uid != 0 {
+            return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
+        }
+        if headers.has("transfer-encoding") || headers.has("expect") {
+            return Err(malformed());
+        }
+        let declared = match headers.all("content-length").as_slice() {
+            [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+                .parse::<usize>()
+                .map_err(|_| Refusal::status(err::ERR_LIMIT_EXCEEDED, 413))?,
+            _ => return Err(malformed()),
+        };
+        if declared > super::console::reauth::MAX_RENEW_BODY {
+            return Err(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+        }
+        let mut body: Vec<u8> = buf
+            .get(head_end.saturating_add(4)..)
+            .unwrap_or_default()
+            .to_vec();
+        let mut chunk = [0u8; 1024];
+        while body.len() < declared {
+            let n = s.read(&mut chunk).await.map_err(|_| Refusal::Close)?;
+            if n == 0 {
+                return Err(Refusal::Close);
+            }
+            body.extend_from_slice(chunk.get(..n).ok_or(Refusal::Close)?);
+        }
+        // a byte already received after the declared body (a pipelined request)
+        if body.len() != declared {
+            return Err(malformed());
+        }
+        return Ok(Input::RenewCredential {
+            id: id.to_owned(),
+            body,
+        });
     }
     // WP-D1-01 S2.1: the console unregister (SEAM-17 §3.17.2; registry row system.console_bindings.delete, LocalOnly):
     // node-root on this socket only; the network listener conceals it and the console channel refuses it

@@ -62,6 +62,9 @@ mod identity_floors;
 // and the mode the package verification policy reads.
 mod devmode;
 
+// S2.12 (SEAM-19 §3.22): the persistent supervision state file recovery tooling verifies the card against.
+mod supervision_state;
+
 // WP-D3-17 B3 (operator ruling q74 (c)): a supervised unit's development leaf, issued on the card from the held
 // development root over agent.svcadmit.local.
 mod service_admission;
@@ -128,4 +131,122 @@ mod build_info {
 
 fn main() -> ExitCode {
     ExitCode::from(lifecycle::serve::run(std::env::args_os().skip(1)))
+}
+
+/// S2.13 PR-3 (the storage/SEAM-05 owner's acceptance of 13 November 2026): the agent's `dev-failpoints` is the only
+/// other edge into nv-stx-mgmt-api's feature of that name, and it never reaches a release set. Runs in every build; the
+/// dist half (every feature set `build_matrix` gives the agent and helper artifacts, and the resolved graphs) is
+/// xtask's `s213_dist_refuses_mgmt_api_dev_failpoints_in_the_resolved_graph`.
+#[cfg(test)]
+mod dev_failpoints_feature_is_dev_only {
+    const MANIFEST: &str = include_str!("../Cargo.toml");
+    const FP: &str = "dev-failpoints";
+
+    /// `(name, value)` of every entry of `[features]`, values joined across continuation lines.
+    fn features() -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut inside = false;
+        for line in MANIFEST.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && !t.starts_with("[\"") {
+                inside = t == "[features]";
+                continue;
+            }
+            if !inside || t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            match t.split_once('=') {
+                Some((k, v)) if !k.trim().starts_with('"') => {
+                    out.push((k.trim().to_string(), v.trim().to_string()));
+                }
+                _ => {
+                    if let Some(last) = out.last_mut() {
+                        last.1.push_str(t);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The feature names one `[features]` value lists.
+    fn members(value: &str) -> Vec<String> {
+        value
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every feature `root` enables in this manifest, transitively (itself included).
+    fn closure(f: &[(String, String)], root: &str) -> std::collections::BTreeSet<String> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_owned()];
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x.clone()) {
+                continue;
+            }
+            if let Some((_, v)) = f.iter().find(|(k, _)| *k == x) {
+                stack.extend(members(v));
+            }
+        }
+        seen
+    }
+
+    /// DENY: the feature names exactly nv-stx-mgmt-api's of the same name; no other feature lists any
+    /// `*/dev-failpoints` or reaches it (`default` and `generic` included); the `nv-stx-mgmt-api` dependency entry
+    /// enables nothing of the kind. PRESERVE: the parser sees the declared features and the dependency entry.
+    #[test]
+    fn dev_failpoints_is_never_in_a_release_set() {
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == FP)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert_eq!(
+            members(&own.1),
+            ["nv-stx-mgmt-api/dev-failpoints"],
+            "{}",
+            own.1
+        );
+        assert!(
+            f.iter().any(|(k, _)| k == "generic"),
+            "harness: generic: {f:?}"
+        );
+        for (k, v) in &f {
+            if k != FP {
+                assert!(
+                    !members(v)
+                        .iter()
+                        .any(|m| m == FP || m.ends_with("/dev-failpoints")),
+                    "{k} = {v}"
+                );
+                assert!(!closure(&f, k).contains(FP), "{k} reaches {FP}");
+            }
+        }
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
+        }
+        let mut dep_lines = 0;
+        let mut in_dep_table = false;
+        for line in MANIFEST.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_dep_table = line.ends_with("dependencies.nv-stx-mgmt-api]");
+                dep_lines += usize::from(in_dep_table);
+                continue;
+            }
+            let inline =
+                line.starts_with("nv-stx-mgmt-api ") || line.starts_with("nv-stx-mgmt-api=");
+            dep_lines += usize::from(inline);
+            if inline || in_dep_table {
+                assert!(!line.contains("dev-failpoints"), "{line}");
+            }
+        }
+        assert!(
+            dep_lines >= 1,
+            "harness: no nv-stx-mgmt-api dependency entry seen"
+        );
+    }
 }

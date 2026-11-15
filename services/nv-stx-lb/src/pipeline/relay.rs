@@ -1153,7 +1153,26 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-14 INV-AUZ-68: the token binds the generation just resolved for the named version (K1: `Id(t)` only
             // `t`'s own); storage removes that version only while it still exists, as named, under this key
             let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+            // S4.6 (SEAM-06 §3.14.2): `DELETE | RETENTION_BYPASS` only with the accepted second decision, which the
+            // kernel issuer checks again; storage lifts a GOVERNANCE retention only for that bit
+            let ops = if r.decided.bypass_governance.is_some() {
+                nv_stx_auth::capability::CapOps::DELETE
+                    .with(nv_stx_auth::capability::CapOps::RETENTION_BYPASS)
+            } else {
+                nv_stx_auth::capability::CapOps::DELETE
+            };
+            let token = issue_object_ops(
+                &ctx,
+                r.decided,
+                r.authority,
+                peer,
+                capability_id,
+                (None, Some(plan.generation)),
+                range,
+                CapKind::ObjectDelete,
+                ops,
+                None,
+            )?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::DeleteTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
