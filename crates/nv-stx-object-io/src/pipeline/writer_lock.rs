@@ -512,7 +512,7 @@ async fn windows_clear<T: GuardedTxn + Send>(
     let Some(fresh) = w.fresh else {
         return Ok(());
     };
-    // SEAM-06 INV-LK-04 (S6.23 M3): the bucket record locked first, so every later listing of the bucket commits after
+    // SEAM-06 INV-LK-04: the bucket record locked first (S6.23 M3), so every later listing of the bucket commits after
     // this change; then every row, a joiner's included, at a snapshot taken after that lock
     txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
         .await?;
