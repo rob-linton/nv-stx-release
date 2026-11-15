@@ -889,7 +889,8 @@ fn sign_parts(
 
 /// CT-DEP-13 at unit level (SEAM-19 §10; S5.3, WP-D4-03's DEV-4 part): the production policy matrix over one
 /// release produced by `package-provider` and signed as `nvx-sign.py` signs it. ALLOW: the valid signed artifact is
-/// admitted. DENY, each with exactly its one `DEP_*` code: unsigned, wrong signer, wrong kind for the signer, revoked
+/// admitted. DENY, each with exactly its one `DEP_*` code: unsigned, wrong signer (an unlisted key, and a forgery under
+/// the listed key id), wrong kind for the signer, revoked
 /// digest, revoked key, stale freshness, missing provenance, mismatched provenance, `development_only = true` and a
 /// `security_version` below the floor. The oracle is the real verifier (`production_verify`); each mutant changes one
 /// input, the policy or the artifact.
@@ -938,7 +939,21 @@ fn ct_dep_13_the_production_policy_matrix() {
             now(),
         ),
         (
-            "wrong signer",
+            "wrong signer: a key the policy does not list",
+            DepCode::SignerNotTrusted,
+            sign_parts(
+                &req,
+                &unsigned,
+                "fixture-unlisted-publisher",
+                &throwaway,
+                Some(&prov),
+                &k,
+            ),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong signer: a forgery under the listed key id",
             DepCode::SignerNotTrusted,
             sign_parts(&req, &unsigned, PUB_KEY_ID, &throwaway, Some(&prov), &k),
             policy.clone(),
