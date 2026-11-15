@@ -1187,3 +1187,63 @@ fn kms2e_ii_a2_the_owner_checks_refusal_is_a_concealed_403_without_audit_ref() {
     assert_eq!(ok.status, 200);
     assert!(!ok.audit_ref.is_empty());
 }
+
+/// S4.7 slice 5, nv-stx5's condition (3): a kernel grant carries the operation it was minted for, and each metadata
+/// scope takes only its own. DENY: a security-profile grant never builds a role-binding scope, and a role-binding grant
+/// never builds a profile scope (`MD_SCOPE_VIOLATION`). ALLOW: each grant builds its own operation's scope.
+#[test]
+fn s47_5_a_grant_builds_only_its_own_operations_scope() {
+    use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+    use nv_stx_types::context::NamespaceAdminOp;
+    let now = 1_800_000_000_000i128;
+    let local = grant_local();
+    let mint = |op| {
+        grant_for_op(
+            op,
+            grant_scope(),
+            1_800_000_002_000,
+            clock(now, 0),
+            |s| Ok(admitted_live(s)),
+            &local,
+        )
+        .unwrap()
+    };
+    let commit = nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap();
+    let actor = nv_stx_types::id::PrincipalId::from_bytes(PRINCIPAL).unwrap();
+    // DENY both ways
+    let profile = mint(NamespaceAdminOp::SecurityProfileUpdate);
+    assert_eq!(profile.op(), NamespaceAdminOp::SecurityProfileUpdate);
+    assert_eq!(
+        MetadataScope::for_role_binding_admin(profile, commit, actor, None)
+            .unwrap_err()
+            .code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(
+        MetadataScope::for_namespace_profile(
+            mint(NamespaceAdminOp::RoleBindingWrite),
+            commit,
+            actor
+        )
+        .unwrap_err()
+        .code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION
+    );
+    // ALLOW each its own
+    let p = MetadataScope::for_namespace_profile(
+        mint(NamespaceAdminOp::SecurityProfileUpdate),
+        commit,
+        actor,
+    )
+    .unwrap();
+    assert_eq!(p.purpose(), ScopePurpose::NamespaceProfileAdmin);
+    let r = MetadataScope::for_role_binding_admin(
+        mint(NamespaceAdminOp::RoleBindingWrite),
+        commit,
+        actor,
+        Some(actor),
+    )
+    .unwrap();
+    assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
+    assert_eq!(r.binding_subject(), Some(&actor));
+}

@@ -52,11 +52,36 @@
 //! With actors declared, an object's bytes are a function of `seed`, actor and key ([`object_index_for`]): the same key
 //! put by two actors has different bytes, and `same-as-put` names the latest earlier put of that key by the same actor.
 //!
+//! Management steps, optional and additive (S2.9 part A): a step with `op = "mgmt"` sends one HTTPS request to a `/v1`
+//! route of the management endpoint bound to its actor at run time, beside the S3 steps:
+//!
+//! ```toml
+//! [[step]]
+//! id              = "install"
+//! op              = "mgmt"
+//! method          = "POST"                 # GET | POST | PUT | PATCH | DELETE
+//! path            = "/v1/tenants/{tenant}/plugin-installations"   # `/v1/...`; `{name}` is a placeholder
+//! body            = { plugin = "{plugin}" }  # optional; a table, sent as JSON; its string values may hold placeholders
+//! idempotency_key = "install-{plugin}"     # optional; sent as `Idempotency-Key`
+//! if_match        = '"{version}"'          # optional; sent as `If-Match`
+//! expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
+//! save            = { installation = "/id" }   # the answer's value at that JSON Pointer becomes `{installation}`
+//! ```
+//!
+//! A `mgmt` step names `method`, `path` and `expect.status` (there is no default status), and never `key`, `size`,
+//! `via` or `body = "same-as-put"`; the mgmt fields are refused on an S3 step. A placeholder is `{name}`, `name` 1-64
+//! of `[a-z0-9_]`; a `{` always opens one. Its value comes from `--var name=value` or an earlier step's `save`; a value
+//! filled into `path` is percent-encoded outside the URI unreserved characters. `expect` adds, for `mgmt` only, `code`
+//! (the problem document's `code`), `pointer` (a JSON Pointer the problem's `field_errors[].pointer` must name) and
+//! `json` (JSON Pointer -> the expected value, a string compared with a string there, or with the JSON text of a number
+//! or boolean). A negative `mgmt` step's `guard` is the problem's `code`, and it names no `expect.code` and no `save`.
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod run;
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// The `schema` of a v1 scenario.
 pub const SCENARIO_V1: &str = "nv-stx.scenario.v1";
@@ -114,7 +139,7 @@ pub enum Probe {
     S3EndpointReachable,
 }
 
-/// A step's S3 operation.
+/// A step's operation: an S3 operation, or `mgmt`, one management-API request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -123,14 +148,17 @@ pub enum Op {
     Head,
     List,
     Delete,
+    Mgmt,
 }
 
 impl Op {
-    /// The status a step expects when its `expect` names none: the operation's S3 success status.
+    /// The status a step expects when its `expect` names none: the operation's S3 success status. `mgmt` has none
+    /// (0): a `mgmt` step must name its `expect.status`.
     pub fn default_status(self) -> u16 {
         match self {
             Op::Delete => 204,
             Op::Put | Op::Get | Op::Head | Op::List => 200,
+            Op::Mgmt => 0,
         }
     }
 
@@ -142,6 +170,31 @@ impl Op {
             Op::Head => "head",
             Op::List => "list",
             Op::Delete => "delete",
+            Op::Mgmt => "mgmt",
+        }
+    }
+}
+
+/// A `mgmt` step's HTTP method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Method {
+    /// The method token, as sent.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+            Method::Put => "PUT",
+            Method::Patch => "PATCH",
+            Method::Delete => "DELETE",
         }
     }
 }
@@ -151,8 +204,9 @@ impl Op {
 #[serde(deny_unknown_fields)]
 pub struct Step {
     pub op: Op,
-    /// The object key; for `list`, the prefix.
-    pub key: String,
+    /// The object key; for `list`, the prefix. Required on an S3 step, refused on `mgmt`.
+    #[serde(default)]
+    pub key: Option<String>,
     /// The object size in bytes; `put` only, and required there.
     pub size: Option<u64>,
     pub expect: Option<Expect>,
@@ -168,6 +222,24 @@ pub struct Step {
     /// Makes the step a negative assertion: the request must be refused by `guard`.
     #[serde(default)]
     pub negative: Option<Negative>,
+    /// `mgmt` only, and required there: the HTTP method.
+    #[serde(default)]
+    pub method: Option<Method>,
+    /// `mgmt` only, and required there: the route, `/v1/...`, with placeholders.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// `mgmt` only: the request's JSON body, a table whose string values may hold placeholders.
+    #[serde(default)]
+    pub body: Option<serde_json::Value>,
+    /// `mgmt` only: the `Idempotency-Key` header, with placeholders.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// `mgmt` only: the `If-Match` header, with placeholders.
+    #[serde(default)]
+    pub if_match: Option<String>,
+    /// `mgmt` only: placeholder name -> the JSON Pointer of the answer's value it takes, for later steps.
+    #[serde(default)]
+    pub save: BTreeMap<String, String>,
 }
 
 /// A negative step's assertion (`nv_stx_testkit::evidence` negative `AssertionRecord`, SEAM-01 INV-WS-25).
@@ -177,7 +249,8 @@ pub struct Negative {
     /// The `id` of an earlier positive step on the same fixture.
     pub paired_positive: String,
     pub pairing: NegativePairing,
-    /// The S3 error `<Code>` (or `x-nv-stx-error-code`) that must refuse the request.
+    /// The S3 error `<Code>` (or `x-nv-stx-error-code`) that must refuse the request; on a `mgmt` step, the problem
+    /// document's `code`.
     pub guard: String,
     pub falsified_by: NegativeFalsification,
 }
@@ -198,13 +271,22 @@ pub enum NegativeFalsification {
 }
 
 /// A step's expected result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
-    /// The HTTP status; absent means [`Op::default_status`].
+    /// The HTTP status; absent means [`Op::default_status`] (a `mgmt` step must name it).
     pub status: Option<u16>,
     /// The body; `get` only.
     pub body: Option<BodyExpect>,
+    /// `mgmt` only: the problem document's `code`.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// `mgmt` only: a JSON Pointer the problem document's `field_errors[].pointer` must name.
+    #[serde(default)]
+    pub pointer: Option<String>,
+    /// `mgmt` only: JSON Pointer -> the value the answer holds there (with placeholders).
+    #[serde(default)]
+    pub json: BTreeMap<String, String>,
 }
 
 /// What a GET's body must be.
@@ -219,13 +301,14 @@ impl Step {
     /// The status this step expects.
     pub fn expected_status(&self) -> u16 {
         self.expect
+            .as_ref()
             .and_then(|e| e.status)
             .unwrap_or_else(|| self.op.default_status())
     }
 
     /// The body this step expects, if any.
     pub fn expected_body(&self) -> Option<BodyExpect> {
-        self.expect.and_then(|e| e.body)
+        self.expect.as_ref().and_then(|e| e.body)
     }
 
     /// The actor whose endpoint carries this step's request: `via`, else the step's own actor.
@@ -275,6 +358,78 @@ pub fn valid_key(k: &str) -> bool {
         && k.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~/".contains(&b))
         && !k.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// A placeholder's name: 1-64 of `[a-z0-9_]`.
+pub fn valid_var_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// A JSON Pointer a step may name: a leading `/` (the whole document is never named), at most 1024 bytes.
+fn valid_pointer(p: &str) -> bool {
+    p.starts_with('/') && p.len() <= 1024
+}
+
+/// An error code a step may expect: 1-64 of `[A-Za-z0-9_]`, not [`nv_stx_testkit::evidence::OBSERVED_ACCEPTED`].
+fn valid_code(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= 64
+        && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && c != nv_stx_testkit::evidence::OBSERVED_ACCEPTED
+}
+
+/// `template` with each `{name}` replaced by `value(name)`.
+///
+/// # Errors
+/// A `}` that closes nothing, an unclosed `{`, a name that is not [`valid_var_name`], or a name `value` has no value
+/// for. The message names the placeholder, never a value.
+pub fn fill(template: &str, value: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        if rest.as_bytes()[at] == b'}' {
+            return Err("a `}` closes no placeholder".to_owned());
+        }
+        let after = &rest[at + 1..];
+        let close = after.find('}').ok_or("a `{` opens no closed placeholder")?;
+        let name = &after[..close];
+        if !valid_var_name(name) {
+            return Err(format!("placeholder `{{{name}}}` is not 1-64 of [a-z0-9_]"));
+        }
+        out.push_str(&value(name).ok_or_else(|| format!("placeholder `{{{name}}}` has no value"))?);
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// `v` with [`fill`] applied to every string value inside it (object keys are kept as written).
+///
+/// # Errors
+/// The first [`fill`] error.
+pub fn fill_json(
+    v: &serde_json::Value,
+    value: &impl Fn(&str) -> Option<String>,
+) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    Ok(match v {
+        Value::String(s) => Value::String(fill(s, value)?),
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|x| fill_json(x, value))
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .map(|(k, x)| Ok((k.clone(), fill_json(x, value)?)))
+                .collect::<Result<_, String>>()?,
+        ),
+        other => other.clone(),
+    })
 }
 
 impl Scenario {
@@ -420,7 +575,7 @@ impl Scenario {
                 }
             }
             if let Some(neg) = &s.negative {
-                match s.expect.and_then(|x| x.status) {
+                match s.expect.as_ref().and_then(|x| x.status) {
                     Some(st) if !(200..300).contains(&st) => {}
                     _ => e.push(format!(
                         "step {n}: a negative step needs an explicit expect.status that is not 2xx"
@@ -429,14 +584,7 @@ impl Scenario {
                 if s.expected_body().is_some() {
                     e.push(format!("step {n}: a negative step expects no body"));
                 }
-                if neg.guard.is_empty()
-                    || neg.guard.len() > 64
-                    || !neg
-                        .guard
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    || neg.guard == nv_stx_testkit::evidence::OBSERVED_ACCEPTED
-                {
+                if !valid_code(&neg.guard) {
                     e.push(format!(
                         "step {n}: guard `{}` is not an error code (1-64 of [A-Za-z0-9_], not {})",
                         neg.guard,
@@ -458,12 +606,39 @@ impl Scenario {
                     Some(_) => {}
                 }
             }
-            if !valid_key(&s.key) {
-                e.push(format!(
-                    "step {n}: key `{}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9-._~/] without a leading `/` or a \
-                     `.`/`..` segment",
-                    s.key
-                ));
+            if s.op == Op::Mgmt {
+                mgmt_errors(n, s, &mut e);
+            } else {
+                let expect = s.expect.as_ref();
+                for (field, set) in [
+                    ("method", s.method.is_some()),
+                    ("path", s.path.is_some()),
+                    ("body", s.body.is_some()),
+                    ("idempotency_key", s.idempotency_key.is_some()),
+                    ("if_match", s.if_match.is_some()),
+                    ("save", !s.save.is_empty()),
+                    ("expect.code", expect.is_some_and(|x| x.code.is_some())),
+                    (
+                        "expect.pointer",
+                        expect.is_some_and(|x| x.pointer.is_some()),
+                    ),
+                    ("expect.json", expect.is_some_and(|x| !x.json.is_empty())),
+                ] {
+                    if set {
+                        e.push(format!(
+                            "step {n}: `{field}` is for mgmt steps only, not {}",
+                            s.op.as_str()
+                        ));
+                    }
+                }
+                match &s.key {
+                    None => e.push(format!("step {n}: a {} needs `key`", s.op.as_str())),
+                    Some(k) if !valid_key(k) => e.push(format!(
+                        "step {n}: key `{k}` is not 1-{MAX_KEY_BYTES} bytes of [A-Za-z0-9-._~/] without a leading `/` \
+                         or a `.`/`..` segment"
+                    )),
+                    Some(_) => {}
+                }
             }
             match (s.op, s.size) {
                 (Op::Put, None) => e.push(format!("step {n}: a put needs `size`")),
@@ -476,7 +651,7 @@ impl Scenario {
                     op.as_str()
                 )),
             }
-            if let Some(st) = s.expect.and_then(|x| x.status)
+            if let Some(st) = s.expect.as_ref().and_then(|x| x.status)
                 && !(100..=599).contains(&st)
             {
                 e.push(format!(
@@ -484,12 +659,12 @@ impl Scenario {
                 ));
             }
             if s.expected_body() == Some(BodyExpect::SameAsPut) {
+                let key = s.key.as_deref().unwrap_or_default();
                 if s.op != Op::Get {
                     e.push(format!("step {n}: body = \"same-as-put\" is for get only"));
-                } else if self.put_size_before(i, &s.key).is_none() {
+                } else if self.put_size_before(i, key).is_none() {
                     e.push(format!(
-                        "step {n}: body = \"same-as-put\" but no earlier put of `{}`",
-                        s.key
+                        "step {n}: body = \"same-as-put\" but no earlier put of `{key}`"
                     ));
                 }
             }
@@ -504,7 +679,108 @@ impl Scenario {
         self.steps[..i.min(self.steps.len())]
             .iter()
             .rev()
-            .find(|s| s.op == Op::Put && s.key == key && s.actor.as_deref() == actor)
+            .find(|s| {
+                s.op == Op::Put && s.key.as_deref() == Some(key) && s.actor.as_deref() == actor
+            })
             .and_then(|s| s.size)
+    }
+}
+
+/// The rules of a `mgmt` step (step `n`, 1-based) serde cannot express.
+fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
+    // a placeholder's syntax is checked here; its value only exists at run time
+    let template = |field: &str, t: &str, e: &mut Vec<String>| {
+        if let Err(why) = fill(t, |_| Some(String::new())) {
+            e.push(format!("step {n}: {field}: {why}"));
+        }
+    };
+    for (field, set) in [("key", s.key.is_some()), ("via", s.via.is_some())] {
+        if set {
+            e.push(format!("step {n}: `{field}` is for S3 steps, not mgmt"));
+        }
+    }
+    if s.method.is_none() {
+        e.push(format!("step {n}: a mgmt step needs `method`"));
+    }
+    match &s.path {
+        None => e.push(format!("step {n}: a mgmt step needs `path`")),
+        Some(p) if !p.starts_with("/v1/") || !p.bytes().all(|b| (0x21..=0x7e).contains(&b)) => e
+            .push(format!(
+                "step {n}: path `{p}` is not a `/v1/` route of visible ASCII"
+            )),
+        Some(p) => template("path", p, e),
+    }
+    match &s.body {
+        None => {}
+        Some(b @ serde_json::Value::Object(_)) => {
+            if let Err(why) = fill_json(b, &|_| Some(String::new())) {
+                e.push(format!("step {n}: body: {why}"));
+            }
+        }
+        Some(_) => e.push(format!("step {n}: `body` is not a table")),
+    }
+    for (field, v) in [
+        ("idempotency_key", &s.idempotency_key),
+        ("if_match", &s.if_match),
+    ] {
+        if let Some(v) = v {
+            if v.is_empty() || !v.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                e.push(format!("step {n}: {field} is not 1 or more visible ASCII"));
+            }
+            template(field, v, e);
+        }
+    }
+    for (var, p) in &s.save {
+        if !valid_var_name(var) {
+            e.push(format!(
+                "step {n}: save `{var}` is not a placeholder name (1-64 of [a-z0-9_])"
+            ));
+        }
+        if !valid_pointer(p) {
+            e.push(format!(
+                "step {n}: save {var}: `{p}` is not a JSON Pointer with a leading `/`"
+            ));
+        }
+    }
+    if s.negative.is_some() && !s.save.is_empty() {
+        e.push(format!("step {n}: a negative step saves nothing"));
+    }
+    let Some(x) = &s.expect else {
+        e.push(format!(
+            "step {n}: a mgmt step needs an explicit expect.status"
+        ));
+        return;
+    };
+    if x.status.is_none() {
+        e.push(format!(
+            "step {n}: a mgmt step needs an explicit expect.status"
+        ));
+    }
+    if let Some(c) = &x.code {
+        if s.negative.is_some() {
+            e.push(format!(
+                "step {n}: a negative step's code is its guard, not expect.code"
+            ));
+        }
+        if !valid_code(c) {
+            e.push(format!(
+                "step {n}: expect.code `{c}` is not an error code (1-64 of [A-Za-z0-9_])"
+            ));
+        }
+    }
+    if let Some(p) = &x.pointer
+        && !valid_pointer(p)
+    {
+        e.push(format!(
+            "step {n}: expect.pointer `{p}` is not a JSON Pointer with a leading `/`"
+        ));
+    }
+    for (p, v) in &x.json {
+        if !valid_pointer(p) {
+            e.push(format!(
+                "step {n}: expect.json `{p}` is not a JSON Pointer with a leading `/`"
+            ));
+        }
+        template("expect.json", v, e);
     }
 }

@@ -148,7 +148,7 @@ fn descriptor_of(f: &FolderSecurity) -> Result<DescriptorId, MdError> {
 /// The verified credential's principal, from its S3CredentialById `0x45` index and S3Credential `0x08` record at this
 /// snapshot (the reads `read_guard` makes for `Credential(c)`, so read #2 finds them primed). `None` when the namespace
 /// holds no such credential: no mapping, and nv-stx-lb then denies.
-async fn caller_principal<P: PolicySnapshot>(
+pub(super) async fn caller_principal<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     credential: CredentialId,

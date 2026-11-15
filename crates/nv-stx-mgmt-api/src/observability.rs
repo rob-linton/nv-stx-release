@@ -102,6 +102,23 @@ pub struct SinkConfigView {
     /// report is display data only: it never changes the configuration or its revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export: Option<SinkExportView>,
+    /// S4.22 S4, `GET` only, on an R2 audit sink: its R2 cursor for the host journal's audit stream (J1), the last
+    /// batch the sink acknowledged durably for that batch's exact digest. Absent on every other sink and in a `PUT`
+    /// answer. Display data: `audit_copy` stays `unavailable` (acceptance is not qualification, SEAM-18 §3.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2: Option<R2CursorView>,
+}
+
+/// One R2 sink's cursor (S4.22 S4; SEAM-18 §3.8 "Audit acknowledgment contract"), journalled by the host as its
+/// `AuditExportCursor` record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct R2CursorView {
+    /// The last durable `batch_seq`, as a decimal string; `"0"` while none.
+    pub batch_seq: String,
+    /// Its `batch_digest`, 64 lowercase hex characters; `null` while none.
+    pub batch_digest: Option<String>,
+    /// When the host journalled that ack (its clock; display only); `null` while none.
+    pub last_success: Option<crate::meta::Rfc3339Millis>,
 }
 
 /// One export sink's status, as the export provider reported it (S4.22 S2b-2; SEAM-18 §3.29).
@@ -379,6 +396,7 @@ mod tests {
                     audit_ack: "durable".to_owned(),
                     audit_copy: Some(AuditCopy::Unavailable),
                     export: None,
+                    r2: None,
                 },
                 SinkConfigView {
                     name: "otel".to_owned(),
@@ -387,6 +405,7 @@ mod tests {
                     audit_ack: "none".to_owned(),
                     audit_copy: None,
                     export: None,
+                    r2: None,
                 },
             ],
             provider: provider("running"),
@@ -420,6 +439,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ObservabilityConfigView>(&with).unwrap(),
             reported
+        );
+        // S4.22 S4: an R2 sink's cursor, written out; audit_copy stays unavailable beside it
+        let mut cursor = v.clone();
+        cursor.sinks.get_mut(0).unwrap().r2 = Some(R2CursorView {
+            batch_seq: "7".to_owned(),
+            batch_digest: Some("ab".repeat(32)),
+            last_success: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
+        });
+        let r2_text = serde_json::to_string(&cursor).unwrap();
+        assert!(
+            r2_text.contains(&format!(
+                r#""audit_copy":"unavailable","r2":{{"batch_seq":"7","batch_digest":"{}","last_success":"2025-11-08T12:26:40.000Z"}}}}"#,
+                "ab".repeat(32)
+            )),
+            "{r2_text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ObservabilityConfigView>(&r2_text).unwrap(),
+            cursor
         );
         // the instance is the services list's: `nv-stx-provider@<instance>`
         assert_eq!(

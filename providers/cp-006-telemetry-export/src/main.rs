@@ -59,15 +59,26 @@ fn main() -> ExitCode {
     let rt = provider::Runtime::default();
     let env = export::ExportEnv::production(&anchors);
     let stop = Arc::new(AtomicBool::new(false));
-    let (state, requester, export_stop) = (
+    let (state, audit, requester, export_stop) = (
         Arc::clone(&rt.exporter),
+        Arc::clone(&rt.audit),
         rt.requester.clone(),
         Arc::clone(&stop),
     );
-    // SEAM-18 INV-TEL-36: export runs on its own thread, off the session's dispatch path
+    // SEAM-18 INV-TEL-36: export (and, S4.22 S4, R2 audit delivery) runs on its own thread, off the session's
+    // dispatch path
     let spawned = std::thread::Builder::new()
         .name("cp006-export".to_owned())
-        .spawn(move || export::run(&state, &requester, &env, export::INTERVAL, &export_stop));
+        .spawn(move || {
+            export::run(
+                &state,
+                &audit,
+                &requester,
+                &env,
+                export::INTERVAL,
+                &export_stop,
+            );
+        });
     if let Err(e) = spawned {
         report(format_args!("the export thread did not start: {e}"));
         return ExitCode::from(EX_UNAVAILABLE);

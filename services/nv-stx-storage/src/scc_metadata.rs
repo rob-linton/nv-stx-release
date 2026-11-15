@@ -19,8 +19,10 @@
 //!   64 KiB, more than 32 open. A part whose own `request_id` is malformed cannot be answered and is dropped (logged).
 //! - **Before any handler** (the SEAM-17 owners' ruling, 13 November 2026), in this order: the origin is present and well
 //!   formed (`check_origin`); the role is `metadata` or `authorization` (anything else a protocol violation); the request
-//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is the one
-//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`; every other is
+//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is one
+//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`) or the issuer's
+//!   `internal.auz.account_lookup`, `internal.auz.session_issue` and `internal.auz.realm_confirm` (`crate::scc_issue`)
+//!   (every other is
 //!   `ERR_UNSUPPORTED`, never a silent no-op); and the role's allowlist ([`allowed`] for `metadata`,
 //!   `scc_session::allowed` for `authorization`), keyed by origin and deny by default, names its operation. Each refusal
 //!   is logged with the origin (code, provider, digest) and the operation, never the body.
@@ -71,8 +73,20 @@ const CP_023: &str = "cp-023";
 /// PR. No operation is served to the agent's own (host) dispatches over the SCC yet.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
-    const PROVIDER: &[(u32, &str, &str)] =
-        &[(HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE)];
+    const PROVIDER: &[(u32, &str, &str)] = &[
+        (HOST_METHOD_METADATA_DISPATCH, CP_023, OP_PROFILE_UPDATE),
+        // (S4.7 slice 5) the tenant root's role-binding create and revoke (nv-stx5's SEAM-03 ruling, purpose 26)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_CREATE,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            role_binding::OP_ROLE_BINDING_REVOKE,
+        ),
+    ];
     const HOST: &[&str] = &[];
     match origin {
         Origin::Host => HOST.contains(&operation),
@@ -499,10 +513,31 @@ fn grant_for<L: nv_stx_kernel::authority::LiveAuthority>(
     live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
     local: &nv_stx_kernel::authority::LocalService,
 ) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
+    grant_for_op(
+        nv_stx_types::context::NamespaceAdminOp::SecurityProfileUpdate,
+        scope,
+        deadline_unix_ms,
+        clock,
+        live,
+        local,
+    )
+}
+
+/// [`grant_for`] for the dispatch's allowlisted operation `op` (S4.7 slice 5): the grant carries it, and only that
+/// operation's metadata scope can be built from it.
+fn grant_for_op<L: nv_stx_kernel::authority::LiveAuthority>(
+    op: nv_stx_types::context::NamespaceAdminOp,
+    scope: nv_stx_types::NamespaceScope,
+    deadline_unix_ms: u64,
+    clock: io::Result<nv_stx_kernel_clock::KernelClockReading>,
+    live: impl FnOnce(nv_stx_types::NamespaceScope) -> Result<L, ErrorCode>,
+    local: &nv_stx_kernel::authority::LocalService,
+) -> Result<nv_stx_types::context::NamespaceProfileGrant, ErrorCode> {
     let deadline = deadline_of(deadline_unix_ms, clock)?;
     let live = live(scope)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel's grant over the live view, never from the request alone
-    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline) {
+    match nv_stx_kernel::authority::mint_namespace_profile_grant(&live, local, scope, deadline, op)
+    {
         Ok(g) => Ok(g),
         Err(nv_stx_types::DomainError::ScopeMismatch) => Err(err::ERR_CONCEALED_NOT_FOUND),
         Err(e) => {
@@ -531,6 +566,10 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
+    /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
+    /// statement, and every realm confirm is refused.
+    statement_digest: Option<[u8; 32]>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -953,7 +992,15 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            statement_digest: None,
         }
+    }
+
+    /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
+    #[must_use]
+    pub(crate) fn with_statement_digest(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.statement_digest = digest;
+        self
     }
 
     /// The live view for `scope`, read now.
@@ -1067,11 +1114,14 @@ impl ProductHandler {
             if_match,
             body,
         } = input;
-        let md_scope = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
+        // the grant was minted for this operation (`grant_for`), so this never refuses
+        let Ok(md_scope) = nv_stx_metadata::authority::MetadataScope::for_namespace_profile(
             grant,
             commit,
             caller.principal,
-        );
+        ) else {
+            return refuse(err::ERR_INTERNAL);
+        };
         let idem = nv_stx_cp_019_tikv_metadata::namespace_profile::ProfileIdempotency {
             actor: caller.principal,
             key_fingerprint: caller.fingerprint,
@@ -1171,16 +1221,46 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
         crate::scc_session::served_time(&q, quality)
     }
     fn live(&self) -> Result<Self::Live, ErrorCode> {
-        // q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
-        // SEAM-13 INV-ID-09: expired, revoked or invalid: the kernel refuses the grant
-        let admission = self.own.admitted_now().ok();
-        Ok(crate::scc_session::AdmissionLive {
-            local: self.local,
-            admission,
-        })
+        Ok(session_live(&self.own, self.local))
     }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+}
+
+// (S1.18 issuer) the two IDs one session issue mints, from the OS entropy source
+impl crate::scc_issue::IssueDeps for ProductHandler {
+    fn mint_issue_ids(
+        &self,
+    ) -> Option<(nv_stx_types::id::CredentialId, nv_stx_types::id::CommitId)> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        // SEAM-02 INV-DM-32: (nv-stx's ruling Q4, 13 November 2026) the S1.18 session issue is a second call site of the
+        // `STORAGE_PILOT_ISSUED` CredentialId kind: the cluster session's ID, minted in the issue's scope
+        let session = ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new());
+        let commit = ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new());
+        session.ok().zip(commit.ok())
+    }
+}
+
+// (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
+impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
+    fn statement_digest(&self) -> Option<[u8; 32]> {
+        self.statement_digest
+    }
+}
+
+/// `ProductHandler::live`'s answer over storage's shared own admission `own` (the one the feed watch alerts on).
+/// q122 (L2b): a stale or unread revocation feed raises an alert and never refuses, so it is no error here.
+/// SEAM-13 INV-ID-09: expired, revoked or invalid is `admission: None`, and the kernel refuses the grant.
+pub(crate) fn session_live(
+    own: &crate::acceptor::OwnAdmission,
+    local: nv_stx_kernel::authority::LocalService,
+) -> crate::scc_session::AdmissionLive {
+    crate::scc_session::AdmissionLive {
+        local,
+        admission: own.admitted_now().ok(),
     }
 }
 
@@ -1197,9 +1277,22 @@ impl MetadataHandler for ProductHandler {
         };
         match request.operation.as_str() {
             OP_PROFILE_UPDATE => self.update(&id, request),
+            role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
+            role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
+            }
+            // (S1.18 issuer) admitted the same way, host origin only (`scc_session::allowed`)
+            crate::scc_session::OP_ACCOUNT_LOOKUP => {
+                crate::scc_issue::answer_lookup(self, origin, &id, request)
+            }
+            crate::scc_session::OP_SESSION_ISSUE => {
+                crate::scc_issue::answer_issue(self, origin, &id, request)
+            }
+            // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
+            crate::scc_session::OP_REALM_CONFIRM => {
+                crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
             }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
@@ -1224,21 +1317,25 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    statement_digest: Option<[u8; 32]>,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(ProductHandler::new(
-        authority.clone(),
-        catalog.clone(),
-        Arc::clone(own),
-        local,
-        tokio::runtime::Handle::current(),
-        boot_epoch,
-        time,
-    ));
+    spawn(
+        ProductHandler::new(
+            authority.clone(),
+            catalog.clone(),
+            Arc::clone(own),
+            local,
+            tokio::runtime::Handle::current(),
+            boot_epoch,
+            time,
+        )
+        .with_statement_digest(statement_digest),
+    );
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1276,6 +1373,9 @@ fn spawn(handler: ProductHandler) {
         tracing::error!(error = %e, "storage supervisor channel: the accept thread did not start");
     }
 }
+
+// S4.7 slice 5: the role-binding create and revoke
+mod role_binding;
 
 #[cfg(test)]
 mod tests;

@@ -2411,6 +2411,7 @@ fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
         status: status.clone(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (s06, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006).with_export(Some(ctx)));
     assert!(wait_for(
@@ -2762,6 +2763,7 @@ fn cp006_exporting_from_seq_4(
         status: ExportStatus::default(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (dir, uid) = (b.0.clone(), own_uid(b));
     let set = ProviderSet::new(
@@ -3227,4 +3229,76 @@ fn s22_5db1_a_hello_failure_on_a_listening_socket_is_not_missing() {
     set.stop_all();
     // not vacuous: the provider was reached and its sessions refused by the host
     assert!(p.finish() >= 1);
+}
+
+/// The bounded CP-023 session wait (storage launch token PR, item 3). DENY: with CP-023's session lock held by another
+/// thread past the bound, a routed request answers `RouteFailure::NotSent` (503 `EXT_PROVIDER_UNAVAILABLE`) once the
+/// bound has passed on the monotonic clock and well before the holder lets go, with nothing sent: neither the session's
+/// release nor the relay is touched. ALLOW: with the lock free, the same request passes the wait at once (the
+/// session's release is read; with no session held it then answers not sent).
+#[test]
+fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
+    use crate::mgmt::cluster_dispatch::RouteFailure;
+    use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
+    let bound = Duration::from_millis(200);
+    let control = Arc::new(Control::default());
+    let request = nv_stx_mgmt_api::dispatch::DispatchRequest::default();
+    let relayed = AtomicBool::new(false);
+    let mut relay = |_: &[u8; 32], _: NestedRequest<'_>| -> NestedAnswer {
+        relayed.store(true, Ordering::SeqCst);
+        NestedAnswer::Respond(Err("ERR_INTERNAL"))
+    };
+    // DENY: the lock is held by another thread for longer than the bound
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let c = Arc::clone(&control);
+    let holder = std::thread::spawn(move || {
+        let _g = c.session.lock().unwrap();
+        held_tx.send(()).unwrap();
+        let _ = go_rx.recv_timeout(Duration::from_secs(10));
+    });
+    held_rx.recv().unwrap();
+    let digest_read = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let out = route_on(
+        &control,
+        bound,
+        || {
+            digest_read.store(true, Ordering::SeqCst);
+            Some([0xD7; 32])
+        },
+        &request,
+        &mut relay,
+    );
+    let waited = t0.elapsed();
+    go_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(matches!(out, Err(RouteFailure::NotSent)), "{out:?}");
+    assert!(waited >= bound, "answered before the bound: {waited:?}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "waited for the holder: {waited:?}"
+    );
+    assert!(!digest_read.load(Ordering::SeqCst), "passed the wait");
+    assert!(!relayed.load(Ordering::SeqCst), "something was relayed");
+    // ALLOW: the lock is free: the wait passes at once
+    let t0 = Instant::now();
+    let out = route_on(
+        &control,
+        bound,
+        || {
+            digest_read.store(true, Ordering::SeqCst);
+            Some([0xD7; 32])
+        },
+        &request,
+        &mut relay,
+    );
+    assert!(t0.elapsed() < bound, "a free lock waited");
+    assert!(digest_read.load(Ordering::SeqCst), "the wait did not pass");
+    // no session is held in this control, so nothing can be sent either way
+    assert!(matches!(out, Err(RouteFailure::NotSent)), "{out:?}");
+    assert!(!relayed.load(Ordering::SeqCst));
+    // the production bound is 4 s, inside the listener's 10 s request deadline with the session check's 4 s
+    assert_eq!(CP023_SESSION_WAIT, Duration::from_secs(4));
+    assert!(CP023_SESSION_WAIT.saturating_mul(2) < crate::mgmt::listener::HEAD_TIMEOUT);
 }

@@ -614,3 +614,212 @@ fn the_destruction_body_is_strict() {
         assert!(KeyDestructionBody::decode_body(&b.encode_body().unwrap()).is_ok());
     }
 }
+
+// ---- op 0x0201 RegisterSecurityDomain (WP-M0-20 task 4c slice 2c) ------------------------------------------------
+
+fn register(bep: bool) -> RegisterSecurityDomainBody {
+    RegisterSecurityDomainBody {
+        security_domain_id: vec![0x5d; 16],
+        bep_id: if bep { vec![0xbe; 16] } else { Vec::new() },
+        suite_code: 0x0202,
+        suite_version: 1,
+    }
+}
+
+/// Golden bytes, derived by hand from the protobuf wire rules (field 1 and 2 length-delimited, 3 and 4 varint; 0x0202
+/// is the varint `82 04`), so the encoder is checked against the format, not against itself. A request carrying the
+/// body with op 0x0201 decodes; the body round trips with and without its optional `bep_id`.
+#[test]
+fn a_register_request_decodes_and_its_body_has_the_golden_bytes() {
+    let mut want = vec![0x0a, 0x10];
+    want.extend([0x5d; 16]);
+    want.extend([0x12, 0x10]);
+    want.extend([0xbe; 16]);
+    want.extend([0x18, 0x82, 0x04, 0x20, 0x01]);
+    let with_bep = register(true);
+    assert_eq!(with_bep.encode_body().unwrap().to_vec(), want);
+    let back = RegisterSecurityDomainBody::decode_body(&want).unwrap();
+    assert_eq!(back, with_bep);
+    assert_eq!(
+        back.security_domain().unwrap(),
+        SecurityDomainId::from_bytes([0x5d; 16]).unwrap()
+    );
+    assert_eq!(
+        back.bep().unwrap(),
+        Some(BucketEncryptionProfileId::from_bytes([0xbe; 16]).unwrap())
+    );
+    assert_eq!(back.suite().unwrap(), (0x0202, 1));
+
+    let mut want = vec![0x0a, 0x10];
+    want.extend([0x5d; 16]);
+    want.extend([0x18, 0x82, 0x04, 0x20, 0x01]);
+    let without = register(false);
+    assert_eq!(without.encode_body().unwrap().to_vec(), want);
+    let back = RegisterSecurityDomainBody::decode_body(&want).unwrap();
+    assert_eq!(back.bep().unwrap(), None);
+
+    let mut r = request();
+    r.op = OP_REGISTER_SECURITY_DOMAIN;
+    r.op_body = want;
+    let back = decode_request(&enc(&r)).unwrap();
+    assert_eq!(back.op_code(), 0x0201);
+    assert_eq!(
+        RegisterSecurityDomainBody::decode_body(&back.op_body).unwrap(),
+        without
+    );
+    // PRESERVE: the highest suite version, and version 0, decode
+    for suite_version in [0, 0xFFFF] {
+        let b = RegisterSecurityDomainBody {
+            suite_version,
+            ..register(true)
+        };
+        RegisterSecurityDomainBody::decode_body(&prost::Message::encode_to_vec(&b)).unwrap();
+    }
+}
+
+/// DENY (SEAM-22 INV-KMS-34; SEAM-15 INV-KEY-01): zero and wrong-length IDs, an absent security domain, suite `0x0000`,
+/// `none` (`0x0201`), a code above `0xFFFF` or outside the encryption family, and a version above `0xFFFF` are each
+/// refused naming the field; a non-canonical body (an unknown field, a repeated field) is refused.
+#[test]
+fn the_register_body_is_strict() {
+    let cases: Vec<(RegisterSecurityDomainBody, &str)> = vec![
+        (
+            RegisterSecurityDomainBody {
+                security_domain_id: Vec::new(),
+                ..register(true)
+            },
+            "security_domain_id",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                security_domain_id: vec![0; 16],
+                ..register(true)
+            },
+            "security_domain_id",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                security_domain_id: vec![0x5d; 15],
+                ..register(true)
+            },
+            "security_domain_id",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                bep_id: vec![0; 16],
+                ..register(true)
+            },
+            "bep_id",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                bep_id: vec![0xbe; 17],
+                ..register(true)
+            },
+            "bep_id",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_code: 0,
+                ..register(true)
+            },
+            "suite_code",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_code: SUITE_NONE,
+                ..register(true)
+            },
+            "suite_code",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_code: 0x1_0202,
+                ..register(true)
+            },
+            "suite_code",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_code: 0x0200,
+                ..register(true)
+            },
+            "suite_code",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_code: 0x0101,
+                ..register(true)
+            },
+            "suite_code",
+        ),
+        (
+            RegisterSecurityDomainBody {
+                suite_version: 0x1_0000,
+                ..register(true)
+            },
+            "suite_version",
+        ),
+    ];
+    for (b, name) in cases {
+        assert_eq!(
+            RegisterSecurityDomainBody::decode_body(&prost::Message::encode_to_vec(&b)),
+            Err(FrameError::Field(name)),
+            "{b:?}"
+        );
+        assert_eq!(b.encode_body().unwrap_err(), FrameError::Field(name));
+    }
+    let good = register(true).encode_body().unwrap().to_vec();
+    let mut unknown = good.clone();
+    unknown.extend([0x28, 0x01]);
+    assert!(RegisterSecurityDomainBody::decode_body(&unknown).is_err());
+    let mut repeated = good;
+    repeated.extend([0x20, 0x01]);
+    assert!(RegisterSecurityDomainBody::decode_body(&repeated).is_err());
+}
+
+/// The result: golden bytes for one flag set (fields 2 and 4 true: `10 01 20 01`), all flags, and none (the empty body
+/// of an idempotent replay); each fits `KmsAdminResult.body`. A non-canonical `false` written out is refused.
+#[test]
+fn the_register_result_has_the_golden_bytes_and_fits_the_result_body() {
+    let r = RegisterSecurityDomainResult {
+        domain_created: false,
+        security_domain_added: true,
+        bep_created: false,
+        default_recorded: true,
+    };
+    let bytes = r.encode_body().unwrap().to_vec();
+    assert_eq!(bytes, vec![0x10, 0x01, 0x20, 0x01]);
+    assert_eq!(
+        RegisterSecurityDomainResult::decode_body(&bytes).unwrap(),
+        r
+    );
+    let all = RegisterSecurityDomainResult {
+        domain_created: true,
+        security_domain_added: true,
+        bep_created: true,
+        default_recorded: true,
+    };
+    assert_eq!(
+        all.encode_body().unwrap().to_vec(),
+        vec![0x08, 0x01, 0x10, 0x01, 0x18, 0x01, 0x20, 0x01]
+    );
+    let replay = RegisterSecurityDomainResult::default();
+    assert!(replay.encode_body().unwrap().is_empty());
+    assert_eq!(
+        RegisterSecurityDomainResult::decode_body(&[]).unwrap(),
+        replay
+    );
+    assert!(RegisterSecurityDomainResult::decode_body(&[0x08, 0x00]).is_err());
+    let res = KmsAdminResult {
+        status: STATUS_OK,
+        body: all.encode_body().unwrap().to_vec(),
+        approval_id: Vec::new(),
+        audit_index: 12,
+        detail: String::new(),
+    };
+    assert_eq!(
+        KmsAdminResult::decode_body(&res.encode_body().unwrap()).unwrap(),
+        res
+    );
+}
