@@ -6357,6 +6357,8 @@ struct PutSeen {
     /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
     lock_token: Vec<u8>,
     capability: Vec<u8>,
+    /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
+    expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6364,7 +6366,9 @@ struct PutSeen {
 /// `n`th PutObject `Dispatch` gets the `n`th of `refusals` (status, code) as its RESPONSE before `Accepted`; past the end
 /// of `refusals`, `ERR_UNSUPPORTED`. A refusal other than step 6's stands for "storage admitted the decision and ended
 /// the request" (this harness cannot stream `Accepted`, so a served PUT is the bed bench's evidence). Each Dispatch is
-/// recorded in `seen`. META requests go to the double.
+/// recorded in `seen`. META requests go to the double. (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`
+/// unless the double says otherwise (`Double::no_put_pin`), and each PutObject `Dispatch` first lands the next queued
+/// overwrite (`Double::overwrites`: another writer's PUT landing while this one is in flight).
 fn put_script(
     s: &StorageId,
     d: &Arc<Double>,
@@ -6376,6 +6380,7 @@ fn put_script(
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
+    sc.put_pin = !d.no_put_pin;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6420,7 +6425,16 @@ fn put_script(
                             .collect(),
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
+                        expected_head: t.expected_head.clone(),
                     });
+                    {
+                        let mut queued = d.overwrites.lock().unwrap();
+                        if !queued.is_empty() {
+                            let (g, by) = queued.remove(0);
+                            *d.head.lock().unwrap() = (Some(g), Some(by));
+                            *d.missing.lock().unwrap() = false;
+                        }
+                    }
                     let (status, code) = refusals
                         .get(n)
                         .copied()
@@ -6581,6 +6595,7 @@ fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is
                         5,
                         [0x11; 16],
                         super::exec::PutMetadata::default(),
+                        None,
                     )
                     .await;
                 begun.err()

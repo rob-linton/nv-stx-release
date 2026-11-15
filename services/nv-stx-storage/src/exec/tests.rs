@@ -2025,6 +2025,63 @@ fn reserve_write(fx: &mut Fx, n: u8, attempt: u32) -> u64 {
     fx.reserve_class(n, attempt, 2, at).unwrap().grant_id
 }
 
+/// S4.7 folder ACL slice B: a PUT's `PutTarget` oneof `expected_head` (fields 9/10) is what admission hands the PUT path
+/// for the publication's G3 `HeadIs`. ALLOW: a pinned generation and "no version" each arrive as that pin; no pin
+/// arrives as none (the bucket with no folder, unchanged). DENY: a 15-byte or all-zero pinned generation and
+/// `expected_none = false` are refused before admission, as malformed, with nothing admitted.
+#[test]
+fn s47_folder_put_an_admitted_put_carries_its_head_pin() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use px::put_target::ExpectedHead as Wire;
+    let pinned_env = |fx: &mut Fx, pin: Option<Wire>| {
+        let g = reserve_write(fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.expected_head = pin;
+        env
+    };
+    let pinned = |pin: Option<Wire>| {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, pin);
+        let at = fx.at(1);
+        fx.admit(&env, at)
+    };
+    let head = |r: Result<Admission, Refused>| match admitted(r).target {
+        AdmittedTarget::Put { expected_head, .. } => expected_head,
+        other => panic!("a PUT target, got {other:?}"),
+    };
+    assert_eq!(
+        head(pinned(Some(Wire::ExpectedGeneration(vec![0x7E; 16])))),
+        Some(ExpectedHead::Version(
+            InternalGenerationId::from_bytes([0x7E; 16]).unwrap()
+        ))
+    );
+    assert_eq!(
+        head(pinned(Some(Wire::ExpectedNone(true)))),
+        Some(ExpectedHead::NoVersion)
+    );
+    assert_eq!(head(pinned(None)), None);
+    for (what, bad) in [
+        ("15 bytes", Wire::ExpectedGeneration(vec![0x7E; 15])),
+        ("all zeros", Wire::ExpectedGeneration(vec![0; 16])),
+        ("none = false", Wire::ExpectedNone(false)),
+    ] {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, Some(bad));
+        assert!(
+            validate_envelope(&env, negotiated_admit()).is_err(),
+            "DENY {what}: refused before admission"
+        );
+    }
+}
+
 /// WP-D1-07 slice 2 part B, ALLOW: a PUT's `PutTarget` fields 5 and 6 (validated by `validate_envelope`) are what
 /// admission hands the PUT path to store, byte for byte and in wire order; a PUT without them hands on none (the
 /// PRESERVE half is `ct_rpc_53_b_put_generation_match_admitted`'s empty `PutMetadata`).
@@ -2097,6 +2154,7 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
             generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
             declared_len: 3,
             metadata: nv_stx_object_io::pipeline::engine::PutMetadata::default(),
+            expected_head: None,
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);

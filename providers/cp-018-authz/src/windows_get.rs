@@ -29,6 +29,10 @@
 //!    (S4.7 folder ACL slice A) a DeleteObject ([`WindowsRequest::Delete`]) checks `DELETE` on the object's descriptor
 //!    OR `FILE_DELETE_CHILD` on its parent container's ([`container_descriptor`], SEAM-14 §3.10 L1504 [PROPOSED]); each
 //!    side's refusal at steps 2-4 leaves that side ungranted only, and the group rule applies to both;
+//!    (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED]) a PutObject, a CopyObject destination or a
+//!    CreateMultipartUpload of a new key ([`WindowsRequest::AddFile`]) checks `FILE_ADD_FILE` on its parent container
+//!    only; an overwrite checks [`PUT_OVERWRITE_RIGHTS`] (`FILE_WRITE_DATA`) on the object's own descriptor, inherited
+//!    with the owner of the version it replaces ([`WindowsRequest::Object`]);
 //! 6. [`compose`]: a product deny stands first; a Windows deny stands whatever the product allows (INV-AUZ-23).
 use nv_stx_auth::AuthError;
 use nv_stx_auth::decision::DecisionEffect;
@@ -41,6 +45,14 @@ use crate::sid_token::{MappedSid, SidTokenRefused, is_account_sid, sid_token};
 
 /// The right a GetObject or HeadObject requests of the Windows layer.
 pub const GET_RIGHTS: u32 = rights::FILE_READ_DATA;
+
+/// (S4.7 folder ACL slice B) `FILE_ADD_FILE`, the container right a new object's creation requests of its parent
+/// (MS-DTYP §2.4.3: the same bit as `FILE_WRITE_DATA`, which it means on a directory).
+pub const FILE_ADD_FILE: u32 = rights::FILE_WRITE_DATA;
+
+/// (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED]) The right an overwrite of an existing object requests of
+/// that object's own descriptor: `FILE_WRITE_DATA`.
+pub const PUT_OVERWRITE_RIGHTS: u32 = rights::FILE_WRITE_DATA;
 
 /// (S4.7 task 3) Who owns the object read, relative to the caller: SEAM-03 `ReadPolicyState`'s `caller_is_owner`
 /// (the version's `owner_principal` compared with the caller's principal).
@@ -124,6 +136,12 @@ pub enum WindowsRequest {
     /// container's ([`container_descriptor`] at the object's depth). Each side's refusal (an inherit fault, the group
     /// rule) leaves that side ungranted only; both ungranted deny.
     Delete,
+    /// (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED] "new key: FILE_ADD_FILE on the parent") A PutObject,
+    /// CopyObject destination or CreateMultipartUpload of a key whose head selects no version: [`FILE_ADD_FILE`] on
+    /// its parent container's descriptor ([`container_descriptor`] at the object's depth) alone; the object has no
+    /// descriptor yet, so its owner plays no part. Its overwrite is [`WindowsRequest::Object`]`(`
+    /// [`PUT_OVERWRITE_RIGHTS`]`)`.
+    AddFile,
 }
 
 impl WindowsRequest {
@@ -133,6 +151,7 @@ impl WindowsRequest {
         match self {
             Self::Object(mask) => mask,
             Self::Delete => rights::DELETE,
+            Self::AddFile => FILE_ADD_FILE,
         }
     }
 }
@@ -201,12 +220,12 @@ fn object_side(
     check(&effective, token, mask)
 }
 
-/// The parent side of a DELETE: `FILE_DELETE_CHILD` on the parent container `level` levels below the folder (its
-/// owner unknown, [`container_descriptor`]).
-fn parent_side(i: &Inputs, level: u32) -> Result<AccessOutcome, WindowsRefused> {
+/// The parent side of a request: `mask` (a DELETE's `FILE_DELETE_CHILD`, a new key's [`FILE_ADD_FILE`]) on the parent
+/// container `level` levels below the folder (its owner unknown, [`container_descriptor`]).
+fn parent_side(i: &Inputs, level: u32, mask: u32) -> Result<AccessOutcome, WindowsRefused> {
     let effective = container_descriptor(&i.sd, level).map_err(WindowsRefused::Inherit)?;
     let token = i.token.as_ref().map_err(|e| *e)?;
-    check(&effective, token, rights::FILE_DELETE_CHILD)
+    check(&effective, token, mask)
 }
 
 /// The Windows layer of request `req` on an object under `folder`, for the caller whose own mapping is `caller`, of the
@@ -238,7 +257,7 @@ pub fn windows_layer_for(
             if object == Ok(AccessOutcome::Allowed) {
                 return Ok(WindowsLayer::Checked(AccessOutcome::Allowed));
             }
-            let parent = parent_side(&i, folder.depth);
+            let parent = parent_side(&i, folder.depth, rights::FILE_DELETE_CHILD);
             match (object, parent) {
                 (_, Ok(AccessOutcome::Allowed)) => {
                     Ok(WindowsLayer::Checked(AccessOutcome::Allowed))
@@ -248,6 +267,11 @@ pub fn windows_layer_for(
                     ungranted: rights::DELETE,
                 })),
             }
+        }
+        // SEAM-14 §3.10 L1501: a new key is created in its parent container; the parent's refusal (an inherit fault,
+        // the group rule, no token) denies, as the object side's does for an overwrite
+        WindowsRequest::AddFile => {
+            parent_side(&i, folder.depth, FILE_ADD_FILE).map(WindowsLayer::Checked)
         }
     }
 }

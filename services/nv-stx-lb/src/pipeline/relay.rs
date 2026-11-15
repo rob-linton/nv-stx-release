@@ -1715,6 +1715,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
                 .map_err(code)?;
         }
+        // S4.7 folder ACL slice B: a PutObject decided under a folder carries the selection its decision was made on
+        // (`Decided::evaluated_selection`: the version the head selected, or none); storage publishes only while the
+        // head still selects it. No folder: no pin, the PutTarget byte-identical to before
+        let pin = r
+            .decided
+            .evaluated_selection
+            .filter(|_| normalized.op == S3OperationId::PutObject);
         let begun = exec
             .begin_put(
                 &eh,
@@ -1724,6 +1731,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 declared,
                 *generation.as_bytes(),
                 metadata,
+                pin,
             )
             .await;
         let mut put = match begun {

@@ -162,6 +162,12 @@ first_stage = "DEV-0"
 meaning = "C2 ResolveReadRequest field 8 expected_generation, refused MD_SELECTION_MOVED on a moved head; nv-stx-lb uses a ReadPolicyState caller_is_owner only when it can pin it (S4.7 task 3)"
 
 [[feature]]
+bit = 25
+name = "exec.put-pin"
+first_stage = "DEV-0"
+meaning = "EXEC PutTarget oneof expected_head (fields 9 expected_generation, 10 expected_none): storage publishes only while the key's head selects that version or nothing (SEAM-05 G3 HeadIs, in the W6 transaction), else IO_SELECTION_MOVED; nv-stx-lb refuses a folder decision that needs a pin without it (S4.7 folder ACL slice B)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

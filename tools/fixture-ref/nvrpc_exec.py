@@ -38,6 +38,9 @@ Output: one case per line, tab-separated: name, message, body hex, verdict.
   fewer than 4 bytes (Malformed); the 4-byte big-endian count, 0 or above 32 (Length), before any decode; the strict
   decode (Malformed); the kinds (BadCode). It adds dispatch-guards-count-1025: a count of 1025 over a one-pair body,
   Length by the count step, which comes before the decode.
+  S4.7 folder ACL slice B adds PutTarget's oneof expected_head (fields 9 expected_generation, 10 expected_none; feature
+  bit 25 exec.put-pin): two ok cases and four refusals (BadId for an empty, all-zero or 15-byte generation;
+  Inconsistent for expected_none = false).
 Regenerate: python3 -I tools/fixture-ref/nvrpc_exec.py schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 Check:      python3 -I tools/fixture-ref/nvrpc_exec.py --check schemas/rpc/v1/fixtures/exec.v1/cases.tsv
 """
@@ -178,8 +181,19 @@ def read_target(generation=bytes([0x77] * 16), rng=None):
 PUT_GENERATION = bytes([0x5A] * 16)
 
 
-def put_target(declared=None, k=KEY, generation=PUT_GENERATION):
-    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared) + b(4, generation)
+def put_target(declared=None, k=KEY, generation=PUT_GENERATION, pin=None):
+    return b(1, bytes([0x66] * 16)) + b(2, k) + opt_u(3, declared) + b(4, generation) + expected_head(pin)
+
+
+# S4.7 folder ACL slice B: PutTarget's oneof expected_head. A oneof member has explicit presence, so a set member is
+# written even when it holds its zero value (empty bytes, false): ("gen", bytes) is field 9, ("none", bool) field 10.
+def expected_head(pin):
+    if pin is None:
+        return b""
+    kind, value = pin
+    if kind == "gen":
+        return ld(9, value)
+    return key(10, 0) + varint(int(value))
 
 
 def target(kind_tag, body):
@@ -462,6 +476,20 @@ def cases():
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 15))))), "BadId"),
         ("dispatch-put-generation-17", "envelope",
          envelope(18, dispatch(tgt=target(2, put_target(declared=0, generation=bytes([0x5A] * 17))))), "BadId"),
+        # S4.7 folder ACL slice B: the oneof expected_head (fields 9/10). A pinned generation is exactly 16 bytes and not
+        # all zeros (BadId, as field 4); "no version" is only true (a false member names nothing: Inconsistent)
+        ("dispatch-put-pin-generation", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes([0x7E] * 16)))))), "ok"),
+        ("dispatch-put-pin-none", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", True))))), "ok"),
+        ("dispatch-put-pin-generation-empty", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", b""))))), "BadId"),
+        ("dispatch-put-pin-generation-zero", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes(16)))))), "BadId"),
+        ("dispatch-put-pin-generation-15", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("gen", bytes([0x7E] * 15)))))), "BadId"),
+        ("dispatch-put-pin-none-false", "envelope",
+         envelope(18, dispatch(tgt=target(2, put_target(declared=0, pin=("none", False))))), "Inconsistent"),
         # SEAM-08 0.14 (§3.28 "The policy guard set"): 1-32 pairs, at most 33668 bytes, kinds 0x0001-0x0006, exactly
         # one canonical SEAM-02 set. Absent reads as empty (proto3), so "missing" and "empty" are one case.
         ("dispatch-guards-one", "envelope", envelope(18, dispatch(guards=guard_set([(gk_ns(0), 1)]))), "ok"),

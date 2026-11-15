@@ -444,6 +444,7 @@ impl DerivedSink {
                 user_metadata: Vec::new(),
                 tags: Vec::new(),
             },
+            expected_head: None,
         };
         let ready = ingest_derived(
             &ctx,

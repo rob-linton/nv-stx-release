@@ -1555,6 +1555,9 @@ fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
         // S4.6 Object Lock slice 2: a lock-enabled CreateBucket and bucket ops 8/9 are sent only on a session that
         // negotiated bit 23; on any other the lb answers 501 itself (pipeline::create_bucket)
         .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
+        // S4.7 folder ACL slice B: a pinned PutTarget is sent only on a session that negotiated bit 25; a folder
+        // decision that needs a pin is refused on any other (pipeline::exec `ExecClient::begin_put`)
+        .with(Feature::EXEC_PUT_PIN)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too

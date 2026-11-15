@@ -330,6 +330,8 @@ struct Seen {
     /// S6.22 A2: the request's head-order flag, and whether it carried no condition (no head-age guard).
     tso_ordered: bool,
     unconditional: bool,
+    /// S4.7 folder ACL slice B: the G3 `HeadIs` pin the publication was asked to hold.
+    expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
 }
 
 /// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
@@ -535,6 +537,7 @@ impl Publish for Pub {
                 req.put.conditional,
                 nv_stx_object_io::pipeline::engine::PutCondition::None
             ),
+            expected_head: req.put.expected_head,
         });
         let ok = |commit_id| PublishOutcome {
             generation: req.put.generation,
@@ -1037,6 +1040,77 @@ fn deny_generation_exists_abandons() {
         io::IO_GENERATION_EXISTS,
     );
     assert_eq!((outcome, state), (Outcome::Resolved, PutState::Abandoned));
+}
+
+/// S4.7 folder ACL slice B: a PUT whose `PutTarget` carries `pin`, admitted and accepted as [`open`]'s standard stream.
+fn open_pinned<'s>(
+    fx: &mut Fx,
+    store: &'s MemStore,
+    pin: nv_stx_rpc::proto::exec::put_target::ExpectedHead,
+) -> Put<'s> {
+    let g = reserve_write(fx, A, 1);
+    let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+    let Some(nv_stx_rpc::proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+        unreachable!("put_with builds a Dispatch")
+    };
+    let Some(px::target_identity::Kind::Put(t)) = d.target.as_mut().and_then(|t| t.kind.as_mut())
+    else {
+        unreachable!("put_with targets a PUT")
+    };
+    t.expected_head = Some(pin);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    accept(fx, a, store, Seq(0xC1))
+}
+
+/// S4.7 folder ACL slice B (SEAM-05 G3 `HeadIs`, the carriage half; the guard itself is object-io's):
+/// - ALLOW: the lb's pin (a generation, or "no version") reaches the publication unchanged, and an unpinned PUT asks
+///   for none (the bucket with no folder, unchanged);
+/// - DENY: a publication refusing `IO_SELECTION_MOVED` gives no `Completed`: 23 `FAILED` with that code (never 22, never
+///   412's code), the candidate abandoned and the publisher called once (never retried by the exec server).
+#[test]
+fn s47_folder_put_the_pin_reaches_the_publication_and_a_moved_head_abandons() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use nv_stx_rpc::proto::exec::put_target::ExpectedHead as Wire;
+    for (wire, want) in [
+        (
+            Wire::ExpectedGeneration(vec![0x7E; 16]),
+            ExpectedHead::Version(InternalGenerationId::from_bytes([0x7E; 16]).unwrap()),
+        ),
+        (Wire::ExpectedNone(true), ExpectedHead::NoVersion),
+    ] {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit);
+        let mut put = open_pinned(&mut fx, &store, wire);
+        send(&fx, &mut put, b"abc");
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert_eq!(
+            publisher.seen.borrow()[0].expected_head,
+            Some(want),
+            "ALLOW: the pin reaches G3"
+        );
+    }
+    let (_fx, publisher, a, _, _, _) = published_after(Then::Commit);
+    completed(a);
+    assert_eq!(publisher.seen.borrow()[0].expected_head, None, "no pin");
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let publisher = Pub::new(Then::Fail(io::IO_SELECTION_MOVED));
+    let mut put = open_pinned(&mut fx, &store, Wire::ExpectedNone(true));
+    send(&fx, &mut put, b"abc");
+    let a = run(&fx, &mut put, &permit_abc(), &publisher);
+    refused(
+        a,
+        PutCheck::Publish,
+        RpcStatus::Failed,
+        io::IO_SELECTION_MOVED,
+    );
+    assert_eq!(publisher.count(), 1, "never retried by the exec server");
+    assert_eq!(
+        (put.outcome(), put.state()),
+        (Outcome::Resolved, PutState::Abandoned),
+        "DENY: abandoned, nothing published"
+    );
 }
 
 #[track_caller]

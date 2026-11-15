@@ -872,6 +872,7 @@ impl Case {
                 conditional: PutCondition::None,
                 generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
                 metadata: PutMetadata::default(),
+                expected_head: None,
             },
             verdict: PermitVerdict::for_test(commit, len),
             receipts,
@@ -899,6 +900,11 @@ impl Case {
     }
     pub(crate) fn with(mut self, cond: PutCondition) -> Self {
         self.put.conditional = cond;
+        self
+    }
+    /// (S4.7 folder ACL slice B) This case pinned to `pin` (G3 `HeadIs`).
+    pub(crate) fn pinned(mut self, pin: super::super::engine::ExpectedHead) -> Self {
+        self.put.expected_head = Some(pin);
         self
     }
     pub(crate) fn with_metadata(mut self, metadata: PutMetadata) -> Self {
@@ -2246,6 +2252,118 @@ fn ct_io_55_head_moved_gives_precondition_after_retry() {
     assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
     let (begins, commits, markers, rows) = counts(&md);
     assert_eq!((begins, commits, markers, rows), (2, 1, 0, 1));
+}
+
+// --- S4.7 folder ACL slice B: G3 HeadIs(Selection), the folder decision's pin (SEAM-05 §6 row 31, INV-IO-07) -------
+
+fn generation(g: u8) -> InternalGenerationId {
+    InternalGenerationId::from_bytes([g; 16]).unwrap()
+}
+
+/// ALLOW: an unchanged head publishes in one attempt (one begin, one commit: no extra round trip for the pin). A key
+/// with no head pinned to "no version" publishes; the next PUT, pinned to the version that one published, replaces it.
+#[test]
+fn s47_folder_put_an_unchanged_head_publishes_in_one_attempt() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10]).pinned(NoVersion)).unwrap();
+    let (begins, commits, _, _) = counts(&md);
+    assert_eq!((begins, commits), (1, 1), "one attempt");
+    let out = run(
+        &md,
+        &ctx,
+        &Case::new(0x12, 0x62, &[10]).pinned(Version(generation(0x11))),
+    )
+    .unwrap();
+    assert_eq!(out.version_seq, 2);
+    let (begins, commits, _, _) = counts(&md);
+    assert_eq!((begins, commits), (2, 2), "one attempt each");
+}
+
+/// DENY: a version published between the decision and the commit. Over the current version 0x11, a PUT pinned to "no
+/// version" (the decision saw a new key) and one pinned to another version each refuse `IO_SELECTION_MOVED` (guard
+/// `io.g3`) in one attempt, never 412 and never `IO_PUBLISH_CONFLICT`, and write nothing: no commit, no row, the head
+/// still 0x11 and the PUT's version absent.
+#[test]
+fn s47_folder_put_a_moved_head_refuses_selection_moved_and_publishes_nothing() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let before = counts(&md);
+    for (i, pin) in [NoVersion, Version(generation(0x13))]
+        .into_iter()
+        .enumerate()
+    {
+        let e = run(&md, &ctx, &Case::new(0x12, 0x62, &[10]).pinned(pin)).unwrap_err();
+        assert_eq!(e.code(), io::IO_SELECTION_MOVED, "{pin:?}");
+        assert_ne!(e.code(), io::IO_PRECONDITION_FAILED);
+        assert_eq!(e.guard(), GuardId::new("io.g3"));
+        assert_eq!(
+            counts(&md),
+            (before.0 + 1 + i, before.1, before.2, before.3),
+            "{pin:?}: one begin, nothing committed or written"
+        );
+    }
+    // the 0x11 version is still current: a PUT pinned to it publishes
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x14, 0x64, &[10]).pinned(Version(generation(0x11))),
+    )
+    .unwrap();
+}
+
+/// DENY (INV-IO-07, the conflict-detecting read): another writer publishes after this attempt read the head and before
+/// it commits. The commit conflicts on the head (a guard key, retried as INV-IO-52 says), the retry re-evaluates G3 on
+/// the moved head and refuses `IO_SELECTION_MOVED`: two begins, one commit attempt, no marker and only the other
+/// writer's row, never `IO_PUBLISH_CONFLICT` and never a third attempt (the miss itself is not retried).
+#[test]
+fn s47_folder_put_a_head_moved_before_commit_conflicts_then_refuses() {
+    use super::super::engine::ExpectedHead::NoVersion;
+    let ctx = context();
+    let md = Mem::default();
+    let other = Case::new(0x13, 0x63, &[10]);
+    let theirs = build(&other.req(&ctx), None).unwrap();
+    let (k, b) = row(&ctx, &theirs.head_key, &theirs.head);
+    md.0.lock().unwrap().before_commit = Some(Box::new(move |n, rows| {
+        if n == 1 {
+            rows.insert(k.clone(), (b.clone(), 1));
+        }
+    }));
+    let c = Case::new(0x11, 0x61, &[10]).pinned(NoVersion);
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_ne!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_eq!(counts(&md), (2, 1, 0, 1));
+}
+
+/// The client's condition is evaluated first (owner ruling 4). Over the current version 0x11:
+/// - DENY 412: `If-None-Match: *` with a pin that also misses gives `IO_PRECONDITION_FAILED`, never the pin's code;
+/// - DENY: an `If-Match` that holds with a pin that misses gives `IO_SELECTION_MOVED` (the miss alone), never 412;
+/// - ALLOW: the same `If-Match` with the pin on 0x11 publishes.
+#[test]
+fn s47_folder_put_client_conditions_are_evaluated_before_the_pin() {
+    use super::super::engine::ExpectedHead::{NoVersion, Version};
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let both = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfNoneMatchAny)
+        .pinned(NoVersion);
+    let e = run(&md, &ctx, &both).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED, "both fail: 412");
+    let etag = b"\"0123456789abcdef0123456789abcdef\"".to_vec();
+    let pin_only = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfMatch(etag.clone()))
+        .pinned(Version(generation(0x13)));
+    let e = run(&md, &ctx, &pin_only).unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED, "the pin alone: never 412");
+    let fine = Case::new(0x12, 0x62, &[10])
+        .with(PutCondition::IfMatch(etag))
+        .pinned(Version(generation(0x11)));
+    assert_eq!(run(&md, &ctx, &fine).unwrap().version_seq, 2);
 }
 
 /// D5 DENY (unit half of CT-IO-55; INV-IO-52): a conflict on every attempt ends `IO_PUBLISH_CONFLICT` after the

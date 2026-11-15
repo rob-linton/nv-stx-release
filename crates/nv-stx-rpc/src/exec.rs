@@ -1567,6 +1567,19 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
                     field: "target.lock_token",
                 });
             }
+            // S4.7 folder ACL slice B (SEAM-08 PutTarget oneof fields 9/10): a pinned generation is exactly 16 non-zero
+            // bytes, refused at decode as field 4 is; "no version" is only `true` (a `false` member names nothing)
+            match &p.expected_head {
+                Some(px::put_target::ExpectedHead::ExpectedGeneration(g)) => {
+                    id(g, "target.expected_generation")?;
+                }
+                Some(px::put_target::ExpectedHead::ExpectedNone(false)) => {
+                    return Err(ExecError::Inconsistent {
+                        rule: "target.expected_none is true when present",
+                    });
+                }
+                None | Some(px::put_target::ExpectedHead::ExpectedNone(true)) => {}
+            }
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {

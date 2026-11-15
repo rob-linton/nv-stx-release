@@ -303,6 +303,9 @@ pub(crate) struct Script {
     /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
     /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
     pub(crate) object_lock: bool,
+    /// (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`, as every storage of slice B does; off, it is an
+    /// older storage that would drop a PutTarget pin as an unknown field and publish unpinned.
+    pub(crate) put_pin: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
 }
@@ -353,6 +356,7 @@ impl Script {
             resolve_pin: true,
             delete_version: true,
             object_lock: true,
+            put_pin: true,
             instance_id: STORAGE_INSTANCE,
         }
     }
@@ -441,6 +445,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.object_lock {
         supported = supported.with(Feature::EXEC_OBJECT_LOCK_CONFIG);
+    }
+    if s.put_pin {
+        supported = supported.with(Feature::EXEC_PUT_PIN);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);

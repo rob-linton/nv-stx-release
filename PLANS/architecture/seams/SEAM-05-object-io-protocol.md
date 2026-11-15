@@ -1591,6 +1591,8 @@ Ordinals (0.4) [PROPOSED]:
 - `Registered` names what the fragment does with the row:
   - `0.4`: registered at its ordinal since SEAM-05 0.4.
   - `0.5`: registered at its ordinal since SEAM-05 0.5 (`IO_NOT_RELEASED`, ordinal 23, for X5-c3).
+  - `1.0`: appended and registered on the frozen 1.0 document (`IO_SELECTION_MOVED`, ordinal 31, S4.7 folder ACL
+    slice B).
   - `held`: classified, not yet registered. The ordinal is kept for this code alone (SEAM-20 §3.6 "held rule"). The
     code is registered only at that ordinal, in the change that adds its first raise site.
   - `reserved`: retired. The ordinal is never registered.
@@ -1630,6 +1632,7 @@ Ordinals (0.4) [PROPOSED]:
 | `IO_LIMIT_EXCEEDED` | Part number/size/object size limit | `limit_exceeded` | `no` | held | `EntityTooLarge`/`EntityTooSmall`/`InvalidPart`/`InvalidArgument` | none |
 | `IO_CAPABILITY_INVALID` | Expired, revoked or out-of-scope capability; the kernel re-issues it on refresh | `fenced` | `refresh` | held | internal refresh, then 503 `ServiceUnavailable` (SEAM-20 `fenced`, server-instance override) | none |
 | `IO_MAINTENANCE_REJECTED` | Proposal failed validation or apply guards; the planner replans on refresh | `state_conflict` | `refresh` | held | none (management status) | no data change |
+| `IO_SELECTION_MOVED` | (S4.7 folder ACL slice B, nv-stx's ruling of 16 November 2026) G3 `HeadIs(Selection)`: the head the W6 transaction read for update no longer selects what the PUT or COPY destination was authorized on (SEAM-08 `PutTarget.expected_head`; multipart Complete: a later slice); client conditions are evaluated first, so a failing `If-None-Match`/`If-Match` stays `IO_PRECONDITION_FAILED`. Never 412 (INV-IO-52) and never retried in the commit loop as a guard-key conflict; nv-stx-lb decides once more on a fresh policy read, then answers it | `stale_generation` | `refresh` | 1.0 | 503 `ServiceUnavailable` | nothing published; the candidate is abandoned through its `PublicationMarker` |
 
 Retry and timeout rules:
 

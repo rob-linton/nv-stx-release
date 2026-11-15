@@ -376,6 +376,15 @@ message PutTarget {
   bytes lock_token = 8;                       // S4.6 slice 3: the holder's SEAM-06 §3.8 writer-lock token, exactly 210
                                               // bytes, or empty for none (secret class: Debug shows the length); the
                                               // capability's io IoCapabilityFields (0x0501) names its lock_token_fp
+  // S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026; the §3.10 row is owed in the docs PR): the
+  // selection nv-stx-lb's folder decision was made on, which storage holds the publication to (SEAM-05 G3
+  // HeadIs(Selection), checked in the W6 transaction; a miss is IO_SELECTION_MOVED and nothing is published). Absent:
+  // no pin (a bucket with no folder, byte-identical to before). Sent only on a session that negotiated feature bit 25
+  // exec.put-pin; a storage without it would drop the unknown field and publish unpinned.
+  oneof expected_head {
+    bytes expected_generation = 9;            // the head selected this version: exactly 16 bytes, not all zero
+    bool expected_none = 10;                  // the head selected nothing (no head, no current version); true only
+  }
 }
 
 // S4.6 (pilot): one S3 tag; the wire shape of SEAM-03's ObjectTags Tag and md-lb-adapter Tag.

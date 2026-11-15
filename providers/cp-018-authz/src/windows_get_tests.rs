@@ -919,3 +919,270 @@ fn s47_folder_delete_each_sides_refusal_counts_for_that_side_only() {
         "{why:?}"
     );
 }
+
+// --- S4.7 folder ACL slice B: PutObject, the CopyObject destination and CreateMultipartUpload (SEAM-14 §3.10 L1501
+// [PROPOSED] "new key: FILE_ADD_FILE on the parent; existing key: FILE_WRITE_DATA on the object") ---------------------
+
+const ADD_FILE: u32 = super::FILE_ADD_FILE;
+const WRITE: u32 = super::PUT_OVERWRITE_RIGHTS;
+const ADD_DENIED: Composed = Composed::WindowsDenied {
+    ungranted: ADD_FILE,
+};
+const WRITE_DENIED: Composed = Composed::WindowsDenied { ungranted: WRITE };
+
+/// The composed PUT of a new key `depth` implicit folders below folder `c`, by the user RID 1001.
+fn add_file(product: DecisionEffect, c: &[u8], depth: u32) -> (Composed, Option<WindowsRefused>) {
+    let user = bytes(&acct(1001));
+    super::windows_decide(
+        product,
+        at(c, depth),
+        Some(&mapped(&user)),
+        // a new key has no object, so no owner: the request never reads it
+        ObjectOwner::Other,
+        T,
+        super::WindowsRequest::AddFile,
+    )
+}
+
+/// The composed overwrite of an existing object `depth` implicit folders below folder `c`, by the user RID 1001,
+/// whose current version's owner is `owner`.
+fn overwrite(
+    product: DecisionEffect,
+    c: &[u8],
+    depth: u32,
+    owner: ObjectOwner,
+) -> (Composed, Option<WindowsRefused>) {
+    let user = bytes(&acct(1001));
+    super::windows_decide(
+        product,
+        at(c, depth),
+        Some(&mapped(&user)),
+        owner,
+        T,
+        super::WindowsRequest::Object(WRITE),
+    )
+}
+
+/// The rights are the MS-DTYP values: `FILE_ADD_FILE` is the bit of `FILE_WRITE_DATA` (0x2), and neither is
+/// `FILE_READ_DATA`.
+#[test]
+fn s47_folder_put_the_rights_are_the_ms_dtyp_bits() {
+    assert_eq!(ADD_FILE, 0x0000_0002);
+    assert_eq!(WRITE, 0x0000_0002);
+    assert_ne!(ADD_FILE, READ);
+    assert_eq!(super::WindowsRequest::AddFile.rights(), ADD_FILE);
+}
+
+/// A new key under a folder: ALLOW with `FILE_ADD_FILE` granted container-inheritably (on the folder itself at depth
+/// 0 and on an implicit parent at depths 1 and 2), and with it granted on the folder alone (not inheritable) at depth
+/// 0. DENY: with nothing granted on the parent; with `FILE_ADD_FILE` granted object-inheritably only (it never reaches
+/// a container); with the folder's own grant at depth 1 (a non-inheritable ACE stops at the folder); and with a
+/// read-only folder. A product deny stands first, the layer not evaluated.
+#[test]
+fn s47_folder_put_a_new_key_needs_file_add_file_on_its_parent() {
+    let ci = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    for depth in [0, 1, 2] {
+        assert_eq!(
+            add_file(DecisionEffect::Allow, &ci, depth),
+            (Composed::Allowed, None),
+            "ALLOW a CI grant at depth {depth}"
+        );
+    }
+    let own = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        0,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &own, 0),
+        (Composed::Allowed, None),
+        "ALLOW the folder's own grant for a direct child"
+    );
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &own, 1),
+        (ADD_DENIED, None),
+        "DENY: a non-inheritable grant stops at the folder"
+    );
+    let oi = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI | IO,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    for depth in [0, 1] {
+        assert_eq!(
+            add_file(DecisionEffect::Allow, &oi, depth),
+            (ADD_DENIED, None),
+            "DENY an OI-only grant at depth {depth}"
+        );
+    }
+    let read = canonical(vec![ace(ace_type::ACCESS_ALLOWED, OI | CI, acct(1001))]);
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &read, 1),
+        (ADD_DENIED, None),
+        "DENY a read-only folder"
+    );
+    assert_eq!(
+        add_file(DecisionEffect::Deny(DenyReason::ActionNotPermitted), &ci, 1),
+        (
+            Composed::ProductDenied(DenyReason::ActionNotPermitted),
+            None
+        ),
+        "DENY: the product deny first"
+    );
+}
+
+/// `CONTAINER_INHERIT | NO_PROPAGATE_INHERIT` grants `FILE_ADD_FILE` on the folder and its direct subfolder only: ALLOW
+/// at depths 0 and 1, DENY at depth 2. A container-inheritable deny of `FILE_ADD_FILE` for the caller denies even
+/// beside a grant, and a container's `CREATOR OWNER` grant names nobody (a container has no known owner), so it never
+/// grants a new key.
+#[test]
+fn s47_folder_put_a_new_key_by_level_no_propagate_deny_and_creator_owner() {
+    let np = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI | NP,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    for depth in [0, 1] {
+        assert_eq!(
+            add_file(DecisionEffect::Allow, &np, depth),
+            (Composed::Allowed, None),
+            "ALLOW at depth {depth}"
+        );
+    }
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &np, 2),
+        (ADD_DENIED, None),
+        "DENY at depth 2"
+    );
+    let denied = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, CI, ADD_FILE, acct(1001)),
+        masked(ace_type::ACCESS_ALLOWED, CI, ADD_FILE, acct(1001)),
+    ]);
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &denied, 1),
+        (ADD_DENIED, None),
+        "DENY: the deny ACE"
+    );
+    let co = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI,
+        ADD_FILE,
+        well_known::CREATOR_OWNER,
+    )]);
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &co, 1),
+        (ADD_DENIED, None),
+        "DENY: a container's CREATOR OWNER grants nobody"
+    );
+}
+
+/// An overwrite is decided on the object's own descriptor with the replaced version's owner:
+/// - a `CREATOR OWNER: FILE_WRITE_DATA` object-inheritable grant ALLOWS the caller's own object (`Caller`) and DENIES
+///   another's (`Other`) and an unknown owner's;
+/// - a `FILE_ADD_FILE` grant on the parent alone never lets a caller overwrite (DENY), and a `FILE_WRITE_DATA` grant on
+///   the object alone ALLOWS an overwrite while it never creates a new key (DENY `add_file`): the two requests ask
+///   different descriptors.
+#[test]
+fn s47_folder_put_an_overwrite_needs_file_write_data_with_creator_owner() {
+    let co = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI,
+        WRITE,
+        well_known::CREATOR_OWNER,
+    )]);
+    assert_eq!(
+        overwrite(DecisionEffect::Allow, &co, 1, ObjectOwner::Caller),
+        (Composed::Allowed, None),
+        "ALLOW the caller's own object"
+    );
+    assert_eq!(
+        overwrite(DecisionEffect::Allow, &co, 1, ObjectOwner::Other),
+        (WRITE_DENIED, None),
+        "DENY another owner's object"
+    );
+    assert_eq!(
+        overwrite(DecisionEffect::Allow, &co, 1, ObjectOwner::Unknown),
+        (WRITE_DENIED, None),
+        "DENY an unknown owner"
+    );
+    let parent_only = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI | IO,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    assert_eq!(
+        overwrite(DecisionEffect::Allow, &parent_only, 1, ObjectOwner::Caller),
+        (WRITE_DENIED, None),
+        "DENY: the parent's FILE_ADD_FILE is no overwrite right"
+    );
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &parent_only, 1),
+        (Composed::Allowed, None),
+        "paired positive: it creates a new key"
+    );
+    let object_only = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI | IO,
+        WRITE,
+        acct(1001),
+    )]);
+    assert_eq!(
+        overwrite(DecisionEffect::Allow, &object_only, 1, ObjectOwner::Other),
+        (Composed::Allowed, None),
+        "ALLOW an overwrite granted on the object"
+    );
+    assert_eq!(
+        add_file(DecisionEffect::Allow, &object_only, 1),
+        (ADD_DENIED, None),
+        "DENY: an object grant creates nothing in the parent"
+    );
+}
+
+/// Every refusal denies: no mapping for the caller (no token) denies a new key and an overwrite alike, and a deny ACE
+/// naming another account SID (the group rule) denies a new key whatever is granted.
+#[test]
+fn s47_folder_put_refusals_deny() {
+    let open = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI | CI,
+        ADD_FILE,
+        acct(1001),
+    )]);
+    for req in [
+        super::WindowsRequest::AddFile,
+        super::WindowsRequest::Object(WRITE),
+    ] {
+        let (composed, refused) = super::windows_decide(
+            DecisionEffect::Allow,
+            at(&open, 1),
+            None,
+            ObjectOwner::Caller,
+            T,
+            req,
+        );
+        assert_eq!(
+            composed,
+            Composed::WindowsDenied {
+                ungranted: req.rights()
+            },
+            "{req:?}"
+        );
+        assert!(refused.is_some(), "{req:?}: the refusal's reason beside it");
+    }
+    let foreign = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, CI, ADD_FILE, acct(1002)),
+        masked(ace_type::ACCESS_ALLOWED, CI, ADD_FILE, acct(1001)),
+    ]);
+    let (composed, refused) = add_file(DecisionEffect::Allow, &foreign, 1);
+    assert_eq!(composed, ADD_DENIED);
+    assert_eq!(refused, Some(WindowsRefused::ForeignAccountDeny));
+}

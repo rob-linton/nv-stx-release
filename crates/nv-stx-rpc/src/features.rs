@@ -71,11 +71,18 @@ impl Feature {
     /// storage without it would drop the field as unknown and serve whatever its head selects, so the lb sends the pin
     /// only when it is negotiated, and without it treats a `ReadPolicyState` `caller_is_owner` as unknown (fail closed).
     pub const META_RESOLVE_PIN: Feature = Feature(24);
+    /// (S4.7 folder ACL slice B, nv-stx's SEAM-08 ruling of 16 November 2026) EXEC `PutTarget` oneof `expected_head`
+    /// (fields 9 `expected_generation`, 10 `expected_none`): the storage publishes only while the key's head selects
+    /// that version (or nothing), checked in the W6 transaction (SEAM-05 G3 `HeadIs`), and refuses
+    /// `IO_SELECTION_MOVED` otherwise. A storage without it would drop the fields as unknown and publish unpinned, so
+    /// the lb sends a pin only when it is negotiated and, in a bucket whose folder decision needs one, refuses the
+    /// request without it (fail closed, never decided unpinned).
+    pub const EXEC_PUT_PIN: Feature = Feature(25);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 26] = [
+    pub const ALL: [Feature; 27] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -101,6 +108,7 @@ impl Feature {
         Feature::EXEC_DELETE_VERSION,
         Feature::EXEC_OBJECT_LOCK_CONFIG,
         Feature::META_RESOLVE_PIN,
+        Feature::EXEC_PUT_PIN,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -142,6 +150,7 @@ impl Feature {
             22 => "exec.delete-version",
             23 => "exec.object-lock-config",
             24 => "meta.resolve-pin",
+            25 => "exec.put-pin",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -160,8 +169,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-24 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_01FF_FFFF);
+    /// Every registered bit (bits 0-25 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_03FF_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -325,7 +334,7 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 26);
+        assert_eq!(all.unregistered().bits().count(), 128 - 27);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
@@ -335,6 +344,7 @@ mod tests {
             || b == 22
             || b == 23
             || b == 24
+            || b == 25
             || b == 64));
         assert_eq!(
             FeatureSet::from_bits(1 << 30 | 1 << 127)
@@ -358,6 +368,11 @@ mod tests {
             Feature::from_bit(24).map(Feature::name),
             Some("meta.resolve-pin")
         );
+        assert_eq!(
+            Feature::from_bit(25).map(Feature::name),
+            Some("exec.put-pin")
+        );
+        assert_eq!(Feature::from_bit(26), None, "bit 26 is still reserved");
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),
             Some("transport.local-relay")

@@ -843,6 +843,8 @@ fn the_lb_offers_the_agreed_features() {
             // S4.6 Object Lock slice 2: bit 23, so a lock-enabled create or ops 8/9 go out only to a storage
             // offering it too
             .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
+            // S4.7 folder ACL slice B: bit 25, so a pinned PutTarget goes out only to a storage offering it too
+            .with(Feature::EXEC_PUT_PIN)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)

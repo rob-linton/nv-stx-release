@@ -1220,6 +1220,12 @@ pub(crate) enum WindowsAccess {
     /// A DeleteObject (current or named version): `DELETE` on the object OR `FILE_DELETE_CHILD` on its parent
     /// container, the one [`depth_below`] levels below the nearest explicit folder (SEAM-14 §3.10 L1504 [PROPOSED]).
     Delete,
+    /// (S4.7 folder ACL slice B, SEAM-14 §3.10 L1501 [PROPOSED]) A PutObject, a CopyObject destination or a
+    /// CreateMultipartUpload of the current key: what the head selected decides the request. No version (a new key):
+    /// `FILE_ADD_FILE` on the parent container; a version (an overwrite, a delete marker included): `FILE_WRITE_DATA`
+    /// on the object's descriptor, inherited with that version's owner. A selection the read cannot pin (no answer, or
+    /// bit 24 not negotiated) is no decision: the layer denies (fail closed, never decided unpinned).
+    Put,
 }
 
 /// (S4.7) The Windows layer of one GetObject, HeadObject or copy source read, applied to the product `decision` over `snapshot` (the
@@ -1287,13 +1293,14 @@ fn windows_layer(
     // SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
     // CREATOR OWNER, and only for a version the request named validly and the read can pin (otherwise the owner is
     // unknown); never rendered, logged or carried further
-    let (caller_is_owner, _) = owner_pin(w.ask, answer);
+    // (S4.7 folder ACL slice B) a PUT's request is chosen by what the head selected, the selection the PUT is pinned to
+    let (caller_is_owner, selection) = owner_pin(w.ask, answer);
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
         depth,
         answer.caller_mapping.as_ref(),
-        caller_is_owner,
+        (caller_is_owner, selection),
         w,
     );
     if !stands {
@@ -1398,7 +1405,7 @@ fn windows_lets_stand(
     canonical: &[u8],
     depth: u32,
     caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    caller_is_owner: Option<bool>,
+    (caller_is_owner, selection): (Option<bool>, Option<EvaluatedSelection>),
     w: WindowsInputs<'_>,
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
@@ -1418,9 +1425,29 @@ fn windows_lets_stand(
         valid_until_ms: c.valid_until_ms,
     });
     // (S4.7 folder ACL slice A) a DELETE's parent container is the one `depth` levels below the folder
-    let request = match w.access {
-        WindowsAccess::Read => WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS),
-        WindowsAccess::Delete => WindowsRequest::Delete,
+    let request = match (w.access, selection) {
+        (WindowsAccess::Read, _) => {
+            WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS)
+        }
+        (WindowsAccess::Delete, _) => WindowsRequest::Delete,
+        // SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one (a delete
+        // marker's key included) is overwritten under its own descriptor and current owner
+        (WindowsAccess::Put, Some(EvaluatedSelection::NoVersion)) => WindowsRequest::AddFile,
+        (WindowsAccess::Put, Some(EvaluatedSelection::Version(_))) => {
+            WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::PUT_OVERWRITE_RIGHTS)
+        }
+        // SEAM-14 INV-AUZ-24: a PUT whose selection cannot be pinned is never decided; a product deny still stands as
+        // the evaluator's own
+        (WindowsAccess::Put, None) => {
+            if !matches!(product, nv_stx_auth::decision::DecisionEffect::Allow) {
+                return true;
+            }
+            tracing::debug!(
+                access = ?w.access,
+                "authz: a folder PUT whose selection cannot be pinned; denied"
+            );
+            return false;
+        }
     };
     let (composed, refused) = windows_decide(
         product,
@@ -1452,7 +1479,7 @@ fn windows_lets_stand(
     _canonical: &[u8],
     _depth: u32,
     _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    _caller_is_owner: Option<bool>,
+    _owner: (Option<bool>, Option<EvaluatedSelection>),
     _w: WindowsInputs<'_>,
 ) -> bool {
     tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");

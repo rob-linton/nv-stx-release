@@ -237,6 +237,7 @@ fn put_req(len: u64) -> PutRequest {
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
         metadata: PutMetadata::default(),
+        expected_head: None,
     }
 }
 

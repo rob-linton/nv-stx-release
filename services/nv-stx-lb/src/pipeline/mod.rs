@@ -1299,6 +1299,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Some(authz::WindowsAccess::Read)
             }
             S3OperationId::DeleteObject => Some(authz::WindowsAccess::Delete),
+            // (S4.7 folder ACL slice B) a PutObject, and a CreateMultipartUpload (advisory: its early refusal; the
+            // Complete is decided again, the Create decision never carries): FILE_ADD_FILE on the parent for a new key,
+            // FILE_WRITE_DATA on the object for an overwrite (SEAM-14 §3.10 L1501 [PROPOSED]); a PutObject is pinned
+            // to the selection its decision was made on (`Decided::evaluated_selection`, PutTarget.expected_head)
+            S3OperationId::PutObject | S3OperationId::CreateMultipartUpload => {
+                Some(authz::WindowsAccess::Put)
+            }
             _ => None,
         };
         let windows_op = windows_access.is_some();
@@ -1306,6 +1313,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // one its normalization makes), whose owner resolves CREATOR OWNER; a versionId it refuses leaves the owner
         // unknown
         let (folder_chain, too_long) = match key {
+            // (S4.7 folder ACL slice B) a write names the key's current version, never a versionId
+            Some(k) if windows_access == Some(authz::WindowsAccess::Put) => {
+                authz::folder_ask_of(k, Ok::<_, core::convert::Infallible>(None))
+            }
             Some(k) if windows_op => authz::folder_ask_of(
                 k,
                 nv_stx_cp_021_s3::adapter::version_selector(p.raw_query())
@@ -1915,6 +1926,29 @@ impl<C: MonotonicClock> Pipeline<C> {
                     decided.evaluated_selection.is_some()
                         && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED
                 };
+                // S4.7 folder ACL slice B (nv-stx's SEAM-05 ruling of 16 November 2026): storage's W6 transaction found
+                // the head moved off the selection this PutObject's folder decision was made on (IO_SELECTION_MOVED,
+                // nothing published). The body is spent, so the PUT is not sent again: the policy read and the decision
+                // run once more, fresh, and a refusal there is the answer; otherwise the move is (503 by its kind,
+                // never 412), and the client's retry is decided and pinned anew
+                if p.op() == S3OperationId::PutObject
+                    && decided.evaluated_selection.is_some()
+                    && answered
+                        .as_ref()
+                        .is_err_and(|e| e.error().code() == nv_stx_errors::io::IO_SELECTION_MOVED)
+                {
+                    // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                    tracing::info!(
+                        err.code = nv_stx_errors::io::IO_SELECTION_MOVED.name(),
+                        "a pinned PUT found the head moved at publication; decided once more"
+                    );
+                    let again = Box::pin(self.redecide_decision(&parts, &header, ev, bucket)).await;
+                    return match (again, answered) {
+                        (Err((e, stage)), _) => fail(e, stage),
+                        (Ok(()), Err(e)) => fail(e, Stage::Relay),
+                        (Ok(()), Ok(_)) => fail(S3Error::code(err::ERR_INTERNAL), Stage::Relay),
+                    };
+                }
                 let answered = match answered {
                     Err(e) if (from_cache && moved(&e)) || pin_moved(&e) => {
                         if pin_moved(&e) {
@@ -1976,6 +2010,28 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             }
         }
+    }
+
+    /// (S4.7 folder ACL slice B) The decision of a PutObject made once more after storage refused its pin
+    /// (`IO_SELECTION_MOVED`): a fresh read #2 (never the cache), with the same folder prefixes, and the decision on it.
+    /// Nothing is relayed (the body is spent). `Ok`: the fresh decision allows (the move stays the answer).
+    ///
+    /// # Errors
+    /// The fresh read's or decision's refusal, at `Stage::Authz`: the request's answer.
+    async fn redecide_decision(
+        &self,
+        parts: &authz::DecideParts<'_>,
+        header: &MetaHeader,
+        ev: &nv_stx_s3::op::VerifiedRequestEvidence,
+        bucket: &[u8],
+    ) -> Result<(), (S3Error, Stage)> {
+        let authz_fail = |code| (S3Error::code(code), Stage::Authz);
+        let folders = parts.windows.map_or(authz::FolderAsk::none(), |w| w.ask);
+        let answer = authz::read_policy_state(&self.meta, header, ev, bucket, parts.key, folders)
+            .await
+            .map_err(authz_fail)?;
+        authz::decide(parts, &answer).map_err(authz_fail)?;
+        Ok(())
     }
 
     /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved, or a

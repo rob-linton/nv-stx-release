@@ -232,6 +232,8 @@ pub(crate) struct Double {
     pub(crate) missing: Mutex<bool>,
     /// (S4.7 task 3) Storage offers no bit 24 `meta.resolve-pin` (a storage before the pin).
     pub(crate) no_resolve_pin: bool,
+    /// (S4.7 folder ACL slice B) Storage offers no bit 25 `exec.put-pin` (a storage before the PUT pin).
+    pub(crate) no_put_pin: bool,
     /// (S4.7 task 3, the lineage pin) Heads of other keys, as they stand when their policy is read: (namespace, bucket
     /// name, key, the generation the head selects, its writer). A policy read of such a key with no version ID, or
     /// `null`, compares the caller with that writer and answers that generation in field 13 (a lineage source written
@@ -641,6 +643,7 @@ impl Double {
             expected_requests: Mutex::new(Vec::new()),
             missing: Mutex::new(false),
             no_resolve_pin: false,
+            no_put_pin: false,
             key_heads: Vec::new(),
             omit_evaluated: false,
         }

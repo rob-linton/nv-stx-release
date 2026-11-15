@@ -800,12 +800,19 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
         sealer: Option<Box<dyn RecordSealer + 's>>,
     ) -> Result<Self, PutRefused> {
-        let (generation, declared_len, part, metadata) = match &admitted.target {
+        let (generation, declared_len, part, metadata, expected_head) = match &admitted.target {
             AdmittedTarget::Put {
                 generation,
                 declared_len,
                 metadata,
-            } => (*generation, *declared_len, None, metadata.clone()),
+                expected_head,
+            } => (
+                *generation,
+                *declared_len,
+                None,
+                metadata.clone(),
+                *expected_head,
+            ),
             // a part stores no metadata (the version's comes at Complete)
             AdmittedTarget::Part {
                 generation,
@@ -818,6 +825,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 *declared_len,
                 Some((*upload_id, *part_number, *checksum_alg)),
                 PutMetadata::default(),
+                None,
             ),
             _ => return Err(internal(PutCheck::Engine)),
         };
@@ -867,6 +875,9 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             conditional: PutCondition::None,
             generation,
             metadata,
+            // SEAM-05 INV-IO-07: (S4.7 folder ACL slice B) the lb's PutTarget pin, held by the publication's G3 HeadIs
+            // on the head it reads for update in W6 (a part publishes no version and carries none)
+            expected_head,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // q79 C7 (XO ruling of 13 November 2026): a part of more than one page's records is admitted; its commit stages
@@ -2648,6 +2659,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // S4.6 slice 3: the holder's PUT is never answered before its guarded publication (two-sync)
             && self.writer.is_none()
             && matches!(self.req.conditional, PutCondition::None)
+            // SEAM-05 INV-IO-01: (S4.7 folder ACL slice B) a pinned PUT is never answered before the W6 transaction that
+            // holds its G3 HeadIs: a moved head must refuse it (IO_SELECTION_MOVED), never be found after an answer
+            && self.req.expected_head.is_none()
             && (ready.inline().is_none() || self.holds_deferred())
             && (chunk_count(ready.receipts().len()) == 0 || chained)
             && raw
@@ -2775,7 +2789,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 )
         });
         // q87 MP1: an UploadPart is held as a PUT is (its OBJECT_META is v3, with the part section)
+        // (S4.7 folder ACL slice B) a pinned PUT is never answered early (`early_eligible`), so it holds nothing either
         if matches!(self.req.conditional, PutCondition::None)
+            && self.req.expected_head.is_none()
             && raw
             && self.object_meta_fits(0, false)
             && let Some(ingest) = self.ingest.as_mut()

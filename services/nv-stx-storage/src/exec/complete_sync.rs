@@ -263,6 +263,7 @@ pub(crate) fn complete_early(
             conditional: PutCondition::None,
             generation: req.generation,
             metadata: PutMetadata::default(),
+            expected_head: None,
         },
         verdict,
         ready,

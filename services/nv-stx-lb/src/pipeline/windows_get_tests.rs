@@ -7,6 +7,7 @@
 //! A GetObject is "authorized" when it reaches the relay (no EXEC pool: the not-ready 503, as every GET test here); a
 //! HeadObject is served from the double's plan.
 
+use nv_stx_rpc::proto::exec::put_target as px_pin;
 use prost::Message as _;
 
 use super::*;
@@ -540,7 +541,9 @@ fn s47_a_cached_no_folder_decision_is_refused_stale_after_the_first_create() {
 }
 
 /// Hot path: a bucket that never had a folder reads exactly as before S4.7: two reads for the first GET, none for the
-/// cached second; read #1 names no prefix; and a PutObject's read #2 names none either.
+/// cached second; read #1 names no prefix. (S4.7 folder ACL slice B) A PutObject is decided under a folder now, so,
+/// as a GET's, its read #2 names the key's chain in every bucket (whether the bucket has a folder is that read's own
+/// answer); still two reads, and the bucket that never had one is decided as before.
 #[test]
 fn s47_a_bucket_that_never_had_a_folder_reads_as_before() {
     let (a, d) = answers(
@@ -563,10 +566,12 @@ fn s47_a_bucket_that_never_had_a_folder_reads_as_before() {
     );
     let put = signed("PUT", "/own/dir/k", &[("content-length", "0")]);
     let (_, d) = one("p-s47-hot-put", world(), put);
-    assert!(
-        d.folder_requests.lock().unwrap().iter().all(Vec::is_empty),
-        "a PutObject sends no prefix"
+    assert_eq!(
+        *d.folder_requests.lock().unwrap(),
+        vec![Vec::new(), vec![b"dir/".to_vec()]],
+        "a PutObject's read #1 names no prefix and its read #2 the key's chain, as a GET's"
     );
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "still two reads");
 }
 
 /// The policy cache never keeps a folder bucket's answer, and a refresh that finds the bucket now has folders lands
@@ -2190,4 +2195,394 @@ fn s47_folder_delete_delete_objects_answers_each_windows_deny_per_key_the_first_
         (403, Stage::Authz, auz::AUZ_DENIED.into())
     );
     assert!(deleted.lock().unwrap().is_empty());
+}
+
+// --- S4.7 folder ACL slice B: PutObject, the CopyObject destination and CreateMultipartUpload under a folder (SEAM-14
+// §3.10 L1501 [PROPOSED]: FILE_ADD_FILE on the parent for a new key, FILE_WRITE_DATA on the object for an overwrite),
+// and the PUT pin (SEAM-08 PutTarget.expected_head, bit 25; SEAM-05 G3 HeadIs, IO_SELECTION_MOVED) ------------------
+
+/// `FILE_WRITE_DATA`, which is `FILE_ADD_FILE` on a directory (MS-DTYP 2.4.3: one bit, 0x2).
+const WRITE: u32 = 0x2;
+
+/// [`creator_owner_world_of`] whose bucket policy also grants OTHER `s3:PutObject`, so the product layer allows every
+/// PUT here (OWNER owns the bucket) and only the Windows layer tells the callers apart.
+fn put_world(canonical: Vec<u8>, owners: Vec<double::OwnerRow>) -> Double {
+    let mut d = creator_owner_world_of(canonical, owners);
+    let other = nv_stx_types::id::PrincipalId::from_bytes(OTHER)
+        .unwrap()
+        .to_text();
+    d.policy_document = Some(
+        format!(
+            r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{other}"}}],"actions":["s3:GetObject","s3:GetObjectVersion","s3:PutObject"],"resources":[{{"prefix":""}}]}}]}}"#
+        )
+        .into_bytes(),
+    );
+    d
+}
+
+/// A PutObject of `own/dir/k` with `Expect: 100-continue` and a 5-byte body (never read: every answer here comes before
+/// `Accepted`), signed for `akid`/`secret`.
+fn put_as(akid: &str, secret: &str) -> Vec<u8> {
+    signed_query_at(
+        "PUT",
+        NAME,
+        "/own/dir/k",
+        "",
+        &[("content-length", "5"), ("expect", "100-continue")],
+        akid,
+        secret,
+        0,
+    )
+}
+
+fn put_owner() -> Vec<u8> {
+    put_as(OWNER_KEY, SECRET)
+}
+
+fn put_other() -> Vec<u8> {
+    put_as(OTHER_KEY, OTHER_SECRET)
+}
+
+/// `reqs` through one pipeline over a storage that answers each PutObject `Dispatch` with the next of `refusals` (past
+/// them: [`ENDED`], "storage admitted it"); the answers, every `Dispatch` storage saw, and the double.
+fn put_run(
+    tag: &str,
+    d: Double,
+    refusals: Vec<(nv_stx_rpc::status::RpcStatus, ErrorCode)>,
+    reqs: Vec<Vec<u8>>,
+) -> (Vec<Answer>, Vec<PutSeen>, Arc<Double>) {
+    let (a, seen, written, d) = put_through_storage(
+        tag,
+        d,
+        refusals,
+        1,
+        reqs.into_iter().map(|r| (0, r)).collect(),
+    );
+    assert!(
+        written.is_empty(),
+        "no 100 Continue: {:?}",
+        String::from_utf8_lossy(&written)
+    );
+    (a, seen, d)
+}
+
+/// The answer of a PUT storage admitted (the harness ends it with [`ENDED`]).
+fn assert_put_dispatched(a: &Answer, what: &str) {
+    assert_eq!(
+        a.code,
+        err::ERR_UNSUPPORTED,
+        "ALLOW {what}: dispatched, got {} {:?} {}",
+        a.response.status,
+        a.code.name(),
+        s3_code(a)
+    );
+}
+
+fn pin_version(g: nv_stx_types::id::InternalGenerationId) -> Option<px_pin::ExpectedHead> {
+    Some(px_pin::ExpectedHead::ExpectedGeneration(
+        g.as_bytes().to_vec(),
+    ))
+}
+
+/// A new key (no head) under a folder:
+/// - ALLOW: `FILE_ADD_FILE` on the parent (the folder itself, an ACE that applies to it) lets the user put it; the
+///   Dispatch is pinned to "no version" (`expected_none`), decided on reads #1 and #2 with no extra round trip;
+/// - DENY: a folder granting the user only `FILE_READ_DATA` refuses it 403 `AccessDenied`, no Dispatch;
+/// - DENY: on the allowing fixture, B (mapped, granted `s3:PutObject` by the bucket policy, not named by the ACE) is
+///   refused 403, no Dispatch;
+/// - DENY: an inherit-only ACE (it reaches the folder's children, never the folder) grants the parent nothing.
+#[test]
+fn s47_folder_put_a_new_key_needs_file_add_file_on_its_parent() {
+    let (a, seen, d) = put_run(
+        "p-s47put-new-allow",
+        missing_key(put_world(sd(&[(ALLOW, CI, WRITE, user())]), Vec::new())),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_put_dispatched(&a[0], "a new key under FILE_ADD_FILE");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].expected_head,
+        Some(px_pin::ExpectedHead::ExpectedNone(true)),
+        "pinned to no version"
+    );
+    assert_eq!(seen[0].reads, 2, "reads #1 and #2 only");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 2, "no extra round trip");
+    assert!(
+        d.folder_requests
+            .lock()
+            .unwrap()
+            .contains(&vec![b"dir/".to_vec()]),
+        "read #2 named the key's chain"
+    );
+    for (what, canonical, req) in [
+        (
+            "FILE_READ_DATA only",
+            sd(&[(ALLOW, OI | CI, READ, user())]),
+            put_owner(),
+        ),
+        (
+            "B, not named",
+            sd(&[(ALLOW, CI, WRITE, user())]),
+            put_other(),
+        ),
+        (
+            "an inherit-only grant",
+            sd(&[(ALLOW, CI | 0x08, WRITE, user())]),
+            put_owner(),
+        ),
+    ] {
+        let (a, seen, _) = put_run(
+            "p-s47put-new-deny",
+            missing_key(put_world(canonical, Vec::new())),
+            Vec::new(),
+            vec![req],
+        );
+        assert_refused(&a[0], 403, "AccessDenied", what);
+        assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED), "{what}");
+        assert!(seen.is_empty(), "{what}: no Dispatch");
+    }
+}
+
+/// An overwrite (the key has a head) under a folder whose only write grant is `CREATOR OWNER: FILE_WRITE_DATA`,
+/// object-inheritable:
+/// - ALLOW: the owner A (who put the current version) overwrites it; the Dispatch is pinned to the version decided on;
+/// - DENY: B (granted by the bucket policy, "Other" to the version) is refused 403 with no Dispatch;
+/// - DENY: `FILE_ADD_FILE` on the parent alone (container-inheritable, so not on the object) does not let A overwrite;
+/// - DENY: an existing key whose owner is not answered (no selection to pin) is refused, whatever the folder grants.
+#[test]
+fn s47_folder_put_an_overwrite_needs_file_write_data_with_creator_owner() {
+    let (a, seen, _) = put_run(
+        "p-s47put-over",
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        ),
+        Vec::new(),
+        vec![put_owner(), put_other()],
+    );
+    assert_put_dispatched(&a[0], "the owner's overwrite under CREATOR OWNER");
+    assert_refused(&a[1], 403, "AccessDenied", "B's overwrite of A's version");
+    assert_eq!(a[1].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(seen.len(), 1, "one Dispatch, the owner's: {seen:?}");
+    assert_eq!(
+        seen[0].expected_head,
+        pin_version(double::golden_generation()),
+        "pinned to the version decided on"
+    );
+    let (a, seen, _) = put_run(
+        "p-s47put-over-parent",
+        put_world(sd(&[(ALLOW, CI, WRITE, user())]), vec![put_by(None, OWNER)]),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "an overwrite with FILE_ADD_FILE only",
+    );
+    assert!(seen.is_empty(), "no Dispatch");
+    // DENY (fail closed): an existing key whose owner is not answered has no selection to pin, so it is never decided
+    // under the folder, even for a user the folder grants FILE_WRITE_DATA outright
+    let (a, seen, _) = put_run(
+        "p-s47put-over-unknown",
+        put_world(sd(&[(ALLOW, OI | CI, WRITE, user())]), Vec::new()),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "an overwrite with no selection");
+    assert!(seen.is_empty(), "no Dispatch");
+}
+
+/// The PUT pin, under `CREATOR OWNER: FILE_WRITE_DATA`:
+/// - DENY: storage's W6 finds the head moved off the pinned version (`IO_SELECTION_MOVED`: nothing published). The lb
+///   decides once more on a fresh read #2 (A still owns the head: allowed) and does not send the PUT again (the body is
+///   spent): 503 `ServiceUnavailable` with `IO_SELECTION_MOVED`, never 412; one Dispatch, one extra read;
+/// - DENY: B's overwrite landed while A's PUT was in flight: the fresh decision finds B's version, so A is "Other" and
+///   the answer is the refusal, 403 `AccessDenied`; still one Dispatch.
+#[test]
+fn s47_folder_put_pin_a_moved_head_publishes_nothing_redecides_once_then_503() {
+    let moved = (
+        nv_stx_rpc::status::RpcStatus::Failed,
+        nv_stx_errors::io::IO_SELECTION_MOVED,
+    );
+    let world = || {
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        )
+    };
+    let (a, seen, d) = put_run("p-s47put-moved", world(), vec![moved], vec![put_owner()]);
+    assert_refused(&a[0], 503, "ServiceUnavailable", "a moved head");
+    assert_eq!(a[0].code, nv_stx_errors::io::IO_SELECTION_MOVED);
+    assert_ne!(a[0].response.status, 412, "never PreconditionFailed");
+    assert_eq!(seen.len(), 1, "never sent again: {seen:?}");
+    assert_eq!(
+        seen[0].expected_head,
+        pin_version(double::golden_generation())
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        2 + 2,
+        "reads #1 and #2, then both once more, fresh"
+    );
+    let d = world();
+    d.overwrites.lock().unwrap().push((pin_gen(0x94), OTHER));
+    let (a, seen, _) = put_run("p-s47put-moved-other", d, vec![moved], vec![put_owner()]);
+    assert_refused(&a[0], 403, "AccessDenied", "A after B's overwrite landed");
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(seen.len(), 1, "one Dispatch");
+}
+
+/// Bit 25 `exec.put-pin`, and the bucket with no folder:
+/// - DENY: a folder decision on a session without bit 25 (an older storage) is refused 503 `AUZ_DEPENDENCY_UNAVAILABLE`
+///   with no Dispatch: never sent unpinned;
+/// - ALLOW: a bucket that never had a folder puts as before on the same session (no pin is needed), and with or
+///   without the bit its PutTarget carries no field 9 or 10 and the same fields; two reads, one Dispatch.
+#[test]
+fn s47_folder_put_without_the_hello_bit_a_folder_put_refuses_and_a_no_folder_put_is_unpinned() {
+    let mut d = put_world(sd(&[(ALLOW, CI, WRITE, user())]), vec![put_by(None, OWNER)]);
+    d = missing_key(d);
+    d.no_put_pin = true;
+    let (a, seen, _) = put_run("p-s47put-nobit", d, Vec::new(), vec![put_owner()]);
+    assert_eq!(
+        (a[0].response.status, a[0].code),
+        (503, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE.into()),
+        "DENY: {} {:?}",
+        s3_code(&a[0]),
+        a[0].code.name()
+    );
+    assert!(seen.is_empty(), "never sent unpinned");
+    let mut runs = Vec::new();
+    for no_bit in [true, false] {
+        let mut d = put_world(sd(&[(ALLOW, CI, WRITE, user())]), vec![put_by(None, OWNER)]);
+        d.folders_ever.clear();
+        d.no_put_pin = no_bit;
+        let (a, seen, d) = put_run("p-s47put-nofolder", d, Vec::new(), vec![put_owner()]);
+        assert_put_dispatched(&a[0], "a PUT in a bucket with no folder");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].expected_head, None, "no pin field");
+        assert_eq!(d.calls(double::READ_POLICY_STATE), 2);
+        runs.push(seen[0].clone());
+    }
+    assert_eq!(
+        (
+            &runs[0].content_type,
+            &runs[0].user_metadata,
+            &runs[0].lock_token,
+            &runs[0].guards
+        ),
+        (
+            &runs[1].content_type,
+            &runs[1].user_metadata,
+            &runs[1].lock_token,
+            &runs[1].guards
+        ),
+        "the same PutTarget with or without the bit"
+    );
+}
+
+/// The CopyObject destination is decided as a PutObject is (its source reads `own/src`, outside any folder):
+/// - DENY: a destination folder granting the user only `FILE_READ_DATA` refuses the copy 403 at the decision, before the
+///   source is resolved (nothing read or written);
+/// - ALLOW: `FILE_WRITE_DATA` on the object lets the same copy through: the source resolves once and the request reaches
+///   the EXEC step (this harness's 503); the destination's read #2 named its chain.
+#[test]
+fn s47_folder_put_the_copy_destination_is_decided_as_a_put() {
+    let copy = || copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dir/k");
+    let (a, d) = answers(
+        "p-s47put-copy-deny",
+        put_world(sd(&[(ALLOW, OI, READ, user())]), vec![put_by(None, OWNER)]),
+        directory(NAME),
+        true,
+        vec![(NAME, copy())],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a copy onto a write-denied key");
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(a[0].stage, Stage::Authz, "refused at the decision");
+    assert_eq!(resolve_calls(&d), 0, "the source never resolves");
+    let (a, d) = answers(
+        "p-s47put-copy-allow",
+        put_world(sd(&[(ALLOW, OI, WRITE, user())]), vec![put_by(None, OWNER)]),
+        directory(NAME),
+        true,
+        vec![(NAME, copy())],
+    );
+    assert_authorized(&a[0], "a copy onto a key the user may write");
+    assert_eq!(resolve_calls(&d), 1, "the source resolves once");
+    assert!(
+        d.folder_requests
+            .lock()
+            .unwrap()
+            .contains(&vec![b"dir/".to_vec()]),
+        "the destination's read #2 named its chain"
+    );
+}
+
+/// CreateMultipartUpload is refused early by the same rights (advisory: the Complete is decided again, slice C):
+/// - DENY: B's Create of a key A owns under `CREATOR OWNER: FILE_WRITE_DATA` is 403 at the decision;
+/// - ALLOW: A's is authorized (it reaches the EXEC step: this harness's 503).
+#[test]
+fn s47_folder_put_create_multipart_upload_is_refused_early() {
+    let cmu =
+        |akid, secret| signed_query_at("POST", NAME, "/own/dir/k", "uploads", &[], akid, secret, 0);
+    let (a, _) = answers(
+        "p-s47put-cmu",
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        ),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, cmu(OTHER_KEY, OTHER_SECRET)),
+            (NAME, cmu(OWNER_KEY, SECRET)),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "B's Create under CREATOR OWNER");
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(a[0].stage, Stage::Authz);
+    assert_authorized(&a[1], "A's Create");
+}
+
+/// DENY, no oracle: a caller denied a PUT gets the same status, code and error document (request IDs aside) whether
+/// the key exists or not, and no Dispatch either way:
+/// - by the Windows layer (`CREATOR OWNER: FILE_WRITE_DATA`; B is "Other" to A's version and to no version);
+/// - by the product layer (a bucket policy granting B reads only).
+#[test]
+fn s47_folder_put_existence_a_missing_key_and_anothers_key_are_the_same_403() {
+    for (what, world) in [
+        (
+            "the Windows layer",
+            put_world as fn(Vec<u8>, Vec<double::OwnerRow>) -> Double,
+        ),
+        (
+            "the product layer",
+            creator_owner_world_of as fn(Vec<u8>, Vec<double::OwnerRow>) -> Double,
+        ),
+    ] {
+        let canonical = || sd(&[(ALLOW, OI, WRITE, creator_owner())]);
+        let (exists, seen, _) = put_run(
+            "p-s47put-or-exists",
+            world(canonical(), vec![put_by(None, OWNER)]),
+            Vec::new(),
+            vec![put_other()],
+        );
+        let (missing, missing_seen, _) = put_run(
+            "p-s47put-or-missing",
+            missing_key(world(canonical(), Vec::new())),
+            Vec::new(),
+            vec![put_other()],
+        );
+        assert_refused(&exists[0], 403, "AccessDenied", what);
+        assert_refused(&missing[0], 403, "AccessDenied", what);
+        assert_eq!(exists[0].code, missing[0].code, "{what}: the same code");
+        assert_eq!(
+            error_body(&exists[0]),
+            error_body(&missing[0]),
+            "{what}: the same document"
+        );
+        assert!(seen.is_empty() && missing_seen.is_empty(), "{what}");
+    }
 }
