@@ -488,6 +488,8 @@ message MgtLoginRefused {
                                                 // (interim: [4, IPv4] or [6, the IPv6 /64]; SEAM-21's is owed)
   uint32 suppressed = 3;                        // refusals of the same kind from the same source folded into the
                                                 // source's previous window (or a clean stop's outstanding count)
+  optional string authority = 4;                // (S1.18) the accepting listener's authority: "node" (agent.mgmt) or
+                                                // "cluster" (agent.mgmt.cluster); absent in records written before it
 }
 
 // --- SEAM-23 members (held here until SEAM-23 publishes them in its own file; the bytes do not change) ---

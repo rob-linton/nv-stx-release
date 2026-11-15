@@ -13,8 +13,11 @@
 //! (SEAM-12 0x0004), NVTC over TLS 1.3 mTLS into the same baseline, behind an `intake::PeerAdmitter` and fail
 //! closed; `main` does not serve it yet (no `svc` identity exists until S4.17).
 //!
-//! Not in these slices: the SSE listener, snapshot JSON, MD lease, assignment and planner wiring, NVTB and the 30 Hz
-//! channel, management routes (every management dispatch is `ERR_FEATURE_PLANNED`), and nv-stx-lb hosting.
+//! S4.21 adds the first management route: the routed racks snapshot (`provider::mgmt_handle`), `nvstx.racks.snapshot.v1`
+//! of the agent's target chain from the one baseline both sessions share (`provider::SharedState`).
+//!
+//! Not in these slices: the SSE listener, MD lease, assignment and planner wiring, NVTB and the 30 Hz channel, the other
+//! management routes (`ERR_FEATURE_PLANNED`), and nv-stx-lb hosting.
 #![forbid(unsafe_code)]
 
 pub mod baseline;
