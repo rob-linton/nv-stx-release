@@ -16,8 +16,10 @@
 //! 4. Read-only commands only (tasks 2-3): `cat` of the supervision state file. Its `node_id` must equal `--card`,
 //!    its `mode` must be `development`, its `management_key_fingerprint` must equal the one the console pinned from
 //!    the card's registration, and its `development_epoch` must equal the session's pin for the card when it has one.
-//!    A mismatch stops before the inspection (`permission_denied`). When the file is absent (after a reboot, `/run` is
-//!    tmpfs) `systemctl list-units 'nv-stx-*' --all --no-pager` runs instead, reported as `source: static-profile`
+//!    A mismatch stops before the inspection (`permission_denied`). The file is the agent's persistent one in its
+//!    state directory (written at READY and after every mode transition, so it outlives a crashed agent), read with
+//!    `sudo -n cat` because that directory is 0700. When it is absent or unreadable (an agent that never reached
+//!    READY) `systemctl list-units 'nv-stx-*' --all --no-pager` runs instead, reported as `source: static-profile`
 //!    with `node_verified: false`; then `systemctl status` and a bounded `journalctl` of `nv-stx-agent.service`.
 //! 5. `--restart` (task 4) runs the static supervision profile's `restart` command and nothing else: `sudo -n
 //!    systemctl restart nv-stx-agent.service` (non-interactive, so a sudo that wants a password fails instead of
@@ -44,11 +46,11 @@ use serde_json::{Value, json};
 use crate::failure::Failure;
 
 /// The agent's runtime state file (SEAM-19 §3.22).
-pub(crate) const STATE_FILE: &str = "/run/nv-stx/agent/supervision-state.json";
+pub(crate) const STATE_FILE: &str = "/var/lib/nv-stx/agent/supervision-state.json";
 /// The core unit the static supervision profile names (`packaging/core/share/supervision-profile.json`).
 const AGENT_UNIT: &str = "nv-stx-agent.service";
 /// The remote commands, fixed strings: none takes a value from the session or the caller.
-const CAT_STATE: &str = "cat /run/nv-stx/agent/supervision-state.json";
+const CAT_STATE: &str = "sudo -n cat /var/lib/nv-stx/agent/supervision-state.json";
 const LIST_UNITS: &str = "systemctl list-units 'nv-stx-*' --all --no-pager";
 const STATUS: &str = "systemctl status nv-stx-agent.service --no-pager";
 const JOURNAL: &str = "journalctl -u nv-stx-agent.service -n 200 --no-pager";
@@ -671,8 +673,8 @@ pub(crate) fn run_recover(
         failure = Some(Failure::new(
             ErrorKind::PermissionDenied,
             format!(
-                "{STATE_FILE} is absent, so the card's node, mode and management key are unproven: restart refused \
-                 (--inspect still runs; a reboot restarts the agent itself)"
+                "{STATE_FILE} is absent or unreadable, so the card's node, mode and management key are unproven: \
+                 restart refused (--inspect still runs)"
             ),
         ));
     }

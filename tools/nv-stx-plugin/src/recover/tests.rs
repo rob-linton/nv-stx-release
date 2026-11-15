@@ -54,6 +54,7 @@ struct Fake {
     state: Ran,
     restart: Ran,
     active: Ran,
+    status: Ran,
     /// The known_hosts file's content at the first ssh call.
     known_hosts: Option<String>,
 }
@@ -72,6 +73,7 @@ impl Fake {
             ),
             restart: ran(0, ""),
             active: ran(0, "active\n"),
+            status: ran(0, "output\n"),
             known_hosts: None,
         }
     }
@@ -131,6 +133,7 @@ impl Runner for Fake {
                     Some(CAT_STATE) => self.state.clone(),
                     Some(RESTART) => self.restart.clone(),
                     Some(IS_ACTIVE) => self.active.clone(),
+                    Some(STATUS) => self.status.clone(),
                     _ => ran(0, "output\n"),
                 }
             }
@@ -766,4 +769,49 @@ fn a_failed_restart_is_reported_and_still_recorded() {
         );
         assert_eq!(recorded_action(&f).as_deref(), Some("restart"), "{what}");
     }
+}
+
+/// ALLOW (XO ruling, 15 Nov): a crashed agent (no process: `systemctl status` exits 3, failed) whose persistent
+/// supervision state still names the session's card, mode, key and epoch is restarted, and the restart is recorded.
+#[test]
+fn a_crashed_agent_with_its_state_file_present_is_restarted() {
+    let a = restart_args("restart-crashed");
+    let mut f = Fake::new(session_allowing(&["restart"]));
+    f.status = ran(
+        3,
+        "x nv-stx-agent.service\n     Active: failed (Result: core-dump)\n",
+    );
+    let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+    cleanup(&a);
+    assert!(out.failure.is_none(), "{:?}", out.failure);
+    assert_eq!(out.report["node_verified"], true);
+    assert_eq!(f.remote_commands(), [CAT_STATE, STATUS, RESTART, IS_ACTIVE]);
+    assert_eq!(recorded_action(&f).as_deref(), Some("restart"));
+    // the state file is read from the agent's persistent state directory, through sudo (the directory is 0700)
+    assert_eq!(
+        CAT_STATE,
+        "sudo -n cat /var/lib/nv-stx/agent/supervision-state.json"
+    );
+}
+
+/// DENY (XO ruling, 15 Nov): a stale state file (an older epoch than the session's pin, as left by an agent that
+/// crashed before a later entry) is refused: no restart, nothing recorded.
+#[test]
+fn a_stale_state_file_is_refused_for_restart() {
+    let a = restart_args("restart-stale");
+    let mut f = Fake::new(session_allowing(&["restart"]));
+    f.state = ran(
+        0,
+        &json!({"node_id": card(), "mode": "development", "development_epoch": "2",
+            "management_key_fingerprint": "nvfp1:abc"})
+        .to_string(),
+    );
+    let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+    cleanup(&a);
+    assert_eq!(
+        out.failure.as_ref().map(|x| x.kind),
+        Some(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(f.remote_commands(), [CAT_STATE]);
+    assert_eq!(recorded_action(&f), None);
 }
