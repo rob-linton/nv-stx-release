@@ -2613,3 +2613,55 @@ fn serve_arguments_sealed_form() {
         assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
     }
 }
+
+/// S1.6 (SEAM-19 §3.5/§3.10, XO 14 Nov): kms starts from the `current.json` the agent's writer installs, the layout's
+/// one link to a sibling `effective-<gen>.json` (ALLOW), and still refuses every other link (DENY).
+#[test]
+fn config_load_follows_the_installed_current_json_link_and_no_other() {
+    let p = |path: &str| PathBuf::from(path);
+    let pki = Pki {
+        cert_chain: p("/etc/nv-stx/kms/chain.pem"),
+        key_file: p("/var/lib/nv-stx/keys/kms/kms-leaf.key.pem"),
+        client_ca: p("/etc/nv-stx/kms/client-ca.pem"),
+        client: pki(
+            &Scratch::new("cfg-link-pki").0,
+            &NodeId::from_bytes(random16()).unwrap(),
+        )
+        .client,
+        client_spki_sha256: [0; 32],
+    };
+    let values = kms_values(
+        &p("/var/lib/nv-stx/kms"),
+        &p("/var/lib/nv-stx/kms/ausk.pub"),
+        &pki,
+        &p("/run/nv-stx"),
+        1001,
+        990,
+    );
+    let bytes = nv_stx_config::effective::render(
+        "kms",
+        3,
+        &"ab".repeat(32),
+        "kms-dev",
+        values,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let dir = Scratch::new("cfg-link");
+    nv_stx_runtime::effective_file::install(&dir.0, 3, &bytes, 0o440, None).unwrap();
+    let current = dir.0.join(nv_stx_runtime::effective_file::CURRENT);
+    // ALLOW: the installed link, as the unit's ExecStart names it
+    let a = crate::config::load(&current).expect("kms starts from the installed current.json");
+    assert_eq!(a, crate::config::parse(&bytes).unwrap());
+    // DENY: a link to anything but a sibling generation file, and a generation file that is itself a link
+    std::os::unix::fs::symlink(dir.0.join("effective-3.json"), dir.0.join("abs.json")).unwrap();
+    std::os::unix::fs::symlink("../effective-3.json", dir.0.join("up.json")).unwrap();
+    let other = Scratch::new("cfg-link-other");
+    fs::write(other.0.join("x.json"), &bytes).unwrap();
+    std::os::unix::fs::symlink(other.0.join("x.json"), dir.0.join("effective-9.json")).unwrap();
+    std::os::unix::fs::symlink("effective-9.json", dir.0.join("hop.json")).unwrap();
+    for n in ["abs.json", "up.json", "hop.json"] {
+        let e = crate::config::load(&dir.0.join(n)).unwrap_err();
+        assert!(e.contains("link") || e.contains("symlink"), "{n}: {e}");
+    }
+}

@@ -735,6 +735,7 @@ fn x_deletes(
                 &sealer,
                 [0x5A; 16],
                 &DeleteRequest {
+                    bypass_governance: false,
                     ctx,
                     bucket,
                     key: &key,
