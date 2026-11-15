@@ -22,6 +22,10 @@
 //!   copy), and the sweep reclaims the source once each has been seen moved for the grace. Residuals: a segment whose
 //!   first live record is not relocatable (an erasure-coded member, or more than one placement) is not compacted; nor
 //!   is one under a placement that refuses writes (the relocate scope needs the allocation's write verdict).
+//! - S4.4 slice 1 (WP-D3-04 task 3): [`plan_pass`] only finds compaction candidates (up to
+//!   [`COMPACT_CANDIDATES_PER_PASS`]); CP-017's planner (`nv_stx_cp_017_gc::compaction`, run by storage's reclaimer)
+//!   chooses which are compacted and when. While a reclaim floor exists nothing is compacted and no moved copy is
+//!   taken (SEAM-24 INV-BAK-05: neither carries a retirement time to compare with the floor).
 //!
 //! Residuals (WP-D0-13 task 6 PR-1): a crash between a commit and its marking leaves the old version `Protected`
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
@@ -1888,6 +1892,8 @@ pub struct CompactSegment {
     pub live: Vec<RelocateRecord>,
     /// The segment's dead records at planning.
     pub dead: usize,
+    /// S4.4 slice 1: the live records' span bytes (what a compaction copies), the CP-017 planner's cost.
+    pub live_bytes: u64,
 }
 
 /// What [`plan_pass`] proposes: segments to unlink, and (with compaction on) segments to compact.
@@ -1902,8 +1908,9 @@ pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
 /// S4.3 slice 2: the most live bytes one compaction moves. Relocation holds every payload at once and appends them in
 /// one batch (slice 1 review M1, L2), so a plan is bounded by bytes as well as records.
 pub const COMPACT_MAX_BYTES: u64 = 64 << 20;
-/// S4.3 slice 2: the most segments one pass proposes for compaction per allocation.
-pub const COMPACT_SEGMENTS_PER_PASS: usize = 4;
+/// The most segments one pass proposes for compaction per allocation (S4.3 slice 2: 4; S4.4 slice 1: 16, so the CP-017
+/// planner ranks among more than the first few in scan order; the read budget [`COMPACT_READS_PER_PASS`] is unchanged).
+pub const COMPACT_CANDIDATES_PER_PASS: usize = 16;
 /// S4.3 slice 2: the most live rows one pass reads past the point where the sweep alone would stop reading a segment.
 pub const COMPACT_READS_PER_PASS: usize = 4096;
 /// S4.3 slice 2: the store ops the reclaimer needs to compact: RECLAIM to unlink, and RELOCATE with READ and WRITE to
@@ -1967,8 +1974,9 @@ pub async fn plan_sweep<M: MetadataAuthority, S: EncodedStore>(
 }
 
 /// [`plan_sweep`], and with `compact` (S4.3 slice 2) the mostly-dead segments ([`CompactSegment`]): at most
-/// [`COMPACT_SEGMENTS_PER_PASS`], each within [`COMPACT_MAX_LIVE`] and [`COMPACT_MAX_BYTES`], reading at most
-/// [`COMPACT_READS_PER_PASS`] live rows past where the sweep alone stops.
+/// [`COMPACT_CANDIDATES_PER_PASS`], each within [`COMPACT_MAX_LIVE`] and [`COMPACT_MAX_BYTES`], reading at most
+/// [`COMPACT_READS_PER_PASS`] live rows past where the sweep alone stops. Which of them are compacted, and when, is
+/// the CP-017 planner's choice (S4.4 slice 1); none is proposed while a reclaim floor exists.
 ///
 /// # Errors
 /// The store's scan errors; metadata store errors.
@@ -1983,12 +1991,35 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
 ) -> Result<SweepPlan, NvStxError> {
+    let floor = reclaim_floor(scope);
+    plan_pass_floored(
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor,
+    )
+    .await
+}
+
+/// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor
+pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    compact: bool,
+    floor: Option<u64>,
+) -> Result<SweepPlan, NvStxError> {
+    // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
+    // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
+    // is taken (S4.4 slice 1; SEAM-05 INV-IO-41)
+    let compact = compact && floor.is_none();
     // S6.28 P3 measurement (XO GO of 13 November 2026): the scan's cost per pass, logged below
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
     let scan_ms = scan_started.elapsed().as_millis();
     let records_scanned: usize = segments.iter().map(|s| s.records.len()).sum();
-    let floor = reclaim_floor(scope);
     let allocation = *read.allocation.as_bytes();
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
@@ -2016,7 +2047,7 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
         }
         let mut all_dead = true;
         // S4.3 slice 2: (live records, dead count, live bytes) while every record read is dead or relocatable
-        let mut cand = (compact && compacts.len() < COMPACT_SEGMENTS_PER_PASS)
+        let mut cand = (compact && compacts.len() < COMPACT_CANDIDATES_PER_PASS)
             .then(|| (Vec::<RelocateRecord>::new(), 0usize, 0u64));
         for r in &seg.records {
             // D37 K2: the grouped entry is found through the record's intent row
@@ -2033,7 +2064,7 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                         // S4.3 slice 2: a copy whose row a compaction switched away is dead once seen moved for the
                         // grace, which also outlasts a GET that read the old locator before the switch
                         || o.is_some_and(|o| {
-                            moved(&row.record, allocation, seg.segment) && {
+                            floor.is_none() && moved(&row.record, allocation, seg.segment) && {
                                 let at = (*r.record_id.as_bytes(), seg.segment.segment_id);
                                 seen_moved.insert(at);
                                 o.due(
@@ -2099,6 +2130,7 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                 // M1): so does a moved copy not yet due, so every copy in a compacted source is sighted on the same
                 // pass and the source frees after one grace, not one grace per copy
                 let moved_wait = orphans.is_some()
+                    && floor.is_none()
                     && row
                         .as_ref()
                         .is_some_and(|row| moved(&row.record, allocation, seg.segment));
@@ -2113,7 +2145,7 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                 records: seg.records.iter().map(|r| r.record_id).collect(),
                 leases: seg.records.iter().map(|r| r.staging_lease).collect(),
             });
-        } else if let Some((live, dead_n, _)) = cand
+        } else if let Some((live, dead_n, live_bytes)) = cand
             && !live.is_empty()
             && dead_n > live.len()
         {
@@ -2121,6 +2153,7 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
                 segment: seg.segment,
                 live,
                 dead: dead_n,
+                live_bytes,
             });
         }
     }
@@ -2166,6 +2199,33 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
     let floor = reclaim_floor(scope);
+    apply_sweep_floored(
+        md,
+        store,
+        scope,
+        reclaim,
+        dead_segment,
+        now_ms,
+        delay_ms,
+        orphans,
+        floor,
+    )
+    .await
+}
+
+/// [`apply_sweep`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+#[allow(clippy::too_many_arguments)] // apply_sweep's inputs plus the floor
+pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    reclaim: &StoreScope,
+    dead_segment: &DeadSegment,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    floor: Option<u64>,
+) -> Result<bool, NvStxError> {
     if dead_segment.leases.len() != dead_segment.records.len() {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -2188,8 +2248,10 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
             (Some(row), o) => {
                 dead(&row.record, floor, now_ms, delay_ms)
                     // S4.3 slice 2: a moved copy, rechecked moved under the lock against its recorded sighting
+                    // SEAM-24 INV-BAK-05: and never while a reclaim floor exists (S4.4 slice 1, as in the plan)
                     || o.is_some_and(|o| {
-                        moved(
+                        floor.is_none()
+                            && moved(
                             &row.record,
                             *reclaim.allocation.as_bytes(),
                             dead_segment.segment,

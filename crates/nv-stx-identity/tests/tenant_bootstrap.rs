@@ -402,3 +402,27 @@ fn deny_a_decision_content_type_an_unknown_key_or_a_changed_byte() {
     let ok = raw(&statement(), &[], CONTENT_TYPE, &w.boot);
     verify_bootstrap(&ok, &b, NOW_MS).unwrap();
 }
+
+/// P9 9b-3b: the first realm's id is SHA-256("nv-stx/bootstrap/realm/v1" ‖ digest)[..16]. The expected bytes come from
+/// Python's hashlib (an independent oracle), never from the function itself: same digest, same realm across starts;
+/// another digest, another realm; and never the digest's own bytes.
+#[test]
+fn bootstrap_realm_id_is_the_pinned_domain_separated_hash() {
+    let hex = |s: &str| -> [u8; 16] {
+        let mut b = [0u8; 16];
+        for (i, out) in b.iter_mut().enumerate() {
+            *out = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+        }
+        b
+    };
+    let a = nv_stx_identity::bootstrap::bootstrap_realm_id(&[0x11; 32]).unwrap();
+    assert_eq!(a.as_bytes(), &hex("510cbda80ce7feac5055a0293dae46ee"));
+    assert_eq!(
+        nv_stx_identity::bootstrap::bootstrap_realm_id(&[0x11; 32]).unwrap(),
+        a
+    );
+    let b = nv_stx_identity::bootstrap::bootstrap_realm_id(&[0x22; 32]).unwrap();
+    assert_eq!(b.as_bytes(), &hex("a529d97a9b68ede821c735e0a4d4b073"));
+    assert_ne!(a, b);
+    assert_ne!(a.as_bytes(), &[0x11; 16]);
+}
