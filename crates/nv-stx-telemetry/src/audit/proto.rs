@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524300, 524301, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -654,6 +654,12 @@ pub mod audit_details {
         /// 0x00070011 `mgt.namespace.security_profile_updated` (SEAM-17; KMS 2e (ii-a2)).
         #[prost(message, tag = "458769")]
         MgtNamespaceSecurityProfileUpdated(super::MgtNamespaceSecurityProfileUpdated),
+        /// 0x00090001 `bak.policy.created` (SEAM-24; S4.18 B4).
+        #[prost(message, tag = "589825")]
+        BakPolicyCreated(super::BakPolicyCreated),
+        /// 0x00090002 `bak.destination.granted` (SEAM-24; S4.18 B4).
+        #[prost(message, tag = "589826")]
+        BakDestinationGranted(super::BakDestinationGranted),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
@@ -897,6 +903,64 @@ pub struct MgtRecoveryJournalRebuilt {
     /// `sha256:` and the 64 lowercase hex SHA-256 of the session's recovery public key.
     #[prost(string, tag = "4")]
     pub key_id: String,
+}
+
+/// `BakPolicyCreated` (SEAM-24 §3.19; S4.18 B4): a namespace's backup policy created by CP-019 in the create's own
+/// transaction (T1), with its Destination. Never a path, secret or credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakPolicyCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// The policy's required flag.
+    #[prost(bool, tag = "4")]
+    pub required: bool,
+    /// 16 B `RepositoryId`, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub repository_id: Vec<u8>,
+    /// 16 B: the MD `0x0E` Destination the policy names, never all zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub dest_id: Vec<u8>,
+    /// The SEAM-20 8-byte key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakDestinationKind` (SEAM-24 §3.9): the kind of a backup Destination; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BakDestinationKind {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `DevelopmentLoopback`.
+    DevelopmentLoopback = 1,
+}
+
+/// `BakDestinationGranted` (SEAM-24 §3.19; S4.18 B4): the create's Destination, in the same transaction as
+/// `bak.policy.created`. Identifiers only: never grant material, an address, a path or a credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakDestinationGranted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the MD `0x0E` Destination, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub dest_id: Vec<u8>,
+    /// 16 B: the SEAM-12 `EgressGrant` id, never grant material.
+    #[prost(bytes = "vec", tag = "3")]
+    pub egress_grant: Vec<u8>,
+    /// Never `Unspecified`.
+    #[prost(enumeration = "BakDestinationKind", tag = "4")]
+    pub destination_kind: i32,
+    /// 16 B: the `BackupPolicyId` that names it, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub policy_id: Vec<u8>,
 }
 
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,

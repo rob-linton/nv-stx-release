@@ -196,7 +196,8 @@ allowed-literals = [
                    "nv-stx-journal",                    # 0.48: the core updater's step-journal writer (INV-WS-61)
                    "nv-stx-net",                        # proc_ids only: prepare's euid (SEAM-13 INV-ID-58, CT-WS-64)
                    "nv-stx-dcbor",                      # core-update (#1323): nv-stx-config's updater step-record codec
-                   "nv-stx-mgmt-api"]                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
+                   "nv-stx-mgmt-api",                   # core-update (#1323): nv-stx-package's pcfg, pure code (no `client`)
+                   "nv-stx-telemetry"]                  # S1.18 (#224): the nvstx.log.v1 encoder for the helper's subscriber (SEAM-18 §3.4)
                   # a bin target of the nv-stx-agent package: checked by xtask dist on the linked artifact
 "nv-stx-lb"     = ["nv-stx-runtime", "nv-stx-kernel-clock", "nv-stx-md5x", "nv-stx-kernel", "nv-stx-extension", "nv-stx-extension-api", "nv-stx-rpc",
                    "nv-stx-mgmt-api", "nv-stx-s3", "nv-stx-auth", "nv-stx-identity", "nv-stx-net", "nv-stx-transport",
@@ -244,12 +245,15 @@ allowed-literals = [
 "nv-stx-lb"      = ["keys", "buffers", "capabilities"]   # capabilities: the token issuer and decision acceptance (accept_decision) (SEAM-01 0.64, 0.78; SEAM-14 §3.15 "Issuer", §3.11)
 "nv-stx-storage" = ["object", "keys", "buffers", "recovery-mint", "outbox-scan-mint", "bootstrap-mint",
                     "audit-spool", "namespace-profile-mint", "cluster-session-mint", "bucket-binding-mint",
-                    "installation-admin-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
+                    "installation-admin-mint", "backup-policy-mint",
+                    "backup-read-mint"]   # 0.77: the S1 node spool (SEAM-18 §3.7); the kernel's only nv-stx-journal edge (INV-WS-61 optional_via)
 # nv-stx-storage's other kernel features: recovery-mint: option (A)'s crash replay, enabled only by storage's `data-path` feature (in its default, generic and bed-config-source sets); outbox-scan-mint: S6.25 (F)'s idle-namespace outbox grant, enabled only by storage's `bed-config-source` (its one caller, the committed feed, is bed-only); bootstrap-mint (P9 9b-2, nv-stx's SEAM-02 Q3 ruling, code first): the first tenant's TenantId 0x0001 and NamespaceId 0x0002, drawn only in nv-stx-kernel src/bootstrap.rs; check-layers refuses any other enabler and draw site
 # namespace-profile-mint (KMS slice 2e (ii-a1), SEAM-03 owner nv-stx5's ruling of 13 November 2026): the sealed NamespaceProfileGrant one CP-023-forwarded NamespaceSecurityProfile 0xC0 update writes under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 # bucket-binding-mint (S2.7 task 3, SEAM-02 owner nv-stx's and SEAM-03 owner nv-stx5's rulings of 14 November 2026): the sealed BucketBindingGrant one CP-023-forwarded metadata.plugin_bindings.* dispatch writes its bucket's PluginBinding 0x80 rows under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 # installation-admin-mint (S2.7 task 3 slice 1, SEAM-03 owner nv-stx5's ruling of 14 November 2026): the sealed TenantInstallationGrant one CP-023-forwarded metadata.tenant_plugin_installations.create dispatch writes its tenant's TenantInstallation 0x07 row under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 # cluster-session-mint (S1.18 cluster session verifier step 3, SEAM-03 owner nv-stx5's ruling of 13 November 2026, conditions 1-4): the sealed read-only ClusterSessionReadGrant one agent-origin internal.auz.session_resolve dispatch reads 0x29, 0x28 and 0x04 under; granted here ahead of its one enabler, storage's supervisor endpoint (step 4)
+# backup-read-mint (S4.18 B3a, option (A) accepted by nv-stx for SEAM-02/05/01 and nv-stx7 for SEAM-14, 15 November 2026): mint_backup_read_context and accept_owner_read_decision, the context one cp-005-relayed repository.get (0x0102) reads a development-loopback repository object under, as the verified dispatch owner; enabled only by storage's `dev-gate` feature (never a production feature set) and called only from src/scc_metadata/repository_get.rs; check-layers refuses any other enabler and call site
+# backup-policy-mint (S4.18 B4, SEAM-03 owner nv-stx5): the sealed BackupPolicyGrant one cp-005-origin metadata.backup_policy.create dispatch writes its namespace's BackupPolicy 0xB0 kind 0x01 and Destination 0x0E rows under, enabled only by storage's `provider-cp-019` feature (its one caller, the supervisor endpoint scc_metadata)
 
 [core-only]               # INV-WS-09: artifacts of the core-only package
 packages = ["nv-stx-agent", "nv-stxctl"]

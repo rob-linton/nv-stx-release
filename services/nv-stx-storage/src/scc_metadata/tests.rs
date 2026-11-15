@@ -17,7 +17,7 @@ use nv_stx_mgmt_api::scc::{
 
 use super::*;
 
-const RID: [u8; 16] = [0x41; 16];
+pub(super) const RID: [u8; 16] = [0x41; 16];
 
 fn sref(kind: ScopeKind, b: u8) -> ScopeRef {
     ScopeRef {
@@ -48,7 +48,7 @@ fn chain_scope_takes_exactly_tenant_then_namespace() {
     }
 }
 
-fn clock(
+pub(super) fn clock(
     realtime_ms: i128,
     status: i32,
 ) -> std::io::Result<nv_stx_kernel_clock::KernelClockReading> {
@@ -507,6 +507,41 @@ fn allowlist_is_deny_by_default() {
     assert!(!allowed(&Origin::Host, OP_PROFILE_UPDATE));
 }
 
+/// S4.18 B4 (allowlist row): ALLOW cp-005 naming `metadata.backup_policy.create` reaches the handler, under any release
+/// digest. DENY cp-023 naming it, cp-005 under another host method, another provider and the host, each `AUZ_DENIED`
+/// before any handler; cp-005 naming the profile update is refused too.
+#[test]
+fn s418_b4_only_cp005_names_the_backup_policy_create() {
+    use backup_policy::OP_BACKUP_POLICY_CREATE as OP;
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    for o in [
+        cp023(),
+        provider(0x0102, "cp-005"),
+        provider(HOST_METHOD_METADATA_DISPATCH, "cp-006"),
+        host(),
+    ] {
+        let r = send_new(&mut s, HandlerRole::Metadata, &o, OP);
+        assert_eq!(
+            (r.status, detail_code(&r).as_str()),
+            (403, "AUZ_DENIED"),
+            "{o:?}"
+        );
+    }
+    let cp005 = provider(HOST_METHOD_METADATA_DISPATCH, "cp-005");
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp005, OP_PROFILE_UPDATE);
+    assert_eq!((r.status, detail_code(&r).as_str()), (403, "AUZ_DENIED"));
+    assert_eq!(h.count(), 0);
+    let r = send_new(&mut s, HandlerRole::Metadata, &cp005, OP);
+    assert_eq!(r.status, 200);
+    let calls = h.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        matches!(&calls[0].0, Origin::Provider { code: 0x0101, provider, .. } if provider == "cp-005")
+    );
+    assert_eq!(calls[0].1, OP);
+}
+
 /// The structural oracle of `engines::tests::the_data_readiness_never_leaves_the_process_yet`'s one exemption (XO
 /// ruling, 13 November 2026): this channel is `ProductDispatch(Metadata)` only, so every packet the session ever
 /// sends, on every path (open, allow, each deny, a refused part, a dropped part, a close), is a `HelloAck` or a
@@ -575,7 +610,7 @@ fn the_scc_session_sends_only_hello_ack_and_dispatch_results() {
     }
 }
 
-fn grant_local() -> nv_stx_kernel::authority::LocalService {
+pub(super) fn grant_local() -> nv_stx_kernel::authority::LocalService {
     use nv_stx_types::context::AdmissionRef;
     use nv_stx_types::generation::AdmissionGeneration;
     use nv_stx_types::id::{AdmissionId, NodeId};
@@ -594,7 +629,7 @@ fn grant_local() -> nv_stx_kernel::authority::LocalService {
     }
 }
 
-fn grant_scope() -> nv_stx_types::NamespaceScope {
+pub(super) fn grant_scope() -> nv_stx_types::NamespaceScope {
     nv_stx_types::NamespaceScope {
         tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
         namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
@@ -602,7 +637,7 @@ fn grant_scope() -> nv_stx_types::NamespaceScope {
 }
 
 /// The live view of an admitted instance and an Active namespace (`grant_scope`).
-fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
+pub(super) fn admitted_live(scope: nv_stx_types::NamespaceScope) -> ProfileLive {
     use nv_stx_types::context::StorageFormatVersion;
     use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration, ProfileVersion};
     use nv_stx_types::id::NamespaceProfileId;
@@ -762,11 +797,11 @@ fn l2b_a_refused_own_admission_mints_no_grant_concealed_and_an_admitted_one_mint
 // KMS 2e (ii-a2) piece 2b: the dispatch's principal (field 4) and idempotency binding (field 9), the T1 audit event
 // CP-019 commits in the version's transaction, and the AuditRef the 2xx carries.
 
-const PRINCIPAL: [u8; 16] = [0x5a; 16];
-const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
+pub(super) const PRINCIPAL: [u8; 16] = [0x5a; 16];
+pub(super) const FP: [u8; 8] = [0xa1, 0xb2, 0xc3, 0xd4, 0x01, 0x02, 0x03, 0x04];
 
 /// A profile update as CP-023 sends it: `[tenant, namespace]`, If-Match 1, explicit none, fields 4 and 9 filled.
-fn profile_request() -> DispatchRequest {
+pub(super) fn profile_request() -> DispatchRequest {
     use nv_stx_metadata::records::namespace_security_profile::{
         ENCRYPTION_KIND_NONE, EncryptionDefaultBody,
     };
@@ -797,7 +832,7 @@ fn profile_request() -> DispatchRequest {
 }
 
 /// The Principal `0x04` state generation the agent verified the session at (field 14).
-const PSG: u64 = 7;
+pub(super) const PSG: u64 = 7;
 
 /// ALLOW: a request with both fields is admitted with the principal and binding as sent. DENY: field 4 or 9 absent,
 /// a principal that is not a SEAM-02 `PrincipalContext`, a 7-byte fingerprint, a short or all-zero digest are each

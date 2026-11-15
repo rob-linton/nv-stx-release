@@ -2059,6 +2059,11 @@ mod plugin_binding;
 #[path = "tenant_installation_tests.rs"]
 mod tenant_installation;
 
+// S4.18 B4: the backup-policy create (0xB0 kind 0x01 + 0x0E under the grant scope); reuses the profile tests' owner rows
+#[cfg(test)]
+#[path = "backup_policy_tests.rs"]
+mod backup_policy;
+
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
 #[path = "folder_admin_tests.rs"]
