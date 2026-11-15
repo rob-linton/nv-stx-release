@@ -38,6 +38,7 @@ use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
     TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
 };
+use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_member};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -220,6 +221,8 @@ pub(crate) struct ReclaimRun {
     pub(crate) compact_deferred: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
+    /// S4.12b R1a: lost erasure-coded data members rewritten and switched to their new copies.
+    pub(crate) repaired_members: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -249,6 +252,10 @@ pub(crate) struct Reclaimer {
     /// which of its allocation's proposed segments a pass compacts (most dead first, its own per-pass segment budget
     /// and byte bucket, timed by the monotonic clock; pilot review HIGH and MED). Never held across an await.
     compaction: Mutex<AllocationPlanners<[u8; 16]>>,
+    /// S4.12b R1a: the GET engine's repair queue ([`Reclaimer::set_repair_queue`]); each pass repairs the queued data
+    /// members of each allocation it holds a compaction scope for, in the same task as the sweep (so a sweep never runs
+    /// between a repair's rewrite and its row switch in this process; the switch re-reads the copy under its lock).
+    repair: std::sync::OnceLock<Arc<RepairQueue>>,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -274,7 +281,14 @@ impl Reclaimer {
             held_warned: Mutex::new(HashMap::new()),
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
+            repair: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12b R1a: the queue the GET engine offers lost data members to (the same `Arc` as the engine's). Set once;
+    /// whether this call set it.
+    pub(crate) fn set_repair_queue(&self, queue: Arc<RepairQueue>) -> bool {
+        self.repair.set(queue).is_ok()
     }
 
     /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
@@ -468,6 +482,19 @@ impl Reclaimer {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
                 let compact = rc.ops.contains(COMPACTION_OPS);
+                // S4.12b R1a: this allocation's queued data-member repairs, under the same relocation scope
+                if compact && let Some(queue) = self.repair.get() {
+                    for i in queue.take_for(ns.0, ns.1, *rc.allocation.as_bytes()) {
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match repair_member(md, store, &scope, &rc, &i, &mut mint).await {
+                            Ok(Repaired::Switched) => run.repaired_members += 1,
+                            Ok(Repaired::NotSwitched) => {}
+                            Err(e) => {
+                                tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
+                            }
+                        }
+                    }
+                }
                 let plan = match plan_pass(
                     md,
                     store,

@@ -4171,3 +4171,111 @@ async fn s412_b1_allow_a_get_pinned_before_the_descriptor_drop_rebuilds_after_it
     );
     reads_back(&bed, &engine, &new_req, &new_body, "the current version").await;
 }
+
+// ---- S4.12b R1a: a lost data member is repaired on demand (a degraded GET queues it, the reclaimer's pass repairs) -----
+
+/// S4.12b R1a (plan S4.12b R1; SEAM-05 INV-IO-35, SEAM-04 §3.18 `rewrite_record`). Data member 1's bytes on disk are
+/// corrupt. A GET reads the object back exact, rebuilding member 1, and queues it for repair. DENY: the same repair with
+/// one rebuilt byte wrong writes nothing and leaves the row as it was. ALLOW: the product reclaimer's pass repairs it: the
+/// row names a new copy on member 1's own pool, in another segment, with the same record ID and placement generation;
+/// and the object then reads back exact with two OTHER pools lost (members 0 and 2), which needs the repaired member
+/// (before the repair, that was three losses of a 4+2 stripe).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1a_a_corrupt_data_member_is_repaired_on_its_own_pool_and_survives_two_more_losses()
+{
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS;
+    use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_member};
+
+    let bed = bed("r1a-repair");
+    let body = body();
+    let (md, req) = put(&bed, b"r1a-repair", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    // a GET engine reads its own copy of the rows (the snapshot double owns them)
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    // the oracle the repair is judged by: before it, members 0 and 2 lost besides the corrupt 1 is three losses
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[0, 2])).await;
+    refused("before the repair: [0, 2] + corrupt 1", &got, e);
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1 once");
+
+    // DENY: a rebuilt fragment that is not the descriptor's bytes is never written
+    let c = ctx();
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(
+        rc.ops.contains(COMPACTION_OPS),
+        "harness: a writable allocation"
+    );
+    let mut taken = queue.take_for(
+        *c.scope().tenant.as_bytes(),
+        *c.scope().namespace.as_bytes(),
+        old.allocation_id,
+    );
+    assert_eq!(taken.len(), 1);
+    let good = taken.pop().unwrap();
+    let mut bad = good.clone();
+    bad.payload[7] ^= 1;
+    let bytes = walk(&bed.roots[1].0);
+    let scope = MetadataScope::for_maintenance(
+        &c,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(30)),
+    );
+    let mut mint = || Ok(CommitId::from_bytes(id16(0x7A, 0x01)).unwrap());
+    let refused = repair_member(&md, &*bed.set, &scope, &rc, &bad, &mut mint)
+        .await
+        .unwrap();
+    assert_eq!(refused, Repaired::NotSwitched);
+    assert_eq!(walk(&bed.roots[1].0), bytes, "DENY: nothing written");
+    assert_eq!(member(&md, 1), before, "DENY: the row is unchanged");
+
+    // ALLOW: the reclaimer's pass repairs it
+    assert!(queue.offer(good));
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    reclaim.note(&c, CAP);
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(after.stripe, before.stripe, "the same stripe member");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept (INV-IO-35 reading)"
+    );
+    // members 0 and 2 lost as well: only the repaired member 1, member 3 and the parity are left
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}

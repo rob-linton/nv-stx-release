@@ -1356,6 +1356,10 @@ pub struct GetEngine<M> {
     /// S4.12 slice 1: the parity coder the host injected ([`GetEngine::set_parity_coder`]); without one an
     /// erasure-coded record is read as a plain one (healthy reads need no coder) and a lost one fails as before.
     coder: std::sync::OnceLock<Arc<dyn super::ec::ParityCoder>>,
+    /// S4.12b R1a: the host's repair queue ([`GetEngine::set_repair_queue`]); a degraded GET whose data member's own
+    /// read failed offers the rebuilt member to it. Without one nothing is offered.
+    #[cfg(feature = "ec-provisional")]
+    repair: std::sync::OnceLock<Arc<super::repair::RepairQueue>>,
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
@@ -1560,8 +1564,17 @@ impl<M: SnapshotSource> GetEngine<M> {
             pool: inline_pool,
             in_place,
             coder: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            repair: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12b R1a: injects the queue a degraded GET offers a lost data member's rebuilt bytes to (the host drains it in
+    /// its maintenance pass). Set once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_repair_queue(&self, queue: Arc<super::repair::RepairQueue>) -> bool {
+        self.repair.set(queue).is_ok()
     }
 
     /// S4.12 slice 1: injects the parity coder a degraded GET of an erasure-coded record rebuilds it with. Set once;
@@ -2347,7 +2360,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             #[cfg(feature = "ec-provisional")]
             if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
                 && let Some((stripe, index)) = stripes
-                    .stripe_of(snap, req, coder, sref, &entry)
+                    .stripe_of(snap, req, coder, self.repair.get(), sref, &entry)
                     .await
                     .map_err(at_leaf)?
             {

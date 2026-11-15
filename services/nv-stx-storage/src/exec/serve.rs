@@ -1996,6 +1996,10 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
+            // S4.12b R1a: a degraded GET offers a lost data member to the queue the reclaimer's passes repair from
+            let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
+            engine.set_repair_queue(Arc::clone(&queue));
+            self.reclaim.set_repair_queue(queue);
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)

@@ -422,8 +422,8 @@ async fn owned_entry<T: GuardedTxn>(
     Ok(owned_entry_keyed(txn, record, lock).await?.map(|(_, e)| e))
 }
 
-/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it).
-async fn owned_entry_keyed<T: GuardedTxn>(
+/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it; S4.12b R1a's repair too).
+pub(super) async fn owned_entry_keyed<T: GuardedTxn>(
     txn: &mut T,
     record: RecordId,
     lock: bool,

@@ -15,10 +15,14 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, Representation, StoreScope};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::decode_locator;
-use nv_stx_format::record::RecordKind;
+use nv_stx_format::record::{RecordHeaderV1, RecordKind, Tlv};
+use nv_stx_types::id::{BucketId, StagingLeaseId};
+use nv_stx_types::name::ObjectKey;
+
+use super::super::repair::{RepairIntent, RepairQueue};
 use nv_stx_format::stripe::decode_stripe_descriptor;
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey};
@@ -60,6 +64,21 @@ pub(super) struct EcStripe {
     coder: Arc<dyn ParityCoder>,
     scopes: OnceLock<Vec<Option<Arc<StoreScope>>>>,
     rebuilt: Mutex<Option<Arc<Vec<Vec<u8>>>>>,
+    /// S4.12b R1a: the object the stripe belongs to, and the host's repair queue (none: nothing is offered).
+    bucket: BucketId,
+    key: ObjectKey,
+    repair: Option<Arc<RepairQueue>>,
+    /// S4.12b R1a: a verified data member's non-physical header fields, kept by the rebuild for a repair of another.
+    sibling: Mutex<Option<Sibling>>,
+}
+
+/// A verified data member's kind, representation, staging lease and TLVs (one PUT wrote every data member with them).
+#[derive(Clone)]
+struct Sibling {
+    kind: RecordKind,
+    representation: Representation,
+    staging_lease: StagingLeaseId,
+    tlvs: Vec<Tlv>,
 }
 
 /// Why a stripe a record names is not used for this GET (logged at warn; the record is then read as a plain one).
@@ -86,6 +105,7 @@ impl StripeCache {
         snap: &mut Sn,
         req: &GetRequest,
         coder: &Arc<dyn ParityCoder>,
+        repair: Option<&Arc<RepairQueue>>,
         sref: &StripeRef,
         entry: &RecordDirectoryEntry,
     ) -> Result<Option<(Arc<EcStripe>, usize)>, GetError> {
@@ -97,7 +117,7 @@ impl StripeCache {
         let stripe = match self.0.iter().find(|s| *s.stripe_id.as_bytes() == raw) {
             Some(s) => Some(Arc::clone(s)),
             None => {
-                let s = read_stripe(snap, req, coder, raw).await?;
+                let s = read_stripe(snap, req, coder, repair, raw).await?;
                 if let Some(s) = &s {
                     self.0.push(Arc::clone(s));
                 }
@@ -125,6 +145,7 @@ async fn read_stripe<Sn: ReadSnapshot>(
     snap: &mut Sn,
     req: &GetRequest,
     coder: &Arc<dyn ParityCoder>,
+    repair: Option<&Arc<RepairQueue>>,
     raw: [u8; 16],
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
     let Ok(stripe_id) = EcGroupId::from_bytes(raw) else {
@@ -236,6 +257,10 @@ async fn read_stripe<Sn: ReadSnapshot>(
         coder: Arc::clone(coder),
         scopes: OnceLock::new(),
         rebuilt: Mutex::new(None),
+        bucket: req.bucket,
+        key: req.key.clone(),
+        repair: repair.cloned(),
+        sibling: Mutex::new(None),
     })))
 }
 
@@ -342,14 +367,19 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
     let Some((stripe, index)) = win.ec.clone() else {
         return fetch(store, pool, win).await.and_then(verify_now);
     };
+    // S4.12b R1a: only a member whose own read failed is offered for repair (a pool not open here is R1d's)
+    let mut own_read_failed = false;
     if !win.degraded {
         match fetch(store, pool, win.clone()).await.and_then(verify_now) {
             Ok(s) => return Ok(s),
-            Err(e) if recoverable(&e) => tracing::warn!(
-                stripe = ?stripe.stripe_id,
-                member = index,
-                "io.get: an erasure-coded record's read failed; it is rebuilt from its stripe"
-            ),
+            Err(e) if recoverable(&e) => {
+                own_read_failed = true;
+                tracing::warn!(
+                    stripe = ?stripe.stripe_id,
+                    member = index,
+                    "io.get: an erasure-coded record's read failed; it is rebuilt from its stripe"
+                );
+            }
             Err(e) => return Err(e),
         }
     }
@@ -357,7 +387,77 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
         .data(store, index, &win.generation, &win.live)
         .await?;
     let bytes = data.get(index).ok_or(GetError::Internal)?;
+    if own_read_failed {
+        stripe.offer_repair(index, bytes);
+    }
     serve_rebuilt(pool, win, bytes)
+}
+
+impl EcStripe {
+    /// S4.12b R1a: offers the rebuilt data member `index` (its bytes checked against the descriptor CRC32C by the
+    /// rebuild) to the host's repair queue, with a verified sibling's header fields; nothing without a queue or a
+    /// sibling (logged), and never more than once per member while queued ([`RepairQueue::offer`]).
+    fn offer_repair(&self, index: usize, bytes: &[u8]) {
+        let Some(queue) = &self.repair else {
+            return;
+        };
+        let (Some(member), Ok(member_index)) = (self.members.get(index), u32::try_from(index))
+        else {
+            return;
+        };
+        let Some(s) = self.sibling.lock().ok().and_then(|s| s.clone()) else {
+            tracing::warn!(
+                stripe = ?self.stripe_id,
+                member = index,
+                "io.get: a rebuilt data member has no verified sibling header; it is not offered for repair"
+            );
+            return;
+        };
+        let offered = queue.offer(RepairIntent {
+            tenant: self.tenant,
+            namespace: self.namespace,
+            bucket: self.bucket,
+            key: self.key.clone(),
+            stripe: self.stripe_id,
+            member_index,
+            record_id: member.req.record_id,
+            security_domain: member.req.security_domain,
+            replaces: member.req.locator,
+            crc: member.crc,
+            payload: bytes.to_vec(),
+            kind: s.kind,
+            representation: s.representation,
+            staging_lease: s.staging_lease,
+            tlvs: s.tlvs,
+        });
+        if offered {
+            tracing::warn!(
+                stripe = ?self.stripe_id,
+                member = index,
+                "io.get: a lost erasure-coded data member is queued for repair"
+            );
+        }
+    }
+
+    /// S4.12b R1a: keeps the first verified data member's header fields (index `i` < k).
+    fn keep_sibling(&self, i: usize, h: &RecordHeaderV1) {
+        if i >= usize::from(self.k) {
+            return;
+        }
+        let Ok(staging_lease) = StagingLeaseId::from_bytes(h.staging_lease_id) else {
+            return;
+        };
+        if let Ok(mut s) = self.sibling.lock()
+            && s.is_none()
+        {
+            *s = Some(Sibling {
+                kind: h.kind,
+                representation: Representation::of(h),
+                staging_lease,
+                tlvs: h.tlvs.clone(),
+            });
+        }
+    }
 }
 
 impl EcStripe {
@@ -410,7 +510,8 @@ impl EcStripe {
                 return Err(GetError::Backpressure);
             }
             match read_member(store, scope, member).await {
-                Some(mut b) => {
+                Some((mut b, h)) => {
+                    self.keep_sibling(i, &h);
                     // a data fragment is zero-padded to the fragment length for the computation (SEAM-04 §3.12)
                     b.resize(self.fragment_length, 0);
                     if let Some(slot) = frags.get_mut(i) {
@@ -488,7 +589,7 @@ async fn read_member<S: EncodedStore>(
     store: &S,
     scope: &StoreScope,
     member: &Member,
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, RecordHeaderV1)> {
     let mut buf = vec![0u8; member.span];
     match store.read_record(scope, member.req, &mut buf).await {
         Ok(rec) => {
@@ -514,7 +615,7 @@ async fn read_member<S: EncodedStore>(
                 );
                 return None;
             }
-            Some(rec.payload.to_vec())
+            Some((rec.payload.to_vec(), rec.header))
         }
         Err(e) => {
             tracing::warn!(
