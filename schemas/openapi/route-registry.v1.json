@@ -1325,6 +1325,32 @@
       }
     },
     {
+      "operation": "system.console_bindings.credentials_renew",
+      "method": "POST",
+      "path_template": "/v1/system/console-bindings/{binding_id}/credentials/renew",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:system.console_bindings.credentials_renew" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 1024 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-P14",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 104,
+      "request_schema": "RenewConsoleCredentialRequest",
+      "response_schema": "RegisterConsoleAccepted",
+      "openapi": {
+        "summary": "Renew credential (SEAM-17 §3.17.2, §3.17.1 kind 3; SEAM-23 §3.6.3, §3.6.4; S5.5 slice 2): node-root on agent.mgmt.local re-authorizes an active or revoked binding at the same console, body {recovery} (true exactly after an MK recovery rotation). Journals a reauthorization claim and its J1 con.binding.requested (action 104), sends the device-authorization create with prior_binding (and recovery: true), and answers 202 with the user code and fingerprint to approve; the redeem keeps binding_generation and installs credential_generation + 1 for the current MK. Reserves nothing. An unknown or malformed binding ID is the concealed 404; another binding active, or this one pending, transferring or removed, is 409",
+        "success": { "status": 202, "description": "The re-authorization is waiting for the console administrator's approval" },
+        "problems": [400, 403, 404, 409, 413, 500, 502, 503]
+      }
+    },
+    {
       "operation": "system.plugin_packages.uploads.create",
       "method": "POST",
       "path_template": "/v1/system/plugin-packages/uploads",

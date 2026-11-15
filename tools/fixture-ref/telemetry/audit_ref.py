@@ -994,6 +994,12 @@ ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
+# S5.5 (WP-D4-05): the requalification, production_ineligible -> production; kind and action 105 =
+# local.development.requalify from the XO's number register (15 November 2026)
+K_DEV_REQUALIFY = 0x000A000B
+LOCAL_DEVELOPMENT_REQUALIFY = 105
+K_ID_MK_ROTATED = 0x00050001
+LOCAL_IDENTITY_ROTATE_MK = 103
 # WP-D0-10 task 2: the core-upgrade routes' J1 records, in the batch of their 0x8041 record; actions 82 =
 # system.upgrades.create and 78 = system.upgrades.start (SEAM-17 MGT audit_code; SEAM-17 owner ruling: create 77->82,
 # 77 taken by #1909)
@@ -1006,6 +1012,10 @@ K_CON_REQUESTED = 0x000B0001
 CONSOLE_BINDINGS_CREATE = 10
 CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
 CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
+# S5.5 slice 2: node-root asks the console to re-authorize the binding (SEAM-23 §3.6.3), in the renew's claim batch;
+# kind and action 104 = system.console_bindings.credentials_renew from the XO's number register (15 November 2026)
+K_CON_REAUTH_REQUESTED = 0x000B0023
+CONSOLE_BINDINGS_CREDENTIALS_RENEW = 104
 # slice 3b: the poller's activation and failure records (the system agent, action 10)
 K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
 # WP-D1-01 C3: the card's con.delegation.update record
@@ -1409,6 +1419,27 @@ def goldens():
     ev = _copy(g["kind-dev-mode-ineligible"])
     ev.update(event_id=eid(40), occurred_unix_ns=T0 + 40, actor={"system": {"service": "agent"}})
     g["dev-mode-ineligible-resumed"] = ev
+    # S5.5: the requalification by node-root in the batch of its 0x8050 v2 record, stamped production, action 105
+    ev = base(81, K_DEV_REQUALIFY)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_REQUALIFY,
+              request_id=b"", claim_class=3, mode={"production": {}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["kind-dev-mode-requalify"] = ev
+    # S5.5 slice 2: the MK recovery rotation by node-root in its Recovery batch (0x8010, 0x8013), stamped production,
+    # action 103, target the node's identity
+    ev = base(82, K_ID_MK_ROTATED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_IDENTITY_ROTATE_MK,
+              request_id=b"", claim_class=3, mode={"production": {}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_identity"})
+    g["kind-id-recovery-mk-rotated"] = ev
+    # S5.5 slice 2: node-root renews the binding's credential (POST .../credentials/renew on agent.mgmt.local, action
+    # 104) in the batch of the re-authorization claim: the binding as the target, the request ID, no details (a
+    # re-authorization reserves no generation, so con.binding.requested's floor + 1 rule never applies)
+    ev = base(83, K_CON_REAUTH_REQUESTED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=CONSOLE_BINDINGS_CREDENTIALS_RENEW,
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    g["kind-con-binding-reauth-requested"] = ev
     # MASTER_PLAN §9.4.19 task 1 (ruling R3): POST /v1/system/console-bindings by a node.admin session, in the register
     # batch; the binding as the target, action 10 = system.console_bindings.create, the idempotency digest, details
     # without the URL's path or query or any trust digest
