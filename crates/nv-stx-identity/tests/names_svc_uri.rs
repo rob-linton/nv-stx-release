@@ -269,8 +269,9 @@ fn leaf_of_another_ca_is_chain_invalid() {
     );
 }
 
-/// DENY: an expired leaf (and a not-yet-valid one) is `ID_CERT_EXPIRED` (check 2); the same profile dated around
-/// [`NOW_S`] passes (paired positive in the PRESERVE tests).
+/// DENY: an expired leaf is `ID_CERT_EXPIRED` and a not-yet-valid one `ID_TIME_UNTRUSTED` (check 2; the XO's SEAM-13
+/// ruling of 14 November 2026: this clock is behind); the same profile dated around [`NOW_S`] passes (paired positive in
+/// the PRESERVE tests).
 #[test]
 fn expired_leaf_is_cert_expired() {
     let ca = ca("svc-issuing-test", &rcgen::PKCS_ECDSA_P256_SHA256);
@@ -279,7 +280,7 @@ fn expired_leaf_is_cert_expired() {
     assert_eq!(verify(&expired.build(), &ca), Err(IdCode::CertExpired));
     let mut early = LeafSpec::svc(&ca, vec![identity_uri("dev-t1")]);
     early.validity = (NOW_S + 301, NOW_S + DAY);
-    assert_eq!(verify(&early.build(), &ca), Err(IdCode::CertExpired));
+    assert_eq!(verify(&early.build(), &ca), Err(IdCode::TimeUntrusted));
 }
 
 /// DENY: a leaf whose identity URI names the bare `nvstx://dev/...` domain does not parse: `ID_TRUST_DOMAIN_MISMATCH`

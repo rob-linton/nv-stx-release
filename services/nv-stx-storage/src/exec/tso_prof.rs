@@ -1,0 +1,162 @@
+//! measurement-only (S6.28 q126, Rob 14 Nov 2026 "measure both first", lab build): how many PD timestamp (TSO) calls
+//! storage's metadata client makes, read from the vendored TiKV client's own counters in the process-default prometheus
+//! registry (vendor/rust/client-rust-547a216/src/stats.rs: `pd_request_total` and `pd_request_duration_seconds` with
+//! `type="get_timestamp"`, counted once per attempt by `retry_core!`, src/pd/retry.rs:78; `pd_failed_request_total`;
+//! and `tikv_request_total` by `type`). Storage never gathers that registry otherwise.
+//!
+//! Off unless `NV_STX_PROF_TSO=1` when the process starts ([`start`], read once): off, nothing runs. On, one thread
+//! writes one `nvstx.prof` INFO line (`prof="storage.tso"`) every [`INTERVAL`] carrying CUMULATIVE values since the
+//! process started, so any two lines give the interval between them and a line lost to the spool's rotation loses no
+//! count. No behaviour changes: nothing reads what this records.
+use std::time::Duration;
+
+/// The knob, read once at start.
+const KNOB: &str = "NV_STX_PROF_TSO";
+/// One line a second: a c1 cell of 60 s has 60 readings, and the bench reads the two that bracket warp's window.
+const INTERVAL: Duration = Duration::from_secs(1);
+/// The TiKV request types kept on a line (the busiest first); the rest are summed as `other`.
+const TIKV_TYPES: usize = 12;
+
+/// Starts the reporter thread when the knob is `1`.
+pub(crate) fn start() {
+    if std::env::var_os(KNOB).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-prof-tso".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(INTERVAL);
+                emit();
+            }
+        });
+    if spawned.is_ok() {
+        tracing::info!(target: "nvstx.prof", knob = KNOB, interval_s = INTERVAL.as_secs(), "storage: TSO call profile on (measurement-only)");
+    } else {
+        tracing::warn!(target: "nvstx.prof", "storage: the TSO call profile's reporter thread did not start; the profile stays off");
+    }
+}
+
+/// The cumulative readings of one gather.
+#[derive(Debug, Default, PartialEq)]
+struct Reading {
+    get_ts: u64,
+    get_ts_us: u64,
+    get_ts_failed: u64,
+    /// `type=count`, busiest first, at most [`TIKV_TYPES`] plus `other`.
+    tikv: Vec<(String, u64)>,
+}
+
+fn label<'a>(m: &'a prometheus::proto::Metric, name: &str) -> Option<&'a str> {
+    m.get_label()
+        .iter()
+        .find(|l| l.get_name() == name)
+        .map(|l| l.get_value())
+}
+
+fn read(families: &[prometheus::proto::MetricFamily]) -> Reading {
+    let mut r = Reading::default();
+    let mut tikv: Vec<(String, u64)> = Vec::new();
+    for mf in families {
+        for m in mf.get_metric() {
+            let ty = label(m, "type");
+            match (mf.get_name(), ty) {
+                ("pd_request_total", Some("get_timestamp")) => {
+                    r.get_ts = m.get_counter().get_value() as u64
+                }
+                ("pd_request_duration_seconds", Some("get_timestamp")) => {
+                    r.get_ts_us = (m.get_histogram().get_sample_sum() * 1e6) as u64;
+                }
+                ("pd_failed_request_total", Some("get_timestamp")) => {
+                    r.get_ts_failed = m.get_counter().get_value() as u64;
+                }
+                ("tikv_request_total", Some(t)) => {
+                    tikv.push((t.to_owned(), m.get_counter().get_value() as u64))
+                }
+                _ => {}
+            }
+        }
+    }
+    tikv.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if tikv.len() > TIKV_TYPES {
+        let other: u64 = tikv[TIKV_TYPES..].iter().map(|t| t.1).sum();
+        tikv.truncate(TIKV_TYPES);
+        tikv.push(("other".to_owned(), other));
+    }
+    r.tikv = tikv;
+    r
+}
+
+fn emit() {
+    let r = read(&prometheus::gather());
+    let tikv = r
+        .tikv
+        .iter()
+        .map(|(t, n)| format!("{t}={n}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    tracing::info!(
+        target: "nvstx.prof",
+        prof = "storage.tso",
+        pd_get_ts = r.get_ts,
+        pd_get_ts_us = r.get_ts_us,
+        pd_get_ts_failed = r.get_ts_failed,
+        tikv = %tikv,
+        "storage: TSO call profile (cumulative)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_client_counters_from_a_registry() {
+        let reg = prometheus::Registry::new();
+        let pd = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("pd_request_total", "h"),
+            &["type"],
+        )
+        .unwrap();
+        let pdd = prometheus::HistogramVec::new(
+            prometheus::HistogramOpts::new("pd_request_duration_seconds", "h"),
+            &["type"],
+        )
+        .unwrap();
+        let kv = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("tikv_request_total", "h"),
+            &["type"],
+        )
+        .unwrap();
+        reg.register(Box::new(pd.clone())).unwrap();
+        reg.register(Box::new(pdd.clone())).unwrap();
+        reg.register(Box::new(kv.clone())).unwrap();
+        pd.with_label_values(&["get_timestamp"]).inc_by(7);
+        pd.with_label_values(&["get_region"]).inc_by(3);
+        pdd.with_label_values(&["get_timestamp"]).observe(0.000_5);
+        pdd.with_label_values(&["get_timestamp"]).observe(0.001);
+        for (i, t) in ["kv_prewrite", "kv_commit", "kv_get"].iter().enumerate() {
+            kv.with_label_values(&[t]).inc_by(10 + i as u64);
+        }
+        let r = read(&reg.gather());
+        assert_eq!(r.get_ts, 7);
+        assert_eq!(r.get_ts_us, 1_500);
+        assert_eq!(r.get_ts_failed, 0);
+        assert_eq!(
+            r.tikv,
+            vec![
+                ("kv_get".to_owned(), 12),
+                ("kv_commit".to_owned(), 11),
+                ("kv_prewrite".to_owned(), 10)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_registry_reads_zero() {
+        assert_eq!(
+            read(&prometheus::Registry::new().gather()),
+            Reading::default()
+        );
+    }
+}
