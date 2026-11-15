@@ -598,6 +598,34 @@ mod bed_config_source_feature_is_bed_only {
         assert!(closure(&f, "generic").contains("provider-cp-019"));
     }
 
+    /// S4.6 (XO, 15 November 2026): versioning ships. ALLOW: both release sets, `default` (card) and `generic`
+    /// (generic-host), reach `provider-version-lifecycle`, and so the reference provider's crate; every `xtask dist`
+    /// build is one of them. DENY pair: the feature's own closure is exactly the provider's dependency (it pulls in no
+    /// bed or test code), and a bed-only feature such as `bed-config-source` is not what brings it in.
+    #[test]
+    fn version_lifecycle_is_in_every_release_set() {
+        const VL: &str = "provider-version-lifecycle";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == VL)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert_eq!(
+            members(&own.1),
+            ["dep:nv-stx-version-lifecycle-reference"],
+            "{}",
+            own.1
+        );
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(c.contains(VL), "{set} does not ship versioning: {c:?}");
+            assert!(
+                !c.contains("bed-config-source"),
+                "{set} reaches the bed build: {c:?}"
+            );
+        }
+    }
+
     /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
     /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
     /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
