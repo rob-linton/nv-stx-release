@@ -4691,6 +4691,38 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
     assert_eq!(queue.len(), 1, "ALLOW: and queues it");
 }
 
+/// S4.12b M3 (nv-stx7's M1, M2): the kernel's own scrub context for [`ctx`]'s namespace, minted by
+/// `mint_scrub_context` from a live view of this test's storage instance (admitted now, the namespace Active).
+fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
+    use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_scrub_context};
+    let base = ctx();
+    let local = LocalService {
+        issuer: base.issuer(),
+        admission: *base.admission(),
+    };
+    let live = crate::exec::bench_replay::RecoveryLive {
+        local,
+        admission: Some(local.admission),
+        scope: *base.scope(),
+        namespace: Some(LiveNamespace {
+            profile: *base.profile(),
+            policy_generation: base.policy_generation(),
+            storage_format: base.storage_format(),
+            namespace_epoch: base.fencing().namespace_epoch,
+        }),
+        buckets: std::collections::HashMap::new(),
+    };
+    mint_scrub_context(
+        &live,
+        &local,
+        *base.scope(),
+        nv_stx_types::id::ClusterId::from_bytes([0x12; 16]).unwrap(),
+        nv_stx_types::id::RequestId::from_bytes([0x5C; 16]).unwrap(),
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(600)),
+    )
+    .expect("the kernel mints the scrub context")
+}
+
 /// S4.12b M3: a scrub mint that answers `ctx` (the kernel's, in the product) for every seed, or refuses every one.
 struct SeedMint {
     seeds: Vec<nv_stx_types::scope::NamespaceScope>,
@@ -4722,7 +4754,8 @@ impl crate::exec::reclaim::ScrubMint for SeedMint {
 /// S4.12b M3 (XO ruling option A, 16 November 2026). The namespace is never noted (no PUT, GET or DELETE reaches this
 /// reclaimer, as for an archival namespace after a restart), and parity member 4 of its 4+2 stripe is corrupt. DENY:
 /// while the kernel refuses its scrub context, a pass scrubs nothing and queues nothing. ALLOW: with the kernel's scrub
-/// context for the namespace with pools, the first pass scrubs the stripe and queues member 4, the next repairs it
+/// context for the namespace with pools (minted by the kernel; its maintenance scope is the restricted ParityScrub, which
+/// the harness's scope gate enforces), the first pass scrubs the stripe and queues member 4, the next repairs it
 /// (no compaction, sweep or orphan: the namespace is scrubbed only), and the object then reads back exact with data
 /// members 0 and 1 lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4770,7 +4803,7 @@ async fn s412b_m3_an_unnoted_namespace_with_pools_is_scrubbed_and_repaired() {
     assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
     assert!(reclaim.set_scrub_mint(Box::new(SeedMint {
         seeds,
-        ctx: Some(ctx()),
+        ctx: Some(scrub_ctx()),
         minted: std::sync::atomic::AtomicUsize::new(0),
     })));
     let first = reclaim.run_once(&md, &*bed.set, scopes).await;
@@ -4795,4 +4828,150 @@ async fn s412b_m3_an_unnoted_namespace_with_pools_is_scrubbed_and_repaired() {
     *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
     let get = engine(&bed, copy);
     reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}
+
+/// S4.12b M3 DENY (SEAM-14 owner nv-stx7's ruling M1, 16 November 2026): read-only is enforced at the scope, not by the
+/// reclaimer's scrub-only flag. Under the kernel's scrub context, every destructive step of the reclaimer called
+/// directly (handoff retire, outbox trim, sweep, compaction) is MD_SCOPE_VIOLATION; its relocation scope carries no
+/// RECLAIM (the pool refuses every unlink); its maintenance scope's gate refuses a delete and any write but a repair's
+/// placement switch; and noted as an ordinary namespace (no scrub-only flag), a pass deletes, retires and relocates
+/// nothing. PRESERVE: the same steps under the PUT's own context are not refused by the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_encoded_store::store::SegmentRef;
+    use nv_stx_metadata::authority::{
+        FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_EVENT, FAMILY_PUBLICATION_MARKER,
+        FAMILY_RECORD_DIRECTORY, MetadataScope, ScopePurpose,
+    };
+    use nv_stx_metadata::key::DomainClass;
+    use nv_stx_metadata::scope_gate::{FamilyOp, family_admitted};
+    use nv_stx_object_io::pipeline::reclaim::{
+        CompactSegment, DeadSegment, LiveLeases, apply_compaction, apply_sweep, consume_handoffs,
+        trim_outbox,
+    };
+
+    let bed = bed("m3-deny");
+    let body = body();
+    let (md, _req) = put(&bed, b"m3-deny", &body, true).await;
+    let rows_before = md.rows.lock().unwrap().clone();
+    let scrub = scrub_ctx();
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let scope = MetadataScope::for_maintenance(&scrub, deadline());
+    assert_eq!(scope.purpose(), ScopePurpose::ParityScrub);
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x3C; 16]).unwrap());
+    let bucket = ctx().bucket().unwrap().bucket;
+    let live = LiveLeases::default();
+    let e = consume_handoffs(&md, &scope, 0, bucket, &live, 1, 1, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "retire (handoffs)");
+    let e = trim_outbox(&md, &scope, 0, &[], bucket, i64::MAX, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "outbox trim");
+    let rc = super::super::reclaim_scope(&bed.pools[0].allocations, &scrub, CAP)
+        .expect("the scrub's relocation scope");
+    assert!(
+        !rc.ops.contains(StoreOps::RECLAIM),
+        "a scrub relocation scope never unlinks: {:?}",
+        rc.ops
+    );
+    let segment = SegmentRef {
+        segment_id: [0x5E; 16],
+        segment_generation: 1,
+    };
+    let dead = DeadSegment {
+        segment,
+        records: vec![],
+        leases: vec![],
+    };
+    let e = apply_sweep(&md, &*bed.set, &scope, &rc, &dead, u64::MAX, 0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "sweep");
+    let compact = CompactSegment {
+        segment,
+        live: vec![],
+        dead: 1,
+        live_bytes: 0,
+    };
+    let e = apply_compaction(&md, &*bed.set, &scope, &rc, &compact, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "compaction");
+    // the gate of its maintenance scope: reads, and a repair's switch and marker; nothing else
+    let ns = DomainClass::Namespace;
+    let p = ScopePurpose::ParityScrub;
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Put
+    ));
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_PUBLICATION_MARKER,
+        FamilyOp::Put
+    ));
+    assert!(family_admitted(p, ns, FAMILY_OBJECT_VERSION, FamilyOp::Get));
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Scan
+    ));
+    assert!(!family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Delete
+    ));
+    assert!(!family_admitted(
+        p,
+        ns,
+        FAMILY_OBJECT_VERSION,
+        FamilyOp::Put
+    ));
+    assert!(!family_admitted(p, ns, FAMILY_OUTBOX_EVENT, FamilyOp::Put));
+    assert!(!family_admitted(
+        p,
+        DomainClass::Administrative,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Get
+    ));
+    // noted as an ordinary namespace (scrub-only flag false): a pass changes no row
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.note(&scrub, CAP);
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(
+        (
+            run.retired_rows,
+            run.unlinked_segments,
+            run.relocated_records,
+            run.trimmed
+        ),
+        (0, 0, 0, 0),
+        "{run:?}"
+    );
+    assert!(*md.rows.lock().unwrap() == rows_before, "no row changed");
+    // PRESERVE: under the PUT's own context the scope refuses none of these steps
+    let put_scope = MetadataScope::for_maintenance(&ctx(), deadline());
+    assert_eq!(put_scope.purpose(), ScopePurpose::GcPlanning);
+    assert!(nv_stx_object_io::pipeline::reclaim::refuse_scrub(&put_scope).is_ok());
 }

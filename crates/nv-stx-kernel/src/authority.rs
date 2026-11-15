@@ -409,6 +409,11 @@ pub fn mint_request_context(
     if req.target_scope != auth.scope {
         return Err(DomainError::ScopeMismatch);
     }
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) only `mint_scrub_context` mints the internal scrub
+    // operation; `nv-stx-metadata`'s maintenance scope tells a scrub context apart by that operation alone
+    if req.operation == op::PARITY_SCRUB {
+        return Err(DomainError::ScopeMismatch);
+    }
     // SEAM-14 INV-AUZ-13: a node-maintenance (node authority) session never acts at tenant or namespace scope
     if matches!(auth.principal.authority, AuthorityScope::Node(_)) {
         return Err(DomainError::ScopeMismatch);
@@ -1088,6 +1093,11 @@ pub fn revalidate(
     }
     // SEAM-14 INV-AUZ-13: a node-authority principal never acts at namespace scope
     if matches!(claim.principal.authority, AuthorityScope::Node(_)) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling L2) the internal scrub operation is minted only by
+    // `mint_scrub_context`, on the node that scrubs; it never crosses a hop, so a claim naming it is refused
+    if claim.operation == op::PARITY_SCRUB {
         return Err(DomainError::ScopeMismatch);
     }
     // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
@@ -2914,7 +2924,11 @@ mod tests {
             assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
             // PRESERVE: the maintenance scope the scrub reads and repairs under opens, carrying the scrub's operation
             let m = MetadataScope::for_maintenance(&ctx, deadline());
-            assert_eq!(m.purpose(), ScopePurpose::GcPlanning);
+            assert_eq!(
+                m.purpose(),
+                ScopePurpose::ParityScrub,
+                "the restricted scrub purpose"
+            );
             assert_eq!(m.operation(), Some(op::PARITY_SCRUB));
             assert_eq!(m.namespace_id(), Some(ns(2).namespace));
         }
@@ -2993,6 +3007,25 @@ mod tests {
                     .code(),
                 violation
             );
+            // (nv-stx7's ruling L2) no other mint produces the scrub operation: a request context or a claim naming it is
+            // refused, so the maintenance scope's test of the operation is sound
+            let mut p = parts(2);
+            p.operation = op::PARITY_SCRUB;
+            assert_eq!(
+                mint_request_context(&authority(2, 1), &local(), p).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "mint_request_context never mints the scrub operation"
+            );
+            let mut c = claim();
+            c.operation = op::PARITY_SCRUB;
+            assert_eq!(
+                check(&c, &peer(), &live()).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "a claim never carries the scrub operation"
+            );
+            // PRESERVE: the same request parts and claim with their own operations still mint
+            assert!(mint_request_context(&authority(2, 1), &local(), parts(2)).is_ok());
+            assert!(check(&claim(), &peer(), &live()).is_ok());
             // PRESERVE on the same fixtures: namespace 2's own scrub context, and a PutObject context's request scope
             assert!(scrub(&l, &local(), ns(2)).is_ok());
             let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
