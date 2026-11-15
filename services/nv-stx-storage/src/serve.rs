@@ -990,6 +990,14 @@ pub(crate) async fn product_prestart(
                     host.set_bench(Arc::clone(ack));
                 }
                 let e = e.with_bench(bench);
+                // S2.7 3e: the plugin releases installed on this node (the helper's `releases/<hex>/` trees), read by
+                // the binding create routes and the binding resolver, which replaces the zero-plugin host here
+                // (SEAM-16 INV-EXT-79: a binding is creatable in this build)
+                let releases: Arc<dyn crate::releases::ReleaseStore> =
+                    Arc::new(crate::releases::ReleaseTree::system());
+                let e = e.with_resolver(Arc::new(crate::exec::resolver::Resolver::product(
+                    Arc::clone(&releases),
+                )));
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S2.7 task 3 slice 1 (DEV-1 reconciler, S3.6 replaces it): the one release staged on this node
                 #[cfg(feature = "dev-gate")]
@@ -1023,6 +1031,7 @@ pub(crate) async fn product_prestart(
                     crate::scc_metadata::Staged {
                         release: staged,
                         descriptor: staged_descriptor,
+                        releases: Some(releases),
                     },
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start

@@ -471,8 +471,7 @@ fn allow_start_in_unit_serves_and_end_ends_the_unit() {
     let mut w = start_in_unit(
         units.clone(),
         &target,
-        &exe,
-        digest,
+        &PinnedExecutable::bare(exe.clone(), digest),
         Duration::from_secs(15),
         &BindingConfigOffer::default(),
     )
@@ -536,8 +535,7 @@ fn deny_a_peer_outside_the_unit_or_slot_gets_no_executable() {
         match start_in_unit(
             units.clone(),
             &target,
-            &exe,
-            digest,
+            &PinnedExecutable::bare(exe.clone(), digest),
             Duration::from_secs(3),
             &BindingConfigOffer::default(),
         ) {
@@ -561,7 +559,7 @@ fn deny_a_digest_mismatch_starts_no_unit() {
     let dir = scratch("digest");
     let socket = dir.join("w.sock");
     let units = FakeUnits::new(&socket);
-    let (exe, _) = worker_exe();
+    let (exe, digest) = worker_exe();
     let target = UnitTarget {
         uid: me(),
         unit: own_unit(),
@@ -571,8 +569,8 @@ fn deny_a_digest_mismatch_starts_no_unit() {
         start_in_unit(
             units.clone(),
             &target,
-            &exe,
-            [0x5a; 32],
+            // the release digest is right, the executable's bytes are not its entry's
+            &PinnedExecutable::of_release(exe.clone(), [0x5a; 32], digest),
             Duration::from_secs(5),
             &BindingConfigOffer::default(),
         ),
@@ -580,6 +578,44 @@ fn deny_a_digest_mismatch_starts_no_unit() {
     ));
     assert_eq!(units.starts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(!socket.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ALLOW (S2.7 3e, the R-21 launch-digest ruling): an executable of a release whose digest is its manifest's, not the
+/// executable's, starts when its bytes match its `files[]` entry; `LAUNCH` carries the release digest, the worker
+/// echoes it in `HELLO` and the session pins it, so the worker reports the release, never the executable's hash.
+#[test]
+fn allow_a_release_s_executable_launches_under_the_release_digest() {
+    const RELEASE: [u8; 32] = [0x7e; 32];
+    let dir = scratch("release");
+    let socket = dir.join("w.sock");
+    let units = FakeUnits::new(&socket);
+    let (exe, digest) = worker_exe();
+    assert_ne!(digest, RELEASE);
+    let target = UnitTarget {
+        uid: me(),
+        unit: own_unit(),
+        socket: socket.clone(),
+    };
+    let mut w = start_in_unit(
+        units.clone(),
+        &target,
+        &PinnedExecutable::of_release(exe.clone(), digest, RELEASE),
+        Duration::from_secs(15),
+        &BindingConfigOffer::default(),
+    )
+    .expect("the release's worker starts");
+    assert_eq!(w.digest(), RELEASE, "the session pins the release digest");
+    assert_eq!(
+        w.invoke(
+            HookId::from_name("put.admit").unwrap(),
+            [("dataset-id".to_owned(), "ds-1".to_owned())].into(),
+            "text/csv",
+            Duration::from_secs(2),
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    w.end();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -614,8 +650,7 @@ fn allow_a_wrong_uid_peer_first_does_not_block_the_launcher() {
     let mut w = start_checked(
         control,
         &target,
-        &exe,
-        digest,
+        &PinnedExecutable::bare(exe.clone(), digest),
         Duration::from_secs(15),
         &BindingConfigOffer::default(),
         &seen,

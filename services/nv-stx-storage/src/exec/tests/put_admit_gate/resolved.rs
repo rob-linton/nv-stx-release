@@ -1,0 +1,405 @@
+//! S2.7 3e, the request paths: a PutObject, a CompleteMultipartUpload and a GET on a resolving host, through the
+//! production functions the exec server calls (`then_put_resolved`, `complete_pre_publish_resolved`,
+//! `get_admit_resolved`) over in-memory binding records, the real release-tree reader and the resolver's test launcher.
+
+use super::*;
+use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+use crate::exec::put_admit::{
+    complete_pre_publish_resolved, get_admit_resolved, then_put_resolved,
+};
+use crate::exec::resolver::Resolver;
+use crate::exec::resolver::tests::{Answer, Launches, resolver};
+use crate::releases::tests::{Plugin, WORKER, scratch};
+use nv_stx_extension_api::dispatch::{CandidateView, PrePublishOutcome};
+use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
+use nv_stx_metadata::authority::{
+    MetadataScope, PluginBindingKey, Record, RecordKey, ScopePurpose,
+};
+use nv_stx_metadata::records::plugin_binding::{
+    BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+};
+use nv_stx_types::id::BindingId;
+
+/// A PUT context for bucket `bucket` of namespace `n` of tenant `t` (the lb's kernel mints it, as `put_ctx` does).
+fn ctx_of(t: u8, n: u8, bucket: u8) -> Arc<RequestContext> {
+    let scope = NamespaceScope {
+        tenant: tid(t),
+        namespace: tid(n),
+    };
+    let mut who = principal(0x08);
+    who.home = PrincipalHome::Tenant(tid(t));
+    let authority = AuthenticatedNamespaceAuthority::for_test(
+        scope,
+        Some(endpoint()),
+        who,
+        profile(),
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    );
+    let parts = RequestParts {
+        request_id: tid(REQUEST),
+        target_scope: scope,
+        operation: OperationCode(21),
+        access: AccessClass::Write,
+        bucket: Some(OwnedBucket {
+            scope: BucketScope {
+                ns: scope,
+                bucket: tid(bucket),
+            },
+            context: bucket_ctx(bucket),
+        }),
+        object: Some(ObjectTarget::Unresolved {
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            selector: PublicVersionSelector::Current,
+        }),
+        authorized_range: None,
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(5)),
+    };
+    mint_request_context(&authority, &lb_service(), parts).unwrap()
+}
+
+/// An active binding `n` of bucket `bucket` pinned to `release`, subscribed to `hooks` (sync), `required` as given.
+fn binding(n: u8, bucket: u8, release: [u8; 32], hooks: &[u32], required: bool) -> PluginBinding {
+    PluginBinding {
+        binding_id: vec![n; 16],
+        generation: 1,
+        bucket_id: raw(bucket).to_vec(),
+        installation_id: vec![0x55; 16],
+        installation_generation: 1,
+        release_digest: release.to_vec(),
+        schema_digest: vec![0xCD; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: hooks
+            .iter()
+            .map(|h| Subscription {
+                hook: *h,
+                mode: HookMode::Sync as i32,
+                required,
+                deadline_ms: 2_000,
+            })
+            .collect(),
+        order: u32::from(n),
+        settings: Some(br#"{"mode":"enforce"}"#.to_vec()),
+    }
+}
+
+/// Seeds `mem` with `ctx`'s bucket's head row and `bindings`, under `ctx`'s own scope (so another tenant's or
+/// namespace's scope never reads them).
+fn seed(mem: &Mem, ctx: &RequestContext, bucket: u8, bindings: &[PluginBinding]) {
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let mut head = Vec::new();
+    BindingSetHead {
+        binding_set_generation: 1,
+    }
+    .encode_body(&mut head)
+    .unwrap();
+    let b = tid(bucket);
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(PluginBindingKey::head(b).encode(&scope).unwrap(), (1, head));
+    for pb in bindings {
+        let mut body = Vec::new();
+        pb.encode_body(&mut body).unwrap();
+        let id = <[u8; 16]>::try_from(pb.binding_id.as_slice()).unwrap();
+        let k = PluginBindingKey::binding(b, BindingId::from_bytes(id).unwrap(), pb.generation)
+            .unwrap();
+        mem.rows
+            .lock()
+            .unwrap()
+            .insert(k.encode(&scope).unwrap(), (1, body));
+    }
+}
+
+const PUT: u32 = 1;
+const PRE: u32 = 6;
+const GET: u32 = 9;
+
+/// `then_put_resolved` for `ctx` and `t`: `Ok(Some(pre))` when `put` ran with a pre-publish gate, `Ok(None)` without.
+fn put(
+    r: &Resolver,
+    mem: &Mem,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+) -> Result<Option<crate::exec::pre_publish::PrePublishGate>, (RpcStatus, nv_stx_errors::ErrorCode)>
+{
+    then_put_resolved(r, mem, |f| block_on(f), ctx, t, |pre| pre)
+}
+
+fn candidate<'a>(md: &'a [(&'a [u8], &'a [u8])]) -> CandidateView<'a> {
+    CandidateView {
+        bucket: b"b",
+        key: b"k",
+        size: 3,
+        content_type: b"text/csv",
+        user_metadata: md,
+    }
+}
+
+fn launched(l: &Launches) -> Vec<([u8; 16], [u8; 32])> {
+    l.lock()
+        .unwrap()
+        .iter()
+        .map(|(_, k, _)| (k.binding, k.digest))
+        .collect()
+}
+
+/// ALLOW and DENY through the bound worker's put.admit: an installed release, a bucket binding of it to put.admit and
+/// object.pre-publish; a PUT with `dataset-id` passes put.admit and gets the binding's worker as its W5 gate (which
+/// publishes it), one without is vetoed before `put` runs (`EXT_HOOK_DENIED`). One launch, with the binding's
+/// key and settings.
+#[test]
+fn s27_3e_a_bound_put_is_allowed_or_denied_by_its_bindings_worker() {
+    let root = scratch("e2e-put");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    let pre = put(&r, &mem, &ctx, &target(true))
+        .unwrap()
+        .expect("the binding's pre-publish gate is installed");
+    assert_eq!((pre.package, pre.optional), (release, false));
+    let hook = HookId::from_name("object.pre-publish").unwrap();
+    let ds: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-1")];
+    assert!(matches!(
+        pre.gate
+            .pre_publish(&ctx, hook, candidate(&ds), Duration::from_secs(2)),
+        Ok(PrePublishOutcome::Publish { .. })
+    ));
+    assert!(matches!(
+        pre.gate
+            .pre_publish(&ctx, hook, candidate(&[]), Duration::from_secs(2)),
+        Ok(PrePublishOutcome::Deny { .. })
+    ));
+    let mut ran = false;
+    let denied = then_put_resolved(
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(false),
+        |_| {
+            ran = true;
+        },
+    );
+    assert_eq!(
+        denied,
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert!(!ran, "a vetoed PUT never reaches the PUT arm");
+    assert_eq!(launched(&launches), vec![([1; 16], release)]);
+    assert_eq!(
+        launches.lock().unwrap()[0].2,
+        br#"{"mode":"enforce"}"#.to_vec()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// INV-EXT-38: an unbound bucket (no records), and a bucket whose head row names no binding, take the empty plan: the
+/// PUT runs with no gate, and nothing is resolved or launched.
+#[test]
+fn s27_3e_an_unbound_bucket_takes_the_empty_plan_with_no_launch() {
+    let root = scratch("e2e-empty");
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(false)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    seed(&mem, &ctx, BUCKET, &[]);
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(false)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    assert_eq!(
+        get_admit_resolved(
+            &r,
+            &mem,
+            |f| block_on(f),
+            &ctx,
+            MetadataView {
+                content_type: b"",
+                user_metadata: &[],
+            }
+        ),
+        Ok(())
+    );
+    assert!(launches.lock().unwrap().is_empty());
+    assert!(r.slots_in_use().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// DENY: a binding whose release is not on this node refuses the PUT `EXT_PROVIDER_MISSING` before `put` runs, and
+/// one whose tree carries another manifest refuses it `EXT_PROVIDER_UNAVAILABLE`; nothing is launched.
+#[test]
+fn s27_3e_a_bound_put_whose_release_is_missing_or_mismatched_is_refused() {
+    let root = scratch("e2e-missing");
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, [0x42; 32], &[PUT], true)],
+    );
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(true)).map(|p| p.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    // the pinned release's tree holds another manifest (B2: its bytes are not the pin)
+    let p = Plugin::new(WORKER);
+    let release = p.install(&root);
+    let m = root
+        .join(crate::releases::hex(&release))
+        .join(crate::releases::MANIFEST);
+    std::fs::set_permissions(
+        &m,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::write(&m, b"{}").unwrap();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(2, BUCKET, release, &[PUT], true)],
+    );
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(true)).map(|p| p.is_some()),
+        Err((
+            RpcStatus::Failed,
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+        ))
+    );
+    assert!(launches.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Tenancy: tenant A's bucket is bound to A's release, tenant B's bucket to B's. A's PUT runs only A's binding and
+/// release, B's only B's (each scope reads only its own rows); and with only B's bucket bound, A's PUT takes the empty
+/// plan and launches nothing (B's binding never applies to A).
+#[test]
+fn s27_3e_a_tenants_binding_never_resolves_another_tenants_release() {
+    let root = scratch("e2e-tenancy");
+    let ra = Plugin::new(b"\x7fELF tenant A worker").install(&root);
+    let rb = Plugin::new(b"\x7fELF tenant B worker").install(&root);
+    let (a, b) = (ctx_of(0x01, 0x02, 0x14), ctx_of(0x03, 0x04, 0x24));
+    // only B is bound
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let mem = Mem::default();
+    seed(&mem, &b, 0x24, &[binding(0xB, 0x24, rb, &[PUT], true)]);
+    assert_eq!(
+        put(&r, &mem, &a, &target(false)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    assert!(launches.lock().unwrap().is_empty(), "B's binding ran for A");
+    assert_eq!(
+        put(&r, &mem, &b, &target(false)).map(|p| p.is_none()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert_eq!(launched(&launches), vec![([0xB; 16], rb)]);
+    // both bound: each PUT runs its own binding's release
+    seed(&mem, &a, 0x14, &[binding(0xA, 0x14, ra, &[PUT], true)]);
+    assert_eq!(
+        put(&r, &mem, &a, &target(true)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    assert_eq!(launched(&launches), vec![([0xB; 16], rb), ([0xA; 16], ra)]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The coordinator's fail-closed rule for every resolved gate (slice-4 review (1)): a bound `get.admit`, even one the
+/// binding marks optional (CP-007's deny-read bundle), refuses the GET when its worker times out or crashes; never a
+/// read bypass. ALLOW twin: the same binding's worker answering `Continue` serves the GET.
+#[test]
+fn s27_3e_a_bound_optional_get_admit_whose_worker_times_out_or_crashes_refuses_the_get() {
+    let root = scratch("e2e-get");
+    let release = Plugin::new(WORKER).install(&root);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[GET], false)],
+    );
+    let ds: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-1")];
+    let view = || MetadataView {
+        content_type: b"text/csv",
+        user_metadata: &ds,
+    };
+    for (e, code) in [
+        (ExtError::HookTimeout, nv_stx_errors::ext::EXT_HOOK_TIMEOUT),
+        (
+            ExtError::WorkerCrashed,
+            nv_stx_errors::ext::EXT_WORKER_CRASHED,
+        ),
+    ] {
+        let (r, _) = resolver(&root, 1, Answer::Fail(e));
+        assert_eq!(
+            get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, view()),
+            Err((RpcStatus::Failed, code)),
+            "{e:?}"
+        );
+    }
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    assert_eq!(
+        get_admit_resolved(&r, &mem, |f| block_on(f), &ctx, view()),
+        Ok(())
+    );
+    assert_eq!(launched(&launches), vec![([1; 16], release)]);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A CompleteMultipartUpload into a bucket bound to object.pre-publish gets the binding's worker as its gate; an
+/// unbound bucket's gets none; a binding whose release is missing refuses the Complete.
+#[test]
+fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
+    let root = scratch("e2e-complete");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, _) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    assert!(
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .is_none()
+    );
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PRE], true)],
+    );
+    let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+        .unwrap()
+        .expect("a bound Complete is gated");
+    assert_eq!(g.package, release);
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(2, BUCKET, [0x42; 32], &[PRE], true)],
+    );
+    assert_eq!(
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|g| g.is_some()),
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

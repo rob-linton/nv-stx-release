@@ -699,9 +699,14 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight; `None` when the bed
     /// turned it off (`NVSTX_BED_WARM_WORKER=0`).
     warm: Option<super::warm::WarmWorker>,
-    /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
-    /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
-    gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 slice 2: the `put.admit` gate a `dev-gate` bed configured ([`ExecHost::with_gate`]); `None` in every
+    /// other start, where the binding resolver decides (S2.7 3e: no build that can create a binding runs the
+    /// zero-plugin host, SEAM-16 INV-EXT-79).
+    gate: Option<Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>>,
+    /// (S2.7 3e) The binding resolver ([`ExecHost::with_resolver`]): set by a product start, where a bucket's
+    /// PutObject, CompleteMultipartUpload and GET run the gates its Active bindings name on their own workers. `None`
+    /// on a bed (its bindings are created and enforced only through a development gate).
+    resolver: Option<Arc<super::resolver::Resolver>>,
     /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
     /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
     gate_package: Option<[u8; 32]>,
@@ -981,7 +986,8 @@ impl<S: ExecSource> ExecHost<S> {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             quota_ceilings: super::quota_cache::QuotaCeilingCache::default(),
             warm: knobs.warm,
-            gate: super::put_admit::zero_plugin_gate(),
+            gate: None,
+            resolver: None,
             gate_package: None,
             gate_optional: false,
             binding_generation: 1,
@@ -1203,9 +1209,20 @@ impl<S: ExecSource> ExecHost<S> {
             "exec: put.admit runs through a development gate ([dev_gate]: nv-stx-plugin dev --serve; [dev_worker]: a \
              supervised local worker; local development, never isolation evidence)"
         );
-        self.gate = gate;
+        self.gate = Some(gate);
         self.gate_package = Some(package);
         self.gate_buckets = buckets;
+        self
+    }
+
+    /// (S2.7 3e) The binding resolver every PutObject, CompleteMultipartUpload and GET of this host consults
+    /// ([`super::resolver`]); a `dev-gate` bed's own gates, when set, take precedence on the PUT.
+    pub(crate) fn with_resolver(mut self, resolver: Arc<super::resolver::Resolver>) -> Self {
+        tracing::info!(
+            max_workers = super::resolver::MAX_WORKERS,
+            "exec: bucket bindings resolve to supervised workers (nvstx-worker@<slot>)"
+        );
+        self.resolver = Some(resolver);
         self
     }
 
@@ -3316,6 +3333,28 @@ impl<S: ExecSource> SessionExec<S> {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
                 return code(status, c);
             }
+        } else if let Some(r) = self.host.resolver.as_ref() {
+            // S2.7 3e: on a product start the bucket's records decide, and a bound binding's own worker answers
+            let md: Vec<(&[u8], &[u8])> = head
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let view = nv_stx_extension_api::dispatch::MetadataView {
+                content_type: &head.content_type,
+                user_metadata: &md,
+            };
+            let rt = &self.host.rt;
+            if let Err((status, c)) = super::put_admit::get_admit_resolved(
+                r,
+                self.host.meta.authority(),
+                |f| rt.block_on(f),
+                &a.ctx,
+                view,
+            ) {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
@@ -3585,6 +3624,7 @@ impl<S: ExecSource> SessionExec<S> {
         scope: NamespaceScope,
         early_windows: u32,
         io: &mut dyn StreamIo,
+        resolved: Option<super::pre_publish::PrePublishGate>,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
@@ -3674,7 +3714,8 @@ impl<S: ExecSource> SessionExec<S> {
                 }),
             stamp: self.host.stamp,
             early_windows,
-            pre_publish: self.host.pre_publish.clone(),
+            // S2.7 3e: the pre-publish gate the bucket's binding installs on a resolving host, else the bed's
+            pre_publish: resolved.or_else(|| self.host.pre_publish.clone()),
             put_inspect: self.host.put_inspect.clone(),
             part_ready: self.host.part_ready.clone(),
             put_zero_copy: self.host.put_zero_copy,
@@ -5605,6 +5646,26 @@ impl<S: ExecSource> SessionExec<S> {
                 checksum: &p.checksum,
             })
             .collect();
+        // S2.7 3e: on a resolving host the bucket's records name the Complete's object.pre-publish gate (a bound
+        // binding's own worker); a refusal answers before anything is assembled or published
+        let resolved = match (self.host.pre_publish.is_none(), self.host.resolver.as_ref()) {
+            (true, Some(r)) => {
+                let rt = &self.host.rt;
+                match super::put_admit::complete_pre_publish_resolved(
+                    r,
+                    self.host.meta.authority(),
+                    |f| rt.block_on(f),
+                    &a.ctx,
+                ) {
+                    Ok(g) => g,
+                    Err((status, c)) => {
+                        tracing::info!(code = %c, "exec: Complete refused by its bucket's bindings");
+                        return code(status, c);
+                    }
+                }
+            }
+            _ => None,
+        };
         // q87 MP2b (option (A) only): one fdatasync, answered before the publication; `None` is two-sync below. Bench
         // arm only, as the PR shipped it: a product build answers no Complete before its publication (the replay side
         // is data-path because main's product crash replay reads carriers on every build)
@@ -5613,6 +5674,7 @@ impl<S: ExecSource> SessionExec<S> {
         #[cfg(feature = "bed-config-source")]
         if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
             && self.host.pre_publish.is_none()
+            && resolved.is_none()
         {
             let tmpl = CompleteRequest {
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
@@ -5704,7 +5766,7 @@ impl<S: ExecSource> SessionExec<S> {
         // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
         // are collected there and folded into the Dispatch's span on this, the session, thread
         let done = serving(io, || {
-            super::spans::collect(|| match host.pre_publish.as_ref() {
+            super::spans::collect(|| match resolved.as_ref().or(host.pre_publish.as_ref()) {
                 None => host
                     .rt
                     .block_on(complete_upload(host.meta.authority(), &req)),
@@ -6765,10 +6827,12 @@ impl<S: ExecSource> SessionExec<S> {
                 // arm reads the stream (its early windows) only after Continue, and only after the W1 pin and Accepted
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped. The bucket's
                 // binding records decide, else the bed's list; an unbound bucket takes the empty plan: no provider
-                // call, no span (INV-EXT-38; task 3 (2b)). With no gate provider (no `[dev_gate]`) the zero-plugin
-                // host answers with no metadata read, so a benchmark bed's PUT path is unchanged; bindings are seeded
-                // only on a dev-gate bed (INV-EXT-79's limit on the bed, named in binding_gate)
-                let gate = Arc::clone(&self.host.gate);
+                // call, no span (INV-EXT-38; task 3 (2b)). S2.7 3e: a product start's resolver reads the records and
+                // runs a bound binding's own worker (put.admit here, object.pre-publish at W5). A bed with no gate
+                // provider (no `[dev_gate]`) runs no gate and reads no record, so a benchmark bed's PUT path is
+                // unchanged; bindings are seeded only on a dev-gate bed (INV-EXT-79's limit on the bed, named in
+                // binding_gate)
+                let gate = self.host.gate.clone();
                 let package = self.host.gate_package;
                 let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
@@ -6776,16 +6840,28 @@ impl<S: ExecSource> SessionExec<S> {
                 let list = self.host.gate_buckets.clone();
                 let meta = self.host.meta.clone();
                 let rt = self.host.rt.clone();
-                match super::put_admit::then_put(
-                    &*gate,
-                    package,
-                    optional,
-                    package.map(|_| (list.as_deref(), meta.authority())),
-                    |f| rt.block_on(f),
-                    &ctx,
-                    t,
-                    || self.put(admitted, scope, early, io),
-                ) {
+                let answer = match (gate, self.host.resolver.clone()) {
+                    (Some(gate), _) => super::put_admit::then_put(
+                        &*gate,
+                        package,
+                        optional,
+                        package.map(|_| (list.as_deref(), meta.authority())),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        || self.put(admitted, scope, early, io, None),
+                    ),
+                    (None, Some(r)) => super::put_admit::then_put_resolved(
+                        &r,
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        t,
+                        |pre| self.put(admitted, scope, early, io, pre),
+                    ),
+                    (None, None) => Ok(self.put(admitted, scope, early, io, None)),
+                };
+                match answer {
                     Ok(answer) => answer,
                     Err((status, c)) => {
                         tracing::info!(code = %c, "exec: PUT refused by put.admit");
@@ -6827,7 +6903,7 @@ impl<S: ExecSource> SessionExec<S> {
             // PILOT multipart: an UploadPart streams through the PUT arm (PutExec holds the part's binding)
             (Some(px::target_identity::Kind::Part(_)), AdmittedTarget::Part { .. }) => {
                 // a part never posts early (nv-stx-rpc refuses early_windows on it)
-                self.put(admitted, scope, 0, io)
+                self.put(admitted, scope, 0, io, None)
             }
             (
                 Some(px::target_identity::Kind::Upload(t)),

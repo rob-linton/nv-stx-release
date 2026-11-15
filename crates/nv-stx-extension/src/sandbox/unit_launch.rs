@@ -227,7 +227,7 @@ pub enum PeerRefusal {
 pub enum UnitStartError {
     /// The executable could not be read.
     Executable(io::ErrorKind),
-    /// The executable's bytes are not the pinned release: nothing was started.
+    /// The executable's bytes are not the pinned release's entry: nothing was started.
     DigestMismatch,
     /// The broker socket could not be made.
     Socket(io::ErrorKind),
@@ -287,7 +287,8 @@ impl UnitWorker {
         self.refused_peers
     }
 
-    /// The SHA-256 of the executed bytes.
+    /// The release the executed bytes were matched to ([`PinnedExecutable::release`]; for a bare executable, the
+    /// SHA-256 of its bytes).
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -320,6 +321,30 @@ impl UnitWorker {
             content_type: content_type.to_owned(),
         };
         self.session.invoke(hook, context, input, deadline)
+    }
+
+    /// Runs one `object.pre-publish` gate on `input` within `deadline` (S3.8 slice 3). `Ok` is the worker's answer, its
+    /// proposal unchecked; an `Err` is never a publish (as [`BrokerSession::pre_publish`]).
+    ///
+    /// # Errors
+    /// The session's own: a typed author error or wrong-kind answer, a timeout, a crash or a broken session.
+    pub fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: proto::CandidateInput,
+        deadline: Duration,
+    ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+            // as `invoke`: empty, since this call is handed no ReconcileRef (never a made-up one)
+            correlation: Vec::new(),
+        };
+        self.session.pre_publish(hook, context, input, deadline)
     }
 
     /// Delivers one `object.committed` event within `deadline` (S4.23 slice 1b), as a job under `lease` when one is
@@ -390,10 +415,67 @@ impl Drop for StartGuard<'_> {
     }
 }
 
-/// Starts the worker unit of `target` and serves it the executable `exe`, whose bytes must be `pinned`:
+/// The executable a worker unit runs, bound to the release it belongs to (S2.7 3e; the R-21 launch-digest ruling the XO
+/// accepted, 15 November 2026). A release's digest is its manifest's (SEAM-19 `artifact_digest`, the SHA-256 of the
+/// canonical `manifest.json`), never its executable's, so the two are pinned apart: the bytes sent must hash to
+/// `file_digest`, the manifest's `files[]` entry for the entrypoint, and `LAUNCH` then carries `release`, the digest
+/// the binding pins, as the supervisor's measurement (the executable matched that release's own entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedExecutable {
+    /// Where the executable is read from.
+    pub path: PathBuf,
+    /// The SHA-256 the executable's bytes must have: the release manifest's `files[]` entry for it.
+    pub file_digest: [u8; 32],
+    /// The release the executable belongs to: the digest `LAUNCH` carries, the worker echoes and the binding pins.
+    pub release: [u8; 32],
+}
+
+impl PinnedExecutable {
+    /// The executable `path` of the release `release`, whose manifest lists it with `file_digest`.
+    #[must_use]
+    pub fn of_release(path: PathBuf, file_digest: [u8; 32], release: [u8; 32]) -> Self {
+        PinnedExecutable {
+            path,
+            file_digest,
+            release,
+        }
+    }
+
+    /// A bare executable with no manifest (the development worker's `[dev_worker] release_digest`): its own SHA-256 is
+    /// its pin.
+    #[must_use]
+    pub fn bare(path: PathBuf, digest: [u8; 32]) -> Self {
+        PinnedExecutable {
+            path,
+            file_digest: digest,
+            release: digest,
+        }
+    }
+
+    /// Opens the executable and checks its bytes against [`Self::file_digest`]; the returned descriptor is the one to
+    /// send (the bytes hashed are the bytes executed, SEAM-16 INV-EXT-59).
+    ///
+    /// # Errors
+    /// [`UnitStartError::Executable`] when it cannot be read; [`UnitStartError::DigestMismatch`] when its bytes are not
+    /// the release's entry.
+    pub fn open(&self) -> Result<File, UnitStartError> {
+        let mut file = File::open(&self.path).map_err(|e| UnitStartError::Executable(e.kind()))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| UnitStartError::Executable(e.kind()))?;
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+        drop(bytes);
+        if d.as_ref() != self.file_digest.as_slice() {
+            return Err(UnitStartError::DigestMismatch);
+        }
+        Ok(file)
+    }
+}
+
+/// Starts the worker unit of `target` and serves it the executable `exe`, whose bytes must be its pinned file digest:
 ///
 /// 1. the digest is taken from the descriptor that will be sent, and checked before anything starts
-///    (SEAM-16 INV-EXT-29);
+///    (SEAM-16 INV-EXT-29); `LAUNCH` then names `exe.release` ([`PinnedExecutable`]);
 /// 2. the broker socket is bound at `target.socket`, mode 0666 (storage has no `CAP_CHOWN`; the boundary is the
 ///    peer check, R-21), and the unit is started;
 /// 3. connections are accepted until one comes from `target.uid` in `target.unit`'s cgroup (R-23) or
@@ -408,20 +490,11 @@ impl Drop for StartGuard<'_> {
 pub fn start_in_unit(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
-    exe: &Path,
-    pinned: [u8; 32],
+    exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
 ) -> Result<UnitWorker, UnitStartError> {
-    start_checked(
-        control,
-        target,
-        exe,
-        pinned,
-        accept_deadline,
-        config,
-        &|_, uid| uid,
-    )
+    start_checked(control, target, exe, accept_deadline, config, &|_, uid| uid)
 }
 
 /// [`start_in_unit`] with the uid the peer check sees for `(pid, uid)`: the identity in production. A test cannot
@@ -429,8 +502,7 @@ pub fn start_in_unit(
 pub(crate) fn start_checked(
     control: Arc<dyn UnitControl>,
     target: &UnitTarget,
-    exe: &Path,
-    pinned: [u8; 32],
+    exe: &PinnedExecutable,
     accept_deadline: Duration,
     config: &BindingConfigOffer,
     seen_uid: &dyn Fn(i32, u32) -> u32,
@@ -439,17 +511,9 @@ pub(crate) fn start_checked(
     config
         .check()
         .map_err(|r| UnitStartError::Hello(StartFailure::Config(r)))?;
-    let mut file = File::open(exe).map_err(|e| UnitStartError::Executable(e.kind()))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| UnitStartError::Executable(e.kind()))?;
-    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
-    drop(bytes);
-    let mut digest = [0u8; 32];
-    digest.copy_from_slice(d.as_ref());
-    if digest != pinned {
-        return Err(UnitStartError::DigestMismatch);
-    }
+    // SEAM-16 INV-EXT-59: the bytes sent are the bytes hashed, and they must be the release's own entry
+    let file = exe.open()?;
+    let digest = exe.release;
     let mut guard = StartGuard {
         control: &control,
         target,
@@ -540,7 +604,8 @@ pub(crate) fn start_checked(
         rpc_max: RPC_VERSION,
         known_features: 0,
         required_features: 0,
-        pinned_digest: pinned,
+        // the measured release: the executable's bytes matched that release's entry (PinnedExecutable)
+        pinned_digest: digest,
         launched_digest: digest,
         spawn_nonce: nonce,
         // S4.23 slice 1b: the binding's settings, as the caller read them from its PluginBinding record

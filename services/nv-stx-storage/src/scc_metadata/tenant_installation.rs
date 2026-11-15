@@ -6,7 +6,9 @@
 //!    otherwise); an `If-Match` is `ERR_REVISION_CONFLICT`; the body is the route's JSON (`TenantInstallationCreate`,
 //!    unknown members refused): a `sha256:` release digest, 1-26 distinct subscribable hook names, and
 //!    `automatic_bucket_activation` absent or false (`MGT_FIELD_INVALID`, 422; nv-stx3's (f));
-//! 2. the release staged on this node (`[dev_gate] release_digest`): none, or another, is `EXT_PROVIDER_MISSING` (503);
+//! 2. the release staged on this node (`[dev_gate] release_digest`, else (S2.7 3e) the installed tree
+//!    `releases/<hex>/` of [`crate::releases`]): none, or another, is `EXT_PROVIDER_MISSING` (503), a tree refused
+//!    `EXT_PROVIDER_UNAVAILABLE`;
 //! 3. this process's audit boot epoch, then the dispatch's deadline on the kernel clock and this instance's admission
 //!    for the kernel's `TenantInstallationGrant`;
 //! 4. `nv_stx_cp_019_tikv_metadata::tenant_installation::create_tenant_installation` under
@@ -296,9 +298,15 @@ impl super::ProductHandler {
             Ok(i) => i,
             Err(code) => return refuse(code, id),
         };
-        // SEAM-16 INV-EXT-18: only the release this node has staged (nv-stx3's (e): by digest only)
-        let Some(staged) = self.staged_release.filter(|r| *r == input.release_digest) else {
-            return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id);
+        // SEAM-16 INV-EXT-18: only a release this node has staged (nv-stx3's (e): by digest only): the bed's
+        // `[dev_gate]` release, else (S2.7 3e) an installed release tree, whose descriptor gives the schema digest
+        let (staged, schema_digest) = match self.staged_release {
+            Some(r) if r == input.release_digest => (r, self.staged_schema_digest()),
+            Some(_) => return refuse(nv_stx_errors::ext::EXT_PROVIDER_MISSING, id),
+            None => match self.installed(&input.release_digest) {
+                Ok(d) => (input.release_digest, d.schema_digest()),
+                Err(code) => return refuse(code, id),
+            },
         };
         let Some(boot_epoch) = super::boot_epoch_of(self.boot_epoch) else {
             return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, id);
@@ -362,7 +370,7 @@ impl super::ProductHandler {
             install,
             release_digest: input.release_digest,
             allowed_hooks: input.allowed_hooks,
-            schema_digest: self.staged_schema_digest(),
+            schema_digest,
         };
         let idem = nv_stx_cp_019_tikv_metadata::tenant_installation::InstallationIdempotency {
             actor: input.caller.principal,

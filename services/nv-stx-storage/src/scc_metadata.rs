@@ -585,6 +585,9 @@ pub(crate) struct ProductHandler {
     /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
     /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
     staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The plugin releases installed on this node ([`crate::releases`]), consulted when no `[dev_gate]`
+    /// release is staged: a create names a release by digest, and only one whose tree is here is staged.
+    releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -1013,6 +1016,7 @@ impl ProductHandler {
             time,
             staged_release: None,
             staged_descriptor: None,
+            releases: None,
             statement_digest: None,
         }
     }
@@ -1039,6 +1043,25 @@ impl ProductHandler {
         self.staged_descriptor
             .as_deref()
             .map_or([0; 32], descriptor::StagedDescriptor::schema_digest)
+    }
+
+    /// (S2.7 3e) This handler with `releases` as the node's installed plugin releases.
+    pub(crate) fn with_releases(
+        mut self,
+        releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
+    ) -> Self {
+        self.releases = releases;
+        self
+    }
+
+    /// (S2.7 3e) The installed release `release` and its admitted descriptor, from the node's release store
+    /// ([`crate::releases`]): `EXT_PROVIDER_MISSING` with no store or no such release here, `EXT_PROVIDER_UNAVAILABLE`
+    /// when its tree, or its descriptor, is refused (never a configless fallback, SEAM-16 INV-EXT-08).
+    fn installed(
+        &self,
+        release: &[u8; 32],
+    ) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+        installed_release(self.releases.as_deref(), release)
     }
 
     /// This handler with `staged` as the release staged on this node (S2.7 task 3 slice 1; `None` refuses every
@@ -1398,8 +1421,36 @@ pub(crate) fn start(
         )
         .with_staged_release(staged.release)
         .with_staged_descriptor(staged.descriptor)
+        .with_releases(staged.releases)
         .with_statement_digest(statement_digest),
     );
+}
+
+/// (S2.7 3e) [`ProductHandler::installed`] over `store`: the installed release `release` and its admitted descriptor
+/// (`EXT_PROVIDER_MISSING` with no store).
+///
+/// # Errors
+/// The store's refusal, or `EXT_PROVIDER_UNAVAILABLE` for a refused descriptor.
+pub(crate) fn installed_release(
+    store: Option<&dyn crate::releases::ReleaseStore>,
+    release: &[u8; 32],
+) -> Result<Arc<descriptor::StagedDescriptor>, ErrorCode> {
+    let Some(store) = store else {
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    let r = store.plugin(release)?;
+    let d = descriptor::StagedDescriptor::admit(&r.descriptor).map_err(|e| {
+        tracing::warn!(reason = %e, "releases: an installed release's descriptor is refused");
+        nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE
+    })?;
+    // the manifest pins the schema digest the descriptor declares (SEAM-16 §3.22); any other is refused
+    if d.schema_digest() != r.schema_digest {
+        tracing::warn!(
+            "releases: the descriptor's schema digest is not the manifest's config.schema_sha256"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE);
+    }
+    Ok(Arc::new(d))
 }
 
 /// The release staged on this node and its admitted descriptor ([`start`]'s input; S2.7 task 3 slices 1 and 2).
@@ -1408,6 +1459,8 @@ pub(crate) struct Staged {
     pub(crate) release: Option<[u8; 32]>,
     /// `[dev_gate] descriptor`, admitted; `None`: the release is configless.
     pub(crate) descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S2.7 3e) The node's installed plugin releases, used when `release` is `None`.
+    pub(crate) releases: Option<Arc<dyn crate::releases::ReleaseStore>>,
 }
 
 /// [`start`]'s body over an already built handler.

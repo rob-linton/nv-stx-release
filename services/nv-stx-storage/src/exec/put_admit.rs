@@ -1,7 +1,9 @@
 //! `put.admit` on a PutObject, after admission and before `Accepted` (WP-D1-07 slice 2; SEAM-16 §3.9, §3.20.2).
 //!
-//! The gate is the process's `HookDispatcher`: the zero-plugin host in every build (no binding can exist, so nothing
-//! vetoes, INV-EXT-79), and on a bed built with the `dev-gate` feature and a `[dev_gate]` table, the development gate
+//! On a product start the gates are the binding resolver's ([`then_put_resolved`]; S2.7 3e): the bucket's records
+//! decide, and a bound binding's own worker answers. No build that can create a binding runs the zero-plugin host
+//! (INV-EXT-79). On a bed with no gate configured nothing runs (no binding is creatable there without one). On a bed
+//! built with the `dev-gate` feature and a `[dev_gate]` table, the gate is the development gate
 //! provider, which asks `nv-stx-plugin dev --serve` over `nvpv/1`. It sees the PUT's `Content-Type` and
 //! `x-amz-meta-*` (SEAM-08 PutTarget fields 5 and 6) and nothing else: no body (INV-EXT-32). Storage enforces it
 //! (INV-EXT-22): a veto, a missing or failed provider, or an outcome this PUT cannot apply refuses the PUT before any
@@ -25,15 +27,142 @@ use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 
-use super::binding_gate::{Bound, Plan};
+use super::binding_gate::{self, Bound, Plan};
 use super::gate_buckets::GateBuckets;
+use super::pre_publish::PrePublishGate;
+use super::resolver::{BoundWorker, Resolver};
+use nv_stx_metadata::authority::MdError;
 
 /// How long one `put.admit` may take before the gate fails (closed).
 pub(crate) const PUT_ADMIT_DEADLINE: Duration = Duration::from_secs(2);
 
-/// The gate every build starts with: the zero-plugin host (INV-EXT-79).
-pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
-    Arc::new(nv_stx_extension::zero_plugin::ZeroPluginHost)
+/// (S2.7 3e) A bucket's binding plans for `N` hooks, each with the binding it runs under.
+pub(crate) type PlanSet<const N: usize> = [(Plan, Option<Bound>); N];
+
+/// (S2.7 3e) One read of a bucket's binding plans for `N` hooks ([`binding_gate::resolved_plans`]).
+pub(crate) type Plans<const N: usize> = Result<PlanSet<N>, MdError>;
+
+/// (S2.7 3e) The plans of `hooks` for the request `ctx` on a resolving host, read from `md` and driven by `block_on`.
+/// With no bucket or no scope the plan cannot be read, so the request is refused, never passed (SEAM-16 INV-EXT-18).
+fn resolved<M: MetadataAuthority, const N: usize>(
+    md: &M,
+    ctx: &RequestContext,
+    hooks: [u32; N],
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<N>>>) -> Plans<N>,
+) -> Result<PlanSet<N>, (RpcStatus, ErrorCode)> {
+    let (Some(b), Ok(scope)) = (
+        ctx.bucket(),
+        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+    ) else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    block_on(std::pin::pin!(binding_gate::resolved_plans(
+        md, &scope, b.bucket, hooks
+    )))
+    .map_err(|e| (RpcStatus::Failed, e.code()))
+}
+
+/// (S2.7 3e) The worker one plan runs on: `None` for the empty plan or a bucket with no records (INV-EXT-38: no
+/// lookup, launch or worker RPC), the plan's refusal, or the binding's worker from `resolver`, whose failure refuses
+/// with its code (INV-EXT-18, INV-EXT-39).
+fn worker_of(
+    resolver: &Resolver,
+    plan: (Plan, Option<Bound>),
+) -> Result<Option<(BoundWorker, Bound)>, (RpcStatus, ErrorCode)> {
+    match plan {
+        (Plan::NoRecords | Plan::Empty, _) => Ok(None),
+        (Plan::Refuse(c), _) => Err((RpcStatus::Failed, c)),
+        (Plan::Run, Some(b)) => resolver
+            .bound(&b)
+            .map(|w| Some((w, b)))
+            .map_err(|e| (RpcStatus::Failed, gate_failure(e))),
+        // a Run always names its binding (`binding_gate::bound_from`); without one nothing is guessed
+        (Plan::Run, None) => Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL)),
+    }
+}
+
+/// (S2.7 3e) The `object.pre-publish` gate one plan installs on a PUT or a Complete: the binding's worker, a required
+/// gate (`deny`), named by its release on each `ext.hook` span. It mints no receipts: the worker's answer decides,
+/// rechecked by the kernel in the publication (SEAM-16 INV-EXT-26).
+fn pre_publish_of(
+    resolver: &Resolver,
+    plan: (Plan, Option<Bound>),
+) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
+    Ok(worker_of(resolver, plan)?.map(|(w, b)| PrePublishGate {
+        gate: Arc::new(w),
+        package: b.release,
+        optional: false,
+        receipts: None,
+    }))
+}
+
+/// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
+/// gives the `put.admit` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker, then `put`
+/// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
+/// staged (D36 (c)); an unbound bucket runs no gate.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
+    ctx: &RequestContext,
+    t: &px::PutTarget,
+    put: impl FnOnce(Option<PrePublishGate>) -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let [admit, pre] = resolved(
+        md,
+        ctx,
+        [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
+        block_on,
+    )?;
+    if let Some((w, b)) = worker_of(resolver, admit)? {
+        run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
+    }
+    let pre = pre_publish_of(resolver, pre)?;
+    Ok(put(pre))
+}
+
+/// (S2.7 3e) A CompleteMultipartUpload's `object.pre-publish` gate on a resolving host, from the bucket's records.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    ctx: &RequestContext,
+) -> Result<Option<PrePublishGate>, (RpcStatus, ErrorCode)> {
+    let [pre] = resolved(md, ctx, [binding_gate::PRE_PUBLISH], block_on)?;
+    pre_publish_of(resolver, pre)
+}
+
+/// (S2.7 3e) A GET's `get.admit` on a resolving host, on the resolved version's `view`: the bucket's records decide,
+/// and a bound binding's worker answers (SEAM-16 INV-EXT-23: before any transfer authority).
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn get_admit_resolved<M: MetadataAuthority>(
+    resolver: &Resolver,
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    ctx: &RequestContext,
+    view: MetadataView<'_>,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let [plan] = resolved(md, ctx, [binding_gate::GET_ADMIT], block_on)?;
+    match worker_of(resolver, plan)? {
+        Some((w, b)) => run_view_bound(
+            &w,
+            Some(w.release()),
+            false,
+            ctx,
+            "get.admit",
+            view,
+            Some(&b),
+        ),
+        None => Ok(()),
+    }
 }
 
 /// The PutObject arm's gate step (WP-D1-07 task 3). The bucket's stored `PluginBinding` records decide first

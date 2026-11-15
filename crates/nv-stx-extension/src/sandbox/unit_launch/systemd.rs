@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_extension_api::errors::ExtError;
 
-use super::{UnitControl, UnitTarget, start_in_unit};
+use super::{PinnedExecutable, UnitControl, UnitTarget, start_in_unit};
 use crate::supervisor::{BindingConfigOffer, LiveWorker, WorkerKey, WorkerLauncher};
 
 /// systemctl, by absolute path (never looked up on `PATH`).
@@ -225,12 +225,21 @@ impl UnitControl for WorkerUnits {
 }
 
 /// The production worker launcher (SEAM-16 §12.2; SEAM-19 §3.5): one slot's unit, started through systemd and
-/// polkit, its launcher checked by uid and cgroup and served `exe` (whose bytes must be the key's digest). One slot
-/// serves one worker at a time, which is all the supervisor runs.
+/// polkit, its launcher checked by uid and cgroup and served its executable. One slot serves one worker at a time,
+/// which is all the supervisor runs.
 pub struct SystemdLauncher {
     units: Arc<WorkerUnits>,
     target: UnitTarget,
-    exe: PathBuf,
+    exe: Exe,
+}
+
+/// What a [`SystemdLauncher`] serves.
+enum Exe {
+    /// A bare executable whose bytes must be the key's digest (the development worker, `[dev_worker]`).
+    Bare(PathBuf),
+    /// One release's entrypoint (S2.7 3e): its bytes must be the release manifest's entry, and it serves only keys
+    /// that pin that release.
+    Release(PinnedExecutable),
 }
 
 impl SystemdLauncher {
@@ -244,8 +253,23 @@ impl SystemdLauncher {
         Ok(Self {
             units: Arc::new(units),
             target: UnitTarget { uid, unit, socket },
-            exe,
+            exe: Exe::Bare(exe),
         })
+    }
+
+    /// The launcher of slot `uid` of `units`' pool, serving the release entrypoint `exe` (S2.7 3e): a key that pins
+    /// another release starts nothing.
+    ///
+    /// # Errors
+    /// [`WorkerUnitError::NotASlot`] when `uid` is not a slot of the pool.
+    pub fn for_release(
+        units: WorkerUnits,
+        uid: u32,
+        exe: PinnedExecutable,
+    ) -> Result<Self, WorkerUnitError> {
+        let mut l = Self::new(units, uid, PathBuf::new())?;
+        l.exe = Exe::Release(exe);
+        Ok(l)
     }
 
     /// The unit, uid and broker socket this launcher starts.
@@ -261,15 +285,17 @@ impl WorkerLauncher for SystemdLauncher {
         key: &WorkerKey,
         config: &BindingConfigOffer,
     ) -> Result<Box<dyn LiveWorker>, ExtError> {
+        let exe = match &self.exe {
+            Exe::Bare(path) => PinnedExecutable::bare(path.clone(), key.digest),
+            Exe::Release(e) if e.release == key.digest => e.clone(),
+            // SEAM-16 INV-EXT-29: a release's launcher never starts a worker for a key that pins another release
+            Exe::Release(_) => {
+                tracing::warn!(unit = %self.target.unit, "worker unit: not started (the key pins another release)");
+                return Err(ExtError::ProviderUnavailable);
+            }
+        };
         let control: Arc<dyn UnitControl> = self.units.clone();
-        match start_in_unit(
-            control,
-            &self.target,
-            &self.exe,
-            key.digest,
-            ACCEPT_DEADLINE,
-            config,
-        ) {
+        match start_in_unit(control, &self.target, &exe, ACCEPT_DEADLINE, config) {
             Ok(w) => {
                 if w.refused_peers() > 0 {
                     // a peer that was not the unit's launcher was refused and dropped (SEAM-19 §3.4)
@@ -440,6 +466,33 @@ mod tests {
             launcher.launch(&key, &BindingConfigOffer::default()),
             Err(ExtError::ProviderUnavailable)
         ));
+        assert!(calls(&dir).is_empty(), "{:?}", calls(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// DENY (S2.7 3e, INV-EXT-29): a release's launcher starts nothing for a key that pins another release, and
+    /// nothing for its own release when the executable's bytes are not the manifest's entry; systemctl never runs.
+    #[test]
+    fn deny_a_release_launcher_starts_nothing_for_another_release_or_other_bytes() {
+        let (units, dir) = fake("launcher-release", "exit 0");
+        let exe = dir.join("systemctl.sh");
+        let launcher = SystemdLauncher::for_release(
+            units,
+            1_000_000,
+            PinnedExecutable::of_release(exe, [0x11; 32], [0x22; 32]),
+        )
+        .unwrap();
+        for digest in [[0x33; 32], [0x22; 32]] {
+            let key = WorkerKey {
+                binding: [2; 16],
+                generation: 1,
+                digest,
+            };
+            assert!(matches!(
+                launcher.launch(&key, &BindingConfigOffer::default()),
+                Err(ExtError::ProviderUnavailable)
+            ));
+        }
         assert!(calls(&dir).is_empty(), "{:?}", calls(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
