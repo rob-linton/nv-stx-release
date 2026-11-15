@@ -138,8 +138,9 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 6 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     request(**MIN, extra=f_bytes(6, b"\x01\x02")) + f_varint(12, 5)),
+     "req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
+     # S5.8 slice 1 declared field 6 (path_params, a repeated message): the unknown bytes field moved to 99
+     request(**MIN, extra=f_bytes(99, b"\x01\x02")) + f_varint(12, 5)),
     ("req-caller", "request", "ok",
      "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
      request(**CALLER)),

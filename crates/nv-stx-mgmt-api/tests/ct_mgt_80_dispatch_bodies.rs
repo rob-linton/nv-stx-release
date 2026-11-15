@@ -650,3 +650,69 @@ fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
         Err(DispatchRefusal::Malformed)
     );
 }
+
+/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling of 15 November 2026): request fields 6 `path_params` and 7 `query`, and the
+/// `[System]` chain. ALLOW: a `[System(cluster)]` chain with one path parameter and one query parameter round-trips at
+/// their wire numbers (6 and 7, length-delimited), and each bound is met exactly. DENY: more than 16 entries, an empty
+/// or 65-byte name and a 1025-byte value, in either field.
+#[test]
+fn s58_path_params_query_and_the_system_chain() {
+    use nv_stx_mgmt_api::dispatch::{
+        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, Param,
+    };
+    let p = |n: &str, v: &str| Param {
+        name: n.into(),
+        value: v.into(),
+    };
+    let ok = DispatchRequest {
+        target_chain: vec![ScopeRef {
+            kind: ScopeKind::System as i32,
+            id: vec![0x21; 16],
+        }],
+        path_params: vec![p("ingress_group_id", "ig_x")],
+        query: vec![p("frontend", "fe1")],
+        ..minimal()
+    };
+    let raw = ok.encode_to_vec();
+    // field 6 (tag 0x32) and field 7 (tag 0x3a), each length-delimited
+    assert!(raw.windows(2).any(|w| w == [0x32, 24]));
+    assert!(raw.windows(2).any(|w| w == [0x3a, 15]));
+    assert_eq!(decode_request(&raw), Ok(ok.clone()));
+    assert_eq!(ScopeKind::System as i32, 3);
+    let at = DispatchRequest {
+        path_params: vec![
+            p(
+                &"n".repeat(MAX_PARAM_NAME_BYTES),
+                &"v".repeat(MAX_PARAM_VALUE_BYTES)
+            );
+            MAX_PARAMS
+        ],
+        query: vec![p("q", ""); MAX_PARAMS],
+        ..ok.clone()
+    };
+    assert_eq!(check_request(&at), Ok(()));
+    let bad: [Vec<Param>; 4] = [
+        vec![p("q", "v"); MAX_PARAMS + 1],
+        vec![p("", "v")],
+        vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")],
+        vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+    ];
+    for b in bad {
+        for r in [
+            DispatchRequest {
+                path_params: b.clone(),
+                ..ok.clone()
+            },
+            DispatchRequest {
+                query: b.clone(),
+                ..ok.clone()
+            },
+        ] {
+            assert_eq!(check_request(&r), Err(DispatchRefusal::Params));
+            assert_eq!(
+                decode_request(&r.encode_to_vec()),
+                Err(DispatchRefusal::Params)
+            );
+        }
+    }
+}

@@ -5,10 +5,11 @@
 //!   hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-dispatch/v1/`, laid by
 //!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_80_dispatch_bodies.rs`; the
 //!   CT-MGT-80 row is owed to the daily docs PR).
-//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-5, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
+//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
-//!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
+//!   2026; S5.8 slice 1 added request 6 path_params and 7 query, nv-stx3's ruling of 15 November 2026). The others
+//!   (request 12 trace, 13 development_epoch; response 4 location, 5 operation_id, 7 warnings) are defined by the slice
+//!   that first fills each, at that number; prost skips them.
 //! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
 //!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
 //!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
@@ -36,6 +37,12 @@ pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
 pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 /// Longest `target_chain`.
 pub const MAX_TARGET_CHAIN: usize = 8;
+/// (S5.8 slice 1) Most entries in `path_params`, and in `query`.
+pub const MAX_PARAMS: usize = 16;
+/// (S5.8 slice 1) Longest parameter `name`, in bytes (at least 1).
+pub const MAX_PARAM_NAME_BYTES: usize = 64;
+/// (S5.8 slice 1) Longest parameter `value`, in bytes.
+pub const MAX_PARAM_VALUE_BYTES: usize = 1024;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 /// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
@@ -73,6 +80,14 @@ pub struct DispatchRequest {
     /// The parsed path scopes, outermost first.
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
+    /// (S5.8 slice 1, nv-stx3's SEAM-17 ruling of 15 November 2026) The route's path parameters that are not scopes, as
+    /// matched, in path order (for example `ingress_group_id`); at most [`MAX_PARAMS`].
+    #[prost(message, repeated, tag = "6")]
+    pub path_params: Vec<Param>,
+    /// (S5.8 slice 1) The route's query parameters, validated by the agent against the row's query schema, in request
+    /// order; at most [`MAX_PARAMS`]. The handler re-validates each value it reads.
+    #[prost(message, repeated, tag = "7")]
+    pub query: Vec<Param>,
     /// The request's `If-Match` revision, when it carried one.
     #[prost(uint64, optional, tag = "8")]
     pub if_match: Option<u64>,
@@ -103,6 +118,8 @@ impl fmt::Debug for DispatchRequest {
             .field("authority", &self.authority)
             .field("principal", &self.principal)
             .field("target_chain", &self.target_chain)
+            .field("path_params", &self.path_params)
+            .field("query", &format_args!("<{} parameters>", self.query.len()))
             .field("if_match", &self.if_match)
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
@@ -124,6 +141,18 @@ pub struct ScopeRef {
     /// The scope's 16-byte ID, not all zero.
     #[prost(bytes = "vec", tag = "2")]
     pub id: Vec<u8>,
+}
+
+/// (S5.8 slice 1) One path or query parameter (`nvstx.mgmt.dispatch.v1.Param`): a `name` of 1..=[`MAX_PARAM_NAME_BYTES`]
+/// bytes and a `value` of at most [`MAX_PARAM_VALUE_BYTES`].
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct Param {
+    /// The parameter's name.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Its value, as matched (path) or as sent (query).
+    #[prost(string, tag = "2")]
+    pub value: String,
 }
 
 /// An authority (`nvstx.mgmt.dispatch.v1.AuthorityScope`; SEAM-02 `AuthorityScope`).
@@ -334,6 +363,8 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
+    /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026): the cluster's system scope; its id is the cluster ID.
+    System = 3,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -401,6 +432,8 @@ pub enum DispatchRefusal {
     Idempotency,
     /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
     AuditRef,
+    /// (S5.8 slice 1) `path_params` or `query` has more than [`MAX_PARAMS`] entries, or an entry breaks its bounds.
+    Params,
 }
 
 impl fmt::Display for DispatchRefusal {
@@ -418,6 +451,7 @@ impl fmt::Display for DispatchRefusal {
             Self::Principal => f.write_str("dispatch principal is malformed"),
             Self::Idempotency => f.write_str("dispatch idempotency binding is malformed"),
             Self::AuditRef => write!(f, "dispatch audit_ref exceeds {MAX_AUDIT_REF_BYTES} bytes"),
+            Self::Params => f.write_str("dispatch path_params or query is malformed"),
         }
     }
 }
@@ -469,11 +503,19 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::System)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
         return Err(DispatchRefusal::TargetChain);
+    }
+    let param_ok = |p: &Param| {
+        (1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len()) && p.value.len() <= MAX_PARAM_VALUE_BYTES
+    };
+    for params in [&r.path_params, &r.query] {
+        if params.len() > MAX_PARAMS || !params.iter().all(param_ok) {
+            return Err(DispatchRefusal::Params);
+        }
     }
     if r.idempotency
         .as_ref()

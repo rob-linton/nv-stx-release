@@ -26,8 +26,8 @@
 # name: req-unknown-fields
 # op: request
 # expect: ok
-# why: req-minimal plus unknown fields 6 (bytes) and 12 (varint), skipped; does not re-encode byte for byte
-0a104142434445464748494a4b4c4d4e4f501203612e623202010258016005
+# why: req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte
+0a104142434445464748494a4b4c4d4e4f501203612e629a0602010258016005
 
 # name: req-caller
 # op: request

@@ -136,6 +136,8 @@ impl RacksDispatch {
             // the agent has no wall clock (XO ruling TT-A1): CP-020's session deadline bounds it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             principal_state_generation: permit.principal_state_generation(),
+            path_params: Vec::new(),
+            query: Vec::new(),
         };
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {

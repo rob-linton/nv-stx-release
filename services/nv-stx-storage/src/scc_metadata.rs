@@ -115,6 +115,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
+        // kernel mints its grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            ingress_groups::OP_INGRESS_GROUP_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1323,6 +1330,10 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            ingress_groups::OP_INGRESS_GROUP_GET => {
+                ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
+            }
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1426,6 +1437,8 @@ fn spawn(handler: ProductHandler) {
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S5.8 slice 1 part E: the ingress-group read
+mod ingress_groups;
 
 #[cfg(test)]
 mod tests;

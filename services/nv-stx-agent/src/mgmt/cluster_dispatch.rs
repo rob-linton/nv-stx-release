@@ -449,6 +449,9 @@ pub(crate) fn outer_request(
         // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         principal_state_generation: session.principal_state_generation.get(),
+        // S5.8 slice 1: no tenant or namespace row has a path parameter beyond its scopes, or a query (part H fills them)
+        path_params: Vec::new(),
+        query: Vec::new(),
     })
 }
 
