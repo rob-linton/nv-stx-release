@@ -1719,3 +1719,6 @@ mod renew;
 
 /// WP-D1-01 S2.1: the card-local unregister, node-root on agent.mgmt.local only, each DENY paired with an ALLOW.
 mod unbind;
+
+/// CT-NET-37: a wall clock behind the card's management credential is readiness `clock_untrusted`, both halves.
+mod clock;
