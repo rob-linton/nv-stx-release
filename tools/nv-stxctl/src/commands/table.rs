@@ -398,6 +398,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         "The node's redacted desired configuration document.",
     ),
     node(
+        "config.apply",
+        &["config", "apply"],
+        &[R("system.config.apply")],
+        &[
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "generation"),
+            KEY,
+        ],
+        "Applies the node's desired configuration document (--if-match 0 before the first apply).",
+    ),
+    node(
         "accounts.list",
         &["accounts", "list"],
         &[R("system.accounts.list")],
@@ -2100,6 +2111,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.footprint.get", "FootprintReport"),
     ("system.config.get", "NodeConfigView"),
     ("system.config.export", "NodeConfigExport"),
+    ("system.config.apply", "NodeConfigApplied"),
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
@@ -2180,6 +2192,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
     ("namespaces.backup_policies.create", "BackupPolicyCreated"),
+    (
+        "namespaces.backup_policies.verify",
+        "BackupPolicyVerifyResult",
+    ),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
