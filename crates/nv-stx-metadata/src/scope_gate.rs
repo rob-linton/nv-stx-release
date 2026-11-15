@@ -58,18 +58,39 @@
 //! three reads (`0x29`, then the `0x28` it names, then the `0x04` that row names) and the `0x04` read's home scope are
 //! enforced by CP-019's `cluster_session::resolve`, which takes the home scope only from the `0x28` row, never from
 //! the caller.
+//!
+//! (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 2-5)
+//! [`ScopePurpose::NamespaceAuthzRead`] is read-only: point gets and range reads of its own namespace's
+//! NamespaceRoleBinding `0x43` rows (CP-019's reader bounds the one range read at 256 rows and filters by subject inside
+//! the broker), a point get of its own namespace's NsPolicy stripe 0 (that exact key), and point gets of its subject's
+//! Principal `0x04` row under the scope's tenant or the system home (those two exact keys). Every write, delete,
+//! marker and unchecked operation, every other family, stripe, principal or home, and every other namespace, staging or
+//! administrative key is refused.
+//!
+//! (S1.18 cluster session issuer; nv-stx5's SEAM-03 rulings Q2 and Q3 of 13 November 2026) Two more purposes, each
+//! exact ([`exact_account_key`]): [`ScopePurpose::ClusterAccountLookup`] admits point gets of ProductRealm `0x03` and
+//! PrincipalByLoginName `0x05` (system scope) and Principal `0x04` and LocalCredential `0x25` (any administrative
+//! scope) only; [`ScopePurpose::ClusterSessionIssue`] admits point reads of `0x25` and `0x04` (CP-019 takes them for
+//! update; the gate cannot tell a locking read from a plain one) and insert-if-absent writes of Session `0x28` and
+//! CredentialHashIndex `0x29` (system scope) only, so an existing `0x29` refuses the commit rather than being
+//! overwritten. Under both, every range read, delete, other family, namespace key, marker and unchecked operation is
+//! refused. The issue's commit is self-marked with its scope's CommitId (a standalone `0x16` is keyed under a namespace
+//! header, which these administrative system scopes do not have). The in-transaction T1 audit row nv-stx5's ruling Q3
+//! (a) names is not admitted: the administrative-domain audit families (`0x20` AuditEvent, `0x21` AuditHead) have no
+//! body or writer yet (owed with their schema IDs).
 
 use nv_stx_errors::{NvStxError, md};
 
 use crate::authority::{
     FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
     FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER,
-    FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE,
-    FAMILY_PRINCIPAL, FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX,
-    FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut,
-    MdError, MetadataScope, OutboxConsumerKey, PrincipalKey, PublicationMarkerKey, Record,
-    RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, TenantRecordKey, Versioned,
+    FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
+    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
+    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+    FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
+    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
+    STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -112,19 +133,25 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
+            | ScopePurpose::ClusterAccountLookup
+            | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::NamespaceAuthzRead
     )
 }
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
 /// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
-/// (P9 9b-3b) ProductRealm `0x03`, whose keys are system-scope. CP-019's `header_of` and its in-memory double stamp by
-/// this one rule (nv-stx5's ruling).
+/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, whose keys are system-scope. CP-019's
+/// `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
     purpose == ScopePurpose::ClusterBootstrap
         && matches!(
             family,
-            FAMILY_CLUSTER_BOOTSTRAP | FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM
+            FAMILY_CLUSTER_BOOTSTRAP
+                | FAMILY_TENANT_NAME_INDEX
+                | FAMILY_PRODUCT_REALM
+                | FAMILY_PRINCIPAL_BY_LOGIN_NAME
         )
 }
 
@@ -142,9 +169,9 @@ pub fn family_admitted(
     }
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
-        // ruling of 13 November 2026) T1's three tenant rows and (P9 9b-3b) the first ProductRealm `0x03`, point gets and
-        // writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's
-        // (`own_key`, `put`)
+        // ruling of 13 November 2026) T1's three tenant rows, (P9 9b-3b) the first ProductRealm `0x03` and (P9 root
+        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, point gets and writes only: no range
+        // read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's (`own_key`, `put`)
         return domain == DomainClass::Administrative
             && matches!(
                 family,
@@ -153,6 +180,8 @@ pub fn family_admitted(
                     | FAMILY_TENANT_NAME_INDEX
                     | FAMILY_PRINCIPAL
                     | FAMILY_PRODUCT_REALM
+                    | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                    | FAMILY_LOCAL_CREDENTIAL
             )
             && matches!(op, Get | Put);
     }
@@ -165,6 +194,43 @@ pub fn family_admitted(
                 FAMILY_CREDENTIAL_HASH_INDEX | FAMILY_SESSION | FAMILY_PRINCIPAL
             )
             && op == Get;
+    }
+    if purpose == ScopePurpose::ClusterAccountLookup {
+        // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's ruling Q2) the account lookup's four administrative rows, point
+        // gets only: no range read, no write, no delete
+        return domain == DomainClass::Administrative
+            && matches!(
+                family,
+                FAMILY_PRODUCT_REALM
+                    | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                    | FAMILY_PRINCIPAL
+                    | FAMILY_LOCAL_CREDENTIAL
+            )
+            && op == Get;
+    }
+    if purpose == ScopePurpose::ClusterSessionIssue {
+        // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's ruling Q3 (a)) point reads of the credential and the principal
+        // (CP-019 reads both for update), writes of the session and its index (narrowed to insert-if-absent by
+        // `ScopeGate::put`); no range read, no delete, nothing else
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_LOCAL_CREDENTIAL | FAMILY_PRINCIPAL, Get)
+                    | (FAMILY_SESSION | FAMILY_CREDENTIAL_HASH_INDEX, Put)
+            );
+    }
+    if purpose == ScopePurpose::NamespaceAuthzRead {
+        // SEAM-03 INV-MD-02: (S4.21, nv-stx5's ruling of 14 November 2026, items 2, 3 and 5) read only: its own
+        // namespace's 0x43 rows (point get, the one bounded range read), its NsPolicy stripe 0 and its subject's 0x04
+        // (point gets, each pinned to one exact key by `ScopeGate`); no write, no delete, no other family or domain
+        return match domain {
+            DomainClass::Administrative => family == FAMILY_PRINCIPAL && op == Get,
+            DomainClass::Namespace => matches!(
+                (family, op),
+                (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan) | (FAMILY_POLICY_STRIPE, Get)
+            ),
+            _ => false,
+        };
     }
     if namespace_admin(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
@@ -264,6 +330,10 @@ pub struct ScopeGate {
     /// `RoleBindingAdmin` (S4.7 slice 5): each `0x43` row this transaction point-read, with its value and revision
     /// (`None`: absent), the base a revoke's compare-and-set must move from.
     bindings: Vec<(Vec<u8>, BindingSeen)>,
+    /// `NamespaceAuthzRead` (S4.21): the exact point-get keys besides the `0x43` rows, each with its family: the
+    /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
+    /// home.
+    authz_exact: Vec<(u8, Vec<u8>)>,
 }
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
@@ -351,6 +421,26 @@ impl ScopeGate {
                 profile_admin.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
         }
+        let mut authz_exact = Vec::new();
+        if scope.purpose() == ScopePurpose::NamespaceAuthzRead {
+            // SEAM-03 INV-MD-02: (S4.21, nv-stx5's item 3) every exact key is built from the verified scope alone
+            authz_exact.push((
+                FAMILY_POLICY_STRIPE,
+                PolicyStripeKey {
+                    scope: StripeScope::Namespace,
+                    stripe: 0,
+                }
+                .encode(scope)?,
+            ));
+            let subject = scope.binding_subject().copied().ok_or_else(violation)?;
+            for home in [scope.tenant_id(), None] {
+                let k = PrincipalKey {
+                    home,
+                    principal: subject,
+                };
+                authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+            }
+        }
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -361,6 +451,7 @@ impl ScopeGate {
             profile_admin,
             boot_tenant_header,
             bindings: Vec::new(),
+            authz_exact,
         })
     }
 
@@ -424,6 +515,16 @@ impl ScopeGate {
         if let Some(exact) = self.profile_admin_key(family, key) {
             return if exact { Ok(()) } else { Err(violation()) };
         }
+        if matches!(
+            self.purpose,
+            ScopePurpose::ClusterAccountLookup | ScopePurpose::ClusterSessionIssue
+        ) {
+            return if exact_account_key(family, key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
+        }
         if self.purpose == ScopePurpose::ClusterSessionRead {
             return if exact_session_key(family, key) {
                 Ok(())
@@ -431,20 +532,32 @@ impl ScopeGate {
                 Err(violation())
             };
         }
+        // SEAM-03 INV-MD-02: (S4.21, nv-stx5's items 3 and 5) the stripe and the subject's 0x04 are exact keys; any
+        // other stripe, principal or home is refused
+        if self.purpose == ScopePurpose::NamespaceAuthzRead
+            && matches!(family, FAMILY_POLICY_STRIPE | FAMILY_PRINCIPAL)
+        {
+            let exact = self
+                .authz_exact
+                .iter()
+                .any(|(f, k)| *f == family && k.as_slice() == key);
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
         // (P9 9b-3, nv-stx5's ruling) the bootstrap scope: 0x2B and 0x02 under the system header, 0x01 and 0x04 under
         // the latched tenant's header only (none without a latched tenant); a forged header is refused here
         let header = match (self.purpose, family) {
-            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) => {
-                self.boot_tenant_header.as_deref().unwrap_or_default()
-            }
-            // (P9 9b-3b) 0x03 as 0x02: the system header, under a latched-tenant grant only
-            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM)
-                if self.boot_tenant_header.is_none() =>
-            {
-                &[]
-            }
+            // (P9 root login) 0x25 as 0x04: the root's credential lives at its home, the latched tenant
+            (
+                ScopePurpose::ClusterBootstrap,
+                FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL,
+            ) => self.boot_tenant_header.as_deref().unwrap_or_default(),
+            // (P9 9b-3b) 0x03 as 0x02, and (P9 root login) 0x05: the system header, under a latched-tenant grant only
+            (
+                ScopePurpose::ClusterBootstrap,
+                FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+            ) if self.boot_tenant_header.is_none() => &[],
             _ => self.header.as_slice(),
         };
         if header.is_empty() || !key.starts_with(header) || !named {
@@ -548,6 +661,11 @@ impl ScopeGate {
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
+        // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's ruling Q3 (a) and (d)) a session and its index are inserted, never
+        // overwritten: an existing 0x29 (another session under the same hash) or 0x28 refuses the commit
+        if self.purpose == ScopePurpose::ClusterSessionIssue && expected != Some(None) {
+            return Err(violation());
+        }
         // SEAM-03 INV-MD-12: (P9 9b-3, nv-stx5's ruling) the bootstrap scope inserts T1's tenant rows, never overwrites
         if self.purpose == ScopePurpose::ClusterBootstrap
             && matches!(
@@ -556,6 +674,8 @@ impl ScopeGate {
                     | FAMILY_TENANT_NAME_INDEX
                     | FAMILY_PRINCIPAL
                     | FAMILY_PRODUCT_REALM
+                    | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                    | FAMILY_LOCAL_CREDENTIAL
             )
             && expected != Some(None)
         {
@@ -670,7 +790,12 @@ impl ScopeGate {
             | ScopePurpose::MeteringReconcile
             | ScopePurpose::NamespaceProfileAdmin
             | ScopePurpose::ClusterSessionRead
-            | ScopePurpose::RoleBindingAdmin => Err(violation()),
+            // (S1.18 issuer) the lookup writes nothing; the issue's commit is self-marked (its scope's CommitId), as the
+            // bootstrap latch's: a standalone 0x16 needs a namespace header the administrative system scope lacks
+            | ScopePurpose::ClusterAccountLookup
+            | ScopePurpose::ClusterSessionIssue
+            | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::NamespaceAuthzRead => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -713,6 +838,39 @@ fn exact_session_key(family: u8, key: &[u8]) -> bool {
         }
         FAMILY_SESSION => system && r.id().is_ok(),
         FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
+        _ => false,
+    };
+    tuple && r.finish().is_ok()
+}
+
+/// Under `ClusterAccountLookup` and `ClusterSessionIssue` (S1.18 issuer): `key` is exactly one row of `family`. A
+/// `0x03` key is the system scope's with one realm ID; a `0x05` key the system scope's with one realm ID and one
+/// non-empty escaped login; a `0x04` key any administrative scope's with one principal ID; a `0x25` key any
+/// administrative scope's with one principal ID and one credential ID; a `0x28` and a `0x29` key as under
+/// `ClusterSessionRead` ([`exact_session_key`]). Nothing may follow the tuple, so no key names a range or prefix. Which
+/// home the `0x04` and `0x25` reads use, and that it is the `0x05` entry's, is CP-019's to enforce (the lookup takes it
+/// from that entry only), as is the binding of the `0x28` and `0x29` rows to the locked `0x04` and `0x25` (nv-stx5's
+/// ruling Q3 (b)); [`family_admitted`] has already narrowed each purpose to its own families and operations.
+// SEAM-03 INV-MD-02: (nv-stx5's rulings Q2 and Q3) exact gets and exact inserts only; a forged or widened key never
+// reaches the store
+fn exact_account_key(family: u8, key: &[u8]) -> bool {
+    if matches!(family, FAMILY_CREDENTIAL_HASH_INDEX | FAMILY_SESSION) {
+        return exact_session_key(family, key);
+    }
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    if h.domain != DomainClass::Administrative || h.family != family || h.record_family != family {
+        return false;
+    }
+    let system = h.admin_scope == Some(AdminScope::System);
+    let tuple = match family {
+        FAMILY_PRODUCT_REALM => system && r.id().is_ok(),
+        FAMILY_PRINCIPAL_BY_LOGIN_NAME => {
+            system && r.id().is_ok() && r.esc().is_ok_and(|l| !l.is_empty())
+        }
+        FAMILY_PRINCIPAL => h.admin_scope.is_some() && r.id().is_ok(),
+        FAMILY_LOCAL_CREDENTIAL => h.admin_scope.is_some() && r.id().is_ok() && r.id().is_ok(),
         _ => false,
     };
     tuple && r.finish().is_ok()

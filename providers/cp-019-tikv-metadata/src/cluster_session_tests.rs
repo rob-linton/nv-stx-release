@@ -203,6 +203,8 @@ fn session() -> ClusterSessionRecord {
         revoke_reason: 0,
         restriction: 0,
         mapped_groups: vec![],
+        // a row from before field 24 (nv-stx5's ruling (b)): no commit identity, and the resolve still reads it
+        commit_id: Vec::new(),
     }
 }
 fn index() -> CredentialHashIndexRecord {

@@ -5678,6 +5678,7 @@ mod delete_spans {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

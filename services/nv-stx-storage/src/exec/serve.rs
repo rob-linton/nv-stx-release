@@ -5070,6 +5070,14 @@ impl<S: ExecSource> SessionExec<S> {
             withdraw_chunks: &withdraw_chunks,
             versioning,
             marker_generation,
+            // S4.6 (SEAM-06 §3.14.2): the GOVERNANCE bypass only from the verified token, which the lb kernel minted
+            // with RETENTION_BYPASS for a version DELETE whose second SEAM-14 decision allowed it (K2 refuses it on a
+            // key DELETE); the provider still refuses a hold and COMPLIANCE
+            bypass_governance: a
+                .capability
+                .body()
+                .ops
+                .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let done = delete_commit(

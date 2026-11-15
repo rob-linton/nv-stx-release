@@ -312,7 +312,9 @@ mutant drain-quarantines-in-flight src/engine.cpp 's/if (mode == NVSTX_FENCE_MOD
 mutant fence-unproven-marked-quiesced src/engine.cpp '0,/push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED, 0, 0, NVSTX_VC_SHIM);/s//push_ready_locked(eng, t, NVSTX_E_FENCE_UNPROVEN, NVSTX_CF_SYNTHESIZED | NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);/' "" nvstx_doca_engine_tests
 # The ring is safe by two guards (capacity = num_tasks, and progress stops when the ring is full); either alone is
 # equivalent, so the mutant removes both: a ring below num_tasks that progress overfills loses completions.
-mutant doca-ring-below-num-tasks-unchecked src/backend_doca.cpp 's/de->ring.assign(e.max_outstanding, nullptr);/de->ring.assign(1, nullptr);/; s/while (de->count < de->ring.size() \&\& doca_pe_progress(de->pe) != 0) {/while (doca_pe_progress(de->pe) != 0) {/' "" nvstx_doca_engine_tests
+# The EC ring line is the one #1463 sized for both pools (the old pattern no longer matched, so only the loop edit
+# applied and the mutant did not bite).
+mutant doca-ring-below-num-tasks-unchecked src/backend_doca.cpp 's/de->ring.assign(static_cast<size_t>(e.max_outstanding) \* 2, nullptr);/de->ring.assign(1, nullptr);/; s/while (de->count < de->ring.size() \&\& doca_pe_progress(de->pe) != 0) {/while (doca_pe_progress(de->pe) != 0) {/' "" nvstx_doca_engine_tests
 # Falsifies the test's scoped LeakSanitizer exemption: a leak outside the quarantine cases is still reported.
 mutant doca-region-release-leaks src/backend_doca.cpp 's/^    delete dr;$/    \/* leaked *\//' asan-ubsan nvstx_doca_engine_tests
 mutant refs-released-at-submit-doca src/engine.cpp 's/^  ++eng->outstanding;$/  ++eng->outstanding; drop_refs(*t);/' "" nvstx_doca_engine_tests
