@@ -2372,9 +2372,10 @@ impl<M: SnapshotSource> GetEngine<M> {
             self.plan_record(leaf, record, &entry, a, b, reads)
                 .map_err(at_leaf)?;
             // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
-            #[cfg(feature = "ec-provisional")]
             // S4.12b C1: a sealed record's stripe is a sealed stripe (sealed data members, kind-3 parity with escrow)
+            #[cfg(feature = "ec-provisional")]
             let sealed = reads.get(first).is_some_and(|r| r.sealed);
+            #[cfg(feature = "ec-provisional")]
             if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
                 && let Some((stripe, index)) = stripes
                     .stripe_of(snap, req, coder, sref, &entry, sealed)
