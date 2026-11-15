@@ -1101,6 +1101,17 @@ impl Catalog {
         self.namespaces.iter().map(|n| n.scope).collect()
     }
 
+    /// (S4.19 slice (c), tenant `/usage`) The namespaces the document lists for `tenant` (`namespaces[]` rows of that
+    /// tenant), in file order; empty for a tenant it does not list.
+    // SEAM-03 INV-MD-02 OD-MD-29: one tenant's rows only, never another's (the stand-in for its NamespaceOwnership rows)
+    pub fn tenant_namespaces(&self, tenant: &TenantId) -> Vec<NamespaceId> {
+        self.namespaces
+            .iter()
+            .filter(|n| n.scope.tenant == *tenant)
+            .map(|n| n.scope.namespace)
+            .collect()
+    }
+
     /// The namespace's default bucket profile, or `None` for a namespace the document does not list (OD-MD-29
     /// stand-in; read by CreateBucket once that path exists).
     pub fn default_bucket_profile(&self, scope: &NamespaceScope) -> Option<DefaultBucketProfile> {

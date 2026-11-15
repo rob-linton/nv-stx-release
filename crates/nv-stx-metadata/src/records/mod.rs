@@ -22,6 +22,9 @@ pub mod writer_lock;
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
 pub mod audit_batch;
+// The T2 administrative audit bodies: AuditEvent 0x20 (verbatim), AuditHead 0x21 and AuditBatch 0x22 (verbatim), S1.18
+// (C) slice 1 (SEAM-18 schemas 0x1202, 0x1203 and 0x1201).
+pub mod admin_audit;
 // The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
@@ -40,6 +43,10 @@ pub mod index;
 pub mod job;
 // The SEAM-14 §3.16 derived-output grant: DestinationGrant 0x44 (WP-D2-05 task 2; pilot schema 0x0321).
 pub mod destination_grant;
+// An outbound connector destination, Destination 0x0E (SEAM-16 §3.8, §3.24; S4.18 B3a; pilot schema 0x033E).
+pub mod destination;
+// A namespace's backup policy, BackupRecord 0xB0 kind 0x01 (SEAM-24 §3.5.1; S4.18 B4; pilot schema 0x033F).
+pub mod backup_policy;
 // S3.5 slice 2 (SEAM-16 §3.17): a derived output's lineage record, DerivedArtifact 0x17 (pilot schema 0x0335).
 pub mod derived_artifact;
 // KMS slice 2e: a namespace's default bucket encryption, NamespaceSecurityProfile 0xC0 (partial v1; pilot schema
@@ -69,6 +76,8 @@ pub mod local_account;
 mod schema_ids_tests;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
+// WP-D3-19 task 2: a tenant's or namespace's configured limits, LimitsConfig admin 0x09 (pilot schema 0x1504).
+pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).

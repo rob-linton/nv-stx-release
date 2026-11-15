@@ -48,18 +48,38 @@ message AuditBatch {
 }
 
 // The positions scanned, so a reader checks completeness against the source: for T1 every audit-class outbox event in
-// (partition, first_order..=last_order) appears exactly once in `events` (SEAM-18 §3.8 "Verification"). Other streams'
-// ranges are compatible additions to the oneof.
+// (partition, first_order..=last_order) appears exactly once in `events` (SEAM-18 §3.8 "Verification"); for T2 every
+// administrative AuditEvent (SEAM-03 Administrative `0x20`) of (partition, first_seq..=last_seq) does. Other streams'
+// ranges are compatible additions to the oneof. A member belongs to one stream kind: `outbox` only to T1, `head` only
+// to T2 (S1.18 (C), code first under the pilot; the SEAM-18 §3.8 text follows in the daily docs PR).
 message SourceRange {
   oneof range {                                 // exactly one
-    OutboxRange outbox = 1;
+    OutboxRange outbox = 1;                     // T1 only
+    HeadRange head = 2;                         // T2 only
+    JournalRange journal = 3;                   // J1 only (S4.22 S4: the agent's host journal)
   }
+}
+
+// J1 (S4.22 S4): the host-journal sequence numbers scanned. The stream is J1 with no partition; every 0x0100 audit
+// record with a seq in first_seq..=last_seq appears exactly once in `events`, in seq order, and consecutive batches'
+// ranges are contiguous (the first starts at 1). J1 batches are unsigned until anchored (OD-TEL-22 (a)).
+message JournalRange {
+  uint64 first_seq = 1;                         // >= 1
+  uint64 last_seq = 2;                          // >= first_seq
 }
 
 message OutboxRange {
   uint32 partition = 1;                         // <= 0xFFFF, equal to the stream's partition
   uint64 first_order = 2;                       // >= 1
   uint64 last_order = 3;                        // >= first_order
+}
+
+// T2: the administrative audit head's sequence range (SEAM-03 Administrative AuditEvent `0x20`, key `(partition, seq)`).
+// The head is gap-free, so the range is exactly the batch's audit sequence range.
+message HeadRange {
+  uint32 partition = 1;                         // <= 0xFFFF, equal to the stream's partition
+  uint64 first_seq = 2;                         // >= 1, = first_audit_seq
+  uint64 last_seq = 3;                          // = last_audit_seq
 }
 
 // SEAM-18 §3.8 `sealed_by`: the sealing instance (SEAM-02 `ServiceInstanceRef { node, role }`, mirrored field for field

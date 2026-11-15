@@ -57,6 +57,9 @@ failpoints = []
 # Option (A) (small-put-parity.md): the segment scan keeps each record's OBJECT_META TLV, so the committed objects
 # can be listed from the blocks (`XfsStore::scan_object_meta_blocking`). Enabled by nv-stx-storage's data path.
 object-meta = ["nv-stx-format/object-meta"]
+# S4.12b C0 (SEAM-04 §3.12; the owner's format-advance ruling, 15 Nov 2026): the store reads, scans, seals and relocates
+# kind-3 EC parity records (EC_FRAGMENT, EC_ESCROW). Enabled by nv-stx-storage's data path, as object-io's is.
+ec-provisional = ["nv-stx-format/ec-provisional"]
 
 [[example]]
 name = "xfs-durability-probe"

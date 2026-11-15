@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn the_core_enable_action_is_22_and_no_other_agent_action_is() {
         assert_eq!(ACTION_CORE_ENABLE, 22);
-        let others: [(&str, u32); 14] = [
+        let others: [(&str, u32); 16] = [
             (
                 "system.upgrades.create",
                 crate::mgmt::upgrade_audit::ACTION_UPGRADES_CREATE,
@@ -168,6 +168,14 @@ mod tests {
             ("unrouted", crate::devmode::audit::ACTION_UNROUTED),
             ("development.enable", crate::devmode::audit::ACTION_ENABLE),
             ("development.disable", crate::devmode::audit::ACTION_DISABLE),
+            (
+                "development.requalify",
+                crate::devmode::audit::ACTION_REQUALIFY,
+            ),
+            (
+                "identity.rotate_mk",
+                crate::devmode::audit::ACTION_ROTATE_MK,
+            ),
             (
                 "trust.update",
                 crate::mgmt::trust_record::ACTION_TRUST_UPDATE,

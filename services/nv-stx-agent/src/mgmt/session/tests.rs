@@ -624,7 +624,7 @@ fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> 
         Store::open_settled(d, *node(last).as_bytes()).unwrap(),
     ));
     let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
-    h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
+    h.product_login = super::ProductLoginSlot::attached(product.map(|p| p as Arc<dyn LocalLogin>));
     Arc::new(h)
 }
 
@@ -990,11 +990,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 59 = S4.2 g's GET B/metadata-indexes index status route (58 + 1)
     // 62 = S2.2 task 7b's native-dependency service-upgrade plan, view and start (59 + 3)
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
-    assert_eq!(ops.len(), 63, "the routes this host serves: {ops:?}");
+    // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
+    assert_eq!(ops.len(), 64, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
-    assert_eq!(local_only.len(), 4, "the LocalOnly rows: {local_only:?}");
+    // 5 = the console renew beside the unregister, the two recovery-policy rows and the node claim (S5.5 slice 2)
+    assert_eq!(local_only.len(), 5, "the LocalOnly rows: {local_only:?}");
     // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six other §3.19 rows (slice 2 made
     // GET /v1/recovery/evidence live; five stay reserved: the tally counts the class, not the stage). Each is
     // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
@@ -1027,12 +1029,17 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             "{body}"
         );
     }
-    // 1 ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile. It is in the network
+    // ProductDispatch = KMS 2e (ii-a2)'s PATCH /v1/namespaces/{namespace_id}/security-profile, WP-D3-19 task 2's
+    // GET and PATCH of /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits, and S4.19 slice (c)'s
+    // GET /v1/namespaces/{namespace_id}/usage and /v1/tenants/{tenant_id}/usage. Each is in the network
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape
-    assert_eq!(dispatch.len(), 3, "the ProductDispatch rows: {dispatch:?}");
+    // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
+    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
+    // 11 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same
+    // expectations
+    assert_eq!(dispatch.len(), 11, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -5743,7 +5750,8 @@ fn system_metrics_needs_node_admin_and_serves_only_system_scope() {
             .unwrap()
             .0
             .with_metrics(Some(agent_metrics(SMAPS_BOTH)));
-        hp.product_login = Some(product.clone() as Arc<dyn LocalLogin>);
+        hp.product_login =
+            super::ProductLoginSlot::attached(Some(product.clone() as Arc<dyn LocalLogin>));
         Arc::new(hp)
     };
     claim(&hp, "admin");

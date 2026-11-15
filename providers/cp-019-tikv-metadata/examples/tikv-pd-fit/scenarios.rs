@@ -2635,7 +2635,10 @@ pub(crate) fn connect_and_run(
         };
         let all = async {
             match (connect().await, connect().await) {
-                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw, probe).await,
+                // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
+                (Ok(client), Ok(raw)) => {
+                    Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await
+                }
                 (Err(e), _) | (_, Err(e)) => {
                     vec![("connect", Err(format!("TransactionClient: {e}")))]
                 }

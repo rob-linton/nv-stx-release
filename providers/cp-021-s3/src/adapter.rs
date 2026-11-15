@@ -1367,9 +1367,11 @@ fn put_args_with(
     })
 }
 
-/// A key DELETE's checks (XO ruling R2): no request body, and no conditional, SSE, lock-bypass, writer-lock token (S4.6
-/// slice 3: owed) or other header this version cannot honour (SEAM-07 INV-S3-22: an explicit 501, never ignored).
-fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+/// A key DELETE's checks (XO ruling R2): no request body, and no conditional, SSE, writer-lock token (S4.6 slice 3:
+/// owed) or other header this version cannot honour (SEAM-07 INV-S3-22: an explicit 501, never ignored). The GOVERNANCE
+/// bypass header is accepted only where it can act, `bypass_ok`: a DELETE naming a version (S4.6, SEAM-07 §3.17; the lb
+/// reads it once, `retention::bypass_governance`, and asks SEAM-14 for `s3:BypassGovernanceRetention`).
+fn delete_args(req: &ParsedRequest<'_>, bypass_ok: bool) -> Result<(), S3Error> {
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
     }
@@ -1377,7 +1379,7 @@ fn delete_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
         conditional(n)
             || refused_on_any_op(n)
             || lock_token_header(n)
-            || n.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention")
+            || (!bypass_ok && n.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention"))
             || n.eq_ignore_ascii_case(b"x-amz-mfa")
     }) {
         return Err(fail(codes::S3_HEADER_UNSUPPORTED));
@@ -1839,7 +1841,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             // XO ruling R2: a key DELETE of the current version, or (S4.6 slice 3c) of the one `versionId` names (the
             // classifier admits no other query on it); a request body or an unsupported header is refused, never ignored
             S3OperationId::DeleteObject => {
-                delete_args(req)?;
+                delete_args(req, req.version_selected())?;
                 (OperationArgs::DeleteObject, BodyPlan::None)
             }
             // pilot multipart (row L): what the target carries is checked here (an upload ID that is not canonical is
@@ -1875,7 +1877,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             }
             S3OperationId::AbortMultipartUpload => {
                 upload_id(req)?;
-                delete_args(req)?;
+                delete_args(req, false)?;
                 (OperationArgs::AbortMultipartUpload, BodyPlan::None)
             }
             // a HEAD takes a GET's headers and refusals (§3.9 `HeadObject(GetArgs)`)
