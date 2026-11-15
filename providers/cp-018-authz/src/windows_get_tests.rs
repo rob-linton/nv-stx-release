@@ -557,3 +557,365 @@ fn s47_creator_owner_the_owners_own_creator_owner_deny_denies() {
         Composed::WindowsDenied { ungranted: READ }
     );
 }
+
+// --- S4.7 folder ACL slice A: DeleteObject (SEAM-14 §3.10 L1504 [PROPOSED] "DELETE on object or FILE_DELETE_CHILD on
+// parent") -----------------------------------------------------------------------------------------------------------
+
+const DELETE: u32 = rights::DELETE;
+const DELETE_CHILD: u32 = rights::FILE_DELETE_CHILD;
+const CI: u8 = ace_flags::CONTAINER_INHERIT;
+const NP: u8 = ace_flags::NO_PROPAGATE_INHERIT;
+const IO: u8 = ace_flags::INHERIT_ONLY;
+const DELETE_DENIED: Composed = Composed::WindowsDenied { ungranted: DELETE };
+
+fn masked(kind: u8, flags: u8, mask: u32, sid: Sid) -> Ace {
+    Ace::new(kind, flags, mask, sid)
+}
+
+/// The composed DELETE of an object `depth` implicit folders below folder `c`, by the user RID 1001, whose owner is
+/// `owner`; the refusal's reason beside it.
+fn delete(
+    product: DecisionEffect,
+    c: &[u8],
+    depth: u32,
+    owner: ObjectOwner,
+) -> (Composed, Option<WindowsRefused>) {
+    let user = bytes(&acct(1001));
+    super::windows_decide(
+        product,
+        at(c, depth),
+        Some(&mapped(&user)),
+        owner,
+        T,
+        super::WindowsRequest::Delete,
+    )
+}
+
+/// DENY: an object-inheritable deny of `DELETE` for the user, with nothing granting `FILE_DELETE_CHILD` on the parent,
+/// denies the DELETE (`DELETE` ungranted). ALLOW: the same deny beside a container-inheritable grant of
+/// `FILE_DELETE_CHILD` on the parent allows it (Windows: a parent's `FILE_DELETE_CHILD` deletes whatever the child's
+/// DACL says), at depth 1 (an implicit parent) and at depth 0 (the explicit folder is the parent).
+#[test]
+fn s47_folder_delete_an_object_delete_deny_denies_and_delete_child_on_the_parent_allows() {
+    let denied = canonical(vec![masked(
+        ace_type::ACCESS_DENIED,
+        OI,
+        DELETE,
+        acct(1001),
+    )]);
+    for depth in [0, 1] {
+        assert_eq!(
+            delete(DecisionEffect::Allow, &denied, depth, ObjectOwner::Other),
+            (DELETE_DENIED, None),
+            "DENY at depth {depth}"
+        );
+    }
+    let child = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, OI, DELETE, acct(1001)),
+        masked(ace_type::ACCESS_ALLOWED, CI, DELETE_CHILD, acct(1001)),
+    ]);
+    for depth in [0, 1] {
+        assert_eq!(
+            delete(DecisionEffect::Allow, &child, depth, ObjectOwner::Other),
+            (Composed::Allowed, None),
+            "ALLOW at depth {depth}"
+        );
+    }
+    // ALLOW: DELETE granted on the object alone, with nothing on the parent
+    let object = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI,
+        DELETE,
+        acct(1001),
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &object, 2, ObjectOwner::Other),
+        (Composed::Allowed, None)
+    );
+    // PRESERVE: a read grant is no delete grant, and a GET of the same object is unchanged
+    let read = canonical(vec![ace(ace_type::ACCESS_ALLOWED, OI, acct(1001))]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &read, 0, ObjectOwner::Other),
+        (DELETE_DENIED, None)
+    );
+    assert_eq!(
+        windows_get(
+            DecisionEffect::Allow,
+            at(&read, 0),
+            Some(&mapped(&bytes(&acct(1001)))),
+            T
+        ),
+        Composed::Allowed
+    );
+}
+
+/// A `CREATOR OWNER: DELETE` object-inheritable grant: DENY another owner's object (`Other`) and an unknown owner;
+/// ALLOW the caller's own (`Caller`). On the parent a container's owner is unknown: a `CREATOR OWNER` grant of
+/// `FILE_DELETE_CHILD` grants nobody (DENY even for the caller's own object), and a `CREATOR OWNER` deny refuses only
+/// the parent side, so the object side's grant still allows.
+#[test]
+fn s47_folder_delete_creator_owner_grant_allows_the_owner_and_denies_another() {
+    let co = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI,
+        DELETE,
+        well_known::CREATOR_OWNER,
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &co, 0, ObjectOwner::Other),
+        (DELETE_DENIED, None),
+        "DENY another owner's object"
+    );
+    assert_eq!(
+        delete(DecisionEffect::Allow, &co, 0, ObjectOwner::Unknown),
+        (DELETE_DENIED, None),
+        "DENY an unknown owner"
+    );
+    assert_eq!(
+        delete(DecisionEffect::Allow, &co, 0, ObjectOwner::Caller),
+        (Composed::Allowed, None),
+        "ALLOW the caller's own object"
+    );
+    // the parent's CREATOR OWNER grant names no one
+    let parent_co = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI,
+        DELETE_CHILD,
+        well_known::CREATOR_OWNER,
+    )]);
+    for depth in [0, 1] {
+        assert_eq!(
+            delete(
+                DecisionEffect::Allow,
+                &parent_co,
+                depth,
+                ObjectOwner::Caller
+            ),
+            (DELETE_DENIED, None),
+            "DENY: a container's CREATOR OWNER grants nobody (depth {depth})"
+        );
+    }
+    // a CREATOR OWNER deny on the parent refuses that side alone
+    let parent_deny = canonical(vec![
+        masked(
+            ace_type::ACCESS_DENIED,
+            CI,
+            DELETE_CHILD,
+            well_known::CREATOR_OWNER,
+        ),
+        masked(ace_type::ACCESS_ALLOWED, OI, DELETE, acct(1001)),
+    ]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &parent_deny, 1, ObjectOwner::Other),
+        (Composed::Allowed, None),
+        "ALLOW on the object side beside a refused parent side"
+    );
+}
+
+/// An object-inheritable-only grant of `FILE_DELETE_CHILD` never reaches an implicit (unrecorded) parent container
+/// (DENY); a container-inheritable one does (ALLOW). At depth 0 the parent is the explicit folder, whose own
+/// inherit-only ACE does not apply to it (DENY) while its effective one does (ALLOW).
+#[test]
+fn s47_folder_delete_an_oi_only_grant_does_not_reach_an_unrecorded_parent_and_a_ci_grant_does() {
+    let oi = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI,
+        DELETE_CHILD,
+        acct(1001),
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &oi, 1, ObjectOwner::Other),
+        (DELETE_DENIED, None),
+        "DENY: OI-only"
+    );
+    let ci = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI,
+        DELETE_CHILD,
+        acct(1001),
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &ci, 1, ObjectOwner::Other),
+        (Composed::Allowed, None),
+        "ALLOW: CI"
+    );
+    let ci_io = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI | IO,
+        DELETE_CHILD,
+        acct(1001),
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &ci_io, 0, ObjectOwner::Other),
+        (DELETE_DENIED, None),
+        "DENY: the folder's own inherit-only ACE"
+    );
+    assert_eq!(
+        delete(DecisionEffect::Allow, &ci_io, 1, ObjectOwner::Other),
+        (Composed::Allowed, None),
+        "ALLOW: inherited, the inherit-only flag cleared"
+    );
+}
+
+/// A container-inheritable, no-propagate grant of `FILE_DELETE_CHILD` applies to the folder (level 0) and its direct
+/// subfolder (level 1): ALLOW a DELETE at depths 0 and 1; DENY at depth 2 (it stops past level 1).
+#[test]
+fn s47_folder_delete_no_propagate_stops_at_level_2() {
+    let np = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI | NP,
+        DELETE_CHILD,
+        acct(1001),
+    )]);
+    for depth in [0, 1] {
+        assert_eq!(
+            delete(DecisionEffect::Allow, &np, depth, ObjectOwner::Other),
+            (Composed::Allowed, None),
+            "ALLOW at depth {depth}"
+        );
+    }
+    assert_eq!(
+        delete(DecisionEffect::Allow, &np, 2, ObjectOwner::Other),
+        (DELETE_DENIED, None),
+        "DENY at depth 2"
+    );
+}
+
+/// DENY: a product deny stands first, whatever either side grants, and the layer is not evaluated (no refusal reason).
+/// ALLOW: the same folder under a product allow.
+#[test]
+fn s47_folder_delete_a_product_deny_stands() {
+    let open = canonical(vec![
+        masked(ace_type::ACCESS_ALLOWED, OI, DELETE, acct(1001)),
+        masked(ace_type::ACCESS_ALLOWED, CI, DELETE_CHILD, acct(1001)),
+    ]);
+    assert_eq!(
+        delete(
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+            &open,
+            1,
+            ObjectOwner::Caller
+        ),
+        (
+            Composed::ProductDenied(DenyReason::ActionNotPermitted),
+            None
+        )
+    );
+    // even an unparseable descriptor is not read under a product deny
+    assert_eq!(
+        delete(
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+            b"junk",
+            0,
+            ObjectOwner::Caller
+        ),
+        (
+            Composed::ProductDenied(DenyReason::ActionNotPermitted),
+            None
+        )
+    );
+    assert_eq!(
+        delete(DecisionEffect::Allow, &open, 1, ObjectOwner::Caller),
+        (Composed::Allowed, None)
+    );
+}
+
+/// Each side's refusal is that side's alone: the group rule (a deny naming another account) or an unresolvable inherited
+/// deny on one side leaves the other side free to grant (ALLOW); both refused or ungranted deny (DENY), with the
+/// refusal's reason reported. A descriptor that does not parse or a caller with no token refuses both sides.
+#[test]
+fn s47_folder_delete_each_sides_refusal_counts_for_that_side_only() {
+    // the group rule on the object side; the parent grants
+    let foreign_object = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, OI, DELETE, acct(2002)),
+        masked(ace_type::ACCESS_ALLOWED, CI, DELETE_CHILD, acct(1001)),
+    ]);
+    assert_eq!(
+        delete(
+            DecisionEffect::Allow,
+            &foreign_object,
+            1,
+            ObjectOwner::Other
+        ),
+        (Composed::Allowed, None)
+    );
+    // the group rule on the parent side; the object grants
+    let foreign_parent = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, CI, DELETE_CHILD, acct(2002)),
+        masked(ace_type::ACCESS_ALLOWED, OI, DELETE, acct(1001)),
+    ]);
+    assert_eq!(
+        delete(
+            DecisionEffect::Allow,
+            &foreign_parent,
+            1,
+            ObjectOwner::Other
+        ),
+        (Composed::Allowed, None)
+    );
+    // the group rule applies to both: refused on the parent, ungranted on the object
+    let foreign_only = canonical(vec![masked(
+        ace_type::ACCESS_DENIED,
+        CI,
+        DELETE_CHILD,
+        acct(2002),
+    )]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &foreign_only, 1, ObjectOwner::Other),
+        (DELETE_DENIED, Some(WindowsRefused::ForeignAccountDeny))
+    );
+    // an unresolvable object-side deny (owner unknown); the parent grants
+    let unresolved = canonical(vec![
+        masked(
+            ace_type::ACCESS_DENIED,
+            OI | IO,
+            DELETE,
+            well_known::CREATOR_OWNER,
+        ),
+        masked(ace_type::ACCESS_ALLOWED, CI, DELETE_CHILD, acct(1001)),
+    ]);
+    assert_eq!(
+        delete(DecisionEffect::Allow, &unresolved, 0, ObjectOwner::Unknown),
+        (Composed::Allowed, None)
+    );
+    // with the parent not granting, the object side's refusal is the reason
+    let unresolved_only = canonical(vec![masked(
+        ace_type::ACCESS_DENIED,
+        OI,
+        DELETE,
+        well_known::CREATOR_OWNER,
+    )]);
+    assert_eq!(
+        delete(
+            DecisionEffect::Allow,
+            &unresolved_only,
+            0,
+            ObjectOwner::Unknown
+        ),
+        (
+            DELETE_DENIED,
+            Some(WindowsRefused::Inherit(InheritFault::UnresolvedDeny))
+        )
+    );
+    // both sides refused: no token
+    let open = canonical(vec![
+        masked(ace_type::ACCESS_ALLOWED, OI, DELETE, acct(1001)),
+        masked(ace_type::ACCESS_ALLOWED, CI, DELETE_CHILD, acct(1001)),
+    ]);
+    let (c, why) = super::windows_decide(
+        DecisionEffect::Allow,
+        at(&open, 1),
+        None,
+        ObjectOwner::Other,
+        T,
+        super::WindowsRequest::Delete,
+    );
+    assert_eq!(c, DELETE_DENIED);
+    assert!(matches!(why, Some(WindowsRefused::Token(_))), "{why:?}");
+    let (c, why) = delete(DecisionEffect::Allow, b"junk", 0, ObjectOwner::Caller);
+    assert_eq!(c, DELETE_DENIED);
+    assert!(
+        matches!(why, Some(WindowsRefused::Descriptor(_))),
+        "{why:?}"
+    );
+}

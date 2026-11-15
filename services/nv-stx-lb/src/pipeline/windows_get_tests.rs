@@ -1647,3 +1647,547 @@ fn s47_creator_owner_oracle_a_key_created_after_the_policy_read_serves_nothing()
         "one ResolveRead, pinned to nothing; the retry denied before any read"
     );
 }
+
+// --- S4.7 folder ACL slice A: DeleteObject (current and named version) and DeleteObjects under a folder (SEAM-14 §3.10
+// L1504 [PROPOSED] "DELETE on object or FILE_DELETE_CHILD on parent") --------------------------------------------------
+
+/// `DELETE`, `FILE_DELETE_CHILD`.
+const DELETE: u32 = 0x0001_0000;
+const DELETE_CHILD: u32 = 0x40;
+/// `CONTAINER_INHERIT_ACE`.
+const CI: u8 = 0x02;
+/// The GOVERNANCE bypass header.
+const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+
+/// [`creator_owner_world_of`] whose bucket policy also grants OTHER `s3:DeleteObject` and `s3:DeleteObjectVersion`, and
+/// both callers `s3:BypassGovernanceRetention`, so the product layer allows every DELETE here and only the Windows layer
+/// tells the callers apart.
+fn delete_world(canonical: Vec<u8>, owners: Vec<double::OwnerRow>) -> Double {
+    let mut d = creator_owner_world_of(canonical, owners);
+    let text = |p| {
+        nv_stx_types::id::PrincipalId::from_bytes(p)
+            .unwrap()
+            .to_text()
+    };
+    let (owner, other) = (text(OWNER), text(OTHER));
+    d.policy_document = Some(
+        format!(
+            r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{other}"}}],"actions":["s3:GetObject","s3:GetObjectVersion","s3:DeleteObject","s3:DeleteObjectVersion"],"resources":[{{"prefix":""}}]}},{{"effect":"allow","principals":[{{"principal":"{owner}"}},{{"principal":"{other}"}}],"actions":["s3:BypassGovernanceRetention"],"resources":[{{"prefix":""}}]}}]}}"#
+        )
+        .into_bytes(),
+    );
+    d
+}
+
+/// What one run of DELETE requests left: the answers, the double, the keys storage was asked to DELETE at a resolved
+/// generation, the keys of blind DELETEs (no generation: storage withdraws given-up records only and removes no head,
+/// S6.23 D2-3), the accepted guard pairs per decision, and whether each accepted decision carried an allowed
+/// GOVERNANCE bypass.
+struct DeleteRun {
+    answers: Vec<Answer>,
+    double: Arc<Double>,
+    deleted: Vec<Vec<u8>>,
+    blind: Vec<Vec<u8>>,
+    accepted: AcceptedPairs,
+    bypass: Vec<bool>,
+}
+
+impl DeleteRun {
+    /// Whether no DELETE at all reached storage.
+    fn nothing_dispatched(&self) -> bool {
+        self.deleted.is_empty() && self.blind.is_empty()
+    }
+}
+
+/// `heads` through one pipeline with an EXEC pool whose storage answers DELETEs as storage does
+/// ([`blind_delete_script`]: a resolved generation `Completed`, a blind one `IO_NOT_FOUND`) and offers bit 22
+/// `exec.delete-version`, with the pipeline's probe.
+fn delete_run(tag: &str, d: Double, heads: Vec<Vec<u8>>) -> DeleteRun {
+    let d = Arc::new(d);
+    let seen: BlindSeen = Arc::default();
+    let (c, storage) = case(tag);
+    let mut sc = blind_delete_script(&storage, &d, Arc::clone(&seen));
+    sc.delete_version = true;
+    let ((answers, accepted, bypass), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            let accepted = p.probe.accepted.lock().unwrap().clone();
+            let bypass = p.probe.bypass.lock().unwrap().clone();
+            (out, accepted, bypass)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    let seen = seen.lock().unwrap().clone();
+    let keys = |blind: bool| {
+        seen.iter()
+            .filter(|(_, g, cap)| {
+                assert!(*cap > 0, "every DELETE under a capability");
+                g.is_empty() == blind
+            })
+            .map(|(k, _, _)| k.clone())
+            .collect()
+    };
+    DeleteRun {
+        answers,
+        double: d,
+        deleted: keys(false),
+        blind: keys(true),
+        accepted,
+        bypass,
+    }
+}
+
+fn del_as(akid: &str, secret: &str, query: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    signed_query_at("DELETE", NAME, "/own/dir/k", query, extra, akid, secret, 0)
+}
+
+fn del_owner(query: &str) -> Vec<u8> {
+    del_as(OWNER_KEY, SECRET, query, &[])
+}
+
+fn del_other(query: &str) -> Vec<u8> {
+    del_as(OTHER_KEY, OTHER_SECRET, query, &[])
+}
+
+fn assert_deleted(a: &Answer, what: &str) {
+    assert_eq!(
+        (a.response.status, a.stage),
+        (204, Stage::Served),
+        "ALLOW {what}: {:?} {}",
+        a.code.name(),
+        s3_code(a)
+    );
+}
+
+/// Through the real pipeline (SigV4, both policy reads, the product decision, the Windows layer, the relay and an EXEC
+/// storage):
+/// - DENY: a folder granting the owner only `FILE_READ_DATA` refuses its DELETE 403 `AccessDenied`, rendered as the
+///   product deny, before any `ResolveRead` and with no DELETE dispatched;
+/// - ALLOW: a folder granting the owner `DELETE` (object-inheritable), or `FILE_DELETE_CHILD` on the parent
+///   (container-inheritable: the folder itself is the parent of `dir/k`), deletes it, and the decision the dispatch
+///   carries binds the folder's guard at its guard generation.
+#[test]
+fn s47_folder_delete_a_denied_delete_sends_no_dispatch_and_an_allowed_one_carries_the_folder_guard()
+{
+    let run = delete_run(
+        "p-s47del-deny",
+        delete_world(sd(&[(ALLOW, OI, READ, user())]), vec![put_by(None, OWNER)]),
+        vec![del_owner("")],
+    );
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "the owner's DELETE under a read-only folder",
+    );
+    assert_eq!(run.answers[0].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(
+        run.double.calls(double::RESOLVE_READ),
+        0,
+        "decided before any read"
+    );
+    assert!(run.nothing_dispatched(), "no DELETE dispatched");
+    for (what, canonical) in [
+        ("DELETE on the object", sd(&[(ALLOW, OI, DELETE, user())])),
+        (
+            "FILE_DELETE_CHILD on the parent",
+            sd(&[(ALLOW, CI, DELETE_CHILD, user())]),
+        ),
+    ] {
+        let run = delete_run(
+            "p-s47del-allow",
+            delete_world(canonical, vec![put_by(None, OWNER)]),
+            vec![del_owner("")],
+        );
+        assert_deleted(&run.answers[0], what);
+        assert_eq!(run.deleted, vec![b"dir/k".to_vec()], "{what}");
+        assert_eq!(run.accepted.len(), 1);
+        assert!(
+            run.accepted[0].contains(&(dir_guard(), 7)),
+            "{what}: the decision binds the folder at its guard generation: {:?}",
+            run.accepted[0]
+        );
+    }
+}
+
+/// The M1 pin on a current-version DELETE, under a folder whose only DELETE grant is `CREATOR OWNER`:
+/// - DENY: the owner A is allowed on the version A put (v1), and B overwrites it with v2 before A's `ResolveRead`: the
+///   pinned read is refused (`MD_SELECTION_MOVED`), the DELETE is decided once more on v2's owner B and denied, and
+///   nothing is deleted (A never deletes B's v2 under A's CREATOR OWNER grant);
+/// - ALLOW: an unchanged head deletes v1 through one `ResolveRead` pinned to it.
+#[test]
+fn s47_folder_delete_pin_a_moved_head_deletes_nothing_and_an_unchanged_head_deletes() {
+    let co = || sd(&[(ALLOW, OI, DELETE, creator_owner())]);
+    let d = delete_world(co(), vec![put_by(None, OWNER)]);
+    d.overwrites.lock().unwrap().push((pin_gen(0x92), OTHER));
+    let run = delete_run("p-s47del-moved", d, vec![del_owner("")]);
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "A's DELETE after B's overwrite",
+    );
+    assert!(
+        run.nothing_dispatched(),
+        "nothing deleted: {:?}",
+        run.deleted
+    );
+    assert_eq!(
+        *run.double.expected_requests.lock().unwrap(),
+        vec![Some(Version(double::golden_generation()))],
+        "one ResolveRead, pinned to v1; the re-decision denied before any read"
+    );
+    let run = delete_run(
+        "p-s47del-unchanged",
+        delete_world(co(), vec![put_by(None, OWNER)]),
+        vec![del_owner("")],
+    );
+    assert_deleted(&run.answers[0], "A's DELETE of A's own unchanged object");
+    assert_eq!(run.deleted, vec![b"dir/k".to_vec()]);
+    assert_eq!(
+        *run.double.expected_requests.lock().unwrap(),
+        vec![Some(Version(double::golden_generation()))]
+    );
+    // DENY: B, not the owner, is refused before any read
+    let run = delete_run(
+        "p-s47del-other",
+        delete_world(co(), vec![put_by(None, OWNER)]),
+        vec![del_other("")],
+    );
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "B's DELETE of A's object",
+    );
+    assert!(run.nothing_dispatched());
+}
+
+/// A DELETE of a missing key is pinned to "nothing" (`NoVersion`):
+/// - ALLOW: still nothing there: the 204 of a key with no current version (the blind DELETE, which removes no head);
+/// - DENY: a key created between the policy read and the `ResolveRead`, and again before the one retry's: nothing is
+///   deleted under the decision made on "no object", and the client gets the retryable 503 SlowDown.
+#[test]
+fn s47_folder_delete_pin_a_missing_key_deletes_only_while_still_missing() {
+    let granted = || sd(&[(ALLOW, OI, DELETE, user())]);
+    let run = delete_run(
+        "p-s47del-missing",
+        missing_key(delete_world(granted(), Vec::new())),
+        vec![del_owner("")],
+    );
+    assert_deleted(&run.answers[0], "the DELETE of a key still missing");
+    assert_eq!(
+        (run.deleted.len(), run.blind.clone()),
+        (0, vec![b"dir/k".to_vec()]),
+        "one blind DELETE, which removes no head"
+    );
+    assert_eq!(
+        *run.double.expected_requests.lock().unwrap(),
+        vec![Some(NoVersion)]
+    );
+    let d = missing_key(delete_world(granted(), Vec::new()));
+    d.overwrites
+        .lock()
+        .unwrap()
+        .extend([(pin_gen(0x92), OTHER), (pin_gen(0x93), OTHER)]);
+    let run = delete_run("p-s47del-created", d, vec![del_owner("")]);
+    assert_refused(
+        &run.answers[0],
+        503,
+        "SlowDown",
+        "a key created, twice, under the DELETE",
+    );
+    assert_eq!(
+        run.answers[0].code.error(),
+        Some(nv_stx_errors::md::MD_SELECTION_MOVED)
+    );
+    assert!(
+        run.nothing_dispatched(),
+        "nothing deleted: {:?}",
+        run.deleted
+    );
+    assert_eq!(
+        *run.double.expected_requests.lock().unwrap(),
+        vec![Some(NoVersion), Some(Version(pin_gen(0x92)))],
+        "each ResolveRead pinned to what its decision saw; no unpinned fallback"
+    );
+}
+
+/// A DELETE naming a version resolves `CREATOR OWNER` to that version's owner (read #2 carries the version beside the
+/// chain) and carries no pin (its token names the generation). The current version put by B, an older one by A:
+/// ALLOW A's DELETE of the older version and B's of the current one; DENY B's DELETE of the older version and A's of
+/// the current one, with nothing deleted.
+#[test]
+fn s47_folder_delete_a_named_version_uses_its_own_owner() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let older = PublicVersionId::Versioned(VersionToken::of(pin_gen(0x42)));
+    let q = format!("versionId={older}");
+    let world = || {
+        let mut d = delete_world(
+            sd(&[(ALLOW, OI, DELETE, creator_owner())]),
+            vec![put_by(None, OTHER), put_by(Some(older), OWNER)],
+        );
+        d.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+        d
+    };
+    let run = delete_run("p-s47del-v-a", world(), vec![del_owner(&q)]);
+    assert_deleted(&run.answers[0], "A's DELETE of the version A put");
+    assert_eq!(run.deleted, vec![b"dir/k".to_vec()]);
+    assert_eq!(*run.double.expected_requests.lock().unwrap(), vec![None]);
+    assert_versions_sent(&run.double, Some(older));
+    let run = delete_run("p-s47del-v-b", world(), vec![del_other(&q)]);
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "B's DELETE of the version A put",
+    );
+    assert!(run.nothing_dispatched());
+    let run = delete_run("p-s47del-cur-b", world(), vec![del_other("")]);
+    assert_deleted(&run.answers[0], "B's DELETE of the current version B put");
+    assert_versions_sent(&run.double, None);
+    let run = delete_run("p-s47del-cur-a", world(), vec![del_owner("")]);
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "A's DELETE of the current version B put",
+    );
+    assert!(run.nothing_dispatched());
+}
+
+/// The GOVERNANCE bypass under a folder (required fix 1): the bypass's second decision binds the primary's folder pairs,
+/// so the kernel's K2 (equal guard digests) issues `DELETE | RETENTION_BYPASS`.
+/// - ALLOW: A's version DELETE with the header, granted the bypass by policy and `DELETE` by the folder: 204, the
+///   bypass allowed, the folder's guard bound;
+/// - DENY: the same request under a folder granting A only `FILE_READ_DATA`: 403, nothing deleted; the bypass never
+///   stands in for the Windows layer.
+#[test]
+fn s47_folder_delete_the_governance_bypass_works_in_a_folder_bucket_and_a_windows_deny_still_denies()
+ {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let v = PublicVersionId::Versioned(VersionToken::of(pin_gen(0x42)));
+    let q = format!("versionId={v}");
+    let with_bypass = || del_as(OWNER_KEY, SECRET, &q, &[BYPASS]);
+    let run = delete_run(
+        "p-s47del-byp",
+        delete_world(sd(&[(ALLOW, OI, DELETE, user())]), Vec::new()),
+        vec![with_bypass()],
+    );
+    assert_deleted(
+        &run.answers[0],
+        "A's version DELETE with the bypass in a folder bucket",
+    );
+    assert_eq!(run.bypass, vec![true], "the bypass allowed");
+    assert!(run.accepted[0].contains(&(dir_guard(), 7)));
+    assert_eq!(run.deleted, vec![b"dir/k".to_vec()]);
+    let run = delete_run(
+        "p-s47del-byp-deny",
+        delete_world(sd(&[(ALLOW, OI, READ, user())]), Vec::new()),
+        vec![with_bypass()],
+    );
+    assert_refused(
+        &run.answers[0],
+        403,
+        "AccessDenied",
+        "the bypass under a Windows deny",
+    );
+    assert!(run.nothing_dispatched());
+    assert!(run.bypass.is_empty(), "no decision was accepted");
+}
+
+/// PRESERVE: in a bucket that never had a folder (its folder rows are left in place, but `folders_ever` is clear) a
+/// DELETE under `dir/` is decided by the product layer alone, exactly as a key outside every prefix: the same policy
+/// reads and `ResolveRead`s, no owner answer, no pin, and the object deleted even though the folder would deny it.
+#[test]
+fn s47_folder_delete_a_bucket_with_no_folder_reads_and_deletes_as_before() {
+    let no_folder = || {
+        let mut d = delete_world(sd(&[(ALLOW, OI, READ, user())]), vec![put_by(None, OWNER)]);
+        d.folders_ever.clear();
+        d
+    };
+    let run = delete_run("p-s47del-nofolder", no_folder(), vec![del_owner("")]);
+    assert_deleted(&run.answers[0], "a DELETE in a bucket with no folder");
+    assert_eq!(run.deleted, vec![b"dir/k".to_vec()]);
+    assert_eq!(
+        *run.double.expected_requests.lock().unwrap(),
+        vec![None],
+        "no pin"
+    );
+    let flat = delete_run(
+        "p-s47del-flat",
+        no_folder(),
+        vec![signed_query_at(
+            "DELETE",
+            NAME,
+            "/own/k",
+            "",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )],
+    );
+    assert_deleted(&flat.answers[0], "a DELETE of a key with no prefix");
+    assert_eq!(
+        (
+            run.double.calls(double::READ_POLICY_STATE),
+            run.double.calls(double::RESOLVE_READ)
+        ),
+        (
+            flat.double.calls(double::READ_POLICY_STATE),
+            flat.double.calls(double::RESOLVE_READ)
+        ),
+        "the same C2 calls"
+    );
+    assert!(
+        run.accepted[0]
+            .iter()
+            .all(|(k, _)| !matches!(k, nv_stx_types::PolicyGuardKey::Folder { .. })),
+        "no folder guard bound"
+    );
+}
+
+/// The existence oracle (graded MAJOR by the XO) on DELETE: a caller denied by policy gets the same status and the same
+/// error document for a key that does not exist and for a key another principal owns:
+/// - the Windows layer's deny (B allowed by the bucket policy, the folder's only DELETE grant `CREATOR OWNER`): no object
+///   is "Other", exactly as A's object is for B;
+/// - the product layer's deny (B granted nothing to delete).
+///
+/// Neither reads the key before deciding, and neither deletes anything.
+#[test]
+fn s47_folder_delete_existence_a_missing_key_and_anothers_key_are_the_same_403() {
+    let co = || sd(&[(ALLOW, OI, DELETE, creator_owner())]);
+    let product_denied = |owners| creator_owner_world_of(co(), owners);
+    for (what, exists, missing) in [
+        (
+            "the Windows layer's deny",
+            delete_world(co(), vec![put_by(None, OWNER)]),
+            missing_key(delete_world(co(), Vec::new())),
+        ),
+        (
+            "the product layer's deny",
+            product_denied(vec![put_by(None, OWNER)]),
+            missing_key(product_denied(Vec::new())),
+        ),
+    ] {
+        let e = delete_run("p-s47del-or-e", exists, vec![del_other("")]);
+        let m = delete_run("p-s47del-or-m", missing, vec![del_other("")]);
+        let (e0, m0) = (&e.answers[0], &m.answers[0]);
+        assert_refused(e0, 403, "AccessDenied", what);
+        assert_refused(m0, 403, "AccessDenied", what);
+        assert_eq!(e0.code, m0.code, "{what}: the same code");
+        assert_eq!(error_body(e0), error_body(m0), "{what}: the same document");
+        assert_eq!(
+            m.double.calls(double::RESOLVE_READ),
+            0,
+            "{what}: decided before any read"
+        );
+        assert!(e.nothing_dispatched() && m.nothing_dispatched(), "{what}");
+    }
+}
+
+/// DeleteObjects under a folder: each entry is decided as its own DELETE, and a Windows deny is that entry's own
+/// `AccessDenied` in the `DeleteResult`, never the whole request's, the first entry's included.
+/// - DENY + ALLOW: the owner's `dir/k` (first), `free/k` (no folder) and `dir/j`, under a folder granting only
+///   `FILE_READ_DATA`: 200, `dir/k` and `dir/j` `AccessDenied`, `free/k` deleted; storage got only `free/k`;
+/// - ALLOW: the same batch under a folder granting `DELETE`: every key deleted;
+/// - PRESERVE (the bucket gate): B, whose product decision denies, is refused 403 for the whole request, nothing
+///   deleted.
+#[test]
+fn s47_folder_delete_delete_objects_answers_each_windows_deny_per_key_the_first_entry_included() {
+    let body = b"<Delete><Object><Key>dir/k</Key></Object><Object><Key>free/k</Key></Object>\
+<Object><Key>dir/j</Key></Object></Delete>"
+        .to_vec();
+    let md5 = content_md5(&body);
+    let req = |akid: &str, secret: &str| {
+        (
+            delete_objects("own", akid, secret, &body, &md5),
+            body.clone(),
+        )
+    };
+    let doc = |a: &Answer| String::from_utf8(a.response.body.clone()).unwrap();
+    let run = |tag: &str, canonical: Vec<u8>, akid: &str, secret: &str| {
+        let d = Arc::new(delete_world(canonical, Vec::new()));
+        let deleted = Arc::default();
+        let a = exec_answers_bodies(tag, &d, &deleted, vec![req(akid, secret)]);
+        let deleted = deleted.lock().unwrap().clone();
+        (a, deleted)
+    };
+    let (a, deleted) = run(
+        "p-s47dobj-mixed",
+        sd(&[(ALLOW, OI, READ, user())]),
+        OWNER_KEY,
+        SECRET,
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "{:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    let x = doc(&a[0]);
+    assert!(
+        x.contains("<Error><Key>dir/k</Key><Code>AccessDenied</Code>"),
+        "{x}"
+    );
+    assert!(x.contains("<Deleted><Key>free/k</Key></Deleted>"), "{x}");
+    assert!(
+        x.contains("<Error><Key>dir/j</Key><Code>AccessDenied</Code>"),
+        "{x}"
+    );
+    assert_eq!(deleted, vec![b"free/k".to_vec()], "only the allowed key");
+    let (a, mut deleted) = run(
+        "p-s47dobj-allow",
+        sd(&[(ALLOW, OI, DELETE, user())]),
+        OWNER_KEY,
+        SECRET,
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    let x = doc(&a[0]);
+    for k in ["dir/k", "free/k", "dir/j"] {
+        assert!(
+            x.contains(&format!("<Deleted><Key>{k}</Key></Deleted>")),
+            "{k}: {x}"
+        );
+    }
+    deleted.sort();
+    assert_eq!(
+        deleted,
+        vec![b"dir/j".to_vec(), b"dir/k".to_vec(), b"free/k".to_vec()]
+    );
+    // the bucket gate: B is granted nothing to delete by the product layer (creator_owner_world's policy: reads only)
+    let d = Arc::new(creator_owner_world_of(
+        sd(&[(ALLOW, OI, DELETE, acct(2002))]),
+        Vec::new(),
+    ));
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-s47dobj-gate",
+        &d,
+        &deleted,
+        vec![req(OTHER_KEY, OTHER_SECRET)],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code),
+        (403, Stage::Authz, auz::AUZ_DENIED.into())
+    );
+    assert!(deleted.lock().unwrap().is_empty());
+}

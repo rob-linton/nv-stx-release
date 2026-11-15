@@ -174,6 +174,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(c.now.lower().as_millis()).unwrap_or(0),
                 upper_ms: u64::try_from(c.now.upper().as_millis()).unwrap_or(0),
+                access: authz::WindowsAccess::Read,
             }),
         };
         // SEAM-14 INV-AUZ-21: each side is read, decided and accepted on its own, in the endpoint's namespace

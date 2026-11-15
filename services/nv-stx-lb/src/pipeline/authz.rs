@@ -1178,7 +1178,8 @@ pub(crate) struct DecideParts<'a> {
     /// `x-amz-bypass-governance-retention: true`, as CP-021 read it once (`retention::bypass_governance`); false for
     /// every other request.
     pub(crate) bypass_requested: bool,
-    /// (S4.7) A GetObject's or HeadObject's Windows-layer inputs; `None` for every other request (no layer applies).
+    /// (S4.7) A GetObject's, HeadObject's or copy source read's Windows-layer inputs, and (S4.7 folder ACL slice A) a
+    /// DeleteObject's (a DeleteObjects entry's included); `None` for every other request (no layer applies).
     pub(crate) windows: Option<WindowsInputs<'a>>,
 }
 
@@ -1206,6 +1207,19 @@ pub(crate) struct WindowsInputs<'a> {
     pub(crate) lower_ms: u64,
     /// Trusted time's upper bound (`QualifiedNow::upper`).
     pub(crate) upper_ms: u64,
+    /// (S4.7 folder ACL slice A) What the request asks of the layer.
+    pub(crate) access: WindowsAccess,
+}
+
+/// (S4.7 folder ACL slice A) What a request asks of the Windows layer (CP-018's `WindowsRequest`, which is linked only
+/// with the `provider-cp-018` feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsAccess {
+    /// `FILE_READ_DATA` on the object: a GetObject, HeadObject or copy source read.
+    Read,
+    /// A DeleteObject (current or named version): `DELETE` on the object OR `FILE_DELETE_CHILD` on its parent
+    /// container, the one [`depth_below`] levels below the nearest explicit folder (SEAM-14 §3.10 L1504 [PROPOSED]).
+    Delete,
 }
 
 /// (S4.7) The Windows layer of one GetObject, HeadObject or copy source read, applied to the product `decision` over `snapshot` (the
@@ -1389,7 +1403,7 @@ fn windows_lets_stand(
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
     use nv_stx_cp_018_authz::windows_get::{
-        NearestFolder, ObjectOwner, TrustedWindow, windows_get,
+        NearestFolder, ObjectOwner, TrustedWindow, WindowsRequest, windows_decide,
     };
     use nv_stx_metadata::lb_adapter::SidRowState;
     let mapped = caller.map(|c| MappedSid {
@@ -1403,7 +1417,12 @@ fn windows_lets_stand(
         valid_from_ms: c.valid_from_ms,
         valid_until_ms: c.valid_until_ms,
     });
-    let (composed, refused) = windows_get(
+    // (S4.7 folder ACL slice A) a DELETE's parent container is the one `depth` levels below the folder
+    let request = match w.access {
+        WindowsAccess::Read => WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS),
+        WindowsAccess::Delete => WindowsRequest::Delete,
+    };
+    let (composed, refused) = windows_decide(
         product,
         Some(NearestFolder { canonical, depth }),
         mapped.as_ref(),
@@ -1412,6 +1431,7 @@ fn windows_lets_stand(
             lower_ms: w.lower_ms,
             upper_ms: w.upper_ms,
         },
+        request,
     );
     match composed {
         nv_stx_cp_018_authz::compose::Composed::Allowed => true,
@@ -1419,7 +1439,7 @@ fn windows_lets_stand(
         nv_stx_cp_018_authz::compose::Composed::ProductDenied(_) => true,
         nv_stx_cp_018_authz::compose::Composed::WindowsDenied { ungranted } => {
             // SEAM-18 INV-TEL-10: the reason and the bits only; never a key, prefix, SID or descriptor byte
-            tracing::debug!(ungranted, refused = ?refused, "authz: the folder ACL layer denied a read");
+            tracing::debug!(ungranted, refused = ?refused, access = ?w.access, "authz: the folder ACL layer denied a request");
             false
         }
     }
@@ -1448,6 +1468,37 @@ pub(crate) fn decide(
     parts: &DecideParts<'_>,
     answer: &PolicyStateAnswer,
 ) -> Result<Decided, ErrorCode> {
+    decide_marked(parts, answer).map_err(|r| r.code)
+}
+
+/// (S4.7 folder ACL slice A) A refused decision: its code, and whether it is the folder ACL layer's own deny of a
+/// request the product layer allowed. DeleteObjects answers such an entry with its own `AccessDenied` (the bucket is the
+/// caller's to delete in), never through the bucket gate as the whole request's refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refused {
+    /// The SEAM-20 code [`decide`] answers.
+    pub(crate) code: ErrorCode,
+    /// The Windows layer denied what the product decision allowed.
+    pub(crate) windows: bool,
+}
+
+impl From<ErrorCode> for Refused {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            windows: false,
+        }
+    }
+}
+
+/// [`decide`], with a refusal marked when it is the Windows layer's deny of a product allow ([`Refused::windows`]).
+///
+/// # Errors
+/// As [`decide`].
+pub(crate) fn decide_marked(
+    parts: &DecideParts<'_>,
+    answer: &PolicyStateAnswer,
+) -> Result<Decided, Refused> {
     let ev = parts.evidence;
     let scope: NamespaceScope = parts.endpoint.scope;
     let internal = |what: &str| {
@@ -1455,7 +1506,7 @@ pub(crate) fn decide(
         err::ERR_INTERNAL
     };
     let Some(bucket) = answer.bucket.as_ref() else {
-        return Err(internal("bucket"));
+        return Err(internal("bucket").into());
     };
     check_fences(parts, answer)?;
     let action_text =
@@ -1464,7 +1515,7 @@ pub(crate) fn decide(
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {
         tracing::debug!("outside the credential restriction; denied");
-        return Err(auz::AUZ_DENIED);
+        return Err(auz::AUZ_DENIED.into());
     }
     // the kernel facts: the evidence (verify's output), the verified grant, and read #2's view (R4-L2)
     let view = &answer.namespace_authority;
@@ -1474,7 +1525,7 @@ pub(crate) fn decide(
     // never reads or writes one (SEAM-14 §3.11.1 rule 5), so the operations are 501, never owner-only
     if policy_op(parts.op) && matches!(choice, Ok(EvaluatorChoice::OwnerOnly)) {
         tracing::debug!("a bucket-policy operation in a namespace with no authorization provider");
-        return Err(err::ERR_FEATURE_NOT_INSTALLED);
+        return Err(err::ERR_FEATURE_NOT_INSTALLED.into());
     }
     let evaluator = evaluator_for(choice)?;
     let action = ActionId::from_str(action_text).map_err(|_| internal("action"))?;
@@ -1482,7 +1533,7 @@ pub(crate) fn decide(
     // operation is an object's
     let target = if bucket_op(parts.op) {
         if parts.key.is_some() {
-            return Err(internal("a bucket operation with a key"));
+            return Err(internal("a bucket operation with a key").into());
         }
         AuthzTarget::Bucket(bucket.bucket)
     } else {
@@ -1524,10 +1575,18 @@ pub(crate) fn decide(
         }),
     };
     let decision = evaluate(evaluator.as_ref(), &req, &snap)?;
-    // S4.7 (SEAM-14 §3.10 L3): a GetObject's or HeadObject's folder ACL layer, composed with the product decision; an
-    // allow under a Present folder binds its guards (every other request, and a bucket with no folder, is unchanged)
+    // S4.7 (SEAM-14 §3.10 L3): a GetObject's, HeadObject's or (slice A) DeleteObject's folder ACL layer, composed with
+    // the product decision; an allow under a Present folder binds its guards (every other request, and a bucket with no
+    // folder, is unchanged)
     let windowed = match (parts.windows, parts.key) {
-        (Some(w), Some(k)) => windows_layer(w, k, answer, &snap.guards, &decision)?,
+        (Some(w), Some(k)) => {
+            windows_layer(w, k, answer, &snap.guards, &decision).map_err(|code| Refused {
+                code,
+                // only a deny of what the product allowed is the layer's own (never a product deny, nor a fault)
+                windows: code == auz::AUZ_DENIED
+                    && decision.effect == nv_stx_auth::decision::DecisionEffect::Allow,
+            })?
+        }
         _ => None,
     };
     let (accept_guards, accept_of) = windowed
@@ -1549,6 +1608,7 @@ pub(crate) fn decide(
             &req,
             &snap,
             &decision,
+            windowed.as_ref(),
         )
     } else {
         None
@@ -1579,6 +1639,12 @@ pub(crate) fn decide(
 /// error and never a 403 by itself: storage then refuses only a weakening, `LK_BYPASS_NOT_PERMITTED` (condition 3).
 /// An allowed decision is returned as the kernel accepted it (`accept_decision` over the same input and snapshot), the
 /// evidence the kernel issuer requires before it sets the bypass bit.
+///
+/// (S4.7 folder ACL slice A) `windowed` is the primary's Windows layer outcome under Present folders: the snapshot and
+/// the binding with every Present folder's guard added. The primary was accepted over that set, so the bypass decision
+/// binds the same folder pairs and is accepted over the same snapshot (kernel K2 compares the two guard digests). The
+/// Windows layer already allowed the primary (a Windows deny refused the request before this decision), so the bypass
+/// never stands in for it.
 pub(crate) fn governance_bypass_allowed(
     evaluator: &dyn AuthorizationEvaluator,
     restriction: Option<&CredentialRestrictionView>,
@@ -1586,6 +1652,7 @@ pub(crate) fn governance_bypass_allowed(
     primary_req: &AuthzRequest,
     snap: &PolicySnapshot,
     primary: &nv_stx_auth::decision::AuthzDecision,
+    windowed: Option<&(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>,
 ) -> Option<AcceptedDecision> {
     const BYPASS: &str = "s3:BypassGovernanceRetention";
     let bucket = match &primary_req.target {
@@ -1614,8 +1681,16 @@ pub(crate) fn governance_bypass_allowed(
                 && d.binding.policy_generation == primary.binding.policy_generation
                 && d.binding.guards == primary.binding.guards =>
         {
-            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary
-            accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok()
+            // SEAM-14 INV-AUZ-21: the kernel accepts the second decision as it accepted the primary: (S4.7) over the
+            // primary's folder pairs too, so K2's guard digests are equal
+            match windowed {
+                None => accept_decision(input, &snap.guards, &req.target, &req.action, &d).ok(),
+                Some((folder_snap, bound)) => {
+                    let mut d = d;
+                    d.binding.guards = bound.binding.guards.clone();
+                    accept_decision(input, folder_snap, &req.target, &req.action, &d).ok()
+                }
+            }
         }
         _ => None,
     };

@@ -170,6 +170,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 too_long,
                 lower_ms: caller.lower_ms,
                 upper_ms: caller.upper_ms,
+                access: authz::WindowsAccess::Read,
             }),
         };
         // SEAM-14 INV-AUZ-21: never from the policy cache; each source is read and decided afresh

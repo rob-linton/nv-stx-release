@@ -253,6 +253,8 @@ mod after_admission {
         calls: RefCell<Vec<Call>>,
         refuse: Option<nv_stx_errors::ErrorCode>,
         found: bool,
+        /// (S4.7 folder ACL slice A) Each writer drain's commit timestamp, in order.
+        drains: RefCell<Vec<u64>>,
     }
 
     impl Recording {
@@ -261,6 +263,7 @@ mod after_admission {
                 calls: RefCell::new(Vec::new()),
                 refuse,
                 found,
+                drains: RefCell::new(Vec::new()),
             }
         }
 
@@ -291,7 +294,7 @@ mod after_admission {
         fn put(
             &self,
             req: &PutFolderSecurityRequest<'_>,
-        ) -> Result<StoredFolderSecurity, NvStxError> {
+        ) -> Result<(StoredFolderSecurity, Option<u64>), NvStxError> {
             let descriptor = *req.new_descriptor.as_bytes();
             self.calls.borrow_mut().push(Call::Put {
                 bucket: req.bucket_name.to_vec(),
@@ -301,7 +304,7 @@ mod after_admission {
                 commit_id: *req.commit_id.as_bytes(),
                 op: req.scope.operation(),
             });
-            self.answer(stored(descriptor, req.canonical))
+            self.answer((stored(descriptor, req.canonical), Some(PUT_TS)))
         }
 
         fn get(
@@ -316,15 +319,24 @@ mod after_admission {
             self.answer(self.found.then(|| stored([0xD7; 16], &SD_OWNER)))
         }
 
-        fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<(), NvStxError> {
+        fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<u64, NvStxError> {
             self.calls.borrow_mut().push(Call::Delete(
                 req.bucket_name.to_vec(),
                 req.prefix.to_vec(),
                 *req.commit_id.as_bytes(),
             ));
-            self.answer(())
+            self.answer(DELETE_TS)
+        }
+
+        fn drain_writers_before(&self, commit_ts: u64, _: Deadline) -> Result<(), NvStxError> {
+            self.drains.borrow_mut().push(commit_ts);
+            Ok(())
         }
     }
+
+    /// The commit timestamps the recording stand-in answers.
+    const PUT_TS: u64 = 400;
+    const DELETE_TS: u64 = 500;
 
     /// An admitted context's `FolderSecurityAdmin` scope for `operation` in namespace A.
     fn scope_for(operation: nv_stx_types::context::OperationCode) -> MetadataScope {
@@ -491,5 +503,124 @@ mod after_admission {
         assert_eq!(px::FOLDER_SECURITY_DESCRIPTOR_MAX, MAX_DESCRIPTOR_BYTES);
         // checked at compile time: the stored bound never exceeds what SEAM-14's codec accepts
         const _: () = assert!(MAX_DESCRIPTOR_BYTES <= nv_stx_auth::windows::MAX_DESCRIPTOR_LEN);
+    }
+
+    /// (S4.7 folder ACL slice A) A writer drain over an "open guarded DELETE": a DELETE transaction of this broker that
+    /// started at `started` (before the change) and stays open until the test closes it; the drain answers once no such
+    /// writer started before the change's commit timestamp is open, and `MD_DEADLINE` (effect `committed`) at the
+    /// deadline, as CP-019's `BrokerLease::drain_writers_before` does (its own tests,
+    /// `g2_deny_a_policy_change_waits_for_a_publication_that_started_before_it`).
+    struct OpenDelete {
+        started: u64,
+        open: std::sync::atomic::AtomicBool,
+        put_ts: Option<u64>,
+        drains: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl FolderStore for OpenDelete {
+        fn put(
+            &self,
+            req: &PutFolderSecurityRequest<'_>,
+        ) -> Result<(StoredFolderSecurity, Option<u64>), NvStxError> {
+            Ok((
+                stored(*req.new_descriptor.as_bytes(), req.canonical),
+                self.put_ts,
+            ))
+        }
+
+        fn get(
+            &self,
+            _: &MetadataScope,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<Option<StoredFolderSecurity>, NvStxError> {
+            Ok(None)
+        }
+
+        fn delete(&self, _: &DeleteFolderSecurityRequest<'_>) -> Result<u64, NvStxError> {
+            Ok(DELETE_TS)
+        }
+
+        fn drain_writers_before(
+            &self,
+            commit_ts: u64,
+            deadline: Deadline,
+        ) -> Result<(), NvStxError> {
+            self.drains.lock().unwrap().push(commit_ts);
+            while self.started < commit_ts && self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                if deadline.remaining(Instant::now()).is_none() {
+                    return Err(NvStxError::builder(md::MD_DEADLINE)
+                        .effect(nv_stx_errors::Effect::Committed)
+                        .build());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        }
+    }
+
+    fn open_delete(put_ts: Option<u64>) -> OpenDelete {
+        OpenDelete {
+            started: 300,
+            open: std::sync::atomic::AtomicBool::new(true),
+            put_ts,
+            drains: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// (S4.7 folder ACL slice A, SEAM-05 G2 OD-IO-05 option 2, as a bucket-policy change)
+    /// - DENY: a folder put that committed is not answered while a guarded DELETE that started before its commit is
+    ///   open: it answers only after the DELETE ended (the drain ran with the put's commit timestamp), and a DELETE
+    ///   still open at the deadline is `MD_DEADLINE`, never a success. A folder delete waits the same way.
+    /// - ALLOW: a put of the bytes already stored committed nothing, so it drains nothing and answers at once; the
+    ///   recording stand-in's put and delete each drain at their own commit timestamp.
+    #[test]
+    fn s47_folder_delete_a_folder_put_waits_for_an_open_guarded_delete() {
+        let md = scope_for(op::PUT_FOLDER_SECURITY);
+        for target in [put_target(), {
+            let mut t = get_target();
+            t.op = px::FOLDER_SECURITY_OP_DELETE;
+            t
+        }] {
+            let store = open_delete(Some(PUT_TS));
+            let started = Instant::now();
+            let answered = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(150));
+                    store.open.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+                serve(&md, &target, &store)
+            });
+            answered.expect("answered once the DELETE ended");
+            assert!(
+                started.elapsed() >= Duration::from_millis(150),
+                "op {}: answered while the DELETE was open",
+                target.op
+            );
+            let want = if target.op == px::FOLDER_SECURITY_OP_PUT {
+                PUT_TS
+            } else {
+                DELETE_TS
+            };
+            assert_eq!(*store.drains.lock().unwrap(), vec![want]);
+        }
+        // DENY: the DELETE never ends before the scope's deadline (the admitted context's, 5 s): the committed change is
+        // not answered as a success
+        let stuck = open_delete(Some(PUT_TS));
+        let e = serve(&md, &put_target(), &stuck).expect_err("not drained");
+        assert_eq!(e.code(), md::MD_DEADLINE);
+        // ALLOW: the bytes already stored: nothing committed, nothing drained, answered with the DELETE still open
+        let unchanged = open_delete(None);
+        let started = Instant::now();
+        serve(&md, &put_target(), &unchanged).expect("put");
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(unchanged.drains.lock().unwrap().is_empty());
+        // the recording stand-in: each committed change drains at its own commit timestamp
+        let store = Recording::new(None, true);
+        serve(&md, &put_target(), &store).expect("put");
+        let mut del = get_target();
+        del.op = px::FOLDER_SECURITY_OP_DELETE;
+        serve(&md, &del, &store).expect("delete");
+        assert_eq!(*store.drains.borrow(), vec![PUT_TS, DELETE_TS]);
     }
 }

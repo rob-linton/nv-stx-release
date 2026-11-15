@@ -998,6 +998,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 restriction: verified.restriction.as_ref(),
                 header: &header,
                 args,
+                // (S4.7 folder ACL slice A) a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever
+                // valid at it
+                lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
+                upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
             };
             // boxed: with the bed features this future measured 16,400 bytes once LbReadPlan gained field 17 (S3.5
             // slice 3a), over clippy::large_futures' 16 KiB
@@ -1287,7 +1291,17 @@ impl<C: MonotonicClock> Pipeline<C> {
         // folder chain on read #2. A key with more than FOLDER_PREFIXES_MAX of them sends none and is refused only if
         // the answered bucket has folders (`authz::windows_layer`), never decided on a truncated chain; in a bucket that
         // never had a folder it is served exactly as before (pilot M1)
-        let windows_op = matches!(p.op(), S3OperationId::GetObject | S3OperationId::HeadObject);
+        // (S4.7 folder ACL slice A) a DeleteObject, of the current version or a named one, too: DELETE on the object
+        // OR FILE_DELETE_CHILD on its parent (SEAM-14 §3.10 L1504 [PROPOSED]); its owner is the version it names, and
+        // a current-version DELETE's ResolveRead carries the M1 pin (`Decided::evaluated_selection`)
+        let windows_access = match p.op() {
+            S3OperationId::GetObject | S3OperationId::HeadObject => {
+                Some(authz::WindowsAccess::Read)
+            }
+            S3OperationId::DeleteObject => Some(authz::WindowsAccess::Delete),
+            _ => None,
+        };
+        let windows_op = windows_access.is_some();
         // S4.7 task 3 ("owner-at-GET"): beside the chain, the version the GET or HEAD names (CP-021's own parse, the
         // one its normalization makes), whose owner resolves CREATOR OWNER; a versionId it refuses leaves the owner
         // unknown
@@ -1300,12 +1314,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => (authz::FolderAsk::default(), false),
         };
         let parts = authz::DecideParts {
-            windows: windows_op.then_some(authz::WindowsInputs {
+            windows: windows_access.map(|access| authz::WindowsInputs {
                 ask: &folder_chain,
                 too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
                 upper_ms: u64::try_from(now.upper().as_millis()).unwrap_or(0),
+                access,
             }),
             endpoint: &ep.binding,
             cluster: self.cluster,

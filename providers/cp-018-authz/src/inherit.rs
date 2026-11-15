@@ -147,6 +147,72 @@ pub(crate) fn descriptor_for(
         .map_err(InheritFault::Descriptor)
 }
 
+/// Whether the folder's ACE is effective on the container `level` levels below it (0: the folder itself).
+const fn reaches_container(flags: u8, level: u32) -> bool {
+    if level == 0 {
+        // the folder's own ACEs: every one that is not inherit-only
+        flags & ace_flags::INHERIT_ONLY == 0
+    } else {
+        flags & ace_flags::CONTAINER_INHERIT != 0
+            && (level == 1 || flags & ace_flags::NO_PROPAGATE_INHERIT == 0)
+    }
+}
+
+/// (S4.7 folder ACL slice A, SEAM-14 §3.10 L1504 [PROPOSED] "DELETE on object or FILE_DELETE_CHILD on parent") The
+/// effective descriptor of the container `level` implicit folders below `folder`: an object's parent, whose
+/// `FILE_DELETE_CHILD` a DELETE may rest on.
+/// - Level 0 is the explicit folder itself: its own ACEs that are not inherit-only, in its order.
+/// - At level 1 and below (an implicit subfolder, which has no descriptor of its own): every ACE with
+///   `CONTAINER_INHERIT`, effective there (an inherit-only one included: inheritance clears that flag), and one with
+///   `NO_PROPAGATE_INHERIT` only at level 1. An `OBJECT_INHERIT`-only ACE never reaches a container's own check
+///   ([Microsoft ACE inheritance rules](https://learn.microsoft.com/en-us/windows/win32/secauthz/ace-inheritance-rules)).
+///
+/// A container's owner and group are not known (an implicit folder has no creator; the explicit folder's owner is not
+/// used): an inherited `CREATOR OWNER` or `CREATOR GROUP` allow is left out, and a deny naming one of them, or
+/// `OWNER RIGHTS`, refuses ([`InheritFault::UnresolvedDeny`]); the descriptor has no owner, so `OWNER RIGHTS` matches
+/// nobody and no implicit owner rights are granted. A null folder DACL gives a null DACL, as [`object_descriptor`].
+///
+/// # Errors
+///
+/// [`InheritFault`]: the caller must treat this side as not granted.
+pub fn container_descriptor(
+    folder: &SecurityDescriptor,
+    level: u32,
+) -> Result<SecurityDescriptor, InheritFault> {
+    let dacl = match folder.dacl() {
+        // SEAM-14 INV-AUZ-24: a null DACL stays null, never empty
+        None => None,
+        Some(acl) => {
+            let mut aces = Vec::new();
+            for ace in acl.aces() {
+                if !reaches_container(ace.flags(), level) {
+                    continue;
+                }
+                let deny = ace.ace_type() == ace_type::ACCESS_DENIED;
+                // SEAM-14 INV-AUZ-24: (fail closed) the container's owner and group are unknown
+                let sid = match substitute(ace.sid(), None, None) {
+                    Some(sid) => sid,
+                    None if deny => return Err(InheritFault::UnresolvedDeny),
+                    None => continue,
+                };
+                if deny && sid == well_known::OWNER_RIGHTS {
+                    return Err(InheritFault::UnresolvedDeny);
+                }
+                aces.push(Ace::new(
+                    ace.ace_type(),
+                    ace_flags::INHERITED,
+                    ace.mask(),
+                    sid,
+                ));
+            }
+            Some(Acl::new(aces))
+        }
+    };
+    let control = control::SELF_RELATIVE | control::DACL_PRESENT | control::DACL_AUTO_INHERITED;
+    SecurityDescriptor::encode(control, None, None, None, dacl.as_ref())
+        .map_err(InheritFault::Descriptor)
+}
+
 #[cfg(test)]
 #[path = "inherit_tests.rs"]
 mod tests;
