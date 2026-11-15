@@ -2133,6 +2133,30 @@ pub struct SweepPlan {
     pub compact: Vec<CompactSegment>,
     /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`SCRUB_RECORDS_PER_PASS`] records looked up).
     pub scrub: Vec<ScrubTarget>,
+    /// S4.12b R1e (XO M1): where the allocation's next pass starts its scrub sample ([`scrub_window`]).
+    pub scrub_next: usize,
+}
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026): one pass's scrub sample of an allocation's scanned `records` (file
+/// order): [`SCRUB_RECORDS_PER_PASS`] of them from the cursor `from`, wrapping, and the cursor the next pass starts
+/// from. Consecutive passes take consecutive windows, so every record is sampled within
+/// `records / SCRUB_RECORDS_PER_PASS` passes (rounded up) while the allocation's records stay as they are.
+#[must_use]
+pub fn scrub_window(records: &[RecordId], from: usize) -> (Vec<RecordId>, usize) {
+    let n = records.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = from % n;
+    let take = SCRUB_RECORDS_PER_PASS.min(n);
+    let out = records
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(take)
+        .copied()
+        .collect();
+    (out, (start + take) % n)
 }
 
 /// S4.12b R1e (XO MAJOR, 16 November 2026): one erasure-coded stripe a pass saw a member of, for the host's parity
@@ -2144,8 +2168,7 @@ pub struct ScrubTarget {
     pub stripe: nv_stx_types::id::EcGroupId,
 }
 
-/// S4.12b R1e: the scanned records one pass looks up for its scrub sample, from a start that moves with the pass's
-/// clock (every record of the allocation is sampled within `records / SCRUB_RECORDS_PER_PASS` passes a second apart).
+/// S4.12b R1e: the scanned records one pass looks up for its scrub sample ([`scrub_window`]).
 pub const SCRUB_RECORDS_PER_PASS: usize = 8;
 
 /// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
@@ -2236,15 +2259,38 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
 ) -> Result<SweepPlan, NvStxError> {
+    plan_pass_from(
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, 0,
+    )
+    .await
+}
+
+/// [`plan_pass`] with the allocation's scrub cursor `scrub_from` (S4.12b R1e, XO M1: the host keeps one per
+/// allocation and passes back [`SweepPlan::scrub_next`]).
+///
+/// # Errors
+/// As [`plan_pass`].
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the scrub cursor
+pub async fn plan_pass_from<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    compact: bool,
+    scrub_from: usize,
+) -> Result<SweepPlan, NvStxError> {
     let floor = reclaim_floor(scope);
     plan_pass_floored(
-        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor,
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor, scrub_from,
     )
     .await
 }
 
 /// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
-#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor and the scrub cursor
 pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
     store: &S,
@@ -2255,6 +2301,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
     floor: Option<u64>,
+    scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
     // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
     // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
@@ -2275,18 +2322,15 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut absent = HashSet::new();
     let mut seen_moved = HashSet::new();
     let scanned = segments.len();
-    // S4.12b R1e: the scrub sample, SCRUB_RECORDS_PER_PASS records from a start that moves each second, looked up for
-    // the stripe their entries name
+    // S4.12b R1e (XO M1): the scrub sample, the window of SCRUB_RECORDS_PER_PASS records at the allocation's cursor,
+    // looked up for the stripe their entries name
     let mut scrub: Vec<ScrubTarget> = Vec::new();
-    if records_scanned > 0 {
-        let start = usize::try_from(now_ms / 1000).unwrap_or(0) % records_scanned;
-        let sample: Vec<RecordId> = segments
-            .iter()
-            .flat_map(|s| s.records.iter().map(|r| r.record_id))
-            .cycle()
-            .skip(start)
-            .take(SCRUB_RECORDS_PER_PASS.min(records_scanned))
-            .collect();
+    let all: Vec<RecordId> = segments
+        .iter()
+        .flat_map(|s| s.records.iter().map(|r| r.record_id))
+        .collect();
+    let (sample, scrub_next) = scrub_window(&all, scrub_from);
+    {
         for record in sample {
             let found = match owned_entry_keyed(&mut txn, record, false).await {
                 Ok(f) => f,
@@ -2462,6 +2506,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
         dead: out,
         compact: compacts,
         scrub,
+        scrub_next,
     })
 }
 

@@ -38,7 +38,7 @@ use nv_stx_object_io::pipeline::ec::ParityCoder;
 use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
-    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
+    TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from, trim_outbox,
 };
 use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_copy, repair_member};
 use nv_stx_types::context::RequestContext;
@@ -264,6 +264,9 @@ pub(crate) struct Reclaimer {
     /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
     /// the parity of the stripes its sample names.
     coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
+    /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
+    /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
+    scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -291,6 +294,7 @@ impl Reclaimer {
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
             repair: std::sync::OnceLock::new(),
             coder: std::sync::OnceLock::new(),
+            scrub_cursor: Mutex::new(HashMap::new()),
         }
     }
 
@@ -564,7 +568,14 @@ impl Reclaimer {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
                 let compact = rc.ops.contains(COMPACTION_OPS);
-                let plan = match plan_pass(
+                // S4.12b R1e (XO M1): the allocation's scrub cursor, advanced by each pass's sample
+                let allocation = *read.allocation.as_bytes();
+                let scrub_from = self
+                    .scrub_cursor
+                    .lock()
+                    .map(|c| c.get(&allocation).copied().unwrap_or(0))
+                    .unwrap_or(0);
+                let plan = match plan_pass_from(
                     md,
                     store,
                     &scope,
@@ -573,6 +584,7 @@ impl Reclaimer {
                     self.delay_ms,
                     orphans,
                     compact,
+                    scrub_from,
                 )
                 .await
                 {
@@ -582,6 +594,9 @@ impl Reclaimer {
                         continue;
                     }
                 };
+                if let Ok(mut c) = self.scrub_cursor.lock() {
+                    c.insert(allocation, plan.scrub_next);
+                }
                 // S4.12b R1e (XO MAJOR, 16 November 2026): the parity scrub of the stripes this pool's sample names; a
                 // parity member found unreadable is re-encoded and queued, and a later pass's drain repairs it
                 if let (Some(queue), Some(coder)) = (self.repair.get(), self.coder.get()) {

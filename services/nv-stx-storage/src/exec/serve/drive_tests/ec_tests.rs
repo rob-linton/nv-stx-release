@@ -4598,3 +4598,95 @@ async fn s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_an
     let get = engine(&bed, copy(&md));
     reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
 }
+
+/// S4.12b R1e (XO MAJOR M2, 16 November 2026; SEAM-04 INV-PF-06, SEAM-03 INV-MD-07). The scrub is namespace-bound.
+/// Parity member 4 is corrupt, so a scrub that reaches the stripe finds it.
+/// - DENY: the scrub under another namespace's context (same tenant), even holding the owner's READ store scopes,
+///   reads nothing of the stripe and queues nothing (its metadata scope does not reach the stripe's rows).
+/// - ALLOW: the same scrub under the owner's context finds parity member 4 and queues it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use nv_stx_object_io::pipeline::get::scrub_stripe;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+
+    let bed = bed("r1e-deny");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e-deny", &body, true).await;
+    let parity = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == 4))
+        .expect("parity member 4");
+    let stripe = nv_stx_types::id::EcGroupId::from_bytes(
+        <[u8; 16]>::try_from(parity.stripe.unwrap().stripe_id.as_slice()).unwrap(),
+    )
+    .unwrap();
+    corrupt(&bed.roots[4]);
+
+    let owner = ctx();
+    let mut other_ns = *owner.scope();
+    other_ns.namespace = tid(0x77);
+    let other = ctx_for(
+        other_ns,
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    );
+    // the owner's READ scopes on every pool: the worst case, a scrub holding store scopes it should not
+    let reads: Vec<Arc<StoreScope>> = bed
+        .pools
+        .iter()
+        .filter_map(|p| super::super::store_scope(&p.allocations, &owner, CAP, StoreOps::READ))
+        .map(Arc::new)
+        .collect();
+    let coder = crate::ec::tests::test_coder();
+    let queue = Arc::new(RepairQueue::new());
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(30));
+
+    // DENY
+    let denied = scrub_stripe(
+        &md,
+        &*bed.set,
+        &MetadataScope::for_maintenance(&other, deadline()),
+        &coder,
+        &queue,
+        &other,
+        &reads,
+        req.bucket,
+        &req.key,
+        stripe,
+    )
+    .await;
+    assert!(
+        !matches!(denied, Ok(Some(_))),
+        "DENY: another namespace's scrub reached the stripe: {denied:?}"
+    );
+    assert!(queue.is_empty(), "DENY: nothing queued");
+
+    // ALLOW
+    let found = scrub_stripe(
+        &md,
+        &*bed.set,
+        &MetadataScope::for_maintenance(&owner, deadline()),
+        &coder,
+        &queue,
+        &owner,
+        &reads,
+        req.bucket,
+        &req.key,
+        stripe,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        found,
+        Some(vec![4]),
+        "ALLOW: the owner's scrub finds parity member 4"
+    );
+    assert_eq!(queue.len(), 1, "ALLOW: and queues it");
+}
