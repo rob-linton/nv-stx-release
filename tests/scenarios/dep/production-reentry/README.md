@@ -156,7 +156,7 @@ coverage does not stand in for them.
 | A flag toggle never reports production-ready | Before step 5, `development status` shows `production_eligible: false`. A `requalify` with any requirement unmet is refused and names it | `crates/nv-stx-config/src/devmode/tests.rs` `no_record_is_never_eligible`; agent devmode requalify tests |
 | An interrupted restoration fails closed and is recoverable | Stop the agent mid-disable (step 1) and mid-rotation (step 3). It restarts in `Disabling` or `ProductionIneligible` and the step completes on resume or re-run | `ct_dep_18_an_interrupted_disable_resumes_at_start`; the rotation PR's two crash-window tests |
 | Production peers reject `dev` certificates (CT-ID-19) | After step 5, a leaf from the destroyed development root is refused by a production peer | `crates/nv-stx-identity/tests/dev_root.rs` `check_3_a_prod_expectation_refuses_and_the_dev_expectation_accepts` |
-| The PDK cannot reach a production-owned card | After step 1, `/nv-dev-setup` against the card is refused. The `dev` channel needs a `pdk` binding and `Development` at the session epoch | `console/tests/delegation.rs` `a_dev_group_node_route_needs_development_mode_at_the_session_epoch` |
+| The PDK cannot reach a production-owned card | After step 1, `/nv-dev-setup` against the card is refused. The `dev` channel needs a `pdk` binding and `Development` at the session epoch | `services/nv-stx-agent/src/mgmt/console/tests/delegation.rs` `a_dev_group_node_route_needs_development_mode_at_the_session_epoch` |
 
 ## The run record
 
