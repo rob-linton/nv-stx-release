@@ -225,7 +225,7 @@ impl ReleaseTree {
             .read_beneath(dir, MANIFEST, MAX_MANIFEST_BYTES)
             .map_err(Refusal::Unavailable)?
             .ok_or(Refusal::Missing("the release has no manifest.json"))?;
-        // SEAM-19 INV-DEP-13 (B2): the manifest is the pinned release's only when its bytes hash to the pin
+        // Rule (SEAM-19 ruling B2): the manifest is the pinned release's only when its bytes hash to the pin
         if sha256(&manifest) != release {
             return Err(Refusal::Unavailable(
                 "manifest.json is not the pinned release (its SHA-256 differs)".into(),
