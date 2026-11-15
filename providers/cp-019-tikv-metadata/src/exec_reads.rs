@@ -110,6 +110,118 @@ pub async fn read_exec_facts_at<S: PolicyStateStore, G: GuardStandIns>(
     Ok((facts_in(&mut snap, stand_ins, scope, bucket).await?, ts))
 }
 
+/// (S4.7, SEAM-14 §3.16) What the folder layer of a derived output's creation needs, read beside its [`ExecFacts`] in
+/// the same snapshot ([`read_job_facts`]). The default is "no folder applies": nothing beyond the facts was read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobFolders {
+    /// The answered (Active) bucket's `BucketRecord.folders_ever`, from the record the facts read; false reads
+    /// nothing more.
+    pub bucket_has_folders: bool,
+    /// The output key has more candidate folders than one read names, or is no key a chain can carry: nothing was read,
+    /// and the caller refuses in a bucket with folders (never decided on a partial chain).
+    pub too_long: bool,
+    /// The nearest `Present` ancestor of the output key: its prefix length in bytes and its canonical SecurityDescriptor
+    /// `0x41` bytes at the generation the folder names; `None` when no candidate is `Present`.
+    pub nearest: Option<(usize, Vec<u8>)>,
+    /// The invoking principal's own IdentityMapping `0x07` row and its SidLookup `0xFF` state, read beside a `Present`
+    /// folder only; `None` for no mapping (or no principal), which the decision denies.
+    pub caller_mapping: Option<nv_stx_metadata::lb_adapter::CallerSidMapping>,
+}
+
+/// (S4.7, SEAM-14 §3.16) A derived output's fresh read: [`read_exec_facts`] of `scope` and `bucket` (the same keys in
+/// the same rounds) and, in the same snapshot, the folder layer's inputs for creating `output`'s key on behalf of its
+/// invoking principal: `ReadPolicyState`'s own folder read (`read_folders`, the same code over the same rows), with the
+/// principal named by storage instead of a credential and no owner rows (a creation has no owner yet).
+///
+/// The gate is `ReadPolicyState`'s: only an answered bucket whose BucketRecord says `folders_ever` (re-read from the
+/// facts' cache, no round trip) reads anything more, and only for a key with candidate folders; `output` `None` reads
+/// exactly what [`read_exec_facts`] reads.
+///
+/// # Errors
+/// As [`read_exec_facts`], and `read_folders`' own (`MD_VALUE_MALFORMED` for a torn or stale descriptor row).
+pub async fn read_job_facts<S: PolicyStateStore, G: GuardStandIns>(
+    store: &S,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    output: Option<(&[u8], Option<[u8; 16]>)>,
+) -> Result<(ExecFacts, JobFolders), MdError> {
+    let mut snap = store.snapshot().await?;
+    let mut snap = Prefetch::new(&mut snap);
+    let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    prime_view(
+        &mut snap,
+        scope,
+        vec![bucket_key.clone()],
+        stand_ins.namespace_authority(scope).is_some(),
+        &[],
+    )
+    .await?;
+    let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
+    let Some((key, principal)) = output else {
+        return Ok((facts, JobFolders::default()));
+    };
+    if facts.bucket.is_none() {
+        return Ok((facts, JobFolders::default()));
+    }
+    // SEAM-03 INV-MD-34: (S4.7) the gate, from the BucketRecord the facts read (primed: no round trip); a bucket that
+    // never had a folder reads nothing more
+    let folders_ever = read_record::<BucketRecord, _>(&mut snap, bucket_key)
+        .await?
+        .is_some_and(|r| r.folders_ever);
+    if !folders_ever {
+        return Ok((facts, JobFolders::default()));
+    }
+    let mut out = JobFolders {
+        bucket_has_folders: true,
+        ..JobFolders::default()
+    };
+    let Ok(chain) = nv_stx_metadata::lb_adapter::FolderChain::of(key) else {
+        // SEAM-14 §3.14: never decided without every candidate
+        out.too_long = true;
+        return Ok((facts, out));
+    };
+    let prefixes = chain.prefixes();
+    if prefixes.len() != chain.len() {
+        return Err(malformed());
+    }
+    if prefixes.is_empty() {
+        // a key with no candidate folder: no folder applies, and nothing more is read
+        return Ok((facts, out));
+    }
+    let reads = super::folders::read_folders(
+        &mut snap,
+        scope,
+        bucket,
+        &prefixes,
+        super::folders::FolderCaller::Principal(principal),
+        None,
+    )
+    .await?;
+    if reads.folders.len() != prefixes.len() {
+        return Err(malformed());
+    }
+    // the nearest Present ancestor, the last in chain order; `read_folders` gives it (and only it) its descriptor, and a
+    // Present one without it is never read as "no folder" (fail closed)
+    let nearest = reads.folders.iter().rposition(|a| {
+        matches!(
+            a.read,
+            nv_stx_metadata::lb_adapter::FolderRead::Present { .. }
+        )
+    });
+    if let Some(i) = nearest {
+        let (Some(d), Some(len)) = (
+            reads.folders.get(i).and_then(|a| a.descriptor.as_ref()),
+            chain.lengths().get(i),
+        ) else {
+            return Err(malformed());
+        };
+        out.nearest = Some((usize::from(*len), d.canonical.clone()));
+    }
+    out.caller_mapping = reads.caller_mapping;
+    Ok((facts, out))
+}
+
 /// S6.23 A2 (S6.22 v5 §4): the stamp source of a key's head, read at a one-sync PUT's `T`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeadOrder {

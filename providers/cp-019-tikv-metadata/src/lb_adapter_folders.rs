@@ -64,6 +64,18 @@ pub(super) struct OwnerAsk<'a> {
     pub(super) versioning: Option<Versioning>,
 }
 
+/// (S4.7, the derived output's folder decision) Whose mapping [`read_folders`] reads beside a `Present` folder.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FolderCaller {
+    /// `ReadPolicyState`: the verified credential's principal, from its `0x45` index and `0x08` record at the snapshot
+    /// ([`caller_principal`]).
+    Credential(CredentialId),
+    /// Storage's derived-output publication (SEAM-14 §3.16 "invoking principal"): the principal the source version's
+    /// `owner_principal` names, already read by storage; `None` when it named none, which reads no mapping (the
+    /// decision then denies).
+    Principal(Option<[u8; 16]>),
+}
+
 /// What [`read_folders`] answers: fields 9, 10 and (S4.7 task 3) 12 and 13 of the `PolicyStateAnswer`.
 #[derive(Debug, Default)]
 pub(super) struct FolderReads {
@@ -80,7 +92,8 @@ pub(super) struct FolderReads {
 type Owner = (bool, Option<EvaluatedSelection>);
 
 /// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping and (S4.7 task 3)
-/// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate.
+/// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate. `object` `None`
+/// (a new object's creation, which no owner decides) reads no owner row and answers no owner.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a folder whose descriptor row is missing, names another ID or is at another generation (the
@@ -91,8 +104,8 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     scope: &NamespaceScope,
     bucket: BucketId,
     prefixes: &[FolderPrefix],
-    credential: CredentialId,
-    object: OwnerAsk<'_>,
+    caller: FolderCaller,
+    object: Option<OwnerAsk<'_>>,
 ) -> Result<FolderReads, MdError> {
     // SEAM-03 INV-MD-34: one point read per requested prefix, one batch round; never a scan
     let mut keys = Vec::with_capacity(prefixes.len());
@@ -137,7 +150,11 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         });
     };
     let descriptor_id = descriptor_of(nearest)?;
-    let principal = caller_principal(snap, scope, credential).await?;
+    let principal = match caller {
+        FolderCaller::Credential(credential) => caller_principal(snap, scope, credential).await?,
+        // SEAM-14 §3.16: storage's own read of the source version; never a request field
+        FolderCaller::Principal(p) => p,
+    };
     let descriptor_key = SecurityDescriptorKey {
         descriptor: descriptor_id,
     }
@@ -154,9 +171,9 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     let mut second = vec![descriptor_key.clone()];
     second.extend(subject_key.clone());
     // (S4.7 task 3) the owner read's first row (the head, or a token's version) rides this batch: no round trip of its
-    // own. A caller with no principal owns nothing, so nothing of the owner is read for it
-    if principal.is_some() {
-        second.extend(owner_first_key(scope, bucket, &object));
+    // own. A caller with no principal owns nothing, so nothing of the owner is read for it, nor for a creation
+    if let (Some(_), Some(object)) = (principal, &object) {
+        second.extend(owner_first_key(scope, bucket, object));
     }
     snap.prime(second, MIXED_VALUE_MAX).await?;
     // SEAM-14 INV-AUZ-27: the descriptor at exactly the generation the folder names, else stale or torn: fail closed
@@ -185,9 +202,9 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     };
     // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have; a caller
     // with no principal reads nothing more and answers an unknown owner
-    let owner = match principal {
-        Some(p) => caller_is_owner(snap, scope, bucket, object, p).await,
-        None => None,
+    let owner = match (principal, object) {
+        (Some(p), Some(object)) => caller_is_owner(snap, scope, bucket, object, p).await,
+        _ => None,
     };
     Ok(FolderReads {
         folders: answers,

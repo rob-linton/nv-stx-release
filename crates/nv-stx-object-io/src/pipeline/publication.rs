@@ -780,8 +780,10 @@ fn precheck_with<'c>(
     if req.verdict.is_kernel() != req.job.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
-    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
+    // a derived publication writes no chunk sub-manifest (its output is at most one inline page). (S4.7) It may run a
+    // gate: storage's folder decision rechecks, on this attempt's NsPolicy stripe 0, the policy generation it was
+    // decided at (SEAM-14 §3.16), as the bed PUT's permit fold does
+    if req.job.is_some() && !req.chunks.is_empty() {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0

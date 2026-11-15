@@ -1185,13 +1185,15 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
+    /// bucket's decision reads. Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        time: super::derived::FolderClock,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1216,6 +1218,7 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            time,
         })
     }
 

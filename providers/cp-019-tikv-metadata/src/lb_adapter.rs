@@ -1432,7 +1432,12 @@ where
                         versioning: bucket_versioning,
                     };
                     folders::read_folders(
-                        &mut snap, &scope, ctx.bucket, &prefixes, credential, object,
+                        &mut snap,
+                        &scope,
+                        ctx.bucket,
+                        &prefixes,
+                        folders::FolderCaller::Credential(credential),
+                        Some(object),
                     )
                     .await?
                 }

@@ -12,6 +12,18 @@
 //!   tenant's, which the scoped read conceals), revoked, expired, another bucket or release, or no
 //!   `nvstx:derived.create` refuses with `EXT_CAPABILITY_DENIED` and the job dead-letters, never `Done`. A revoke
 //!   committed before the read refuses; one racing it conflicts (the revocation point; SEAM-14, nv-stx7).
+//! - **Folders (S4.7, SEAM-14 §3.16).** `rights(invocation) = … ∩ principal_rights ∩ current_object_acl ∩
+//!   destination_grants ∩ …`, the principal being the invoking one: the source version's `owner_principal`
+//!   ([`DerivedOutputProposal::invoker`], read by the feed with the event; no binding names a delegated service principal
+//!   yet). In a bucket whose BucketRecord says `folders_ever`, the output takes the decision a PUT of a new key takes at
+//!   nv-stx-lb: CP-018's `windows_decide` of `AddFile` (`FILE_ADD_FILE` on the output key's parent container) for that
+//!   principal, over CP-019's own `ReadPolicyState` folder read (the key's FolderSecurity chain, the nearest descriptor
+//!   at its generation, the principal's IdentityMapping and SidLookup rows) in the fresh read's one snapshot, at SEAM-06
+//!   qualified time. A deny, any refusal, a missing mapping or no invoker refuses `EXT_CAPABILITY_DENIED` before any
+//!   write (the job dead-letters); unqualified time is retried. The publication then rechecks, on each attempt's own
+//!   NsPolicy stripe 0, the policy generation the decision read (every folder change advances it), so a change committed
+//!   before the attempt refuses it retryably (`IO_PUBLISH_CONFLICT`) and one after it waits in CP-019's writer drain. A
+//!   bucket that never had a folder reads and decides exactly as before.
 //! - **Context.** `kernel::authority::mint_job_context`: the source event's tenant, namespace and epoch only, this
 //!   publication's fresh namespace and bucket read, the extension job's own principal ([`job_principal`]), a fresh
 //!   deadline. A moved epoch mints nothing.
@@ -30,6 +42,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::JobFolders;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, ext};
 use nv_stx_extension_api::publication::{
     DerivedOutputProposal, PublicationSink, PublishFailure, PublishFuture, PublishedVersion,
@@ -45,7 +59,8 @@ use nv_stx_metadata::records::destination_grant::DestinationGrant;
 use nv_stx_metadata::records::job::Job;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::publication::{
-    GrantRefusal, JobRowRefusal, PublishJob, PublishRequest, admit_grant_row, admit_job_row,
+    GateFacts, GrantRefusal, JobRowRefusal, PublishGate, PublishJob, PublishRequest,
+    admit_grant_row, admit_job_row,
 };
 use nv_stx_types::DomainError;
 use nv_stx_types::context::{RequestContext, StorageFormatVersion};
@@ -203,6 +218,198 @@ impl PublishJob for StorageJob {
     }
 }
 
+/// (S4.7) Trusted time as an interval: the true time lies in `lower_ms..=upper_ms` (SEAM-06 `QualifiedNow`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TimeWindow {
+    pub(crate) lower_ms: u64,
+    pub(crate) upper_ms: u64,
+}
+
+/// (S4.7) Where a folder decision reads trusted time; `None` while it is not qualified.
+pub(crate) type FolderClock = Arc<dyn Fn() -> Option<TimeWindow> + Send + Sync>;
+
+/// (S4.7) The window of a SEAM-06 `QualifiedNow`; a pre-epoch bound is 0 (no mapping is ever valid at it), as the lb's.
+pub(crate) fn window_of(q: &nv_stx_locks::time::QualifiedNow) -> TimeWindow {
+    TimeWindow {
+        lower_ms: u64::try_from(q.lower().as_millis()).unwrap_or(0),
+        upper_ms: u64::try_from(q.upper().as_millis()).unwrap_or(0),
+    }
+}
+
+/// (S4.7, SEAM-14 §3.14) The depth of object `key` below the folder whose prefix is its first `prefix_len` bytes: the
+/// separators after the prefix, excluding one at the key's very end. nv-stx-lb's rule (`pipeline::authz::depth_below`),
+/// which a PUT of the same key is decided at.
+pub(super) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
+    let below = key.get(prefix_len..).unwrap_or_default();
+    let below = below.strip_suffix(b"/").unwrap_or(below);
+    u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
+}
+
+/// (S4.7) A folder decision's refusal: the job dead-letters (SEAM-14 §3.16; the destination grant's own code, so every
+/// authority refusal of a derived output reads alike).
+fn folder_denied(why: &'static str) -> PublishFailure {
+    // SEAM-18 INV-TEL-10: the reason only; never a key, prefix, SID, principal or descriptor byte
+    tracing::warn!(
+        reason = why,
+        "exec: a derived output is refused: its invoking principal may not create it in its folder (EXT_CAPABILITY_DENIED)"
+    );
+    refused(ext::EXT_CAPABILITY_DENIED)
+}
+
+/// (S4.7, SEAM-14 §3.16) The folder layer of creating derived output `key`, over what [`read_job_facts`] read: `Ok(false)`
+/// in a bucket that never had a folder (nothing decided, as before S4.7); `Ok(true)` when the bucket has folders and
+/// the layer allows (no candidate folder is `Present`, or CP-018's `AddFile` grants `FILE_ADD_FILE` on the key's parent
+/// container to the invoking principal's mapping, valid throughout the trusted-time window). Trusted time is read only
+/// when a folder applies.
+///
+/// [`read_job_facts`]: nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::read_job_facts
+///
+/// # Errors
+/// `EXT_CAPABILITY_DENIED` (refused for good) for a key with more candidate folders than one read names, a Windows deny
+/// or refusal (no mapping or no invoker included), or a build without CP-018; `AUZ_TIME_UNTRUSTED` (retried) while
+/// time is not qualified.
+fn folder_decision(
+    folders: &JobFolders,
+    key: &[u8],
+    time: &(dyn Fn() -> Option<TimeWindow> + Sync),
+) -> Result<bool, PublishFailure> {
+    if !folders.bucket_has_folders {
+        return Ok(false);
+    }
+    // SEAM-14 §3.14: in a bucket with folders the decision never rests on a partial ancestor set
+    if folders.too_long {
+        return Err(folder_denied("chain_too_long"));
+    }
+    let Some((prefix_len, canonical)) = folders.nearest.as_ref() else {
+        // no explicit ancestor folder: the layer does not apply (the gate still pins the policy generation read)
+        return Ok(true);
+    };
+    let Some(t) = time() else {
+        tracing::warn!(
+            "exec: a derived output under a folder with no qualified time; retried (AUZ_TIME_UNTRUSTED)"
+        );
+        return Err(PublishFailure::Retry(
+            nv_stx_errors::auz::AUZ_TIME_UNTRUSTED,
+        ));
+    };
+    add_file_allowed(
+        canonical,
+        depth_below(key, *prefix_len),
+        folders.caller_mapping.as_ref(),
+        t,
+    )
+    .map(|()| true)
+}
+
+/// CP-018's `windows_decide` of `AddFile` for a product allow (the derived output's other layers are decided apart: the
+/// grant in the publication, the namespace and bucket at the mint), exactly as nv-stx-lb maps a PUT's inputs.
+#[cfg(feature = "provider-cp-018")]
+fn add_file_allowed(
+    canonical: &[u8],
+    depth: u32,
+    caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    t: TimeWindow,
+) -> Result<(), PublishFailure> {
+    use nv_stx_cp_018_authz::compose::Composed;
+    use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
+    use nv_stx_cp_018_authz::windows_get::{
+        NearestFolder, ObjectOwner, TrustedWindow, WindowsRequest, windows_decide,
+    };
+    use nv_stx_metadata::lb_adapter::SidRowState;
+    let mapped = caller.map(|c| MappedSid {
+        sid: &c.sid,
+        sid_row: match c.sid_row {
+            SidRowState::Active => SidRow::Active,
+            SidRowState::Retired => SidRow::Retired,
+            SidRowState::OtherSubject => SidRow::OtherSubject,
+            SidRowState::Absent => SidRow::Absent,
+        },
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    });
+    // SEAM-14 INV-AUZ-23: (§3.10 L1501) a new key is created in its parent container; it has no owner yet
+    let (composed, refusal) = windows_decide(
+        nv_stx_auth::decision::DecisionEffect::Allow,
+        Some(NearestFolder { canonical, depth }),
+        mapped.as_ref(),
+        ObjectOwner::Unknown,
+        TrustedWindow {
+            lower_ms: t.lower_ms,
+            upper_ms: t.upper_ms,
+        },
+        WindowsRequest::AddFile,
+    );
+    match composed {
+        Composed::Allowed => Ok(()),
+        Composed::WindowsDenied { .. } | Composed::ProductDenied(_) => {
+            Err(folder_denied(match refusal {
+                None => "file_add_file_not_granted",
+                Some(nv_stx_cp_018_authz::windows_get::WindowsRefused::Token(_)) => "no_mapping",
+                Some(_) => "layer_refused",
+            }))
+        }
+    }
+}
+
+/// Without CP-018 linked no descriptor can be checked: a derived output under a folder fails closed.
+#[cfg(not(feature = "provider-cp-018"))]
+fn add_file_allowed(
+    _canonical: &[u8],
+    _depth: u32,
+    _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    _t: TimeWindow,
+) -> Result<(), PublishFailure> {
+    Err(folder_denied("no_windows_layer_linked"))
+}
+
+/// (S4.7) A folder bucket's derived output: the NsPolicy stripe 0 generation its folder decision read in the fresh
+/// snapshot, rechecked in every publication attempt on that attempt's own stripe 0 read (SEAM-05 `PublishGate`, as the
+/// bed PUT's permit fold and the pre-publish answer's). Every folder create, put or delete advances all the namespace's
+/// stripes, so a folder change committed before the attempt began refuses it, retryably, and the job decides again; one
+/// committed after it waits for this transaction in CP-019's writer drain before it is acknowledged.
+#[derive(Debug)]
+pub(super) struct FolderDecisionGate {
+    pub(super) policy: u64,
+}
+
+impl PublishGate for FolderDecisionGate {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        let now = facts.policy_stripe0.map(|s| s.policy_generation);
+        if now != Some(self.policy) {
+            tracing::warn!(
+                decided_policy = self.policy,
+                current_policy = now,
+                "exec: a derived output's folder decision is stale at its commit; retried (IO_PUBLISH_CONFLICT)"
+            );
+            return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+        }
+        Ok(())
+    }
+}
+
+/// The publication's fresh read and, in a bucket with folders, its folder decision (S4.7): one snapshot, nothing
+/// written. The gate is `Some` exactly in a bucket with folders.
+///
+/// # Errors
+/// As [`authority_read`] and [`folder_decision`]; a failed read is retried (`MD_AUTHORITY_UNAVAILABLE`).
+pub(super) async fn fresh_read<S: PolicyStateStore, G: GuardStandIns>(
+    reads: &ExecReads<S, G>,
+    scope: &NamespaceScope,
+    p: &DerivedOutputProposal,
+    time: &(dyn Fn() -> Option<TimeWindow> + Sync),
+) -> Result<(JobAuthorityRead, Option<FolderDecisionGate>), PublishFailure> {
+    let (facts, folders) = reads
+        .job_facts(scope, p.bucket, Some((&p.output.key, p.invoker)))
+        .await
+        .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
+    let fresh = authority_read(scope, p.bucket, facts)?;
+    // SEAM-14 §3.16: the invoking principal's folder rights, decided before anything is written
+    let gate = folder_decision(&folders, &p.output.key, time)?.then(|| FolderDecisionGate {
+        policy: fresh.policy_generation.get(),
+    });
+    Ok((fresh, gate))
+}
+
 /// A refusal for good with `code`.
 fn refused(code: ErrorCode) -> PublishFailure {
     PublishFailure::Refused(code)
@@ -235,6 +442,9 @@ pub(crate) struct DerivedSink {
     /// S6.22 slice A: the bench gate whose option (A) flag says commit times come from PD's TSO (read at each publish,
     /// as a PUT's; `None`: never configured, the commit clock's wall time).
     pub(crate) bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// (S4.7) SEAM-06 qualified time for a folder bucket's decision: the storage time sampler's `QualifiedNow` bounds,
+    /// read only when a folder applies; `None` while time is not qualified (the output is retried).
+    pub(crate) time: FolderClock,
 }
 
 impl core::fmt::Debug for DerivedSink {
@@ -389,12 +599,8 @@ impl DerivedSink {
     ) -> Result<PublishedVersion, PublishFailure> {
         let scope = *source.scope();
         let grant = precheck(self.grant, &self.limits, p)?;
-        let facts = self
-            .reads
-            .job_facts(&scope, p.bucket)
-            .await
-            .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
-        let fresh = authority_read(&scope, p.bucket, facts)?;
+        // (S4.7) with a bucket with folders, the invoking principal's FILE_ADD_FILE decision in the same snapshot
+        let (fresh, folder_gate) = fresh_read(&*self.reads, &scope, p, &*self.time).await?;
         let mut entropy = OsEntropy::new();
         let mint = |e: DomainError| PublishFailure::Retry(NvStxError::from(e).code());
         let request_id = ids::mint::<Storage, RequestKind>(&mut entropy).map_err(mint)?;
@@ -526,7 +732,8 @@ impl DerivedSink {
             committed_event_id: Some(committed),
             // SEAM-21 INV-ADM-02: the decision read above (`None`: an unlimited bucket, nothing counted)
             quota,
-            gate: None,
+            // (S4.7) a bucket with folders: the folder decision's policy generation, rechecked in every attempt
+            gate: folder_gate.as_ref().map(|g| g as &dyn PublishGate),
             job: Some(&job),
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
             // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version

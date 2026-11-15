@@ -4126,6 +4126,11 @@ mod identity_mapping_tests;
 #[path = "folder_security_tests.rs"]
 mod folder_security_tests;
 
+// S4.7 (SEAM-14 §3.16): a derived output's FILE_ADD_FILE decision for its invoking principal, over `bed_view`'s store
+#[cfg(feature = "dev-gate")]
+#[path = "derived_folder_tests.rs"]
+mod derived_folder_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {

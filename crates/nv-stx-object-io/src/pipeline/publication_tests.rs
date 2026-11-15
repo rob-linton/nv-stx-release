@@ -3459,6 +3459,58 @@ fn deny_a_job_refused_on_the_retry_publishes_nothing() {
     assert_eq!(read_job(&md, &ctx), job_row());
 }
 
+/// (S4.7, SEAM-14 §3.16) A derived publication may carry a gate: storage's folder decision rechecks, on each attempt's
+/// own NsPolicy stripe 0, the policy generation it decided at. ALLOW: the gate runs on that read and the output commits
+/// with its job row. DENY: the gate's refusal in the first attempt publishes nothing (no commit, no marker, no row
+/// beyond the seeded job and stripe) and leaves the job row as it was.
+#[test]
+fn s47_folder_derived_a_job_publication_runs_its_gate_before_any_write() {
+    let ctx = context();
+    let c = derived_case();
+    let job = || ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    // ALLOW
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_stripe0(&md, &ctx, 4);
+    let (j, gate) = (
+        job(),
+        ScriptGate::new(0, nv_stx_errors::io::IO_PUBLISH_CONFLICT),
+    );
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(gate.runs(), vec![Some(4)]);
+    assert_eq!(
+        read_job(&md, &ctx).output_generation,
+        c.put.generation.as_bytes().to_vec()
+    );
+    // DENY
+    let md = Mem::default();
+    seed_job(&md, &ctx);
+    seed_stripe0(&md, &ctx, 4);
+    let (j, gate) = (
+        job(),
+        ScriptGate::new(1, nv_stx_errors::io::IO_PUBLISH_CONFLICT),
+    );
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(
+        counts(&md),
+        (1, 0, 0, 2),
+        "only the seeded job row and stripe"
+    );
+    assert_eq!(read_job(&md, &ctx), job_row());
+}
+
 /// DENY: a kernel verdict never publishes without a job (a client PUT cannot skip its permit), and a job never
 /// publishes with a client's permit verdict; both are refused before any transaction.
 #[test]
