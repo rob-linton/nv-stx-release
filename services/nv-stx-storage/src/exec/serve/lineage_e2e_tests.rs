@@ -65,7 +65,7 @@ mod verify;
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -937,6 +937,7 @@ async fn bed(t: &real_tikv::RealTikv, rt: tokio::runtime::Handle) -> Result<Bed,
             placement: None,
         }],
         next_start: AtomicUsize::new(0),
+        homes_round_robin: AtomicU64::new(0),
         stripe: DEFAULT_STRIPE,
         drive_writers: false,
     });
