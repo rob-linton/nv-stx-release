@@ -957,7 +957,8 @@ where
         None
     };
     let write_scope = a.scope.clone();
-    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`); Rob
+    // S4.12 slice 1: a whole-object PUT of n stripes within one page is cut into exactly n x k records (S4.12b A1,
+    // `super::ec::limits`); Rob
     // q125: any other PUT under the EC layout is written as m + 1 copies, or refused with fewer pools
     let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let ec_layout = ec_choice.copies.is_some();
@@ -1942,23 +1943,27 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         let writes = &writes;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
-            .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
-                let mut bytes = 0u64;
-                for w in rx {
-                    let at = Instant::now();
-                    let t = super::spans::Timer::start();
-                    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
-                    let len = w.len();
-                    let wrote = rt.block_on(w.write_to(ingest, session, at));
-                    if let Ok(mut f) = writes.lock() {
-                        f.add(t, wrote.is_ok());
+            // D36 #110 follow-up (measurement only): the thread's own collector takes its drive span lines, folded into
+            // the Dispatch's after the join
+            .spawn_scoped(sc, move || {
+                super::spans::collect(|| -> Result<u64, PutRefused> {
+                    let mut bytes = 0u64;
+                    for w in rx {
+                        let at = Instant::now();
+                        let t = super::spans::Timer::start();
+                        // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+                        let len = w.len();
+                        let wrote = rt.block_on(w.write_to(ingest, session, at));
+                        if let Ok(mut f) = writes.lock() {
+                            f.add(t, wrote.is_ok());
+                        }
+                        wrote?;
+                        let n = u64::try_from(len).unwrap_or(u64::MAX);
+                        meter.record(n, at.elapsed());
+                        bytes = bytes.saturating_add(n);
                     }
-                    wrote?;
-                    let n = u64::try_from(len).unwrap_or(u64::MAX);
-                    meter.record(n, at.elapsed());
-                    bytes = bytes.saturating_add(n);
-                }
-                Ok(bytes)
+                    Ok(bytes)
+                })
             });
         let Ok(worker) = worker else {
             return (BodyStop::NoThread, Some(Ok(0)));
@@ -1998,7 +2003,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         };
         // the queue closes, the ingest thread writes what it holds and ends
         drop(tx);
-        (stop, worker.join().ok())
+        (stop, worker.join().ok().map(super::spans::fold_back))
     });
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);

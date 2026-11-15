@@ -471,6 +471,9 @@ impl Layers {
                     || to == "nv-stx-identity"
                     // `dev --invoke`'s local-development launch, nv-stx-plugin only (SEAM-01 §3.3 L8 row, 1.0)
                     || (from.name == "nv-stx-plugin" && to == "nv-stx-extension")
+                    // `backup verify-object` decodes one NXBK object offline with the pure SEAM-24 codec (L2, no I/O),
+                    // nv-stxctl only (S4.18)
+                    || (from.name == "nv-stxctl" && to == "nv-stx-backup")
             }
             _ => false,
         };
@@ -5472,6 +5475,14 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S1.18 cluster session issuer (SEAM-03 owner's rulings Q2 and Q3 of 13 November 2026): the account lookup's
+    // read-only grant and the session issue's write grant, built only by the kernel's
+    // `mint_cluster_account_lookup_grant` and `mint_cluster_session_issue_grant` (kernel feature `cluster-session-mint`)
+    ("ClusterAccountLookupGrant", "mint"),
+    ("ClusterSessionIssueGrant", "mint"),
+    // S4.21 evaluate (SEAM-03 owner's ruling of 14 November 2026, item 1): the read-only namespace authorization grant,
+    // built only by the kernel's `mint_namespace_authz_read_grant` (kernel feature `cluster-session-mint`)
+    ("NamespaceAuthzReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,
@@ -7205,6 +7216,20 @@ mod tests {
         ] {
             let bad = ws(vec![test_pkg(from, json!({}), &[to])]);
             assert!(!only_edges(&bad, &l).ok(), "{from} -> {to}");
+        }
+    }
+
+    /// S4.18 L8 row: nv-stxctl may link nv-stx-backup (`backup verify-object`, the pure NXBK codec); no other tool may.
+    #[test]
+    fn l8_only_nv_stxctl_links_the_backup_codec() {
+        let l = layers();
+        // PRESERVE: the one listed edge
+        let ok = ws(vec![test_pkg("nv-stxctl", json!({}), &["nv-stx-backup"])]);
+        assert!(only_edges(&ok, &l).ok(), "{:?}", only_edges(&ok, &l));
+        // DENY: another tool
+        for from in ["nv-stx-plugin", "nv-stx-pdk-mcp"] {
+            let bad = ws(vec![test_pkg(from, json!({}), &["nv-stx-backup"])]);
+            assert!(!only_edges(&bad, &l).ok(), "{from} -> nv-stx-backup");
         }
     }
 

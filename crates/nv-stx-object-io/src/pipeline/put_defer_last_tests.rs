@@ -56,6 +56,22 @@ fn the_last_record_is_held_until_the_earlier_ones_are_durable() {
         "earlier receipts in object order"
     );
     assert_eq!(ready.logical_length(), b.len() as u64);
+    // q79 slice 3 option (a): the carrier's v7 entries name each earlier record with its length and WHOLE-payload
+    // CRC-32C from its receipt; the oracle is the bytes themselves under the byte-table reference CRC
+    let want: Vec<nv_stx_format::object_meta::MetaEarlierRecord> = ready
+        .receipts()
+        .iter()
+        .zip(b.chunks(4096))
+        .map(|(r, bytes)| nv_stx_format::object_meta::MetaEarlierRecord {
+            record_id: *r.record_id.as_bytes(),
+            locator: r.locator,
+            check: nv_stx_format::object_meta::EntryCheck::Crc {
+                logical_length: bytes.len() as u64,
+                payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, bytes),
+            },
+        })
+        .collect();
+    assert_eq!(held.earlier(), &want[..], "one entry per earlier record");
     let id = RecordId::from_bytes([0x77; 16]).unwrap();
     let r = block_on(held.write(id, Some(b"v5".to_vec()))).unwrap();
     assert_eq!(r.logical_length, 7);

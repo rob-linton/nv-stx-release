@@ -31,10 +31,12 @@ fn header(kind: ObjectKind) -> ContainerHeader {
     }
 }
 
-fn manifest() -> Container {
+/// An unsigned repository descriptor (kind 1).
+fn plain() -> Container {
     Container {
-        header: header(ObjectKind::Manifest),
+        header: header(ObjectKind::Repository),
         body: b"body".to_vec(),
+        trailer: None,
     }
 }
 
@@ -56,6 +58,7 @@ fn encrypted_part() -> Container {
     Container {
         header: h,
         body: vec![0xCC; 40],
+        trailer: None,
     }
 }
 
@@ -77,7 +80,7 @@ fn ct_bak_01_the_encoding_is_the_offset_tables_and_repeats_byte_identically() {
     // §3.10.2 by hand: 80-byte header (no caps, no TLV), body "body", trailer
     let mut want = Vec::new();
     want.extend_from_slice(b"NXBK"); // 0 magic
-    want.push(2); // 4 object_kind: manifest
+    want.push(1); // 4 object_kind: repository
     want.push(1); // 5 format_major
     want.extend_from_slice(&[0, 0]); // 6 format_minor
     want.extend_from_slice(&[0, 80]); // 8 header_len
@@ -94,11 +97,11 @@ fn ct_bak_01_the_encoding_is_the_offset_tables_and_repeats_byte_identically() {
     want.extend_from_slice(b"body");
     want.extend_from_slice(&[0; 32]);
     let want = reseal(want, 80);
-    let got = encode(&manifest(), &sha).unwrap();
+    let got = encode(&plain(), &sha).unwrap();
     assert_eq!(got, want);
     // INV-BAK-22: a retry of the same key writes the same bytes
-    assert_eq!(encode(&manifest(), &sha).unwrap(), got);
-    assert_eq!(decode(&got, &sha).unwrap(), manifest());
+    assert_eq!(encode(&plain(), &sha).unwrap(), got);
+    assert_eq!(decode(&got, &sha).unwrap(), plain());
 }
 
 #[test]
@@ -115,7 +118,7 @@ fn an_encrypted_snapshot_part_with_its_tlvs_round_trips() {
 
 #[test]
 fn corruption_is_detected_by_the_trailer_and_the_header_crc() {
-    let good = encode(&manifest(), &sha).unwrap();
+    let good = encode(&plain(), &sha).unwrap();
     // a flipped body byte: the trailer
     let mut body = good.clone();
     body[81] ^= 1;
@@ -138,7 +141,7 @@ fn corruption_is_detected_by_the_trailer_and_the_header_crc() {
 /// DENY: each field rule, on bytes whose CRC and trailer are re-sealed so the rule itself is what refuses.
 #[test]
 fn every_field_rule_refuses_on_decode() {
-    let good = encode(&manifest(), &sha).unwrap();
+    let good = encode(&plain(), &sha).unwrap();
     let at = |offset: usize, patch: &[u8]| {
         let mut b = good.clone();
         b[offset..offset + patch.len()].copy_from_slice(patch);
@@ -157,7 +160,8 @@ fn every_field_rule_refuses_on_decode() {
             ContainerError::UnsupportedFormat { major: 1, minor: 1 },
         ),
         (at(10, &[0, 4]), ContainerError::BadFlags(4)),
-        (at(10, &[0, 2]), ContainerError::BadFlags(2)),
+        // bit 1 with no trailer bytes after the body
+        (at(10, &[0, 2]), ContainerError::BadTrailer),
         // bit 0 with explicit none
         (at(10, &[0, 1]), ContainerError::BadFlags(1)),
         (at(12, &[0; 16]), ContainerError::ZeroId),
@@ -236,7 +240,7 @@ fn caps_and_tlv_rules_refuse() {
     );
     refuse(with(&|h| h.ext[1].value = vec![3]), ContainerError::BadExt);
     refuse(
-        with(&|h| h.kind = ObjectKind::Manifest),
+        with(&|h| h.kind = ObjectKind::Segment),
         ContainerError::BadExt,
     );
     // encrypted without its envelope, and an envelope on an explicit-none body
@@ -246,19 +250,31 @@ fn caps_and_tlv_rules_refuse() {
         }),
         ContainerError::BadExt,
     );
-    let mut none_with_envelope = manifest();
+    let mut none_with_envelope = plain();
     none_with_envelope.header.ext = vec![Tlv {
         ty: TLV_BACKUP_DEK_ENVELOPE,
         value: vec![1],
     }];
     refuse(none_with_envelope, ContainerError::BadExt);
-    // the signed-trailer bit waits for §3.11
-    let mut signed = manifest();
-    signed.header.flags = FLAG_SIGNED_TRAILER;
-    refuse(signed, ContainerError::BadFlags(FLAG_SIGNED_TRAILER));
+    // bit 1 without a trailer, a trailer without bit 1, and an unsigned manifest or seal
+    let mut flag_only = plain();
+    flag_only.header.flags = FLAG_SIGNED_TRAILER;
+    refuse(flag_only, ContainerError::TrailerRequired);
+    let mut trailer_only = plain();
+    trailer_only.trailer = Some(SignedTrailer {
+        alg: SIG_ALG_ECDSA_P256_SHA256,
+        signer_spki_sha256: [7; 32],
+        signature: vec![1; 70],
+    });
+    refuse(trailer_only, ContainerError::TrailerRequired);
+    for kind in [ObjectKind::Manifest, ObjectKind::Seal] {
+        let mut unsigned = plain();
+        unsigned.header.kind = kind;
+        refuse(unsigned, ContainerError::TrailerRequired);
+    }
 
     // decode: a cap listed in otherwise valid bytes
-    let mut b = encode(&manifest(), &sha).unwrap()[..72].to_vec();
+    let mut b = encode(&plain(), &sha).unwrap()[..72].to_vec();
     b[8..10].copy_from_slice(&82u16.to_be_bytes());
     b[70..72].copy_from_slice(&1u16.to_be_bytes());
     b.extend_from_slice(&0x0009u16.to_be_bytes());
@@ -310,4 +326,102 @@ fn the_merkle_root_follows_the_tree_rule() {
         merkle_root(&[b"a", b"a"], &sha),
         Err(MerkleError::NotSorted)
     );
+}
+
+/// A manifest signed over `signing_input` with a real ES256 key, encoded and decoded.
+fn signed_manifest() -> (Container, Vec<u8>) {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    let kp = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let mut h = header(ObjectKind::Manifest);
+    h.flags = FLAG_SIGNED_TRAILER;
+    let body = b"manifest body".to_vec();
+    let input = signing_input(&h, &body).unwrap();
+    let sig = kp
+        .sign(&aws_lc_rs::rand::SystemRandom::new(), &input)
+        .unwrap();
+    let c = Container {
+        header: h,
+        body,
+        trailer: Some(SignedTrailer {
+            alg: SIG_ALG_ECDSA_P256_SHA256,
+            signer_spki_sha256: [0x5E; 32],
+            signature: sig.as_ref().to_vec(),
+        }),
+    };
+    (c, kp.public_key().as_ref().to_vec())
+}
+
+/// ALLOW: a signed manifest round-trips; the decoded header and body give the same signing input, so the signature
+/// verifies after decode. The trailer is found from its length at the end, and the trailer is under the digest.
+#[test]
+fn a_signed_manifest_round_trips_and_its_signature_verifies_after_decode() {
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+    let (c, point) = signed_manifest();
+    let bytes = encode(&c, &sha).unwrap();
+    let back = decode(&bytes, &sha).unwrap();
+    assert_eq!(back, c);
+    let t = back.trailer.as_ref().unwrap();
+    let input = signing_input(&back.header, &back.body).unwrap();
+    assert!(input.starts_with(SIGNING_CONTEXT));
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &point)
+        .verify(&input, &t.signature)
+        .unwrap();
+    // trailer_len, the last 4 stored bytes before the digest
+    let n = bytes.len() - 36;
+    let len = u32::from_be_bytes(bytes[n..n + 4].try_into().unwrap()) as usize;
+    assert_eq!(len, 40 + t.signature.len());
+    // a flipped signature byte under a recomputed digest decodes (shape only) but no longer verifies
+    let mut flipped = bytes.clone();
+    let sig_at = bytes.len() - 32 - 4 - t.signature.len();
+    flipped[sig_at + 5] ^= 1;
+    let m = flipped.len() - 32;
+    let d = sha(&flipped[..m]);
+    flipped[m..].copy_from_slice(&d);
+    let bad = decode(&flipped, &sha).unwrap();
+    assert!(
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &point)
+            .verify(&input, &bad.trailer.unwrap().signature)
+            .is_err()
+    );
+}
+
+/// DENY: a malformed trailer (an unknown algorithm, a signature length that disagrees with `trailer_len`, a
+/// `trailer_len` past the bytes), and a manifest or seal stored unsigned, are refused on decode.
+#[test]
+fn a_malformed_trailer_or_an_unsigned_manifest_is_refused_on_decode() {
+    let (c, _) = signed_manifest();
+    let good = encode(&c, &sha).unwrap();
+    let sig_len = c.trailer.as_ref().unwrap().signature.len();
+    let t0 = good.len() - 32 - 4 - sig_len - 36;
+    let patch = |at: usize, v: &[u8]| {
+        let mut b = good.clone();
+        b[at..at + v.len()].copy_from_slice(v);
+        let m = b.len() - 32;
+        let d = sha(&b[..m]);
+        b[m..].copy_from_slice(&d);
+        b
+    };
+    assert_eq!(
+        decode(&patch(t0, &[0, 2]), &sha),
+        Err(ContainerError::UnknownSignatureAlg(2))
+    );
+    assert_eq!(
+        decode(&patch(t0 + 34, &[0, 1]), &sha),
+        Err(ContainerError::BadTrailer)
+    );
+    let end = good.len() - 36;
+    assert_eq!(
+        decode(&patch(end, &[0, 0, 0xFF, 0xFF]), &sha),
+        Err(ContainerError::BadTrailer)
+    );
+    // an unsigned object relabelled as a manifest, then as a seal (CRC and digest re-sealed)
+    let unsigned = encode(&plain(), &sha).unwrap();
+    for kind in [2u8, 8] {
+        let mut b = unsigned.clone();
+        b[4] = kind;
+        assert_eq!(
+            decode(&reseal(b, 80), &sha),
+            Err(ContainerError::TrailerRequired)
+        );
+    }
 }

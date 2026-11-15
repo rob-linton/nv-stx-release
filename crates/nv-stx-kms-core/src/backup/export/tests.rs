@@ -962,6 +962,26 @@ fn stored_authority_floor(p: &Product, sv: u32) -> ReleaseFloor {
     view.authority_record().unwrap().unwrap().min_software
 }
 
+/// The product's store opened as its member, so a test can change it through the store's API before an export.
+pub(crate) fn open_source(p: &Product) -> Store {
+    let arena = SecretArena::new(rustix::param::page_size(), AUSK_SLOT_LEN).unwrap();
+    let signer = Arc::new(AuskSigner::from_pkcs8(&arena, p.ausk_key_id, &p.ausk_pkcs8).unwrap());
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: p.ausk_key_id,
+        public_key: &p.ausk_public,
+    }];
+    let authority = KeyAuthorityId::from_bytes(p.m.authority_id.0).unwrap();
+    Store::open(
+        p.dir.path(),
+        &OpenOptions::new(authority, software()),
+        &pinned,
+        Arc::new(TestSek(*p.sek)),
+        signer,
+    )
+    .unwrap()
+}
+
 /// A copy of bundle `b` with the header's `min_software` set to `to`, laid out again and signed by the real AuSK, so
 /// only the floor check can refuse it.
 fn with_header_floor(p: &Product, b: &[u8], to: ReleaseFloor) -> Vec<u8> {

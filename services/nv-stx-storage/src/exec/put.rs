@@ -2128,7 +2128,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                ec: None,
+                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                ec: ready.ec(),
                 // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
                 copies: ready.copies(),
                 release: None,
@@ -2705,7 +2706,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
-    /// each tag 4 + key + value; q79 slice 3: `earlier` v5 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
+    /// each tag 4 + key + value; q79 slice 3: `earlier` v7 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
     /// byte, for a held last record). A PUT that does not fit is never held, so it takes the synchronous
     /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
@@ -3003,14 +3004,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
         };
         let ready = self.ready.as_ref()?;
-        // q79 slice 3: a held last record names every earlier record (all durable, their receipts in object order) with
-        // its own digest, so the replay can rebuild and check the body from its blocks; a held single record is the
-        // whole object
-        let digests = self
-            .deferred
-            .as_ref()
-            .map_or(&[][..], |d| d.earlier_sha256());
-        // q79 C4: a chained body's v6 lists only its final chunk's earlier records; the rest are named along the chain
+        // q79 slice 3 option (a): a held last record names every earlier record (all durable, their receipts in object
+        // order) with its logical length and whole-payload CRC-32C from its receipt, so the replay can rebuild and
+        // check the body from its blocks (OBJECT_META v7/v8); a held single record is the whole object
+        let entries = self.deferred.as_ref().map_or(&[][..], |d| d.earlier());
+        // q79 C4: a chained body's v8 lists only its final chunk's earlier records; the rest are named along the chain
         let chain = self.deferred.as_ref().and_then(|d| d.chain());
         let start = match chain {
             Some(c) => usize::try_from(c.chunks)
@@ -3020,19 +3018,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             None => 0,
         };
         let listed = ready.receipts().get(start..)?;
-        if self.deferring_last && digests.len() != listed.len() {
+        // SEAM-04 INV-PF-13: the held entries are exactly the receipts the body publishes, entry for entry (record,
+        // locator, length, CRC), or no value is written and the held PUT is refused (`permit_early`), never answered
+        // over a carrier naming other records
+        if self.deferring_last
+            && (entries.len() != listed.len()
+                || entries
+                    .iter()
+                    .zip(listed)
+                    .any(|(e, r)| *e != nv_stx_object_io::pipeline::put::earlier_entry(r)))
+        {
             return None;
         }
         let earlier: Vec<MetaEarlierRecord> = if self.deferring_last {
-            listed
-                .iter()
-                .zip(digests)
-                .map(|(r, sha256)| MetaEarlierRecord {
-                    record_id: *r.record_id.as_bytes(),
-                    locator: r.locator,
-                    sha256: *sha256,
-                })
-                .collect()
+            entries.to_vec()
         } else {
             Vec::new()
         };
