@@ -129,6 +129,7 @@ impl RacksDispatch {
                 },
             ],
             path_params: Vec::new(),
+            query: Vec::new(),
             authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
             principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
             if_match: None,

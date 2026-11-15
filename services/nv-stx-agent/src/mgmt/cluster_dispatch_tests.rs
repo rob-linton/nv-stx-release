@@ -612,7 +612,7 @@ fn s27c_binding_change_routes_target_the_callers_own_binding() {
         assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
         assert_eq!(
             o.path_params,
-            [dispatch::PathParam {
+            [dispatch::Param {
                 name: "plugin_binding_id".into(),
                 value: bd.to_text(),
             }]
@@ -621,6 +621,8 @@ fn s27c_binding_change_routes_target_the_callers_own_binding() {
             o.path_param("plugin_binding_id"),
             Some(bd.to_text().as_str())
         );
+        // field 7 is declared, and the enable and disable routes send none
+        assert!(o.query.is_empty());
         assert!(o.if_match.is_none() && o.idempotency.is_some());
         assert_eq!(o.body, body.to_vec());
         assert!(dispatch::check_request(&o).is_ok(), "{verb}");

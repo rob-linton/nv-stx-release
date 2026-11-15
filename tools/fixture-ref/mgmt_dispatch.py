@@ -84,8 +84,13 @@ def scope(kind, sid):
 
 
 def path_param(name, value):
-    """One field-6 entry (S2.7 task 3 slice 3): a PathParam's fields 1 name, 2 value."""
+    """One field-6 entry (S2.7 task 3 slice 3): a Param's fields 1 name, 2 value."""
     return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
+
+
+def query_param(name, value):
+    """One field-7 entry (nv-stx3's SEAM-17 ruling, 16 November 2026): the same Param message as field 6."""
+    return f_msg(7, f_bytes(1, name) + f_bytes(2, value))
 
 
 def authority_body(kind=AUTH_CLUSTER, aid=CLUSTER):
@@ -108,15 +113,16 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
 
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
             body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0,
-            params=()):
+            params=(), query=()):
     """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
     `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6's
-    (name, value) entries, in order."""
+    (name, value) entries, in order; `query` field 7's."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
             + extra + b"".join(scope(k, i) for k, i in chain)
             + b"".join(path_param(n, v) for n, v in params)
+            + b"".join(query_param(n, v) for n, v in query)
             + f_opt_varint(8, if_match)
             + (b"" if idem is None else f_msg(9, idem))
             + f_bytes(10, body) + f_varint(11, deadline)
@@ -147,8 +153,9 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 15 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     request(**MIN, extra=f_bytes(15, b"\x01\x02")) + f_varint(12, 5)),
+     "req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
+     # S5.8 slice 1 declared field 6 (path_params, a repeated message): the unknown bytes field moved to 99
+     request(**MIN, extra=f_bytes(99, b"\x01\x02")) + f_varint(12, 5)),
     ("req-path-param", "request", "ok",
      "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
      request(params=((b"plugin_binding_id", BD_TEXT),))),
@@ -172,6 +179,23 @@ CASES = [
     ("req-path-param-value-space", "request", "reject", "a value with a space",
      request(params=((b"a", b"bd x"),))),
     ("req-path-param-value-129", "request", "reject", "a 129-byte value", request(params=((b"a", b"~" * 129),))),
+    # field 7 (nv-stx3's SEAM-17 ruling, 16 November 2026): S5.8's bounds, 16 entries, 1-64-byte names, values of at
+    # most 1024 bytes, no charset and no uniqueness rule
+    ("req-query", "request", "ok", "req-update plus one query parameter (field 7): frontend=fe1",
+     request(query=((b"frontend", b"fe1"),))),
+    ("req-query-16", "request", "ok", "16 query parameters, names q0..q15 (the limit)",
+     request(query=tuple((b"q%d" % i, b"v") for i in range(16)))),
+    ("req-query-bounds", "request", "ok", "a 64-byte query name and a 1024-byte value (the limits)",
+     request(query=((b"a" * 64, b"~" * 1024),))),
+    ("req-query-free-form", "request", "ok",
+     "field 6's charset, non-empty and uniqueness rules are not field 7's: an empty value, a repeated name, '/' and ' '",
+     request(query=((b"Q-1", b""), (b"Q-1", b"a b/c")))),
+    ("req-query-17", "request", "reject", "17 query parameters",
+     request(query=tuple((b"q%d" % i, b"v") for i in range(17)))),
+    ("req-query-name-empty", "request", "reject", "an empty query name", request(query=((b"", b"v"),))),
+    ("req-query-name-65", "request", "reject", "a 65-byte query name", request(query=((b"a" * 65, b"v"),))),
+    ("req-query-value-1025", "request", "reject", "a 1025-byte query value",
+     request(query=((b"q", b"~" * 1025),))),
     ("req-caller", "request", "ok",
      "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
      request(**CALLER)),

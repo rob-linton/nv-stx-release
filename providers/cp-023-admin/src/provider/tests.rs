@@ -109,6 +109,77 @@ fn every_dispatch_answers_feature_planned() {
     assert_eq!(handle(0, 0, b""), Err(NO_ROUTES_STATUS));
 }
 
+/// A forward that must never be reached.
+struct NoForward;
+
+impl crate::security_profile::MetadataForward for NoForward {
+    fn forward(&self, _inner: &DispatchRequest) -> crate::security_profile::Forwarded {
+        panic!("nothing is forwarded for a refused dispatch")
+    }
+}
+
+/// nv-stx3's SEAM-17 ruling of 16 November 2026. DENY: a routed dispatch whose `path_params` or `query` breaks its
+/// bounds is answered 422 `MGT_FIELD_INVALID` naming that field, never its value, with nothing forwarded; bytes that do
+/// not decode stay `ERR_MALFORMED_MESSAGE`. ALLOW: the same dispatch within its bounds reaches its operation (here an
+/// unserved one, so the planned status).
+#[test]
+fn a_parameter_out_of_bounds_is_field_invalid_naming_the_field() {
+    use nv_stx_mgmt_api::dispatch::Param;
+    let base = DispatchRequest {
+        request_id: vec![0x41; 16],
+        operation: "a.b".into(),
+        deadline_unix_ms: 1,
+        ..DispatchRequest::default()
+    };
+    let p = |n: &str, v: &str| Param {
+        name: n.into(),
+        value: v.into(),
+    };
+    for (field, r) in [
+        (
+            "path_params",
+            DispatchRequest {
+                path_params: vec![p("a", "SECRETVALUE/x")],
+                ..base.clone()
+            },
+        ),
+        (
+            "query",
+            DispatchRequest {
+                query: vec![p("", "SECRETVALUE")],
+                ..base.clone()
+            },
+        ),
+    ] {
+        let raw = prost::Message::encode_to_vec(&r);
+        let out = route(0, METHOD_ROUTE, &raw, &NoForward).expect("a problem answer");
+        let a = dispatch::decode_response(&out).unwrap();
+        assert_eq!(a.status, 422);
+        assert!(!String::from_utf8_lossy(&a.body).contains("SECRETVALUE"));
+        let v: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
+        assert_eq!(v["detail_code"], "MGT_FIELD_INVALID");
+        assert_eq!(v["field_errors"][0]["field_id"], field);
+    }
+    assert_eq!(
+        route(0, METHOD_ROUTE, b"\xff", &NoForward),
+        Err("ERR_MALFORMED_MESSAGE")
+    );
+    let ok = DispatchRequest {
+        path_params: vec![p("a", "v")],
+        query: vec![p("q", "")],
+        ..base
+    };
+    assert_eq!(
+        route(
+            0,
+            METHOD_ROUTE,
+            &prost::Message::encode_to_vec(&ok),
+            &NoForward
+        ),
+        Err(NO_ROUTES_STATUS)
+    );
+}
+
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// A fresh directory under the system temp dir (short, so the socket path fits `sun_path`).

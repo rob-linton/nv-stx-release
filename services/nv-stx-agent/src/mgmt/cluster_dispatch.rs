@@ -30,7 +30,7 @@ use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::dispatch::{
-    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, PathParam,
+    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, Param,
     ScopeKind, ScopeRef,
 };
 use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
@@ -427,7 +427,7 @@ pub(crate) fn outer_request(
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            path_params.push(PathParam {
+            path_params.push(Param {
                 name: PLUGIN_BINDING_ID.to_owned(),
                 value: bd.to_text(),
             });
@@ -482,6 +482,8 @@ pub(crate) fn outer_request(
         operation: row.operation.0.to_owned(),
         target_chain,
         path_params,
+        // no cluster route served here takes a query yet (SEAM-17 INV-MGT-34)
+        query: Vec::new(),
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
         if_match,

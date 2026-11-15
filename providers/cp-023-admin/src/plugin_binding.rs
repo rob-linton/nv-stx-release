@@ -26,7 +26,7 @@
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
-    self, DispatchRequest, DispatchResponse, PathParam, ScopeKind, ScopeRef,
+    self, DispatchRequest, DispatchResponse, Param, ScopeKind, ScopeRef,
 };
 use nv_stx_types::id::BindingId;
 
@@ -183,7 +183,7 @@ pub const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
 
 /// The binding a change request's field 6 names: exactly one entry, [`PLUGIN_BINDING_ID`], whose text parses to a
 /// `BindingId` and is that ID's canonical text; `None` otherwise (never trusted as the agent checked it).
-fn binding_of(path_params: &[PathParam]) -> Option<BindingId> {
+fn binding_of(path_params: &[Param]) -> Option<BindingId> {
     let [p] = path_params else { return None };
     if p.name != PLUGIN_BINDING_ID {
         return None;
@@ -245,7 +245,7 @@ pub fn change(
         request_id: request.request_id.clone(),
         operation: verb.inner_operation().to_owned(),
         target_chain: request.target_chain.clone(),
-        path_params: vec![PathParam {
+        path_params: vec![Param {
             name: PLUGIN_BINDING_ID.to_owned(),
             value: binding.to_text(),
         }],
@@ -477,8 +477,8 @@ mod tests {
         BindingId::from_bytes([0xbd; 16]).unwrap().to_text()
     }
 
-    fn param(name: &str, value: &str) -> PathParam {
-        PathParam {
+    fn param(name: &str, value: &str) -> Param {
+        Param {
             name: name.into(),
             value: value.into(),
         }

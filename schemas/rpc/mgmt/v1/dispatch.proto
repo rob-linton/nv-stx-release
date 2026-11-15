@@ -18,6 +18,9 @@
 //   16 raw bytes, not all zero. A chain naming a bucket is exactly [tenant, namespace, bucket].
 // - `path_params` (6): at most 8 entries, each name once; `name` 1-64 bytes of [a-z0-9_] starting with a letter,
 //   `value` 1-128 bytes of printable ASCII (0x21-0x7E) other than '/'.
+// - `query` (7): at most 16 entries; `name` 1-64 bytes, `value` at most 1024 bytes.
+// - A `path_params` or `query` violation is answered MGT_FIELD_INVALID naming the field (`path_params` or `query`),
+//   never a value (nv-stx3's SEAM-17 ruling, 16 November 2026).
 // - `if_match` is set only when the request carried If-Match (proto3 `optional`: absent and 0 differ).
 // - `body` is the request's JSON bytes, at most the route's request bound (default 1 MiB).
 // - `deadline_unix_ms` is not 0.
@@ -58,8 +61,11 @@ message DispatchRequest {
   // the template name and the canonical text, at most 8, each name once; name 1-64 bytes [a-z0-9_] starting with a
   // letter, value 1-128 bytes of printable ASCII without '/'. Filled by the agent from the matched path only; the
   // handler re-parses each value to its typed ID. Never an input of an authorization evaluate.
-  repeated PathParam path_params = 6;
-  // 7 = query: defined by the slice that first fills it; number fixed, never reused.
+  repeated Param path_params = 6;
+  // (nv-stx3's SEAM-17 ruling, 16 November 2026) the route's query parameters the agent validated against the row's
+  // query schema, in request order: at most 16 entries, a `name` of 1..=64 bytes and a `value` of at most 1024 bytes.
+  // The handler re-validates each value it reads. Never an input of an authorization evaluate.
+  repeated Param query = 7;
   optional uint64 if_match = 8;
   IdempotencyBinding idempotency = 9;
   bytes body = 10;
@@ -88,8 +94,8 @@ enum ScopeKind {
   SCOPE_KIND_BUCKET = 3;
 }
 
-// One path parameter that is not a scope (DispatchRequest.path_params).
-message PathParam {
+// One path or query parameter (S5.8 slice 1).
+message Param {
   string name = 1;
   string value = 2;
 }

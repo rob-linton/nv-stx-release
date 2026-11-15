@@ -171,8 +171,19 @@ pub fn route(
     if method != METHOD_ROUTE {
         return handle(family, method, body);
     }
-    let Ok(request) = dispatch::decode_request(body) else {
-        return Err("ERR_MALFORMED_MESSAGE");
+    let request = match dispatch::decode_request(body) {
+        Ok(r) => r,
+        // (nv-stx3's SEAM-17 ruling of 16 November 2026) a path or query parameter out of its bounds is answered
+        // MGT_FIELD_INVALID naming the field, never a value
+        Err(dispatch::DispatchRefusal::Params) => {
+            return dispatch::inner_hop_fields(body)
+                .ok()
+                .and_then(|f| <[u8; 16]>::try_from(f.request_id).ok())
+                .and_then(|id| dispatch::params_refusal_response(body, &id))
+                .map(|a| prost::Message::encode_to_vec(&a))
+                .ok_or("ERR_MALFORMED_MESSAGE");
+        }
+        Err(_) => return Err("ERR_MALFORMED_MESSAGE"),
     };
     let answer = match request.operation.as_str() {
         // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)

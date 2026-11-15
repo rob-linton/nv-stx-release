@@ -5,15 +5,21 @@
 //!   hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-dispatch/v1/`, laid by
 //!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_80_dispatch_bodies.rs`; the
 //!   CT-MGT-80 row is owed to the daily docs PR).
-//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-6, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
+//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026; S2.7 task 3 slice 3 added request 6 path_params, nv-stx3's SEAM-17 ruling of 16 November 2026). The others
-//!   (request 7 query, 12 trace, 13 development_epoch; response 4 location, 5 operation_id, 7 warnings) are defined by
-//!   the slice that first fills each, at that number; prost skips them.
+//!   2026; S2.7 task 3 slice 3 added request 6 path_params and 7 query, one [`Param`] message, nv-stx3's SEAM-17 ruling
+//!   of 16 November 2026, byte-identical with S5.8's). The others (request 12 trace, 13 development_epoch; response 4
+//!   location, 5 operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips
+//!   them.
 //! - **Target chain and path parameters.** `target_chain` is the authorization resource chain (SEAM-14 INV-AUZ-15):
 //!   `[tenant]`, `[tenant, namespace]` or `[tenant, namespace, bucket]`, never deeper. A sub-resource of the bucket (a
 //!   plugin binding) is not a scope: its ID travels in `path_params` as the path's canonical text, which the handler
-//!   re-parses to its typed ID, and `path_params` never reaches an authorization evaluate.
+//!   re-parses to its typed ID, and neither `path_params` nor `query` ever reaches an authorization evaluate.
+//! - **Parameter bounds.** `path_params`: at most [`MAX_PATH_PARAMS`], each name once, a name matching
+//!   `[a-z][a-z0-9_]{0,63}`, a value of 1..=[`MAX_PATH_PARAM_VALUE_BYTES`] printable ASCII bytes without `/`. `query`:
+//!   at most [`MAX_PARAMS`], a name of 1..=[`MAX_PARAM_NAME_BYTES`] bytes, a value of at most [`MAX_PARAM_VALUE_BYTES`].
+//!   Any violation, in either field, is the one [`DispatchRefusal::Params`], answered by [`params_refusal_response`]
+//!   as `MGT_FIELD_INVALID` naming the field, never a value.
 //! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
 //!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
 //!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
@@ -41,11 +47,15 @@ pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
 pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 /// Longest `target_chain`.
 pub const MAX_TARGET_CHAIN: usize = 8;
-/// Most `path_params` entries.
+/// Most entries in `query` (`path_params` takes at most [`MAX_PATH_PARAMS`]).
+pub const MAX_PARAMS: usize = 16;
+/// (S5.8 slice 1) Longest parameter `name`, in bytes (at least 1).
+pub const MAX_PARAM_NAME_BYTES: usize = 64;
+/// Longest `query` value, in bytes (a `path_params` value takes at most [`MAX_PATH_PARAM_VALUE_BYTES`]).
+pub const MAX_PARAM_VALUE_BYTES: usize = 1024;
+/// Most entries in `path_params`.
 pub const MAX_PATH_PARAMS: usize = 8;
-/// Longest [`PathParam::name`], in bytes.
-pub const MAX_PATH_PARAM_NAME_BYTES: usize = 64;
-/// Longest [`PathParam::value`], in bytes.
+/// Longest `path_params` value, in bytes (at least 1).
 pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
@@ -85,9 +95,14 @@ pub struct DispatchRequest {
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
     /// (S2.7 task 3 slice 3) The path's parameters that are not scopes, as `(template name, canonical text)`; at most
-    /// [`MAX_PATH_PARAMS`], each name once. The agent fills it from the matched path only; never an evaluate input.
+    /// [`MAX_PATH_PARAMS`], each name once (module docs). The agent fills it from the matched path only; never an
+    /// evaluate input.
     #[prost(message, repeated, tag = "6")]
-    pub path_params: Vec<PathParam>,
+    pub path_params: Vec<Param>,
+    /// (S5.8 slice 1) The route's query parameters, validated by the agent against the row's query schema, in request
+    /// order; at most [`MAX_PARAMS`]. The handler re-validates each value it reads.
+    #[prost(message, repeated, tag = "7")]
+    pub query: Vec<Param>,
     /// The request's `If-Match` revision, when it carried one.
     #[prost(uint64, optional, tag = "8")]
     pub if_match: Option<u64>,
@@ -119,6 +134,7 @@ impl fmt::Debug for DispatchRequest {
             .field("principal", &self.principal)
             .field("target_chain", &self.target_chain)
             .field("path_params", &self.path_params)
+            .field("query", &format_args!("<{} parameters>", self.query.len()))
             .field("if_match", &self.if_match)
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
@@ -142,31 +158,57 @@ pub struct ScopeRef {
     pub id: Vec<u8>,
 }
 
-/// One path parameter that is not a scope (`nvstx.mgmt.dispatch.v1.PathParam`; SEAM-17 §3.2.1 `path_params`).
+/// (S5.8 slice 1) One path or query parameter (`nvstx.mgmt.dispatch.v1.Param`): a `name` of 1..=[`MAX_PARAM_NAME_BYTES`]
+/// bytes and a `value` of at most [`MAX_PARAM_VALUE_BYTES`].
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
-pub struct PathParam {
-    /// The route template's parameter name: 1 to [`MAX_PATH_PARAM_NAME_BYTES`] bytes of `[a-z0-9_]`, starting with a
-    /// letter.
+pub struct Param {
+    /// The parameter's name.
     #[prost(string, tag = "1")]
     pub name: String,
-    /// The parameter's canonical text: 1 to [`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII, no `/`. A handler
-    /// re-parses it to its typed value and never trusts it as checked.
+    /// Its value, as matched (path) or as sent (query).
     #[prost(string, tag = "2")]
     pub value: String,
 }
 
-impl PathParam {
-    fn is_valid(&self) -> bool {
-        let n = self.name.as_bytes();
-        let v = self.value.as_bytes();
-        n.first().is_some_and(u8::is_ascii_lowercase)
-            && n.len() <= MAX_PATH_PARAM_NAME_BYTES
-            && n.iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
-            && !v.is_empty()
-            && v.len() <= MAX_PATH_PARAM_VALUE_BYTES
-            && v.iter().all(|b| b.is_ascii_graphic() && *b != b'/')
+/// A `path_params` entry's rule (module docs): a name matching `[a-z][a-z0-9_]{0,63}`, a value of
+/// 1..=[`MAX_PATH_PARAM_VALUE_BYTES`] printable ASCII bytes (0x21-0x7E) other than `/`.
+fn path_param_ok(p: &Param) -> bool {
+    let n = p.name.as_bytes();
+    let v = p.value.as_bytes();
+    n.first().is_some_and(u8::is_ascii_lowercase)
+        && n.len() <= MAX_PARAM_NAME_BYTES
+        && n.iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+        && !v.is_empty()
+        && v.len() <= MAX_PATH_PARAM_VALUE_BYTES
+        && v.iter().all(|b| b.is_ascii_graphic() && *b != b'/')
+}
+
+/// A `query` entry's rule (module docs; S5.8's bounds exactly): a name of 1..=[`MAX_PARAM_NAME_BYTES`] bytes and a
+/// value of at most [`MAX_PARAM_VALUE_BYTES`]; no charset and no uniqueness rule (the handler re-validates).
+fn query_param_ok(p: &Param) -> bool {
+    (1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len()) && p.value.len() <= MAX_PARAM_VALUE_BYTES
+}
+
+/// The parameter field of `r` that breaks its bounds (module docs), `path_params` checked first: `"path_params"` or
+/// `"query"`, the name a [`DispatchRefusal::Params`] answer gives; `None` when both hold.
+#[must_use]
+pub fn params_refusal_field(r: &DispatchRequest) -> Option<&'static str> {
+    // (S2.7 task 3 slice 3) each path name once: a repeat would let two readers pick different values
+    let path_ok = r.path_params.len() <= MAX_PATH_PARAMS
+        && r.path_params.iter().all(path_param_ok)
+        && !r
+            .path_params
+            .iter()
+            .enumerate()
+            .any(|(i, p)| r.path_params.iter().take(i).any(|q| q.name == p.name));
+    if !path_ok {
+        return Some("path_params");
     }
+    if r.query.len() > MAX_PARAMS || !r.query.iter().all(query_param_ok) {
+        return Some("query");
+    }
+    None
 }
 
 impl DispatchRequest {
@@ -444,8 +486,6 @@ pub enum DispatchRefusal {
     Operation,
     /// A `target_chain` entry has kind 0 or unknown, or a malformed ID, or the chain is too long.
     TargetChain,
-    /// A `path_params` entry breaks its name or value rule, a name occurs twice, or there are too many.
-    PathParams,
     /// `body` exceeds [`MAX_REQUEST_BODY_BYTES`].
     BodyTooLarge,
     /// `deadline_unix_ms` is 0.
@@ -460,6 +500,9 @@ pub enum DispatchRefusal {
     Idempotency,
     /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
     AuditRef,
+    /// `path_params` or `query` breaks its bounds (module docs): too many entries, an entry's name or value rule, or a
+    /// `path_params` name twice. [`params_refusal_field`] names which.
+    Params,
 }
 
 impl fmt::Display for DispatchRefusal {
@@ -470,7 +513,6 @@ impl fmt::Display for DispatchRefusal {
             Self::RequestId => f.write_str("dispatch request_id is malformed"),
             Self::Operation => f.write_str("dispatch operation is malformed"),
             Self::TargetChain => f.write_str("dispatch target_chain is malformed"),
-            Self::PathParams => f.write_str("dispatch path_params is malformed"),
             Self::BodyTooLarge => write!(f, "dispatch body exceeds {MAX_REQUEST_BODY_BYTES} bytes"),
             Self::Deadline => f.write_str("dispatch deadline is 0"),
             Self::Status => f.write_str("dispatch status is outside 100..=599"),
@@ -478,6 +520,7 @@ impl fmt::Display for DispatchRefusal {
             Self::Principal => f.write_str("dispatch principal is malformed"),
             Self::Idempotency => f.write_str("dispatch idempotency binding is malformed"),
             Self::AuditRef => write!(f, "dispatch audit_ref exceeds {MAX_AUDIT_REF_BYTES} bytes"),
+            Self::Params => f.write_str("dispatch path_params or query is malformed"),
         }
     }
 }
@@ -549,16 +592,10 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     {
         return Err(DispatchRefusal::TargetChain);
     }
-    // (S2.7 task 3 slice 3) path parameters: bounded, well formed, each name once (a repeat would let two readers pick
-    // different values)
-    if r.path_params.len() > MAX_PATH_PARAMS
-        || !r.path_params.iter().all(PathParam::is_valid)
-        || r.path_params
-            .iter()
-            .enumerate()
-            .any(|(i, p)| r.path_params.iter().take(i).any(|q| q.name == p.name))
-    {
-        return Err(DispatchRefusal::PathParams);
+    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling of 16 November 2026) path and query parameters within their bounds,
+    // one refusal for either field
+    if params_refusal_field(r).is_some() {
+        return Err(DispatchRefusal::Params);
     }
     if r.idempotency
         .as_ref()
@@ -723,6 +760,57 @@ pub fn problem_response_reconciled(
     request_id: &[u8; REQUEST_ID_LEN],
     reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
 ) -> Option<DispatchResponse> {
+    problem_document(code, request_id, reconcile, Vec::new())
+}
+
+/// The answer to a request refused [`DispatchRefusal::Params`] (nv-stx3's SEAM-17 ruling of 16 November 2026):
+/// `MGT_FIELD_INVALID` (422) whose one `field_errors` entry names the field, `path_params` or `query`
+/// ([`params_refusal_field`]), and its rule, never a value. `encoded` is the request as received and `request_id` the
+/// ID its answer goes to; `None` when it is oversize, does not decode, carries another `request_id`, or is not refused
+/// [`DispatchRefusal::Params`] (its caller answers as before).
+#[must_use]
+pub fn params_refusal_response(
+    encoded: &[u8],
+    request_id: &[u8; REQUEST_ID_LEN],
+) -> Option<DispatchResponse> {
+    use nv_stx_errors::map::problem::FieldError;
+    if encoded.len() > MAX_REQUEST_ENCODED_BYTES {
+        return None;
+    }
+    let r = DispatchRequest::decode(encoded).ok()?;
+    if r.request_id.as_slice() != request_id || check_request(&r) != Err(DispatchRefusal::Params) {
+        return None;
+    }
+    let field = params_refusal_field(&r)?;
+    let constraint = if field == "path_params" {
+        "at most 8 entries, each name once; name [a-z][a-z0-9_]{0,63}; value 1-128 bytes of printable ASCII without '/'"
+    } else {
+        "at most 16 entries; name 1-64 bytes; value at most 1024 bytes"
+    };
+    let code = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    let entry = nv_stx_errors::registry::lookup(code)?;
+    problem_document(
+        code,
+        request_id,
+        None,
+        vec![FieldError {
+            code: entry.name().to_owned(),
+            field_id: field.to_owned(),
+            pointer: format!("/{field}"),
+            schema_digest: String::new(),
+            constraint: constraint.to_owned(),
+            correction: String::new(),
+        }],
+    )
+}
+
+/// [`problem_response_reconciled`] with `field_errors`.
+fn problem_document(
+    code: nv_stx_errors::ErrorCode,
+    request_id: &[u8; REQUEST_ID_LEN],
+    reconcile: Option<nv_stx_errors::map::problem::ProblemReconcile>,
+    field_errors: Vec<nv_stx_errors::map::problem::FieldError>,
+) -> Option<DispatchResponse> {
     use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
     let entry = nv_stx_errors::registry::lookup(code)?;
     let rid = nv_stx_types::id::RequestId::from_bytes(*request_id).ok()?;
@@ -744,7 +832,7 @@ pub fn problem_response_reconciled(
         effect: entry.effect(),
         reconcile,
         operation_id: None,
-        field_errors: Vec::new(),
+        field_errors,
         params: None,
         guard: None,
         origin: None,

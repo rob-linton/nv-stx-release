@@ -509,27 +509,45 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
     ));
 }
 
-/// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): field 6 is never an evaluate input. DENY: an
-/// evaluate dispatch carrying a path parameter is `ERR_MALFORMED_MESSAGE` before any read, even with a body that would
-/// be allowed. PRESERVE: the same body with no field 6 is the ALLOW, at the body's `[tenant, namespace]`.
+/// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): fields 6 and 7 are never evaluate inputs.
+/// DENY: an evaluate dispatch carrying a path parameter, a query parameter or both is `ERR_MALFORMED_MESSAGE` before
+/// any read, even with a body that would be allowed. PRESERVE: the same body with neither field is the ALLOW, at the
+/// body's `[tenant, namespace]`.
 #[test]
 fn s27c_path_params_never_reach_the_evaluate() {
+    use nv_stx_mgmt_api::dispatch::Param;
     let (l, d) = (launch(), deps());
     d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
     let mut s = opened(&l, &d);
-    let rid = fresh();
-    let mut req = request(
-        OP_EVALUATE,
-        rid,
-        encode_request(&rq(rid, TENANT, NS_A, GEN)),
-    );
-    req.path_params = vec![nv_stx_mgmt_api::dispatch::PathParam {
-        name: "plugin_binding_id".into(),
-        value: "bd_0123456789abcdefghjkmnpqrs".into(),
-    }];
-    let resp = send_req(&mut s, &host(), rid, &req);
-    assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
-    assert_eq!(d.counts(), (0, 0, 0));
+    let path = || {
+        vec![Param {
+            name: "plugin_binding_id".into(),
+            value: "bd_0123456789abcdefghjkmnpqrs".into(),
+        }]
+    };
+    let query = || {
+        vec![Param {
+            name: "frontend".into(),
+            value: "fe1".into(),
+        }]
+    };
+    for (path_params, query) in [
+        (path(), Vec::new()),
+        (Vec::new(), query()),
+        (path(), query()),
+    ] {
+        let rid = fresh();
+        let mut req = request(
+            OP_EVALUATE,
+            rid,
+            encode_request(&rq(rid, TENANT, NS_A, GEN)),
+        );
+        req.path_params = path_params;
+        req.query = query;
+        let resp = send_req(&mut s, &host(), rid, &req);
+        assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE", "{req:?}");
+        assert_eq!(d.counts(), (0, 0, 0));
+    }
     let r = rq(fresh(), TENANT, NS_A, GEN);
     assert!(matches!(
         answered(&evaluate_as(&mut s, &host(), &r), &r),

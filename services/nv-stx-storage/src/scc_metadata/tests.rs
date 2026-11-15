@@ -439,6 +439,48 @@ fn deny_a_malformed_body() {
     assert_eq!(h.count(), 0);
 }
 
+/// nv-stx3's SEAM-17 ruling of 16 November 2026. DENY: a dispatch whose `path_params` or `query` breaks its bounds is
+/// 422 `MGT_FIELD_INVALID` naming that field and never the value, before any handler; one that also names another
+/// request ID than its parts' stays `ERR_MALFORMED_MESSAGE`. PRESERVE: the same request within bounds reaches the
+/// handler.
+#[test]
+fn deny_parameters_out_of_bounds_as_field_invalid_naming_the_field() {
+    let (l, h) = (launch(), Recorder::default());
+    let mut s = opened(&l, &h);
+    let secret = "SECRETVALUE";
+    for (field, path_params, query) in [
+        (
+            "path_params",
+            vec![path_param("a", &format!("{secret}/x"))],
+            vec![],
+        ),
+        ("query", vec![], vec![path_param("q", &secret.repeat(94))]),
+    ] {
+        let id = fresh();
+        let mut req = request(OP_PROFILE_UPDATE, id);
+        req.path_params = path_params;
+        req.query = query;
+        let r = send(&mut s, id, HandlerRole::Metadata, &cp023(), &req);
+        assert_eq!(r.status, 422);
+        assert_eq!(detail_code(&r), "MGT_FIELD_INVALID");
+        let body = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(!body.contains(secret), "{body}");
+        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(p["field_errors"][0]["field_id"], field);
+    }
+    let mut other = request(OP_PROFILE_UPDATE, [0x42; 16]);
+    other.query = vec![path_param("", "v")];
+    let r = send(&mut s, fresh(), HandlerRole::Metadata, &cp023(), &other);
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(h.count(), 0);
+    let id = fresh();
+    let mut ok = request(OP_PROFILE_UPDATE, id);
+    ok.query = vec![path_param("q", "v")];
+    let r = send(&mut s, id, HandlerRole::Metadata, &cp023(), &ok);
+    assert_eq!(r.status, 200);
+    assert_eq!(h.count(), 1);
+}
+
 #[test]
 fn a_refused_part_fails_only_its_dispatch() {
     let (l, h) = (launch(), Recorder::default());
@@ -1519,8 +1561,8 @@ fn bd_text() -> String {
         .to_text()
 }
 
-fn path_param(name: &str, value: &str) -> nv_stx_mgmt_api::dispatch::PathParam {
-    nv_stx_mgmt_api::dispatch::PathParam {
+fn path_param(name: &str, value: &str) -> nv_stx_mgmt_api::dispatch::Param {
+    nv_stx_mgmt_api::dispatch::Param {
         name: name.into(),
         value: value.into(),
     }

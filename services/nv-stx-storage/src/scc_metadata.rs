@@ -303,6 +303,13 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(refusal = %e, origin_code = code, provider, "SCC dispatch body refused");
+                // (nv-stx3's SEAM-17 ruling of 16 November 2026) a path or query parameter out of its bounds is
+                // MGT_FIELD_INVALID naming the field, never a value
+                if e == DispatchRefusal::Params
+                    && let Some(r) = dispatch::params_refusal_response(&a.encoded, &a.request_id)
+                {
+                    return Next::Answer(split_dispatch_result(&a.request_id, &r.encode_to_vec()));
+                }
                 let c = match e {
                     DispatchRefusal::Oversize { .. } | DispatchRefusal::BodyTooLarge => {
                         err::ERR_LIMIT_EXCEEDED
