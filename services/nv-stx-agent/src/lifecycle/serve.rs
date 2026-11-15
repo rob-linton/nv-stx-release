@@ -923,7 +923,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock).
-    // SEAM-19 §3.11 step 8 (ruling R14): each launch leaves the agent's copy of its token in the state directory
+    // Ruling R14 (SEAM-19 §3.11 step 8): each launch leaves the agent's copy of its token in the state directory
     // (<state>/launch, which survives the agent's restart; /run/nv-stx/agent does not), so the next start adopts a
     // running role that proves it, instead of restarting it
     let launch_copies = std::sync::Arc::new(mgmt::launch_copy::LaunchCopies::production(&root));
