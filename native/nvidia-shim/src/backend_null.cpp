@@ -1,13 +1,15 @@
 // Null backend (SEAM-10 §3.19; plan N1, part B3a E5). Software stand-in for the vendor stack: one device, a memcpy
 // DMA engine, a reference Reed-Solomon EC engine and an LZ4-block/raw-DEFLATE decompression engine. Every result is
 // SIMULATED and never integration evidence. AES_GCM stays NOT_IMPLEMENTED: its software library would be AWS-LC for
-// the shim, new vendored source gated on SEAM-01 0.4 (B3 plan §0); NIXL and CUOBJ_SERVER wait for tasks 3-4; RDMA and
-// SHA are reserved.
+// the shim, new vendored source gated on SEAM-01 0.4 (B3 plan §0); NIXL waits for task 4; RDMA and SHA are reserved.
+// S0.9 task 3: CUOBJ_SERVER is emulated: the shim's validation and the one-task-per-token rule run unchanged, and an
+// accepted task completes QUIESCED with bytes_out == length without moving any byte (no client exists). SIMULATED.
 #include <atomic>
 #include <cstring>
 
 #include "api_internal.hpp"
 #include "codec.hpp"
+#include "cuobj.hpp"
 #include "objects.hpp"
 
 namespace nvstx {
@@ -82,12 +84,17 @@ class NullBackend final : public Backend {
         c.limit_source = 0;
         c.plaintext_exposure = NVSTX_EXPOSURE_ORDINARY_DEVICE_MEMORY;
         std::memcpy(c.vendor_lib_version, "null-backend", sizeof("null-backend"));
+      } else if (k == NVSTX_ENGINE_CUOBJ_SERVER) {
+        // S0.9 task 3: the real engine's pinned limits (1 GiB, 10 SGEs, 4096-byte tokens), so the off-card tests
+        // exercise exactly the refusals the card will; the engine itself is emulated (no data movement).
+        cuobj::fill_caps(c, NVSTX_SUPPORT_SIMULATED, 256, "null-backend");
       }
     }
   }
 
   bool engine_implemented(uint32_t kind) const noexcept override {
-    return kind == NVSTX_ENGINE_DOCA_DMA || kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS;
+    return kind == NVSTX_ENGINE_DOCA_DMA || kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS ||
+           kind == NVSTX_ENGINE_CUOBJ_SERVER;
   }
 
   // Task 2b-i (plan A2): the software device finishes a task at the next `progress`, in submit order. The FIFO is the
@@ -118,6 +125,11 @@ class NullBackend final : public Backend {
   // The work itself, unchanged from the synchronous backend (parts B1, B3a).
   static nvstx_status_t run(const Task &t, uint64_t *bytes_out) noexcept {
     *bytes_out = 0;
+    if (t.op_kind == NVSTX_OP_CUOBJ_PULL || t.op_kind == NVSTX_OP_CUOBJ_PUSH) {
+      // SIMULATED: no client and no RDMA. The task is reported done with its full length; no local byte changes.
+      *bytes_out = t.expected_bytes;
+      return NVSTX_OK;
+    }
     if (t.op_kind == NVSTX_OP_DMA_COPY) {
       // memmove semantics for IN_PLACE overlap (lengths equal, validated).
       const RangeRef &s = t.src[0], &d = t.dst[0];

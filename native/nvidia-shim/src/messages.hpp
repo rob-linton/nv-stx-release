@@ -46,4 +46,8 @@ constexpr uint32_t kDiscoveryFailed = 35;       // task 2a: vendor device enumer
 constexpr uint32_t kDeviceSkipped = 36;         // task 2a: a vendor device was skipped (name unreadable or too long)
 constexpr uint32_t kRegionReleaseFailed = 37;   // task 2b-ii: the device mapping could not be torn down (quarantine)
 constexpr uint32_t kBackendOpenFailed = 38;     // task 2b-ii: the backend could not set up the engine
+// S0.9 task 3, cuObject server (append-only):
+constexpr uint32_t kCuobjToken = 39;      // the token is not a P-5 cuObject descriptor, or the window is outside it
+constexpr uint32_t kCuobjEndpoint = 40;   // CUOBJ_SERVER engine_open without a valid ABI 1.1 endpoint
+constexpr uint32_t kCuobjTokenBusy = 41;  // INV-FFI-32: a task on the same token is still outstanding on the engine
 }  // namespace nvstx::msg

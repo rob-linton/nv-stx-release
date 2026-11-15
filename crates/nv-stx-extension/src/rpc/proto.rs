@@ -853,6 +853,37 @@ pub struct CheckpointArgs {
     pub extensions: BTreeMap<String, Extension>,
 }
 
+/// `0x0011 egress_request`'s args (S4.23 slice 2 piece A; SEAM-16 §3.12.4, §3.24): at most 40 KiB encoded.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EgressRequestArgs {
+    /// The egress profile, the call's allowlist target: `https-webhook-v1`.
+    #[prost(string, tag = "1")]
+    pub profile: String,
+    /// The name of a destination the operator configured for the binding's namespace; never a URL.
+    #[prost(string, tag = "2")]
+    pub destination: String,
+    /// The `webhook-id`: `[A-Za-z0-9_-]{1,128}`, the same on every attempt of one delivery.
+    #[prost(string, tag = "3")]
+    pub delivery_id: String,
+    /// The body, at most 32 KiB, sent and signed exactly as given.
+    #[prost(bytes = "vec", tag = "4")]
+    pub body: Vec<u8>,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
+/// `0x0011 egress_request`'s OK value.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct EgressRequestValue {
+    /// The destination's HTTP status: 2xx is delivered; a 3xx is never followed.
+    #[prost(uint32, tag = "1")]
+    pub status: u32,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Whether an `extensions` map holds a critical entry. No extension is defined in 0.3, so every critical entry is
 /// unknown and the frame is a protocol violation (INV-EXT-75, INV-EXT-05).
 pub fn has_unknown_critical(ext: &BTreeMap<String, Extension>) -> bool {
