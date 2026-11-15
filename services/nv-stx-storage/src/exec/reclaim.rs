@@ -228,6 +228,9 @@ pub(crate) struct ReclaimRun {
     pub(crate) repaired_members: usize,
     /// S4.12b R1e: parity members the scrub found unreadable (each offered for repair, repaired by a later pass).
     pub(crate) scrub_bad: usize,
+    /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
+    /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
+    pub(crate) under_protected: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -512,13 +515,26 @@ impl Reclaimer {
         if let Some(queue) = self.repair.get() {
             for i in queue.take_all() {
                 let allocation = i.replaces.allocation_id;
-                let Some(rc) = scopes_of(&i.ctx, i.capability)
-                    .into_iter()
-                    .map(|(_, rc)| rc)
-                    .find(|rc| {
-                        *rc.allocation.as_bytes() == allocation && rc.ops.contains(COMPACTION_OPS)
-                    })
-                else {
+                let pairs = scopes_of(&i.ctx, i.capability);
+                // S4.12b R1d (plan S4.12b R1): the lost member's allocation is on no open pool (a lost pool) and R1
+                // has no spare: a member is only ever repaired on its own pool, never moved onto a pool another member
+                // of the stripe uses, so the stripe stays under-protected; reported, nothing written
+                if pairs
+                    .iter()
+                    .all(|(_, rc)| *rc.allocation.as_bytes() != allocation)
+                {
+                    run.under_protected += 1;
+                    tracing::warn!(
+                        metric = "nvstx_storage_underprotected_stripes",
+                        stripe = ?i.stripe,
+                        member = i.member_index,
+                        "exec: a lost erasure-coded member's pool is not open and there is no spare; the stripe stays under-protected (reported only)"
+                    );
+                    continue;
+                }
+                let Some(rc) = pairs.into_iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == allocation && rc.ops.contains(COMPACTION_OPS)
+                }) else {
                     tracing::warn!(
                         stripe = ?i.stripe,
                         member = i.member_index,
@@ -755,6 +771,7 @@ impl Reclaimer {
                 relocated_records = run.relocated_records,
                 compact_candidates = run.compact_candidates,
                 compact_deferred = run.compact_deferred,
+                under_protected = run.under_protected,
                 "exec: reclaim pass"
             );
         }

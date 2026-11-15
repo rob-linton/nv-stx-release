@@ -4796,3 +4796,66 @@ async fn s412b_m3_an_unnoted_namespace_with_pools_is_scrubbed_and_repaired() {
     let get = engine(&bed, copy);
     reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
 }
+
+/// S4.12b R1d (plan S4.12b R1). Data member 1 is lost and its pool is not open on the repairing pass (a lost pool), and
+/// R1 has no spare. A degraded GET still reads the object back exact and queues member 1; the reclaimer's pass reports
+/// the stripe under-protected and writes nothing: member 1's row still names its old placement, and no member of the
+/// stripe moves onto another member's pool (never two members on one pool).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d_a_member_on_a_lost_pool_with_no_spare_is_reported_under_protected_only() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1d-lost-pool");
+    let body = body();
+    let (md, req) = put(&bed, b"r1d-lost-pool", &body, true).await;
+    let members = |md: &Mem| {
+        let mut rows: Vec<RecordDirectoryEntry> = md
+            .rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .filter(|e| e.stripe.is_some())
+            .collect();
+        rows.sort_by_key(|e| e.stripe.as_ref().map(|s| s.member_index));
+        rows
+    };
+    let before = members(&md);
+    assert_eq!(before.len(), 6, "a 4+2 stripe");
+    corrupt(&bed.roots[1]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let get = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        engine(&bed, m)
+    };
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+
+    // pool 1 is lost: the pass opens every pool but member 1's
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .filter_map(|(_, p)| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.under_protected, 1, "reported under-protected: {run:?}");
+    assert_eq!(run.repaired_members, 0, "nothing repaired");
+    assert!(queue.is_empty(), "the intent is consumed, not held");
+    let after = members(&md);
+    assert_eq!(
+        after, before,
+        "no row moved: member 1 keeps its old placement and no member lands on another member's pool"
+    );
+}
