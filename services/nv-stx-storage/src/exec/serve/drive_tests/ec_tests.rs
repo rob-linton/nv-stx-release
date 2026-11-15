@@ -3162,6 +3162,7 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
             &sealer,
             CAP,
             &DeleteRequest {
+                bypass_governance: false,
                 ctx: &c,
                 bucket: bucket(),
                 key: &ObjectKey::from_wire_bytes(key).unwrap(),
