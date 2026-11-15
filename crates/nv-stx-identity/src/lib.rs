@@ -26,6 +26,7 @@ pub mod keystore;
 pub mod meta_identity;
 pub mod names;
 pub mod node;
+pub mod node_ref;
 pub mod peer_binding;
 pub mod policy;
 #[cfg(test)]
