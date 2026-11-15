@@ -53,8 +53,13 @@ Check:
 - `/var/lib/nv-stx/agent/dev-identity/` no longer exists.
 - Every development-only installation reads `failed: DEP_DEV_ONLY_ARTIFACT`.
 - Development SSH sessions are closed and scoped development access is revoked through the OS access policy
-  (OD-DEP-22). Ordinary administrative recovery access is a separate control. *Owed:* the OD-DEP-22 runbook text
-  (WP-D1-12 task 8) does not exist yet. Until it does, record what was revoked and how in the run record.
+  (OD-DEP-22). Ordinary administrative recovery access is a separate control. Follow
+  `PLANS/implementation/notes/OD-DEP-22-dev-ssh-revocation-runbook.md` (WP-D1-12 task 8, #2541):
+  - Its §2 step 2 comes first. Prove an administrative route outside the revocation set before you revoke anything,
+    otherwise report NO_DATA to the operator. On fsp01 the development key may be the only key `ssh bf3` uses.
+  - §3 removes the development fingerprints and ends their sessions.
+  - §4 V3 is the deny (the revoked key is refused), and V6 is the allow (the administrative route still works).
+  - Write its §5 run-record fields beside this runbook's record.
 
 If it stops part-way, the agent finds the card in `Disabling` at its next start and resumes the sequence as actor
 `agent` (CT-DEP-18, `ct_dep_18_an_interrupted_disable_resumes_at_start`). A failed resume stays in `Disabling`.
