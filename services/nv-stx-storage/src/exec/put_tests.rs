@@ -6813,11 +6813,65 @@ mod bed_rerun {
                 ec.as_ref().is_some_and(|w| w.coded.is_some())
             }
 
+            /// S4.12b A1 through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on six real CP-014 pools
+            /// with the PUT arm's own wiring, at a scaled record size: a 1000-byte body with `record_size = 200` is
+            /// more than one stripe (`ceil(1000 / 4) = 250 > 200`; before A1 it was `MultiStripe` and 3 copies) and is
+            /// now coded as 2 stripes of the even cut (8 records of 125 bytes): 2 StripeDescriptor rows, 8 data and 4
+            /// parity records, one placement each, two records per pool by CP-014's scan, one copy of its bytes on
+            /// disk, read back whole and with its first data record's pool lost.
+            #[test]
+            fn s412b_a1_route_two_stripes_at_a_scaled_record_size() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A2);
+                let bed = six_pools("s412b-a1-route");
+                let (r, md) = ec_plain_route_put(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 200,
+                        ..RECORD_PATH
+                    },
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring(&bed, &a.ctx, a.placement, true);
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.coded && m.descriptors == 2, "two stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (8, 4), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![2; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
+            }
+
             /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
             /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
-            /// size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the same `MultiStripe`
-            /// test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
-            /// `ec_plain_case_a_full_size_session_multistripe`). ALLOW and GET-LOSS (Rob q125): acknowledged as 5
+            /// size. S4.12b A1: `MultiStripe` now means more stripes than one manifest page holds (the stream lane, A2's
+            /// slice), so the 1000-byte body is cut with `record_size = 50`: 5 stripes of 4, 20 records, over the page's
+            /// 16 (at the 4 MiB default: a body over 64 MiB). ALLOW and GET-LOSS (Rob q125): acknowledged as 20
             /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
             /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
             #[test]
@@ -6832,31 +6886,31 @@ mod bed_rerun {
                     .build()
                     .unwrap();
                 let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits).map(|_| ()),
+                    Err(nv_stx_object_io::pipeline::ec::EcPlain::MultiStripe),
+                    "harness: more stripes than one page"
+                );
                 let bed = six_pools("ecp-a-route");
                 let mut plan_built = false;
-                let (r, md) = ec_plain_route_put(
-                    &rt,
-                    &body,
-                    EngineLimits {
-                        record_size: 200,
-                        ..RECORD_PATH
-                    },
-                    |a| {
-                        let (store, scope, ec, stripe) =
-                            route_wiring(&bed, &a.ctx, a.placement, true);
-                        plan_built = wiring_coded(&ec);
-                        Wiring {
-                            store,
-                            scope,
-                            stripe: Some(stripe),
-                            ec,
-                        }
-                    },
-                );
+                let (r, md) = ec_plain_route_put(&rt, &body, limits, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    plan_built = wiring_coded(&ec);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
                 assert!(plan_built, "harness: the arm built the stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 5, "(a) MultiStripe through the route");
+                assert_three_copies(&m, 20, "(a) MultiStripe through the route");
             }
 
             /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
