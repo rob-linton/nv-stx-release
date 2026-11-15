@@ -4503,10 +4503,19 @@ impl<S: ExecSource> SessionExec<S> {
             });
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
+        // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
+        // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
+        #[cfg(feature = "bed-config-source")]
+        let own = self.host.bench.as_ref().and_then(|_| {
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
+        });
+        #[cfg(not(feature = "bed-config-source"))]
+        let own: Option<nv_stx_types::id::NodeId> = None;
         match self.host.rt.block_on(delete_bucket_fenced(
             self.host.meta.authority(),
             &req,
             others.as_deref().unwrap_or(&[]),
+            own,
         )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
