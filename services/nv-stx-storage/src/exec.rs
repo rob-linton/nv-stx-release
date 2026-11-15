@@ -120,6 +120,9 @@ mod writer_lease_tests;
 pub(crate) mod membership;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod membership_tests;
+// S6.23 P1: a deterministic simulation driving the window, the writer lease and the join, checked from its own log
+#[cfg(all(test, feature = "bed-config-source"))]
+mod membership_sim;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
