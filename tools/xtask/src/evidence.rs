@@ -1066,18 +1066,17 @@ pub struct UnscoredRun {
     pub path: String,
 }
 
-/// The published run records (`.json`, schema `RUN_RECORD`) under `path`, as `(repository path, record)`, with the
-/// count of run records read and the paths of those that do not parse (reported by the callers, never skipped). A
-/// `.json.raw` is never read: an unpublished record is not evidence. `cmd` names the caller in errors.
-pub fn run_records(
-    root: &Path,
-    path: &str,
-    cmd: &str,
-) -> Result<(
+/// What [`run_records`] returns: the parsed records with their repository paths, the run records read, the unparsed.
+pub type RunRecords = (
     Vec<(String, nv_stx_testkit::evidence::RunRecord)>,
     usize,
     Vec<String>,
-)> {
+);
+
+/// The published run records (`.json`, schema `RUN_RECORD`) under `path`, as `(repository path, record)`, with the
+/// count of run records read and the paths of those that do not parse (reported by the callers, never skipped). A
+/// `.json.raw` is never read: an unpublished record is not evidence. `cmd` names the caller in errors.
+pub fn run_records(root: &Path, path: &str, cmd: &str) -> Result<RunRecords> {
     if let Some(why) = path_refusal(root, path) {
         anyhow::bail!("{cmd}: {path}: {why}; not read");
     }
@@ -1130,7 +1129,7 @@ pub struct MatrixRow {
 
 /// The profile column of a run: its level, and for a run with a target, the card model and mode (`?` when absent).
 pub fn profile_of(r: &nv_stx_testkit::evidence::RunRecord) -> String {
-    let level = serde_json::to_value(&r.level)
+    let level = serde_json::to_value(r.level)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_else(|| "?".to_owned());
@@ -1151,7 +1150,7 @@ pub fn matrix_rows(root: &Path, path: &str) -> Result<(Vec<MatrixRow>, usize, Ve
     let (parsed, records, unparsed) = run_records(root, path, "evidence matrix")?;
     let mut rows = Vec::new();
     for (_, r) in parsed {
-        let outcome = serde_json::to_value(&r.outcome)
+        let outcome = serde_json::to_value(r.outcome)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "?".to_owned());
