@@ -85,6 +85,9 @@ struct Stand {
     /// The issued sessions (the `0x28` rows, keyed by their `0x29` hash).
     sessions: Mutex<Vec<ClusterSessionView>>,
     lookups: AtomicUsize,
+    /// The login of every lookup, recorded before the hold: the queue test's oracle (a count read while the queued
+    /// logins still race to their held lookup is not one; 21 of 50 runs read it early on 15 Nov 2026)
+    looked_up: Mutex<Vec<String>>,
     issues: AtomicUsize,
     probes: AtomicUsize,
     /// (S1.18 wiring) The answer to `internal.auz.realm_confirm`: `None` is storage's refusal (no realm row yet, 503
@@ -105,6 +108,7 @@ impl Stand {
             released: Condvar::new(),
             sessions: Mutex::new(Vec::new()),
             lookups: AtomicUsize::new(0),
+            looked_up: Mutex::new(Vec::new()),
             issues: AtomicUsize::new(0),
             probes: AtomicUsize::new(0),
             realm_answer: Mutex::new(Some(issue_wire::encode_realm_confirmed(
@@ -155,6 +159,8 @@ impl Stand {
     }
 
     fn lookup(&self, req: &DispatchRequest) -> DispatchResponse {
+        let (_realm, login) = issue_wire::decode_lookup_request(&req.body).unwrap();
+        self.looked_up.lock().unwrap().push(login.clone());
         self.lookups.fetch_add(1, Ordering::SeqCst);
         {
             let mut held = self.hold.lock().unwrap();
@@ -165,7 +171,6 @@ impl Stand {
         if !self.trusted.load(Ordering::SeqCst) {
             return Self::untrusted(req);
         }
-        let (_realm, login) = issue_wire::decode_lookup_request(&req.body).unwrap();
         let mut a = self.account.lock().unwrap();
         // a faulty storage that ignores the realm: the agent's own realm check is what refuses (deny 12)
         let body = if a.login == login {
@@ -828,7 +833,6 @@ fn s118_a_full_login_queue_is_preauth_budget_before_any_lookup() {
         );
         std::thread::yield_now();
     }
-    let lookups = f.stand.counts().0;
     let hashes = f.product.computed();
     let (status, _, body) = f.login(USER, PW);
     assert_eq!(
@@ -836,10 +840,12 @@ fn s118_a_full_login_queue_is_preauth_budget_before_any_lookup() {
         (429, "ADM_PREAUTH_BUDGET"),
         "{body}"
     );
-    assert_eq!(
-        f.stand.counts().0,
-        lookups,
-        "no lookup for the refused login"
+    // the oracle is the stand's record of names: the queued logins' held lookups may still land after the queue
+    // fills, so a lookup count read here is not one
+    assert!(
+        !f.stand.looked_up.lock().unwrap().iter().any(|l| l == USER),
+        "no lookup for the refused login; {}",
+        state(&f)
     );
     assert_eq!(f.product.computed(), hashes, "no hash");
     f.stand.release();
