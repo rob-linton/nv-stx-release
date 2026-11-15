@@ -793,6 +793,30 @@
         "required": ["node_id", "authority_scope", "generation", "document"],
         "type": "object"
       },
+      "NodeConfigValidation": {
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/validate's answer for a valid candidate (S1.6 task 5): nv-stx-mgmt-api `config::ConfigValidation`. valid is always true (an invalid candidate is a problem); generation is the applied document's ConfigGeneration as a canonical decimal string, \"0\" before the first apply; changes is the candidate's redacted diff against the applied document, sorted by path: each field's dotted path (services.<role>.values[.<key>...]) and its change kind, never a value (INV-MGT-13); at most 256 entries, and truncated is true when the diff had more",
+        "properties": {
+          "changes": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "change": { "enum": ["added", "removed", "changed"], "type": "string" },
+                "path": { "type": "string" }
+              },
+              "required": ["path", "change"],
+              "type": "object"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "type": "boolean" },
+          "valid": { "const": true }
+        },
+        "required": ["valid", "generation", "changes", "truncated"],
+        "type": "object"
+      },
       "NodeConfigView": {
         "additionalProperties": false,
         "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3; an unreadable journal is 503, never \"0\"); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
@@ -4182,6 +4206,44 @@
         "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/config/validate": {
+      "post": {
+        "operationId": "system.config.validate",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/NodeDesiredDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeConfigValidation" } }
+            },
+            "description": "The candidate is valid: the current generation and its redacted diff against the applied document"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Validate a candidate desired configuration document for this node, with no side effects (SEAM-17 §3.22; S1.6 task 5): nothing is journalled, audited or written, and If-Match and Idempotency-Key are not read. The candidate is the body POST /v1/system/config/apply takes, checked by apply's own document check. Guard order: an unrestricted node.admin session (401, 403), no query (422), the body at most 61440 bytes (413), the applied document (503 when its 0x8081 history is unreadable), then the document: an invalid one is exactly apply's answer for it (a §3.22 section other than services is 501 ERR_FEATURE_PLANNED naming it; an ill-formed or secret-looking field is 422 MGT_FIELD_INVALID naming its fixed path, never its value; canonical bytes over 61440 are ERR_LIMIT_EXCEEDED). A valid one answers the current desired generation (\"0\" before the first apply) and its redacted diff against the applied document: each changed field's dotted path (services.<role>.values[.<key>...]) and whether it is added, removed or changed, sorted by path, at most 256 entries (truncated true past that), never a value",
+        "x-nv-stx-action": "mgmt:system.config.validate",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 61440,
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
