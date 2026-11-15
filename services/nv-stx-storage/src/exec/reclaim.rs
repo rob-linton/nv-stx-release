@@ -30,7 +30,7 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS,
-    OutboxClassPage, OutboxEventKey, TxnOptions, outbox_classes_page,
+    OutboxClassPage, OutboxEventKey, ScopePurpose, TxnOptions, outbox_classes_page,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
@@ -41,7 +41,9 @@ use nv_stx_object_io::pipeline::reclaim::{
     REPAIR_OPS, TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass_from,
     trim_outbox,
 };
-use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_copy, repair_member};
+use nv_stx_object_io::pipeline::repair::{
+    Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
+};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -232,6 +234,9 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
     /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
     pub(crate) under_protected: usize,
+    /// S4.12b R1d-2: of those, members whose stripe now has more members lost than parity (it can no longer be
+    /// rebuilt; logged at ERROR).
+    pub(crate) unrecoverable: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -519,18 +524,50 @@ impl Reclaimer {
                 let pairs = scopes_of(&i.ctx, i.capability);
                 // S4.12b R1d (plan S4.12b R1): the lost member's allocation is on no open pool (a lost pool) and R1
                 // has no spare: a member is only ever repaired on its own pool, never moved onto a pool another member
-                // of the stripe uses, so the stripe stays under-protected; reported, nothing written
+                // of the stripe uses, so the stripe stays under-protected. R1d-2 (SEAM-03 ruling, nv-stx5, 16 November
+                // 2026): the member's own row is marked UnderProtected under the reclaimer's GcPlanning scope (c); a
+                // member a scrub found (its context's ParityScrub scope never takes a second actor's write) is
+                // reported only. A stripe with more than m members marked can no longer be rebuilt: logged at ERROR
+                // and counted apart (b), never hidden among the under-protected
                 if pairs
                     .iter()
                     .all(|(_, rc)| *rc.allocation.as_bytes() != allocation)
                 {
                     run.under_protected += 1;
-                    tracing::warn!(
-                        metric = "nvstx_storage_underprotected_stripes",
-                        stripe = ?i.stripe,
-                        member = i.member_index,
-                        "exec: a lost erasure-coded member's pool is not open and there is no spare; the stripe stays under-protected (reported only)"
-                    );
+                    let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                    let marked = if scope.purpose() == ScopePurpose::GcPlanning {
+                        mark_under_protected(md, &scope, &i, &mut mint).await
+                    } else {
+                        Ok(Marked::Gone)
+                    };
+                    match marked {
+                        Ok(Marked::Marked { lost, m } | Marked::Already { lost, m })
+                            if lost > m =>
+                        {
+                            run.unrecoverable += 1;
+                            tracing::error!(
+                                metric = "nvstx_storage_underprotected_stripes",
+                                stripe = ?i.stripe,
+                                member = i.member_index,
+                                lost,
+                                m,
+                                "exec: more members of an erasure-coded stripe are lost than it has parity; it can no longer be rebuilt"
+                            );
+                        }
+                        Ok(marked) => tracing::warn!(
+                            metric = "nvstx_storage_underprotected_stripes",
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            ?marked,
+                            "exec: a lost erasure-coded member's pool is not open and there is no spare; the stripe is under-protected"
+                        ),
+                        Err(e) => tracing::warn!(
+                            code = %e.code(),
+                            stripe = ?i.stripe,
+                            member = i.member_index,
+                            "exec: a lost erasure-coded member was not marked under-protected"
+                        ),
+                    }
                     continue;
                 }
                 let Some(rc) = pairs.into_iter().map(|(_, rc)| rc).find(|rc| {
@@ -773,6 +810,7 @@ impl Reclaimer {
                 compact_candidates = run.compact_candidates,
                 compact_deferred = run.compact_deferred,
                 under_protected = run.under_protected,
+                unrecoverable = run.unrecoverable,
                 "exec: reclaim pass"
             );
         }

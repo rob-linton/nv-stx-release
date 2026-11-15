@@ -406,6 +406,13 @@ impl Obj<'_> {
     }
 }
 
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rule 3): a row a version still holds, `Protected` or
+/// `UnderProtected` (a lost member awaiting repair): retired exactly alike, so a DELETE never leaves an UnderProtected row
+/// behind, and a stripe with one is still live.
+fn held(state: i32) -> bool {
+    state == ProtectionState::Protected as i32 || state == ProtectionState::UnderProtected as i32
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
@@ -967,7 +974,7 @@ async fn stripe_parity<T: GuardedTxn>(
     // the stripe an entry names, and whether the entry is still Protected
     let named = |row: Option<Versioned<RecordDirectoryEntry>>| {
         row.and_then(|r| {
-            let protected = r.record.protection_state == ProtectionState::Protected as i32;
+            let protected = held(r.record.protection_state);
             r.record.stripe.map(|s| (s.stripe_id, protected))
         })
     };
@@ -1093,9 +1100,7 @@ async fn drop_descriptors<M: MetadataAuthority>(
                     let row = txn
                         .get_for_update::<RecordDirectoryEntry>(&check.obj().directory(*r))
                         .await?;
-                    if row.is_some_and(|row| {
-                        row.record.protection_state == ProtectionState::Protected as i32
-                    }) {
+                    if row.is_some_and(|row| held(row.record.protection_state)) {
                         continue 'stripe;
                     }
                 }
@@ -1409,7 +1414,7 @@ async fn flip<M: MetadataAuthority>(
                 }
             };
             let Some(row) = row else { continue };
-            if row.record.protection_state != ProtectionState::Protected as i32 {
+            if !held(row.record.protection_state) {
                 continue;
             }
             let retiring = RecordDirectoryEntry {

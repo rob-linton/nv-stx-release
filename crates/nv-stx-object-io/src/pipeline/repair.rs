@@ -438,8 +438,12 @@ async fn rewrite_and_switch<M: MetadataAuthority, S: EncodedStore>(
                 .position(|p| p.locator.as_slice() == old.as_slice()),
             Slot::Copy => None,
         };
-        let Some(at) = at.filter(|_| e.protection_state == ProtectionState::Protected as i32)
-        else {
+        // S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rule 2): a repair takes a Protected or an
+        // UnderProtected row, and its switch (with a durable new copy) is the only writer of UnderProtected -> Protected
+        let Some(at) = at.filter(|_| {
+            e.protection_state == ProtectionState::Protected as i32
+                || e.protection_state == ProtectionState::UnderProtected as i32
+        }) else {
             return Ok(Err("the record's row changed since the GET"));
         };
         // the new copy must still read and verify NOW, under the lock: a sweep that took its segment aborts the switch
@@ -475,6 +479,7 @@ async fn rewrite_and_switch<M: MetadataAuthority, S: EncodedStore>(
         p.writer_epoch = copy.copy.writer_epoch;
         let next = RecordDirectoryEntry {
             placements,
+            protection_state: ProtectionState::Protected as i32,
             ..row.record.clone()
         };
         txn.put_if_revision(&key, &next, Some(row.revision))?;
@@ -516,4 +521,130 @@ async fn rewrite_and_switch<M: MetadataAuthority, S: EncodedStore>(
         "io.repair: a lost copy of a record was rewritten and its row switched to the new copy"
     );
     Ok(Repaired::Switched)
+}
+
+/// What [`mark_under_protected`] did with a lost member's row (S4.12b R1d-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// The row now says `UnderProtected`. `lost` members of its stripe are `UnderProtected` (this one included); the
+    /// stripe has `m` parity members, so `lost > m` means it can no longer be rebuilt.
+    Marked { lost: usize, m: usize },
+    /// The row already said `UnderProtected`: nothing written.
+    Already { lost: usize, m: usize },
+    /// The row is retiring, gone, or no longer names the lost copy: nothing written.
+    Gone,
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rules 1 and (b)): marks the lost member of `i` (its pool not
+/// open, no spare) `UnderProtected` in one pessimistic transaction under `scope` (the reclaimer's `GcPlanning`): the
+/// row is locked (0x2B, then 0x22), and only a `Protected` row of the same stripe member still naming the lost copy is
+/// marked, revision-checked, with a standalone marker. Its StripeDescriptor `0x25` is untouched. An `UnderProtected`
+/// row is a no-op; a `Retiring`, gone or moved row stops with no write. `lost` counts the stripe's members (from its
+/// descriptor's member list) that are `UnderProtected` after the mark.
+///
+/// # Errors
+/// The metadata store's; a descriptor that does not decode is `ERR_INTERNAL`.
+pub async fn mark_under_protected<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    i: &RepairIntent,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Marked, NvStxError> {
+    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_metadata::authority::{RecordDirectoryKey, StripeDescriptorKey};
+    use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+
+    let old = encode_locator(&i.replaces).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let step = async {
+        // SEAM-05 INV-IO-33: the row is locked (0x2B, then 0x22) and rechecked in the transaction that marks it
+        let Some((key, row)) = owned_entry_keyed(&mut txn, i.record_id, true).await? else {
+            return Ok::<_, NvStxError>(None);
+        };
+        let e = &row.record;
+        let same = key.bucket == i.bucket
+            && key.key == i.key
+            && e.stripe.as_ref().is_some_and(|s| {
+                s.stripe_id.as_slice() == i.stripe.as_bytes().as_slice()
+                    && s.member_index == i.member_index
+            })
+            && e.placements.len() == 1
+            && e.placements.first().map(|p| p.locator.as_slice()) == Some(old.as_slice());
+        let already = e.protection_state == ProtectionState::UnderProtected as i32;
+        if !same || !(already || e.protection_state == ProtectionState::Protected as i32) {
+            return Ok(None);
+        }
+        // (b): the stripe's members already UnderProtected, through its descriptor's member list
+        let Some(body) = txn
+            .get::<StripeDescriptorBody>(&StripeDescriptorKey { stripe: i.stripe })
+            .await?
+        else {
+            return Ok(None);
+        };
+        let d = decode_stripe_descriptor(body.record.as_bytes())
+            .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        let mut lost = 1usize;
+        for m in &d.members {
+            if m.record_id == *i.record_id.as_bytes() {
+                continue;
+            }
+            let Ok(record) = RecordId::from_bytes(m.record_id) else {
+                continue;
+            };
+            let other = txn
+                .get::<RecordDirectoryEntry>(&RecordDirectoryKey {
+                    bucket: key.bucket,
+                    key: key.key.clone(),
+                    record,
+                })
+                .await?;
+            if other.is_some_and(|o| {
+                o.record.protection_state == ProtectionState::UnderProtected as i32
+            }) {
+                lost += 1;
+            }
+        }
+        let m = usize::from(d.m);
+        if already {
+            return Ok(Some(Marked::Already { lost, m }));
+        }
+        let next = RecordDirectoryEntry {
+            protection_state: ProtectionState::UnderProtected as i32,
+            ..row.record.clone()
+        };
+        txn.put_if_revision(&key, &next, Some(row.revision))?;
+        Ok(Some(Marked::Marked { lost, m }))
+    }
+    .await;
+    let marked = match step {
+        Ok(Some(Marked::Marked { lost, m })) => Marked::Marked { lost, m },
+        Ok(other) => {
+            let _ = txn.rollback().await;
+            return Ok(other.unwrap_or(Marked::Gone));
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let id = match mint() {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    let marker = PublicationMarker {
+        commit_id: id.as_bytes().to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: i.bucket.as_bytes().to_vec(),
+        key: Vec::new(),
+        generation: id.as_bytes().to_vec(),
+        expires_after_ns: 0,
+    };
+    // as a repair's: no object is published, so the marker stays at `0x16 commit_id` (D37 K1)
+    commit_placed(txn, MarkerPut::standalone, marker).await?;
+    Ok(marked)
 }

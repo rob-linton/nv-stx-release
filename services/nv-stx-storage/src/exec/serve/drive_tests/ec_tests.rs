@@ -4976,50 +4976,19 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
     assert!(nv_stx_object_io::pipeline::reclaim::refuse_scrub(&put_scope).is_ok());
 }
 
-/// S4.12b R1d (plan S4.12b R1). Data member 1 is lost and its pool is not open on the repairing pass (a lost pool), and
-/// R1 has no spare. A degraded GET still reads the object back exact and queues member 1; the reclaimer's pass reports
-/// the stripe under-protected and writes nothing: member 1's row still names its old placement, and no member of the
-/// stripe moves onto another member's pool (never two members on one pool).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s412b_r1d_a_member_on_a_lost_pool_with_no_spare_is_reported_under_protected_only() {
-    use crate::exec::reclaim::Reclaimer;
-    use nv_stx_object_io::pipeline::repair::RepairQueue;
-
-    let bed = bed("r1d-lost-pool");
-    let body = body();
-    let (md, req) = put(&bed, b"r1d-lost-pool", &body, true).await;
-    let members = |md: &Mem| {
-        let mut rows: Vec<RecordDirectoryEntry> = md
-            .rows_of::<RecordDirectoryEntry>()
-            .into_iter()
-            .filter(|e| e.stripe.is_some())
-            .collect();
-        rows.sort_by_key(|e| e.stripe.as_ref().map(|s| s.member_index));
-        rows
-    };
-    let before = members(&md);
-    assert_eq!(before.len(), 6, "a 4+2 stripe");
-    corrupt(&bed.roots[1]);
-
-    let queue = Arc::new(RepairQueue::new());
-    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
-    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
-    let get = {
-        let m = Mem::default();
-        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
-        engine(&bed, m)
-    };
-    assert!(get.set_repair_queue(Arc::clone(&queue)));
-    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
-    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
-
-    // pool 1 is lost: the pass opens every pool but member 1's
-    let run = reclaim
-        .run_once(&md, &*bed.set, |ctx, cap| {
+/// S4.12b R1d / R1d-2: one reclaimer pass with pool `lost` not open (every other pool's READ and relocation scopes).
+async fn pass_without(
+    bed: &Bed,
+    md: &Mem,
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    lost: Option<usize>,
+) -> crate::exec::reclaim::ReclaimRun {
+    reclaim
+        .run_once(md, &*bed.set, |ctx, cap| {
             bed.pools
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| *i != 1)
+                .filter(|(i, _)| Some(*i) != lost)
                 .filter_map(|(_, p)| {
                     Some((
                         super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
@@ -5028,13 +4997,225 @@ async fn s412b_r1d_a_member_on_a_lost_pool_with_no_spare_is_reported_under_prote
                 })
                 .collect()
         })
-        .await;
-    assert_eq!(run.under_protected, 1, "reported under-protected: {run:?}");
-    assert_eq!(run.repaired_members, 0, "nothing repaired");
-    assert!(queue.is_empty(), "the intent is consumed, not held");
-    let after = members(&md);
+        .await
+}
+
+/// S4.12b R1d / R1d-2: the stripe member rows of stripe `stripe` (all striped rows when `None`), by member index.
+fn stripe_rows(md: &Mem, stripe: Option<[u8; 16]>) -> Vec<RecordDirectoryEntry> {
+    let mut rows: Vec<RecordDirectoryEntry> = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .filter(|e| {
+            e.stripe
+                .as_ref()
+                .is_some_and(|s| stripe.is_none_or(|t| s.stripe_id.as_slice() == t.as_slice()))
+        })
+        .collect();
+    rows.sort_by_key(|e| e.stripe.as_ref().map(|s| s.member_index));
+    rows
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rules 1, 2 and (b)). Data member 1 is lost and its pool is
+/// not open (no spare). A degraded GET queues it; the reclaimer's pass (the GET's context: GcPlanning) marks member 1's
+/// own row UnderProtected and nothing else (no member moves onto another member's pool, every other row unchanged, the
+/// stripe's descriptor untouched). A second degraded GET and pass is a no-op (already marked). Once the pool is open
+/// again, the next degraded GET's repair rewrites member 1 on its own pool and its switch writes it back to Protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_a_lost_member_is_marked_under_protected_and_a_repair_restores_protected() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::records::record_directory::{ProtectionState, StripeDescriptorBody};
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1d2-mark");
+    let body = body();
+    let (md, req) = put(&bed, b"r1d2-mark", &body, true).await;
+    let before = stripe_rows(&md, None);
+    assert_eq!(before.len(), 6, "a 4+2 stripe");
+    let descriptors = md.rows_of::<StripeDescriptorBody>().len();
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let degraded_get = || async {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+        assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+    };
+
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
     assert_eq!(
-        after, before,
-        "no row moved: member 1 keeps its old placement and no member lands on another member's pool"
+        (run.under_protected, run.unrecoverable, run.repaired_members),
+        (1, 0, 0),
+        "{run:?}"
+    );
+    let marked = stripe_rows(&md, None);
+    for (i, (b, a)) in before.iter().zip(&marked).enumerate() {
+        if i == 1 {
+            assert_eq!(
+                a.protection_state,
+                ProtectionState::UnderProtected as i32,
+                "member 1 marked"
+            );
+            assert_eq!(
+                a.placements, b.placements,
+                "member 1 keeps its placement (no spare)"
+            );
+        } else {
+            assert_eq!(a, b, "member {i} unchanged");
+        }
+    }
+    assert_eq!(
+        md.rows_of::<StripeDescriptorBody>().len(),
+        descriptors,
+        "0x25 untouched"
+    );
+
+    // already marked: a no-op
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!(run.under_protected, 1, "{run:?}");
+    assert_eq!(stripe_rows(&md, None), marked, "nothing written");
+
+    // the pool is open again: the repair restores Protected
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    let after = stripe_rows(&md, None);
+    assert_eq!(
+        after[1].protection_state,
+        ProtectionState::Protected as i32,
+        "back to Protected"
+    );
+    assert_ne!(after[1].placements, before[1].placements, "on a new copy");
+    let m = Mem::default();
+    *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    reads_exact(&engine(&bed, m), &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, rule 3). An overwritten version whose data member 1 is UnderProtected (its pool
+/// was lost) is retired exactly as a Protected one. DENY: after the overwrite and the reclaimer's passes, no row of the
+/// old stripe is left Protected or UnderProtected (none left behind), and its 0x25 row is dropped. ALLOW: member 1's
+/// row went to Retiring with the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_an_under_protected_member_is_retired_with_its_version() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed_sized("r1d2-retire", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let key: &[u8] = b"r1d2-retire";
+    let (old_req, _old) = put_into(&bed, &md, key, &body, true, 0xEB, 0x53).await;
+    let old_stripe = b1_stripe(0xEB);
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::from_secs(3600), crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &old_req, &body, &bed.pools, &[]).await;
+    }
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!(run.under_protected, 1, "{run:?}");
+    assert_eq!(
+        stripe_rows(&md, Some(old_stripe))[1].protection_state,
+        ProtectionState::UnderProtected as i32,
+        "harness: member 1 of the old version is UnderProtected"
+    );
+
+    let new_body: Vec<u8> = body.iter().rev().copied().collect();
+    let _ = put_into(&bed, &md, key, &new_body, true, 0xEC, 0x54).await;
+    // as the PUT arm does after its commit (serve.rs `put`)
+    reclaim.note(&ctx(), CAP);
+    let _ = reclaim_passes(&bed, &md, &reclaim).await;
+    let old_rows = stripe_rows(&md, Some(old_stripe));
+    let held = |s: i32| {
+        s == ProtectionState::Protected as i32 || s == ProtectionState::UnderProtected as i32
+    };
+    assert!(
+        old_rows.iter().all(|r| !held(r.protection_state)),
+        "no row of the old version is left behind: {:?}",
+        old_rows
+            .iter()
+            .map(|r| r.protection_state)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        old_rows
+            .get(1)
+            .is_none_or(|r| r.protection_state == ProtectionState::Retiring as i32),
+        "member 1 went to Retiring with the others"
+    );
+    assert!(
+        !b1_descriptors(&md).contains(&old_stripe),
+        "the old 0x25 row is dropped"
+    );
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, condition (b)). Parity members 4 and 5 are already UnderProtected (marked by
+/// the object-io mark, under the reclaimer's GcPlanning scope), and data member 1's pool is lost too: a 4+2 stripe with
+/// three members lost can no longer be rebuilt. The pass still marks member 1, and counts it apart as unrecoverable
+/// (logged at ERROR), never hidden among the under-protected. PRESERVE: the first two marks (2 lost, m = 2) are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_more_lost_members_than_parity_is_counted_unrecoverable() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    use nv_stx_object_io::pipeline::repair::{Marked, RepairQueue, mark_under_protected};
+
+    let bed = bed("r1d2-unrecoverable");
+    let body = body();
+    let (md, req) = put(&bed, b"r1d2-unrecoverable", &body, true).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    }
+    let mut taken = queue.take_all();
+    assert_eq!(taken.len(), 1, "member 1's intent");
+    let one = taken.pop().unwrap();
+    let rows = stripe_rows(&md, None);
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x4D; 16]).unwrap());
+    for (n, member) in [4usize, 5].into_iter().enumerate() {
+        let r = &rows[member];
+        let intent = nv_stx_object_io::pipeline::repair::RepairIntent {
+            member_index: u32::try_from(member).unwrap(),
+            record_id: RecordId::from_bytes(<[u8; 16]>::try_from(r.record_id.as_slice()).unwrap())
+                .unwrap(),
+            replaces: decode_locator(&r.placements[0].locator).unwrap(),
+            ..one.clone()
+        };
+        let scope = MetadataScope::for_maintenance(&ctx(), deadline());
+        let got = mark_under_protected(&md, &scope, &intent, &mut mint)
+            .await
+            .unwrap();
+        assert_eq!(got, Marked::Marked { lost: n + 1, m: 2 }, "member {member}");
+    }
+    assert!(queue.offer(one), "member 1 queued again");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!((run.under_protected, run.unrecoverable), (1, 1), "{run:?}");
+    let after = stripe_rows(&md, None);
+    assert_eq!(
+        after[1].protection_state,
+        ProtectionState::UnderProtected as i32,
+        "still marked"
     );
 }
