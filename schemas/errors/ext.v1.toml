@@ -333,3 +333,23 @@ message        = "Access to this derived object is denied."
 status         = "active"
 since          = "1.0"
 source         = "(MKT §8 L269; MKT §14 L677); SEAM-16 §3.17, §6.1, INV-EXT-27; SEAM-20 §3.6"
+
+# S2.7 3e (WP-D1-07; XO fail-closed ruling and nv-stx6's SEAM-16 decision, 15 November 2026): first raised by
+# nv-stx-storage when a CreateMultipartUpload names a bucket whose put.admit plan runs (an Active binding subscribes
+# put.admit) on a product start: no multipart hook (part-ready, object.pre-publish on every Complete) covers the
+# upload yet, so the create is refused before the upload is stored, never let past put.admit (SEAM-16 INV-EXT-18).
+# Nothing is written (effect none); the same request is refused the same way (retry no). Kind and retry as SEAM-16
+# §6.1's row; S3 and HTTP are the unsupported_feature defaults, 501 NotImplemented. Ordinal 20: next free ordinal
+# after main's 19. Its SEAM-20 §3.6 row follows in the daily docs PR.
+[[code]]
+name           = "EXT_UNSUPPORTED"
+ordinal        = 20
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "ext.unsupported"
+message        = "The extension feature or method is not supported."
+status         = "active"
+since          = "1.0"
+source         = "SEAM-16 §6.1, INV-EXT-18, INV-EXT-57; SEAM-20 §3.6"

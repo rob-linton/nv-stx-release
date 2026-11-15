@@ -138,6 +138,29 @@ pub(crate) fn complete_pre_publish_resolved<M: MetadataAuthority>(
     pre_publish_of(resolver, pre)
 }
 
+/// (S2.7 3e, the XO's fail-closed ruling on review M1) Whether a CreateMultipartUpload may start on a resolving host.
+/// No hook covers a multipart upload yet (no part-ready, and a Complete runs only `object.pre-publish`), so an upload
+/// would carry bytes past `put.admit`: a bucket whose `put.admit` plan runs refuses the create with `EXT_UNSUPPORTED`
+/// (`NotImplemented` 501). The plan's own refusal and a failed records read refuse too (SEAM-16 INV-EXT-18); an unbound
+/// bucket, or one bound to other hooks only, runs `create` as before, with no lookup, launch or worker RPC
+/// (INV-EXT-38). Every refusal answers before `create` is called, so no upload is stored.
+///
+/// # Errors
+/// The refusal's status and registered code.
+pub(crate) fn create_upload_resolved<M: MetadataAuthority, R>(
+    md: &M,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<1>>>) -> Plans<1>,
+    ctx: &RequestContext,
+    create: impl FnOnce() -> R,
+) -> Result<R, (RpcStatus, ErrorCode)> {
+    let [(plan, _)] = resolved(md, ctx, [binding_gate::PUT_ADMIT], block_on)?;
+    match plan {
+        Plan::NoRecords | Plan::Empty => Ok(create()),
+        Plan::Refuse(c) => Err((RpcStatus::Failed, c)),
+        Plan::Run => Err((RpcStatus::Failed, ext::EXT_UNSUPPORTED)),
+    }
+}
+
 /// (S2.7 3e) A GET's `get.admit` on a resolving host, on the resolved version's `view`: the bucket's records decide,
 /// and a bound binding's worker answers (SEAM-16 INV-EXT-23: before any transfer authority).
 ///

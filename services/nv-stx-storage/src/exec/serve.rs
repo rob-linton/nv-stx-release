@@ -6912,7 +6912,33 @@ impl<S: ExecSource> SessionExec<S> {
                     upload_id,
                     op,
                 },
-            ) => self.upload(&admitted, t, generation, upload_id, op),
+            ) => {
+                // S2.7 3e (review M1, the XO's fail-closed ruling): on a resolving host, a CreateMultipartUpload on a
+                // bucket whose put.admit binding runs is refused before the upload is stored (nothing minted here,
+                // nothing written), as is one whose plan refuses or whose records cannot be read: no hook covers the
+                // parts yet, so the upload would carry bytes past put.admit. An Abort, a bed's dev gate and a bed with
+                // no gate are unchanged
+                if let (UploadOp::Create, None, Some(_)) =
+                    (op, self.host.gate.as_ref(), self.host.resolver.as_ref())
+                {
+                    let meta = self.host.meta.clone();
+                    let rt = self.host.rt.clone();
+                    let ctx = Arc::clone(&admitted.ctx);
+                    return match super::put_admit::create_upload_resolved(
+                        meta.authority(),
+                        |f| rt.block_on(f),
+                        &ctx,
+                        || self.upload(&admitted, t, generation, upload_id, op),
+                    ) {
+                        Ok(answer) => answer,
+                        Err((status, c)) => {
+                            tracing::info!(code = %c, "exec: CreateMultipartUpload refused by its bucket's bindings");
+                            code(status, c)
+                        }
+                    };
+                }
+                self.upload(&admitted, t, generation, upload_id, op)
+            }
             (
                 Some(px::target_identity::Kind::Complete(t)),
                 AdmittedTarget::Complete {

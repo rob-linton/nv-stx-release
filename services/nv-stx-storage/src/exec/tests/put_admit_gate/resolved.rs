@@ -5,7 +5,7 @@
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, block_on};
 use crate::exec::put_admit::{
-    complete_pre_publish_resolved, get_admit_resolved, then_put_resolved,
+    complete_pre_publish_resolved, create_upload_resolved, get_admit_resolved, then_put_resolved,
 };
 use crate::exec::resolver::Resolver;
 use crate::exec::resolver::tests::{Answer, Launches, resolver};
@@ -401,5 +401,112 @@ fn s27_3e_a_bound_complete_gets_its_bindings_pre_publish_gate() {
         complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).map(|g| g.is_some()),
         Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_PROVIDER_MISSING))
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `create_upload_resolved` for `ctx` over `mem`: `Ok(true)` when the create ran, the refusal otherwise.
+fn create(mem: &Mem, ctx: &RequestContext) -> Result<bool, (RpcStatus, nv_stx_errors::ErrorCode)> {
+    let mut ran = false;
+    let out = create_upload_resolved(
+        mem,
+        |f| block_on(f),
+        ctx,
+        || {
+            ran = true;
+        },
+    );
+    out.map(|()| ran)
+}
+
+/// DENY (review M1, the XO's fail-closed ruling): a CreateMultipartUpload on a bucket with an Active binding subscribed
+/// to put.admit (alone, or with object.pre-publish) is refused `EXT_UNSUPPORTED` before the create runs, so no upload
+/// is stored and no worker is launched; the code renders as S3 `NotImplemented` 501. A plan that refuses (two active
+/// put.admit bindings) or a records read that fails (an unreadable head row) refuses the create too.
+#[test]
+fn s27_3e_a_create_multipart_upload_on_a_put_admit_bound_bucket_is_refused_and_stores_nothing() {
+    let root = scratch("e2e-mpu-deny");
+    let release = Plugin::new(WORKER).install(&root);
+    let (_r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    for hooks in [&[PUT][..], &[PUT, PRE][..]] {
+        let mem = Mem::default();
+        seed(
+            &mem,
+            &ctx,
+            BUCKET,
+            &[binding(1, BUCKET, release, hooks, true)],
+        );
+        assert_eq!(
+            create(&mem, &ctx),
+            Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_UNSUPPORTED)),
+            "{hooks:?}"
+        );
+    }
+    let s3 = nv_stx_errors::map::s3::to_s3(
+        &nv_stx_errors::NvStxError::builder(nv_stx_errors::ext::EXT_UNSUPPORTED).build(),
+        nv_stx_errors::map::s3::S3Resource::Upload,
+    );
+    assert_eq!((s3.code, s3.http), ("NotImplemented", 501));
+    // two active put.admit bindings: the plan refuses, so does the create
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[
+            binding(1, BUCKET, release, &[PUT], true),
+            binding(2, BUCKET, release, &[PUT], true),
+        ],
+    );
+    assert!(create(&mem, &ctx).is_err());
+    // an unreadable head row: the read fails, so does the create
+    let mem = Mem::default();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    mem.rows.lock().unwrap().insert(
+        PluginBindingKey::head(tid(BUCKET)).encode(&scope).unwrap(),
+        (1, b"\xff\xff not a head".to_vec()),
+    );
+    assert!(create(&mem, &ctx).is_err());
+    assert!(
+        launches.lock().unwrap().is_empty(),
+        "a refused create launched a worker"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// ALLOW twin: with no put.admit binding (no records, a head row naming no binding, or a binding subscribed to
+/// object.pre-publish or get.admit only) the create runs, no worker is launched for it, and the Complete gets only the
+/// pre-publish gate its records name (the binding's, on a pre-publish-only bucket). UploadPart's arm takes no gate.
+#[test]
+fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
+    let root = scratch("e2e-mpu-allow");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    assert_eq!(create(&mem, &ctx), Ok(true), "no records");
+    assert!(
+        complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx)
+            .unwrap()
+            .is_none()
+    );
+    seed(&mem, &ctx, BUCKET, &[]);
+    assert_eq!(create(&mem, &ctx), Ok(true), "a head with no binding");
+    for (hooks, gated) in [(&[GET][..], false), (&[PRE][..], true)] {
+        let mem = Mem::default();
+        seed(
+            &mem,
+            &ctx,
+            BUCKET,
+            &[binding(1, BUCKET, release, hooks, true)],
+        );
+        assert_eq!(create(&mem, &ctx), Ok(true), "{hooks:?}");
+        assert!(
+            launches.lock().unwrap().is_empty(),
+            "the create launched a worker"
+        );
+        let g = complete_pre_publish_resolved(&r, &mem, |f| block_on(f), &ctx).unwrap();
+        assert_eq!(g.map(|g| g.package), gated.then_some(release), "{hooks:?}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
