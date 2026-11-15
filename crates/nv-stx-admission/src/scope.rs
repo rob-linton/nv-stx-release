@@ -1,32 +1,34 @@
-//! Tenant and namespace limits (SEAM-21 §3.5 "Who may set what" and "PATCH validation"; WP-D3-19 task 2, slice a):
-//! whether a typed `set`/`unset` change ([`LimitsPatch`], the bucket module's request form) may be applied to a
-//! tenant or namespace scope by a caller holding a given administrative role, against this binary's
-//! [`DimensionRegistry`] and the parent's current effective ceilings.
+//! Tenant and namespace limits (SEAM-21 §3.5 "Who may set what" and "PATCH validation"; WP-D3-19 task 2): whether a
+//! typed `set`/`unset` change ([`LimitsPatch`], the bucket module's request form) may be applied to a tenant or
+//! namespace scope by a caller holding a given administrative role, against this binary's [`DimensionRegistry`] and
+//! the parent's current ceilings.
 //!
 //! This module is pure. The caller (the CP-023 route) has already authenticated the caller and decided its role for
 //! the scope through SEAM-14 (a tenant administrator of *this* tenant, or a super administrator); it reads the parent's
-//! effective ceilings and validates the complete candidate in the same transaction that writes it (§3.5 "validated at
-//! commit"; a preview never authorises a later write). Rules, in order:
+//! document and validates the complete candidate in the same transaction that writes it (§3.5 "validated at commit";
+//! a preview never authorises a later write). Rules, in order:
 //!
 //! 1. A tenant's own ceilings are set only by a super administrator; a tenant administrator reads its own tenant's
 //!    limits and never raises them (`NotPermitted`) [ARCH] (ADMIN §2 L85). A namespace's ceilings are set by a super
-//!    administrator, or by a tenant administrator within the tenant envelope [ARCH] (ADMIN §4 L142).
+//!    administrator, or by a tenant administrator within the tenant envelope [ARCH] (ADMIN §4 L142). The role match
+//!    is exhaustive: a new [`AdminRole`] must be given its rights here before it compiles.
 //! 2. Every dimension named (set or unset) is a settable row of this scope that the registry enforces, else
 //!    `Unsupported` (`ADM_DIMENSION_UNSUPPORTED`, INV-ADM-17).
 //! 3. A non-zero `guaranteed` is refused (`GuaranteeUnsupported`): guarantees need the §3.17.1 ledger, not yet built.
-//! 4. A namespace `Max(n)` above the tenant's current effective ceiling for that dimension is `ParentLimit`
-//!    (`ADM_PARENT_LIMIT`, INV-ADM-18). `Disabled` and `UnlimitedWithinParent` stay bounded by the parent and always
-//!    pass; a value below current usage passes too (the scope goes over-limit, §3.10). A tenant has no parent scope
-//!    in this release (the platform ceiling is the tenant's own document), so rule 4 never applies to it.
+//! 4. A namespace `Max(n)` above its tenant's current ceiling for that dimension is `ParentLimit` (`ADM_PARENT_LIMIT`,
+//!    INV-ADM-18). `Disabled` and `UnlimitedWithinParent` stay bounded by the parent and always pass; a value below
+//!    current usage passes too (the scope goes over-limit, §3.10). A namespace target carries its tenant's
+//!    [`ParentCeilings`], built from the tenant's whole configured document, so the check cannot be run without them.
+//!    A tenant has no parent scope in this release (its document is the platform ceiling), so rule 4 never applies.
 
 use std::collections::BTreeMap;
 
 use crate::bucket::LimitsPatch;
 use crate::ceiling::Ceiling;
 use crate::dims::{DimensionCode, DimensionRegistry, Scopes};
-use crate::limits::LimitValue;
+use crate::limits::{LimitTerms, LimitValue};
 
-/// A scope a `/limits` route of this slice changes (SEAM-21 §3.3).
+/// A scope a `/limits` route changes (SEAM-21 §3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LimitsScope {
@@ -42,6 +44,200 @@ impl LimitsScope {
         match self {
             Self::Tenant => Scopes::T,
             Self::Namespace => Scopes::N,
+        }
+    }
+
+    /// The scope's `/limits` `scope.kind` and configured-terms `source`.
+    #[cfg(feature = "json")]
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Tenant => "tenant",
+            Self::Namespace => "namespace",
+        }
+    }
+}
+
+#[cfg(feature = "json")]
+mod json {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
+    use super::LimitsScope;
+    use crate::bucket::etag;
+    use crate::dims::{DimensionCode, DimensionRegistry, scope_rows};
+    use crate::limits::LimitTerms;
+
+    #[derive(Serialize)]
+    struct ViewEntry<'a> {
+        dimension: &'a str,
+        unit: &'a str,
+        enforced: bool,
+        source: &'a str,
+        terms: LimitTerms,
+    }
+
+    #[derive(Serialize)]
+    struct View<'a> {
+        scope: &'a str,
+        configured_generation: String,
+        enforced_generation: &'a str,
+        apply_state: &'a str,
+        etag: String,
+        dimensions: Vec<ViewEntry<'a>>,
+    }
+
+    /// The JSON view of a tenant's or namespace's configured limits (SEAM-21 §3.20, the WP-D3-19 task 2 subset; the
+    /// bucket view's shape plus §3.20's generation pair): `configured_generation` (0: no document) and `etag`, then one
+    /// entry per settable dimension of `scope` in code order, with its unit, whether `registry` enforces it, and its
+    /// configured terms (`source` the scope's name) or the registry default (`"default"`).
+    ///
+    /// SEAM-21 OD-ADM-10 (owner ruling, 13 November 2026): nothing is enforced from a tenant or namespace document until
+    /// task 3's envelope and grant exist, so `enforced_generation` is always `"0"` and `apply_state` always
+    /// `"pending"`, never `"applied"`.
+    ///
+    /// # Errors
+    /// `serde_json`'s, which these types never raise.
+    pub fn scope_view(
+        scope: LimitsScope,
+        registry: &DimensionRegistry,
+        generation: u64,
+        configured: &BTreeMap<DimensionCode, LimitTerms>,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let dimensions = scope_rows(scope.scopes())
+            .map(|r| {
+                let (source, terms) = configured
+                    .get(&r.code)
+                    .map_or(("default", r.default_terms()), |t| (scope.name(), *t));
+                ViewEntry {
+                    dimension: r.name,
+                    unit: r.unit,
+                    enforced: registry.is_enforced(r.code),
+                    source,
+                    terms,
+                }
+            })
+            .collect();
+        serde_json::to_vec(&View {
+            scope: scope.name(),
+            configured_generation: generation.to_string(),
+            enforced_generation: "0",
+            apply_state: "pending",
+            etag: etag(generation),
+            dimensions,
+        })
+    }
+
+    #[derive(Serialize)]
+    struct Usage<'a> {
+        committed: String,
+        reserved: String,
+        coverage: &'a str,
+        uncounted_buckets: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unreadable_namespaces: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    struct UsageEntry<'a> {
+        dimension: &'a str,
+        unit: &'a str,
+        usage: Usage<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct UsageDoc<'a> {
+        scope: &'a str,
+        dimensions: Vec<UsageEntry<'a>>,
+    }
+
+    /// The JSON view of a namespace's usage (SEAM-21 §3.20; the SEAM-21 owner's ruling (B) of 14 November 2026): the
+    /// one dimension this release counts, `logical_total_bytes`, with its `committed` and `reserved` sums, its
+    /// `coverage` (`"complete"` when `uncounted_buckets` is 0, else `"partial"`, the sums then a lower bound) and
+    /// `uncounted_buckets`. Decimals are strings (SEAM-17 numbers-as-strings). A dimension nothing counts is left out,
+    /// never shown as 0.
+    ///
+    /// A tenant's view (`unreadable_namespaces` `Some`, condition 4) is the sum of its namespaces' and also names how
+    /// many of them could not be read: any makes it `"partial"`, never skipped as if empty.
+    ///
+    /// # Errors
+    /// `serde_json`'s, which these types never raise.
+    pub fn usage_view(
+        scope: LimitsScope,
+        committed: u64,
+        reserved: u64,
+        uncounted_buckets: u64,
+        unreadable_namespaces: Option<u64>,
+    ) -> Result<Vec<u8>, serde_json::Error> {
+        let code = DimensionCode::LOGICAL_TOTAL_BYTES;
+        let (dimension, unit) = code
+            .row()
+            .map_or(("logical_total_bytes", "bytes"), |r| (r.name, r.unit));
+        serde_json::to_vec(&UsageDoc {
+            scope: scope.name(),
+            dimensions: vec![UsageEntry {
+                dimension,
+                unit,
+                usage: Usage {
+                    committed: committed.to_string(),
+                    reserved: reserved.to_string(),
+                    coverage: if uncounted_buckets == 0 && unreadable_namespaces.unwrap_or(0) == 0 {
+                        "complete"
+                    } else {
+                        "partial"
+                    },
+                    uncounted_buckets: uncounted_buckets.to_string(),
+                    unreadable_namespaces: unreadable_namespaces.map(|n| n.to_string()),
+                },
+            }],
+        })
+    }
+}
+
+#[cfg(feature = "json")]
+pub use json::{scope_view, usage_view};
+
+/// A tenant's current ceilings, the parent of its namespaces: one per dimension of its configured document. A
+/// dimension the document does not name takes the registry default, which is never a `Max` (§3.5), so it is
+/// unbounded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentCeilings(BTreeMap<DimensionCode, Ceiling>);
+
+impl ParentCeilings {
+    /// The ceilings of a tenant whose configured document holds `terms` (all of it, as read in the transaction).
+    #[must_use]
+    pub fn of_tenant(terms: &BTreeMap<DimensionCode, LimitTerms>) -> Self {
+        Self(
+            terms
+                .iter()
+                .map(|(d, t)| (*d, Ceiling::from(t.ceiling)))
+                .collect(),
+        )
+    }
+
+    /// The tenant's ceiling for `d`.
+    #[must_use]
+    pub fn get(&self, d: DimensionCode) -> Ceiling {
+        self.0.get(&d).copied().unwrap_or(Ceiling::Unbounded)
+    }
+}
+
+/// The scope a change is for, with what its check needs.
+#[derive(Clone, Copy, Debug)]
+pub enum LimitsTarget<'a> {
+    /// A tenant (no parent scope).
+    Tenant,
+    /// A namespace, under its tenant's current ceilings.
+    Namespace(&'a ParentCeilings),
+}
+
+impl LimitsTarget<'_> {
+    /// The scope.
+    #[must_use]
+    pub const fn scope(self) -> LimitsScope {
+        match self {
+            Self::Tenant => LimitsScope::Tenant,
+            Self::Namespace(_) => LimitsScope::Namespace,
         }
     }
 }
@@ -66,8 +262,16 @@ pub enum ScopePatchRefusal {
     Unsupported(DimensionCode),
     /// A non-zero `guaranteed`: guarantees need the §3.17.1 ledger, which this release does not offer.
     GuaranteeUnsupported(DimensionCode),
-    /// A `Max` above the parent's current effective ceiling (`ADM_PARENT_LIMIT`, INV-ADM-18).
+    /// A `Max` above the parent's current ceiling (`ADM_PARENT_LIMIT`, INV-ADM-18).
     ParentLimit(DimensionCode),
+}
+
+/// Whether `role` may change `scope`'s limits (rule 1). Exhaustive on purpose: no wildcard arm.
+const fn may_set(scope: LimitsScope, role: AdminRole) -> bool {
+    match role {
+        AdminRole::SuperAdministrator => true,
+        AdminRole::TenantAdministrator => matches!(scope, LimitsScope::Namespace),
+    }
 }
 
 impl DimensionRegistry {
@@ -78,22 +282,20 @@ impl DimensionRegistry {
             && self.is_enforced(d)
     }
 
-    /// SEAM-21 §3.5 "PATCH validation" for a tenant or namespace scope (module docs, rules 1-4). `parent_effective`
-    /// is the parent's current effective ceiling per dimension (for a namespace, its tenant's); an absent key is
-    /// unbounded. It is ignored for a tenant.
+    /// SEAM-21 §3.5 "PATCH validation" for a tenant or namespace scope (module docs, rules 1-4).
     ///
     /// # Errors
     /// [`ScopePatchRefusal::NotPermitted`] before anything else; then the first other refusal in the change's order
     /// (sets, then unsets).
     pub fn check_scope_patch(
         &self,
-        scope: LimitsScope,
+        target: LimitsTarget<'_>,
         role: AdminRole,
         patch: &LimitsPatch,
-        parent_effective: &BTreeMap<DimensionCode, Ceiling>,
     ) -> Result<(), ScopePatchRefusal> {
+        let scope = target.scope();
         // SEAM-21 INV-ADM-19: no self-raise; a tenant administrator never changes its own tenant's ceilings
-        if scope == LimitsScope::Tenant && role != AdminRole::SuperAdministrator {
+        if !may_set(scope, role) {
             return Err(ScopePatchRefusal::NotPermitted);
         }
         for (d, t) in &patch.set {
@@ -104,13 +306,9 @@ impl DimensionRegistry {
             if t.guaranteed != 0 {
                 return Err(ScopePatchRefusal::GuaranteeUnsupported(*d));
             }
-            if let (LimitsScope::Namespace, LimitValue::Max(n)) = (scope, t.ceiling) {
-                let parent = parent_effective
-                    .get(d)
-                    .copied()
-                    .unwrap_or(Ceiling::Unbounded);
-                // SEAM-21 INV-ADM-18: a child is never configured above its parent's effective ceiling
-                if Ceiling::At(n) > parent {
+            if let (LimitsTarget::Namespace(parent), LimitValue::Max(n)) = (target, t.ceiling) {
+                // SEAM-21 INV-ADM-18: a child is never configured above its parent's ceiling
+                if Ceiling::At(n) > parent.get(*d) {
                     return Err(ScopePatchRefusal::ParentLimit(*d));
                 }
             }

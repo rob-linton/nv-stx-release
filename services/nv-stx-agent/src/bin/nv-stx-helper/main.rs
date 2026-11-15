@@ -4,8 +4,11 @@
 //! The linked artifact may use only runtime, config, package, types, errors and, since SEAM-01 0.48, journal (SEAM-01
 //! §3.6, INV-WS-09, INV-WS-61). Since SEAM-01 0.60 it also uses `rustix` `fs`, for `prepare`'s read-only walker only
 //! (§3.14; since q121 also `pool-readahead`'s mountinfo and sysfs reads and its one `read_ahead_kb` write per pool
-//! disk), and `nv-stx-net`'s `proc_ids` for `prepare`'s effective uid (SEAM-13 INV-ID-58). It takes no free-form
-//! argument; the argv is matched before any file is read:
+//! disk), and `nv-stx-net`'s `proc_ids` for `prepare`'s effective uid (SEAM-13 INV-ID-58). Since S1.18 (#224) it also
+//! links `nv-stx-telemetry`, for the agent's `nvstx.log.v1` subscriber ([`log_sink`], SEAM-18 §3.4): every helper
+//! `tracing` event becomes one line on stderr, which journald files under the unit (before, no subscriber was
+//! installed and every event was dropped). It takes no free-form argument; the argv is matched before any file is
+//! read:
 //!
 //! | argv | action | exit |
 //! |---|---|---|
@@ -22,6 +25,13 @@ mod core_update;
 mod exec_start;
 mod fsview;
 mod install;
+// S1.18 (#224): the agent's nvstx.log.v1 subscriber, the one copy (no fork), with `svc` `helper` (SEAM-18 owner ruling,
+// 15 November 2026). The helper never calls `attach`, so its lines stay on stderr (journald files them under the
+// helper's unit, or under the agent's for `prepare`); INFO and fixed, as the agent's: the helper reads no environment
+// variable for logging
+#[allow(dead_code)]
+#[path = "../../log_sink.rs"]
+mod log_sink;
 mod pool_readahead;
 mod prepare;
 mod preset_dropin;
@@ -134,6 +144,8 @@ where
 }
 
 fn main() -> ExitCode {
+    // installed before any verb runs, so no event of any verb is dropped (SEAM-18 §3.4)
+    log_sink::install_as("helper");
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     ExitCode::from(dispatch(
         &args,

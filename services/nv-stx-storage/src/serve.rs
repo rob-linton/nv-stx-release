@@ -453,7 +453,9 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        match start_and_serve(cfg, read).await {
+        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
+        // start grows it further (train-20261114T234830Z)
+        match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
@@ -947,6 +949,10 @@ pub(crate) async fn product_prestart(
                 )
                 .with_cluster(start.identity.cluster())
                 .with_keys(keys)
+                // S6.29 q121 (#2545 finding): the PUT size gate `data_direct_min_object_bytes` (absent: the per-arch
+                // engine default), through the one helper the bed start calls too; one INFO line names the effective
+                // limits
+                .with_config_limits(cfg)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -996,6 +1002,12 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::backup_policy::backup_development(cfg),
+                    // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
+                    start
+                        .bootstrap
+                        .as_ref()
+                        .map(crate::product_start::Checked::digest),
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -1343,9 +1355,9 @@ async fn start_and_serve(
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
-            .with_inline_max(cfg.inline_max)
-            // S6.29 q121: the PUT size gate (absent: the engine default)
-            .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
+            // S6.29 q121: the PUT size gate (absent: the engine default) and B4's inline threshold, through the one
+            // helper the product start calls too
+            .with_config_limits(cfg)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
             // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)
@@ -1369,6 +1381,13 @@ async fn start_and_serve(
                 size: cfg.size_index,
             })
             .with_audit_reserve_budget(cfg.one_sync_audit_reserve_events)
+            // S6.23 C1: the writer lease, as the instance the bed's holders[] row names (`bed_instance`, required
+            // above), with `[membership]`'s timing
+            .with_member_lease(
+                bed_instance.map(|i| *i.id.as_bytes()),
+                cfg.membership_lease_ttl_ms,
+                cfg.membership_lease_renew_ms,
+            )
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,

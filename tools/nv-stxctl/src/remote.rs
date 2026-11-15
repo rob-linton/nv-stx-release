@@ -6,6 +6,9 @@
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
+//! - `api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]` (S2.14,
+//!   WP-D1-14 generated verbs, [`call`]): one call of any network route of the compiled registry, named by the
+//!   OPERATION `api matrix` prints; method, path, body, `If-Match` and key rules are the registry row's;
 //! - `api matrix` (S0.7 WP-M0-07 task 7): the node's action/role matrix, read from `GET /v1/openapi.json`: one row per
 //!   operation with OPERATION, METHOD, PATH, ACTION (`x-nv-stx-action`) and ROLES (`x-nv-stx-roles`, `-` for none);
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
@@ -112,6 +115,13 @@
 //!   `{"artifact_kind":"native-dependency","staged_artifact_digest":…}` (the only kind the route serves), and `POST
 //!   /v1/system/service-upgrades/{upgrade_id}/start` with no body. The key is handled as for `plugins install`; the
 //!   upgrade's state is read with `api get /v1/system/service-upgrades/<upgrade_id>`.
+//! - `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n>
+//!   --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]`, `upgrades start <upgrade_id>
+//!   [--idempotency-key <key>]` and `upgrades show <upgrade_id>` (S2.3, WP-D1-03 G9): the core upgrade, `POST
+//!   /v1/system/upgrades` with a strict `UpgradePlanRequest` (`artifact_kind` `core`; drain `not_required`, or
+//!   `required` with the deadline given), `POST /v1/system/upgrades/{upgrade_id}/start` with no body, and `GET
+//!   /v1/system/upgrades/{upgrade_id}`. The three expected values are the node's now (SEAM-17 §3.15: a mismatch is
+//!   `ERR_REVISION_CONFLICT`, never guessed by the CLI); keys as for `service-upgrades`.
 //! - `trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]` (S6-R26; WP-D1-14):
 //!   `PUT /v1/system/trust`. Per SEAM-17 §3.24.1 it sends the key given (checked by the §3.14 validator), else one the
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
@@ -180,6 +190,7 @@ use nv_stx_types::id::{
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
+mod call;
 mod family;
 
 /// The usage line.
@@ -191,6 +202,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      readiness show\n          \
      api get <path>\n          \
      api matrix\n          \
+     api call <operation> [<param>...] [--file <body.json>] [--if-match <generation>] [--idempotency-key <key>]\n          \
      node footprint\n          \
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
@@ -231,6 +243,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>] [--idempotency-key <key>]   (default generation 0; key generated when absent)\n          \
      service-upgrades plan <sha256:…> [--idempotency-key <key>]   (a staged native-dependency; key generated when absent)\n          \
      service-upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
+     upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]   (a staged core; config 0 = none applied; drain not required unless a deadline is given)\n          \
+     upgrades start <upgrade_id> [--idempotency-key <key>]   (key generated when absent)\n          \
+     upgrades show <upgrade_id>\n          \
      console bindings show <binding_id>\n          \
      console register --url https://<console>[:<port>] --ca-sha256 <64 hex> [--spki-sha256 <64 hex>] [--groups <g>[,<g>]...] [--idempotency-key <key>]   (key generated when absent)\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
@@ -270,6 +285,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
     ("api matrix", "discovery.openapi.get"),
+    ("api call system.upgrades.list", "system.upgrades.list"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -356,6 +372,9 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("plugins install", "system.plugin_installations.create"),
     ("service-upgrades plan", "system.service_upgrades.create"),
     ("service-upgrades start", "system.service_upgrades.start"),
+    ("upgrades plan", "system.upgrades.create"),
+    ("upgrades start", "system.upgrades.start"),
+    ("upgrades show", "system.upgrades.get"),
     ("console bindings show", "system.console_bindings.get"),
     ("console register", "system.console_bindings.create"),
     ("login", "auth.sessions.create"),
@@ -380,6 +399,8 @@ const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 pub(crate) enum Command {
     /// `health show`.
     HealthShow,
+    /// `api call <operation> [<param>...]` (S2.14): one registry route, [`call`].
+    Call(call::Call),
     /// `node footprint`.
     NodeFootprint,
     /// `plugins upload <file> [--resume <upload_id>]`.
@@ -422,6 +443,31 @@ pub(crate) enum Command {
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
     },
+    /// `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n>
+    /// --expected-development-epoch <n> [--drain-deadline <s>] [--idempotency-key <key>]` (S2.3 G9): `POST
+    /// /v1/system/upgrades` for a staged core.
+    CoreUpgradePlan {
+        /// The staged core, canonical `sha256:<hex>` text.
+        artifact: String,
+        expected_core_generation: u64,
+        /// `0`: the node has applied no desired config.
+        expected_config_generation: u64,
+        expected_development_epoch: u64,
+        /// `Some(s)`: drain `required` within `s` seconds (at least 1); `None`: `not_required`.
+        drain_deadline: Option<u32>,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `upgrades start <upgrade_id> [--idempotency-key <key>]` (S2.3 G9): `POST /v1/system/upgrades/{upgrade_id}/start`,
+    /// no body.
+    CoreUpgradeStart {
+        /// The canonical `op_…` text.
+        upgrade_id: String,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
+    /// `upgrades show <upgrade_id>` (S2.3 G9): `GET /v1/system/upgrades/{upgrade_id}`.
+    CoreUpgradeShow(String),
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
     /// `console register --url … --ca-sha256 … [--spki-sha256 …] [--groups …] [--idempotency-key <key>]` (WP-D1-16
@@ -1204,6 +1250,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ApiGet(p) => Some(p.clone()),
         Command::ApiMatrix => Some(OPENAPI_PATH.to_owned()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
+        Command::CoreUpgradeShow(id) => {
+            Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
+        }
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -1276,6 +1325,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::ServiceUpgradePlan { .. }
         | Command::ServiceUpgradeStart { .. }
         | Command::ConsoleRegister { .. }
+        | Command::CoreUpgradePlan { .. }
+        | Command::CoreUpgradeStart { .. }
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ObservabilityValidate { .. }
@@ -1285,7 +1336,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Logout
         | Command::TrustUpdate { .. }
         | Command::AccountCreate { .. }
-        | Command::AccountDisable { .. } => None,
+        | Command::AccountDisable { .. }
+        | Command::Call(_) => None,
     }
 }
 
@@ -1609,6 +1661,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut instance, mut expected_generation) = (None, None);
     // WP-D1-16 task 1: `console register`'s own options (with --idempotency-key)
     let (mut url, mut ca_sha256, mut spki_sha256, mut groups) = (None, None, None, None);
+    // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
+    let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
+        (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -1696,6 +1751,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--ca-sha256" => &mut ca_sha256,
             "--spki-sha256" => &mut spki_sha256,
             "--groups" => &mut groups,
+            "--expected-core-generation" => &mut expected_core,
+            "--expected-config-generation" => &mut expected_config,
+            "--expected-development-epoch" => &mut expected_epoch,
+            "--drain-deadline" => &mut drain_deadline,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -1723,6 +1782,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .to_owned(),
         );
     }
+    let core_planning = matches!(words.as_slice(), ["upgrades", "plan", _]);
+    if !core_planning
+        && (
+            expected_core,
+            expected_config,
+            expected_epoch,
+            drain_deadline,
+        ) != (None, None, None, None)
+    {
+        return Err("--expected-core-generation, --expected-config-generation, --expected-development-epoch and \
+                    --drain-deadline belong to `upgrades plan` only"
+            .to_owned());
+    }
     let update = (file, if_match, key);
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
@@ -1737,15 +1809,20 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             ["accounts", "create"]
                 | ["accounts", "disable", _]
                 | ["service-upgrades", "plan" | "start", _]
+                | ["upgrades", "plan" | "start", _]
         );
+    // S2.14: `api call` takes the three options its registry row reads (call::parse checks each against the row)
+    let calling = matches!(words.as_slice(), ["api", "call", ..]);
     if !matches!(words.as_slice(), ["trust", "update"])
         && !apply
+        && !calling
         && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
             "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
              `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `plugins install`, `service-upgrades plan|start`, `console register`, `accounts create` and \
+             `plugins install`, `service-upgrades plan|start`, `console register`, `upgrades plan|start`, \
+             `accounts create` and \
              `accounts disable`"
                 .to_owned(),
         );
@@ -2062,6 +2139,45 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             upgrade_id: op_id(id)?,
             key: valid_key(key)?,
         },
+        // S2.3 G9: the core upgrade
+        (["upgrades", "plan", artifact], None) => {
+            let decimal = |name: &str, v: Option<&str>| -> Result<u64, String> {
+                v.ok_or_else(|| {
+                    format!("upgrades plan needs {name} <n> (the node's current value)")
+                })?
+                .parse::<u64>()
+                .map_err(|_| format!("{name} takes a decimal number"))
+            };
+            Command::CoreUpgradePlan {
+                artifact: nv_stx_types::ArtifactDigest::from_str(artifact)
+                    .map_err(|_| {
+                        format!("{artifact} is not a sha256:<64 lowercase hex> artifact digest")
+                    })?
+                    .to_string(),
+                expected_core_generation: decimal("--expected-core-generation", expected_core)?,
+                expected_config_generation: decimal(
+                    "--expected-config-generation",
+                    expected_config,
+                )?,
+                expected_development_epoch: decimal(
+                    "--expected-development-epoch",
+                    expected_epoch,
+                )?,
+                drain_deadline: drain_deadline
+                    .map(|v| {
+                        v.parse::<u32>().ok().filter(|s| *s >= 1).ok_or_else(|| {
+                            "--drain-deadline takes whole seconds, at least 1".to_owned()
+                        })
+                    })
+                    .transpose()?,
+                key: valid_key(key)?,
+            }
+        }
+        (["upgrades", "start", id], None) => Command::CoreUpgradeStart {
+            upgrade_id: op_id(id)?,
+            key: valid_key(key)?,
+        },
+        (["upgrades", "show", id], None) => Command::CoreUpgradeShow(op_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         // WP-D1-16 task 1: the body is checked by the node's own validator before any connection; a refusal names
         // the member, never its value (SEAM-17 §3.10.5)
@@ -2134,11 +2250,18 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         ([word, "status"], None) => Command::FamilyStatus(family::family(word)?),
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
+        (["api", "call", operation, params @ ..], None) => Command::Call(call::parse(
+            operation,
+            params,
+            file,
+            if_match,
+            valid_key(key)?,
+        )?),
         (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, `api matrix`, `api call <operation> [<param>...]`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `node reservations show [--node <node_id>]`, `node inventory show [--node <node_id>]`, \
@@ -2155,7 +2278,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>`, \
                  `plugins install <sha256:…> --instance <cp-NNN> [--expected-generation <n>]`, \
-                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>` and `console bindings show <binding_id>`"
+                 `service-upgrades plan <sha256:…>`, `service-upgrades start <upgrade_id>`, \
+                 `upgrades plan <sha256:…> --expected-core-generation <n> --expected-config-generation <n> --expected-development-epoch <n>`, \
+                 `upgrades start|show <upgrade_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -3205,6 +3330,48 @@ pub(crate) fn run_paced(
             };
             (client.search_head(payload.len()), false)
         }
+        // S2.14: one registry row; the body from its 0600 file, the key the caller's or one from the OS CSPRNG
+        Command::Call(c) => {
+            let len = match &c.body {
+                Some((file, bound)) => {
+                    payload = match read_secret_file(file, owned) {
+                        Ok(t) => t.into_bytes(),
+                        Err(e) => {
+                            let _ = writeln!(err, "nv-stxctl: {e}");
+                            return EXIT_USAGE;
+                        }
+                    };
+                    if payload.len() > *bound {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: {} is larger than {bound} bytes",
+                            file.display()
+                        );
+                        return EXIT_USAGE;
+                    }
+                    Some(payload.len())
+                }
+                None => None,
+            };
+            let key = if c.keyed {
+                match c.key.clone().map_or_else(idem::generate, Ok) {
+                    Ok(k) => Some(k),
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {e}");
+                        return EXIT_INTERNAL;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(k) = &key {
+                replay = Some(call::replay_line(c, k));
+            }
+            (
+                client.route_head(c.method, &c.path, c.if_match, key.as_deref(), len),
+                c.method != nv_stx_mgmt_api::route::Method::Get,
+            )
+        }
         // no body, no side effect: the export is a read
         Command::ConfigExport => (export_request(&host, token.as_deref(), USER_AGENT), false),
         // G2-R4: an empty body and no Idempotency-Key (the bundle changes no state); an existing output path is
@@ -3296,6 +3463,54 @@ pub(crate) fn run_paced(
             };
             replay = Some(console_register_replay_line(&key, body));
             (client.console_register_head(&key, payload.len()), true)
+        }
+        // S2.3 G9: the core upgrade's plan carries its strict request; the start has none
+        Command::CoreUpgradePlan {
+            artifact,
+            expected_core_generation,
+            expected_config_generation,
+            expected_development_epoch,
+            drain_deadline,
+            key,
+        } => {
+            payload = match core_upgrade_plan_body(
+                artifact,
+                *expected_core_generation,
+                *expected_config_generation,
+                *expected_development_epoch,
+                *drain_deadline,
+            ) {
+                Some(b) => b,
+                None => return EXIT_INTERNAL,
+            };
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            let drain =
+                drain_deadline.map_or_else(String::new, |s| format!(" --drain-deadline {s}"));
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... upgrades plan {artifact} --expected-core-generation \
+                 {expected_core_generation} --expected-config-generation {expected_config_generation} \
+                 --expected-development-epoch {expected_development_epoch}{drain} --idempotency-key {key})"
+            ));
+            (client.core_upgrade_plan_head(&key, payload.len()), true)
+        }
+        Command::CoreUpgradeStart { upgrade_id, key } => {
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... upgrades start {upgrade_id} --idempotency-key {key})"
+            ));
+            (client.core_upgrade_start(upgrade_id, &key), true)
         }
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
@@ -3474,6 +3689,30 @@ pub(crate) fn service_upgrade_plan_body(artifact: &str) -> Option<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": "native-dependency",
         "staged_artifact_digest": artifact,
+    }))
+    .ok()
+}
+
+/// The `upgrades plan` body (S2.3 G9): a SEAM-17 §3.15 `UpgradePlanRequest` for a staged core, its generations as
+/// canonical decimal strings (the tests read it with the server's strict type). `None` only if it does not serialize.
+pub(crate) fn core_upgrade_plan_body(
+    artifact: &str,
+    expected_core_generation: u64,
+    expected_config_generation: u64,
+    expected_development_epoch: u64,
+    drain_deadline: Option<u32>,
+) -> Option<Vec<u8>> {
+    let drain = match drain_deadline {
+        Some(deadline_s) => serde_json::json!({"mode": "required", "deadline_s": deadline_s}),
+        None => serde_json::json!({"mode": "not_required"}),
+    };
+    serde_json::to_vec(&serde_json::json!({
+        "artifact_kind": "core",
+        "staged_artifact_digest": artifact,
+        "expected_core_generation": expected_core_generation.to_string(),
+        "expected_config_generation": expected_config_generation.to_string(),
+        "expected_development_epoch": expected_development_epoch.to_string(),
+        "drain": drain,
     }))
     .ok()
 }

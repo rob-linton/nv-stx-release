@@ -406,14 +406,16 @@ pub fn issue(
 /// The SEAM-14 action of the GOVERNANCE bypass's second decision (S4.6 Object Lock slice 2).
 pub const BYPASS_GOVERNANCE_ACTION: &str = "s3:BypassGovernanceRetention";
 
-/// [`issue`] for a PutObjectRetention token that carries `RETENTION | RETENTION_BYPASS` (S4.6 Object Lock slice 2).
+/// [`issue`] for a PutObjectRetention token that carries `RETENTION | RETENTION_BYPASS` (S4.6 Object Lock slice 2), or
+/// a version DELETE's that carries `DELETE | RETENTION_BYPASS` (S4.6, SEAM-06 §3.14.2: its context names a version).
 /// `bypass` is the kernel's acceptance of the second SEAM-14 decision, [`BYPASS_GOVERNANCE_ACTION`] on the same
 /// principal, namespace and target as `req.accepted`, over the same guard set (equal digests). [`issue`] never sets
 /// the bypass bit, so a caller that skipped the second decision cannot get it.
 ///
 /// # Errors
 /// `AUZ_CAPABILITY_INVALID`, with nothing minted, as [`issue`], and when `bypass` is not that decision or the ops are
-/// not exactly `RETENTION | RETENTION_BYPASS` on the `RETENTION` row.
+/// not exactly `RETENTION | RETENTION_BYPASS` on the `RETENTION` row or `DELETE | RETENTION_BYPASS` on the `DELETE`
+/// row for a named version.
 // SEAM-14 INV-AUZ-68: the bypass bit is an authorisation grant, minted only with the accepted second decision
 pub fn issue_governance_bypass(
     req: &IssueRequest<'_>,
@@ -512,12 +514,20 @@ fn check(
         }
         None => {}
         Some(b) => {
-            if row.ops != CapOps::RETENTION
-                || req.ops != CapOps::RETENTION.with(CapOps::RETENTION_BYPASS)
-            {
+            // S4.6 (SEAM-06 §3.14.2): and a version DELETE's token, `DELETE | RETENTION_BYPASS`, only when the context
+            // names a version (a key DELETE removes nothing a retention protects)
+            let retention = row.ops == CapOps::RETENTION
+                && req.ops == CapOps::RETENTION.with(CapOps::RETENTION_BYPASS);
+            let version_delete = row.ops == CapOps::DELETE
+                && req.ops == CapOps::DELETE.with(CapOps::RETENTION_BYPASS)
+                && matches!(
+                    ctx.selector(),
+                    Some(PublicVersionSelector::Id(_) | PublicVersionSelector::Null)
+                );
+            if !retention && !version_delete {
                 return Err(refused(
                     "K2",
-                    "a bypass decision outside a RETENTION | RETENTION_BYPASS issuance",
+                    "a bypass decision outside a RETENTION or version DELETE bypass issuance",
                 ));
             }
             bypass_for(req, b)?;

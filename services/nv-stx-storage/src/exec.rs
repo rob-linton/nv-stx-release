@@ -108,6 +108,12 @@ mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_q4_tests;
+// S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; a
+// bed's only, as the window (CP-019's `bed_*_member_lease` calls)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod writer_lease;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod writer_lease_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
@@ -186,6 +192,9 @@ pub(crate) mod receipts;
 // measurement-only: the T1 audit reserve's drain profile behind `NV_STX_PROF_RESERVE=1` (off: one relaxed load a site)
 #[cfg(feature = "data-path")]
 pub(crate) mod reserve_prof;
+// measurement-only (S6.28 q126, lab): the metadata client's PD timestamp calls behind `NV_STX_PROF_TSO=1`
+#[cfg(feature = "data-path")]
+pub(crate) mod tso_prof;
 // WP-D2-03 task 3: multipart.part-ready before a part's commit (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod part_ready;
