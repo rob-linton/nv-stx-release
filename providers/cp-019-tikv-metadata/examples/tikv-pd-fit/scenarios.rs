@@ -2623,7 +2623,10 @@ pub(crate) fn connect_and_run(
         };
         let all = async {
             match (connect().await, connect().await) {
-                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw, probe).await,
+                // boxed: `run` holds every scope it builds (clippy large_futures)
+                (Ok(client), Ok(raw)) => {
+                    Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await
+                }
                 (Err(e), _) | (_, Err(e)) => {
                     vec![("connect", Err(format!("TransactionClient: {e}")))]
                 }
