@@ -66,15 +66,47 @@ pub fn role(name: &str) -> Option<&'static Role> {
     ROLES.iter().find(|r| r.name == name)
 }
 
+/// The named error of a dist output whose recorded features include a bed-only or development feature.
+pub const BED_FEATURE_REFUSED: &str = "PACKAGE_SERVICE_BED_FEATURE_REFUSED";
+
+/// Bed-only and development features a release-signed role service never carries, by name: the KMS's unsigned
+/// admission-signers decoder (SEAM-13 INV-ID-56), the development gate, the bed config source and the failpoint
+/// feature. [`bed_only_feature`] also refuses any other `dev-*` or `bed-*` feature, so a new bed feature is refused
+/// before anyone lists it here.
+pub const BED_ONLY_FEATURES: [&str; 4] = [
+    "dev-admission-signers",
+    "dev-gate",
+    "bed-config-source",
+    "dev-failpoints",
+];
+
+/// Whether `feature` is one a release-signed role service never carries ([`BED_ONLY_FEATURES`], or a `dev-*` or
+/// `bed-*` name).
+pub fn bed_only_feature(feature: &str) -> bool {
+    BED_ONLY_FEATURES.contains(&feature)
+        || feature.starts_with("dev-")
+        || feature.starts_with("bed-")
+}
+
 /// Every reason `d` cannot become `r`'s release (empty when it can).
 pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findings {
-    check_release_dist(
+    let mut f = check_release_dist(
         d,
         r.package,
         r.package,
         want_profile,
         &format!("a {} release", r.kind),
-    )
+    );
+    // SEAM-19 INV-DEP-11: a production-signed release never carries a bed-only or development feature, whatever
+    // `development_only` says (the XO ruling of 15 November 2026 on #2577: a KMS with dev-admission-signers would ship
+    // development admission signers)
+    for feat in d.record.features.iter().filter(|x| bed_only_feature(x)) {
+        f.err(format!(
+            "{BED_FEATURE_REFUSED}: {}: feature {feat} is bed-only or development and is never packaged for release signing",
+            r.package
+        ));
+    }
+    f
 }
 
 /// The manifest template and the files, in `.nvx` order.

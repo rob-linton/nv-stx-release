@@ -146,3 +146,55 @@ fn the_producer_refuses_a_dist_output_it_must_not_release() {
         f.errors
     );
 }
+
+/// DENY (XO ruling on #2577): a dist whose recorded features hold a bed-only or development feature is refused with
+/// the named error, for each listed feature, beside release features, and for an unlisted `bed-*`/`dev-*` one.
+#[test]
+fn deny_a_dist_recording_a_bed_only_or_dev_feature_is_refused_by_name() {
+    let mut feats: Vec<&str> = BED_ONLY_FEATURES.to_vec();
+    feats.extend(["bed-files", "dev-new-signers"]);
+    for feat in feats {
+        let d = kms_dist_with(|r| {
+            r.features = vec!["default".into(), "provider-cp-022".into(), feat.into()]
+        });
+        let f = check_dist(&d, kms(), None);
+        assert!(
+            f.has(&format!(
+                "{BED_FEATURE_REFUSED}: nv-stx-kms: feature {feat}"
+            )),
+            "{feat}: {:?}",
+            f.errors
+        );
+        let named = f
+            .errors
+            .iter()
+            .filter(|e| e.contains(BED_FEATURE_REFUSED))
+            .count();
+        assert_eq!(
+            named, 1,
+            "{feat}: the release features are not refused: {:?}",
+            f.errors
+        );
+    }
+}
+
+/// ALLOW: the KMS's release features (`default`, `generic`, `provider-cp-022`) pass, and the release built from that
+/// record is produced, signed and admitted.
+#[test]
+fn allow_a_dist_with_release_features_is_packaged_and_admitted() {
+    let release = |r: &mut BuildRecord| {
+        r.features = vec!["default".into(), "generic".into(), "provider-cp-022".into()]
+    };
+    for feat in ["default", "generic", "provider-cp-022"] {
+        assert!(!bed_only_feature(feat), "{feat}");
+    }
+    let d = kms_dist_with(release);
+    let f = check_dist(&d, kms(), None);
+    assert!(f.ok(), "{:?}", f.errors);
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, _) = produce(&d, "release-features", |_| {});
+    let v =
+        verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+}
