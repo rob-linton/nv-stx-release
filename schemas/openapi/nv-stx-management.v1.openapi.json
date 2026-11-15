@@ -889,6 +889,30 @@
         "required": ["services"],
         "type": "object"
       },
+      "NodeDiagnostics": {
+        "description": "GET /v1/system/diagnostics (SEAM-17 §3.12, node-scoped and bounded; view v1, S1.6 task 5, SEAM-17 owner ruling of 16 November 2026): nv-stx-mgmt-api `diagnostics::NodeDiagnosticsView`. Facts the agent already holds and reports on its other routes, built by the same code; no SCC message, file, log or journal is read. kind service: the services list (state its word, detail the unit); role: the role list (not_assigned, ready or not_ready); health: the health inventory's components (state pass, fail or not_assigned, detail the component kind) and dependencies (detail dependency); provider: the supervised provider processes (the services list's words); scc: the storage SCC, named storage, connected or absent. A source that is not available reads one component {kind, name the source, state unavailable}. Sorted by kind then name, at most 128; truncated is present and true only when there were more. detail is at most 256 printable ASCII bytes, only text another route already publishes. observed_unix_ms is the agent's wall clock (display only), a decimal string. A response view: clients ignore members they do not know",
+        "properties": {
+          "components": {
+            "items": {
+              "properties": {
+                "detail": { "maxLength": 256, "minLength": 1, "pattern": "^[ -~]+$", "type": "string" },
+                "kind": { "enum": ["service", "role", "health", "provider", "scc"], "type": "string" },
+                "name": { "type": "string" },
+                "state": { "type": "string" }
+              },
+              "required": ["name", "kind", "state"],
+              "type": "object"
+            },
+            "maxItems": 128,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "observed_unix_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "const": true, "type": "boolean" }
+        },
+        "required": ["node_id", "observed_unix_ms", "components"],
+        "type": "object"
+      },
       "NodeInventory": {
         "description": "GET /v1/system/nodes/{node_id}/inventory (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.5 NodeInventoryReport, view v1, owner ruling G2-R2): nv-stx-mgmt-api `inventory::NodeInventoryView`, mapped from a report the topology crate built and validated. Exactly one of dpu (bluefield) and host_class (generic-host) is non-null. report_seq and memory_bytes are decimal strings. content_digest is sha256:<64 lowercase hex> of the report's canonical body. A response view: clients ignore members they do not know",
         "properties": {
@@ -4431,6 +4455,34 @@
           "schema": { "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/diagnostics": {
+      "get": {
+        "operationId": "system.diagnostics.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeDiagnostics" } }
+            },
+            "description": "The node's diagnostics"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's diagnostics, node-scoped and bounded (SEAM-17 §3.12; ADMIN §1.1 L31, §3 L104; view v1, S1.6 task 5): one list of the facts the agent already reports on its other routes, built by the same code: the services list (kind service), the role list (role), the health inventory's components and dependencies (health), the supervised provider processes' states (provider) and whether the agent holds a storage SCC (scc: connected or absent; no query is sent). Sorted by kind then name, at most 128 components (truncated true when there were more). A source that is not available reads one component with state unavailable, never omitted; no source at all is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200. Needs an unrestricted session of an account holding node.admin or node.operator (diagnostics)",
+        "x-nv-stx-action": "mgmt:system.diagnostics.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/footprint": {
       "get": {
