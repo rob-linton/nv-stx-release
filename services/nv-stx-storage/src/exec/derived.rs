@@ -759,7 +759,8 @@ impl DerivedSink {
             // nv-stx6's review (slice 1): a derived output is written only where no current version exists, so a broken
             // provider can never replace a client's object under the prefix (on an unversioned bucket, a lost object).
             // A re-derivation onto an existing output key is refused (`IO_PRECONDITION_FAILED`, dead-lettered); the job's
-            // own replay is decided first, on the job row, so a redelivered output is still answered as published
+            // own replay is decided before this condition, on the job row, so a redelivered output is still answered as
+            // published, unless the invoker's fresh product or folder decision refuses it first (MINOR-LOG, #2640 M1)
             conditional: PutCondition::IfNoneMatchAny,
             generation,
             metadata: PutMetadata {
