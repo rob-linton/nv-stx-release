@@ -928,7 +928,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
-    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock).
+    // Ruling R14 (SEAM-19 §3.11 step 8): each launch leaves the agent's copy of its token in the state directory
+    // (<state>/launch, which survives the agent's restart; /run/nv-stx/agent does not), so the next start adopts a
+    // running role that proves it, instead of restarting it
+    let launch_copies = std::sync::Arc::new(mgmt::launch_copy::LaunchCopies::production(&root));
     let kms_launcher = kms_scc.as_ref().map(|scc| {
         let mode = devmode.clone();
         mgmt::kms_launch::KmsLauncher {
@@ -937,13 +941,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             disk: std::sync::Arc::new(mgmt::kms_launch::CardRoles::production()),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
         }
     });
     // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
-    // installed, the helper's role_eligible signal) the agent restarts nv-stx-storage with a fresh instance token and
-    // holds it on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
+    // installed, the helper's role_eligible signal) the agent adopts the nv-stx-storage its earlier run launched, or
+    // restarts it with a fresh instance token, and holds the token on the one storage SCC handle above, shared with the cluster verifier and dispatch; no admitted
     // release launches nothing and the SCC stays 503. In the same thread, after the KMS launch
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
@@ -959,6 +964,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
         }
