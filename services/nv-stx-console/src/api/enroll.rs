@@ -25,6 +25,15 @@
 //!   slice). It carries certificates and public keys only.
 //! - `GET /v1/system/registered-devices`, `…/{node_id}` (console session): the registry.
 //!
+//! The claim kind (§3.4.3, S5.5 slice 2 (c)) comes from the create's `prior_binding`: absent, a `console_pairing` at the
+//! card's reservation g; naming this console, a `reauthorization` of the binding it names, which must be the node's
+//! record here (not a `removed` tombstone) at that `binding_generation`, else `CON_OWNER_CONFLICT`; naming another
+//! console, a `transfer`, not served yet (`ERR_FEATURE_PLANNED`). A re-authorization under the registered `MK` (§3.6.3)
+//! and one under another `MK` (the recovery row: `recovery: true`, a `key_epoch` strictly above the registered one, and
+//! an approver holding `console:devices.recover`) redeem alike: the same binding ID and generation,
+//! `credential_generation` + 1, every earlier generation revoked, the old credential's live session ended. Any case
+//! the row does not allow is `CON_OWNER_CONFLICT`, as is a `console_pairing` under another `MK`.
+//!
 //! The create carries §3.4.2's PKCS#10 `csr_der_b64`, checked by `nv_stx_identity::cert::verify_enrollment_csr`
 //! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. A pending poll inside the
 //! interval is `CON_AUTHORIZATION_SLOW_DOWN` (+5 s each; the third expires it). Not yet: cancel, the per-source and
@@ -69,11 +78,11 @@ use nv_stx_telemetry::audit::proto::{
     ConDeviceUpdated, ConEnrollmentApproved, ConEnrollmentDenied, ConEnrollmentExpired,
     ConEnrollmentMismatch, ConEnrollmentRedeemed, ConEnrollmentRequested,
 };
-use nv_stx_types::id::{ConsoleBindingId, DeviceAuthorizationId, DeviceGroupId, NodeId};
+use nv_stx_types::id::{ConsoleBindingId, ConsoleId, DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels, Settled};
-use super::{Answer, Console, channel, entropy, grants};
+use super::{Answer, Console, actions, channel, entropy, grants};
 use crate::metrics::PollAnswer;
 use crate::store::{
     AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, PendingDelegation,
@@ -299,6 +308,22 @@ pub(crate) struct CreateRequest {
     /// only to find the grant by digest; never stored or logged.
     #[serde(default)]
     pub(crate) enrollment_grant: Option<String>,
+    /// §3.4.2 `prior_binding`: absent for a `console_pairing`; naming this console, a `reauthorization` of the binding
+    /// it names (the console derives the claim kind from it, §3.4.3).
+    #[serde(default)]
+    pub(crate) prior_binding: Option<PriorBinding>,
+    /// §3.4.3 "Registered to this console, different `MK`": the card asks for a recovery rotation. Absent = false.
+    #[serde(default)]
+    pub(crate) recovery: bool,
+}
+
+/// §3.4.2 `prior_binding`: `{console_id, console_identity, binding_generation}`, every field required.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriorBinding {
+    pub(crate) console_id: String,
+    pub(crate) console_identity: String,
+    pub(crate) binding_generation: u64,
 }
 
 /// §3.4.2 `device_hint`: `{psid, model, serial?}`, each at most 64 bytes.
@@ -422,6 +447,16 @@ struct AuthorizationView {
     binding_generation: u64,
     created_at: Option<Rfc3339Millis>,
     expires_at: Option<Rfc3339Millis>,
+    /// A `reauthorization` of this console's binding (§3.4.3); left out for a `console_pairing`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reauthorization: bool,
+    /// The card asked for a recovery rotation (§3.4.3); left out while false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    recovery: bool,
+    /// For a re-authorization under another `MK`: the registered key's `nvfp1:` fingerprint, shown beside the new one
+    /// (`fingerprint`) so the administrator approves the change of key knowingly; left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registered_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -457,8 +492,16 @@ pub(super) struct Items<T> {
     pub(super) items: Vec<T>,
 }
 
-fn authorization_view(a: &DeviceAuthorization) -> AuthorizationView {
+/// The administrator's view of `a`, read beside the registry `e` (for a re-authorization's registered fingerprint).
+fn authorization_view(a: &DeviceAuthorization, e: &Enrollment) -> AuthorizationView {
+    let registered_fingerprint = e
+        .device(&a.node_id)
+        .filter(|d| a.reauthorization && d.mk_spki_hex != a.mk_spki_hex)
+        .map(|d| d.fingerprint.clone());
     AuthorizationView {
+        reauthorization: a.reauthorization,
+        recovery: a.recovery,
+        registered_fingerprint,
         device_authorization_id: a.id.clone(),
         node_id: a.node_id.clone(),
         fingerprint: a.fingerprint.clone(),
@@ -722,7 +765,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     {
         return malformed();
     }
-    let _ = (req.key_epoch, &req.claim_ref);
+    let _ = &req.claim_ref;
     // §3.4.5: the grant is found by the digest of the bytes this console signed, so a match is a grant it minted
     let grant_digest = match req.enrollment_grant.as_deref() {
         None => None,
@@ -751,9 +794,40 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     if req.expected_console_identity != console.console_identity() {
         return Answer::Problem(con::CON_WRONG_CONSOLE, None);
     }
-    // §3.4.2: a binding_floor of u64::MAX has no g
-    let Some(g) = req.binding_floor.checked_add(1) else {
-        return Answer::Problem(con::CON_OWNER_CONFLICT, None);
+    // §3.4.3: the claim kind comes from prior_binding. Absent: a console_pairing at the card's reservation g; naming
+    // this console: a reauthorization at the binding generation it names, which must be the record's (checked against
+    // the record in the transaction); naming another console: a transfer, which this console does not serve yet
+    let reauthorization = match &req.prior_binding {
+        None => None,
+        Some(p) => {
+            let Ok(named) = ConsoleId::parse_text(&p.console_id) else {
+                return malformed();
+            };
+            if named != console.store.identity().console_id {
+                tracing::warn!(
+                    f.node_id = %node.to_text(),
+                    f.refusal = "transfer_planned",
+                    "console: a create naming another console's binding (a transfer) is not served yet"
+                );
+                return Answer::Problem(err::ERR_FEATURE_PLANNED, None);
+            }
+            // this console's ID with another identity is an inconsistent prior_binding (§3.4.2)
+            if p.console_identity != console.console_identity() {
+                return Answer::Problem(con::CON_OWNER_CONFLICT, None);
+            }
+            Some(p.binding_generation)
+        }
+    };
+    // a recovery is a re-authorization's (§3.4.3, §3.6.4): with a console_pairing it changes nothing here, and a
+    // registration under another MK stays refused at approve and redeem (registered_under_another_mk)
+    let g = match reauthorization {
+        // §3.4.2: a re-authorization reserves nothing and reads no generation from binding_floor
+        Some(prior) => prior,
+        // §3.4.2: a binding_floor of u64::MAX has no g
+        None => match req.binding_floor.checked_add(1) {
+            Some(g) => g,
+            None => return Answer::Problem(con::CON_OWNER_CONFLICT, None),
+        },
     };
     let (Ok(dz), Some(code), Some(device_code)) = (
         DeviceAuthorizationId::generate(&mut entropy()),
@@ -786,6 +860,10 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         last_poll_unix_ms: 0,
         slow_downs: 0,
         redeemed_unix_ms: None,
+        reauthorization: reauthorization.is_some(),
+        recovery: req.recovery,
+        key_epoch: req.key_epoch,
+        approved_as_recovery: false,
     };
     // con.enrollment.requested (audit code 56): actor anonymous (the card is not authenticated to the console here),
     // target the card; IDs and the key fingerprint only, never the user code or the device_code
@@ -807,10 +885,15 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     let c = Arc::clone(console);
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
-            // §3.4.2: the console never picks a generation; its own record at or above g is a conflict
-            if e.device(&rec.node_id)
+            if rec.reauthorization {
+                // §3.4.3: the record must be this binding, and another MK needs the recovery row (the approver's
+                // console:devices.recover is approve's)
+                reauthorize(e.device(&rec.node_id), &rec)?;
+            } else if e
+                .device(&rec.node_id)
                 .is_some_and(|d| d.binding_generation >= g)
             {
+                // §3.4.2: the console never picks a generation; its own record at or above g is a conflict
                 return Err(con::CON_OWNER_CONFLICT);
             }
             let pending: Vec<&DeviceAuthorization> = e
@@ -946,7 +1029,10 @@ fn apply_grant(
             Some(con::CON_FINGERPRINT_MISMATCH)
         }
         GrantState::Active if delegated.is_empty() => Some(con::CON_ACTION_NOT_DELEGATED),
-        GrantState::Active if registered_under_another_mk(e, &rec) => Some(con::CON_OWNER_CONFLICT),
+        // a grant enrols a new binding (§3.4.5); a re-authorization, recovery or not, waits for an administrator
+        GrantState::Active if rec.reauthorization || registered_under_another_mk(e, &rec) => {
+            Some(con::CON_OWNER_CONFLICT)
+        }
         GrantState::Active => None,
     };
     if let Some(code) = refusal {
@@ -1000,12 +1086,12 @@ pub(crate) fn list(query: &str, console: &Console) -> Answer {
             Some(c) => pending
                 .filter(|a| !c.is_empty() && a.user_code == *c)
                 .take(1)
-                .map(authorization_view)
+                .map(|a| authorization_view(a, e))
                 .collect::<Vec<_>>(),
             None => {
                 let mut v: Vec<_> = pending.collect();
                 v.sort_by_key(|a| a.created_unix_ms);
-                v.into_iter().map(authorization_view).collect()
+                v.into_iter().map(|a| authorization_view(a, e)).collect()
             }
         }
     }) {
@@ -1019,7 +1105,7 @@ pub(crate) fn get(dz: &str, console: &Console) -> Answer {
     let now = now_ms();
     match console.store.read(|e| {
         e.authorization(dz).map(|a| {
-            let mut v = authorization_view(a);
+            let mut v = authorization_view(a, e);
             v.state = live_state(a, now);
             v
         })
@@ -1030,10 +1116,56 @@ pub(crate) fn get(dz: &str, console: &Console) -> Answer {
     }
 }
 
-/// The SEAM-23 §3.4.3 "Registered, different `MK`" row: a node this console already registered under another `MK`
-/// re-enrols only by recovery (`recovery: true` with `console:devices.recover`, a greater `key_epoch`), which slice 2
-/// does not implement, so approve and redeem refuse it with `CON_OWNER_CONFLICT` and one approval never replaces a
-/// registered node's key.
+/// Which §3.4.3 row a re-authorization takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reauthorization {
+    /// "Registered to this console, active | same `MK`" (§3.6.3): a new credential for the registered key.
+    SameKey,
+    /// "Registered to this console | different `MK`": a recovery rotation (§3.6.4); approve also needs
+    /// `console:devices.recover`.
+    Recovery,
+}
+
+/// The SEAM-23 §3.4.3 ownership check of the re-authorization `a` against the node's record `d`, at create, approve and
+/// redeem alike: the record must exist, not be a `removed` tombstone, and be the binding `a` names (its
+/// `binding_generation`); else `CON_OWNER_CONFLICT`, permanently. Under the registered `MK` it is a plain
+/// re-authorization. Under another `MK` it is the recovery row: `recovery: true` and a `key_epoch` strictly greater than
+/// the registered one (a record that holds none, 0, is never recovered: fail closed), else `CON_OWNER_CONFLICT`, as for
+/// every case the row does not allow.
+fn reauthorize(
+    d: Option<&RegisteredDevice>,
+    a: &DeviceAuthorization,
+) -> Result<Reauthorization, ErrorCode> {
+    let refuse = |why: &'static str| {
+        tracing::warn!(
+            f.device_authorization_id = %a.id,
+            f.node_id = %a.node_id,
+            f.refusal = why,
+            "console: re-authorization refused (CON_OWNER_CONFLICT)"
+        );
+        Err(con::CON_OWNER_CONFLICT)
+    };
+    let Some(d) = d.filter(|d| d.state != channel::REMOVED) else {
+        return refuse("no_binding_here");
+    };
+    if d.binding_generation != a.binding_generation {
+        return refuse("other_binding_generation");
+    }
+    if d.mk_spki_hex == a.mk_spki_hex {
+        return Ok(Reauthorization::SameKey);
+    }
+    if !a.recovery {
+        return refuse("recovery_required");
+    }
+    if d.key_epoch == 0 || a.key_epoch <= d.key_epoch {
+        return refuse("key_epoch_not_greater");
+    }
+    Ok(Reauthorization::Recovery)
+}
+
+/// The SEAM-23 §3.4.3 "Registered, different `MK`" row for a `console_pairing`: a node this console already registered
+/// under another `MK` re-enrols only by a recovery re-authorization ([`reauthorize`]), so approve and redeem refuse a
+/// pairing with `CON_OWNER_CONFLICT` and one approval of a pairing never replaces a registered node's key.
 fn registered_under_another_mk(e: &Enrollment, a: &DeviceAuthorization) -> bool {
     let other = e
         .device(&a.node_id)
@@ -1098,6 +1230,13 @@ pub(crate) async fn approve(
         now_ms(),
     );
     let who = super::audit::admin(session);
+    // §3.4.3: whether the approver holds console:devices.recover, read from the store now as the route gate reads the
+    // role (before the transaction, which holds the store); `None` when it cannot be read. Asked only of a recovery
+    let may_recover = console
+        .store
+        .admin_role(session.principal_id)
+        .ok()
+        .map(|r| r.is_some_and(|r| actions::holds(r, actions::RECOVER)));
     let done = super::audit::blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(a) = e.authorization(&dz) else {
@@ -1126,7 +1265,27 @@ pub(crate) async fn approve(
                     return Err(con::CON_OWNER_CONFLICT);
                 }
             }
-            if registered_under_another_mk(e, a) {
+            let mut approved_as_recovery = false;
+            if a.reauthorization {
+                // §3.4.3, the record as it is now; a recovery also needs the approver's console:devices.recover, else
+                // CON_OWNER_CONFLICT as for every case the row does not allow, nothing written
+                if reauthorize(e.device(&a.node_id), a)? == Reauthorization::Recovery {
+                    approved_as_recovery = true;
+                    match may_recover {
+                        Some(true) => {}
+                        Some(false) => {
+                            tracing::warn!(
+                                f.device_authorization_id = %a.id,
+                                f.node_id = %a.node_id,
+                                f.refusal = "devices_recover_not_held",
+                                "console: re-authorization refused (CON_OWNER_CONFLICT)"
+                            );
+                            return Err(con::CON_OWNER_CONFLICT);
+                        }
+                        None => return Err(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+                    }
+                }
+            } else if registered_under_another_mk(e, a) {
                 return Err(con::CON_OWNER_CONFLICT);
             }
             // the card's fingerprint (stored as the display form the console computed) and the administrator's, each
@@ -1190,9 +1349,10 @@ pub(crate) async fn approve(
                 state: AuthState::Approved,
                 delegated_actions: delegated.clone(),
                 approved_by: Some(by.clone()),
+                approved_as_recovery,
                 ..a.clone()
             };
-            let view = authorization_view(&approved);
+            let view = authorization_view(&approved, e);
             let (dz_b, node_b) = ids_of(a)?;
             let record = super::audit::record(
                 e,
@@ -1280,7 +1440,7 @@ pub(crate) async fn deny(
                 state: AuthState::Denied,
                 ..a.clone()
             };
-            let view = authorization_view(&denied);
+            let view = authorization_view(&denied, e);
             let (dz_b, node_b) = ids_of(a)?;
             let record = super::audit::record(
                 e,
@@ -1424,6 +1584,118 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                     Some(recs) => Ok((recs, Err(con::CON_AUTHORIZATION_EXPIRED))),
                     None => Err(con::CON_AUTHORIZATION_EXPIRED),
                 },
+                AuthState::Approved if a.reauthorization => {
+                    let previous = e.device(&a.node_id);
+                    // §3.4.3 against the record as it is now (approve checked the approver's console:devices.recover)
+                    let row = reauthorize(previous, a)?;
+                    // the row must be the one approve decided: a same-key approval never redeems as a recovery (no
+                    // devices.recover check, no old fingerprint shown) and a recovery approval never as a same-key one
+                    if (row == Reauthorization::Recovery) != a.approved_as_recovery {
+                        tracing::warn!(
+                            f.device_authorization_id = %a.id,
+                            f.node_id = %a.node_id,
+                            f.refusal = "row_changed_since_approve",
+                            "console: re-authorization refused at redeem (CON_OWNER_CONFLICT)"
+                        );
+                        return Err(con::CON_OWNER_CONFLICT);
+                    }
+                    let Some(d) = previous else {
+                        return Err(con::CON_OWNER_CONFLICT);
+                    };
+                    let (Ok(node), Some(next_cg)) = (
+                        NodeId::parse_text(&a.node_id),
+                        d.credential_generation.checked_add(1),
+                    ) else {
+                        return Err(err::ERR_INTERNAL);
+                    };
+                    // SEAM-13 INV-ID-15: the credential is issued over the key this re-authorization's CSR proved, for
+                    // this console, node and the binding's own generation (§3.6.3: a re-authorization keeps it)
+                    let credential = match c.issuer.issue(
+                        &spki,
+                        &c.console_identity(),
+                        &node,
+                        d.binding_generation,
+                        now / 1000,
+                    ) {
+                        Ok(cr) => cr,
+                        Err(e) => {
+                            tracing::error!(
+                                f.device_authorization_id = %a.id,
+                                f.error = %e,
+                                "console: the management credential could not be issued"
+                            );
+                            return Err(err::ERR_INTERNAL);
+                        }
+                    };
+                    // the approval's set is the binding's delegation from now on; its revision moves only if it changed
+                    let delegation_revision = if a.delegated_actions == d.delegated_actions {
+                        d.delegation_revision
+                    } else {
+                        d.delegation_revision
+                            .checked_add(1)
+                            .ok_or(con::CON_BINDING_STALE)?
+                    };
+                    // §3.4.3, §3.6.3: the same binding (ID and generation), credential_generation + 1, every earlier
+                    // generation revoked (no overlap window: the old credential is not renewed but replaced); a recovery
+                    // also records the new MK and its key_epoch
+                    let device = RegisteredDevice {
+                        mk_spki_hex: a.mk_spki_hex.clone(),
+                        fingerprint: a.fingerprint.clone(),
+                        key_epoch: match row {
+                            Reauthorization::Recovery => a.key_epoch,
+                            Reauthorization::SameKey => d.key_epoch,
+                        },
+                        credential_generation: next_cg,
+                        credential_chain_der_hex: credential
+                            .chain
+                            .iter()
+                            .map(|der| hex(der.as_ref()))
+                            .collect(),
+                        credential_not_after_unix_s: credential.not_after,
+                        revoked_credential_floor: d
+                            .revoked_credential_floor
+                            .max(d.credential_generation),
+                        previous_credential_generation: None,
+                        previous_leaf_sha256_hex: None,
+                        overlap_until_unix_ms: None,
+                        last_renew_operation_key: None,
+                        delegated_actions: a.delegated_actions.clone(),
+                        delegation_revision,
+                        pending_delegation: None,
+                        state: "registered".to_owned(),
+                        device_authorization_id: a.id.clone(),
+                        revision: d.revision().saturating_add(1),
+                        ..d.clone()
+                    };
+                    tracing::info!(
+                        f.node_id = %device.node_id,
+                        f.binding_generation = device.binding_generation,
+                        f.credential_generation = device.credential_generation,
+                        f.revoked_credential_floor = device.revoked_credential_floor,
+                        f.recovery = row == Reauthorization::Recovery,
+                        "console: binding re-authorized; the earlier credential generations are revoked"
+                    );
+                    let redeemed = DeviceAuthorization {
+                        state: AuthState::Redeemed,
+                        redeemed_unix_ms: Some(now),
+                        ..polled
+                    };
+                    let record = super::audit::record(
+                        e,
+                        c.store.console_id_bytes(),
+                        now,
+                        &redeemed_draft(a, &device, DELIVERY_FIRST)?,
+                    )?;
+                    // one durable batch, as for a first registration; the old credential's live session ends after it
+                    Ok((
+                        vec![
+                            Rec::Authorization(redeemed),
+                            Rec::Device(device.clone()),
+                            record,
+                        ],
+                        Ok((device, true)),
+                    ))
+                }
                 AuthState::Approved => {
                     if registered_under_another_mk(e, a)
                         || e.device(&a.node_id)
@@ -1493,6 +1765,8 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         observed_roles: Vec::new(),
                         role_assignment: false,
                         roles_as_of_unix_ms: None,
+                        // the registered MK's epoch, which a later recovery must exceed (§3.4.3)
+                        key_epoch: a.key_epoch,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1513,7 +1787,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                             Rec::Device(device.clone()),
                             record,
                         ],
-                        Ok(device),
+                        Ok((device, false)),
                     ))
                 }
                 AuthState::Redeemed => {
@@ -1534,7 +1808,10 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                                 now,
                                 &redeemed_draft(a, d, DELIVERY_REDELIVERY)?,
                             )?;
-                            Ok((vec![Rec::Authorization(polled), record], Ok(d.clone())))
+                            Ok((
+                                vec![Rec::Authorization(polled), record],
+                                Ok((d.clone(), false)),
+                            ))
                         }
                         _ => Err(con::CON_AUTHORIZATION_CONSUMED),
                     }
@@ -1544,7 +1821,11 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
     })
     .await;
     match done {
-        Ok(Ok(Ok(device))) => {
+        Ok(Ok(Ok((device, reauthorized)))) => {
+            if reauthorized {
+                // §3.4.3: the old credential is revoked; a live session under it ends now that the batch is durable
+                console.channels.revoke(&device.node_id);
+            }
             tracing::info!(
                 f.node_id = %device.node_id,
                 f.binding_generation = device.binding_generation,
