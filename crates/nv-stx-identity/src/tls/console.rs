@@ -13,8 +13,8 @@
 //! 4. when the pin has an SPKI hash, the leaf's SubjectPublicKeyInfo hashes to it
 //!    ([`CertificateError::ApplicationVerificationFailure`]).
 //!
-//! The card maps these (G3): 1, 2 and 4 to `ID_CERT_CHAIN_INVALID`, an expired leaf to `ID_CERT_EXPIRED`, 3 to
-//! `CON_WRONG_CONSOLE`.
+//! The card maps these (G3): 1, 2 and 4 to `ID_CERT_CHAIN_INVALID`, an expired leaf to `ID_CERT_EXPIRED`, a leaf not
+//! yet valid ([`CertificateError::NotValidYet`]) to `ID_TIME_UNTRUSTED` (CT-CON-42), 3 to `CON_WRONG_CONSOLE`.
 //!
 //! The `nvcc/1` channel (S1.9 C1b-2, R-C9) dials with [`console_channel_client_config`]: the same profile and verifier,
 //! ALPN exactly `h2`, and the card's management credential as the client certificate.

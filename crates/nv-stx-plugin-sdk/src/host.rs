@@ -202,7 +202,8 @@ impl JobHandle {
     }
 
     /// Records `progress` (at most [`CHECKPOINT_MAX`] bytes, refused before sending otherwise) as the job's checkpoint
-    /// (method 0x0008), replacing the last one. Errors as for [`Self::heartbeat`].
+    /// (method 0x0008), replacing the last one. Errors as for [`Self::heartbeat`]. The host writes at most one checkpoint
+    /// per job attempt per second; a sooner one is refused (`EXT_DEPENDENCY_UNAVAILABLE`) and not recorded.
     pub fn checkpoint(&self, progress: &[u8]) -> Result<(), HostError> {
         rt::checkpoint(&self.0, progress).map_err(HostError::from_rt)
     }
@@ -303,6 +304,11 @@ pub(crate) fn emit_counter(name: &str, delta: u64) -> Result<(), HostError> {
         ))
     })?;
     rt::emit_metric(name, delta, rt::METRIC_KIND_COUNTER).map_err(HostError::from_rt)
+}
+
+/// One signed POST to a configured webhook destination (the contexts' `webhook`; S4.23 slice 2 piece A).
+pub(crate) fn webhook(destination: &str, delivery_id: &str, body: &[u8]) -> Result<u16, HostError> {
+    rt::webhook(destination, delivery_id, body).map_err(HostError::from_rt)
 }
 
 /// The running invocation's correlation as a key (the contexts' `correlation_key`).

@@ -1,0 +1,34 @@
+{
+  "x-nv-stx-seam": "SEAM-14",
+  "x-nv-stx-seam-version": "1.0",
+  "schema": "nv-stx.auz.roles-builtin.v1",
+  "description": "SEAM-14 §3.9 built-in roles. Append-only: a role's id, name and scope kind are never changed or reused; custom roles may only narrow these action sets. A built-in RoleId is reserved: its first fourteen bytes are zero (a CSPRNG-drawn custom RoleId never is in practice). Hand-written for S4.7 slice S1 (WP-D3-07) until codegen. `namespace.key-admin` holds only the namespace security-profile update and is never combined with `namespace.admin` in a preset (SEAM-14 §3.9 role table; MVP §18 L1321: storage and key administrators separate). crates/nv-stx-auth/src/catalogue.rs mirrors it; crates/nv-stx-auth/tests/auz_catalogue.rs holds the two equal.",
+  "roles": [
+    {
+      "id": "0000000000000000000000000000010d",
+      "name": "namespace.key-admin",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "actions": [
+        "mgmt:namespaces.security_profile.update"
+      ],
+      "never_combined_with": [
+        "namespace.admin"
+      ]
+    },
+    {
+      "id": "0000000000000000000000000000010b",
+      "name": "namespace.admin",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "actions": [
+        "nvstx:GetBucketLimits",
+        "nvstx:PutBucketLimits",
+        "mgmt:namespaces.observability.racks.read"
+      ],
+      "never_combined_with": [
+        "namespace.key-admin"
+      ]
+    }
+  ]
+}

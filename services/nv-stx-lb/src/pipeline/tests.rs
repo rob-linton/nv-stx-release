@@ -2591,6 +2591,125 @@ fn bucket_limits_are_the_owners_and_never_reach_another_namespace() {
     }
 }
 
+/// (S4.7 slice 3) A NamespaceRoleBinding `0x43` body for `subject` holding `role` at `scope` (tenant, namespace).
+fn binding(
+    subject: nv_stx_metadata::records::role_binding::binding_subject::Subject,
+    role: [u8; 16],
+    scope: ([u8; 16], [u8; 16]),
+) -> nv_stx_metadata::records::role_binding::NamespaceRoleBinding {
+    use nv_stx_metadata::records::role_binding::{
+        BindingScope, BindingScopeKind, NamespaceRoleBinding, RoleBindingState,
+    };
+    NamespaceRoleBinding {
+        binding_id: vec![0xB1; 16],
+        subject: Some(subject),
+        role_id: role.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::Namespace as i32,
+            tenant_id: scope.0.to_vec(),
+            namespace_id: scope.1.to_vec(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: OWNER.to_vec(),
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: None,
+    }
+}
+
+/// S4.7 slice 3 (SEAM-14 §3.9, §3.11.1; the XO's integrate-first slice): `namespace.admin` reaches the bucket limits on
+/// the live route. The member's own Active binding arrives in read #2's answer (SEAM-03 `PolicyStateAnswer` field 11)
+/// and the owner-only evaluator allows the limits actions through `rbac::effective_permission`.
+/// ALLOW: a member who does not own the bucket, holding `namespace.admin` on the endpoint's namespace, is authorized for
+/// GetBucketLimits and PutBucketLimits.
+/// DENY (the same member, the same requests, 403 `AUZ_DENIED` at authorization): no binding (the owner-only test
+/// above); `namespace.key-admin` instead; `namespace.admin` with a time bound (no trusted time reaches the decision) or
+/// a `not_after_ns`; on another namespace; held by another principal; held by a group the member may belong to.
+#[test]
+fn namespace_admin_reaches_the_bucket_limits_and_nothing_else_does() {
+    use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
+    use nv_stx_metadata::records::role_binding::{
+        BindingCondition, binding_condition::Condition, binding_subject::Subject,
+    };
+    let other = || Subject::PrincipalId(OTHER.to_vec());
+    let lim0 = Some("\"lim-0\"");
+    let reqs = || {
+        vec![
+            (
+                limits_req("GET", "own", OTHER_KEY, OTHER_SECRET, None, 0),
+                Vec::new(),
+            ),
+            (
+                limits_req(
+                    "PUT",
+                    "own",
+                    OTHER_KEY,
+                    OTHER_SECRET,
+                    lim0,
+                    LIMITS_UNSET.len(),
+                ),
+                LIMITS_UNSET.to_vec(),
+            ),
+        ]
+    };
+    // ALLOW
+    let mut w = world();
+    w.role_bindings = vec![(A, binding(other(), ROLE_NAMESPACE_ADMIN, (T, A)))];
+    let (a, _, _) = answers_with_bodies("p-ns-admin-limits", w, reqs());
+    assert_eq!(a[0].op, Some(S3OperationId::GetBucketLimits));
+    assert_authorized(&a[0], "namespace.admin's GetBucketLimits");
+    assert_eq!(a[1].op, Some(S3OperationId::PutBucketLimits));
+    assert_authorized(&a[1], "namespace.admin's PutBucketLimits");
+    // DENY
+    let mut timed = binding(other(), ROLE_NAMESPACE_ADMIN, (T, A));
+    timed.conditions = vec![BindingCondition {
+        condition: Some(Condition::NotAfterMs(4_102_444_800_000)),
+    }];
+    let mut expiring = binding(other(), ROLE_NAMESPACE_ADMIN, (T, A));
+    expiring.not_after_ns = Some(4_102_444_800_000_000_000);
+    let cases = [
+        (
+            "namespace.key-admin",
+            binding(other(), ROLE_NAMESPACE_KEY_ADMIN, (T, A)),
+        ),
+        ("a time-bound namespace.admin", timed),
+        ("an expiring namespace.admin", expiring),
+        (
+            "namespace.admin on another namespace",
+            binding(other(), ROLE_NAMESPACE_ADMIN, (T, B)),
+        ),
+        (
+            "another principal's namespace.admin",
+            binding(
+                Subject::PrincipalId(vec![0x53; 16]),
+                ROLE_NAMESPACE_ADMIN,
+                (T, A),
+            ),
+        ),
+        (
+            "a group's namespace.admin",
+            binding(
+                Subject::GroupId(vec![0x61; 16]),
+                ROLE_NAMESPACE_ADMIN,
+                (T, A),
+            ),
+        ),
+    ];
+    for (what, b) in cases {
+        let mut w = world();
+        w.role_bindings = vec![(A, b)];
+        let (a, _, _) = answers_with_bodies("p-ns-admin-limits-deny", w, reqs());
+        for x in &a {
+            assert_refused(x, 403, "AccessDenied", what);
+            assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+            assert_eq!(x.stage, Stage::Authz, "{what}");
+        }
+    }
+}
+
 /// [`grant_script`] for the bucket-limits operations (SEAM-21 slice 1), answering a `Bucket` `Dispatch` the way storage
 /// does (`exec/serve.rs` `get_bucket_limits` / `put_bucket_limits`) over a bucket whose limits document is at
 /// generation 3: a `GET_LIMITS` is `BucketDone` with [`LIMITS_VIEW`] and no commit; a `PUT_LIMITS` naming another
@@ -9288,6 +9407,210 @@ fn exec_answers_with(
     a
 }
 
+/// [`exec_answers_with`] for requests that carry a body (DeleteObjects): each `(head, body)` on its own connection.
+fn exec_answers_bodies(
+    tag: &str,
+    d: &Arc<Double>,
+    deleted: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    reqs: Vec<(Vec<u8>, Vec<u8>)>,
+) -> Vec<Answer> {
+    let (c, storage) = case(tag);
+    let sc = delete_script(&storage, d, Duration::ZERO, Arc::clone(deleted), None);
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for (head, body) in reqs {
+                let mut conn = tokio::io::join(&body[..], Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// `base64(md5(body))`, the `Content-MD5` a DeleteObjects body needs (RFC 4648 standard alphabet, padded; checked against
+/// Python's `base64.b64encode(hashlib.md5(DEL_BODY).digest())` = `DEL_MD5` below).
+fn content_md5(body: &[u8]) -> String {
+    use md5::Digest as _;
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let d: [u8; 16] = md5::Md5::digest(body).into();
+    let mut out = String::new();
+    for c in d.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(char::from(A[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// S4.6 (WP-D3-06, the dated slice "DeleteObjects VersionId"), security-relevant: an entry naming a `VersionId` is
+/// decided as `s3:DeleteObjectVersion` and removes exactly that version, as `DELETE ?versionId=` does.
+/// ALLOW: the owner's entry naming a versioned ID is resolved under that selector, deleted, and reported `Deleted` with
+/// its `VersionId`; an entry whose `VersionId` is not canonical is that entry's `<Error>` (`InvalidArgument`, with its
+/// `VersionId`), never resolved and never a current-version delete; a named delete marker is reported with
+/// `DeleteMarker` and `DeleteMarkerVersionId`.
+/// DENY: a key restricted to `s3:DeleteObject` is refused a version entry: as the first entry the whole request is `403`
+/// with no read and no DELETE; after an accepted key entry, that version entry alone is `AccessDenied`.
+/// PRESERVE: the same key's key entry is still deleted.
+#[test]
+fn delete_objects_version_entries_are_decided_as_delete_object_version_and_remove_only_that_version()
+ {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    assert_eq!(
+        content_md5(DEL_BODY),
+        DEL_MD5,
+        "harness: the Content-MD5 encoder"
+    );
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let req = |akid: &str, secret: &str, body: &str| {
+        let body = body.as_bytes().to_vec();
+        let md5 = content_md5(&body);
+        (delete_objects("own", akid, secret, &body, &md5), body)
+    };
+    let delete_only = || {
+        let mut d = world().serving_plan();
+        d.restrictions[0].2 = vec!["s3:DeleteObject".into()];
+        d
+    };
+    let doc = |a: &Answer| String::from_utf8(a.response.body.clone()).unwrap();
+    // ALLOW: the owner's version entry and a malformed one
+    let d = Arc::new(world().serving_plan());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid",
+        &d,
+        &deleted,
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object>\
+                 <Object><Key>k</Key><VersionId>bad</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (200, Stage::Served),
+        "{:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    let x = doc(&a[0]);
+    assert!(
+        x.contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId></Deleted>"
+        )),
+        "{x}"
+    );
+    assert!(
+        x.contains("<Error><Key>k</Key><VersionId>bad</VersionId><Code>InvalidArgument</Code>"),
+        "{x}"
+    );
+    assert_eq!(
+        *d.resolved_versions.lock().unwrap(),
+        vec![PublicVersionSelector::Id(t)],
+        "only the canonical version was resolved"
+    );
+    assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()], "one DELETE");
+    // ALLOW: a named delete marker is reported as one
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+    let a = exec_answers_bodies(
+        "p-dovid-marker",
+        &Arc::new(marked),
+        &Arc::default(),
+        vec![req(
+            OWNER_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    assert!(
+        doc(&a[0]).contains(&format!(
+            "<Deleted><Key>k</Key><VersionId>{v}</VersionId><DeleteMarker>true</DeleteMarker>\
+             <DeleteMarkerVersionId>{v}</DeleteMarkerVersionId></Deleted>"
+        )),
+        "{}",
+        doc(&a[0])
+    );
+    // DENY: s3:DeleteObject alone, a version entry first: the whole request, nothing read or deleted
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-deny",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!("<Delete><Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"),
+        )],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code),
+        (403, Stage::Authz, auz::AUZ_DENIED.into())
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0, "no read");
+    assert!(deleted.lock().unwrap().is_empty(), "no DELETE");
+    // PRESERVE + DENY: that key's key entry is deleted; its version entry after it is that entry's AccessDenied
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_bodies(
+        "p-dovid-mixed",
+        &d,
+        &deleted,
+        vec![req(
+            GET_ONLY_KEY,
+            SECRET,
+            &format!(
+                "<Delete><Object><Key>k</Key></Object>\
+                 <Object><Key>k</Key><VersionId>{v}</VersionId></Object></Delete>"
+            ),
+        )],
+    );
+    assert_eq!(a[0].response.status, 200, "{}", s3_code(&a[0]));
+    let x = doc(&a[0]);
+    assert!(x.contains("<Deleted><Key>k</Key></Deleted>"), "{x}");
+    assert!(
+        x.contains(&format!(
+            "<Error><Key>k</Key><VersionId>{v}</VersionId><Code>AccessDenied</Code>"
+        )),
+        "{x}"
+    );
+    assert_eq!(
+        *deleted.lock().unwrap(),
+        vec![b"k".to_vec()],
+        "the key entry only"
+    );
+}
+
 /// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant: a DELETE naming a version
 /// (`?versionId=`) is decided as `s3:DeleteObjectVersion` and removes exactly that version.
 /// ALLOW: the owner's DELETE of a versioned ID and of `null` is resolved under the request's selector, dispatched with an
@@ -9426,6 +9749,113 @@ fn a_named_version_delete_is_decided_as_delete_object_version_and_removes_only_i
         404,
         "NoSuchVersion",
         "the DELETE of a version CP-019 does not find",
+    );
+}
+
+/// [`exec_answers_with`] over a storage offering bit 22, also returning, per accepted decision, whether it carries an
+/// allowed GOVERNANCE bypass (the pipeline's probe).
+fn vdel_bypass(tag: &str, d: Double, heads: Vec<Vec<u8>>) -> (Vec<Answer>, Vec<bool>) {
+    let d = Arc::new(d);
+    let deleted = Arc::default();
+    let (c, storage) = case(tag);
+    let mut sc = delete_script(&storage, &d, Duration::ZERO, deleted, None);
+    sc.delete_version = true;
+    let ((a, bypass), held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            let bypass = p.probe.bypass.lock().unwrap().clone();
+            (out, bypass)
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    (a, bypass)
+}
+
+/// S4.6 (SEAM-06 §3.14.2; the XO's both halves at the lb), security-relevant: `x-amz-bypass-governance-retention:
+/// true` on a DELETE naming a version asks SEAM-14 for `s3:BypassGovernanceRetention` on the same snapshot, and only an
+/// allowed second decision lets the relay ask the kernel for `DELETE | RETENTION_BYPASS` (storage lifts a GOVERNANCE
+/// retention only for that bit; object-io's `a_governance_version_is_removed_only_with_the_bypass_and_compliance_never`).
+/// DENY: owner-only authorization never allows the bypass, so the header alone carries none; with CP-018 granting it, a
+/// version DELETE without the header carries none; a key DELETE with the header asks for none and is `501`.
+/// ALLOW: CP-018 granting the owner the action, a version DELETE with the header carries the bypass. Each version DELETE
+/// is still served (`204`; this storage double holds no retention).
+#[test]
+fn a_version_delete_asks_for_the_governance_bypass_only_with_the_header_and_the_permission() {
+    let v =
+        nv_stx_types::version::PublicVersionId::Versioned(nv_stx_types::version::VersionToken::of(
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap(),
+        ))
+        .to_string();
+    let q = format!("versionId={v}");
+    const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+    let del = |q: &str, h: &[(&str, &str)]| {
+        signed_query_at("DELETE", NAME, "/own/k", q, h, OWNER_KEY, SECRET, 0)
+    };
+    // DENY: owner-only, header sent
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-owner",
+        world().serving_plan(),
+        vec![del(&q, &[BYPASS])],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(bypass, vec![false], "owner-only never allows the bypass");
+    // CP-018 granting the owner s3:BypassGovernanceRetention
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let owner = nv_stx_types::id::PrincipalId::from_bytes(OWNER)
+        .unwrap()
+        .to_text();
+    let granted = || {
+        let mut w = world().serving_plan();
+        w.selection = Sel::Cp018;
+        w.policy_document = Some(
+            format!(
+                r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{owner}"}}],"actions":["s3:BypassGovernanceRetention"],"resources":[{{"prefix":""}}]}}]}}"#
+            )
+            .into_bytes(),
+        );
+        w
+    };
+    let (a, bypass) = vdel_bypass(
+        "p-vdel-byp-grant",
+        granted(),
+        vec![del(&q, &[BYPASS]), del(&q, &[])],
+    );
+    for (i, x) in a.iter().enumerate() {
+        assert_eq!(x.response.status, 204, "{i}: {}", s3_code(x));
+    }
+    assert_eq!(
+        bypass,
+        vec![true, false],
+        "ALLOW with the header and the permission; DENY without the header"
+    );
+    // DENY: a key DELETE with the header can lift nothing: decided without a bypass, then 501 at normalisation
+    let (a, bypass) = vdel_bypass("p-vdel-byp-key", granted(), vec![del("", &[BYPASS])]);
+    assert_refused(
+        &a[0],
+        501,
+        "NotImplemented",
+        "the bypass header on a key DELETE",
+    );
+    assert_eq!(
+        bypass,
+        vec![false],
+        "a key DELETE never asks for the bypass"
     );
 }
 

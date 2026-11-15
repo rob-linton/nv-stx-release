@@ -111,11 +111,8 @@ pub(crate) fn admitted_release(
 }
 
 /// The admitted release of a role (SEAM-19 §3.9 `roles/<role>/active -> ../../releases/<d>`), by the module's rule
-/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it.
-#[allow(
-    dead_code,
-    reason = "the helper's role-unit UnitControl reads it; the agent's provider supervisors do not"
-)]
+/// with `roles/` in place of `installations/`: the helper's role-unit `UnitControl` checks `expected_release` against it,
+/// and the agent's storage launch (`mgmt::storage_launch`) names it as that `expected_release`.
 pub(crate) fn admitted_role_release(
     r: &ReleaseRoot<'_>,
     (role, entrypoint): (&str, &str),
@@ -181,7 +178,7 @@ fn admitted_below(
 }
 
 /// The release directory name an `active` link's `target` names: exactly `../../releases/<name>` or the absolute
-/// `<root>/<state>/releases/<name>`, with no further `/` and never `.` or `..`.
+/// `<root>/<state>/releases/<name>`, with no further `/` and never `.` or `..` (`<name>` one plain component).
 fn active_name<'t>(r: &ReleaseRoot<'_>, target: &'t str) -> Result<&'t str, String> {
     let mut abs = r.root_path.to_path_buf();
     abs.extend(r.state);
@@ -197,10 +194,12 @@ fn active_name<'t>(r: &ReleaseRoot<'_>, target: &'t str) -> Result<&'t str, Stri
     Ok(name)
 }
 
-/// The largest `roles/<role>/generation` file: 2^53 - 1 has 16 digits, plus the newline.
+/// The largest `roles/<role>/generation` or `installations/<instance>/generation` file the readers take: the helper's
+/// bound, 2^53 - 1 has 16 digits, plus the newline, with room.
 const MAX_GENERATION_FILE: u64 = 32;
 
-/// Opens the directory `name` beneath `parent` as [`dir_at`] does, or `None` when it does not exist.
+/// Opens the directory `name` beneath `parent` as [`dir_at`] does, or `None` when it does not exist (any other failure
+/// stays an error).
 fn dir_at_if(parent: &OwnedFd, name: &str, owner: u32) -> Result<Option<OwnedFd>, String> {
     match openat(
         parent,
@@ -314,6 +313,122 @@ pub(crate) fn role_state(
         Err(e) => return Err(format!("roles/{role}/generation: {e}")),
     };
     Ok((active, generation))
+}
+
+/// What `installations/<instance>/` holds now, read and never written (the agent's restart reconciliation of an
+/// installation left `activating`, SEAM-19 §3.17 "Crash recovery"): the release the `active` link names and the
+/// `generation` file's value. `None` is an absent entry (an absent `installations/<instance>/` gives both `None`, the
+/// state before any activation). The two are written by `ActivateGeneration` alone, link first, generation second.
+#[allow(
+    dead_code,
+    reason = "only activation_disk, which the helper does not call"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActivationDisk {
+    pub(crate) link: Option<ArtifactDigest>,
+    pub(crate) generation: Option<u64>,
+}
+
+/// Reads [`ActivationDisk`] for `instance` by the module's walk: every directory beneath its parent with `O_NOFOLLOW`,
+/// owned by the expected uid and not group- or other-writable; the link a symlink of that owner whose target follows
+/// the module's rule; the generation file a regular file of that owner, not group- or other-writable, holding one
+/// decimal generation and a newline, with no leading zero and at most `MAX_GENERATION` (the helper's rule). The release
+/// directory itself is not opened. Anything else is an error, never an absent entry.
+#[allow(
+    dead_code,
+    reason = "the agent's restart reconciliation reads it; the helper writes these entries and never reads them here"
+)]
+pub(crate) fn activation_disk(
+    r: &ReleaseRoot<'_>,
+    instance: &str,
+) -> Result<ActivationDisk, String> {
+    const NONE: ActivationDisk = ActivationDisk {
+        link: None,
+        generation: None,
+    };
+    trusted(
+        r.root,
+        "the root directory",
+        r.owner_uid,
+        FileType::Directory,
+    )?;
+    let mut state = None;
+    for c in r.state {
+        let parent = state.as_ref().unwrap_or(r.root);
+        state = Some(dir_at(parent, c, r.owner_uid)?);
+    }
+    let state = state.as_ref().unwrap_or(r.root);
+    let Some(installs) = dir_at_if(state, "installations", r.owner_uid)? else {
+        return Ok(NONE);
+    };
+    let Some(inst) = dir_at_if(&installs, instance, r.owner_uid)? else {
+        return Ok(NONE);
+    };
+    let link = match openat(
+        &inst,
+        "active",
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(format!("installations/{instance}/active: {e}")),
+        Ok(fd) => {
+            // a symlink's own mode is always 0777: its type and owner are checked, as `admitted_release` does
+            let st = fstat(&fd).map_err(|e| format!("active: fstat: {e}"))?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Symlink || st.st_uid != r.owner_uid
+            {
+                return Err(format!(
+                    "installations/{instance}/active is not a symlink owned by uid {}",
+                    r.owner_uid
+                ));
+            }
+            let target = readlinkat(&inst, "active", Vec::new())
+                .map_err(|e| format!("installations/{instance}/active: readlink: {e}"))?;
+            let target = target
+                .to_str()
+                .map_err(|_| "the active target is not UTF-8".to_owned())?;
+            Some(release_dir_digest(active_name(r, target)?)?)
+        }
+    };
+    let generation = match openat(
+        &inst,
+        "generation",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(Errno::NOENT) => None,
+        Err(e) => return Err(format!("installations/{instance}/generation: {e}")),
+        Ok(fd) => {
+            trusted(
+                &fd,
+                "the generation file",
+                r.owner_uid,
+                FileType::RegularFile,
+            )?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(
+                    std::fs::File::from(fd),
+                    MAX_GENERATION_FILE.saturating_add(1),
+                ),
+                &mut bytes,
+            )
+            .map_err(|e| format!("installations/{instance}/generation: {e}"))?;
+            let g = std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|t| t.strip_suffix('\n'))
+                .filter(|t| {
+                    !t.is_empty() && !t.starts_with('0') && t.bytes().all(|c| c.is_ascii_digit())
+                })
+                .and_then(|t| t.parse::<u64>().ok())
+                .filter(|g| *g <= nv_stx_config::helper::MAX_GENERATION)
+                .ok_or_else(|| {
+                    format!("installations/{instance}/generation is not one decimal generation")
+                })?;
+            Some(g)
+        }
+    };
+    Ok(ActivationDisk { link, generation })
 }
 
 #[cfg(test)]

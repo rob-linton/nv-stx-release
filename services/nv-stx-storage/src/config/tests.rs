@@ -103,6 +103,17 @@ pub(crate) fn valid_config(tag: &str) -> StorageConfig {
     parse_t(&file(values(tag), ROLE)).expect("a valid configuration")
 }
 
+/// [`valid_config`]'s values changed by `set`, parsed by this build's parser (another module's test of a start step
+/// that reads a key; S6.29 q121's start limits).
+pub(crate) fn config_with(
+    tag: &str,
+    set: impl FnOnce(&mut Value),
+) -> Result<StorageConfig, StorageConfigError> {
+    let mut v = values(tag);
+    set(&mut v);
+    parse_t(&file(v, ROLE))
+}
+
 /// S1.17: [`valid_config`] parsed with `authz.cp018_provider = release` (`None`: the key absent), for a test of the
 /// start's admission step.
 #[cfg(feature = "provider-cp-018")]
@@ -946,6 +957,43 @@ fn the_independent_writers_golden_config_decodes() {
 }
 
 #[test]
+fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
+    // S1.6 (SEAM-19 §3.10, the §3.5 layout `current.json -> effective-<gen>.json`): the file nv-stx-config renders and
+    // nv-stx-runtime installs is the one this role's `--config` reads, through the link, and a new generation
+    // switches it.
+    let d = std::env::temp_dir().join(format!("nvstx-storage-s16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("scratch");
+    let none = std::collections::BTreeMap::new();
+    let release = "ab".repeat(32);
+    let gen4 = nv_stx_config::effective::render(ROLE, 4, &release, "bed-1", values("s16"), &none)
+        .expect("render");
+    // the writer's bytes are the hand-built envelope's (the same canonical form and digest)
+    assert_eq!(gen4, file(values("s16"), ROLE));
+    nv_stx_runtime::effective_file::install(&d, 4, &gen4, 0o440, None).expect("install");
+    let current = d.join(nv_stx_runtime::effective_file::CURRENT);
+    assert_eq!(
+        std::fs::read_link(&current).expect("a link"),
+        PathBuf::from("effective-4.json")
+    );
+    // `load` opens the path as given, following the link
+    let read = std::fs::read(&current).expect("read through the link");
+    assert_eq!(read, gen4);
+    let c4 = parse_t(&read).expect("the role starts from the written file");
+    #[cfg(not(feature = "bed-file-identity"))]
+    assert_eq!(load(&current).expect("load"), c4);
+    let mut v5 = values("s16");
+    v5["pools"] = json!(["/mnt/nvme1"]);
+    let gen5 =
+        nv_stx_config::effective::render(ROLE, 5, &release, "bed-1", v5, &none).expect("render");
+    nv_stx_runtime::effective_file::install(&d, 5, &gen5, 0o440, None).expect("install 5");
+    let c5 = parse_t(&std::fs::read(&current).expect("read")).expect("generation 5");
+    assert_eq!(c5.pools, vec![PathBuf::from("/mnt/nvme1")]);
+    assert_ne!(c4, c5);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn an_oversized_file_is_refused_by_load() {
     // DENY: load reads at most MAX_FILE_BYTES + 1 and the envelope parser refuses the excess
     let d = std::env::temp_dir().join(format!("nvstx-storage-config-big-{}", std::process::id()));
@@ -1620,6 +1668,43 @@ fn the_storage_config_takes_the_small_record_lane_count() {
         refused(v).rule(),
         "DEP_CONFIG_UNKNOWN_KEY",
         "the old bed-only key"
+    );
+}
+
+/// `[metadata] large_record_lanes` is a product key (XO ruling, 14 Nov 2026). ALLOW: every build takes it, 1 to 8 (1
+/// and 8 the bounds); absent is 4, the measured default. DENY: 0 and 9 are refused (exit 78) naming the key, never
+/// clamped; the old bed-only name `bench_large_record_lanes` is an unknown key in every build (no alias).
+#[test]
+fn the_storage_config_takes_the_large_record_lane_count_default_4() {
+    assert_eq!(DEFAULT_LARGE_RECORD_LANES, 4);
+    assert_eq!(
+        parse_t(&file(values("large-lanes-absent"), ROLE))
+            .expect("valid")
+            .large_record_lanes,
+        4,
+        "absent: the measured default"
+    );
+    for n in [1u8, 2, 4, 8] {
+        let mut v = values("large-lanes");
+        v["metadata"]["large_record_lanes"] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").large_record_lanes,
+            n
+        );
+    }
+    for n in [0u8, 9] {
+        let mut v = values("large-lanes-bad");
+        v["metadata"]["large_record_lanes"] = json!(n);
+        let e = refused(v);
+        assert_eq!(e.rule(), "DEP_CONFIG_INVALID", "{n}");
+        assert!(e.to_string().contains(LARGE_RECORD_LANES_KEY), "{e}");
+    }
+    let mut v = values("large-lanes-old");
+    v["metadata"]["bench_large_record_lanes"] = json!(2);
+    assert_eq!(
+        refused(v).rule(),
+        "DEP_CONFIG_UNKNOWN_KEY",
+        "the old bed-only name"
     );
 }
 

@@ -45,6 +45,7 @@ const STRANGER: u8 = 0x13;
 /// What an lb reads for a request by `p`, with `doc` as the bucket's policy (SEAM-14 §3.12 keys, each `Present`).
 fn snap(p: u8, doc: Option<&str>) -> PolicySnapshot {
     PolicySnapshot {
+        role_grants: None,
         scope: scope(),
         bucket: Some(bucket()),
         policy_generation: PolicyGeneration::new(7).unwrap(),

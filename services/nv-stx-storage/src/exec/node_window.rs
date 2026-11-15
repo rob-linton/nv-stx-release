@@ -18,7 +18,11 @@
 //!   merged silently; the process's epoch is the stored one plus 1.
 //! - **Start:** nothing is rewritten before the crash replay finished ([`NodeWindows::ready`]); then every namespace
 //!   of the bed source is settled ([`NodeWindows::settle`]): a row the crashed process left listing buckets is
-//!   rewritten without them, so they stop holding readers elsewhere.
+//!   rewritten without them, so they stop holding readers elsewhere. S6.23 restart replay: a bucket holding an
+//!   answered PUT the replay left unpublished for a later start stays listed, its mark held
+//!   ([`NodeWindows::hold_replayed`]), so no other node serves or deletes around it before it lands. One row has one
+//!   mark, so from then on that row lists no other bucket's new write (it takes two-sync,
+//!   [`NodeWindows::held_elsewhere`]): only the held bucket stays unsettled for other nodes.
 //!
 //! - **The barrier** (q90 Q3, [`NodeWindows::hold_for`]): another node's read, DELETE, Complete or DeleteBucket of a
 //!   bucket waits while this node's row lists it and has not settled past the request's arrival, then is refused
@@ -44,9 +48,25 @@
 //!   - **Confirmed buckets.** A bucket skips the handshake only after one finished while it stayed listed. A drop
 //!     clears it.
 //!
+//! - **The planned leave** (S6.23; S6.22 design §5.2, "stop admissions, publish the window, leave";
+//!   [`NodeWindows::leave`]). At a stop (`SIGTERM`), once the listeners are closed, no bucket is listed any more (a
+//!   one-sync write still arriving takes two-sync), this node's pending places are given up to [`LEAVE_BOUND`] to
+//!   publish, and every row is rewritten without its drained buckets. A stopped node therefore holds no bucket on the
+//!   other nodes; a place still pending at the bound keeps its bucket listed (fail closed) until this node's restart
+//!   replay publishes it. A held bucket (restart replay above, or a refused live publication) stays listed through
+//!   the leave too, without waiting for the bound: its row is never written empty (nor departed, below) while it
+//!   holds one.
+//!   - **Departed rows.** From the moment the leave begins this process serves no read from its cache
+//!     ([`NodeWindows::fast_pass`] refuses, the refreshes stop), so each row it rewrites with no bucket carries
+//!     [`NODE_WINDOW_DEPARTED`], the empty rows included. Another node's listing handshake skips a departed row
+//!     instead of waiting `LEASE + MARGIN` for a `seen` that never moves. The next process rewrites its row without the
+//!     bit (its first refresh, or a listing) and takes a cache lease only from a snapshot holding that non-departed
+//!     row, so a writer that skipped the departed row was ordered before anything the new cache serves.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
-//! keep waiting elsewhere); a writer that is down holds its buckets on every other node until it restarts.
+//! keep waiting elsewhere); a writer that crashed, or stopped with a place pending past [`LEAVE_BOUND`], holds its
+//! buckets on every other node until it restarts.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,7 +75,7 @@ use std::time::{Duration, Instant};
 
 use nv_stx_errors::NvStxError;
 use nv_stx_metadata::records::node_window::{
-    MAX_WINDOW_BUCKETS, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
+    MAX_WINDOW_BUCKETS, NODE_WINDOW_DEPARTED, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NodeId};
@@ -73,6 +93,12 @@ pub(crate) const LEASE: Duration = Duration::from_millis(500);
 pub(crate) const MARGIN: Duration = Duration::from_millis(500);
 /// q90 Q4: the handshake's re-read interval.
 pub(crate) const POLL: Duration = Duration::from_millis(10);
+/// S6.23 planned leave: the longest a stop waits for this node's pending places to publish before it rewrites its rows
+/// (a place still pending keeps its bucket listed). Well inside systemd's default 90 s stop timeout.
+pub(crate) const LEAVE_BOUND: Duration = Duration::from_secs(10);
+/// S6.23 restart replay: the floor of a held bucket ([`NodeWindows::hold_replayed`]). Its write's order is not known as
+/// a TSO here (a carrier's stamp may predate A2), so the row's mark stays at the least value the body allows.
+pub(crate) const HELD_FLOOR: u64 = 1;
 
 /// q90 Q4 (XO plan-check F3): the clock of the read lease and the handshake. CLOCK_BOOTTIME keeps counting through a
 /// suspend or a VM pause, so a resumed node never believes a stale lease is live.
@@ -243,6 +269,59 @@ enum Listing {
     Confirmed,
     Unconfirmed,
     Failed,
+    /// S6.23 (review M1): the row holds another bucket ([`NodeWindows::held_elsewhere`]); nothing written.
+    Held,
+}
+
+/// What a planned leave ([`NodeWindows::leave`]) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Rows rewritten with no bucket, as departed ([`NODE_WINDOW_DEPARTED`]).
+    pub(crate) cleared: usize,
+    /// Buckets still listed when the leave ended (each holds a place pending at the bound, or is held:
+    /// [`NodeWindows::hold_replayed`]; a later start's replay publishes it).
+    pub(crate) kept: usize,
+    /// Rows left listing buckets (busy at the bound, holding a held bucket, or not loaded or written).
+    pub(crate) open: usize,
+    /// How long the leave waited, on the window clock.
+    pub(crate) waited: Duration,
+}
+
+/// S6.23: the rows and pending places the stop's planned leave works on ([`leave_at_stop`]), set once by the start.
+static AT_STOP: std::sync::OnceLock<(Arc<NodeWindows>, Arc<dyn PendingPlaces + Send + Sync>)> =
+    std::sync::OnceLock::new();
+
+/// S6.23: names this process's rows and pending places for the stop's planned leave (the first call wins; a process
+/// keeps one set of rows).
+pub(crate) fn leave_on_stop(
+    windows: &Arc<NodeWindows>,
+    pending: &Arc<dyn PendingPlaces + Send + Sync>,
+) {
+    let _ = AT_STOP.set((Arc::clone(windows), Arc::clone(pending)));
+}
+
+/// S6.23: the stop's planned leave ([`NodeWindows::leave`] with [`LEAVE_BOUND`]), logged; `None` when this process keeps
+/// no rows (one storage node, or no window started). Blocks the calling thread.
+pub(crate) fn leave_at_stop() -> Option<Left> {
+    let (windows, pending) = AT_STOP.get()?;
+    let left = windows.leave(&**pending, LEAVE_BOUND);
+    if left.open == 0 {
+        tracing::info!(
+            rows_cleared = left.cleared,
+            waited_ms = u64::try_from(left.waited.as_millis()).unwrap_or(u64::MAX),
+            "S6.23 planned leave: this node's window rows list no bucket; other nodes no longer wait on it"
+        );
+    } else {
+        tracing::warn!(
+            rows_cleared = left.cleared,
+            rows_open = left.open,
+            buckets_kept = left.kept,
+            waited_ms = u64::try_from(left.waited.as_millis()).unwrap_or(u64::MAX),
+            "S6.23 planned leave: rows still list buckets at the end (pending places, held buckets, or a row not \
+             written); their buckets wait on other nodes until a later start replays and publishes them"
+        );
+    }
+    Some(left)
 }
 
 /// This node's NodeWindow rows (one per namespace it writes one-sync in).
@@ -254,6 +333,18 @@ pub(crate) struct NodeWindows {
     dirty: AtomicBool,
     /// The crash replay finished: rows may be rewritten.
     ready: AtomicBool,
+    /// S6.23: a planned leave began ([`Self::leave`]): no bucket is listed from now on.
+    leaving: AtomicBool,
+    /// S6.23 restart replay: buckets of answered PUTs this start's replay left unpublished ([`Self::hold_replayed`]),
+    /// and of live ones a writer lock refused ([`Self::hold_refused`]).
+    replay_held: Mutex<BTreeSet<BucketId>>,
+    /// S6.23 (review M1): the namespaces whose row lists a held bucket ([`Self::held_elsewhere`]), learned at the
+    /// row's load and at each of its writes; never emptied (a hold lasts for the life of the process).
+    held_rows: Mutex<HashSet<NamespaceScope>>,
+    /// `held_rows` is not empty: only then does a listing check take its mutex.
+    held_rows_any: AtomicBool,
+    /// S6.23 (review M1): one-sync writes sent to two-sync because their namespace's row holds another bucket.
+    held_two_sync: AtomicU64,
     two_sync: AtomicU64,
     refusals: AtomicU64,
     clock: Arc<dyn WindowClock>,
@@ -301,6 +392,11 @@ impl NodeWindows {
             rows: Mutex::new(HashMap::new()),
             dirty: AtomicBool::new(false),
             ready: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
+            replay_held: Mutex::new(BTreeSet::new()),
+            held_rows: Mutex::new(HashSet::new()),
+            held_rows_any: AtomicBool::new(false),
+            held_two_sync: AtomicU64::new(0),
             two_sync: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             clock,
@@ -332,6 +428,138 @@ impl NodeWindows {
         self.two_sync.load(Ordering::Relaxed)
     }
 
+    /// S6.23 restart replay (set before [`Self::ready`]): `buckets` hold answered PUTs the start's replay left
+    /// unpublished for a later start (`bench_replay::LeftUnpublished`). For the life of this process every row write
+    /// counts each one its row lists as pending with floor [`HELD_FLOOR`], so the row keeps it listed (the settle and
+    /// the ticks never drop it) and its mark never passes the held
+    /// write's order: another node's read, DELETE, lock change or DeleteBucket of the bucket waits and is refused,
+    /// never served around the write or committed before it lands. A bucket no row lists is never added (it was
+    /// listed before its stamp, so the crashed process's row lists it).
+    pub(crate) fn hold_replayed(&self, buckets: BTreeSet<BucketId>) {
+        if !buckets.is_empty() {
+            tracing::warn!(
+                buckets = buckets.len(),
+                "S6.23 restart replay: answered PUTs the start's replay left unpublished keep their buckets listed in \
+                 this node's window rows (other nodes wait on them, then refuse) until a later start publishes them"
+            );
+        }
+        // added to, never replacing, what a live refusal held ([`Self::hold_refused`])
+        self.replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(buckets);
+    }
+
+    /// S6.23 (review MED-3, raised to HIGH): a writer lock refused the live publication of an answered PUT of `bucket`
+    /// (`BenchAck::hold_lock_refused`, before its place is released). The bucket joins the held set of
+    /// [`Self::hold_replayed`] for the life of this process: the row that lists it keeps it listed with its mark held,
+    /// until a later start publishes the write.
+    pub(crate) fn hold_refused(&self, bucket: BucketId) {
+        let added = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(bucket);
+        if added {
+            tracing::warn!(
+                bucket = ?bucket,
+                "S6.23: a writer lock refused an answered PUT's live publication; its bucket stays listed in this \
+                 node's window rows (other nodes wait on it, then refuse) until a later start publishes it"
+            );
+        }
+    }
+
+    /// The pending places among `asked` (`pending`'s, of `ns`'s row), with every held bucket ([`Self::hold_replayed`])
+    /// among them at [`HELD_FLOOR`]; a row that keeps one is noted as held ([`Self::held_elsewhere`]).
+    fn busy_in(
+        &self,
+        ns: &NamespaceScope,
+        pending: &dyn PendingPlaces,
+        asked: &BTreeSet<BucketId>,
+    ) -> (BTreeSet<BucketId>, Option<u64>) {
+        let (mut busy, mut floor) = pending.pending_in(asked);
+        let held = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut kept = false;
+        for b in held.intersection(asked) {
+            busy.insert(*b);
+            floor = Some(HELD_FLOOR);
+            kept = true;
+        }
+        drop(held);
+        if kept {
+            self.note_held_row(ns);
+        }
+        (busy, floor)
+    }
+
+    /// S6.23 (review M1): `ns`'s row lists a held bucket, so its mark stays at [`HELD_FLOOR`] for the life of the
+    /// process; from now on only held buckets are listed in it ([`Self::held_elsewhere`]).
+    fn note_held_row(&self, ns: &NamespaceScope) {
+        let added = self
+            .held_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(*ns);
+        if added {
+            self.held_rows_any.store(true, Ordering::Release);
+            tracing::warn!(
+                namespace = %ns.namespace,
+                "S6.23: this node's window row of a namespace holds a bucket (an answered PUT kept unpublished for a \
+                 later start); one-sync writes of the namespace's other buckets take two-sync, so only the held bucket \
+                 stays unsettled for other nodes"
+            );
+        }
+    }
+
+    /// S6.23 (review M1): whether a one-sync write of `bucket` in `ns` must not be listed: `ns`'s row lists a held
+    /// bucket and `bucket` is not one. One row has one mark, and a held bucket keeps it at [`HELD_FLOOR`] (every reader
+    /// of every bucket the row lists waits, [`NodeWindow::holds`]), so a bucket listed there would stay unsettled for
+    /// other nodes for as long as it has pending writes. Unlisted, its write takes two-sync (published before its
+    /// answer), its earlier places drain and the next rewrite drops it, so other nodes serve it again.
+    fn held_elsewhere(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
+        if !self.held_rows_any.load(Ordering::Acquire) {
+            return false;
+        }
+        let held_row = self
+            .held_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(ns);
+        held_row
+            && !self
+                .replay_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&bucket)
+    }
+
+    /// Whether `row`'s listing names a held bucket.
+    fn lists_held(&self, row: &Row) -> bool {
+        let held = self
+            .replay_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !held.is_empty() && row.listed.iter().any(|b| held.contains(b))
+    }
+
+    /// Counts (and logs, first and every 100th) a one-sync write sent to two-sync by [`Self::held_elsewhere`].
+    fn held_two_sync(&self) {
+        self.two_sync.fetch_add(1, Ordering::Relaxed);
+        let n = self
+            .held_two_sync
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n == 1 || n.is_multiple_of(100) {
+            tracing::warn!(
+                held_two_sync = n,
+                "S6.23: a one-sync write of a namespace whose window row holds another bucket takes two-sync"
+            );
+        }
+    }
+
     /// The crash replay finished: from now on rows are rewritten.
     pub(crate) fn ready(&self) {
         self.ready.store(true, Ordering::Release);
@@ -351,10 +579,18 @@ impl NodeWindows {
         bucket: BucketId,
         pending: &dyn PendingPlaces,
     ) -> bool {
+        // S6.23 (review M1): before the fast path (a bucket confirmed before the hold would pass it for as long as it
+        // keeps pending writes), a row holding another bucket lists nothing new
+        if self.ready.load(Ordering::Acquire) && self.held_elsewhere(ns, bucket) {
+            self.held_two_sync();
+            return false;
+        }
         // q90 Q4b: a confirmed bucket passes without the rows' mutex, which a refresh holds across its TiKV write
         // (bed counters, 10 Nov: 2.3 ms mean wait per PUT at c32). The caller took its place first (`BenchPut::start`),
-        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`)
+        // so a drop that could remove the bucket counts it as pending and keeps it (`listed_fast`). A leave lists
+        // nothing (S6.23; `list` checks it again under the rows' mutex)
         if self.ready.load(Ordering::Acquire)
+            && !self.leaving.load(Ordering::Acquire)
             && self
                 .listed_fast()
                 .get(ns)
@@ -369,6 +605,10 @@ impl NodeWindows {
                 // outside the rows' mutex: the wait never holds this node's row writes
                 Listing::Unconfirmed => self.handshake(ns, bucket),
                 Listing::Failed => false,
+                Listing::Held => {
+                    self.held_two_sync();
+                    return false;
+                }
             };
         if !listed {
             let n = self
@@ -395,7 +635,22 @@ impl NodeWindows {
             Some(&st.list_wait_max_us),
             asked.elapsed(),
         );
+        // S6.23: checked under the rows' mutex, so no listing lands after a leave's rewrite saw its rows
+        if self.leaving.load(Ordering::Acquire) {
+            return Listing::Failed;
+        }
         let row = rows.entry(*ns).or_default();
+        if !row.loaded && self.load(ns, row).is_err() {
+            return Listing::Failed;
+        }
+        // S6.23 (review M1): a row the crashed process left (or this one wrote) listing a held bucket lists no other
+        // bucket's new write ([`Self::held_elsewhere`])
+        if self.lists_held(row) {
+            self.note_held_row(ns);
+            if self.held_elsewhere(ns, bucket) {
+                return Listing::Held;
+            }
+        }
         let found = |row: &Row| {
             if row.confirmed.contains(&bucket) {
                 self.listed_fast().entry(*ns).or_default().insert(bucket);
@@ -444,6 +699,8 @@ impl NodeWindows {
                 && rows
                     .iter()
                     .filter(|w| w.node.as_slice() != own)
+                    // S6.23: a departed process serves no cache read and lists no bucket (a body rule)
+                    .filter(|w| w.features & NODE_WINDOW_DEPARTED == 0)
                     .all(|w| w.seen >= l)
             {
                 break;
@@ -471,7 +728,8 @@ impl NodeWindows {
     /// lease as it is, so it lapses and reads take the barrier; a new cache is used under the old lease, because a
     /// later snapshot never lacks a bucket that still needs the barrier.
     pub(crate) fn refresh(&self, ns: &NamespaceScope, pending: &dyn PendingPlaces) {
-        if !self.ready.load(Ordering::Acquire) {
+        // S6.23: a leaving process takes no lease and keeps its rows departed
+        if !self.ready.load(Ordering::Acquire) || self.leaving.load(Ordering::Acquire) {
             return;
         }
         // F3: t0 before the snapshot's TSO, so the lease never outlives `real(C) + LEASE`
@@ -483,8 +741,14 @@ impl NodeWindows {
         let own = self.node.as_bytes().as_slice();
         // F2: a lease only from a snapshot that already holds this node's row, so a writer re-reading the rows at or
         // after its L′ sees this node
-        let present = read.iter().any(|w| w.node.as_slice() == own);
-        let unpublished_peer = read.iter().any(|w| w.node.as_slice() != own && w.seen == 0);
+        // S6.23: this node's own row as a departed process left it does not count, so a restarted process leases only
+        // once its own non-departed row is in the snapshot
+        let present = read
+            .iter()
+            .any(|w| w.node.as_slice() == own && w.features & NODE_WINDOW_DEPARTED == 0);
+        let unpublished_peer = read.iter().any(|w| {
+            w.node.as_slice() != own && w.seen == 0 && w.features & NODE_WINDOW_DEPARTED == 0
+        });
         // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH)
         let fresh_from = c.saturating_sub(lease_in_tso());
         let advertises =
@@ -571,11 +835,13 @@ impl NodeWindows {
     /// handshake, so nothing passes from the cache while one is there), and none of them listed the bucket.
     pub(crate) fn fast_pass(&self, ns: &NamespaceScope, bucket: BucketId) -> bool {
         let now = self.clock.now();
-        let pass = self.cache().get(ns).is_some_and(|c| {
-            c.lease_until.is_some_and(|u| now < u)
-                && !c.unpublished_peer
-                && !c.others.contains(bucket.as_bytes())
-        });
+        // S6.23: a leaving process serves no read from its cache (its rows say departed)
+        let pass = !self.leaving.load(Ordering::Acquire)
+            && self.cache().get(ns).is_some_and(|c| {
+                c.lease_until.is_some_and(|u| now < u)
+                    && !c.unpublished_peer
+                    && !c.others.contains(bucket.as_bytes())
+            });
         let st = &self.stats;
         if pass { &st.fast } else { &st.slow }.fetch_add(1, Ordering::Relaxed);
         pass
@@ -651,6 +917,78 @@ impl NodeWindows {
         drop(rows);
         if retry {
             self.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// S6.23 planned leave (module doc): from now on nothing is listed, then, waiting at most `bound` on the window clock,
+    /// every row is rewritten once without its drained buckets as soon as none of them holds a pending place (an empty
+    /// row too); a row left with no bucket is departed ([`NODE_WINDOW_DEPARTED`]). At the bound the rows still listing
+    /// are rewritten keeping only their busy buckets (a later tick that drops them writes them departed). A held bucket
+    /// ([`Self::hold_replayed`], [`Self::hold_refused`]) is busy for every write and never drains in this process, so
+    /// the leave does not wait for it: its row is rewritten keeping it listed, never departed, and stays open. A row
+    /// that fails to load or write is retried until the bound, then left as last committed (fail closed). Before the crash replay finished
+    /// ([`Self::ready`]) nothing is rewritten. Blocks the calling thread (the port's calls do).
+    pub(crate) fn leave(&self, pending: &dyn PendingPlaces, bound: Duration) -> Left {
+        self.leaving.store(true, Ordering::Release);
+        let mut out = Left::default();
+        if !self.ready.load(Ordering::Acquire) {
+            return out;
+        }
+        let start = self.clock.now();
+        // the rows written departed (each once; an empty row too, so no handshake waits on its stale `seen`)
+        let mut departed: HashSet<NamespaceScope> = HashSet::new();
+        loop {
+            let last = self.clock.now().saturating_sub(start) >= bound;
+            let mut rows = self.lock();
+            let mut open = 0usize;
+            let mut kept = 0usize;
+            // the open rows a later pass may still change (a pending place, or a failed load or write)
+            let mut waiting = 0usize;
+            for (ns, row) in rows.iter_mut() {
+                if departed.contains(ns) {
+                    continue;
+                }
+                if self.load(ns, row).is_err() {
+                    open += 1;
+                    waiting += 1;
+                    continue;
+                }
+                let mut asked = row.listed.clone();
+                asked.extend(row.owed.iter().copied());
+                // only the live places are waited for; a held bucket never drains here (below)
+                let (busy, _) = pending.pending_in(&asked);
+                if !busy.is_empty() && !last {
+                    open += 1;
+                    waiting += 1;
+                    continue;
+                }
+                // SEAM-05 INV-IO-45: a held bucket's PUT was answered but not published, so the leave keeps it
+                // listed (`write` counts it busy through `busy_in`, like a place pending at the bound) and never
+                // writes its row empty or departed: other nodes keep waiting on it, then refuse, and no read, DELETE or other
+                // writer of the bucket is served or committed around the write before a later start publishes it
+                let all = row.listed.clone();
+                if self.write(ns, row, all, pending, true, None).is_err() {
+                    open += 1;
+                    waiting += 1;
+                } else if row.listed.is_empty() {
+                    departed.insert(*ns);
+                    out.cleared += 1;
+                } else {
+                    kept += row.listed.len();
+                    open += 1;
+                    if !pending.pending_in(&row.listed).0.is_empty() {
+                        waiting += 1;
+                    }
+                }
+            }
+            drop(rows);
+            if waiting == 0 || last {
+                out.kept = kept;
+                out.open = open;
+                out.waited = self.clock.now().saturating_sub(start);
+                return out;
+            }
+            self.clock.sleep(ROW_PERIOD);
         }
     }
 
@@ -748,13 +1086,13 @@ impl NodeWindows {
         // and waits for this write on the rows' mutex
         let (busy, floor) = if drop {
             let mut fast = self.listed_fast();
-            let (busy, floor) = pending.pending_in(&asked);
+            let (busy, floor) = self.busy_in(ns, pending, &asked);
             if let Some(f) = fast.get_mut(ns) {
                 f.retain(|b| busy.contains(b));
             }
             (busy, floor)
         } else {
-            pending.pending_in(&asked)
+            self.busy_in(ns, pending, &asked)
         };
         let buckets = if drop {
             busy
@@ -769,7 +1107,12 @@ impl NodeWindows {
             epoch: row.epoch,
             // read before S, so never above it (a body rule)
             seen: seen.map_or(row.seen, |c| c.max(row.seen)),
-            features: ADVERTISED,
+            // S6.23: a row a leaving process writes with no bucket is departed
+            features: if buckets.is_empty() && self.leaving.load(Ordering::Acquire) {
+                ADVERTISED | NODE_WINDOW_DEPARTED
+            } else {
+                ADVERTISED
+            },
         };
         match self.port.write(ns, &window, row.revision) {
             Ok(revision) => {
