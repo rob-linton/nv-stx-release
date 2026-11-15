@@ -42,7 +42,8 @@ message KmsAdminRequest {
   }
   uint32 op = 8;                          // SEAM-22 §3.19 op code
   bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody;
-                                          // 0x0220: RotateKeyBody; 0x0228: GetKeyBody), 1..4096 B
+                                          // 0x0220: RotateKeyBody; 0x0228: GetKeyBody;
+                                          // 0x0201: RegisterSecurityDomainBody), 1..4096 B
   bytes approval_id = 10;                 // 16-byte KmsApprovalId when executing an approved request, else absent
   bytes trace_context = 11;               // SEAM-18, at most 256 B
 }
@@ -132,4 +133,31 @@ message GetKeyAnswer {
   uint64 next_version = 3;                // the next version the lineage creates
   repeated KeyVersionInfo versions = 4;   // above after_version, ascending, at most 128
   bool more = 5;                          // more follow: ask again with the last version as after_version
+}
+
+// Op 0x0201 EnsureKeyDomain / RegisterSecurityDomain (§3.19 op table: namespace scope; the CP-023 service principal
+// under a namespace key-policy grant (OD-KMS-24 interim (a); the assertion names the role
+// `namespace.key-domain-registrar`) or `namespace.key-admin`; WP-M0-20 task 4c slice 2c). One KMS state transaction:
+// the namespace's key domain must exist (no run-time key domain: a namespace without one is ERR_UNSUPPORTED, nothing
+// written), the security domain added if absent together with its object-record key policy (storage, WRAP and
+// UNWRAP, prewrapped-pool) and its first key lineage (version 1 Active, a fresh KEK under the namespace's NRK; a member
+// that cannot make it refuses ERR_UNSUPPORTED, nothing written), the suite recorded as the security domain's registered
+// default, and with bep_id the BEP projection. Idempotent per (namespace, security domain, suite): a replay writes no
+// second policy or lineage, moves no version or generation, and answers all-false. Re-registering a security domain
+// with another suite, or a bep_id already held by another profile, is KMS_STATE_CONFLICT and changes nothing. Without
+// bep_id, the KMS creates each bucket's BEP at its first IssueDekBatch, only for a security domain registered to the
+// session's namespace and only at its registered default suite.
+message RegisterSecurityDomainBody {
+  bytes security_domain_id = 1;           // 16-byte SecurityDomainId, non-zero, required
+  bytes bep_id = 2;                       // 16-byte BucketEncryptionProfileId, non-zero, or absent
+  uint32 suite_code = 3;                  // ReprTag.code: encryption family, never 0x0000 or none 0x0201, <= 0xFFFF
+  uint32 suite_version = 4;               // ReprTag.version, <= 0xFFFF
+}
+
+// The KmsAdminResult.body of a successful op 0x0201. All false: an idempotent replay, nothing changed.
+message RegisterSecurityDomainResult {
+  bool domain_created = 1;
+  bool security_domain_added = 2;
+  bool bep_created = 3;
+  bool default_recorded = 4;
 }
