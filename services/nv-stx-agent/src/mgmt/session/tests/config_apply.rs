@@ -661,8 +661,11 @@ fn system_config_validate_needs_node_admin_and_has_no_side_effect() {
     assert_eq!(dir_bytes(&d.0), before, "the journal is byte-identical");
     assert_eq!(store.current(), state);
     assert!(state.is_none());
-    let (_, _, body) = get(&h, CONFIG_PATH, &admin);
+    // (this host has no footprint source, so the export, not GET /v1/system/config, reads the generation back)
+    let (status, _, body) = export(&h, &admin);
+    assert_eq!(status, 200, "{body}");
     assert_eq!(json(&body)["generation"], "0");
+    assert!(json(&body)["document"].is_null());
     // the key was never recorded: an apply under it is a first apply (no replay), at generation "0"
     let (status, head, body) = apply(&h, Some(&admin), Some("\"0\""), Some(key), KMS_DOC);
     assert_eq!(status, 200, "{body}");
