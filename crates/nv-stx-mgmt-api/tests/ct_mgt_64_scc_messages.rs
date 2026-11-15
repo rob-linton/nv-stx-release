@@ -241,7 +241,8 @@ fn ct_mgt_64_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
-    assert_eq!(count("packet", true), 11);
+    // 14 = 11 + S1.6 task 5's storage discovery query, report and error report
+    assert_eq!(count("packet", true), 14);
     assert_eq!(count("packet", false), 4);
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
