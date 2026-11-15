@@ -1056,3 +1056,6 @@ fn looks_secret_matches_token_shapes_only() {
 
 #[path = "keypair_tests.rs"]
 mod key_login;
+
+#[path = "cluster_tests.rs"]
+mod cluster;

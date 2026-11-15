@@ -7,6 +7,13 @@
 //! sha256:…`) on the console's pinned `console-tls-v1` connection ([`crate::console`]). Both authorities speak the same
 //! two routes, so everything below holds for each; only the connection differs ([`Wire`]).
 //!
+//! At cluster authority (S2.14 slice 2, `--authority cluster`), `login --username` is the same password login on
+//! `agent.mgmt.cluster`, over the same `MK`-pinned connection as the node's ([`NodeWire`] with `Remote::cluster`): the
+//! listener presents the node's own `mgmt` chain. Its 201 holds an access token only (no refresh token), written as
+//! below. That listener serves no logout, so `logout` is refused there before any connection
+//! (`super::parse_argv_at`), and a token that could not be written after a cluster login is not ended either: the
+//! session stays live until it expires, and stderr says so.
+//!
 //! - **The token file** is the profile's `$XDG_STATE_HOME/nv-stxctl/<name>.token` ([`crate::profile::token_path`]),
 //!   or the path `--token-file` names; with neither, `login` and `logout` are usage errors before any connection.
 //!   Per SEAM-17 §3.24.1 this is the one place the CLI writes a token (`login`) or removes one (`logout`); every
@@ -77,9 +84,14 @@ pub(crate) trait Wire {
     fn identity(&self, err: &mut dyn Write);
     /// The stderr line for a request that got no answer.
     fn failure(&self, f: &Failure, err: &mut dyn Write);
+    /// Whether the server serves `DELETE /v1/auth/sessions/current` (the cluster endpoint does not).
+    fn ends_sessions(&self) -> bool {
+        true
+    }
 }
 
-/// A node's `agent.mgmt`, pinned by `pin`.
+/// A node's `agent.mgmt`, pinned by `pin`; at cluster authority (`Remote::cluster`) the same node's
+/// `agent.mgmt.cluster`, under the same pin.
 pub(crate) struct NodeWire<'a> {
     /// The invocation.
     pub(crate) r: &'a Remote,
@@ -98,10 +110,17 @@ impl Wire for NodeWire<'_> {
         self.r.output
     }
     fn peer(&self) -> &'static str {
-        "node"
+        if self.r.cluster {
+            "cluster endpoint"
+        } else {
+            "node"
+        }
     }
     fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
         exchange(self.r, self.pin, parts)
+    }
+    fn ends_sessions(&self) -> bool {
+        !self.r.cluster
     }
     fn identity(&self, mut err: &mut dyn Write) {
         print_identity(self.r, self.pin, &mut err);
@@ -574,6 +593,16 @@ pub(crate) fn finish_login(
     line.0.push(b'\n');
     // the directory may have changed during the exchange: checked again, right before the write
     if let Err(e) = prepare_destination(dest, owned).and_then(|()| install_token(dest, &line.0)) {
+        // S2.14 slice 2: the cluster endpoint serves no logout, so its session is never reported as ended
+        if !w.ends_sessions() {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: logged in, but the token was not written ({e}); the {} serves no logout: the session stays \
+                 live until it expires",
+                w.peer()
+            );
+            return EXIT_INTERNAL;
+        }
         // XO follow-up on #1500 (review L3): a session nobody holds is ended, best effort, with the token just issued;
         // the exit stays non-zero either way, and only a 2xx (or the 401 of a session already gone) says it ended
         let ended = logout_head(host, access)

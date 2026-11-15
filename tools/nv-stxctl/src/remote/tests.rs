@@ -129,6 +129,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         command: Command::HealthShow,
         output: Output::Table,
         wait: None,
+        cluster: false,
     }
 }
 
@@ -768,9 +769,32 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("api matrix", get(Command::ApiMatrix)),
         ("api call system.upgrades.list", {
-            let c = super::call::parse("system.upgrades.list", &[], None, None, None).unwrap();
+            let c =
+                super::call::parse("system.upgrades.list", &[], None, None, None, false).unwrap();
             client
                 .route_head(c.method, &c.path, c.if_match, None, None)
+                .unwrap()
+        }),
+        // S2.14 slice 2: two cluster rows, parsed at cluster authority
+        ("api call tenants.usage.get", {
+            let c =
+                super::call::parse("tenants.usage.get", &["tn_1"], None, None, None, true).unwrap();
+            client
+                .route_head(c.method, &c.path, c.if_match, None, None)
+                .unwrap()
+        }),
+        ("api call tenants.limits.update", {
+            let c = super::call::parse(
+                "tenants.limits.update",
+                &["tn_1"],
+                Some("/l.json"),
+                Some("3"),
+                Some(key.to_owned()),
+                true,
+            )
+            .unwrap();
+            client
+                .route_head(c.method, &c.path, c.if_match, c.key.as_deref(), Some(2))
                 .unwrap()
         }),
         ("node footprint", get(Command::NodeFootprint)),

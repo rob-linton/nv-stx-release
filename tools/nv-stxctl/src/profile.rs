@@ -4,9 +4,11 @@
 //! - The file is `$XDG_CONFIG_HOME/nv-stxctl/config.toml`, else `$HOME/.config/nv-stxctl/config.toml`: `version = 1`,
 //!   an optional `default_profile = "<name>"` and `[profiles.<name>]` tables, `<name>` matching
 //!   `[a-z0-9][a-z0-9_-]{0,31}`. Members: `authority` (`node`, `console` or `cluster`, required), `endpoint` (an https
-//!   URL, required), `ca_file` (required for `node`, refused for `console`), `pin` (`sha256:<64 lowercase hex>`, the
-//!   console's TLS anchor hash: required for `console`, refused otherwise; S7-R9) and `output` (`table` or `json`,
-//!   optional).
+//!   URL, required), `ca_file` (required for `node` and `cluster`, refused for `console`), `pin` (`sha256:<64 lowercase
+//!   hex>`, the console's TLS anchor hash: required for `console`, refused otherwise; S7-R9) and `output` (`table` or
+//!   `json`, optional). A `cluster` profile names a node's `agent.mgmt.cluster` and that node's `MK` file: the cluster
+//!   listener presents the node's own `mgmt` chain (interim, until SEAM-13 OD-ID-23's cluster leaf), so it is pinned
+//!   exactly as a node is.
 //! - Parsing is strict (S7-R1): an unknown key, member or version, a bad name or a non-https endpoint is a usage error
 //!   naming the key, never its value. The file never holds a token: a key named like a token or a secret is refused.
 //!   A missing file is no error until a profile is asked for.
@@ -16,9 +18,11 @@
 //!   (else `$HOME/.local/state/nv-stxctl/<name>.token`), read under [`remote::load_token`]'s rules. The CLI writes a
 //!   token only at `login` and removes it only at `logout` (WP-D1-14 task 2, `remote/login.rs`: 0600, atomic).
 //! - Authority (S7-R4): `--authority node|console|cluster` defaults to the profile's, else `node`. The endpoint fixes
-//!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
-//!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
-//!   connection; `cluster` is refused before any connection.
+//!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node,
+//!   console ([`crate::console`], WP-D1-14; S7-R8) and cluster authority (S2.14 slice 2: `login --username` and
+//!   `api call` of a cluster row, [`remote::parse_argv_at`]): each takes only its own verbs, decided before any
+//!   connection. A profile's token file is named by the profile, and a profile has one authority, so one authority's
+//!   session token is never sent to another's endpoint.
 //! - Local verbs ignore profiles; `--profile` on one is a usage error (S7-R5).
 //! - `profile list` and `profile show [<name>]` (S7-R6) print the profiles, the token path and whether it exists,
 //!   never a token; `--output json` applies.
@@ -89,7 +93,7 @@ pub(crate) struct Config {
 /// What an invocation outside the local verbs does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Invocation {
-    /// A remote command, at node authority.
+    /// A remote command, at node or cluster authority (`Remote::cluster`).
     Remote(remote::Remote),
     /// A command at console authority (WP-D1-14).
     Console(ConsoleRemote),
@@ -215,6 +219,13 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
             "{} is refused for authority {}",
             at("pin"),
             authority.as_str()
+        ));
+    }
+    // S2.14 slice 2: the cluster endpoint is a node's agent.mgmt.cluster under that node's mgmt chain, pinned by its MK
+    if authority == Authority::Cluster && ca_file.is_none() {
+        return Err(format!(
+            "{} is required for authority cluster",
+            at("ca_file")
         ));
     }
     Ok(Profile {
@@ -497,15 +508,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, Some((_, p))) => p.authority,
         (None, None) => Authority::Node,
     };
-    // S7-R4, S7-R8: this build serves node and console authority; cluster is refused here, before any connection
+    // S7-R4, S7-R8: console authority has its own verbs and connection; node and cluster share the MK-pinned one
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
-    }
-    if authority != Authority::Node {
-        return Err(format!(
-            "authority {} is not supported by this nv-stxctl build",
-            authority.as_str()
-        ));
     }
     let fallback = match profile {
         None => Fallback::default(),
@@ -513,7 +518,9 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
             // S7-R3 as amended (review MED-1, owner re-ruled HIGH): the profile's token goes only to the profile's own
             // endpoint under its own CA. An explicit --endpoint or --ca-file means another target, which gets no
-            // profile token (as before profiles existed) unless --token-file names one
+            // profile token (as before profiles existed) unless --token-file names one. S2.14 slice 2: the same holds
+            // at cluster authority, and the token file is the profile's own, so a cluster profile never sends a node
+            // profile's token, nor the reverse
             let retargeted = opts
                 .iter()
                 .any(|(o, _)| *o == "--endpoint" || *o == "--ca-file");
@@ -532,7 +539,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             }
         }
     };
-    remote::parse_argv_with(&rest, &fallback).map(Invocation::Remote)
+    remote::parse_argv_at(&rest, &fallback, authority == Authority::Cluster).map(Invocation::Remote)
 }
 
 /// A console-authority command with its profile applied (S7-R8): the profile's token goes only to the profile's own

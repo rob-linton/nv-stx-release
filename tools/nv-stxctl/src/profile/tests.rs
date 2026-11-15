@@ -460,7 +460,8 @@ fn serve_once(l: TcpListener, cfg: Arc<ServerConfig>) -> std::sync::mpsc::Receiv
 }
 
 /// S7-R4, S7-R8 and S7-R3 through the whole path. DENY: a node verb at console authority (by profile or flag), a node
-/// `--ca-file` at console authority, `cluster` (by profile or flag), a flag that differs from the profile's authority
+/// `--ca-file` at console authority, a node verb at `cluster` authority (by profile or flag; S2.14 slice 2 serves only
+/// `login` and `api call` of a cluster row there), a flag that differs from the profile's authority
 /// and a 0644 profile token exit 2 while a non-blocking listener on the endpoint has no connection to accept. ALLOW:
 /// the node profile connects, and its state-directory token is the bearer.
 #[test]
@@ -478,7 +479,7 @@ fn wrong_authority_verbs_and_cluster_are_refused_before_any_connection_and_node_
         &format!(
             "version = 1\n\n[profiles.n]\nauthority = \"node\"\nendpoint = \"{ep}\"\nca_file = \"{ca_s}\"\n\n\
              [profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\npin = \"sha256:abababababababababababababababababababababababababababababababab\"\n\n\
-             [profiles.k]\nauthority = \"cluster\"\nendpoint = \"{ep}\"\n"
+             [profiles.k]\nauthority = \"cluster\"\nendpoint = \"{ep}\"\nca_file = \"{ca_s}\"\n"
         ),
     );
     let env = xdg(&d);
@@ -487,13 +488,13 @@ fn wrong_authority_verbs_and_cluster_are_refused_before_any_connection_and_node_
     }
     let tok = write_token(&d, "n", 0o644);
     let tok_s = tok.display().to_string();
-    let unsupported = |a: &str| format!("authority {a} is not supported by this nv-stxctl build");
+    let cluster_verb = "at --authority cluster this build serves";
     let node_verb = "node verbs need node authority";
     let cases: [(&[&str], String); 9] = [
         (&["--profile", "c", "health", "show"], node_verb.to_owned()),
         (
             &["--profile", "k", "health", "show"],
-            unsupported("cluster"),
+            cluster_verb.to_owned(),
         ),
         (
             &["--profile", "c", "--authority", "console", "health", "show"],
@@ -523,7 +524,7 @@ fn wrong_authority_verbs_and_cluster_are_refused_before_any_connection_and_node_
                 "health",
                 "show",
             ],
-            unsupported("cluster"),
+            cluster_verb.to_owned(),
         ),
         (
             &["--profile", "n", "--authority", "cluster", "health", "show"],

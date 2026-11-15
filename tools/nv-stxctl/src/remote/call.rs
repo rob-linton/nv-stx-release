@@ -18,11 +18,17 @@
 //!   the replay command (SEAM-20 §3.26). A `NotApplicable` row refuses the option.
 //! - **Refused before any connection (usage, 2):** an operation the registry does not have; a `LocalOnly` row (served
 //!   only on `agent.mgmt.local` to `node-root`) or a `Recovery` row (only on `agent.recovery.local`): neither is reachable
-//!   over the network endpoint; a row with no node authority (`--authority cluster` is not served yet); the `auth.*`
-//!   session rows, which carry a session token, and are `login` and `logout`'s (a token is never printed).
-//! - **Authority:** the node decides. The call carries the session token as every verb does; the node authorizes the
-//!   row's `mgmt:` action for the session's roles and answers a refusal as a problem document, which exits by its kind
-//!   (403 `forbidden` is 4). A `Reserved` row is callable and answers its honest `ERR_FEATURE_PLANNED`.
+//!   over the network endpoint; a row the invocation's authority does not serve (SEAM-17 INV-MGT-03: a cluster-only row
+//!   at node authority, a node-only row at `--authority cluster`); the `auth.*` session rows, which carry a session
+//!   token, and are `login` and `logout`'s (a token is never printed).
+//! - **Cluster authority (S2.14 slice 2):** `--authority cluster` (a cluster profile, or the flag with `--endpoint` and
+//!   `--ca-file`) sends the row to `agent.mgmt.cluster` with the cluster session's token, the one `login --authority
+//!   cluster` wrote; the rows it serves are those with `authorities.cluster`, today the tenant and namespace `limits`
+//!   and `usage` rows. That listener presents the node's own `mgmt` chain (interim, until SEAM-13 OD-ID-23's cluster
+//!   leaf), so it is pinned by the node's `MK` file exactly as at node authority.
+//! - **Authority:** the server decides. The call carries the session token as every verb does; the node (or the cluster
+//!   endpoint) authorizes the row's `mgmt:` action for the session and answers a refusal as a problem document, which
+//!   exits by its kind (403 `forbidden` is 4). A `Reserved` row is callable and answers its honest `ERR_FEATURE_PLANNED`.
 
 use std::path::PathBuf;
 
@@ -99,7 +105,7 @@ fn fill(template: &str, params: &[&str]) -> Result<String, String> {
 }
 
 /// Parses one `api call`: `operation`, its positional `params`, and the three options as given (`key` already through
-/// the SEAM-20 §3.14 validator).
+/// the SEAM-20 §3.14 validator), at node authority or, with `cluster`, at cluster authority.
 ///
 /// # Errors
 /// A usage message (module doc, "Refused before any connection").
@@ -109,6 +115,7 @@ pub(crate) fn parse(
     file: Option<&str>,
     if_match: Option<&str>,
     key: Option<String>,
+    cluster: bool,
 ) -> Result<Call, String> {
     let route = ROUTES
         .iter()
@@ -118,7 +125,7 @@ pub(crate) fn parse(
         })?;
     // SEAM-17 INV-MGT-03: the endpoint fixes the authority; a local-only or recovery row is never on the network one
     match route.class {
-        // a product row is the cluster's today; the authority check below decides it
+        // a product row is the cluster's; the authority check below decides it
         RouteClass::Builtin | RouteClass::Reserved { .. } | RouteClass::ProductDispatch { .. } => {}
         RouteClass::LocalOnly => {
             return Err(format!(
@@ -131,9 +138,15 @@ pub(crate) fn parse(
             ));
         }
     }
-    if !route.authorities.node {
+    // SEAM-17 INV-MGT-03: the authority fixes the endpoint, so a row the other authority serves is never sent
+    if cluster && !route.authorities.cluster {
         return Err(format!(
-            "{operation} is a cluster-authority route; --authority cluster is not served yet"
+            "{operation} is served at node authority, not at --authority cluster (use a node profile)"
+        ));
+    }
+    if !cluster && !route.authorities.node {
+        return Err(format!(
+            "{operation} is a cluster-authority route: use --authority cluster (a cluster profile)"
         ));
     }
     // SEAM-17 INV-MGT-37: a session token is never printed; `login` writes it to the 0600 token file

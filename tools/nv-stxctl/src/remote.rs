@@ -83,9 +83,16 @@
 //!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
 //! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
 //!   provider login, the challenge signed with the Ed25519 key in the file (0600, owned), the token written as above.
+//! - `--authority cluster` (S2.14 slice 2, [`parse_argv_at`]): `login --username` on `agent.mgmt.cluster` (the same
+//!   `LoginRequest`; the 201 holds an access token only, written as above, so an expired cluster session means logging
+//!   in again) and `api call` of a row with cluster authority, the tenant and namespace `limits` and `usage` rows. The
+//!   endpoint is pinned by the node's `MK` file as at node authority (the cluster listener presents the node's own
+//!   `mgmt` chain, interim until SEAM-13 OD-ID-23). Every other verb, `logout` included (the cluster listener serves
+//!   no `auth.sessions.delete_current`), is refused before any connection. A profile's token file is its own, and a
+//!   profile has one authority, so a node session's token never reaches the cluster endpoint, nor the reverse.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
-//!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
+//!   each explicit flag overrides the profile's value ([`parse_argv_at`]'s [`Fallback`]).
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
 //!   so it is read only from a regular file of mode 0600 or stricter that the caller owns (SEAM-17 §3.24.1,
 //!   INV-MGT-37; S7-R3), and never from argv. Without it, and without a profile, the request carries no
@@ -262,9 +269,10 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
-     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node or console authority; a cluster session ends when it expires)\n          \
+     at --authority cluster (agent.mgmt.cluster, pinned by the node's --ca-file): login --username and api call <operation> of a cluster row (tenants|namespaces limits get|update, usage get)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -286,6 +294,9 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("api get /v1/openapi.json", "discovery.openapi.get"),
     ("api matrix", "discovery.openapi.get"),
     ("api call system.upgrades.list", "system.upgrades.list"),
+    // S2.14 slice 2: two cluster-authority rows, at --authority cluster
+    ("api call tenants.usage.get", "tenants.usage.get"),
+    ("api call tenants.limits.update", "tenants.limits.update"),
     ("node footprint", "system.footprint.get"),
     ("node show", "discovery.readiness.get"),
     ("node show", "system.nodes.get"),
@@ -1486,6 +1497,9 @@ pub(crate) struct Remote {
     pub(crate) output: Output,
     /// `--wait[=<seconds>]` (WP-D1-14), `operations show` only (the console's `console deploy` takes it too): how long [`wait_operation`] polls for a terminal state.
     pub(crate) wait: Option<Duration>,
+    /// At cluster authority (S2.14 slice 2): the endpoint is `agent.mgmt.cluster`, and the command is `login
+    /// --username` or `api call` of a row with cluster authority ([`parse_argv_at`]).
+    pub(crate) cluster: bool,
 }
 
 /// `--wait`'s limit when no value is given: the same as `plugins upload`'s wait for a verification.
@@ -1615,15 +1629,23 @@ pub(crate) struct Fallback {
 /// A usage message.
 #[cfg(test)]
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
-    parse_argv_with(argv, &Fallback::default())
+    parse_argv_at(argv, &Fallback::default(), false)
 }
 
+/// The refusal of a command `--authority cluster` does not serve (S2.14 slice 2).
+const CLUSTER_VERBS: &str = "at --authority cluster this build serves `login --username <name> [--password-file \
+     <path>]` and `api call <operation>` of a cluster-authority row only";
+
 /// Parses argv (without the program name, `--profile` and `--authority`), taking each value a flag does not give from
-/// `fb`.
+/// `fb`, at node authority or, with `cluster`, at cluster authority (S2.14 slice 2): the endpoint is then
+/// `agent.mgmt.cluster`, still pinned by the node's `MK` file (`--ca-file`; that listener presents the node's own
+/// `mgmt` chain until SEAM-13 OD-ID-23's cluster leaf), and only `login --username` and `api call` of a row with
+/// cluster authority are served. `logout` is refused there, before any connection: the cluster listener serves no
+/// `auth.sessions.delete_current` (a node-authority row), and a cluster session ends when its access token expires.
 ///
 /// # Errors
 /// A usage message.
-pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
+pub(crate) fn parse_argv_at(argv: &[&str], fb: &Fallback, cluster: bool) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     // WP-D1-14 task 2: `login`'s own options
     let (mut username, mut password_file) = (None, None);
@@ -2256,6 +2278,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             file,
             if_match,
             valid_key(key)?,
+            cluster,
         )?),
         (["api", "matrix"], None) => Command::ApiMatrix,
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
@@ -2371,6 +2394,25 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if wait_flag.is_some() && !matches!(command, Command::OperationShow(_)) {
         return Err("--wait belongs to `operations show <op_id>` only".to_owned());
     }
+    // S2.14 slice 2: the cluster endpoint serves the password login and the cluster rows only, decided before any
+    // connection; it serves no logout, so a cluster session is never reported as ended
+    if cluster {
+        match &command {
+            Command::Login { .. } | Command::Call(_) => {}
+            Command::Logout => {
+                return Err("logout is not served at --authority cluster: agent.mgmt.cluster serves no \
+                            auth.sessions.delete_current, so a cluster session ends when its access token expires \
+                            (nothing was sent; the token file is kept)"
+                    .to_owned());
+            }
+            Command::KeyLogin { .. } => {
+                return Err(format!(
+                    "login --subject is the node's ref-keypair login; {CLUSTER_VERBS}"
+                ));
+            }
+            _ => return Err(CLUSTER_VERBS.to_owned()),
+        }
+    }
     let wait = wait_flag.map(wait_limit).transpose()?;
     // S7-R2: an explicit flag overrides the profile's value, one by one
     let output = match output_flag.map(output).transpose()? {
@@ -2396,6 +2438,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         command,
         output,
         wait,
+        cluster,
     })
 }
 
@@ -2565,11 +2608,17 @@ fn report_failure(r: &Remote, f: &Failure, err: &mut impl Write) {
     let _ = writeln!(err, "nv-stxctl: {}:{}: {what}: {}", r.host, r.port, f.msg);
 }
 
-/// The node's identity line, once a response came over the verified connection.
+/// The node's identity line, once a response came over the verified connection (at cluster authority, the node whose
+/// `agent.mgmt.cluster` answered).
 fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
     let _ = writeln!(
         err,
-        "node {} fingerprint {} (verified: mgmt-tls-v1, pinned by {})",
+        "{}node {} fingerprint {} (verified: mgmt-tls-v1, pinned by {})",
+        if r.cluster {
+            "cluster endpoint on "
+        } else {
+            ""
+        },
         pin.node_id.to_text(),
         pin.fingerprint.display(),
         r.ca_file.display()
