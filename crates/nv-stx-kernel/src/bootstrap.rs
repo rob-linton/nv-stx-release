@@ -17,7 +17,7 @@
 use nv_stx_errors::Deadline;
 use nv_stx_types::DomainError;
 use nv_stx_types::context::ClusterBootstrapGrant;
-use nv_stx_types::id::{CommitId, IdEntropy, NamespaceKind, TenantKind, TypedId};
+use nv_stx_types::id::{CommitId, IdEntropy, NamespaceKind, TenantId, TenantKind, TypedId};
 
 use crate::authority::{LiveAuthority, LocalService, SEAL, storage_admitted_now};
 use crate::ids::{self, Storage};
@@ -70,6 +70,34 @@ pub fn mint_cluster_bootstrap_grant(
         commit,
         local.issuer,
         deadline,
+        None,
+    ))
+}
+
+/// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) Mints the grant T1's tenant rows are written under: as
+/// [`mint_cluster_bootstrap_grant`], carrying the latched first tenant `tenant` (the latch's answer after
+/// `claim_latch`, never a request field), so the scope's key encoders take the tenant from the scope. CP-019's
+/// `insert_tenant` re-reads the latch in the same transaction and refuses a tenant it does not record.
+///
+/// # Errors
+/// As [`mint_cluster_bootstrap_grant`].
+// SEAM-02 INV-DM-09: the grant's authority comes from the live view; the tenant is the latched one
+pub fn mint_first_tenant_rows_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    statement_digest: [u8; 32],
+    commit: CommitId,
+    tenant: TenantId,
+    deadline: Deadline,
+) -> Result<ClusterBootstrapGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    Ok(ClusterBootstrapGrant::mint(
+        &SEAL,
+        statement_digest,
+        commit,
+        local.issuer,
+        deadline,
+        Some(tenant),
     ))
 }
 

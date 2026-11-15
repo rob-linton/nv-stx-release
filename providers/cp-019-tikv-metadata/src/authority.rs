@@ -1040,8 +1040,21 @@ pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader,
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
         }
-        // SEAM-03 INV-MD-05: (S1.18 (C)) a tenant-scope administrative value's owner is the tenant, its namespace
-        // all-zero; the read path checks the tenant against the key's `01 20 01 ‖ tenant` header
+        // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
+        // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
+        (DomainClass::Administrative, Some(t), None)
+            if R::DOMAIN == DomainClass::Administrative
+                && scope.purpose()
+                    == nv_stx_metadata::authority::ScopePurpose::ClusterBootstrap =>
+        {
+            if nv_stx_metadata::scope_gate::system_owned(scope.purpose(), R::FAMILY) {
+                ([0u8; 16], [0u8; 16])
+            } else {
+                (*t.as_bytes(), [0u8; 16])
+            }
+        }
+        // SEAM-03 INV-MD-05: (S1.18 (C)) any other tenant-scope administrative value's owner is the tenant, its
+        // namespace all-zero; the read path checks the tenant against the key's `01 20 01 ‖ tenant` header
         (DomainClass::Administrative, Some(t), None)
             if R::DOMAIN == DomainClass::Administrative =>
         {

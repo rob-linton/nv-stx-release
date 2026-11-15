@@ -57,6 +57,15 @@ pub mod cluster_session;
 // KMS 2e (ii-a2): SEAM-14 §3.3 TenantRecord 0x01 (minimal subset; pilot schema 0x0332), read only by the namespace
 // security-profile update's owner check; no bed or product writer yet (owed).
 pub mod tenant_record;
+// P9 9b-3: SEAM-03 §3.4.6 TenantNameIndex 0x02 (pilot schema 0x0339), the system-scope tenant-name uniqueness row,
+// written with TenantRecord 0x01 in one transaction.
+pub mod tenant_name_index;
+// P9 9b-3: the shared pure builder of a new tenant's 0x01, 0x02 and root 0x04 rows (bootstrap T1 and S1.18).
+pub mod tenant_create;
+// S1.18 cluster-session issuer (codecs slice): the product realm's local account rows, PrincipalByLoginName 0x05,
+// LocalCredential 0x25 and ProductRealm 0x03 (pilot schemas 0x0336-0x0338); P9 9b-3 writes the root's, a later S1.18
+// slice reads them.
+pub mod local_account;
 // Every body's schema_id is unique, SEAM-03 §3.6 (the central list and its completeness check).
 #[cfg(test)]
 #[path = "schema_ids_tests.rs"]
