@@ -933,6 +933,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let exec_client = |c, e| {
                 pipeline::exec::ExecClient::new(c, e).with_membership(membership.clone())
             };
+            // S6.23 M5a (lb owner MED-1): each META place's storage node, so META calls follow the membership too
+            let mut meta_nodes = vec![*exec.storage.node_id.as_bytes()];
             let mut members = vec![(0, exec_client(client.clone(), exec))];
             // D503: each META place with its storage target, so a call lost before any answer is retried on another node
             let mut metas = vec![(0, client)];
@@ -944,6 +946,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             for (target, r) in more {
                 let (c, e, t) =
                     session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
+                meta_nodes.push(*e.storage.node_id.as_bytes());
                 members.push((target, exec_client(c.clone(), e)));
                 metas.push((target, c));
                 tasks.push(tokio::spawn(t));
@@ -964,10 +967,12 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let shared = meta_only.is_empty();
             if !shared {
                 metas = Vec::with_capacity(meta_only.len());
+                meta_nodes = Vec::with_capacity(meta_only.len());
                 for (target, r) in meta_only {
-                    // a META-only session's exec keys are never used
-                    let (c, _exec, t) =
+                    // a META-only session's exec keys are never used; its storage node routes it (S6.23 M5a)
+                    let (c, exec, t) =
                         session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
+                    meta_nodes.push(*exec.storage.node_id.as_bytes());
                     metas.push((target, c));
                     tasks.push(tokio::spawn(t));
                     task_target.push(target);
@@ -977,6 +982,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let Some(meta_client) = meta::MetaClient::over_targets(metas) else {
                 return EXIT_SOFTWARE;
             };
+            let meta_client = meta_client.with_membership(membership.clone(), meta_nodes);
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
@@ -1088,6 +1094,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         let (own_tx, own_rx) = tokio::sync::oneshot::channel();
                         let (c, e, t) =
                             session::serve_exec(r, stop_one(stop_rx.clone()), drain_on(own_rx));
+                        let node = *e.storage.node_id.as_bytes();
                         // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the new session; the one
                         // it replaces takes none from here on
                         if let Some(x) = exec_at {
@@ -1099,6 +1106,8 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         }
                         if let Some(m) = meta_at {
                             meta_places.replace(m, c);
+                            // S6.23 M5a: the re-established session's node routes its place
+                            meta_places.set_node(m, node);
                         }
                         // WP-D3-17 L2: the session it replaces, if it still runs (a re-form), drains (L2a review M1,
                         // `streams::serve_draining`): it takes no new request, its open streams run to their own ends

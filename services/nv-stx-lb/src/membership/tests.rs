@@ -54,7 +54,8 @@ fn s623_m5a_c1_an_absent_record_routes_every_target_and_only_a_present_one_filte
     assert_eq!(v.route(&B), Route::Nothing, "and again (logged once)");
 }
 
-/// By state: Active all; Draining and Drained everything but new writes (C2); Joining and Declared nothing.
+/// By state: Active all; Joining all at the lower tier; Draining and Drained everything but new writes (C2); Declared
+/// nothing.
 #[test]
 fn s623_m5a_routes_by_member_state() {
     let v = MembershipView::default();
@@ -73,7 +74,7 @@ fn s623_m5a_routes_by_member_state() {
     assert_eq!(v.route(&A), Route::All);
     assert_eq!(v.route(&B), Route::NoNewWrites);
     assert_eq!(v.route(&e), Route::NoNewWrites);
-    assert_eq!(v.route(&C), Route::Nothing);
+    assert_eq!(v.route(&C), Route::Joining);
     assert_eq!(v.route(&d), Route::Nothing);
     assert_eq!(v.reads_present.load(Ordering::Relaxed), 1);
 }
@@ -95,9 +96,9 @@ fn s623_m5a_c3_a_fenced_node_is_not_revived_until_a_new_instance_generation() {
     assert_eq!(v.route(&A), Route::Nothing, "absent record");
     v.apply(Err("timeout"), t);
     assert_eq!(v.route(&A), Route::Nothing, "a failed read");
-    // a new instance generation: Joining is still not routed, Active is
+    // a new instance generation: the rejoining instance is routed (Joining tier), then Active
     v.apply(Ok(record(vec![member(A, MemberState::Joining, 6)])), t);
-    assert_eq!(v.route(&A), Route::Nothing, "rejoining");
+    assert_eq!(v.route(&A), Route::Joining, "rejoining");
     v.apply(Ok(record(vec![member(A, MemberState::Active, 6)])), t);
     assert_eq!(v.route(&A), Route::All, "the new instance is routed");
     // Removed bars the same way

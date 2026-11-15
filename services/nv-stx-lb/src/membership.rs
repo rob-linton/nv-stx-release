@@ -9,9 +9,15 @@
 //!   configured target is routed as before. Only a present record filters.
 //! - **By state.** Active: everything. Draining (and Drained): everything but a new PutObject or CreateMultipartUpload
 //!   (C2: the steps of an upload created before, and reads, listings and deletes, still go to the node that holds the
-//!   upload; the lb keeps no multipart state, SEAM-05 INV-IO-25). Joining, Declared-seeded, Declared-api, and a node the
-//!   record does not name: nothing. Fenced and Removed: nothing, and not again until the node's entry shows a higher
-//!   instance generation (C3), whatever a later read says.
+//!   upload; the lb keeps no multipart state, SEAM-05 INV-IO-25). Joining: everything, as Active, but a new write's
+//!   pick and a read's pick prefer an Active node and take a Joining one only when no Active one can (the lb owner's
+//!   ruling; an existing upload's steps stay on their node either way). A deviation from design M4.4, which left
+//!   Joining unrouted: the safety line is the Joining storage's own M4 gate (it 503s its cross-node serving while any
+//!   member is UNKNOWN), and a node below the protocol floor never reaches Joining (M7); unrouted, every bed start and
+//!   every node restart would be an lb-made 503 window, and a double fault (one node down, another restarting) would
+//!   hold the restarting node Joining, routed nothing, until the down node's release. Declared-seeded, Declared-api,
+//!   and a node the record does not name: nothing. Fenced and Removed: nothing, and not again until the node's entry
+//!   shows a higher instance generation (C3), whatever a later read says.
 //! - **Fail static (C3).** A read that fails keeps the last map; its age is logged and counted.
 
 use std::collections::{HashMap, HashSet};
@@ -32,9 +38,12 @@ const WARN_EVERY: u64 = 30;
 pub(crate) enum Route {
     /// Every request: no record (or none read yet, C1), or the node is Active.
     All,
+    /// Every request, as [`Route::All`], but a pick prefers an [`Route::All`] node (module documentation): the node is
+    /// Joining.
+    Joining,
     /// Draining or Drained: every request but a new PutObject or CreateMultipartUpload (C2).
     NoNewWrites,
-    /// Nothing: Joining, Declared, not in the record, or Fenced / Removed (C3).
+    /// Nothing: Declared, not in the record, or Fenced / Removed (C3).
     Nothing,
 }
 
@@ -103,6 +112,7 @@ impl MembershipView {
             }
             Some(Some((state, _))) => match state {
                 MemberState::Active => Route::All,
+                MemberState::Joining => Route::Joining,
                 MemberState::Draining | MemberState::Drained => Route::NoNewWrites,
                 _ => Route::Nothing,
             },

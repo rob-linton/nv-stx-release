@@ -127,25 +127,40 @@ async fn read_cluster_membership(
     authority: &TikvAuthority,
     body: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, ServeMetaError> {
-    use nv_stx_metadata::records::cluster_membership::{
-        cluster_membership_key, encode_cluster_membership,
-    };
-    let key = cluster_membership_key().map_err(|_| internal())?;
+    read_membership_keyed(body, async |key| {
+        use nv_stx_metadata::records::cluster_membership::encode_cluster_membership;
+        match authority
+            .bed_cluster_membership()
+            .await
+            .map_err(ServeMetaError::Failed)?
+        {
+            None => Ok(Zeroizing::new(Vec::new())),
+            Some((record, revision)) => encode_cluster_membership(&key, &record, revision)
+                .map(Zeroizing::new)
+                .map_err(|_| internal()),
+        }
+    })
+    .await
+}
+
+/// [`read_cluster_membership`]'s key check: `read` (the record's read, given its key) runs only when `body` is exactly
+/// the ClusterMembership key; any other body (one byte changed, empty) is `MD_KEY_MALFORMED` with nothing read.
+#[cfg(feature = "bed-config-source")]
+pub(crate) async fn read_membership_keyed<F>(
+    body: &[u8],
+    read: F,
+) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>
+where
+    F: AsyncFnOnce(Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ServeMetaError>,
+{
+    let key = nv_stx_metadata::records::cluster_membership::cluster_membership_key()
+        .map_err(|_| internal())?;
     if body != key.as_slice() {
         return Err(ServeMetaError::Failed(
             NvStxError::builder(nv_stx_errors::md::MD_KEY_MALFORMED).build(),
         ));
     }
-    match authority
-        .bed_cluster_membership()
-        .await
-        .map_err(ServeMetaError::Failed)?
-    {
-        None => Ok(Zeroizing::new(Vec::new())),
-        Some((record, revision)) => encode_cluster_membership(&key, &record, revision)
-            .map(Zeroizing::new)
-            .map_err(|_| internal()),
-    }
+    read(key).await
 }
 
 #[cfg(feature = "bed-config-source")]

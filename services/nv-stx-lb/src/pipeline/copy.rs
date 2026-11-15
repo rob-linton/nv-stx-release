@@ -195,7 +195,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         Ok(Side { decided, authority })
     }
 
-    /// One CopyObject: both decisions, then the read and the write on one EXEC session.
+    /// One CopyObject: both decisions, then the read and the write on one EXEC session (S6.23 M5a: the write on another
+    /// node's session only when the membership takes new writes off the read session's node).
     ///
     /// # Errors
     /// The [`S3Error`] the client's response renders, with the stage it failed at.
@@ -232,6 +233,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
         };
         let exec = copy_session(pool, &plan).map_err(at(Stage::Relay))?;
+        // S6.23 M5a (C2): the destination is a new write, so it is written only where a PutObject could be (the read
+        // session's node, unless the membership takes new writes off it), else the same retryable 503
+        let elsewhere = pool
+            .pick_copy_writer(&exec)
+            .map_err(|e| (exec_err(e), Stage::Relay))?;
+        let writer: &ExecClient = elsewhere.as_deref().unwrap_or(&exec);
         let bytes = self
             .copy_read(&exec, &c, &src, &plan, (0, plan.logical_length))
             .await
@@ -242,7 +249,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let metadata =
             PutMetadata::from_stored(&plan.content_type, &plan.user_metadata, &plan.tags);
         let committed = self
-            .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
+            .copy_write(writer, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
             .await
             .map_err(at(Stage::Relay))?;
         // the head's qualified time (`Copy::now`); the stored time is storage's, at most this request's duration apart
@@ -323,7 +330,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(at(Stage::Relay))?;
         // E4b (E4b-1 review H2): the part is staged where the upload is (target 0 on a multi-target pool, as every other
         // multipart step), whichever node held the source; one target writes on the session it read on
-        let upload = pool.pick_upload_writer();
+        let upload = pool
+            .pick_upload_writer()
+            .transpose()
+            .map_err(|e| (exec_err(e), Stage::Relay))?;
         let writer: &ExecClient = upload.as_deref().unwrap_or(&exec);
         let etag = self
             .copy_part_write(writer, &c, &dst, dst_bucket, dst_key, pc, &bytes)

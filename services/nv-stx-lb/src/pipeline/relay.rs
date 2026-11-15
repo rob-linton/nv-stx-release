@@ -617,8 +617,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }
+        // S6.23 M5a (H1): an existing upload's step stays on target 0's node, never repicked onto another (whose answer
+        // would be a non-retryable NoSuchUpload): a 503 to retry when the membership routes nothing there
         if super::multipart::operation_code(op).is_some() {
-            return Ok((pool.pick_target(0).unwrap_or_else(|| pool.pick()), None));
+            return Ok((pool.pick_upload_step().map_err(exec_err)?, None));
         }
         let get = match op {
             S3OperationId::GetObject => true,

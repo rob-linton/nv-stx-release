@@ -708,13 +708,18 @@ pub(crate) struct ExecPool<T = ExecClient> {
 /// S6.23 M5a: a pool's membership view and how a member names its storage node.
 type PoolMembership<T> = (std::sync::Arc<MembershipView>, fn(&T) -> [u8; 16]);
 
-/// S6.23 M5a: what a pick needs of a place's membership route.
+/// S6.23 M5a: what a pick needs of a place's membership route. A pick for [`Need::Routed`] or [`Need::NewWrite`] takes
+/// a Joining node only when no live place of the preferred tier meets the need ([`ExecPool::pick_need`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
-    /// Any routed node (Active, Draining): reads, deletes, an existing upload's steps.
+    /// Any routed node (Active, Draining; Joining at the lower tier): reads, deletes, anything else.
     Routed,
-    /// A node that takes new writes (Active): a new PutObject or CreateMultipartUpload (C2).
+    /// A node that takes new writes (Active; Joining at the lower tier): a new PutObject, CreateMultipartUpload or
+    /// CopyObject (C2).
     NewWrite,
+    /// The node holding an existing upload (Active, Joining or Draining, one tier): its UploadPart, UploadPartCopy,
+    /// Complete and Abort (C2, H1), never repicked elsewhere.
+    Holder,
     /// No membership filter: the last resort of [`ExecPool::pick`] when no place is routed (its session then refuses
     /// to send, [`ExecClient::envelope_at`]).
     Unrouted,
@@ -850,26 +855,76 @@ impl<T> ExecPool<T> {
         self
     }
 
-    /// S6.23 M5a: whether member `m`'s node meets `need` (always, with no membership).
-    fn meets(&self, m: &T, need: Need) -> bool {
+    /// S6.23 M5a: whether member `m`'s node meets `need` (always, with no membership); `joining`: a Joining node
+    /// counts (the lower tier).
+    fn meets(&self, m: &T, need: Need, joining: bool) -> bool {
         let Some((view, node)) = &self.membership else {
             return true;
         };
         match (need, view.route(&node(m))) {
             (Need::Unrouted, _)
+            | (Need::Holder, Route::All | Route::Joining | Route::NoNewWrites)
             | (Need::Routed, Route::All | Route::NoNewWrites)
             | (Need::NewWrite, Route::All) => true,
+            (Need::Routed | Need::NewWrite, Route::Joining) => joining,
             (_, Route::Nothing) | (Need::NewWrite, Route::NoNewWrites) => false,
         }
     }
 
-    /// S6.23 M5a: whether some place takes a new write (C2), lost or not (with no membership, always).
+    /// S6.23 M5a: whether some place takes a new write (C2), lost or not, Joining included (with no membership,
+    /// always).
     pub(crate) fn any_writable(&self) -> bool {
         self.membership.is_none()
             || self
                 .members
                 .iter()
-                .any(|m| self.meets(&m.current(), Need::NewWrite))
+                .any(|m| self.meets(&m.current(), Need::NewWrite, true))
+    }
+
+    /// S6.23 M5a: whether a live place's node takes new writes at the preferred tier (Active, or no membership).
+    fn top_writable_live(&self) -> bool {
+        self.members.iter().any(|m| {
+            !m.lost.load(std::sync::atomic::Ordering::Acquire)
+                && self.meets(&m.current(), Need::NewWrite, false)
+        })
+    }
+
+    /// S6.23 M5a (C2): where a CopyObject's destination, a new write, is written once its source was read on `read`.
+    /// `None`: on `read` itself (its node takes new writes at the preferred tier, or at the lower one while no live
+    /// place's node is at the preferred one; always with no membership). Else the session of a place that takes new
+    /// writes (any node may write a CopyObject's destination: single copy).
+    ///
+    /// # Errors
+    /// The retryable 503 when no place takes new writes (as a PutObject's, [`ExecPool::any_writable`]).
+    pub(crate) fn pick_copy_writer(&self, read: &T) -> Result<Option<Picked<'_, T>>, ExecFail> {
+        if self.meets(read, Need::NewWrite, false)
+            || (self.meets(read, Need::NewWrite, true) && !self.top_writable_live())
+        {
+            return Ok(None);
+        }
+        self.pick_need(|_| true, Need::NewWrite)
+            .map(Some)
+            .ok_or_else(|| {
+                not_routed(
+                    "S6.23 M5a: no storage node the membership routes takes a new CopyObject",
+                )
+            })
+    }
+
+    /// S6.23 M5a (H1): the session an existing upload's step (UploadPart, UploadPartCopy, Complete, Abort) runs on in a
+    /// pool of several targets: target 0's (sticky until the upload names its node, E4b-2), the node holding the upload,
+    /// Joining or Draining included. Never another node's (which would answer a non-retryable NoSuchUpload): when the
+    /// membership routes nothing to target 0's node, the retryable 503. With no place on target 0, any (as before).
+    ///
+    /// # Errors
+    /// That 503.
+    pub(crate) fn pick_upload_step(&self) -> Result<Picked<'_, T>, ExecFail> {
+        if !self.members.iter().any(|m| m.target == 0) {
+            return Ok(self.pick());
+        }
+        self.pick_target(0).ok_or_else(|| {
+            not_routed("S6.23 M5a: the membership routes nothing to the node holding the upload")
+        })
     }
 
     /// S6.23 M5a: the session a new CreateMultipartUpload runs on, routed only to a node that takes new writes (C2):
@@ -1010,7 +1065,7 @@ impl<T> ExecPool<T> {
     /// E4b: [`ExecPool::pick`] among the places of storage target `t` only (multipart on a multi-target pool stays on
     /// target 0 until the upload names its node, E4b-2); `None` when the pool has no place on `t`.
     pub(crate) fn pick_target(&self, t: usize) -> Option<Picked<'_, T>> {
-        self.pick_among(|m| m.target == t)
+        self.pick_need(|m| m.target == t, Need::Holder)
     }
 
     /// E4b: [`ExecPool::pick`] among the places whose current session satisfies `f`; `None` when no place does.
@@ -1033,9 +1088,10 @@ impl<T> ExecPool<T> {
     }
 
     /// E4b: where a multipart step writes on a multi-target pool: target 0 (sticky until E4b-2 records the upload's
-    /// node); `None` on a single-target pool (the caller keeps the session it has).
-    pub(crate) fn pick_upload_writer(&self) -> Option<Picked<'_, T>> {
-        (self.targets > 1).then(|| self.pick_target(0).unwrap_or_else(|| self.pick()))
+    /// node), [`ExecPool::pick_upload_step`] (its `Err`: the retryable 503, S6.23 M5a H1); `None` on a single-target
+    /// pool (the caller keeps the session it has).
+    pub(crate) fn pick_upload_writer(&self) -> Option<Result<Picked<'_, T>, ExecFail>> {
+        (self.targets > 1).then(|| self.pick_upload_step())
     }
 
     /// S6.29-AIS-L1 option C: the session a single-shot PutObject of `namespace` runs on, and why. `own(c)` is
@@ -1063,7 +1119,10 @@ impl<T> ExecPool<T> {
     ) -> Placed<'_, T> {
         use std::sync::atomic::Ordering;
         // S6.23 M5a: a new PutObject only on a node the membership lets take new writes (C2); the caller refuses the PUT
-        // when there is none ([`ExecPool::any_writable`]), so the last resort here is only a race with a membership read
+        // when there is none ([`ExecPool::any_writable`]), so the last resort here is only a race with a membership read.
+        // An Active node first: a Joining one only while no live place's node is Active (`tier`)
+        let top = self.top_writable_live();
+        let tier = |m: &Member<T>| !top || self.meets(&m.current(), Need::NewWrite, false);
         let any = |reason| Placed {
             picked: self
                 .pick_need(|_| true, Need::NewWrite)
@@ -1077,7 +1136,11 @@ impl<T> ExecPool<T> {
         if !self.put_local {
             // eligibility without locality: pass over the nodes that declined the namespace, probe an unknown pair
             let Some(picked) = self.pick_need(
-                |m| node(&m.current()).is_none_or(|n| !self.ineligible.hit(namespace, n, now)),
+                |m| {
+                    tier(m)
+                        && node(&m.current())
+                            .is_none_or(|n| !self.ineligible.hit(namespace, n, now))
+                },
                 Need::NewWrite,
             ) else {
                 return any(PutReason::OffAllIneligible);
@@ -1095,7 +1158,10 @@ impl<T> ExecPool<T> {
         }
         let (mut mine, mut own_all_busy, mut other_idle) = (None, true, false);
         for m in self.members.iter() {
-            if m.lost.load(Ordering::Acquire) || !self.meets(&m.current(), Need::NewWrite) {
+            if m.lost.load(Ordering::Acquire)
+                || !tier(m)
+                || !self.meets(&m.current(), Need::NewWrite, true)
+            {
                 continue;
             }
             let busy = m.load.load(Ordering::Acquire) >= 1;
@@ -1112,7 +1178,7 @@ impl<T> ExecPool<T> {
         };
         let remote = |reason| Placed {
             picked: self
-                .pick_need(|m| own(&m.current()).is_none(), Need::NewWrite)
+                .pick_need(|m| tier(m) && own(&m.current()).is_none(), Need::NewWrite)
                 .or_else(|| self.pick_need(|_| true, Need::NewWrite))
                 .unwrap_or_else(|| self.pick()),
             reason,
@@ -1124,7 +1190,7 @@ impl<T> ExecPool<T> {
         if own_all_busy && other_idle {
             return remote(PutReason::RemoteSaturated);
         }
-        match self.pick_need(|m| own(&m.current()).is_some(), Need::NewWrite) {
+        match self.pick_need(|m| tier(m) && own(&m.current()).is_some(), Need::NewWrite) {
             Some(picked) => Placed {
                 picked,
                 reason: PutReason::Local,
@@ -1229,14 +1295,23 @@ impl<T> ExecPool<T> {
         self.pick_need(eligible, Need::Routed)
     }
 
-    /// [`ExecPool::pick_among`] among the places whose node meets `need` (S6.23 M5a).
+    /// [`ExecPool::pick_among`] among the places whose node meets `need` (S6.23 M5a): first among the live places of
+    /// the preferred tier (no Joining node), then, when none is, among every place a Joining node's included.
     fn pick_need(
         &self,
         eligible: impl Fn(&Member<T>) -> bool,
         need: Need,
     ) -> Option<Picked<'_, T>> {
         use std::sync::atomic::Ordering;
-        let eligible = |m: &Member<T>| eligible(m) && self.meets(&m.current(), need);
+        self.pick_tier(|m| {
+            !m.lost.load(Ordering::Acquire) && eligible(m) && self.meets(&m.current(), need, false)
+        })
+        .or_else(|| self.pick_tier(|m| eligible(m) && self.meets(&m.current(), need, true)))
+    }
+
+    /// The least-loaded `eligible` place (lost ones passed over while an eligible one is live), claimed.
+    fn pick_tier(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
+        use std::sync::atomic::Ordering;
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
@@ -1396,6 +1471,15 @@ fn session_node(c: &ExecClient) -> Option<[u8; 16]> {
     Some(*c.peer.storage.node_id.as_bytes())
 }
 
+/// S6.23 M5a (C3): the refusal of a new operation (a reservation or a dispatch, method `m`) to `node`'s session when
+/// `view` routes nothing to that node; `None`: it is sent (a Joining node's included, whose storage then answers its own
+/// M4 503, passed through as it is). A Reconcile of an operation already sent always goes.
+fn unrouted_send(view: Option<&MembershipView>, node: &[u8; 16], m: u32) -> Option<ExecFail> {
+    (matches!(m, method::RESERVE_CREDITS | method::DISPATCH)
+        && view.is_some_and(|v| v.route(node) == Route::Nothing))
+    .then(|| not_routed("S6.23 M5a: the membership routes nothing to this session's storage node"))
+}
+
 /// S6.23 M5a: `c`'s storage node, the key the membership routes its session by.
 pub(crate) fn membership_node(c: &ExecClient) -> [u8; 16] {
     *c.peer.storage.node_id.as_bytes()
@@ -1506,13 +1590,9 @@ impl ExecClient {
         // S6.23 M5a (C3): no new operation (a reservation or a dispatch) goes to a node the membership routes nothing
         // to, however this session was picked (the pool's last resort when it routes no place); a Reconcile of an
         // operation already sent still goes
-        if matches!(m, method::RESERVE_CREDITS | method::DISPATCH)
-            && let Some(view) = &self.membership
-            && view.route(&membership_node(self)) == Route::Nothing
+        if let Some(refused) = unrouted_send(self.membership.as_deref(), &membership_node(self), m)
         {
-            return Err(not_routed(
-                "S6.23 M5a: the membership routes nothing to this session's storage node",
-            ));
+            return Err(refused);
         }
         let negotiated = self.session.features();
         let now = Instant::now();
@@ -4168,7 +4248,7 @@ mod pool_tests {
         for _ in 0..4 {
             let _source = pool.pick_for_holder(Some(20), is).unwrap();
             assert_eq!(
-                *pool.pick_upload_writer().unwrap(),
+                *pool.pick_upload_writer().unwrap().ok().unwrap(),
                 10,
                 "the part is staged on target 0"
             );
@@ -4225,7 +4305,7 @@ mod pool_tests {
 
 /// S6.23 M5a: the pool routed by the ClusterMembership view (nv-stx's conditions C1-C3), over the functions
 /// `Pipeline::route` calls: `pick_put`'s `place_put` (a PutObject), `pick_create` (CreateMultipartUpload),
-/// `pick_target(0)` (an existing upload's UploadPart / Complete / Abort), `pick_where` (a GET's holder, `pick_holder`)
+/// `pick_upload_step` (an existing upload's UploadPart / Complete / Abort), `pick_where` (a GET's holder, `pick_holder`)
 /// and `pick` (everything else).
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test harness")]
@@ -4402,6 +4482,171 @@ mod membership_pool_tests {
         assert!(!p.any_writable());
         assert!(p.pick_create().is_none());
         assert!([10, 11, 20, 21].contains(&*p.pick()));
+    }
+
+    /// The code of a pick's refusal (`None`: it picked a place).
+    fn refused<P>(r: Result<P, super::ExecFail>) -> Option<nv_stx_errors::ErrorCode> {
+        r.err().map(|e| e.code)
+    }
+
+    /// H1 (lb owner MED-2): an existing upload's steps (UploadPart, UploadPartCopy, Complete, Abort: `pick_upload_step`
+    /// and `pick_upload_writer`) stay on target 0's node, Joining or Draining included; when the membership routes
+    /// nothing there (Fenced, not in the record) they get the retryable 503, never node 2's session.
+    #[test]
+    fn s623_m5a_h1_an_existing_uploads_steps_are_never_repicked_onto_another_node() {
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        for state in [MemberState::Joining, MemberState::Draining] {
+            apply(&view, &[(1, state, 1), (2, MemberState::Active, 1)]);
+            assert!(
+                [10, 11].contains(&*p.pick_upload_step().ok().unwrap()),
+                "{state:?}"
+            );
+            assert!([10, 11].contains(&*p.pick_upload_writer().unwrap().ok().unwrap()));
+        }
+        // DENY: node 1 not in the record, then Fenced: 503 DEP_NOT_READY, never node 2
+        apply(&view, &[(2, MemberState::Active, 1)]);
+        assert_eq!(
+            refused(p.pick_upload_step()),
+            Some(nv_stx_errors::dep::DEP_NOT_READY),
+            "unlisted"
+        );
+        apply(
+            &view,
+            &[(1, MemberState::Fenced, 1), (2, MemberState::Active, 1)],
+        );
+        for _ in 0..4 {
+            assert_eq!(
+                refused(p.pick_upload_step()),
+                Some(nv_stx_errors::dep::DEP_NOT_READY),
+                "fenced"
+            );
+            assert_eq!(
+                refused(p.pick_upload_writer().unwrap()),
+                Some(nv_stx_errors::dep::DEP_NOT_READY)
+            );
+        }
+        // PRESERVE: with no place on target 0 any session serves (as before), and with no membership target 0's
+        let t1 = ExecPool::with_targets(vec![(1, 20_u32), (1, 21)])
+            .unwrap()
+            .with_membership(Some(Arc::clone(&view)), node);
+        assert!([20, 21].contains(&*t1.pick_upload_step().ok().unwrap()));
+        let plain = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
+        assert_eq!(*plain.pick_upload_step().ok().unwrap(), 10);
+    }
+
+    /// Item 3 + the lb owner's "prefer Active" (a): with one Active and one Joining node every new PutObject (both
+    /// placement rules), CopyObject destination and read pick goes to the Active node; a CreateMultipartUpload stays on
+    /// target 0 (its later steps follow it there), so it goes to target 0's node at either tier.
+    #[test]
+    fn s623_m5a_joining_is_routed_but_an_active_node_is_preferred() {
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 1), (2, MemberState::Joining, 1)],
+        );
+        assert_eq!(
+            puts(&p),
+            BTreeSet::from([10, 11]),
+            "PUTs on the Active node"
+        );
+        assert!([10, 11].contains(&*p.pick_create().unwrap()));
+        for _ in 0..4 {
+            assert!([10, 11].contains(&*p.pick()), "reads prefer Active");
+        }
+        assert!(
+            p.pick_copy_writer(&20)
+                .ok()
+                .unwrap()
+                .is_some_and(|w| [10, 11].contains(&*w))
+        );
+        assert!(
+            p.pick_copy_writer(&10).ok().unwrap().is_none(),
+            "read session kept"
+        );
+        // the rack-local preference too: own node 2 is Joining, so the PUT goes to Active node 1
+        let local = pool(&view).with_put_local_preference(true);
+        let own = |m: &u32| (*m >= 20).then(|| node(m));
+        for _ in 0..4 {
+            let placed = local.place_put([7; 16], own, |m| Some(node(m)), Instant::now());
+            assert!([10, 11].contains(&*placed.picked));
+        }
+        // a Joining holder is still a GET's holder
+        assert!([20, 21].contains(&*p.pick_where(|m| *m >= 20).unwrap()));
+        // the other way round: target 0's node Joining, PUTs on Active node 2, a new upload on node 1 (Joining tier)
+        apply(
+            &view,
+            &[(1, MemberState::Joining, 1), (2, MemberState::Active, 1)],
+        );
+        assert_eq!(puts(&p), BTreeSet::from([20, 21]));
+        assert!([10, 11].contains(&*p.pick_create().unwrap()));
+    }
+
+    /// The lb owner's (b), the restart case: with only Joining nodes a new PutObject is routed to a Joining node (no
+    /// lb-made 503) and its dispatch is sent, so the Joining storage's own M4 answer is what the client gets; a Fenced
+    /// node's dispatch is refused here, a Reconcile still goes.
+    #[test]
+    fn s623_m5a_only_joining_nodes_take_a_new_put_and_storage_answers_it() {
+        use nv_stx_rpc::exec::method;
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Joining, 1), (2, MemberState::Joining, 1)],
+        );
+        assert!(p.any_writable());
+        assert_eq!(puts(&p), BTreeSet::from([10, 11, 20, 21]));
+        assert!(p.pick_copy_writer(&20).ok().unwrap().is_none());
+        for m in [method::RESERVE_CREDITS, method::DISPATCH] {
+            assert!(
+                super::unrouted_send(Some(&view), &[1; 16], m).is_none(),
+                "sent"
+            );
+        }
+        apply(
+            &view,
+            &[(1, MemberState::Joining, 1), (2, MemberState::Fenced, 1)],
+        );
+        assert_eq!(
+            super::unrouted_send(Some(&view), &[2; 16], method::DISPATCH).map(|e| e.code),
+            Some(nv_stx_errors::dep::DEP_NOT_READY)
+        );
+        assert!(super::unrouted_send(Some(&view), &[2; 16], method::RECONCILE).is_none());
+        assert!(super::unrouted_send(None, &[2; 16], method::DISPATCH).is_none());
+    }
+
+    /// Item 4 (nv-stx): a CopyObject is a new write. Read on a Draining node, its destination is written on an Active
+    /// node's session; with every node Draining it is the retryable 503 a PutObject gets; an UploadPartCopy of an
+    /// existing upload still goes to the upload's (Draining) node.
+    #[test]
+    fn s623_m5a_copy_object_is_a_new_write_and_upload_part_copy_follows_its_upload() {
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Draining, 1), (2, MemberState::Active, 1)],
+        );
+        assert!(
+            p.pick_copy_writer(&10)
+                .ok()
+                .unwrap()
+                .is_some_and(|w| [20, 21].contains(&*w))
+        );
+        assert!(p.pick_copy_writer(&20).ok().unwrap().is_none());
+        assert!([10, 11].contains(&*p.pick_upload_writer().unwrap().ok().unwrap()));
+        apply(
+            &view,
+            &[(1, MemberState::Draining, 1), (2, MemberState::Draining, 1)],
+        );
+        assert_eq!(
+            refused(p.pick_copy_writer(&10)),
+            Some(nv_stx_errors::dep::DEP_NOT_READY)
+        );
+        assert!([10, 11].contains(&*p.pick_upload_writer().unwrap().ok().unwrap()));
+        // PRESERVE: no membership, the read session writes
+        let plain = ExecPool::with_targets(vec![(0, 10_u32), (1, 20)]).unwrap();
+        assert!(plain.pick_copy_writer(&10).ok().unwrap().is_none());
     }
 }
 
