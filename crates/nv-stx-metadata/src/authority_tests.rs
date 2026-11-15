@@ -3426,3 +3426,31 @@ fn superseding_envelope_keys_sort_newest_first_under_their_record_and_obey_r9() 
         "another key id"
     );
 }
+
+/// DENY (S4.3 PR-B, the trait addition's default; nv-stx's SEAM-03 ruling, 15 November 2026): a `ReadSnapshot` that
+/// implements no range read refuses `scan` with `ERR_FEATURE_DISABLED`, never an empty answer a GET could read as "no
+/// superseding row". The ALLOW half (CP-019's range within one snapshot) is cp-019's
+/// `scan_reads_one_records_rows_newest_first_inside_its_namespace`.
+#[test]
+fn a_snapshot_without_a_range_read_refuses_scan() {
+    struct PointOnly(MetadataScope);
+    impl ReadSnapshot for PointOnly {
+        fn scope(&self) -> &MetadataScope {
+            &self.0
+        }
+        fn snapshot_version(&self) -> core::num::NonZeroU64 {
+            core::num::NonZeroU64::MIN
+        }
+        async fn get<R: SnapshotRecord>(
+            &mut self,
+            _k: &R::Key,
+        ) -> Result<Option<Versioned<R>>, MdError> {
+            Ok(None)
+        }
+    }
+    let mut snap = PointOnly(scope(0x2A, ScopePurpose::ObjectIo).unwrap());
+    let record = RecordId::from_bytes([0x31; 16]).unwrap();
+    let e = block_on(snap.scan::<SupersedingEnvelope>(&ScopedRange::of_record(&record), 1))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::err::ERR_FEATURE_DISABLED);
+}

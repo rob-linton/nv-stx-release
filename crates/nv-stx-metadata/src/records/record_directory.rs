@@ -412,9 +412,9 @@ impl Body for RecordPin {
     }
 }
 
-/// `schema_id` of SupersedingEnvelope v1 (S4.3 PR-B; the next free id of the `0x03xx` block after 0x0339, provisional
-/// until SEAM-03's owner confirms it).
-pub const SUPERSEDING_ENVELOPE_SCHEMA_ID: u16 = 0x033A;
+/// `schema_id` of SupersedingEnvelope v1 (S4.3 PR-B; pilot allocation, nv-stx5 (SEAM-03 owner), 15 November 2026:
+/// 0x033A is MemberLease, 0x033B ClusterMembership, 0x033C TenantInstallation).
+pub const SUPERSEDING_ENVELOPE_SCHEMA_ID: u16 = 0x033D;
 /// `schema_version` of SupersedingEnvelope.
 pub const SUPERSEDING_ENVELOPE_SCHEMA_VERSION: u16 = 1;
 /// The SEAM-04 KEY_CONTEXT TLV value length (SEAM-15 §3.7.1).
