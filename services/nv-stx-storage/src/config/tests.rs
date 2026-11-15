@@ -213,12 +213,16 @@ fn the_versioning_switch_defaults_on_and_refuses_an_unknown_word() {
             "{word}"
         );
     }
-    for bad in [json!("disabled"), json!("OFF"), json!(false)] {
+    for bad in ["disabled", "OFF", ""] {
         let mut v = values("versioning-bad");
-        v["metadata"]["versioning"] = bad.clone();
+        v["metadata"]["versioning"] = json!(bad);
         let e = parse_t(&file(v, ROLE)).expect_err("refused");
-        assert!(e.to_string().contains("versioning"), "{bad}: {e}");
+        assert!(e.to_string().contains(VERSIONING_KEY), "{bad}: {e}");
     }
+    // not a string at all: refused by the schema before the word is read
+    let mut v = values("versioning-bool");
+    v["metadata"]["versioning"] = json!(false);
+    assert!(parse_t(&file(v, ROLE)).is_err());
 }
 
 /// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
