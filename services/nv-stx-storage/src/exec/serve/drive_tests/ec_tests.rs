@@ -3037,20 +3037,20 @@ async fn s412b_a1_deny_a_multi_stripe_put_without_gather_budget_is_slowdown_and_
     }
 }
 
+/// A3 (dropped GET): a read of this record, once counted, signals the `Notify` and waits for one permit.
+type ReadGate = (
+    RecordId,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Semaphore>,
+);
+
 /// A3: the GET's store, counting every record read (`read_record` and `read_record_for_seal`) and failing reads of the
 /// records in `lost` with `PF_CHECKSUM_MISMATCH` (as a corrupt member's read fails), over the bed's drive set.
 struct CountingStore {
     inner: Arc<DriveSet<XfsStore>>,
     reads: Mutex<Vec<RecordId>>,
     lost: Mutex<Vec<RecordId>>,
-    /// A3 (dropped GET): a read of this record, once counted, signals `hit` and waits for one `release` permit.
-    gate: Mutex<
-        Option<(
-            RecordId,
-            Arc<tokio::sync::Notify>,
-            Arc<tokio::sync::Semaphore>,
-        )>,
-    >,
+    gate: Mutex<Option<ReadGate>>,
 }
 
 impl CountingStore {
