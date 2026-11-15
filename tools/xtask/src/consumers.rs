@@ -326,10 +326,7 @@ pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
 /// `--locked`, more `-p` packages and a result suffix). Tokens compare whole, after trailing `:`, `,`, `;` or `.` is
 /// trimmed, so `-p a` never matches `-p ab`.
 pub fn names_rerun(test: &str, rerun: &str) -> bool {
-    let want: Vec<&str> = rerun
-        .split_whitespace()
-        .filter(|t| !(t.starts_with('<') && t.ends_with('>')))
-        .collect();
+    let want = rerun_tokens(rerun);
     if want.is_empty() {
         return false;
     }
@@ -337,6 +334,96 @@ pub fn names_rerun(test: &str, rerun: &str) -> bool {
         .split_whitespace()
         .map(|t| t.trim_end_matches([':', ',', ';', '.']));
     want.iter().all(|w| have.any(|h| h == *w))
+}
+
+/// The required tokens of a registered `rerun` command: split on whitespace outside `<...>`, so a placeholder with
+/// spaces (`<0600 file>`) stays one token, then every token holding a placeholder (`<b>`, `a=<ip:port>,<sni-a>,...`)
+/// is dropped: a recorded run fills those in.
+fn rerun_tokens(rerun: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth) = (Vec::new(), String::new(), 0usize);
+    for ch in rerun.chars() {
+        match ch {
+            '<' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' if depth > 0 => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out.retain(|t| !t.contains('<'));
+    out
+}
+
+/// The repository paths a manifest's `modified_files` names: the first whitespace token of each entry (entries on main
+/// carry notes such as `Cargo.lock (bumped)`).
+pub fn manifest_paths(m: &crate::evidence::VerificationManifest) -> Vec<String> {
+    m.modified_files
+        .iter()
+        .filter_map(|e| e.split_whitespace().next())
+        .map(|p| p.trim_end_matches([':', ',', ';']).to_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// The rerun verdict of every registered regression consumer a manifest's own `modified_files` reach (WP-D4-02 task
+/// 7), and the paths outside every package. The reach comes from the registry and the dependency graph, never from the
+/// manifest's `existing_consumers`; its own file list keeps a train union from charging one member's change to another
+/// member's manifest.
+pub fn manifest_verdicts(
+    ws: &Workspace,
+    root: &Path,
+    registry: &[RegressionConsumer],
+    m: &crate::evidence::VerificationManifest,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let files = manifest_paths(m);
+    let (changed, unowned) = packages_of(ws, root, &files);
+    let reached = for_changes(ws, root, registry, &changed, &files);
+    (rerun_verdicts(&reached, &m.consumer_runs), unowned)
+}
+
+/// The `evidence validate` gate (ci; WP-D4-02 task 7): for each verification manifest the change adds or modifies
+/// (`evidence::manifests_counted`, so manifests already on main are never judged), the reached regression consumers
+/// with no `Pass` rerun, as `(manifest, verdict)`. No counted manifest: empty, and the workspace is not loaded. A
+/// counted manifest that does not parse is left to `evidence validate`, which rejects it.
+pub fn changed_manifest_gaps(
+    root: &Path,
+    changed: &[String],
+) -> Result<Vec<(String, serde_json::Value)>> {
+    let counted = crate::evidence::manifests_counted(root, changed);
+    if counted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ws = Workspace::load(root)?;
+    let registry = load_registry(&ws, root)?;
+    let mut gaps = Vec::new();
+    for p in counted {
+        let Some(m) = std::fs::read(root.join(p))
+            .ok()
+            .and_then(|d| serde_json::from_slice::<crate::evidence::VerificationManifest>(&d).ok())
+        else {
+            continue;
+        };
+        let (verdicts, _) = manifest_verdicts(&ws, root, &registry, &m);
+        gaps.extend(
+            verdicts
+                .into_iter()
+                .filter(|v| v["verdict"] != "rerun")
+                .map(|v| (p.to_owned(), v)),
+        );
+    }
+    Ok(gaps)
 }
 
 /// The rerun verdict of each reached regression consumer (WP-D4-02 task 7): `rerun` when a `consumer_runs` entry
@@ -399,9 +486,7 @@ pub fn run_manifest(root: &Path, path: &str) -> Result<bool> {
         .with_context(|| format!("{path}: not a valid verification manifest"))?;
     let ws = Workspace::load(root)?;
     let registry = load_registry(&ws, root)?;
-    let (changed, _) = packages_of(&ws, root, &m.modified_files);
-    let reached = for_changes(&ws, root, &registry, &changed, &m.modified_files);
-    let verdicts = rerun_verdicts(&reached, &m.consumer_runs);
+    let (verdicts, unowned) = manifest_verdicts(&ws, root, &registry, &m);
     let gaps = verdicts.iter().filter(|v| v["verdict"] != "rerun").count();
     println!(
         "{}",
@@ -409,6 +494,7 @@ pub fn run_manifest(root: &Path, path: &str) -> Result<bool> {
             "manifest": path,
             "command": format!("cargo xtask consumers --manifest {path}"),
             "modified_files": m.modified_files.len(),
+            "files_outside_packages": unowned,
             "regression_consumers": verdicts,
             "not_rerun": gaps,
         }))?
@@ -451,6 +537,49 @@ mod tests {
             "nv-stx-scenarios scenario run tests/scenarios/s3/a.toml --endpoint <ip:port>"
         ));
         assert!(!names_rerun("anything", "<only-a-placeholder>"));
+        // the registry's own scenario commands: placeholders with spaces or joined by commas are filled in by a run
+        let two = "nv-stx-scenarios scenario run tests/scenarios/s3/two-namespace-isolation/scenario.toml --actor \
+                   a=<ip:port>,<sni-a>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni-b>,<creds-b 0600 file>,\
+                   <bucket> --ca <ca.pem> --out <dir>";
+        assert!(names_rerun(
+            "nv-stx-scenarios scenario run tests/scenarios/s3/two-namespace-isolation/scenario.toml --actor \
+             a=127.0.0.1:9000,a.s3,ca,bk --actor b=127.0.0.1:9001,b.s3,cb,bk --ca ca.pem --out o: Pass",
+            two
+        ));
+        let one = "nv-stx-scenarios scenario run tests/scenarios/s3/put-get-head-delete/scenario.toml --endpoint \
+                   <ip:port> --host <sni> --ca <ca.pem> --creds <0600 file> --bucket <b> --out <dir>";
+        assert!(names_rerun(
+            "nv-stx-scenarios scenario run tests/scenarios/s3/put-get-head-delete/scenario.toml --endpoint \
+             127.0.0.1:9000 --host s3 --ca ca.pem --creds c --bucket b --out o",
+            one
+        ));
+        assert!(!names_rerun(
+            "nv-stx-scenarios scenario run tests/scenarios/s3/put-get-head-delete/scenario.toml --endpoint \
+             127.0.0.1:9000 --ca ca.pem --creds c --bucket b --out o",
+            one
+        ));
+    }
+
+    // The ci `evidence validate` gate: a change with no verification manifest is never judged (the workspace is not
+    // even loaded: this root has none), and a manifest's free-text entries name their path by the first token.
+    #[test]
+    fn wp_d4_02_task_7_the_gate_judges_only_manifests_the_change_adds() {
+        let dir = std::env::temp_dir().join(format!("nvstx-consgate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let none = changed_manifest_gaps(&dir, &["crates/nv-stx-lb/src/lib.rs".to_owned()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(none.expect("no manifest: no workspace load").is_empty());
+        let m: crate::evidence::VerificationManifest = serde_json::from_value(json!({
+            "schema": crate::evidence::VERIFICATION_MANIFEST, "change_id": "x", "seams_touched": [],
+            "modified_files": ["Cargo.lock (bumped)", "plugins/cp-007-validator/src/main.rs: the fix", " "],
+            "new_tests": [], "existing_consumers": [], "consumer_runs": [],
+            "harness_health": {"pre": "Healthy", "post": "Healthy"}, "falsification": []
+        }))
+        .expect("manifest");
+        assert_eq!(
+            manifest_paths(&m),
+            ["Cargo.lock", "plugins/cp-007-validator/src/main.rs"]
+        );
     }
 
     // WP-D4-02 task 7: a reached consumer counts as rerun only with a Pass run naming its command or id.
@@ -507,6 +636,22 @@ mod tests {
         assert_eq!(none[0]["verdict"], "missing");
         let done = rerun_verdicts(&reached, &[run(&cmd, "Pass")]);
         assert_eq!(done[0]["verdict"], "rerun", "{done:?}");
+
+        // The gate's per-manifest form reads the manifest's own entries (free text after the path).
+        let m: crate::evidence::VerificationManifest = serde_json::from_value(json!({
+            "schema": crate::evidence::VERIFICATION_MANIFEST, "change_id": "x", "seams_touched": [],
+            "modified_files": ["plugins/cp-007-validator/src/main.rs (the fix)", "PLANS/README.md"],
+            "new_tests": [], "existing_consumers": [], "consumer_runs": [],
+            "harness_health": {"pre": "Healthy", "post": "Healthy"}, "falsification": []
+        }))
+        .expect("manifest");
+        let (v, unowned) = manifest_verdicts(&ws, &root, &reg, &m);
+        assert_eq!(v.len(), 1, "{v:?}");
+        assert_eq!(
+            (v[0]["id"].as_str(), v[0]["verdict"].as_str()),
+            (Some("cp-007-validator"), Some("missing"))
+        );
+        assert_eq!(unowned, ["PLANS/README.md"]);
     }
 
     fn ids(v: &serde_json::Value) -> Vec<String> {

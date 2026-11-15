@@ -801,7 +801,20 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
     r.step("codegen --check", || crate::codegen::run(root, true))?;
     r.step("coverage-check", || crate::coverage::run(root))?;
     r.step("evidence validate", || {
-        crate::evidence::run(root, "evidence")
+        let valid = crate::evidence::run(root, "evidence")?;
+        // WP-D4-02 task 7 (MVP §18 L1270, L1274): a verification manifest this change adds or modifies reruns, with a
+        // Pass, every registered regression consumer its modified_files reach; manifests already on main are not judged
+        let gaps = crate::consumers::changed_manifest_gaps(root, &changed_files(root, &base))?;
+        for (m, v) in &gaps {
+            println!(
+                "  error: WP-D4-02 task 7: {m}: regression consumer {} ({}) has no Pass rerun in consumer_runs ({}); rerun: {}",
+                v["id"].as_str().unwrap_or_default(),
+                v["because"],
+                v["verdict"].as_str().unwrap_or_default(),
+                v["rerun"].as_str().unwrap_or_default()
+            );
+        }
+        Ok(valid && gaps.is_empty())
     })?;
     r.step("evidence validate (benchmarks)", || {
         crate::benchmark::run(root, "tests/benchmarks")
