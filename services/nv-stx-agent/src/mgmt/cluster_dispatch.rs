@@ -37,7 +37,7 @@ use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
 use nv_stx_package::sha256;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{BucketId, NamespaceId, RequestId, TenantId};
+use nv_stx_types::id::{BindingId, BucketId, NamespaceId, RequestId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome};
 use prost::Message as _;
 
@@ -345,12 +345,16 @@ pub(crate) fn outer_request(
     let PrincipalHome::Tenant(tenant) = session.principal_home else {
         tracing::info!("cluster dispatch: a system principal on a tenant route; refused");
         // (S2.7 task 3; SEAM-14 owner nv-stx7's ruling) a create route's resource is the tenant's: a system principal
-        // sees it as absent, never as a forbidden one
-        return Err(Refused::Code(if row.revision == RevisionRule::Create {
-            err::ERR_CONCEALED_NOT_FOUND
-        } else {
-            auz::AUZ_DENIED
-        }));
+        // sees it as absent, never as a forbidden one; (slice 3) so is a bucket's resource, a binding's enable and
+        // disable included
+        let bucket_route = input.params.iter().any(|(n, _)| *n == "bucket_id");
+        return Err(Refused::Code(
+            if row.revision == RevisionRule::Create || bucket_route {
+                err::ERR_CONCEALED_NOT_FOUND
+            } else {
+                auz::AUZ_DENIED
+            },
+        ));
     };
     let target_chain = match input.params {
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
@@ -399,6 +403,34 @@ pub(crate) fn outer_request(
                 ScopeRef {
                     kind: ScopeKind::Bucket as i32,
                     id: bk.as_bytes().to_vec(),
+                },
+            ]
+        }
+        // (S2.7 task 3 slice 3) a plugin binding's route: [tenant, namespace, bucket, plugin binding], the binding
+        // looked up only under that bucket (CP-019); a malformed ID is the concealed not-found, as for the bucket
+        [("namespace_id", ns), ("bucket_id", bk), ("binding_id", bd)] => {
+            let ns = NamespaceId::parse_text(ns)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let bk = BucketId::parse_text(bk)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let bd = BindingId::parse_text(bd)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            vec![
+                ScopeRef {
+                    kind: ScopeKind::Tenant as i32,
+                    id: tenant.as_bytes().to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::Namespace as i32,
+                    id: ns.as_bytes().to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::Bucket as i32,
+                    id: bk.as_bytes().to_vec(),
+                },
+                ScopeRef {
+                    kind: ScopeKind::PluginBinding as i32,
+                    id: bd.as_bytes().to_vec(),
                 },
             ]
         }

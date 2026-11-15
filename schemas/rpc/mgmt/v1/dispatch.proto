@@ -75,8 +75,11 @@ enum ScopeKind {
   SCOPE_KIND_UNSPECIFIED = 0;
   SCOPE_KIND_TENANT = 1;
   SCOPE_KIND_NAMESPACE = 2;
-  // A bucket, only as the last entry of [tenant, namespace, bucket] (S2.7 task 3; SEAM-17 owners, 14 Nov 2026).
+  // A bucket, only as the third entry of [tenant, namespace, bucket] or [tenant, namespace, bucket, plugin binding]
+  // (S2.7 task 3; SEAM-17 owners, 14 Nov 2026).
   SCOPE_KIND_BUCKET = 3;
+  // A plugin binding, only as the last entry of [tenant, namespace, bucket, plugin binding] (S2.7 task 3 slice 3).
+  SCOPE_KIND_PLUGIN_BINDING = 4;
 }
 
 // An authority (SEAM-02 AuthorityScope).

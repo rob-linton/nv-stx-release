@@ -1511,3 +1511,260 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     assert_eq!(r.purpose(), ScopePurpose::RoleBindingAdmin);
     assert_eq!(r.binding_subject(), Some(&actor));
 }
+
+/// A binding enable or disable as CP-023 forwards it: `[tenant, namespace, bucket, plugin binding]`, no If-Match,
+/// fields 4, 9 and 14 filled, `body` verbatim.
+fn change_request(op: &str, body: &[u8]) -> DispatchRequest {
+    let mut r = binding_request("");
+    r.operation = op.into();
+    r.target_chain.push(ScopeRef {
+        kind: ScopeKind::PluginBinding as i32,
+        id: vec![0xBD; 16],
+    });
+    r.body = body.to_vec();
+    r
+}
+
+/// S2.7 task 3 slice 3, ALLOW: CP-023's binding enable and disable are on the allowlist (and nobody else's); an enable
+/// with no body and a disable with `{"teardown":"drain"}` are admitted, naming the chain's bucket and binding and the
+/// caller of fields 4 and 9.
+#[test]
+fn s27c_a_binding_change_is_admitted() {
+    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    for op in [OP_BINDING_ENABLE, OP_BINDING_DISABLE] {
+        let cp023 = Origin::Provider {
+            code: HOST_METHOD_METADATA_DISPATCH,
+            provider: "cp-023".into(),
+            release_digest: [0xc2; 32],
+        };
+        assert!(allowed(&cp023, op), "{op}");
+        assert!(!allowed(&Origin::Host, op), "{op}");
+    }
+    let e = change_input(&change_request(OP_BINDING_ENABLE, b""), Change::Enable).unwrap();
+    let d = change_input(
+        &change_request(OP_BINDING_DISABLE, br#"{"teardown":"drain"}"#),
+        Change::Disable,
+    )
+    .unwrap();
+    for i in [e, d] {
+        assert_eq!(i.bucket.as_bytes(), &[0x91; 16]);
+        assert_eq!(i.binding.as_bytes(), &[0xBD; 16]);
+        assert_eq!(i.caller.principal.as_bytes(), &PRINCIPAL);
+    }
+}
+
+/// S2.7 task 3 slice 3, DENY: a chain without the binding (the create's) or with a zero one, a request without its
+/// caller, an If-Match, an enable with a body, and a disable whose body is absent, unknown or names another teardown
+/// are refused before any grant; a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`), never a silent drain.
+#[test]
+fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
+    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    let drain = &br#"{"teardown":"drain"}"#[..];
+    for (op, change, body) in [
+        (OP_BINDING_ENABLE, Change::Enable, &b""[..]),
+        (OP_BINDING_DISABLE, Change::Disable, drain),
+    ] {
+        let mut short = change_request(op, body);
+        short.target_chain.pop();
+        assert_eq!(
+            change_input(&short, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        let mut zero = change_request(op, body);
+        zero.target_chain[3].id = vec![0; 16];
+        assert_eq!(
+            change_input(&zero, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        let mut anon = change_request(op, body);
+        anon.principal = None;
+        assert_eq!(
+            change_input(&anon, change).unwrap_err(),
+            err::ERR_MALFORMED_MESSAGE
+        );
+        let mut matched = change_request(op, body);
+        matched.if_match = Some(1);
+        assert_eq!(
+            change_input(&matched, change).unwrap_err(),
+            err::ERR_REVISION_CONFLICT
+        );
+    }
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    assert_eq!(
+        change_input(&change_request(OP_BINDING_ENABLE, b"{}"), Change::Enable).unwrap_err(),
+        invalid
+    );
+    for body in [
+        &b""[..],
+        b"{}",
+        br#"{"teardown":"now"}"#,
+        br#"{"teardown":"drain","force":true}"#,
+    ] {
+        assert_eq!(
+            change_input(&change_request(OP_BINDING_DISABLE, body), Change::Disable).unwrap_err(),
+            invalid,
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    assert_eq!(
+        change_input(
+            &change_request(OP_BINDING_DISABLE, br#"{"teardown":"cancel"}"#),
+            Change::Disable
+        )
+        .unwrap_err(),
+        err::ERR_FEATURE_PLANNED
+    );
+}
+
+/// S2.7 task 3 slice 3: the enable and disable events pass the SEAM-18 codec (encode, then decode with every field
+/// rule) under their registered kinds, with their route's action and the states and generations as given.
+#[test]
+fn s27c_both_change_events_pass_the_audit_codec() {
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
+    use nv_stx_metadata::records::plugin_binding::{EffectiveState, PluginBinding};
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let scope = nv_stx_types::NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x61; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x81; 16]).unwrap(),
+    };
+    let common = || plugin_binding::BindingEvent {
+        event_id: [0xAF; 16],
+        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0xC1; 16]).unwrap(),
+        commit: nv_stx_types::id::CommitId::from_bytes([0x77; 16]).unwrap(),
+        policy_generation: 4,
+        node: [0x0D; 16],
+        boot_epoch: 2,
+        scope,
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x91; 16]).unwrap(),
+        actor: PRINCIPAL,
+        request_id: RID,
+        occurred_unix_ns: 1_800_000_000_000_000_000,
+        idempotency_digest: Some([0xA7; 32]),
+    };
+    let binding = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 3,
+        installation_id: vec![0x42; 16],
+        release_digest: vec![0xD1; 32],
+        ..Default::default()
+    };
+    for (change, from, to, kind, action) in [
+        (
+            plugin_binding::Change::Enable,
+            EffectiveState::Disabled,
+            EffectiveState::Active,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_ENABLED,
+            108,
+        ),
+        (
+            plugin_binding::Change::Disable,
+            EffectiveState::Active,
+            EffectiveState::Disabled,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_DISABLED,
+            109,
+        ),
+    ] {
+        let e = plugin_binding::ChangeEvent {
+            change,
+            common: common(),
+        };
+        let a = ChangeAudit {
+            binding: &binding,
+            from,
+            to,
+            binding_set_generation: 5,
+        };
+        let bytes = nv_stx_telemetry::audit::encode(&e.event(&a)).unwrap();
+        let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let ev = d.event();
+        assert_eq!((ev.kind_code, ev.action), (kind, action));
+        let got = match ev.details.as_ref().and_then(|x| x.details.as_ref()) {
+            Some(Details::ExtBindingEnabled(x)) => (
+                x.from_state,
+                x.to_state,
+                x.binding_generation,
+                x.binding_set_generation,
+            ),
+            Some(Details::ExtBindingDisabled(x)) => (
+                x.from_state,
+                x.to_state,
+                x.binding_generation,
+                x.binding_set_generation,
+            ),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(got, (from as u32, to as u32, 3, 5));
+        // DENY: the other kind's state after is refused by the codec (an enable never lands Disabled)
+        let wrong = ChangeAudit { to: from, ..a };
+        assert!(nv_stx_telemetry::audit::encode(&e.event(&wrong)).is_err());
+    }
+}
+
+/// S2.7 task 3 slice 3: a disable makes the bucket's `put.admit` plan empty again, and a re-enable runs the gate again,
+/// read through the plan reader (`exec::binding_gate`) from the binding generation CP-019's change writes
+/// (`next_binding`).
+#[test]
+fn s27c_a_disable_empties_the_buckets_plan_and_a_re_enable_restores_it() {
+    use crate::exec::binding_gate::{Plan, plan_from};
+    use nv_stx_cp_019_tikv_metadata::plugin_binding::{Target, next_binding};
+    use nv_stx_metadata::records::plugin_binding::{
+        DesiredState, EffectiveState, HookMode, PluginBinding, Subscription,
+    };
+    let release = [0xD1; 32];
+    let active = PluginBinding {
+        binding_id: vec![0xBD; 16],
+        generation: 1,
+        bucket_id: vec![0x91; 16],
+        installation_id: vec![0x42; 16],
+        installation_generation: 1,
+        release_digest: release.to_vec(),
+        schema_digest: vec![0; 32],
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: vec![Subscription {
+            hook: 1,
+            mode: HookMode::Sync as i32,
+            required: true,
+            deadline_ms: 50,
+        }],
+        order: 1,
+        settings: None,
+    };
+    assert_eq!(
+        plan_from(std::slice::from_ref(&active), Some(release)),
+        Plan::Run
+    );
+    let off = next_binding(&active, Target::Disabled).unwrap().unwrap();
+    assert_eq!(
+        plan_from(std::slice::from_ref(&off), Some(release)),
+        Plan::Empty
+    );
+    let on = next_binding(
+        &off,
+        Target::Enabled {
+            effective: EffectiveState::Active,
+            installation_generation: 1,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(on.generation, 3);
+    assert_eq!(plan_from(&[on], Some(release)), Plan::Run);
+    // a re-enable whose release is not staged here is Pending: its required gate refuses, never runs or passes
+    let pending = next_binding(
+        &off,
+        Target::Enabled {
+            effective: EffectiveState::Pending,
+            installation_generation: 1,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        plan_from(&[pending], Some(release)),
+        Plan::Refuse(_)
+    ));
+}

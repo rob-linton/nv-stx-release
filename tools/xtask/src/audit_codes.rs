@@ -102,6 +102,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
+    (108, "namespaces.buckets.plugin_bindings.enable"),
+    (109, "namespaces.buckets.plugin_bindings.disable"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

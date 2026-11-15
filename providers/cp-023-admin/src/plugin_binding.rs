@@ -17,6 +17,10 @@
 //! (INV-MGT-12); a 201 without them, CP-019's ambiguous commit and an unanswered forward are `ERR_OUTCOME_UNKNOWN`
 //! reconciled by the key fingerprint; any other answer (a concealed bucket, a pin refusal, a replay conflict) passes
 //! through.
+//!
+//! S2.7 task 3 slice 3: [`change`] serves the owner's `POST …/plugin-bindings/{binding_id}/enable` and `/disable` the
+//! same way, over the chain `[tenant, namespace, bucket, plugin binding]`, forwarding `metadata.plugin_bindings.enable`
+//! or `.disable`; their success is 200, and a 2xx of any other status is not one.
 
 use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
@@ -56,7 +60,18 @@ fn answer(
     id: &[u8; 16],
     key_fingerprint: &[u8; 8],
 ) -> DispatchResponse {
-    if r.status != 201 {
+    answer_with(201, r, target, id, key_fingerprint)
+}
+
+/// [`answer`] for a route whose success is `success` (201 for a create, 200 for an enable or disable).
+fn answer_with(
+    success: u32,
+    r: DispatchResponse,
+    target: &([u8; 16], [u8; 16]),
+    id: &[u8; 16],
+    key_fingerprint: &[u8; 8],
+) -> DispatchResponse {
+    if r.status != success && !(200..300).contains(&r.status) {
         if outcome_unknown(&r) {
             tracing::warn!(
                 "cp-023: CP-019's binding commit outcome is unknown; answered as outcome unknown"
@@ -65,10 +80,15 @@ fn answer(
         }
         return r;
     }
-    // SEAM-17 INV-MGT-12: the write's T1 audit row, in this namespace, committed with it; anything else is not a success
-    if r.etag_revision.is_none() || dispatch::check_route_audit(&r, &target.0, &target.1).is_err() {
+    // SEAM-17 INV-MGT-12: the write's T1 audit row, in this namespace, committed with it, under the route's own success
+    // status; anything else is not a success
+    if r.status != success
+        || r.etag_revision.is_none()
+        || dispatch::check_route_audit(&r, &target.0, &target.1).is_err()
+    {
         tracing::error!(
-            "cp-023: CP-019 answered 201 without the binding's ETag or this namespace's T1 audit reference"
+            status = r.status,
+            "cp-023: CP-019 answered success without the binding's ETag or this namespace's T1 audit reference"
         );
         return unknown(id, key_fingerprint);
     }
@@ -125,6 +145,113 @@ pub fn create(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
         }
         Forwarded::Unknown => {
             tracing::warn!("cp-023: binding create forwarded with no answer; outcome unknown");
+            unknown(&id, &fp)
+        }
+    }
+}
+
+/// (S2.7 task 3 slice 3) The enable route's operation (SEAM-17 registry row).
+pub const ENABLE_OPERATION: &str = "namespaces.buckets.plugin_bindings.enable";
+/// (S2.7 task 3 slice 3) The disable route's operation (SEAM-17 registry row).
+pub const DISABLE_OPERATION: &str = "namespaces.buckets.plugin_bindings.disable";
+
+/// Which of the two change routes a dispatch is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verb {
+    Enable,
+    Disable,
+}
+
+impl Verb {
+    /// The inner operation CP-019 serves for CP-023.
+    #[must_use]
+    pub fn inner_operation(self) -> &'static str {
+        match self {
+            Self::Enable => "metadata.plugin_bindings.enable",
+            Self::Disable => "metadata.plugin_bindings.disable",
+        }
+    }
+}
+
+/// The `(tenant, namespace)` a `[tenant, namespace, bucket, plugin binding]` chain names, or `None` for any other
+/// chain.
+fn binding_target_of(chain: &[ScopeRef]) -> Option<([u8; 16], [u8; 16])> {
+    let [t, n, b, pb] = chain else { return None };
+    if pb.kind != ScopeKind::PluginBinding as i32
+        || pb.id.len() != 16
+        || pb.id.iter().all(|x| *x == 0)
+    {
+        return None;
+    }
+    target_of(&[t.clone(), n.clone(), b.clone()])
+}
+
+/// (S2.7 task 3 slice 3) Handles one binding enable or disable, the way [`create`] handles a create: the chain is
+/// `[tenant, namespace, bucket, plugin binding]`, the caller a principal of the target's own tenant (anyone else is the
+/// concealed not-found and nothing is forwarded), no `If-Match`; the inner `metadata.plugin_bindings.enable` or
+/// `.disable` carries fields 4, 9 and 14 and the body verbatim. CP-019's 200 is answered when it carries the binding's
+/// ETag and this namespace's T1 audit reference; otherwise as [`create`].
+pub fn change(
+    request: &DispatchRequest,
+    forward: &dyn MetadataForward,
+    verb: Verb,
+) -> DispatchResponse {
+    let Ok(id) = <[u8; 16]>::try_from(request.request_id.as_slice()) else {
+        // decode_request refuses it first; never reached
+        return DispatchResponse {
+            status: 400,
+            body: Vec::new(),
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        };
+    };
+    let (Some(target), Some((principal, fp))) =
+        (binding_target_of(&request.target_chain), caller_of(request))
+    else {
+        return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-62: only a principal of the bucket's own tenant can own it; anyone else sees an absent binding
+    let home = matches!(
+        principal.home,
+        nv_stx_types::principal::PrincipalHome::Tenant(t) if *t.as_bytes() == target.0
+    );
+    if !home {
+        tracing::info!(
+            ?verb,
+            "cp-023: binding change refused: the caller is not of the bucket's tenant"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
+    }
+    if request.if_match.is_some() {
+        return refuse(err::ERR_REVISION_CONFLICT, &id);
+    }
+    // The SEAM-16 §3.19.5 inner hop, as for create
+    let inner = DispatchRequest {
+        request_id: request.request_id.clone(),
+        operation: verb.inner_operation().to_owned(),
+        target_chain: request.target_chain.clone(),
+        principal: request.principal.clone(),
+        if_match: None,
+        idempotency: request.idempotency.clone(),
+        body: request.body.clone(),
+        deadline_unix_ms: request.deadline_unix_ms,
+        principal_state_generation: request.principal_state_generation,
+        ..DispatchRequest::default()
+    };
+    match forward.forward(&inner) {
+        Forwarded::Answered(r) => answer_with(200, r, &target, &id, &fp),
+        Forwarded::NotSent => {
+            tracing::warn!(
+                ?verb,
+                "cp-023: binding change not forwarded; nothing committed"
+            );
+            refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id)
+        }
+        Forwarded::Unknown => {
+            tracing::warn!(
+                ?verb,
+                "cp-023: binding change forwarded with no answer; outcome unknown"
+            );
             unknown(&id, &fp)
         }
     }
@@ -324,5 +451,97 @@ mod tests {
         let a = create(&request(TENANT, TENANT), &foreign);
         assert_ne!(a.status, 201);
         assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"));
+    }
+
+    /// A change route's dispatch: the bucket chain plus the plugin binding, the change's operation and body.
+    fn change_request(home: [u8; 16], tenant: [u8; 16], verb: Verb) -> DispatchRequest {
+        let mut r = request(home, tenant);
+        r.target_chain.push(ScopeRef {
+            kind: ScopeKind::PluginBinding as i32,
+            id: vec![0xbd; 16],
+        });
+        let (op, body) = match verb {
+            Verb::Enable => (ENABLE_OPERATION, &b""[..]),
+            Verb::Disable => (DISABLE_OPERATION, &br#"{"teardown":"drain"}"#[..]),
+        };
+        r.operation = op.into();
+        r.body = body.to_vec();
+        r
+    }
+
+    fn changed(tenant: [u8; 16]) -> DispatchResponse {
+        DispatchResponse {
+            status: 200,
+            body: br#"{"binding_id":"bd_x","generation":"2"}"#.to_vec(),
+            etag_revision: Some(2),
+            audit_ref: t1(tenant),
+        }
+    }
+
+    /// S2.7 task 3 slice 3, ALLOW: a principal of the bucket's own tenant is forwarded once per change, with the inner
+    /// operation, the four-entry chain and the body verbatim, no If-Match and no authority; CP-019's 200 with this
+    /// namespace's T1 reference is answered as it is.
+    #[test]
+    fn s27c_the_buckets_tenant_change_is_forwarded_and_answered() {
+        for verb in [Verb::Enable, Verb::Disable] {
+            let fwd = Fwd {
+                sent: RefCell::new(vec![]),
+                answer: Some(changed(TENANT)),
+            };
+            let req = change_request(TENANT, TENANT, verb);
+            let r = change(&req, &fwd, verb);
+            assert_eq!(r.status, 200, "{verb:?} {:?}", code_of(&r));
+            assert_eq!(r.etag_revision, Some(2));
+            let sent = fwd.sent.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].operation, verb.inner_operation());
+            assert_eq!(sent[0].body, req.body);
+            assert_eq!(sent[0].target_chain, req.target_chain);
+            assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
+        }
+    }
+
+    /// S2.7 task 3 slice 3, DENY (tenancy): another tenant's principal and a system principal are the concealed 404
+    /// and nothing is forwarded; an If-Match is 412 and a chain without the binding (or naming a zero one) is malformed,
+    /// forwarding nothing; a 200 carrying another tenant's T1 stream, and a 201 (not the route's success), are outcome
+    /// unknown.
+    #[test]
+    fn s27c_another_tenant_a_bad_chain_or_a_foreign_answer_is_refused() {
+        for verb in [Verb::Enable, Verb::Disable] {
+            let fwd = Fwd {
+                sent: RefCell::new(vec![]),
+                answer: Some(changed(TENANT)),
+            };
+            for home in [OTHER_TENANT, [0; 16]] {
+                assert_eq!(
+                    change(&change_request(home, TENANT, verb), &fwd, verb).status,
+                    404
+                );
+            }
+            let mut r = change_request(TENANT, TENANT, verb);
+            r.if_match = Some(1);
+            assert_eq!(change(&r, &fwd, verb).status, 412);
+            let mut r = change_request(TENANT, TENANT, verb);
+            r.target_chain.pop();
+            assert_eq!(change(&r, &fwd, verb).status, 400);
+            let mut r = change_request(TENANT, TENANT, verb);
+            r.target_chain[3].id = vec![0; 16];
+            assert_eq!(change(&r, &fwd, verb).status, 400);
+            assert!(fwd.sent.borrow().is_empty(), "{verb:?}");
+            for answer in [
+                changed(OTHER_TENANT),
+                DispatchResponse {
+                    status: 201,
+                    ..changed(TENANT)
+                },
+            ] {
+                let f = Fwd {
+                    sent: RefCell::new(vec![]),
+                    answer: Some(answer),
+                };
+                let a = change(&change_request(TENANT, TENANT, verb), &f, verb);
+                assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"), "{verb:?}");
+            }
+        }
     }
 }

@@ -315,6 +315,8 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_INSTALLATION_REVOKED, &LEAF),
         (kinds::EXT_BINDING_CREATED, &LEAF),
         (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
+        (kinds::EXT_BINDING_ENABLED, &LEAF),
+        (kinds::EXT_BINDING_DISABLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
@@ -421,6 +423,8 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtInstallationRevoked(_) => kinds::EXT_INSTALLATION_REVOKED,
         Details::ExtBindingCreated(_) => kinds::EXT_BINDING_CREATED,
         Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
+        Details::ExtBindingEnabled(_) => kinds::EXT_BINDING_ENABLED,
+        Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
@@ -956,6 +960,25 @@ fn binding_created_ok(b: &proto::ExtBindingCreated) -> Result<(), AuditCodecErro
     )
 }
 
+/// `ExtBindingEnabled` and `ExtBindingDisabled` (S2.7 task 3 slice 3): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), a state before of 1..=6 (R22's codes), a state after in
+/// `to` (enabled: 1 `Pending` or 2 `Active`; disabled: 3 `Draining`, 4 `Cancelling` or 6 `Disabled`), and both
+/// generations at least 1. Nothing else.
+fn binding_changed_ok(
+    (binding, installation, release): (&[u8], &[u8], &[u8]),
+    (from, to): (u32, u32),
+    (generation, set_generation): (u64, u64),
+    to_states: &[u32],
+) -> Result<(), AuditCodecError> {
+    ensure(id16(binding), "details.binding_id")?;
+    ensure(id16(installation), "details.installation_id")?;
+    ensure(digest32(release), "details.release_digest")?;
+    ensure((1..=6).contains(&from), "details.from_state")?;
+    ensure(to_states.contains(&to), "details.to_state")?;
+    ensure(generation >= 1, "details.binding_generation")?;
+    ensure(set_generation >= 1, "details.binding_set_generation")
+}
+
 /// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
 /// bytes, not all-zero), the schema digest (32 bytes, all-zero only for a configless release), 1..=26 allowed hook codes
 /// packed one per byte, in 1..=27, strictly increasing, and a generation of at least 1.
@@ -1451,6 +1474,18 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::ExtInstallationRevoked(r) => installation_revoked_ok(r),
         Details::ExtBindingCreated(b) => binding_created_ok(b),
         Details::ExtTenantInstallationCreated(t) => tenant_installation_created_ok(t),
+        Details::ExtBindingEnabled(b) => binding_changed_ok(
+            (&b.binding_id, &b.installation_id, &b.release_digest),
+            (b.from_state, b.to_state),
+            (b.binding_generation, b.binding_set_generation),
+            &[1, 2],
+        ),
+        Details::ExtBindingDisabled(b) => binding_changed_ok(
+            (&b.binding_id, &b.installation_id, &b.release_digest),
+            (b.from_state, b.to_state),
+            (b.binding_generation, b.binding_set_generation),
+            &[3, 4, 6],
+        ),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

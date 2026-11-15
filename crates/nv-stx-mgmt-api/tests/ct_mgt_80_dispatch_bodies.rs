@@ -358,6 +358,68 @@ fn ct_mgt_80_bucket_chain() {
     assert_eq!(check_request(&update()), Ok(()));
 }
 
+fn plugin_binding() -> ScopeRef {
+    ScopeRef {
+        kind: ScopeKind::PluginBinding as i32,
+        id: (0xc1u8..=0xd0).collect(),
+    }
+}
+
+/// S2.7 task 3 slice 3: `ScopeKind` 4 is a plugin binding, wire value spelled here, and a chain naming one is exactly
+/// `[tenant, namespace, bucket, plugin binding]`, once each. The bucket shape is unchanged.
+#[test]
+fn ct_mgt_80_plugin_binding_chain() {
+    assert_eq!(ScopeKind::PluginBinding as i32, 4);
+    // Allow: the binding shape decodes, and so does the bucket shape still
+    for chain in [
+        vec![tenant(), namespace(), bucket(), plugin_binding()],
+        vec![tenant(), namespace(), bucket()],
+    ] {
+        let ok = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(decode_request(&ok.encode_to_vec()), Ok(ok.clone()));
+    }
+    // Deny: a binding without its bucket right before it, out of order, twice, after another binding, with a zero
+    // id; and a kind above it
+    let zero = ScopeRef {
+        id: vec![0; 16],
+        ..plugin_binding()
+    };
+    let unknown = ScopeRef {
+        kind: 5,
+        ..plugin_binding()
+    };
+    for chain in [
+        vec![plugin_binding()],
+        vec![tenant(), namespace(), plugin_binding()],
+        vec![tenant(), plugin_binding(), namespace(), bucket()],
+        vec![tenant(), namespace(), plugin_binding(), bucket()],
+        vec![
+            tenant(),
+            namespace(),
+            bucket(),
+            plugin_binding(),
+            plugin_binding(),
+        ],
+        vec![tenant(), namespace(), bucket(), bucket()],
+        vec![tenant(), namespace(), bucket(), zero],
+        vec![tenant(), namespace(), bucket(), unknown],
+    ] {
+        let r = DispatchRequest {
+            target_chain: chain,
+            ..update()
+        };
+        assert_eq!(
+            check_request(&r),
+            Err(DispatchRefusal::TargetChain),
+            "{:?}",
+            r.target_chain
+        );
+    }
+}
+
 #[test]
 fn ct_mgt_80_request_body_bound() {
     // Allow: a body of exactly 1 MiB, with the other fields, fits the encoded bound and decodes.
