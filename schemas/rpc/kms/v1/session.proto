@@ -115,7 +115,7 @@ message HelloAck {
 
 // A unary call (§3.13). The body's field number is 16 + the method code.
 message Request {
-  uint32 method = 1;                      // §3.13 method code: 0x0010, 0x0020 and 0x0021 are carried
+  uint32 method = 1;                      // §3.13 method code: 0x0010, 0x0020, 0x0021 and 0x0022 are carried
   bytes request_id = 2;                   // 16-byte KeyRequestId; a retry repeats it
   uint32 deadline_ms = 3;                 // relative budget, non-zero
   bytes trace_context = 4;                // SEAM-18 §3.13 binary TraceContext v1, 32 bytes
@@ -124,6 +124,7 @@ message Request {
     AcquireLease acquire_lease = 32;      // method 0x0010
     IssueDekBatch issue_dek_batch = 48;   // method 0x0020 (lease.proto)
     UnwrapDeks unwrap_deks = 49;          // method 0x0021 (lease.proto)
+    RewrapEnvelopes rewrap_envelopes = 50; // method 0x0022 (lease.proto)
   }
 }
 
@@ -136,6 +137,7 @@ message Response {
     LeaseGrant lease_grant = 32;          // answer to 0x0010 (lease.proto)
     LeaseGrant dek_batch_grant = 48;      // answer to 0x0020: the pool lease, material a DekBatch (SECRET_BODY)
     UnwrapDeksResult unwrapped_deks = 49; // answer to 0x0021 (SECRET_BODY when an item carries a DEK)
+    RewrapEnvelopesResult rewrapped_envelopes = 50; // answer to 0x0022 (never SECRET_BODY: wrapped DEKs only)
   }
 }
 

@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use nv_stx_identity::decision::DecisionMode;
-use nv_stx_kms_proto::keyref::KeyDomain;
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN;
 /// The proto codes [`ProviderHello`] names, re-exported so a service that holds a provider links only this client
 /// (SEAM-01 §3.6: storage's artifact links `nv-stx-kms-client`).
@@ -33,7 +33,7 @@ use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 
 use crate::lease::{Lease, LeaseRequest};
-use crate::pool::{DekBatch, UnwrapRequest, Unwrapped};
+use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
 use crate::secret::DekArena;
 use crate::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
 use crate::{DataKmsStatus, KeyError, Unavailable};
@@ -241,6 +241,31 @@ impl KmsProvider {
             .session(&mut sessions, scope)
             .map_err(ClientError::Key)?;
         let r = session.unwrap_deks(domain, items, trace_context, arena);
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r
+    }
+
+    /// `RewrapEnvelopes` on `domain`'s scope: one new WRAPPED_DEK value or refusal status per item, in order
+    /// ([`KmsSession::rewrap_envelopes`]). No DEK reaches this process.
+    ///
+    /// # Errors
+    /// [`ClientError::Key`] with [`KeyError::AuthorityUnavailable`] when the session cannot be opened; otherwise the
+    /// session's errors.
+    pub fn rewrap_envelopes(
+        &self,
+        domain: KeyDomain,
+        to: KeyVersion,
+        items: &[RewrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<Rewrapped>, ClientError> {
+        let scope = domain.scope();
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.rewrap_envelopes(domain, to, items, trace_context);
         if r.is_err() {
             sessions.remove(scope);
         }

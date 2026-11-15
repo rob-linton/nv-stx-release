@@ -1039,7 +1039,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape; 12 =
     // S2.7 task 3 slice 1's binding and tenant installation creates, CP-023's at cluster authority only; 13 since S4.18
     // B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same expectations
-    assert_eq!(dispatch.len(), 13, "the ProductDispatch rows: {dispatch:?}");
+    // 14 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
+    // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (13 + 1)
+    assert_eq!(dispatch.len(), 14, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

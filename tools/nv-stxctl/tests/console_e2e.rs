@@ -23,6 +23,8 @@
 //! - S2.13 `console dev faults`: DENY `create`, `list`, `show` and `remove` (a DELETE with no body) on a session the
 //!   console does not hold are its concealed 404 (5), each equal to the console's own answer to the same request.
 //!   No real ALLOW, for the same reason.
+//! - S2.15 (EX-D1-04): `console dev sessions` through `nv-stxctl` and through `nv-stx-pdk-mcp` give the same outcome
+//!   and the same error kind, the console's own (`cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console`).
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -57,6 +59,12 @@ const PW: &str = "correct horse battery staple";
 const NAME: &str = "127.0.0.1";
 
 fn build_console() -> PathBuf {
+    build_bin("nv-stx-console", "nv-stx-console")
+}
+
+/// Builds binary `bin` of `package` with the cargo that runs the tests and returns its path, from cargo's own
+/// `compiler-artifact` message. A failed or stalled build PANICS.
+fn build_bin(package: &str, bin: &str) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut child = Command::new(&cargo)
@@ -66,9 +74,9 @@ fn build_console() -> PathBuf {
             "--offline",
             "--locked",
             "-p",
-            "nv-stx-console",
+            package,
             "--bin",
-            "nv-stx-console",
+            bin,
             "--message-format=json-render-diagnostics",
         ])
         .stdin(Stdio::null())
@@ -97,7 +105,7 @@ fn build_console() -> PathBuf {
             let _ = child.kill();
             let _ = child.wait();
             panic!(
-                "the nested console build passed {BUILD_TIMEOUT:?}: {}",
+                "the nested {bin} build passed {BUILD_TIMEOUT:?}: {}",
                 err_t.join().unwrap_or_default()
             );
         }
@@ -105,16 +113,13 @@ fn build_console() -> PathBuf {
     };
     let stdout = out_t.join().unwrap();
     let stderr = err_t.join().unwrap();
-    assert!(
-        status.success(),
-        "the nested console build failed: {stderr}"
-    );
+    assert!(status.success(), "the nested {bin} build failed: {stderr}");
     stdout
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "nv-stx-console")
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .expect("cargo named no nv-stx-console executable")
+        .unwrap_or_else(|| panic!("cargo named no {bin} executable"))
 }
 
 /// Whether process `pid` holds the socket listening on `127.0.0.1:port` (the `/proc/net/tcp` LISTEN row's inode is one
@@ -1388,4 +1393,287 @@ fn artifact(marker: &[u8]) -> (Vec<u8>, nv_stx_package::ArtifactDigest) {
     let mut out = Vec::new();
     w.write_to(&mut out, &[]).unwrap();
     (out, w.artifact_digest())
+}
+
+/// One `nv-stx-pdk-mcp` session over real stdio: every request line is written, stdin closed, and the answers are
+/// returned by id once the adapter exits (bounded). No `initialize` is needed for `tools/list` or `tools/call`.
+fn mcp_session(
+    mcp: &Path,
+    env: &[(&str, &Path)],
+    requests: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut cmd = Command::new(mcp);
+    cmd.args([
+        "--nv-stxctl",
+        env!("CARGO_BIN_EXE_nv-stxctl"),
+        "--timeout",
+        "60",
+    ])
+    .env_clear()
+    .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    for r in requests {
+        stdin.write_all(format!("{r}\n").as_bytes()).unwrap();
+    }
+    drop(stdin);
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if started.elapsed() > Duration::from_secs(120) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("nv-stx-pdk-mcp did not exit within 120 s of EOF");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "nv-stx-pdk-mcp exit");
+    let mut by_id = serde_json::Map::new();
+    for l in reader.join().unwrap().lines() {
+        // every stdout line is one JSON-RPC message
+        let v: serde_json::Value =
+            serde_json::from_str(l).unwrap_or_else(|_| panic!("not JSON: {l}"));
+        by_id.insert(v["id"].to_string(), v);
+    }
+    serde_json::Value::Object(by_id)
+}
+
+/// S2.15 (WP-D1-15, EX-D1-04 "one API, three clients"; SEAM-20 CT-ERR-34): the same `console dev sessions`
+/// operations run through `nv-stxctl` and through `nv-stx-pdk-mcp` (which runs that CLI under the same profile)
+/// against the real PDK console give the same outcome and the same error kind, and the kind is the console's own.
+///
+/// - ALLOW: `list` is the console's own answer through both clients: CLI stdout byte for byte, MCP
+///   `untrusted_stdout_json` as JSON, both exit 0 (`kind` `ok`).
+/// - DENY: `show` and `stop` of a session the caller does not own, and `create` on a card the console never
+///   registered: the console answers a problem document whose `code` and `effect` give, through nv-stx-errors'
+///   SEAM-20 CLI table (an oracle neither client's code holds), the exit code both clients report, and the MCP `kind`
+///   is that same `code`. Nothing was created.
+/// - DENY: no MCP tool changes development mode (that stays a local root action, SEAM-17 INV-MGT).
+#[test]
+fn cli_and_mcp_give_the_same_outcome_and_kind_against_the_real_console() {
+    use nv_stx_errors::map::cli::exit_code;
+    use nv_stx_errors::{Effect, ErrorKind};
+    use serde_json::{Value, json};
+
+    let console = RealConsole::start_in("parity");
+    let mcp = build_bin("nv-stx-pdk-mcp", "nv-stx-pdk-mcp");
+    let token = console.admin_token();
+    let (config, state, home) = (
+        console.dir.join("xdg-config"),
+        console.dir.join("xdg-state"),
+        console.dir.join("home"),
+    );
+    for d in [&config.join("nv-stxctl"), &state.join("nv-stxctl"), &home] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        config.join("nv-stxctl/config.toml"),
+        format!(
+            "version = 1\n\n[profiles.c]\nauthority = \"console\"\nendpoint = \"{}\"\npin = \"sha256:{}\"\n",
+            console.url(),
+            console.pin_hex()
+        ),
+    )
+    .unwrap();
+    // the profile's token, created 0600
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state.join("nv-stxctl/c.token"))
+        .unwrap()
+        .write_all(format!("{token}\n").as_bytes())
+        .unwrap();
+    let env: [(&str, &Path); 3] = [
+        ("HOME", home.as_path()),
+        ("XDG_CONFIG_HOME", config.as_path()),
+        ("XDG_STATE_HOME", state.as_path()),
+    ];
+    let cli = |words: &[&str]| {
+        let mut a = vec!["--output", "json", "--profile", "c"];
+        a.extend(words);
+        ctl(&console.dir, &a)
+    };
+    let ask = |method: &str, path: &str, body: Option<&str>| {
+        let body_head = body.map_or(String::new(), |b| {
+            format!(
+                "content-type: application/json\r\ncontent-length: {}\r\n",
+                b.len()
+            )
+        });
+        console.ask(&format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n{body_head}\
+             connection: close\r\n\r\n{}",
+            console.port,
+            body.unwrap_or("")
+        ))
+    };
+
+    let ds = "ds_00000000000000000000000001";
+    let nd = "nd_00000000000000000000000001";
+    let create_body = json!({
+        "cards": [nd],
+        "workspace": "ws-e2e",
+        "permitted_operations": ["builds"],
+        "external_test_endpoints": [],
+    })
+    .to_string();
+    let call = |id: u64, name: &str, args: Value| {
+        let params = json!({"name": name, "arguments": args});
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+    };
+    let answers = mcp_session(
+        &mcp,
+        &env,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(2, "dev_sessions_list", json!({"profile": "c"})),
+            call(
+                3,
+                "dev_sessions_show",
+                json!({"profile": "c", "session_id": ds}),
+            ),
+            call(
+                4,
+                "dev_sessions_stop",
+                json!({"profile": "c", "session_id": ds}),
+            ),
+            call(
+                5,
+                "dev_sessions_create",
+                json!({"profile": "c", "cards": [nd], "workspace": "ws-e2e", "operations": ["builds"]}),
+            ),
+        ],
+    );
+    let sc = |id: u64| answers[id.to_string()]["result"]["structuredContent"].clone();
+
+    // ALLOW: `list`, the console's own answer through both clients
+    let (st, oracle) = ask("GET", "/dev/v1/sessions", None);
+    assert_eq!(st, 200, "{oracle}");
+    let o = cli(&["console", "dev", "sessions", "list"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+    let m = sc(2);
+    assert_eq!(
+        (m["exit_code"].clone(), m["kind"].clone()),
+        (json!(0), json!("ok")),
+        "{m}"
+    );
+    assert_eq!(answers["2"]["result"]["isError"], false);
+    assert_eq!(
+        m["untrusted_stdout_json"],
+        serde_json::from_str::<Value>(&oracle).unwrap()
+    );
+
+    // DENY: show, stop and create, each the same outcome and kind through both clients as the console's own answer
+    let show_path = format!("/dev/v1/sessions/{ds}");
+    let stop_path = format!("/dev/v1/sessions/{ds}/stop");
+    for (id, words, method, path, body) in [
+        (
+            3,
+            vec!["console", "dev", "sessions", "show", ds],
+            "GET",
+            show_path.as_str(),
+            None,
+        ),
+        (
+            4,
+            vec!["console", "dev", "sessions", "stop", ds],
+            "POST",
+            stop_path.as_str(),
+            Some("{}"),
+        ),
+        (
+            5,
+            vec![
+                "console",
+                "dev",
+                "sessions",
+                "create",
+                "--card",
+                nd,
+                "--workspace",
+                "ws-e2e",
+                "--operations",
+                "builds",
+            ],
+            "POST",
+            "/dev/v1/sessions",
+            Some(create_body.as_str()),
+        ),
+    ] {
+        let (st, problem) = ask(method, path, body);
+        let p: Value = serde_json::from_str(&problem).unwrap();
+        assert_eq!(st, 404, "{id}: {problem}");
+        let code = p["code"].as_str().unwrap();
+        let kind = ErrorKind::ALL
+            .into_iter()
+            .find(|k| k.public_code() == code)
+            .unwrap_or_else(|| panic!("{id}: the console's code {code} is no SEAM-20 kind"));
+        let effect: Effect = serde_json::from_value(p["effect"].clone()).unwrap();
+        let expected =
+            exit_code(kind, effect).unwrap_or_else(|| panic!("{id}: {code} has no exit code"));
+        let o = cli(&words);
+        assert_eq!(
+            o.status.code(),
+            Some(i32::from(expected)),
+            "{id}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let m = sc(id);
+        assert_eq!(m["exit_code"], json!(expected), "{id}: {m}");
+        assert_eq!(m["kind"], json!(code), "{id}: {m}");
+        assert!(
+            m["kinds"].as_array().unwrap().contains(&json!(code)),
+            "{id}: {m}"
+        );
+        assert_eq!(answers[id.to_string()]["result"]["isError"], true, "{id}");
+    }
+    let (st, after) = ask("GET", "/dev/v1/sessions", None);
+    assert_eq!(
+        (st, after.as_str()),
+        (200, oracle.as_str()),
+        "nothing created"
+    );
+
+    // DENY: no MCP tool switches development mode; ALLOW: the session tools above are listed
+    let names: Vec<&str> = answers["1"]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.contains("development") && !n.contains("enable")),
+        "{names:?}"
+    );
+    for t in [
+        "dev_sessions_list",
+        "dev_sessions_show",
+        "dev_sessions_stop",
+        "dev_sessions_create",
+    ] {
+        assert!(names.contains(&t), "{t}: {names:?}");
+    }
 }

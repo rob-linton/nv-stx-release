@@ -147,6 +147,14 @@ fn expected_request(name: &str) -> DispatchRequest {
             target_chain: vec![tenant(); 8],
             ..update()
         },
+        // S4.18 B3a: field 6, one path parameter outside the chain
+        "req-path-params" => DispatchRequest {
+            path_params: vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "policy_id".into(),
+                value: "bp_01h00000000000000000000000".into(),
+            }],
+            ..update()
+        },
         "req-caller" => DispatchRequest {
             authority: Some(cluster()),
             principal: Some(principal(PrincipalKind::LocalUser, tenant().id)),
@@ -192,6 +200,10 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" => DispatchRefusal::TargetChain,
         "req-deadline-zero" => DispatchRefusal::Deadline,
+        "req-path-param-repeated"
+        | "req-path-param-name-upper"
+        | "req-path-param-value-slash"
+        | "req-path-param-empty-value" => DispatchRefusal::PathParams,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -268,8 +280,8 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 10);
-    assert_eq!(count("request", false), 33);
+    assert_eq!(count("request", true), 11);
+    assert_eq!(count("request", false), 37);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
