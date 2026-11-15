@@ -4905,6 +4905,11 @@ mod put_admit_gate {
         /// The PUT's bucket with a binding-set head row and one active `put.admit` gate of release `D` per `ids`, each
         /// with `settings`.
         fn bound(ids: &[u8], settings: &[u8]) -> Mem {
+            bound_to(D, ids, settings)
+        }
+
+        /// [`bound`], with the gates' release digest `release`.
+        fn bound_to(release: [u8; 32], ids: &[u8], settings: &[u8]) -> Mem {
             let ctx = put_ctx();
             let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
             let mem = Mem::default();
@@ -4926,7 +4931,7 @@ mod put_admit_gate {
                     bucket_id: raw(BUCKET).to_vec(),
                     installation_id: vec![0x55; 16],
                     installation_generation: 1,
-                    release_digest: D.to_vec(),
+                    release_digest: release.to_vec(),
                     schema_digest: vec![0xCD; 32],
                     desired_state: DesiredState::Enabled as i32,
                     disable_mode: 0,
@@ -5010,6 +5015,79 @@ mod put_admit_gate {
                 ))
             );
             assert!(launches.lock().unwrap().is_empty());
+        }
+
+        /// S2.7 (EX-D1-12, `put.admit` part; WP-D1-08 task 2 slice C2): the real `plugins/pdk-probe` worker, started
+        /// by storage's supervised gate for the bucket's own stored binding, decides each PutObject by THAT binding's
+        /// settings, which reach it through the product path (`admit` -> `put_admit_plan` -> `metadata_gate_bound` ->
+        /// the launcher's settings offer -> `HELLO_ACK` -> `config_json`).
+        /// - ALLOW: enforce with `probe_key` `team`, `max_id_len` 4: a PUT with `team` of at most 4 bytes continues.
+        /// - DENY: under those settings, a PUT carrying only `probe-id` (the default key) and one with a 5-byte `team`
+        ///   are the probe's veto (`EXT_HOOK_DENIED`).
+        /// - ALLOW: the same binding switched to observe admits the PUT enforce refused (a new worker for the new
+        ///   settings, SEAM-16 INV-EXT-45).
+        /// - DENY: settings outside the probe's schema (a stored value the agent would never write) refuse every PUT.
+        ///
+        /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+        #[cfg(feature = "dev-worker")]
+        #[test]
+        fn s2_7_the_pdk_probe_gates_a_put_by_its_bound_bindings_settings() {
+            let (exe, digest) = super::built_pdk_probe();
+            let scratch =
+                std::env::temp_dir().join(format!("nvstx-storage-s2-7-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let gate = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+                exe,
+                scratch: scratch.clone(),
+                release_digest: digest,
+                slot: None,
+                committed: false,
+            })
+            .unwrap();
+            let with = |md: &[(&[u8], &[u8])]| px::PutTarget {
+                user_metadata: md
+                    .iter()
+                    .map(|(name, value)| px::UserMetadataEntry {
+                        name: name.to_vec(),
+                        value: value.to_vec(),
+                    })
+                    .collect(),
+                ..target(false)
+            };
+            let ctx = put_ctx();
+            let put = |settings: &[u8], md: &[(&[u8], &[u8])]| {
+                block_on(admit(
+                    &*gate,
+                    Some(digest),
+                    false,
+                    None,
+                    &bound_to(digest, &[1], settings),
+                    &ctx,
+                    &with(md),
+                ))
+                .map_err(|(_, c)| c)
+            };
+            let enforce = br#"{"max_id_len":4,"mode":"enforce","probe_key":"team"}"#;
+            let observe = br#"{"max_id_len":4,"mode":"observe","probe_key":"team"}"#;
+            let denied = Err(nv_stx_errors::ext::EXT_HOOK_DENIED);
+            // ALLOW
+            assert_eq!(put(enforce, &[(b"team", b"t-1")]), Ok(()));
+            // DENY: the default key no longer admits; an over-long value is vetoed
+            assert_eq!(put(enforce, &[(b"probe-id", b"p-1")]), denied);
+            assert_eq!(put(enforce, &[(b"team", b"t-123")]), denied);
+            // ALLOW after a veto, on the same binding
+            assert_eq!(put(enforce, &[(b"team", b"t-12")]), Ok(()));
+            // ALLOW: observe never vetoes
+            assert_eq!(put(observe, &[(b"probe-id", b"p-1")]), Ok(()));
+            assert_eq!(put(observe, &[(b"team", b"t-123")]), Ok(()));
+            // DENY: settings outside the schema fail closed, even for a PUT the default rule admits
+            assert_eq!(
+                put(br#"{"mode":"strict"}"#, &[(b"probe-id", b"p-1")]),
+                denied
+            );
+            drop(gate);
+            let _ = std::fs::remove_dir_all(scratch);
         }
     }
 
@@ -5396,17 +5474,10 @@ mod put_admit_gate {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// WP-D1-08 (S2.8): the first real plugin through the worker supervisor. Storage's own `[dev_worker]` gate
-    /// (`supervised_gate`, the bed route) starts the checked-in `plugins/pdk-probe` worker, built from the nested
-    /// `plugins/` workspace with its committed lock (`--offline --locked`), and a PutObject gets the probe's answer.
-    /// - ALLOW: a PUT with `probe-id` continues, and so does the next one, on the same worker after a veto.
-    /// - DENY: one without `probe-id`, or with an empty one, is the probe's veto (`EXT_HOOK_DENIED`).
-    /// - DENY: a pin that is not the probe's bytes runs nothing and refuses the PUT (`EXT_PROVIDER_UNAVAILABLE`).
-    ///
-    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    /// Builds the checked-in `plugins/pdk-probe` from the nested `plugins/` workspace with its committed lock
+    /// (`--offline --locked`) and returns its executable and the SHA-256 of its bytes (the release pin).
     #[cfg(feature = "dev-worker")]
-    #[test]
-    fn s2_8_a_put_reaches_the_pdk_probe_through_the_supervised_worker() {
+    fn built_pdk_probe() -> (std::path::PathBuf, [u8; 32]) {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let probe = root.join("plugins/pdk-probe");
         assert!(
@@ -5434,6 +5505,21 @@ mod put_admit_gate {
         digest.copy_from_slice(
             aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes).as_ref(),
         );
+        (exe, digest)
+    }
+
+    /// WP-D1-08 (S2.8): the first real plugin through the worker supervisor. Storage's own `[dev_worker]` gate
+    /// (`supervised_gate`, the bed route) starts the checked-in `plugins/pdk-probe` worker, built from the nested
+    /// `plugins/` workspace with its committed lock (`--offline --locked`), and a PutObject gets the probe's answer.
+    /// - ALLOW: a PUT with `probe-id` continues, and so does the next one, on the same worker after a veto.
+    /// - DENY: one without `probe-id`, or with an empty one, is the probe's veto (`EXT_HOOK_DENIED`).
+    /// - DENY: a pin that is not the probe's bytes runs nothing and refuses the PUT (`EXT_PROVIDER_UNAVAILABLE`).
+    ///
+    /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+    #[cfg(feature = "dev-worker")]
+    #[test]
+    fn s2_8_a_put_reaches_the_pdk_probe_through_the_supervised_worker() {
+        let (exe, digest) = built_pdk_probe();
         let scratch =
             std::env::temp_dir().join(format!("nvstx-storage-s2-8-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);

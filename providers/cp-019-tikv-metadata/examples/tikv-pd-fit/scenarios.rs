@@ -2623,7 +2623,8 @@ pub(crate) fn connect_and_run(
         };
         let all = async {
             match (connect().await, connect().await) {
-                // boxed: the scenarios' future holds every transaction it opens (clippy large_futures)
+                // boxed: every scenario's scope is held across its awaits, so the whole run is a large future
+                // (and the scenarios' future holds every transaction it opens; clippy large_futures)
                 (Ok(client), Ok(raw)) => {
                     Box::pin(run(&TikvAuthority::new(client), &raw, probe)).await
                 }

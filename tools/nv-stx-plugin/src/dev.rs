@@ -21,19 +21,29 @@
 //! verifier checks them) are the binding's approved set, under the fixed dev binding `bd_00000000000000000000000001`
 //! (`local_dev::DEV_BINDING`; SEAM-02 refuses the all-zero ID). Accepted calls are `tracing` events in this process;
 //! the run's report does not list them.
+//!
+//! Webhook egress (S4.23 slice 2 piece A): with `--webhook-destinations <file.toml>` ([`webhook`]) the worker's
+//! `egress_request` (0x0011, `egress:https-webhook-v1`) reaches the destinations the file configures for the dev
+//! binding's namespace (`local_dev::DEV_NAMESPACE`): the broker signs each POST with the destination's key and dials
+//! through the production egress policy, so this sends real HTTPS requests. Without the file the method answers
+//! `EXT_UNSUPPORTED`.
 
 use crate::failure::Failure;
 use nv_stx_errors::{ErrorKind, registry};
 use nv_stx_extension::sandbox::local_dev::{
-    self, BindingConfigOffer, DeclaredMetric, DeclaredMetrics, DenyCode, ExtError, GateOutcome,
-    HookId, LOCAL_DEV_LABEL, LaunchError, LocalDevWorker, MemoryStateStore, MetricKind,
-    OptionsQuery, PrePublishOutcome, QueryError, ValidateQuery, ValidateVerdict,
+    self, BindingConfigOffer, DeclaredMetric, DeclaredMetrics, DenyCode, EgressNet, ExtError,
+    GateOutcome, HookId, LOCAL_DEV_LABEL, LaunchError, LocalDevWorker, MemoryStateStore,
+    MetricKind, OptionsQuery, PrePublishOutcome, QueryError, ValidateQuery, ValidateVerdict,
+    WebhookDestinations, WebhookEgress,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
+
+mod webhook;
 
 /// How long the gate may take (the worker is then cancelled and the run fails, never passes).
 const INVOKE_DEADLINE: Duration = Duration::from_secs(2);
@@ -64,6 +74,9 @@ pub(crate) struct DevArgs {
     /// `--config`: a JSON file with the binding's settings, canonicalised (RFC 8785) before the worker gets them in
     /// `HELLO_ACK` (WP-D2-02 slice 4). Without it the worker gets `{}`.
     pub(crate) config: Option<PathBuf>,
+    /// `--webhook-destinations` (S4.23 slice 2 piece A): a TOML file naming the run's webhook destinations
+    /// ([`webhook_destinations`]), which `egress_request` reaches. Without it the method answers `EXT_UNSUPPORTED`.
+    pub(crate) webhook_destinations: Option<PathBuf>,
 }
 
 /// The query of `dev --callback`.
@@ -123,6 +136,7 @@ const OBJECT_HOOKS: [&str; 2] = [COMMITTED, PRE_PUBLISH];
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
     let (mut worker, mut config, mut body) = (None, None, None);
+    let mut webhook_destinations = None;
     let (mut bucket, mut key, mut size) = (None, None, None);
     let mut meta = BTreeMap::new();
     let (mut callback, mut search, mut cursor, mut page_size) = (None, None, None, None);
@@ -219,6 +233,14 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             "--body" => {
                 if body.replace(PathBuf::from(value()?)).is_some() {
                     return Err("--body given twice".into());
+                }
+            }
+            "--webhook-destinations" => {
+                if webhook_destinations
+                    .replace(PathBuf::from(value()?))
+                    .is_some()
+                {
+                    return Err("--webhook-destinations given twice".into());
                 }
             }
             "--bucket" => {
@@ -358,6 +380,7 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         body,
         callback,
         config,
+        webhook_destinations,
     })
 }
 
@@ -578,6 +601,8 @@ struct DevBinding {
     capabilities: Vec<String>,
     state: MemoryStateStore,
     metrics: Option<DeclaredMetrics>,
+    /// `--webhook-destinations`' set and how the broker reaches it (S4.23 slice 2 piece A).
+    egress: Option<(Arc<WebhookDestinations>, EgressNet)>,
 }
 
 impl DevBinding {
@@ -596,6 +621,15 @@ impl DevBinding {
             w.set_state_store(self.state.clone());
             if let Some(m) = &self.metrics {
                 w.set_metrics(m.clone());
+            }
+            // SEAM-16 INV-EXT-60: the worker's only way out is the broker's egress, for the dev binding's namespace
+            if let Some((set, net)) = &self.egress {
+                w.set_egress(Box::new(WebhookEgress::new(
+                    Arc::clone(set),
+                    local_dev::DEV_BINDING,
+                    local_dev::DEV_NAMESPACE,
+                    net.clone(),
+                )));
             }
             w
         })
@@ -693,6 +727,11 @@ pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
         // one binding's state for the whole run (WP-D2-02 slice 5)
         state: MemoryStateStore::new(),
         metrics: declared_metrics(a)?,
+        egress: a
+            .webhook_destinations
+            .as_deref()
+            .map(webhook::webhook_destinations)
+            .transpose()?,
     };
     match (&a.hook, &a.serve, &a.callback) {
         (Some(h), _, _) => run_invoke(a, h, &binding),
