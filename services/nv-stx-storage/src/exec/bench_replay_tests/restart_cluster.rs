@@ -638,6 +638,57 @@ fn s623_a_live_writer_lock_refusal_stays_off_the_floor_and_the_restart_replays_i
     );
 }
 
+/// S6.23 M1 (universal participation), 1 -> 2: node X runs on a ONE-holder bed config (it is the whole cluster) and acks
+/// a one-sync PUT of k1; node Y then starts on a two-holder config over the same store and rows. DENY (stale): while
+/// X's publication is pending, Y's barrier for BUCKET refuses (a read waits, then 503s), because X listed BUCKET before
+/// its stamp even alone. ALLOW: once X publishes and rewrites its row, Y passes and k1 reads back. Red with the
+/// single-node exemption (`starts_window(.., 1)` false: X keeps no window, its row never lists BUCKET, and Y passes
+/// over the unpublished k1, a stale read).
+#[test]
+fn s623_m1_one_to_two_a_lone_nodes_acked_write_holds_the_newcomers_reads_until_published() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = Arc::new(MapPort::with(|_| {}));
+    // X's start on a one-holder bed: the window starts whatever the count
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    assert!(crate::exec::bench_ack::starts_window(&ack, 1));
+    let w = Arc::new(NodeWindows::new(
+        NodeId::from_bytes(X).unwrap(),
+        Arc::clone(&map) as _,
+    ));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    // the one-sync PUT of k1: its place, BUCKET listed before its stamp, then answered with its publication pending
+    let ticket = ack.admit(tid(BUCKET), b"k1").expect("a one-sync place");
+    assert!(w.ensure_listed(&scope, tid(BUCKET), &*ack));
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        None,
+        "harness: not published yet"
+    );
+    // Y starts (two holders) and reads k1: DENY, held by X's row, never served stale
+    assert!(
+        !y_passes(&map, &scope),
+        "Y must not serve BUCKET over X's acked write"
+    );
+    // X publishes; its place is released and the row's next rewrite drops BUCKET
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    publish_answered(&Proc::new(&mem), rt.handle(), &job, &ack).expect("published");
+    ack.finish(&ticket);
+    w.tick(&*ack, Instant::now() + Duration::from_secs(3600));
+    // ALLOW: Y serves it
+    assert!(y_passes(&map, &scope));
+    assert_eq!(
+        read_back(&mem, &job, b"k1"),
+        Some((gen_id(1), commit_of(1))),
+        "the acked k1 reads back on Y"
+    );
+}
+
 /// Harness: BUCKET's record (unversioned, Active), as CreateBucket writes it; the key DELETE refuses without it.
 fn unversioned_bucket(mem: &Mem, ctx: &RequestContext) {
     use nv_stx_metadata::authority::{

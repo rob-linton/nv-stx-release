@@ -864,13 +864,14 @@ impl ExecHost<ProductSource> {
     }
 }
 
-/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed with more than one holder:
-/// there every node that answers a one-sync PUT lists its bucket in its window row first, so an empty own row proves
-/// nothing is left to replay. A single-holder bed writes no window rows, so an empty row proves nothing (#1872 review
-/// M1): such a node stays refused, as before E4c. A node with a pool waits for its own replay (`hosted`).
+/// E4c: whether a node marks its replay done without a pool. Only a pool-less node of a bed: there every node that
+/// answers a one-sync PUT lists its bucket in its window row first (S6.23 M1: on any number of nodes, a lone one too),
+/// so an empty own row proves nothing is left to replay. A start that keeps no window rows (a product source,
+/// `bed` false) proves nothing by an empty row (#1872 review M1): such a node stays refused. A node with a pool waits
+/// for its own replay (`hosted`).
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
-    !has_pool && holders > 1
+pub(crate) fn pool_less_start(has_pool: bool, bed: bool) -> bool {
+    !has_pool && bed
 }
 
 impl<S: ExecSource> ExecHost<S> {
@@ -1317,9 +1318,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// failed read is retried every second. A node with a pool does all this in `hosted` after its replay.
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn start_without_pool(self: &Arc<Self>) {
-        // main's `ExecSource::window_source` gives the bed's holder count; a product source keeps no window (0: refused)
-        let holders = self.source.window_source().map_or(0, |(h, _)| h);
-        if !pool_less_start(!self.pools.is_empty(), holders) {
+        // main's `ExecSource::window_source` is a bed's; a product source keeps no window (refused)
+        let bed = self.source.window_source().is_some();
+        if !pool_less_start(!self.pools.is_empty(), bed) {
             return;
         }
         let host = Arc::clone(self);
@@ -1363,12 +1364,13 @@ impl<S: ExecSource> ExecHost<S> {
                 }
             }
         }
-        // #1870: every node of a multi-holder bed starts its window, a one-sync-off or two-sync node too (review L1)
+        // #1870: every node of a bed starts its window (S6.23 M1: a lone one too), a one-sync-off or two-sync node too
+        // (review L1)
         if let Some(b) = self.bench.as_ref()
             && let Some((holders, namespaces)) = window
             && super::bench_ack::starts_window(b, holders)
         {
-            self.start_window(b, holders, namespaces);
+            self.start_window(b, namespaces);
         }
         if let Some(b) = self.bench.as_ref() {
             b.mark_replayed();
@@ -1387,15 +1389,14 @@ impl<S: ExecSource> ExecHost<S> {
     fn start_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
-        holders: usize,
         namespaces: Vec<NamespaceScope>,
     ) {
         use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
         let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
         // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
-        // every PUT until the replay gate opens, after this): with more than one storage node no one-sync write is
-        // admitted or acked until this process holds it
-        self.start_lease(bench, holders, node.as_ref().ok().copied());
+        // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
+        // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
+        self.start_lease(bench, node.as_ref().ok().copied(), namespaces.is_empty());
         let Ok(node) = node else {
             return;
         };
@@ -1419,19 +1420,22 @@ impl<S: ExecSource> ExecHost<S> {
         }
     }
 
-    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, required with more than one storage
-    /// node (`holders`), renewed by its own thread over the bed metadata. With no node identity, an instance ID that
-    /// cannot be minted or a thread that cannot start, the lease stays installed and never held: every one-sync write
-    /// of this process takes two-sync (fail closed), with one ERROR line.
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, renewed by its own thread over the bed
+    /// metadata. S6.23 M1: required on every bed node, a lone one too (no `holders > 1` exemption). S6.23 M2: held for
+    /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
+    /// (`super::membership`, seeded from the bed source's `holders[]`; `empty`: the source names no namespace yet).
+    /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
+    /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
     #[cfg(feature = "bed-config-source")]
     fn start_lease(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
-        holders: usize,
         node: Option<nv_stx_types::id::NodeId>,
+        empty: bool,
     ) {
+        use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
-        let required = holders > 1;
+        let required = true;
         let (instance, ttl_ms, renew_ms) = self.member_lease;
         let instance = instance.or_else(|| {
             use nv_stx_types::id::IdEntropy as _;
@@ -1456,16 +1460,22 @@ impl<S: ExecSource> ExecHost<S> {
             );
             return;
         };
-        let lease = Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms));
+        let lease =
+            Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join());
         bench.set_lease(Arc::clone(&lease));
-        if !required {
-            return;
-        }
         let port = Arc::new(MdLease {
             meta: self.meta.clone(),
             rt: self.rt.clone(),
         });
-        if spawn_renewals(lease, port).is_err() {
+        let join = Join {
+            port: Arc::new(MdMembership {
+                meta: self.meta.clone(),
+                rt: self.rt.clone(),
+            }),
+            holders: self.source.holder_nodes(),
+            empty,
+        };
+        if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(
                 "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
             );
@@ -1991,16 +2001,16 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 },
                 super::bench_ack::start_replay_pause,
             );
-            // q90 Q2: with more than one storage node, this node's window rows exist before any one-sync write is
-            // admitted: the crashed process's rows are settled (their drained buckets dropped), then rewritten by
-            // their own thread. Every node of such a bed starts them, a two-sync one included: its reads wait on
-            // the others' (`starts_window`). A bed's only: a product source keeps no window (`ExecSource::window_source`)
+            // q90 Q2: this node's window rows exist before any one-sync write is admitted: the crashed process's rows
+            // are settled (their drained buckets dropped), then rewritten by their own thread. Every node of a bed
+            // starts them (S6.23 M1: a lone one too), a two-sync one included: its reads wait on the others'
+            // (`starts_window`). A bed's only: a product source keeps no window (`ExecSource::window_source`)
             #[cfg(feature = "bed-config-source")]
             if let Some(b) = self.bench.as_ref()
                 && let Some((holders, namespaces)) = self.source.window_source()
                 && super::bench_ack::starts_window(b, holders)
             {
-                self.start_window(b, holders, namespaces);
+                self.start_window(b, namespaces);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {

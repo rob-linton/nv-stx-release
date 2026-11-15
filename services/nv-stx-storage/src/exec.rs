@@ -114,6 +114,12 @@ mod node_window_q4_tests;
 pub(crate) mod writer_lease;
 #[cfg(all(test, feature = "bed-config-source"))]
 mod writer_lease_tests;
+// S6.23 M2: this process's own ClusterMembership 0x22 entry, Joining before its first one-sync ack; a bed's only
+// (CP-019's `bed_*cluster_membership` calls)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod membership;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod membership_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;

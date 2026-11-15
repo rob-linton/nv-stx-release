@@ -67,6 +67,11 @@ use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
     BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
 };
+#[cfg(feature = "bed-config-source")]
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, check_own_change, cluster_membership_key, decode_cluster_membership,
+    encode_cluster_membership,
+};
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
 #[cfg(feature = "bed-config-source")]
@@ -1799,6 +1804,36 @@ pub(crate) fn member_lease_apply(
     }
 }
 
+/// BED ONLY (S6.23 M2/M8): the pure half of [`TikvAuthority::bed_put_cluster_membership`] over the `stored` value bytes
+/// at `key`: the stored record is decoded (a record that does not decode is refused, never overwritten), the write is
+/// a revision CAS (`expected` `None`: the record must be absent; another revision is `MD_CONFLICT`), then `writer`'s
+/// own-entry rule ([`check_own_change`]: `MD_SCOPE_VIOLATION`), and the new value is encoded and read back through the
+/// reader's checks. Answers the new record revision and the value to put.
+///
+/// # Errors
+/// `MD_CONFLICT`, `MD_SCOPE_VIOLATION`, `MD_VALUE_MALFORMED` (`MD_BOUND_EXCEEDED` past 256 members); nothing is
+/// written on any of them.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn cluster_membership_apply(
+    key: &[u8],
+    stored: Option<&[u8]>,
+    writer: &[u8; 16],
+    expected: Option<u64>,
+    new: &ClusterMembership,
+) -> Result<(u64, Vec<u8>), MdError> {
+    let current = stored
+        .map(|v| decode_cluster_membership(key, v))
+        .transpose()?;
+    let expect = expected.map_or(Expect::Absent, Expect::Revision);
+    // SEAM-03 INV-MD-16: the record is written only over the revision its writer read
+    let revision = next_revision(current.as_ref().map(|(_, r)| *r), expect)?;
+    check_own_change(current.as_ref().map(|(r, _)| r), new, writer)?;
+    let v = encode_cluster_membership(key, new, revision)?;
+    // SEAM-03 INV-MD-05: a writer never stores what the reader refuses
+    decode_cluster_membership(key, &v)?;
+    Ok((revision, v))
+}
+
 /// One lock of a lock census ([`TikvAuthority::sweep_locks`]): key classes and numbers, never key bytes (SEAM-18,
 /// INV-MD-41).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2255,6 +2290,84 @@ impl TikvAuthority {
         // unavailable class: the holder then extends nothing and its next renewal re-reads the row by generation
         match txn.commit().await {
             Ok(_) => Ok(answer),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
+    /// BED ONLY (S6.23 M2): the cluster's ClusterMembership `0x22` record and its record revision, read at one fresh
+    /// timestamp through the codec's checks; `None` when no record exists yet.
+    ///
+    /// # Errors
+    /// A record that does not decode; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_cluster_membership(
+        &self,
+    ) -> Result<Option<(ClusterMembership, u64)>, MdError> {
+        let key = cluster_membership_key()?;
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        match PolicySnapshot::get(&mut snap, key.clone()).await? {
+            None => Ok(None),
+            Some(v) => Ok(Some(decode_cluster_membership(&key, &v)?)),
+        }
+    }
+
+    /// BED ONLY (S6.23 M2/M8): writes `new` as the ClusterMembership record by `writer` (this storage node), in one
+    /// optimistic transaction that reads the record and puts it at the next record revision
+    /// ([`cluster_membership_apply`]): `expected` is the revision the writer read (`None`: the record must be absent,
+    /// the seed's creation), and the own-entry rule runs on the record read inside the transaction. Two writers racing
+    /// never both commit (the later commit is `MD_CONFLICT`). Answers the new revision.
+    ///
+    /// # Errors
+    /// `MD_CONFLICT` (another revision, or a racing writer), `MD_SCOPE_VIOLATION` (`writer` changing what is not its
+    /// own entry), `MD_VALUE_MALFORMED` (a record that breaks a rule, or a stored one that does not decode, never
+    /// overwritten); the metadata store's. Nothing is written on any of them.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_put_cluster_membership(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        expected: Option<u64>,
+        new: ClusterMembership,
+    ) -> Result<u64, MdError> {
+        let key = cluster_membership_key()?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        let stored = match txn.get(key.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let (revision, value) = match cluster_membership_apply(
+            &key,
+            stored.as_deref(),
+            writer.as_bytes(),
+            expected,
+            &new,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        if let Err(e) = txn.put(key, value).await {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+        // a concurrent writer of the record surfaces here as MD_CONFLICT (the caller re-reads and retries)
+        match txn.commit().await {
+            Ok(_) => Ok(revision),
             Err(e) => {
                 let _ = txn.rollback().await;
                 Err(map_client_error(&e, None))

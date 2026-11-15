@@ -214,6 +214,28 @@ impl PendingPlaces for Places {
     }
 }
 
+/// S6.23 M1: another node's live row that lists nothing and has seen everything, so `a` is not alone in the namespace
+/// (its refresh publishes and drops at once, as on any cluster) and no handshake waits on it.
+fn peer(port: &Arc<SharedPort>) {
+    const P: u8 = 0x0E;
+    let s = 1 << 60;
+    port.inner.lock().unwrap().rows.insert(
+        [P; 16],
+        (
+            NodeWindow {
+                node: vec![P; 16],
+                s,
+                mark: s,
+                buckets: Vec::new(),
+                epoch: 1,
+                seen: s,
+                features: nv_stx_metadata::records::node_window::NODE_WINDOW_UPLOAD_BARRIER,
+            },
+            1,
+        ),
+    );
+}
+
 fn node(port: &Arc<SharedPort>, clock: &Arc<Clock>, n: u8) -> Arc<NodeWindows> {
     let w = NodeWindows::with_clock(
         NodeId::from_bytes([n; 16]).unwrap(),
@@ -484,6 +506,8 @@ fn list_on_thread(
 fn q90_q4b_a_confirmed_buckets_listing_never_waits_on_a_refresh_write() {
     let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
     let a = node(&port, &clock, A);
+    // S6.23 M1: on a cluster (a lone node's refresh writes nothing; its drop is the tick's)
+    peer(&port);
     let places = Arc::new(Places::default());
     places.take(bucket(1));
     assert!(a.ensure_listed(&ns(), bucket(1), &*places));
@@ -511,6 +535,8 @@ fn q90_q4b_a_confirmed_buckets_listing_never_waits_on_a_refresh_write() {
 fn q90_q4b_a_put_racing_a_drop_of_its_bucket_lists_it_again() {
     let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
     let a = node(&port, &clock, A);
+    // S6.23 M1: on a cluster (a lone node's refresh writes nothing; its drop is the tick's)
+    peer(&port);
     let places = Arc::new(Places::default());
     places.take(bucket(1));
     assert!(a.ensure_listed(&ns(), bucket(1), &*places));
@@ -545,6 +571,8 @@ fn q90_q4b_a_put_racing_a_drop_of_its_bucket_lists_it_again() {
 fn q90_q4b_a_put_racing_a_drop_decided_after_another_place_finished_lists_it_again() {
     let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
     let a = node(&port, &clock, A);
+    // S6.23 M1: on a cluster (a lone node's refresh writes nothing; its drop is the tick's)
+    peer(&port);
     let places = Arc::new(Places::default());
     // P′: pending until the drop's S
     places.take(bucket(1));
@@ -642,4 +670,81 @@ fn c10_a_multi_node_complete_needs_every_holders_fresh_row_to_advertise_the_barr
         !a.holders_advertise(&ns(), 2),
         "a row its writer stopped rewriting"
     );
+}
+
+/// The stored revision of `n`'s row.
+fn revision(port: &SharedPort, n: u8) -> Option<u64> {
+    port.inner
+        .lock()
+        .unwrap()
+        .rows
+        .get(&[n; 16])
+        .map(|(_, r)| *r)
+}
+
+/// S6.23 M1, a lone node (its refresh sees no other non-departed row). ALLOW: its first refresh creates its row and its
+/// next leases from it with NO write (no `seen` published, the revision unchanged), so its reads still pass from the
+/// cache. A drained bucket lingers listed at the next rewrite while it has been idle less than `ALONE_LINGER`, its mark
+/// the row's fresh `S` (no floor), and is dropped by the first rewrite after. DENY (no linger once a peer is there): with
+/// another node's row in the snapshot, the refresh publishes `seen` and a drained bucket is dropped at once. Red with
+/// the linger removed (bucket 1 dropped at the first rewrite) or with the alone refresh writing (revision moves).
+#[test]
+fn s623_m1_a_lone_node_lingers_its_listings_and_publishes_no_seen() {
+    use super::node_window::ALONE_LINGER;
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let places = Places::default();
+    a.refresh(&ns(), &places);
+    let (created, seen) = (revision(&port, A), port.row(A).unwrap().seen);
+    assert_eq!(created, Some(1), "the first refresh creates the row");
+    a.refresh(&ns(), &places);
+    a.refresh(&ns(), &places);
+    assert_eq!(
+        revision(&port, A),
+        created,
+        "a refresh alone writes nothing"
+    );
+    assert_eq!(port.row(A).unwrap().seen, seen, "no seen published alone");
+    assert!(a.fast_pass(&ns(), bucket(9)), "leased alone");
+    // bucket 1: listed, written, drained
+    places.take(bucket(1));
+    assert!(a.ensure_listed(&ns(), bucket(1), &places));
+    places.finish(bucket(1));
+    a.refresh(&ns(), &places);
+    let later = std::time::Instant::now() + Duration::from_secs(3600);
+    a.tick(&places, later);
+    let row = port.row(A).unwrap();
+    assert_eq!(
+        row.buckets,
+        vec![vec![1; 16]],
+        "lingers while idle < ALONE_LINGER"
+    );
+    assert_eq!(row.mark, row.s, "a lingering bucket adds no floor");
+    clock.advance(ALONE_LINGER - Duration::from_millis(1));
+    a.tick(&places, later + Duration::from_secs(3600));
+    assert_eq!(
+        port.row(A).unwrap().buckets.len(),
+        1,
+        "still within the linger"
+    );
+    clock.advance(Duration::from_millis(1));
+    a.tick(&places, later + Duration::from_secs(7200));
+    assert!(
+        port.row(A).unwrap().buckets.is_empty(),
+        "dropped once idle ALONE_LINGER"
+    );
+    // bucket 2 drained while a peer row appears: the next refresh publishes seen and drops it at once
+    places.take(bucket(2));
+    assert!(a.ensure_listed(&ns(), bucket(2), &places));
+    places.finish(bucket(2));
+    let before = revision(&port, A).unwrap();
+    peer(&port);
+    a.refresh(&ns(), &places);
+    let row = port.row(A).unwrap();
+    assert!(
+        revision(&port, A).unwrap() > before,
+        "not alone: the refresh writes"
+    );
+    assert!(row.seen > seen, "not alone: seen published");
+    assert!(row.buckets.is_empty(), "not alone: no linger");
 }

@@ -309,8 +309,12 @@ fn c1_the_renewal_thread_renews_each_interval_and_stops_when_lost() {
     let l = Arc::new(lease(&clock, true, A));
     assert_eq!(l.renew_interval(), Duration::from_millis(5_000));
     let calls = || *row.calls.lock().unwrap();
-    super::writer_lease::spawn_renewals(Arc::clone(&l), Arc::clone(&row) as Arc<dyn LeasePort>)
-        .unwrap();
+    super::writer_lease::spawn_renewals(
+        Arc::clone(&l),
+        Arc::clone(&row) as Arc<dyn LeasePort>,
+        None,
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // ALLOW: it acquires, then renews at its interval (each sleep moves the fake clock 5 s)
     while calls() < 3 {

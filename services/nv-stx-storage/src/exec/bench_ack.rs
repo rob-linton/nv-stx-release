@@ -827,31 +827,35 @@ pub(crate) fn cluster_window(one_sync: bool, holders: usize) -> bool {
     one_sync && holders > 1
 }
 
-/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. The answer
-/// is yes on every node of a bed that names more than one storage node, whatever this node's own write mode. A node
+/// q90 (nv-stx8's finding on #1869, 10 November 2026): whether this process starts its window at the start. S6.23 M1
+/// (universal participation, design rev 2 §3 M1): the answer is yes on every node of a bed, whatever `holders` counts
+/// (one node included: "1 -> n" is then exactly "n -> n+1", every acked, unpublished write of the cluster is listed in
+/// some row, so a newcomer's reads are safe through the barrier from its first request) and whatever this node's own
+/// write mode. A lone node lingers its listings so this costs it no per-PUT round trip (`node_window::ALONE_LINGER`).
+/// A node
 /// whose PUTs all take two-sync still serves reads, DELETEs, Completes and DeleteBucket that must wait on another
 /// node's answered, unpublished PUTs. That node may have hit the start's automatic fallback (unreadable versioning,
 /// writer-lock acquire) or have one-sync off. Without a window, [`cross_node_barrier`] and [`fence_nodes`] would pass
 /// those requests: a stale read, or a DeleteBucket over a pending PUT. Such a node's row lists nothing ([`BenchAck::admit`]
 /// gives it no place), so it never holds another node.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn starts_window(_ack: &BenchAck, holders: usize) -> bool {
-    holders > 1
+pub(crate) fn starts_window(_ack: &BenchAck, _holders: usize) -> bool {
+    true
 }
 
 /// q90 (pilot review HIGH on the windowless fix): a node with one-sync off has no `BenchAck` ([`object_meta_gate`]
-/// answers `None`), so on a multi-node bed it would still wait on no other node. It gets a reader-only one instead:
-/// every PUT of the process takes two-sync (no place, so its row never lists a bucket, and no early answer), and the
-/// exec start sets its window ([`starts_window`]). One storage node, or a `BenchAck` already present, is left as is.
+/// answers `None`), so it would wait on no other node. It gets a reader-only one instead: every PUT of the process takes
+/// two-sync (no place, so its row never lists a bucket, and no early answer), and the exec start sets its window
+/// ([`starts_window`]). S6.23 M1: on every bed (`bed`), a lone node too, since another node may join at any time; a
+/// product start (no bed), or a `BenchAck` already present, is left as is.
 #[cfg(feature = "bed-config-source")]
-pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<Arc<BenchAck>> {
-    if ack.is_some() || holders <= 1 {
+pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, bed: bool) -> Option<Arc<BenchAck>> {
+    if ack.is_some() || !bed {
         return ack;
     }
     let ack = Arc::new(BenchAck::default());
     ack.two_sync_process(
-        "one-sync is off on a multi-node bed: this node's PUTs take two-sync and its reads wait on the other nodes' \
-         windows",
+        "one-sync is off on a bed: this node's PUTs take two-sync and its reads wait on the other nodes' windows",
     );
     Some(ack)
 }
@@ -892,14 +896,15 @@ impl OneSyncFallback {
     /// The multi-node rule ([`cluster_window`]; q90 Q3): with one-sync on and more than one storage node in
     /// `source`'s `holders[]`, a start that keeps this node's NodeWindow rows (`window`: a bed's, whose exec host
     /// installs them) goes on one-sync under the cross-node barrier, and one that keeps none (a product start: the
-    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start).
+    /// window is bed-only) sends every PUT of the process to two-sync (S6.19's fallback, never a refused start). S6.23
+    /// M1: a bed keeps its window on any number of nodes ([`starts_window`]), so a bed never takes this fallback.
     pub(crate) fn of_holders(one_sync: bool, holders: usize, source: &str, window: bool) -> Self {
         let multi = cluster_window(one_sync, holders);
-        if multi && window {
+        if one_sync && window {
             tracing::info!(
                 key = crate::config::OBJECT_META_ONE_SYNC_KEY,
                 holders,
-                "one-sync on a multi-node cluster: every read waits on the other nodes' window rows"
+                "one-sync on a bed: this node keeps its window rows and every read waits on the other nodes' rows"
             );
         }
         let process = (multi && !window).then(|| {

@@ -1626,6 +1626,92 @@ fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation
     assert!(member_lease_apply(&other, before.as_deref(), acquire(A)).is_err());
 }
 
+/// S6.23 M2/M8: `cluster_membership_apply` over an in-memory record, the pure half of `bed_put_cluster_membership`
+/// (the transaction around it only reads the key, puts the bytes and commits). ALLOW: X creates the record from the
+/// seed (its own entry Joining, Y Declared-seeded); Y joins at the next revision; a node outside the seed adds itself.
+/// DENY (race): a second creator expecting no record, and a writer at a stale revision, are `MD_CONFLICT` and write
+/// nothing. DENY (security, M8): X rewriting Y's entry (state, generation, removal) is `MD_SCOPE_VIOLATION` and writes
+/// nothing. A stored record that does not decode is refused, never overwritten.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, decode_cluster_membership,
+    };
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    const Z: [u8; 16] = [0x5A; 16];
+    let joining = |n: [u8; 16], g: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let key = cluster_membership_key().unwrap();
+    let mut store: Option<Vec<u8>> = None;
+    let run = |store: &mut Option<Vec<u8>>,
+               writer: [u8; 16],
+               expected: Option<u64>,
+               new: &ClusterMembership| {
+        let r = cluster_membership_apply(&key, store.as_deref(), &writer, expected, new);
+        if let Ok((_, v)) = &r {
+            *store = Some(v.clone());
+        }
+        r.map(|(rev, _)| rev).map_err(|e| e.code())
+    };
+    let created = ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(X, 1), Member::seeded(Y)],
+    };
+    // ALLOW: X creates the record from the seed
+    assert_eq!(run(&mut store, X, None, &created), Ok(1));
+    let snapshot = store.clone();
+    // DENY (race): Y also found no record and creates it: MD_CONFLICT, nothing written; it re-reads instead
+    let y_seed = ClusterMembership {
+        members: vec![Member::seeded(X), joining(Y, 1)],
+        ..created.clone()
+    };
+    assert_eq!(run(&mut store, Y, None, &y_seed), Err(md::MD_CONFLICT));
+    assert_eq!(store, snapshot, "a losing creator wrote");
+    // ALLOW: Y joins over the record it re-read
+    let (read, rev) = decode_cluster_membership(&key, store.as_deref().unwrap()).unwrap();
+    let mut y_joined = read.clone();
+    y_joined.members[1] = joining(Y, 4);
+    assert_eq!(run(&mut store, Y, Some(rev), &y_joined), Ok(2));
+    // DENY (race): a writer at the stale revision 1
+    let mut stale = y_joined.clone();
+    stale.members[0] = joining(X, 2);
+    let snapshot = store.clone();
+    assert_eq!(run(&mut store, X, Some(1), &stale), Err(md::MD_CONFLICT));
+    assert_eq!(store, snapshot);
+    // DENY (M8): X rewrites Y's entry: its state, its generation, its removal
+    let mut y_active = y_joined.clone();
+    y_active.members[1].state = MemberState::Active as i32;
+    let mut y_gen = y_joined.clone();
+    y_gen.members[1].instance_generation = 9;
+    let mut y_gone = y_joined.clone();
+    y_gone.members.remove(1);
+    for new in [&y_active, &y_gen, &y_gone] {
+        assert_eq!(
+            run(&mut store, X, Some(2), new),
+            Err(md::MD_SCOPE_VIOLATION)
+        );
+        assert_eq!(store, snapshot, "a refused write wrote");
+    }
+    // ALLOW: X updates its own entry; Z (outside the seed) adds itself
+    assert_eq!(run(&mut store, X, Some(2), &stale), Ok(3));
+    let mut z_added = stale.clone();
+    z_added.members.push(joining(Z, 1));
+    assert_eq!(run(&mut store, Z, Some(3), &z_added), Ok(4));
+    // DENY: a stored record that does not decode is refused, never overwritten
+    assert!(
+        cluster_membership_apply(&key, Some(b"junk".as_slice()), &X, Some(4), &z_added).is_err()
+    );
+}
+
 /// S6.23 J1a, the pure half of `bed_put_node_window`'s listing check: only the buckets a write ADDS to the row are read
 /// for update (a rewrite of the same listing, or a drop, reads none), and only an `Active` bucket record admits one.
 /// DENY: absent, `Deleting`. ALLOW: `Active`. The commit-time conflict with DeleteBucket is TiKV's (Lock write on the

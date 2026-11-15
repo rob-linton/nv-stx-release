@@ -63,6 +63,11 @@
 //!     bit (its first refresh, or a listing) and takes a cache lease only from a snapshot holding that non-departed
 //!     row, so a writer that skipped the departed row was ordered before anything the new cache serves.
 //!
+//! - **Alone** (S6.23 M1, universal participation: every bed node keeps these rows, a lone one too). While a refresh
+//!   sees no other non-departed row in a namespace, this node publishes no `seen` there (it still creates its row when
+//!   the snapshot lacks it, and still leases from a snapshot holding it; a newcomer's first listing then waits at most
+//!   `LEASE + MARGIN`, 1 s, once), and a drained bucket lingers listed for [`ALONE_LINGER`] instead of being dropped.
+//!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
 //! keep waiting elsewhere); a writer that crashed, or stopped with a place pending past [`LEAVE_BOUND`], holds its
@@ -96,6 +101,13 @@ pub(crate) const POLL: Duration = Duration::from_millis(10);
 /// S6.23 planned leave: the longest a stop waits for this node's pending places to publish before it rewrites its rows
 /// (a place still pending keeps its bucket listed). Well inside systemd's default 90 s stop timeout.
 pub(crate) const LEAVE_BOUND: Duration = Duration::from_secs(10);
+/// S6.23 M1 (universal participation, design rev 2 §3 M1): while this node is alone in a namespace (its last refresh
+/// saw no other non-departed row), a drained bucket stays listed until it has been idle this long (no pending place
+/// seen at any row write), instead of being dropped at the next rewrite. No other node reads the rows then, so the
+/// linger costs nothing, and it keeps a lone node's listing writes (one TiKV round trip each) to one per bucket per busy
+/// period. A lingering bucket with no pending place adds no floor: the row's mark is its fresh `S` (H4 unchanged). Once
+/// a refresh sees another node's row, the normal drop rule applies at the next write.
+pub(crate) const ALONE_LINGER: Duration = Duration::from_secs(60);
 /// S6.23 restart replay: the floor of a held bucket ([`NodeWindows::hold_replayed`]). Its write's order is not known as
 /// a TSO here (a carrier's stamp may predate A2), so the row's mark stays at the least value the body allows.
 pub(crate) const HELD_FLOOR: u64 = 1;
@@ -197,6 +209,9 @@ struct Row {
     seen: u64,
     /// q90 Q4: listed buckets whose handshake finished while they stayed listed.
     confirmed: BTreeSet<BucketId>,
+    /// S6.23 M1: the window-clock reading at which each listed bucket was last seen holding a pending place (at a row
+    /// write), for [`ALONE_LINGER`].
+    busy_at: HashMap<BucketId, Duration>,
 }
 
 /// q90 Q4: one namespace's read cache.
@@ -215,6 +230,9 @@ struct Cache {
     /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
     /// a node rolled back to a build that cannot decode its own row).
     barrier_gap: bool,
+    /// S6.23 M1: the last refresh's snapshot held no other non-departed row (this node is alone in the namespace):
+    /// drained buckets linger ([`ALONE_LINGER`]) and the refresh publishes no `seen`.
+    alone: bool,
 }
 
 /// q79 C10: [`LEASE`] in TSO units (PD's physical milliseconds, shifted past the 18 logical bits).
@@ -761,6 +779,10 @@ impl NodeWindows {
             .flat_map(|w| w.buckets.iter())
             .filter_map(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
             .collect();
+        // S6.23 M1: no other non-departed row (a departed one lists no bucket and serves no cache read)
+        let alone = !read
+            .iter()
+            .any(|w| w.node.as_slice() != own && w.features & NODE_WINDOW_DEPARTED == 0);
         // the cache before the publish: a writer that reads `seen >= L′` finds the listing already cached here
         {
             let mut cache = self.cache();
@@ -769,6 +791,17 @@ impl NodeWindows {
             e.unpublished_peer = unpublished_peer;
             e.barrier_rows = barrier_rows;
             e.barrier_gap = barrier_gap;
+            e.alone = alone;
+        }
+        // S6.23 M1, a lone node: no `seen` is published while its own non-departed row is in the snapshot (nobody's
+        // handshake waits on it). The lease below is still taken from that snapshot: a newcomer B that lists a bucket
+        // at L′ finds this row (F2) with a `seen` below L′ until this node's next refresh sees B's row and publishes
+        // again, so B waits at most LEASE + MARGIN (1 s, once, the cost of not writing alone) and every lease this
+        // node took from a snapshot before L′ has run out by then (t0 < C < L′). The row is still created (or rewritten
+        // without the departed bit) when it is missing from the snapshot.
+        if alone && present {
+            self.lease_from(ns, t0);
+            return;
         }
         let published = {
             let mut rows = self.lock();
@@ -791,18 +824,28 @@ impl NodeWindows {
             return;
         }
         if present {
-            let until = t0.saturating_add(LEASE);
-            let mut cache = self.cache();
-            let e = cache.entry(*ns).or_default();
-            e.lease_until = Some(e.lease_until.map_or(until, |u| u.max(until)));
-            drop(cache);
-            if !self.leased.swap(true, Ordering::Relaxed) {
-                tracing::info!(
-                    "q90: the window read cache holds its first lease; reads of buckets no other node lists skip \
-                     the barrier's metadata calls"
-                );
-            }
+            self.lease_from(ns, t0);
         }
+    }
+
+    /// q90 Q4: extends `ns`'s cache lease to `t0 + LEASE` (never shortens it).
+    fn lease_from(&self, ns: &NamespaceScope, t0: Duration) {
+        let until = t0.saturating_add(LEASE);
+        let mut cache = self.cache();
+        let e = cache.entry(*ns).or_default();
+        e.lease_until = Some(e.lease_until.map_or(until, |u| u.max(until)));
+        drop(cache);
+        if !self.leased.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "q90: the window read cache holds its first lease; reads of buckets no other node lists skip the \
+                 barrier's metadata calls"
+            );
+        }
+    }
+
+    /// S6.23 M1: whether the last refresh of `ns` saw no other non-departed row.
+    fn alone(&self, ns: &NamespaceScope) -> bool {
+        self.cache().get(ns).is_some_and(|c| c.alone)
     }
 
     fn refresh_failed(&self) {
@@ -1080,24 +1123,39 @@ impl NodeWindows {
         // still holding places is written back (review HIGH-2)
         let mut asked = buckets.clone();
         asked.extend(row.owed.iter().copied());
+        // S6.23 M1: a lone node's drop keeps a drained bucket idle for less than ALONE_LINGER (never in a leave)
+        let now = self.clock.now();
+        let linger = drop && !self.leaving.load(Ordering::Acquire) && self.alone(ns);
         // q90 Q4b (`listed_fast`, pilot review HIGH): a drop reads the pending places it decides on while it holds the
         // fast set, and takes every bucket it will drop out of it before letting go. A listing check that found its
         // bucket there first had taken its place before this read, so the bucket is kept; a later one finds it gone
         // and waits for this write on the rows' mutex
-        let (busy, floor) = if drop {
+        let (busy, kept, floor) = if drop {
             let mut fast = self.listed_fast();
             let (busy, floor) = self.busy_in(ns, pending, &asked);
-            if let Some(f) = fast.get_mut(ns) {
-                f.retain(|b| busy.contains(b));
+            let mut kept = busy.clone();
+            if linger {
+                kept.extend(asked.iter().copied().filter(|b| {
+                    row.busy_at
+                        .get(b)
+                        .is_some_and(|t| now.saturating_sub(*t) < ALONE_LINGER)
+                }));
             }
-            (busy, floor)
+            if let Some(f) = fast.get_mut(ns) {
+                f.retain(|b| kept.contains(b));
+            }
+            (busy, kept, floor)
         } else {
-            self.busy_in(ns, pending, &asked)
+            let (busy, floor) = self.busy_in(ns, pending, &asked);
+            (busy.clone(), busy, floor)
         };
+        for b in &busy {
+            row.busy_at.insert(*b, now);
+        }
         let buckets = if drop {
-            busy
+            kept
         } else {
-            buckets.union(&busy).copied().collect()
+            buckets.union(&kept).copied().collect()
         };
         let window = NodeWindow {
             node: self.node.as_bytes().to_vec(),
@@ -1123,6 +1181,7 @@ impl NodeWindows {
                 if let Some(f) = self.listed_fast().get_mut(ns) {
                     f.retain(|b| buckets.contains(b));
                 }
+                row.busy_at.retain(|b, _| buckets.contains(b));
                 row.listed = buckets;
                 row.owed.clear();
                 row.written = Some(Instant::now());

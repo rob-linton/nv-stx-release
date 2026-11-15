@@ -1,0 +1,357 @@
+//! S6.23 membership slices M1 and M2 (`membership`, `writer_lease`, `node_window`) over in-memory ports: the record is
+//! created from the seed once under a race, this process's own entry is Joining before its first one-sync ack, and a
+//! ONE-holder bed node holds its lease and lists its bucket before its first ack.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nv_stx_errors::{ErrorCode, NvStxError, md};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, MemberState, check_own_change,
+};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
+
+use super::bench_ack::{BenchAck, object_meta_gate, starts_window};
+use super::membership::{Join, MEMBERSHIP_PROTOCOL, MembershipPort, join_once, joined_record};
+use super::node_window::{NodeWindows, WindowClock};
+use super::node_window_tests::MapPort;
+use super::writer_lease::{
+    DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, Renewal, WriterLease, renew_and_join,
+};
+
+const X: [u8; 16] = [0x58; 16];
+const Y: [u8; 16] = [0x59; 16];
+const Z: [u8; 16] = [0x5A; 16];
+
+fn id(n: [u8; 16]) -> NodeId {
+    NodeId::from_bytes(n).unwrap()
+}
+
+/// A clock that moves only when slept on.
+#[derive(Default)]
+struct Clock(Mutex<Duration>);
+
+impl WindowClock for Clock {
+    fn now(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+    fn sleep(&self, d: Duration) {
+        *self.0.lock().unwrap() += d;
+    }
+}
+
+/// The ClusterMembership record in memory under CP-019's rules: a revision CAS (`MD_CONFLICT`) and the own-entry rule
+/// (`MD_SCOPE_VIOLATION`), nothing written on either.
+#[derive(Default)]
+struct Record {
+    rec: Mutex<Option<(ClusterMembership, u64)>>,
+    /// The next reads answer "no record" (a read that raced another node's create).
+    stale: Mutex<usize>,
+    /// Every read and write fails with this code (the store unavailable).
+    fail: Mutex<Option<ErrorCode>>,
+    /// Committed creations (writes expecting no record).
+    creates: AtomicUsize,
+    conflicts: AtomicUsize,
+}
+
+impl Record {
+    fn get(&self) -> (ClusterMembership, u64) {
+        self.rec.lock().unwrap().clone().expect("a record")
+    }
+}
+
+impl MembershipPort for Record {
+    fn read(&self) -> Result<Option<(ClusterMembership, u64)>, NvStxError> {
+        if let Some(c) = *self.fail.lock().unwrap() {
+            return Err(NvStxError::builder(c).build());
+        }
+        let mut stale = self.stale.lock().unwrap();
+        if *stale > 0 {
+            *stale -= 1;
+            return Ok(None);
+        }
+        Ok(self.rec.lock().unwrap().clone())
+    }
+
+    fn put(
+        &self,
+        writer: NodeId,
+        expected: Option<u64>,
+        new: &ClusterMembership,
+    ) -> Result<u64, NvStxError> {
+        if let Some(c) = *self.fail.lock().unwrap() {
+            return Err(NvStxError::builder(c).build());
+        }
+        let mut rec = self.rec.lock().unwrap();
+        if rec.as_ref().map(|(_, r)| *r) != expected {
+            self.conflicts.fetch_add(1, Ordering::SeqCst);
+            return Err(NvStxError::builder(md::MD_CONFLICT).build());
+        }
+        check_own_change(rec.as_ref().map(|(r, _)| r), new, writer.as_bytes())
+            .map_err(NvStxError::from)?;
+        nv_stx_metadata::records::publication::encode_body(new).map_err(NvStxError::from)?;
+        let revision = expected.unwrap_or(0) + 1;
+        if expected.is_none() {
+            self.creates.fetch_add(1, Ordering::SeqCst);
+        }
+        *rec = Some((new.clone(), revision));
+        Ok(revision)
+    }
+}
+
+/// A metadata store that grants every write of the lease row at `generation`.
+struct Grant(u64);
+
+impl LeasePort for Grant {
+    fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation: self.0,
+            revision: 1,
+            took_over: false,
+        })
+    }
+    fn renew(
+        &self,
+        _: NodeId,
+        _: [u8; 16],
+        generation: u64,
+        _: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation,
+            revision: 2,
+            took_over: false,
+        })
+    }
+}
+
+fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
+    Join {
+        port: Arc::clone(port) as Arc<dyn MembershipPort>,
+        holders: holders.iter().copied().map(id).collect(),
+        empty,
+    }
+}
+
+/// The lease `start_lease` installs on a bed (required on any number of nodes, S6.23 M1; held for an ack only once
+/// joined, M2), on a fake clock, set on a one-sync `BenchAck`.
+fn bed_lease(node: [u8; 16], clock: &Arc<Clock>) -> (Arc<BenchAck>, Arc<WriterLease>) {
+    let lease = Arc::new(
+        WriterLease::with_clock(
+            true,
+            id(node),
+            [0xA1; 16],
+            DEFAULT_TTL_MS,
+            DEFAULT_RENEW_MS,
+            Arc::clone(clock) as Arc<dyn WindowClock>,
+        )
+        .require_join(),
+    );
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    ack.set_lease(Arc::clone(&lease));
+    (ack, lease)
+}
+
+fn bucket(n: u8) -> BucketId {
+    BucketId::from_bytes([n; 16]).unwrap()
+}
+
+fn ns() -> NamespaceScope {
+    NamespaceScope {
+        tenant: TenantId::from_bytes([0x11; 16]).unwrap(),
+        namespace: NamespaceId::from_bytes([0x22; 16]).unwrap(),
+    }
+}
+
+/// M2, the record from the seed (pure): every holder once, Declared-seeded, this node Joining at its generation and
+/// protocol; a node the seed does not name adds itself; over a stored record only this node's entry changes; nothing
+/// to write when this node is already Joining at its generation and protocol.
+#[test]
+fn s623_m2_the_joined_record_is_the_seed_with_only_this_nodes_entry_written() {
+    let created = joined_record(None, id(X), 4, &[id(Y), id(X), id(Y)], true).unwrap();
+    assert_eq!(
+        (
+            created.cluster_epoch,
+            created.protocol_floor,
+            created.created_on_empty
+        ),
+        (1, MEMBERSHIP_PROTOCOL, true)
+    );
+    assert_eq!(created.members.len(), 2, "each holder once");
+    let y = created.member(&Y).unwrap();
+    assert_eq!(
+        (y.member_state(), y.instance_generation, y.protocol),
+        (MemberState::DeclaredSeeded, 0, 0)
+    );
+    let x = created.member(&X).unwrap();
+    assert_eq!(
+        (x.member_state(), x.instance_generation, x.protocol),
+        (MemberState::Joining, 4, MEMBERSHIP_PROTOCOL)
+    );
+    assert!(check_own_change(None, &created, &X).is_ok());
+    // a node outside the seed (declared by the config it started from) adds itself
+    let z = joined_record(Some(&created), id(Z), 1, &[], false).unwrap();
+    assert_eq!(z.members.len(), 3);
+    assert_eq!(z.member(&Z).unwrap().member_state(), MemberState::Joining);
+    assert!(check_own_change(Some(&created), &z, &Z).is_ok());
+    assert!(
+        joined_record(None, id(Z), 1, &[id(X)], false)
+            .unwrap()
+            .member(&Z)
+            .is_some()
+    );
+    // already Joining at this generation and protocol: nothing to write; a restart's next generation rewrites it
+    assert!(joined_record(Some(&created), id(X), 4, &[], true).is_none());
+    let next = joined_record(Some(&created), id(X), 5, &[], true).unwrap();
+    assert_eq!(next.member(&X).unwrap().instance_generation, 5);
+    assert_eq!(next.member(&Y), created.member(&Y), "Y's entry untouched");
+}
+
+/// M2 race: Y and X both start on an empty store and both find no record. Y's creation commits; X's creation, built on
+/// its stale read, is refused `MD_CONFLICT` with nothing written, and X re-reads and joins over Y's record. ALLOW:
+/// one creation, both nodes Joining, every other field as Y created it. DENY: a second creation never commits.
+#[test]
+fn s623_m2_the_record_is_created_from_the_seed_once_under_a_race() {
+    let store = Arc::new(Record::default());
+    let clock = Clock::default();
+    let seed = [X, Y];
+    join_once(&join(&store, &seed, true), id(Y), 3, &clock).unwrap();
+    let (by_y, rev) = store.get();
+    assert_eq!(rev, 1);
+    // X's first read raced Y's create
+    *store.stale.lock().unwrap() = 1;
+    join_once(&join(&store, &seed, true), id(X), 7, &clock).unwrap();
+    assert_eq!(store.creates.load(Ordering::SeqCst), 1, "created once");
+    assert_eq!(
+        store.conflicts.load(Ordering::SeqCst),
+        1,
+        "the loser's creation was refused"
+    );
+    assert!(
+        clock.now() > Duration::ZERO,
+        "the loser backed off before it re-read"
+    );
+    let (rec, rev) = store.get();
+    assert_eq!(rev, 2);
+    assert_eq!(rec.members.len(), 2);
+    assert_eq!(rec.member(&Y), by_y.member(&Y), "Y's entry as Y wrote it");
+    let x = rec.member(&X).unwrap();
+    assert_eq!(
+        (x.member_state(), x.instance_generation),
+        (MemberState::Joining, 7)
+    );
+    assert_eq!(
+        (rec.cluster_epoch, rec.protocol_floor, rec.created_on_empty),
+        (1, MEMBERSHIP_PROTOCOL, true)
+    );
+    // a join that keeps losing gives up after its bounded attempts (MD_CONFLICT), never loops
+    *store.stale.lock().unwrap() = 100;
+    let e = join_once(&join(&store, &seed, true), id(Z), 1, &clock).unwrap_err();
+    assert_eq!(e.code(), md::MD_CONFLICT);
+}
+
+/// M2 DENY: before this process's own entry is Joining, its one-sync PUTs take no place (two-sync, counted), even with
+/// the lease row written: before any pass, and after a pass whose join failed (the store unavailable, or the own-entry
+/// rule refusing a Fenced node's rewrite). ALLOW: the next pass joins (its entry Joining at the lease generation and
+/// [`MEMBERSHIP_PROTOCOL`]) and the PUT takes its place.
+#[test]
+fn s623_m2_own_entry_is_joining_before_the_first_one_sync_ack() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let j = join(&store, &[X, Y], false);
+    let (ack, lease) = bed_lease(X, &clock);
+    assert!(ack.admit(bucket(1), b"k").is_none(), "no lease, no entry");
+    // the lease row is written but the store refuses the join
+    *store.fail.lock().unwrap() = Some(md::MD_QUORUM_UNAVAILABLE);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(!lease.joined());
+    assert!(
+        ack.admit(bucket(1), b"k").is_none(),
+        "DENY: no own Joining entry yet"
+    );
+    assert_eq!(ack.no_lease_count(), 2, "counted");
+    assert!(store.rec.lock().unwrap().is_none());
+    // ALLOW: the next pass joins; the entry carries this process's lease generation
+    *store.fail.lock().unwrap() = None;
+    assert_eq!(
+        renew_and_join(&lease, &Grant(6), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.joined());
+    let (rec, _) = store.get();
+    let x = rec.member(&X).unwrap();
+    assert_eq!(
+        (x.member_state(), x.instance_generation, x.protocol),
+        (MemberState::Joining, 6, MEMBERSHIP_PROTOCOL)
+    );
+    assert_eq!(
+        rec.member(&Y).unwrap().member_state(),
+        MemberState::DeclaredSeeded
+    );
+    assert!(
+        ack.admit(bucket(1), b"k").is_some(),
+        "ALLOW: joined and leased"
+    );
+    // DENY: a node whose own entry is Fenced never rejoins by its own write (M8), so it never acks one-sync
+    let fenced = Arc::new(Record::default());
+    let mut rec = rec.clone();
+    let y_entry = rec
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == Y)
+        .unwrap();
+    y_entry.state = MemberState::Fenced as i32;
+    *fenced.rec.lock().unwrap() = Some((rec, 9));
+    let (ack_y, lease_y) = bed_lease(Y, &clock);
+    let jy = join(&fenced, &[X, Y], false);
+    assert_eq!(
+        renew_and_join(&lease_y, &Grant(2), Some(&jy)),
+        Renewal::Renewed
+    );
+    assert!(!lease_y.joined());
+    assert!(ack_y.admit(bucket(1), b"k").is_none());
+    assert_eq!(fenced.get().1, 9, "nothing written");
+}
+
+/// M1 (universal participation), a ONE-holder bed: the node starts its window (no single-node exemption), holds its
+/// lease and joins, and its first one-sync PUT lists its bucket in a committed row before the PUT's order is read: a
+/// second node's barrier reading the same rows refuses the bucket while the PUT is pending (DENY stale), and passes once
+/// its place is released and the row rewritten (ALLOW). DENY: before the lease and the join, no place is taken.
+#[test]
+fn s623_m1_a_one_holder_node_leases_and_lists_before_its_first_ack() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    assert!(starts_window(&ack, 1), "a one-holder bed starts its window");
+    let map = Arc::new(MapPort::with(|_| {}));
+    let w = Arc::new(NodeWindows::new(id(X), Arc::clone(&map) as _));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    assert!(ack.admit(bucket(1), b"k").is_none(), "DENY: no lease yet");
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&join(&store, &[X], true))),
+        Renewal::Renewed
+    );
+    assert_eq!(store.get().0.members.len(), 1);
+    let ticket = ack
+        .admit(bucket(1), b"k")
+        .expect("leased and joined: a place");
+    assert!(w.ensure_listed(&ns(), bucket(1), &*ack));
+    let (row, _) = map.row(&ns()).expect("a committed row");
+    assert_eq!(row.buckets, vec![bucket(1).as_bytes().to_vec()]);
+    // a second node reading the same rows: the pending PUT's bucket is held there
+    let y = NodeWindows::new(id(Y), Arc::clone(&map) as _);
+    y.ready();
+    assert!(!y.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    // published and released: the next rewrite settles the row past the reader's arrival
+    ack.finish(&ticket);
+    w.tick(&*ack, std::time::Instant::now() + Duration::from_secs(3600));
+    assert!(y.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+}

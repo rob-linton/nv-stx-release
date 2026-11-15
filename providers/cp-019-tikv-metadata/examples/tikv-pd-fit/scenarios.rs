@@ -3243,6 +3243,12 @@ pub(crate) async fn run(
         "s42_listing_vs_delete_bucket",
         Box::pin(s42_listing_vs_delete_bucket(auth, raw)).await,
     ));
+    // S43 (S6.23 J1a, #2522 review M1): a listing started after DeleteBucket's bucket lock and window scan never commits
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s43_listing_after_delete_bucket_lock",
+        Box::pin(s43_listing_after_delete_bucket_lock(auth, raw)).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
@@ -4166,6 +4172,136 @@ async fn s42_listing_vs_delete_bucket(
     result
 }
 
+/// How long S43's hook holds DeleteBucket's commit back while the racing listing runs (well under a lock TTL, so no
+/// reader resolves the DeleteBucket's pessimistic lock as dead).
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+const S43_HOLD: Duration = Duration::from_millis(300);
+
+/// S43 (S6.23 J1a on real TiKV; XO order closing #2522 review M1): a listing that starts AFTER DeleteBucket locked the
+/// bucket record and its fresh window scan found no listing. In the hook after the scan, a listing of the bucket by
+/// node J (`bed_put_node_window` adding it) is started concurrently (`tokio::join!` on this task) and given
+/// [`S43_HOLD`] to read the bucket `Active` and try to commit; then DeleteBucket commits. DeleteBucket must commit
+/// `Deleting`, and the listing must answer an error and write no row (J's row re-read: the bucket not listed). Red if
+/// J1a's locking read of the bucket record (`authority.rs` `get_for_update`) were a plain get: the listing would read
+/// `Active` and commit a row listing a bucket DeleteBucket deletes.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s43_listing_after_delete_bucket_lock(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+        CreateBucketRequest, DeleteBucketRequest, create_bucket,
+        delete_bucket_fenced_racing_after_scan,
+    };
+    use nv_stx_metadata::authority::{
+        NamespaceKey, NodeWindowKey, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
+    };
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::{BucketEncryptionProfileId, NodeId, SecurityDomainId};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let c = scope_for(1, 0x43, Some(OP_CREATE_BUCKET))?;
+    let d = scope_for(1, 0x43, Some(OP_DELETE_BUCKET))?;
+    let ns = nv_stx_types::NamespaceScope {
+        tenant: d.tenant_id().ok_or("tenant")?,
+        namespace: d.namespace_id().ok_or("namespace")?,
+    };
+    let me = ids(NodeId::from_bytes(run_bytes(0x4D)?), "node M")?;
+    let j = ids(NodeId::from_bytes(run_bytes(0x4A)?), "node J")?;
+    let b = ids(BucketId::from_bytes(run_bytes(0x43)?), "bucket")?;
+    let name: String = b
+        .as_bytes()
+        .iter()
+        .skip(2)
+        .take(6)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let name = format!("s43-{name}");
+    step_ok(
+        Box::pin(create_bucket(
+            auth,
+            &CreateBucketRequest {
+                scope: &c,
+                bucket: b,
+                name: name.as_bytes(),
+                encryption_profile: ids(
+                    BucketEncryptionProfileId::from_bytes([0x40; 16]),
+                    "profile",
+                )?,
+                security_domain: ids(SecurityDomainId::from_bytes([0x41; 16]), "domain")?,
+                created_at_ns: 1_700_000_000_000_000_000,
+                commit_id: ids(CommitId::from_bytes(run_bytes(0xC3)?), "commit")?,
+                object_lock: None,
+            },
+        ))
+        .await,
+        "create",
+    )?;
+    let jkey = NodeWindowKey { node: j }
+        .encode_in(&ns)
+        .map_err(|e| format!("key: {}", code(&e)))?;
+    let result: Result<(), String> = async {
+        let listing = NodeWindow {
+            node: j.as_bytes().to_vec(),
+            s: 10,
+            mark: 1,
+            buckets: vec![b.as_bytes().to_vec()],
+            epoch: 1,
+            seen: 0,
+            features: 0,
+        };
+        let req = DeleteBucketRequest {
+            scope: &d,
+            bucket: b,
+            commit_id: ids(CommitId::from_bytes(run_bytes(0xD3)?), "commit")?,
+        };
+        let scanned = AtomicBool::new(false);
+        // the hook: DeleteBucket holds its bucket lock and has scanned; the listing runs, then DeleteBucket commits
+        let hook = async {
+            scanned.store(true, Ordering::SeqCst);
+            tokio::time::sleep(S43_HOLD).await;
+        };
+        let racer = async {
+            while !scanned.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            auth.bed_put_node_window(&ns, &listing, None).await
+        };
+        let (deleted, listed) = tokio::join!(
+            Box::pin(delete_bucket_fenced_racing_after_scan(
+                auth,
+                &req,
+                &[],
+                Some(me),
+                hook,
+            )),
+            racer
+        );
+        if !scanned.load(Ordering::SeqCst) {
+            return Err("harness: DeleteBucket never reached its scan hook".into());
+        }
+        deleted.map_err(|e| format!("DeleteBucket did not commit Deleting: {}", code(&e)))?;
+        if let Ok(rev) = listed {
+            return Err(format!(
+                "a listing that read the bucket after DeleteBucket's lock committed (revision {rev})"
+            ));
+        }
+        let after = auth
+            .bed_node_window(&ns, j)
+            .await
+            .map_err(|e| format!("read J: {}", code(&e)))?;
+        match after {
+            Some((w, _)) if w.lists(b.as_bytes()) => {
+                Err("the refused listing's row lists the deleted bucket".into())
+            }
+            _ => Ok(()),
+        }
+    }
+    .await;
+    raw_write(raw, jkey, None).await?;
+    result
+}
+
 /// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
 /// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
@@ -4758,6 +4894,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s27_async_commit",
             "s24_mvcc_safe_point",
             "s42_listing_vs_delete_bucket",
+            "s43_listing_after_delete_bucket_lock",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]

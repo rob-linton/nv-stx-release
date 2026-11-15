@@ -1,5 +1,5 @@
 //! S6.23 slice C1, the writer lease (S6.22 design v5 §5.5; lane nv-stx3's SEAM-11 conditions of 15 November 2026). On
-//! a cluster (a bed naming more than one storage node) this node acks a one-sync write only while it holds its
+//! a bed (S6.23 M1: any number of storage nodes, below) this node acks a one-sync write only while it holds its
 //! MemberLease `0x21` row (`nv_stx_metadata::records::member_lease`):
 //! - **Renewal.** The `writer-lease` thread ([`spawn_renewals`]) acquires the row once (generation = stored + 1,
 //!   [`LeasePort::acquire`]), then renews it every `renew` (default [`DEFAULT_RENEW_MS`]) through CP-019's bed-only
@@ -22,7 +22,14 @@
 //!   it restarts.
 //! - **Not a failure declaration** (condition 3). A lapse only stops this node's one-sync acks. Nothing here writes
 //!   membership, health, fencing or replicas; the port has two verbs, acquire and renew of the node's own row.
-//! - **One node is exempt** (§5.4 "One node": no one can fence it): no lease is installed and every check passes.
+//! - **No node is exempt** (S6.23 M1, universal participation, design rev 2 §3 M1): a bed node holds its lease on any
+//!   number of nodes, a lone one too, since another node may join at any time. `required` false (every check passes)
+//!   is left only for tests of the bench path alone.
+//! - **Own membership entry first** (S6.23 M2, design §3 M4 step 2): with a membership join set
+//!   ([`WriterLease::require_join`]), the lease is not held for an ack until this process has CASed its own
+//!   ClusterMembership entry to Joining with its lease generation (`super::membership`), which the `writer-lease`
+//!   thread does right after its acquire, retried at each renewal until it commits (two-sync meanwhile, counted with
+//!   the admissions that found no lease).
 //!
 //! Slices C2 (holders publish after the bound or at a fence, needs slice B) and C3 (quarantine of a returning fenced
 //! node) build on this row.
@@ -120,7 +127,7 @@ struct Holder {
 
 /// This process's writer lease (module doc).
 pub(crate) struct WriterLease {
-    /// `false` on one storage node: every check passes (§5.4 "One node").
+    /// `false`: every check passes (tests of the bench path alone; S6.23 M1: every bed start requires its lease).
     required: bool,
     node: NodeId,
     instance: [u8; 16],
@@ -141,6 +148,9 @@ pub(crate) struct WriterLease {
     /// Lapses seen by the renewing thread (and the answers that found one, `note_ack_lapse`).
     lapses: AtomicU64,
     holder: Mutex<Holder>,
+    /// S6.23 M2: this process's own ClusterMembership entry is Joining at its lease generation (always `true` when no
+    /// join is required, [`Self::require_join`]).
+    joined: AtomicBool,
 }
 
 impl core::fmt::Debug for WriterLease {
@@ -200,18 +210,51 @@ impl WriterLease {
             was_held: AtomicBool::new(false),
             lapses: AtomicU64::new(0),
             holder: Mutex::new(Holder::default()),
+            joined: AtomicBool::new(true),
         }
     }
 
-    /// Whether this process may ack a one-sync write now: one storage node always; on a cluster only while its own
+    /// S6.23 M2: the lease is held for an ack only once this process's own membership entry is Joining
+    /// ([`Self::note_joined`], by the `writer-lease` thread's join after its acquire). Set before the lease is shared.
+    #[must_use]
+    pub(crate) fn require_join(self) -> Self {
+        self.joined.store(false, Ordering::Release);
+        self
+    }
+
+    /// S6.23 M2: this process's own membership entry committed Joining at its lease generation.
+    pub(crate) fn note_joined(&self) {
+        self.joined.store(true, Ordering::Release);
+    }
+
+    /// S6.23 M2: whether this process's own membership entry is Joining (or no join is required).
+    pub(crate) fn joined(&self) -> bool {
+        self.joined.load(Ordering::Acquire)
+    }
+
+    /// The lease generation this process holds (0 until its acquire commits): its membership instance generation.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// The node this lease is held for.
+    pub(crate) fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// Whether this process may ack a one-sync write now: always when not `required`; otherwise only while its own
     /// generation's lease runs at least [`ACK_MARGIN`] past now, on this node's clock, and never once lost. One clock
     /// read and atomic loads: no lock, no I/O.
     pub(crate) fn held_for_ack(&self) -> bool {
         if !self.required {
             return true;
         }
-        // SEAM-11 INV-TOP-15: lost or fenced never acks again, whatever `until` says
-        if self.lost.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) == 0 {
+        // SEAM-11 INV-TOP-15: lost or fenced never acks again, whatever `until` says; S6.23 M2: nor before this
+        // process's own membership entry is Joining
+        if self.lost.load(Ordering::Acquire)
+            || self.generation.load(Ordering::Acquire) == 0
+            || !self.joined.load(Ordering::Acquire)
+        {
             return false;
         }
         let now = ns(self.clock.now());
@@ -342,17 +385,21 @@ impl WriterLease {
 /// Starts the `writer-lease` thread: [`WriterLease::renew_once`] then the lapse check, every renewal interval, until
 /// the lease is lost or fenced (then the thread ends and this process takes two-sync until it restarts).
 ///
+/// S6.23 M2: with `join`, each pass until the join committed also CASes this process's own ClusterMembership entry to
+/// Joining at its lease generation ([`renew_and_join`]).
+///
 /// # Errors
 /// The thread could not be spawned (the lease is then never held: every one-sync PUT of a cluster takes two-sync).
 pub(crate) fn spawn_renewals(
     lease: Arc<WriterLease>,
     port: Arc<dyn LeasePort>,
+    join: Option<super::membership::Join>,
 ) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("writer-lease".into())
         .spawn(move || {
             loop {
-                let r = lease.renew_once(&*port);
+                let r = renew_and_join(&lease, &*port, join.as_ref());
                 lease.note_lapse();
                 if matches!(r, Renewal::Lost | Renewal::Fenced) {
                     return;
@@ -361,6 +408,37 @@ pub(crate) fn spawn_renewals(
             }
         })
         .map(|_| ())
+}
+
+/// One pass of the `writer-lease` thread: [`WriterLease::renew_once`], then, once this process holds a generation and
+/// until it committed, its own membership entry's join (`super::membership::join_once`, bounded retries on a
+/// conflict). A failed join leaves the lease not held for an ack (two-sync) and is retried at the next pass.
+pub(crate) fn renew_and_join(
+    lease: &WriterLease,
+    port: &dyn LeasePort,
+    join: Option<&super::membership::Join>,
+) -> Renewal {
+    let r = lease.renew_once(port);
+    if r == Renewal::Renewed
+        && !lease.joined()
+        && let Some(j) = join
+    {
+        match super::membership::join_once(j, lease.node(), lease.generation(), &*lease.clock) {
+            Ok(()) => {
+                lease.note_joined();
+                tracing::info!(
+                    generation = lease.generation(),
+                    "S6.23 M2: this node's own cluster membership entry is Joining; its one-sync acks may start"
+                );
+            }
+            Err(e) => tracing::warn!(
+                code = %e.code(),
+                "S6.23 M2: this node's own cluster membership entry could not be written; its one-sync PUTs take \
+                 two-sync until it is"
+            ),
+        }
+    }
+    r
 }
 
 /// The bed's [`LeasePort`]: CP-019's bed-only MemberLease calls on the bed metadata.
