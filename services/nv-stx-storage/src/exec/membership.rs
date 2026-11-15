@@ -753,7 +753,7 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
                 audit_seq,
             });
         }
-        // SEAM-18 INV-TEL-02 (nv-stx3's condition): the infrastructure stream is at its mutation-floor (no sealer yet,
+        // SEAM-18 INV-TEL-02: (nv-stx3's condition) the infrastructure stream is at its mutation-floor (no sealer yet,
         // OD-TEL-24), so the release and its record were refused together: surfaced with its code, never silent
         Err(e) if e.code() == tel::TEL_AUDIT_RESERVE_FULL => tracing::warn!(
             code = %e.code(),

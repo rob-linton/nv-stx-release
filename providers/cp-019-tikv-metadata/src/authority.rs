@@ -1972,7 +1972,7 @@ pub(crate) fn release_apply(
             ));
         }
     }
-    // SEAM-18 INV-TEL-02 (S6.23 M6b-1): the release's record in the same writes, or no release at all
+    // SEAM-18 INV-TEL-02: the release's record in the same writes, or no release at all (S6.23 M6b-1)
     let event = crate::membership_audit::release_event(
         &crate::membership_audit::ReleaseFacts {
             writer,
