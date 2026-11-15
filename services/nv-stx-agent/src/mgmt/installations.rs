@@ -57,8 +57,10 @@
 //!   `desired_state` keep the record's truth, and two derived fields say whether the run set selects it: `current`
 //!   (the installation [`current_installation`] names for its instance, through
 //!   `nv_stx_config::provider_run::selection`) and `superseded_by` (the current installation, only when this one is not
-//!   current and the current one is `active`). An `active` installation with no active successor reads
-//!   `current: false` with no `superseded_by` and is logged at `warn`, never refused.
+//!   current and the current one is `active`; for a console delegate, only when its own binding created the current
+//!   one, by [`created_by`], else omitted: never an ID the delegate's own GET would conceal, SEAM-17 INV-MGT-09). An
+//!   `active` installation with no active successor reads `current: false` with no `superseded_by` and is logged at
+//!   `warn`, never refused.
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -1272,7 +1274,11 @@ pub(crate) fn view(
         );
         let (current, superseded_by) = match selection {
             provider_run::Selection::Current => (true, None),
-            provider_run::Selection::SupersededBy(by) => (false, Some(by)),
+            // SEAM-17 INV-MGT-09: a delegate is named only a successor its own binding created (the routes' check),
+            // never an ID its own GET would conceal; omitted otherwise, `current` unchanged
+            provider_run::Selection::SupersededBy(by) => {
+                (false, (admin || created_by(frames, principal, &by)).then_some(by))
+            }
             provider_run::Selection::Unselected(selected) => {
                 // an active installation no active one supersedes: told, never an error
                 if latest.state == InstallationState::Active {
