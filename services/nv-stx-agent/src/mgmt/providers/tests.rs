@@ -2411,6 +2411,7 @@ fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
         status: status.clone(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (s06, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006).with_export(Some(ctx)));
     assert!(wait_for(
@@ -2762,6 +2763,7 @@ fn cp006_exporting_from_seq_4(
         status: ExportStatus::default(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (dir, uid) = (b.0.clone(), own_uid(b));
     let set = ProviderSet::new(

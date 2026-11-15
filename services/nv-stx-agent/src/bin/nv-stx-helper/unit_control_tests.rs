@@ -724,6 +724,76 @@ fn ct_dep_40_journal_epoch_reads_the_last_0x8050_record_and_a_start_passes() {
     assert_eq!(read_journal_epoch(&b.host), Ok(DevelopmentEpoch::FIRST));
 }
 
+/// S2.3 (the core updater's authority): the `0x8041` record a request's `journal_seq` names is read from the frame at
+/// that seq; a seq holding another record type or no frame is `None`; a damaged `0x8041` payload is refused.
+#[test]
+fn the_core_upgrade_record_at_a_journal_seq_is_read_whole() {
+    use nv_stx_config::upgrade_record::{
+        self as urec, CheckResult, Drain, PlanCheckRecord, StateCode,
+    };
+    let r = CoreUpgradeRecord {
+        upgrade_id: "op_01h00000000000000000000002".parse().unwrap(),
+        to_digest: [9; 32],
+        from_digest: [0; 32],
+        expected_core_generation: 0,
+        expected_config_generation: 0,
+        expected_development_epoch: std::num::NonZeroU64::new(5).unwrap(),
+        state: StateCode::Started,
+        dep_code: None,
+        drain: Drain::NotRequired,
+        checks: std::array::from_fn(|_| PlanCheckRecord {
+            result: CheckResult::Pass,
+            detail: None,
+        }),
+        loaded_digest_after_restart: None,
+    };
+    let frame = |seq: u64, payload: Vec<u8>| {
+        encode(
+            seq,
+            FLAG_BATCH_START | FLAG_BATCH_END,
+            urec::RECORD_TYPE,
+            urec::PAYLOAD_VERSION,
+            payload,
+        )
+    };
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                mode_record(2, 5, 1),
+                frame(3, urec::encode(&r).unwrap()),
+            ]
+            .concat(),
+        )],
+    );
+    let j = read_host_journal(&b.host).unwrap();
+    assert_eq!(j.epoch().unwrap().get(), 5);
+    assert_eq!(j.core_upgrade_at(3), Ok(Some(r)));
+    assert_eq!(j.core_upgrade_at(2), Ok(None), "seq 2 is the 0x8050 record");
+    assert_eq!(j.core_upgrade_at(9), Ok(None), "no frame at seq 9");
+
+    let b = bed();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [header(1), mode_record(2, 5, 1), frame(3, vec![0xa1, 0x63])].concat(),
+        )],
+    );
+    let e = read_host_journal(&b.host)
+        .unwrap()
+        .core_upgrade_at(3)
+        .unwrap_err();
+    assert!(
+        !e.transient && e.detail.contains("0x8041 record at seq 3"),
+        "{}",
+        e.detail
+    );
+}
+
 // DENY: the unit and the record
 
 /// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
