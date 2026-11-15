@@ -2389,6 +2389,15 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
         "every data record is sealed"
     );
     let md = publish_ready(&enc, &req, &ready).await;
+    // the SEAM-04 owner's ruling on #2514: the one sealed stripe's group is its stored ciphertext's digest (CP-014's own
+    // reads), never the body's plaintext digest
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), 1);
+    let group = decode_stripe_descriptor(descriptors[0].as_bytes())
+        .unwrap()
+        .group_sha256;
+    assert_eq!(group, ciphertext_groups(&bed, &ready, 1).await[0]);
+    assert_ne!(group, sha256_of(&body), "never the plaintext digest");
     // the directory: 4 sealed data entries and 2 raw parity entries, all naming the stripe
     let entries = md.rows_of::<RecordDirectoryEntry>();
     let enc_of = |e: &RecordDirectoryEntry| {
@@ -2473,7 +2482,15 @@ async fn s412b_c1_a_sealed_two_stripe_put_reads_with_every_pair_of_pools_lost() 
         "every data record is sealed"
     );
     let md = publish_ready(&enc, &req, &ready).await;
-    assert_striped(&bed, &md, &ready, &body, 2).await;
+    assert_striped(
+        &bed,
+        &md,
+        &ready,
+        &body,
+        2,
+        Some(&ciphertext_groups(&bed, &ready, 2).await),
+    )
+    .await;
     let rs = body.len().div_ceil(8);
     let engine = engine(&bed, md);
     assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
@@ -2751,6 +2768,45 @@ fn sha256_of(b: &[u8]) -> [u8; 32] {
     out
 }
 
+/// S4.12b C1's oracle for a sealed body's group digests: per stripe, the SHA-256 of its 4 data records' bytes as
+/// CP-014 stored them (read back through the drive set under a READ scope, so the ciphertext, unpadded), in member order.
+async fn ciphertext_groups(
+    bed: &Bed,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    stripes: usize,
+) -> Vec<[u8; 32]> {
+    let ctx = ctx();
+    let mut out = Vec::with_capacity(stripes);
+    for j in 0..stripes {
+        let mut group = Vec::new();
+        for r in &ready.receipts()[j * 4..j * 4 + 4] {
+            let pool = bed
+                .pools
+                .iter()
+                .find(|p| p.id.as_slice() == r.locator.pool_id.as_slice())
+                .expect("a receipt names one of the bed's pools");
+            let mut buf = vec![0u8; usize::try_from(r.stored_length).unwrap()];
+            let rec = nv_stx_encoded_store::store::EncodedStore::read_record(
+                &*bed.set,
+                &store_scope_only(pool, &ctx),
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .await
+            .unwrap();
+            assert_ne!(rec.header.encryption_code, 0x0201, "a sealed member");
+            group.extend_from_slice(rec.payload);
+        }
+        out.push(sha256_of(&group));
+    }
+    out
+}
+
 /// A1's oracle for a body of `stripes` 4+2 stripes, each from its own source: the even cut's record size; the
 /// receipts (data record `i` on pool `i mod 4`) and each stripe's rows (parity on pools 4 and 5; a descriptor of k 4,
 /// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` the SHA-256 of exactly its
@@ -2764,6 +2820,7 @@ async fn assert_striped(
     ready: &nv_stx_object_io::pipeline::put::PutReady,
     body: &[u8],
     stripes: usize,
+    sealed_groups: Option<&[[u8; 32]]>,
 ) {
     let len = body.len();
     let rs = usize::try_from(
@@ -2803,12 +2860,23 @@ async fn assert_striped(
         assert_eq!(d.fragment_length, rs as u64, "stripe {j}");
         let (a, b) = (j * 4 * rs, ((j + 1) * 4 * rs).min(len));
         assert_eq!(d.stripe_data_length, (b - a) as u64, "stripe {j}");
-        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice
-        assert_eq!(
-            d.group_sha256,
-            sha256_of(&body[a..b]),
-            "stripe {j}'s group digest"
-        );
+        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice; S4.12b C1: a sealed
+        // stripe's is of its stored ciphertext (the caller's, from CP-014's own reads), never the plaintext slice's
+        match sealed_groups {
+            None => assert_eq!(
+                d.group_sha256,
+                sha256_of(&body[a..b]),
+                "stripe {j}'s group digest"
+            ),
+            Some(g) => {
+                assert_eq!(d.group_sha256, g[j], "stripe {j}'s ciphertext group digest");
+                assert_ne!(
+                    d.group_sha256,
+                    sha256_of(&body[a..b]),
+                    "stripe {j}: never the plaintext digest"
+                );
+            }
+        }
         if stripes > 1 {
             assert_ne!(
                 d.group_sha256, whole,
@@ -2938,7 +3006,7 @@ async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_
     let bed = bed("s412b-a1-16m1");
     let body = body_of((16 << 20) + 1);
     let (md, req, ready) = put_striped(&bed, b"s412b-a1-16m1", &body, 0xB1).await;
-    assert_striped(&bed, &md, &ready, &body, 2).await;
+    assert_striped(&bed, &md, &ready, &body, 2, None).await;
     reads_striped(&bed, md, &req, &body, 2).await;
 }
 
@@ -2964,7 +3032,7 @@ async fn s412b_a1_64_mib_is_four_4_2_stripes_and_reads_with_every_pair_of_pools_
         (16, 8),
         "16 data and 8 parity records"
     );
-    assert_striped(&bed, &md, &ready, &body, 4).await;
+    assert_striped(&bed, &md, &ready, &body, 4, None).await;
     reads_striped(&bed, md, &req, &body, 4).await;
 }
 
@@ -3157,7 +3225,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
     let bed = bed("s412b-a3");
     let body = body_of(33 << 20);
     let (md, req, ready) = put_striped(&bed, b"s412b-a3", &body, 0xB5).await;
-    assert_striped(&bed, &md, &ready, &body, 3).await;
+    assert_striped(&bed, &md, &ready, &body, 3, None).await;
     let rs = (33usize << 20).div_ceil(12);
     let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
     let rows = ready.ec().unwrap();

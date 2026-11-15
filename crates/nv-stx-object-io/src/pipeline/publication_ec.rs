@@ -57,7 +57,12 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         {
             return Err(bad());
         }
-        let group_ok = if n == 1 {
+        // S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe, known from its own data members, has the digest
+        // of its stored ciphertext at any N, so the N > 1 rule; the plaintext equality holds for a raw one-stripe body
+        let sealed = data
+            .iter()
+            .any(|r| r.representation.encryption != RAW.encryption);
+        let group_ok = if n == 1 && !sealed {
             d.group_sha256 == *req.verdict.digest()
         } else {
             // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused

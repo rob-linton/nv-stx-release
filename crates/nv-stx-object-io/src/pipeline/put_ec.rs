@@ -246,26 +246,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        // S4.12b A1 (SEAM-04 owner ruling 1(c)): a stripe of a body of several stripes takes the SHA-256 of its own data
-        // bytes as its group digest, never the whole object's; a one-stripe body's group is the body, whose digest the
-        // engine already takes
-        let group_sha256 = (s.stripes > 1).then(|| {
-            let mut c = Context::new(&SHA256);
-            for p in &payloads {
-                c.update(p);
-            }
-            let mut d = [0u8; 32];
-            d.copy_from_slice(c.finish().as_ref());
-            d
-        });
-        let data_length = payloads
-            .iter()
-            .try_fold(0u64, |a, p| a.checked_add(u64::try_from(p.len()).ok()?))
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record (after
-        // the group digest, which is of the plaintext as for a raw stripe) under its own record ID, in its AAD; the
-        // parity is computed over the ciphertext, so a member rebuilt from the stripe is exactly the ciphertext its tag
-        // covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
+        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record under
+        // its own record ID, in its AAD; the parity is computed over the ciphertext, so a member rebuilt from the stripe
+        // is exactly the ciphertext its tag covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
         let mut sealed: Vec<SealedMember> = Vec::new();
         let payloads = match sealer.as_mut() {
             Some(sealer) => {
@@ -291,6 +274,24 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             }
             None => payloads,
         };
+        // S4.12b A1 (SEAM-04 owner ruling 1(c)): a stripe of a body of several stripes takes the SHA-256 of its own data
+        // bytes as its group digest, never the whole object's; a one-stripe body's group is the body, whose digest the
+        // engine already takes. S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe's group, at any N, is its k
+        // data members' stored ciphertext in member order, unpadded (the bytes parity covers), so key-less repair can
+        // check it and no plaintext digest reaches the descriptor row (§3.12)
+        let group_sha256 = (s.stripes > 1 || !sealed.is_empty()).then(|| {
+            let mut c = Context::new(&SHA256);
+            for p in &payloads {
+                c.update(p);
+            }
+            let mut d = [0u8; 32];
+            d.copy_from_slice(c.finish().as_ref());
+            d
+        });
+        let data_length = payloads
+            .iter()
+            .try_fold(0u64, |a, p| a.checked_add(u64::try_from(p.len()).ok()?))
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         // the data records are lent to the coder and come back (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4); the
         // last data fragment is zero-padded to rs for the computation only (a copy of that one record when it is
         // short), and is written unpadded
