@@ -121,7 +121,7 @@ pub fn assemble(
         "target": target,
         "abi": {},
         "entrypoints": [{"name": bin, "path": entry_path, "kind": "service"}],
-        // SEAM-19 §3.14 `units`: the role unit, bound by digest; the helper activates only a release listing it
+        // the role unit (SEAM-19 §3.14 `units`), bound by digest; the helper activates only a release listing it
         "units": [{"unit": role.unit, "path": unit_path, "sha256": sha256_hex(role.unit_text)}],
         "files": [],
         "dependencies": [],
