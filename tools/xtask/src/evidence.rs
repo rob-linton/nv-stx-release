@@ -1220,7 +1220,171 @@ pub fn run_matrix(root: &Path, args: &[String]) -> Result<bool> {
             unparsed.len()
         );
     }
-    Ok(unparsed.is_empty())
+    let (links, broken) = platform_links(root)?;
+    #[allow(clippy::print_stdout)]
+    {
+        println!("== platform matrix rows ({PLATFORM_ROWS}; SEAM-26 INV-NVP-10)");
+        println!("row\tclaim\tverdict\trun");
+        for l in &links {
+            println!("{}\t{}\t{}\t{}", l.row, l.claim, l.verdict, l.run);
+        }
+        println!(
+            "evidence matrix: {} platform claim link(s); {broken} broken",
+            links.len()
+        );
+    }
+    Ok(unparsed.is_empty() && broken == 0)
+}
+
+/// Where the platform matrix row instances live (SEAM-26 §3.13; `.json.raw`, read here as rows, never as run records).
+pub const PLATFORM_ROWS: &str = "evidence/bom/matrix";
+
+/// WP-D4-02 task 5, the PlatformMatrixRow half: one evidence link of a row's claim, or a claim with none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformLink {
+    /// The row's slug (or its file name when the row does not parse).
+    pub row: String,
+    /// The claim.
+    pub claim: String,
+    /// `linked <outcome> <level>`, `unlinked`, or `broken: <why>`.
+    pub verdict: String,
+    /// The linked record's path, or `-`.
+    pub run: String,
+}
+
+/// WP-D4-02 task 5 (§9.8.10: the matrix "links physical evidence to each PlatformMatrixRow claim", SEAM-26 INV-NVP-10):
+/// every evidence link of every row under [`PLATFORM_ROWS`] resolved against the run record it names. A link is
+/// `broken` when it has no path, the file is missing or outside the tree, its sha256 is not the link's `run_record`, it
+/// is not a parsable run record, it claims `physical` for a record below card level, it backs a production row with a
+/// record not recorded in production mode, or its claim is not on the row. A claim with no link is `unlinked`, and
+/// broken on a `qualified` row. Returns the links (sorted) and the broken count.
+pub fn platform_links(root: &Path) -> Result<(Vec<PlatformLink>, usize)> {
+    let dir = root.join(PLATFORM_ROWS);
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().ends_with(".json.raw"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    files.sort();
+    let mut out = Vec::new();
+    for f in &files {
+        let name = f
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_owned();
+        let row: Option<serde_json::Value> = std::fs::read(f)
+            .ok()
+            .and_then(|d| serde_json::from_slice(&d).ok())
+            .filter(|v: &serde_json::Value| {
+                v["schema"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("nv-stx.platform.matrix-row/"))
+            });
+        let Some(row) = row else {
+            out.push(PlatformLink {
+                row: name,
+                claim: "-".into(),
+                verdict: "broken: not a platform matrix row".into(),
+                run: "-".into(),
+            });
+            continue;
+        };
+        let slug = row["slug"].as_str().unwrap_or(&name).to_owned();
+        let production = row["class"].as_str() == Some("production");
+        let qualified = row["status"]["state"].as_str() == Some("qualified");
+        let claims: Vec<String> = row["claims"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let links = row["evidence"].as_array().cloned().unwrap_or_default();
+        for l in &links {
+            let claim = l["claim"].as_str().unwrap_or("?").to_owned();
+            let uri = l["uri"].as_str();
+            let verdict = link_verdict(root, l, &claims, production);
+            out.push(PlatformLink {
+                row: slug.clone(),
+                claim,
+                verdict,
+                run: uri.unwrap_or("-").to_owned(),
+            });
+        }
+        for c in &claims {
+            if !links
+                .iter()
+                .any(|l| l["claim"].as_str() == Some(c.as_str()))
+            {
+                out.push(PlatformLink {
+                    row: slug.clone(),
+                    claim: c.clone(),
+                    verdict: if qualified {
+                        "broken: a qualified row's claim has no evidence (INV-NVP-10)".into()
+                    } else {
+                        "unlinked".into()
+                    },
+                    run: "-".into(),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (&a.row, &a.claim, &a.run).cmp(&(&b.row, &b.claim, &b.run)));
+    let broken = out
+        .iter()
+        .filter(|l| l.verdict.starts_with("broken"))
+        .count();
+    Ok((out, broken))
+}
+
+/// The verdict of one evidence link (see [`platform_links`]).
+fn link_verdict(root: &Path, l: &serde_json::Value, claims: &[String], production: bool) -> String {
+    let claim = l["claim"].as_str().unwrap_or("");
+    if !claims.iter().any(|c| c == claim) {
+        return "broken: the claim is not on the row".into();
+    }
+    let Some(uri) = l["uri"].as_str() else {
+        return "broken: no uri".into();
+    };
+    if let Some(why) = path_refusal(root, uri) {
+        return format!("broken: {why}");
+    }
+    let Ok(data) = std::fs::read(root.join(uri)) else {
+        return "broken: the record is missing".into();
+    };
+    if Some(crate::util::sha256_hex(&data).as_str()) != l["run_record"].as_str() {
+        return "broken: sha256 is not the link's run_record".into();
+    }
+    let rec = serde_json::from_slice::<serde_json::Value>(&data)
+        .ok()
+        .filter(|v| v["schema"].as_str() == Some(RUN_RECORD))
+        .and_then(|v| nv_stx_testkit::evidence::parse(&v).ok());
+    let Some(r) = rec else {
+        return "broken: not a parsable run record".into();
+    };
+    use nv_stx_testkit::evidence::Level;
+    let card = matches!(r.level, Level::RealCard | Level::MultiCard);
+    let level = serde_json::to_value(r.level)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".into());
+    if l["physical"].as_bool() == Some(true) && !card {
+        return format!("broken: a physical link to a {level} record");
+    }
+    let mode = r.target.as_ref().and_then(|t| t.mode.as_deref());
+    if production && mode != Some("production") {
+        return "broken: a production row backed by a record not in production mode (INV-NVP-10)"
+            .into();
+    }
+    let outcome = serde_json::to_value(r.outcome)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "?".into());
+    format!("linked {outcome} {level}")
 }
 
 /// WP-D4-02 task 6 (§9.8.10: "publish NO DATA and harness-failure runs as their own list per gate"): every published
@@ -2937,6 +3101,137 @@ sha256 = "{pin}"
         ] {
             assert_eq!(gate_of(not), None, "{not}");
         }
+    }
+
+    /// WP-D4-02 task 5, the PlatformMatrixRow half (SEAM-26 INV-NVP-10): each row's evidence link is resolved against
+    /// the run record it names. ALLOW: a physical link whose sha256 matches a card record. DENY: a sha256 mismatch, a
+    /// physical link to a generic-host record, a production row backed by a development record, a claim not on the
+    /// row, a missing record, and an unlinked claim on a qualified row are broken and fail the matrix; an unlinked
+    /// claim on a measured row is listed only.
+    #[test]
+    fn wp_d4_02_task_5_platform_rows_link_each_claim_to_the_run_record_it_names() {
+        let root = std::env::temp_dir().join(format!("nvstx-plat-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("evidence/runs/x");
+        let rows = root.join(PLATFORM_ROWS);
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::create_dir_all(&rows).unwrap();
+        let card = serde_json::to_vec(&fixture("run-record.valid.json")).unwrap(); // real-card, development
+        let mut g = fixture("run-record.valid.json");
+        g["run_id"] = serde_json::json!("generic");
+        g["level"] = serde_json::json!("generic-host");
+        let generic = serde_json::to_vec(&g).unwrap();
+        std::fs::write(runs.join("card.json"), &card).unwrap();
+        std::fs::write(runs.join("generic.json"), &generic).unwrap();
+        let sha = |b: &[u8]| crate::util::sha256_hex(b);
+        let link = |claim: &str, uri: &str, run_record: &str, physical: bool| {
+            serde_json::json!({"claim": claim, "run_record": run_record, "scenarios": ["s"], "uri": uri,
+                               "date": "2026-11-15", "physical": physical})
+        };
+        let row =
+            |slug: &str, class: &str, state: &str, claims: &[&str], ev: Vec<serde_json::Value>| {
+                serde_json::to_vec(
+                    &serde_json::json!({"schema": "nv-stx.platform.matrix-row/1", "slug": slug,
+                "class": class, "status": {"state": state}, "claims": claims, "evidence": ev}),
+                )
+                .unwrap()
+            };
+        let (c, gr) = ("evidence/runs/x/card.json", "evidence/runs/x/generic.json");
+        std::fs::write(
+            rows.join("a-dev.json.raw"),
+            row(
+                "a-dev",
+                "development",
+                "measured",
+                &["ok", "bad-sha", "not-physical", "unlinked"],
+                vec![
+                    link("ok", c, &sha(&card), true),
+                    link("bad-sha", c, &sha(b"other"), true),
+                    link("not-physical", gr, &sha(&generic), true),
+                    link("off-row", c, &sha(&card), true),
+                ],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            rows.join("b-prod.json.raw"),
+            row(
+                "b-prod",
+                "production",
+                "qualified",
+                &["p", "q"],
+                vec![link("p", c, &sha(&card), true)],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            rows.join("c-missing.json.raw"),
+            row(
+                "c-missing",
+                "development",
+                "measured",
+                &["m"],
+                vec![link("m", "evidence/runs/x/gone.json", &sha(b""), true)],
+            ),
+        )
+        .unwrap();
+        let (links, broken) = platform_links(&root).unwrap();
+        let got: Vec<(&str, &str, &str)> = links
+            .iter()
+            .map(|l| (l.row.as_str(), l.claim.as_str(), l.verdict.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "a-dev",
+                    "bad-sha",
+                    "broken: sha256 is not the link's run_record"
+                ),
+                (
+                    "a-dev",
+                    "not-physical",
+                    "broken: a physical link to a generic-host record"
+                ),
+                ("a-dev", "off-row", "broken: the claim is not on the row"),
+                ("a-dev", "ok", "linked Pass real-card"),
+                ("a-dev", "unlinked", "unlinked"),
+                (
+                    "b-prod",
+                    "p",
+                    "broken: a production row backed by a record not in production mode (INV-NVP-10)"
+                ),
+                (
+                    "b-prod",
+                    "q",
+                    "broken: a qualified row's claim has no evidence (INV-NVP-10)"
+                ),
+                ("c-missing", "m", "broken: the record is missing"),
+            ]
+        );
+        assert_eq!(broken, 6);
+        assert!(
+            !run_matrix(&root, &[]).unwrap(),
+            "a broken link fails the matrix"
+        );
+        // ALLOW: with only the good row, the matrix passes
+        for f in ["b-prod.json.raw", "c-missing.json.raw"] {
+            std::fs::remove_file(rows.join(f)).unwrap();
+        }
+        std::fs::write(
+            rows.join("a-dev.json.raw"),
+            row(
+                "a-dev",
+                "development",
+                "measured",
+                &["ok", "unlinked"],
+                vec![link("ok", c, &sha(&card), true)],
+            ),
+        )
+        .unwrap();
+        assert_eq!(platform_links(&root).unwrap().1, 0);
+        assert!(run_matrix(&root, &[]).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
