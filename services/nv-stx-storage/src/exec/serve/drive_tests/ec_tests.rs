@@ -265,7 +265,22 @@ async fn put_fed_held(
             s.write(w, &mut rids).await.unwrap();
         }
     }
-    let ready = s.finish().unwrap();
+    // q79 slice 3 option (a), ruling condition 1 (raw carriers only): a held session the EC plan superseded hands no
+    // record over, so no OBJECT_META v7/v8 carrier and no CRC entry is ever built for an erasure-coded body
+    let ready = if held {
+        let (ready, deferred) = s.finish_deferred().unwrap();
+        assert!(
+            deferred.is_none() || !ec,
+            "an erasure-coded body is never held: no carrier, no entry"
+        );
+        assert!(
+            deferred.is_none(),
+            "harness: held is only exercised under EC"
+        );
+        ready
+    } else {
+        s.finish().unwrap()
+    };
     let on = |rs: &[DurabilityReceipt]| -> Vec<DriveId> {
         rs.iter().map(|r| r.locator.pool_id).collect()
     };
