@@ -499,6 +499,42 @@ fn refused(lost: &str, got: &[u8], e: Option<GetError>) {
     );
 }
 
+/// S4.12b C2 (the SEAM-04 owner's C2 condition 1, the injection direction), DENY: a raw stripe whose StripeDescriptor
+/// row is replaced by a tagged (v2) descriptor of the same stripe, CRC-valid, is refused `IO_INTEGRITY_FAILURE` at open
+/// with no byte, healthy and with a data pool lost: a raw stripe never carries a tag. ALLOW: the same write with its own
+/// v1 descriptor reads back exact, healthy and degraded ([`s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_third`],
+/// unchanged by C2). The sealed direction (a v1 descriptor on a sealed stripe, a tampered tag) needs C1's sealed
+/// stripes; its DENY/ALLOW are object-io's `stripe_auth` tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c2_a_raw_stripe_with_an_injected_tagged_descriptor_is_refused_before_any_byte() {
+    use nv_stx_format::stripe::{
+        StripeAuthKey, decode_stripe_descriptor, encode_stripe_descriptor_v2,
+    };
+    let bed = bed("ec-c2-inject");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-c2", &body, true).await;
+    // DENY: the same stripe's descriptor re-encoded as v2 (any key and tag: a raw stripe refuses a tag outright)
+    let replaced = md.replace_all::<StripeDescriptorBody>(|row| {
+        let d = decode_stripe_descriptor(row.as_bytes()).unwrap();
+        let key = StripeAuthKey {
+            key_id: [0x7E; 16],
+            key_version: 1,
+        };
+        let v2 = encode_stripe_descriptor_v2(&d, key, |_| Ok::<_, ()>([0x5A; 48]))
+            .unwrap()
+            .unwrap();
+        StripeDescriptorBody::new(v2).unwrap()
+    });
+    assert_eq!(replaced, 1);
+    let engine = engine(&bed, md);
+    for lost in [&[][..], &[0]] {
+        for range in [None, Some((RS - 3000, RS + 5000))] {
+            let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
+            refused(&format!("injected tag, lost {lost:?} {range:?}"), &got, e);
+        }
+    }
+}
+
 /// ALLOW: a 4+2 PUT lands its 4 data records on 4 distinct pools and its 2 parity records on the other 2, its descriptor
 /// row is the §3.12 bytes (scheme 0x8001, k 4, m 2); a GET reads the same bytes healthy, and with any one pool lost (each
 /// data and each parity position) and with two (two data, data and parity, two parity). DENY: three pools lost (beyond

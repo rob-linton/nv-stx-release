@@ -1655,6 +1655,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(feature = "ec-provisional")]
         let ec = ec_session::rows(
             self.ec.as_ref(),
+            self.sealer.is_some(),
             &self.scope,
             self.security_domain,
             self.record_size,

@@ -1359,6 +1359,10 @@ pub struct GetEngine<M> {
     /// WP-M0-20 4c slice 2b: the record opener the host injected ([`GetEngine::set_record_opener`]); without one an
     /// encrypted record's representation is refused (`ERR_UNSUPPORTED`), never read as raw.
     opener: std::sync::OnceLock<Arc<dyn RecordOpener>>,
+    /// S4.12b C2: the manifest-auth authenticator a sealed stripe's descriptor tag is checked with
+    /// ([`GetEngine::set_descriptor_auth`]); without one a sealed stripe is refused, never read unauthenticated.
+    #[cfg(feature = "ec-provisional")]
+    descriptor_auth: std::sync::OnceLock<Arc<dyn super::stripe_auth::DescriptorAuth>>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -1561,6 +1565,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             in_place,
             coder: std::sync::OnceLock::new(),
             opener: std::sync::OnceLock::new(),
+            #[cfg(feature = "ec-provisional")]
+            descriptor_auth: std::sync::OnceLock::new(),
         }
     }
 
@@ -1568,6 +1574,13 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// whether this call set it.
     pub fn set_parity_coder(&self, coder: Arc<dyn super::ec::ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2: injects the manifest-auth authenticator every GET checks a sealed stripe's descriptor tag with. Set
+    /// once; whether this call set it.
+    #[cfg(feature = "ec-provisional")]
+    pub fn set_descriptor_auth(&self, auth: Arc<dyn super::stripe_auth::DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// WP-M0-20 4c slice 2b: injects the opener every GET of an encrypted bucket's records opens them with (storage's
@@ -2332,7 +2345,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             return Err(GetError::Internal);
         }
         #[cfg(feature = "ec-provisional")]
-        let mut stripes = ec::StripeCache::default();
+        let mut stripes = ec::StripeCache::new(self.descriptor_auth.get().cloned());
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry
@@ -2347,7 +2360,15 @@ impl<M: SnapshotSource> GetEngine<M> {
             #[cfg(feature = "ec-provisional")]
             if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
                 && let Some((stripe, index)) = stripes
-                    .stripe_of(snap, req, coder, sref, &entry)
+                    .stripe_of(
+                        snap,
+                        req,
+                        coder,
+                        sref,
+                        &entry,
+                        // S4.12b C2: a sealed record's stripe needs its descriptor's manifest-auth tag
+                        reads.get(first).is_some_and(|r| r.sealed),
+                    )
                     .await
                     .map_err(at_leaf)?
             {
