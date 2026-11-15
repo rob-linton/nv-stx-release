@@ -1212,6 +1212,8 @@ impl<S: ExecSource> ExecHost<S> {
         // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
         if let Some(b) = &bench {
             self.reclaim.set_window(Arc::clone(b));
+            // S6.23 (review M4): a live writer-lock refusal is noted where both DELETE arms read their withdraw list
+            b.set_given_up(Arc::clone(&self.given_up));
         }
         self.bench = bench;
         self
@@ -1367,6 +1369,8 @@ impl<S: ExecSource> ExecHost<S> {
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        // S6.23: the stop's planned leave works on these rows
+        super::node_window::leave_on_stop(&windows, &pending);
         // the settle runs on the window's own thread: this caller may be inside the runtime (pilot review HIGH-1)
         if spawn_ticks(windows, pending, namespaces).is_err() {
             tracing::error!(
@@ -2330,6 +2334,23 @@ pub(crate) fn withdraw_list(
 ) -> Vec<(nv_stx_types::id::CommitId, InternalGenerationId)> {
     // the S6.23 gate holds in every build that answers one-sync PUTs, the product's too (never a bed-only list)
     given_up.of(bucket, key)
+}
+
+/// S6.23 (review M4): a DeleteBucket of `bucket` on this node while it holds an answered PUT this process keeps
+/// unpublished for a later start (quarantined, refused at the start's replay, or refused live by a writer lock; not yet
+/// withdrawn by a DELETE of its key). CP-019's emptiness probe reads published heads only, so it would delete the bucket
+/// and that start could never publish the write (its context refused: the bucket not `Active`): an acked write lost.
+///
+/// # Errors
+/// `MD_BUCKET_NOT_EMPTY` (409 BucketNotEmpty): the bucket holds an acknowledged object.
+pub(crate) fn kept_bucket_gate(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if given_up.holds_bucket(bucket) {
+        return Err(NvStxError::builder(md::MD_BUCKET_NOT_EMPTY).build());
+    }
+    Ok(())
 }
 
 /// q79 C5: the chunks of each given-up chained PUT in `withdraw`, each under a kernel-minted `gc.handoff` event ID
@@ -3547,15 +3568,16 @@ impl<S: ExecSource> SessionExec<S> {
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope_on(&home, &a.ctx, cap, StoreOps::RECLAIM);
         // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
-        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
-        // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
-        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
-        // S4.12 slice 1: with `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation
-        let ec = self
-            .host
-            .ec
-            .as_ref()
-            .and_then(|e| super::ec::plan(e, &*data.drives, &scopes, h, a.placement));
+        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more than
+        // one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
+        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool S4.12 slice 1: with
+        // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
+        // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
+        let ec = self.host.ec.as_ref().map(|e| {
+            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
+                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
+            })
+        });
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
@@ -4350,6 +4372,17 @@ impl<S: ExecSource> SessionExec<S> {
                 return failure(status, &e);
             }
         };
+        // S6.23 (review M4): after the gate (its fence and its pending check: a live refusal is noted before its ticket
+        // is released), an answered PUT this process keeps unpublished for a later start
+        if let Err(e) = kept_bucket_gate(&self.host.given_up, bucket) {
+            let status = engine_status(&e);
+            tracing::warn!(
+                status = status.name(),
+                code = %e.code(),
+                "exec: DeleteBucket refused: the bucket holds an answered PUT this node keeps unpublished for a later start"
+            );
+            return failure(status, &e);
+        }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
