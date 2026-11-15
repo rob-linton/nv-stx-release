@@ -26,7 +26,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, err, io, md};
-use nv_stx_format::object_meta::{ChunkLink, MetaChain, MetaEarlierRecord, ObjectMetaV1};
+use nv_stx_format::object_meta::{
+    ChunkLink, EntryCheck, MetaChain, MetaEarlierRecord, ObjectMetaV1,
+};
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_kernel::resources::admission::QuotaCommit;
 use nv_stx_metadata::authority::OutboxEventDraft;
@@ -850,11 +852,40 @@ impl GivenUp {
     }
 }
 
-/// q79 slice 4 (SEAM-05 ruling (a) of lane nv-stx on #2169, condition 3): `earlier`, an OBJECT_META v5's earlier records,
-/// each read back whole by `read` (its rebuilt receipt and payload) and checked against its entry: the record and
-/// locator the entry names, the receipt's length, and the payload's SHA-256 equal to the entry's digest. The receipts,
-/// in object order, for the replay to publish with the carrier's. A record that cannot be read or does not match
-/// refuses the whole body (`IO_INTEGRITY_FAILURE`), so a carrier is never published over a short or wrong body.
+/// q79 slice 3 option (a): whether `payload`, read back whole with its rebuilt receipt `r`, is the very record entry `e`
+/// names, with the bytes the entry pins (nv-stx's SEAM-05 condition 3): the record ID and locator, the payload as long
+/// as the receipt's logical length, and then by the entry's form
+/// - CRC (OBJECT_META v7/v8, CHUNK_LINK v2): the entry's logical length is the receipt's, and its whole-payload CRC-32C
+///   is both the rebuilt receipt's and that of the bytes handed back (so the check never rests on how a store built
+///   its receipt);
+/// - SHA-256 (v5/v6, CHUNK_LINK v1, still on pools): the payload's SHA-256 is the entry's, exactly as before.
+fn entry_matches(e: &MetaEarlierRecord, r: &DurabilityReceipt, payload: &[u8]) -> bool {
+    let whole = *r.record_id.as_bytes() == e.record_id
+        && r.locator == e.locator
+        && u64::try_from(payload.len()).ok() == Some(r.logical_length);
+    whole
+        && match e.check {
+            EntryCheck::Crc {
+                logical_length,
+                payload_crc32c,
+            } => {
+                r.logical_length == logical_length
+                    && r.payload_crc32c == payload_crc32c
+                    && nv_stx_format::crc32c::crc32c(payload) == payload_crc32c
+            }
+            EntryCheck::Sha256(d) => {
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, payload).as_ref()
+                    == d.as_slice()
+            }
+        }
+}
+
+/// q79 slice 4 (SEAM-05 ruling (a) of lane nv-stx on #2169, condition 3): `earlier`, an OBJECT_META v5/v7's earlier
+/// records, each read back whole by `read` (its rebuilt receipt and payload) and checked against its entry
+/// ([`entry_matches`]: the record and locator the entry names, the receipt's length, and the payload's CRC-32C and length
+/// (v7) or SHA-256 (v5) equal to the entry's). The receipts, in object order, for the replay to publish with the
+/// carrier's. A record that cannot be read or does not match refuses the whole body (`IO_INTEGRITY_FAILURE`), so a
+/// carrier is never published over a short or wrong body.
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for the first entry that cannot be read or does not match.
@@ -870,23 +901,20 @@ pub(crate) fn check_earlier(
                 segment = %hex16(&e.locator.segment_id),
                 offset = e.locator.offset,
                 code = %err.code(),
-                "BENCH REPLAY: an earlier record a v5 carrier lists could not be read; the carrier is held"
+                "BENCH REPLAY: an earlier record a v5/v7 carrier lists could not be read; the carrier is held"
             );
             integrity()
         })?;
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
-        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
-        if *r.record_id.as_bytes() != e.record_id
-            || r.locator != e.locator
-            || u64::try_from(payload.len()).ok() != Some(r.logical_length)
-            || digest.as_ref() != e.sha256.as_slice()
-        {
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with the bytes its entry pins (nv-stx
+        // condition 3)
+        if !entry_matches(e, &r, &payload) {
             tracing::error!(
                 entry = k,
                 segment = %hex16(&e.locator.segment_id),
                 offset = e.locator.offset,
-                "BENCH REPLAY: an earlier record a v5 carrier lists does not match its entry (record, locator, length \
-                 or SHA-256); the carrier is held"
+                crc_entry = !matches!(e.check, EntryCheck::Sha256(_)),
+                "BENCH REPLAY: an earlier record a v5/v7 carrier lists does not match its entry (record, locator, \
+                 length, CRC-32C or SHA-256); the carrier is held"
             );
             return Err(integrity());
         }
@@ -895,10 +923,11 @@ pub(crate) fn check_earlier(
     Ok(out)
 }
 
-/// q79 C5 (design note S6.19-q79-design-chunked, "Replay"): an OBJECT_META v6 carrier's chain, walked backwards from
-/// the carrier. The final chunk's earlier records (`earlier`, the v6's list) are checked by `check` ([`check_earlier`]);
-/// then each link record from `chain.prev` is read by `read_link` (its receipt, payload and CHUNK_LINK value) and must
-/// be the very record its entry names (record, locator, length, payload SHA-256). Its CHUNK_LINK must decode, name
+/// q79 C5 (design note S6.19-q79-design-chunked, "Replay"): an OBJECT_META v6/v8 carrier's chain, walked backwards from
+/// the carrier. The final chunk's earlier records (`earlier`, the v6/v8's list) are checked by `check`
+/// ([`check_earlier`]); then each link record from `chain.prev` is read by `read_link` (its receipt, payload and
+/// CHUNK_LINK value) and must be the very record its entry names ([`entry_matches`]: record, locator, length, and the
+/// payload's CRC-32C (v8, link v2) or SHA-256 (v6, link v1)). Its CHUNK_LINK must decode, name
 /// chunk index exactly one lower each step (ending at 0, with `prev` absent only there: `ChunkLink::step`), list the 15
 /// earlier records of a full chunk (each checked by `check`), and the walk must cover exactly `chain.chunks` chunks.
 /// Returns every record's receipt before the carrier, in object order, and the chunk identities in chunk order (the
@@ -938,13 +967,9 @@ pub(crate) fn walk_chain(
     for k in (0..chunks - 1).rev() {
         let entry = next.take().ok_or_else(|| held("missing prev"))?;
         let (r, payload, value) = read_link(&entry).map_err(|_| held("link record unreadable"))?;
-        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
-        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with its own digest (nv-stx condition 3)
-        if *r.record_id.as_bytes() != entry.record_id
-            || r.locator != entry.locator
-            || u64::try_from(payload.len()).ok() != Some(r.logical_length)
-            || digest.as_ref() != entry.sha256.as_slice()
-        {
+        // SEAM-04 INV-PF-13: only the very record the entry names, whole, with the bytes its entry pins (nv-stx
+        // condition 3)
+        if !entry_matches(&entry, &r, &payload) {
             return Err(held("link record does not match its entry"));
         }
         let link = ChunkLink::decode(&value.ok_or_else(|| held("no CHUNK_LINK"))?)
