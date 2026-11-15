@@ -1,0 +1,30 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body (S6.23 slice C1, the writer lease; S6.22 design v5 §5.5): the infrastructure MemberLease
+// `0x21` row (`schema_id` 0x033A, a pilot allocation in MD's 0x03xx range; `schema_version` 1), tuple `node_id:id128`:
+// key `01 10 21 <node_id>`. One row per storage node: its one-sync writer lease and its membership heartbeat. The
+// holder renews it every `renew_ms`, each write an optimistic read-and-write at the next record revision (a revision
+// CAS); the holder judges its own lease on its own monotonic clock from the time each successful renewal was sent, and
+// any other reader only as "record revision unchanged for `ttl_ms` on my own monotonic clock". The row holds no clock
+// reading or deadline of any kind. A lapse is not a failure declaration: it only stops the node's one-sync acks.
+// Decode rules R1, R2 and R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. The value header's owner is all-zero
+// (infrastructure, INV-MD-05), and the key's node must equal `node` (R9). Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// 0x033A, infrastructure family 0x21.
+message MemberLease {
+  bytes node = 1;                    // the NodeId the row is stored under (SEAM-02 0x0010), 16 B, never all-zero
+  bytes instance = 2;                // the holder process's instance ID, 16 B, never all-zero
+  uint64 generation = 3;             // the holder process's lease generation, >= 1; an acquire writes the stored
+                                     // one + 1 (stands in for SEAM-11 InstanceGeneration, which storage does not
+                                     // mint per start yet)
+  uint64 renew_seq = 4;              // renewals of this generation: 0 at the acquire, + 1 per renewal
+  uint32 ttl_ms = 5;                 // the lease length (default 20000); ttl_ms + 1000 < 60000 (OD-TOP-07's T)
+                                     // and ttl_ms > 1000
+  uint32 renew_ms = 6;               // the renewal interval (default 5000); 1 <= renew_ms < ttl_ms / 2
+  uint64 fenced_at_generation = 7;   // 0 while unfenced; the fenced generation (S6.23 slice C2), <= generation; a
+                                     // renewal that reads it non-zero stops for good, and no acquire takes the row
+}

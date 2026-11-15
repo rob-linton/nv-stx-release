@@ -2441,9 +2441,10 @@ mod tests {
     /// copy whose v0 instantiating crate is nv-stx-telemetry (num-bigint's before #2000). The first two names are the
     /// two telemetry-tagged symbols of that artifact, verbatim; the third, nv-stx-package's, also from it, ends in a
     /// back reference; the fourth, from the c870c33df helper, has an LLVM suffix. PRESERVE: they name no crate outside
-    /// the helper's `[artifacts]` list. DENY: telemetry code,
-    /// a telemetry generic instantiated by the helper, a std generic over a telemetry type, a legacy name, and v0 names
-    /// this reader does not parse completely are all still telemetry code.
+    /// the helper's `[artifacts]` list. DENY: code of a crate outside that list (nv-stx-admission's, the same name
+    /// length as nv-stx-telemetry's, which the helper's list holds since S1.18 #224 for its log subscriber): its code,
+    /// its generic instantiated by the helper, a std generic over its type, a legacy name, and v0 names this reader does
+    /// not parse completely are all still that crate's code, and refused.
     #[test]
     fn inv_ws_09_helper_std_generic_instantiated_in_telemetry_is_not_telemetry_code() {
         let artifact = [
@@ -2465,19 +2466,19 @@ mod tests {
         );
 
         for sym in [
-            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit",
-            "_RNvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emit.llvm.42",
-            "_RINvNtCsek4ffCnlDwu_16nv_stx_telemetry6export4emityECsem34LoJlxTf_13nv_stx_helper",
-            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCsek4ffCnlDwu_16nv_stx_telemetry5audit5DraftE8grow_oneCsem34LoJlxTf_13nv_stx_helper",
-            "_ZN16nv_stx_telemetry6export4emit17h0123456789abcdefE",
-            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_telemetryZZ",
-            "_R0NvCsek4ffCnlDwu_16nv_stx_telemetry4emit",
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_admission6export4emit",
+            "_RNvNtCsek4ffCnlDwu_16nv_stx_admission6export4emit.llvm.42",
+            "_RINvNtCsek4ffCnlDwu_16nv_stx_admission6export4emityECsem34LoJlxTf_13nv_stx_helper",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecNtNtCsek4ffCnlDwu_16nv_stx_admission5audit5DraftE8grow_oneCsem34LoJlxTf_13nv_stx_helper",
+            "_ZN16nv_stx_admission6export4emit17h0123456789abcdefE",
+            "_RNvMs4_NtCs6i54tJFfzR_5alloc7raw_vecINtB5_6RawVecyE8grow_oneCsek4ffCnlDwu_16nv_stx_admissionZZ",
+            "_R0NvCsek4ffCnlDwu_16nv_stx_admission4emit",
         ] {
             let crates = symbol_crates(&elf_with_symbols(&[sym]));
-            assert!(crates.contains("nv_stx_telemetry"), "{sym}: {crates:?}");
+            assert!(crates.contains("nv_stx_admission"), "{sym}: {crates:?}");
             let mut f = Findings::default();
             check_linked("nv-stx-helper", &crates, &layers(), &mut f);
-            assert!(f.has("code of nv-stx-telemetry"), "{sym}");
+            assert!(f.has("code of nv-stx-admission"), "{sym}");
         }
     }
 

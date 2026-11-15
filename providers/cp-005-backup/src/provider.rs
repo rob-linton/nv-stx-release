@@ -12,9 +12,9 @@
 //!   the management session with the local nv-stx-agent, the only peer accepted there ([`ENV_AGENT_UID`]). Its
 //!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]).
 //!
-//! Every `DISPATCH` on either socket is answered [`NO_METHOD_STATUS`] in this slice: the repository verify job
-//! (`POST N/backups/{checkpoint_id}/verify`, SEAM-17 §3.20; SEAM-24 §3.18) arrives with the agent's dispatch for role
-//! `Backup` (S4.18 B2, B3), and the checkpoint stream with the kernel's `RecoveryHost` (S4.18 task 2).
+//! Every `DISPATCH` on `nvpv` is answered [`NO_METHOD_STATUS`]: the checkpoint stream arrives with the kernel's
+//! `RecoveryHost` (S4.18 task 2). On `mgmt` the agent's routed `ProductDispatch(Backup)` rows are served by
+//! [`crate::route`] (S4.18 B4 step 7); every other method there is [`NO_METHOD_STATUS`] too.
 //!
 //! The two uids must differ, so no one account can hold both sessions; the `mgmt` listener is required, like `nvpv`,
 //! because CP-005 declares `nv-stx.mgmt-handler.v1` (a missing one is exit 69).
@@ -315,14 +315,22 @@ pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
 }
 
 /// Serves one management session on an accepted `stream` of the `mgmt` listener: [`ProviderConfig::mgmt_hello`]
-/// (only `nv-stx.mgmt-handler.v1`), nv-stx-agent's uid, and [`NO_METHOD_STATUS`] for every `DISPATCH`.
+/// (only `nv-stx.mgmt-handler.v1`), nv-stx-agent's uid, and the routed `DISPATCH`es of [`crate::route`] (S4.18 B4
+/// step 7), whose inner requests go back to the agent as host method `0x0101`; every other method answers
+/// [`NO_METHOD_STATUS`].
 pub fn serve_mgmt_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // SEAM-16 INV-EXT-80: on mgmt.sock only nv-stx-agent is served (SEAM-12 0x0063), and only the mgmt family offered
+    let requester = nvpv::Requester::new();
+    let mut session = crate::route::RouteSession::new(requester.clone());
     log_end(
         MGMT_FD_NAME,
-        nvpv::serve(stream, &cfg.mgmt_hello(), Some(cfg.agent_uid), |_, _, _| {
-            Err(NO_METHOD_STATUS)
-        }),
+        nvpv::serve_session(
+            stream,
+            &cfg.mgmt_hello(),
+            Some(cfg.agent_uid),
+            &mut session,
+            &requester,
+        ),
     );
 }
 

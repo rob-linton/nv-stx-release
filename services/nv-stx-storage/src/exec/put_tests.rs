@@ -10257,6 +10257,201 @@ mod bed_rerun {
                 assert_eq!(held.seen().len(), 1, "published once");
             }
 
+            /// S6.23 C1, the writer lease on a cluster (a lease installed on the process's `BenchAck`), checked at the
+            /// admission and immediately before the ack, on a fake clock.
+            #[cfg(feature = "bed-config-source")]
+            mod writer_lease {
+                use super::*;
+
+                use crate::exec::node_window::WindowClock;
+                use crate::exec::writer_lease::{
+                    DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, Renewal, WriterLease,
+                };
+                use nv_stx_types::id::NodeId;
+
+                /// A clock that moves only when told.
+                #[derive(Default)]
+                struct Clock(Mutex<Duration>);
+
+                impl WindowClock for Clock {
+                    fn now(&self) -> Duration {
+                        *self.0.lock().unwrap()
+                    }
+                    fn sleep(&self, d: Duration) {
+                        *self.0.lock().unwrap() += d;
+                    }
+                }
+
+                /// A metadata store that grants every write of the lease row.
+                struct Grant;
+
+                impl LeasePort for Grant {
+                    fn acquire(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        _: u32,
+                        _: u32,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation: 1,
+                            revision: 1,
+                            took_over: false,
+                        })
+                    }
+                    fn renew(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        generation: u64,
+                        _: Option<u64>,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation,
+                            revision: 2,
+                            took_over: false,
+                        })
+                    }
+                }
+
+                /// A one-sync `BenchAck` on a cluster whose lease is written at clock 0 when `renewed`, else never.
+                fn leased(renewed: bool) -> (Arc<BenchAck>, Arc<Clock>) {
+                    let clock = Arc::new(Clock::default());
+                    let lease = Arc::new(WriterLease::with_clock(
+                        true,
+                        NodeId::from_bytes([0x4E; 16]).unwrap(),
+                        [0xA1; 16],
+                        DEFAULT_TTL_MS,
+                        DEFAULT_RENEW_MS,
+                        Arc::clone(&clock) as Arc<dyn WindowClock>,
+                    ));
+                    if renewed {
+                        assert_eq!(lease.renew_once(&Grant), Renewal::Renewed);
+                    }
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_lease(lease);
+                    (ack, clock)
+                }
+
+                /// ALLOW: a held lease at the admission and at the ack: the PUT is acked one-sync (answered while its
+                /// publication is held), nothing counted as a lapse or a no-lease two-sync.
+                #[test]
+                fn c1_a_held_lease_acks_one_sync() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    *clock.0.lock().unwrap() = Duration::from_millis(18_900);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("a held lease acks");
+                    assert!(c.audit.clone().unwrap().required, "one-sync");
+                    assert!(held.seen().is_empty(), "answered before its publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1);
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1);
+                    assert_eq!(
+                        held.seen()[0].0.as_bytes().as_slice(),
+                        committed_put(&c).commit_id.as_slice()
+                    );
+                    assert_eq!((sync.count(), ack.no_lease_count()), (0, 0));
+                }
+
+                /// DENY (check 2): the lease lapses between the admission (held) and the ack (the clock moves past
+                /// TTL - margin after the permit view is read). The answer is outcome unknown (`IO_COMMIT_AMBIGUOUS`,
+                /// effect unknown, retry `reconcile`, `ReconcileRef::Commit` naming the write), never Ok and never a
+                /// definite failure; its durable carrier is still handed to its publication, whose place stays held
+                /// until it ran, and that publication commits exactly the answered commit (the key reads back).
+                /// Falsification: without the check the PUT is answered Ok one-sync with no lease.
+                #[test]
+                fn c1_a_lease_lapsed_before_the_ack_answers_unknown_and_still_publishes() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    let store = MemStore::default();
+                    let lapse = Arc::clone(&clock);
+                    crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            *lapse.0.lock().unwrap() = Duration::from_millis(19_000);
+                        }));
+                    });
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let f = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .expect_err("DENY: no one-sync ack without a held lease");
+                    assert_eq!(
+                        clock.now(),
+                        Duration::from_millis(19_000),
+                        "harness: the lease lapsed after the admission"
+                    );
+                    assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_eq!(f.error.effect(), Effect::Unknown);
+                    assert_eq!(f.error.retry(), nv_stx_errors::RetryClass::Reconcile);
+                    assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                    let Some(ReconcileRef::Commit { commit_id }) = f.error.reconcile() else {
+                        panic!("no reconcile identity: {:?}", f.error.reconcile());
+                    };
+                    let commit_id = *commit_id;
+                    // the carrier was durable before the answer, and the place is still held by its publication
+                    assert_eq!(
+                        store.metas.lock().unwrap().len(),
+                        1,
+                        "harness: past the flush"
+                    );
+                    assert!(held.seen().is_empty(), "harness: the publication is held");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1, "the place was released");
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let seen = held.seen();
+                    assert_eq!(seen.len(), 1, "the lapsed write was never published");
+                    assert_eq!(u128::from_be_bytes(*seen[0].0.as_bytes()), commit_id);
+                    assert_eq!(ack.counts(), (1, 0), "its publication committed");
+                    assert_eq!(sync.count(), 0, "never the normal path");
+                }
+
+                /// DENY (check 1): a lease not held at the admission (required, never written) takes no place: the PUT
+                /// takes two-sync (published before its answer on the normal path), counted.
+                #[test]
+                fn c1_no_lease_at_the_admission_takes_two_sync_and_is_counted() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let (ack, _clock) = leased(false);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("two-sync succeeds");
+                    assert_eq!(sync.count(), 1, "published on the normal path");
+                    assert!(held.seen().is_empty(), "no background publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 0);
+                    assert_eq!(ack.no_lease_count(), 1, "counted");
+                    assert!(!committed_put(&c).commit_id.is_empty());
+                }
+            }
+
             /// A background port whose publication answers another commit than the one asked: the early arm turns that
             /// into `IO_INTEGRITY_FAILURE` (`Effect::None`, retry `after_change`, not transient) at once, on either
             /// arm. Records the commit it was asked to publish.
