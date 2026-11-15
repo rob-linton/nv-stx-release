@@ -246,7 +246,8 @@ pub enum BodyError {
     UnknownFamily,
     /// A label key the family's row does not declare.
     UndeclaredLabel,
-    /// A value of the wrong kind for the family's type, or a missing value.
+    /// A value of the wrong kind for the family's type, a missing value, or a histogram whose bucket count is not its
+    /// family's registered set's.
     WrongValue,
     /// More than [`MAX_FAMILIES`] families or [`MAX_SAMPLES`] samples in one family.
     TooMany,
@@ -377,8 +378,8 @@ pub fn encode_family(scope: &ExportScope, family: &Family) -> Option<FamilyValue
 /// sample gets `scope`.
 ///
 /// # Errors
-/// [`BodyError::UnknownFamily`], [`BodyError::UndeclaredLabel`], [`BodyError::WrongValue`], or [`BodyError::TooMany`]
-/// for more than [`MAX_SAMPLES`] samples.
+/// [`BodyError::UnknownFamily`], [`BodyError::UndeclaredLabel`], [`BodyError::WrongValue`] (also a histogram whose
+/// bucket count is not its registered set's), or [`BodyError::TooMany`] for more than [`MAX_SAMPLES`] samples.
 pub fn decode_family(scope: &ExportScope, value: FamilyValue) -> Result<Family, BodyError> {
     // SEAM-18 INV-TEL-47: only a registered name becomes a family, and only one exported in this scope's class
     let desc = metrics::ALL
@@ -400,7 +401,7 @@ pub fn decode_family(scope: &ExportScope, value: FamilyValue) -> Result<Family, 
         samples.push(Sample {
             scope: scope.clone(),
             labels,
-            value: value_of(desc.ty, s.value)?,
+            value: value_of(desc.ty, desc.buckets.len(), s.value)?,
         });
     }
     Ok(Family { desc, samples })
@@ -495,7 +496,13 @@ pub fn decode_snapshot(body: &[u8]) -> Result<DecodedSnapshot, BodyError> {
     })
 }
 
-fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, BodyError> {
+/// `v` checked against `ty`; a histogram's bucket count must be `bucket_count`, its family's registered set (the last
+/// `+Inf`), so a peer cannot make the reader hold buckets past the registry's bound.
+fn value_of(
+    ty: MetricType,
+    bucket_count: usize,
+    v: Option<sample_value::Value>,
+) -> Result<Value, BodyError> {
     use sample_value::Value as V;
     match (ty, v) {
         (MetricType::Counter, Some(V::CounterU64(n))) => Ok(Value::Counter(Number::U64(n))),
@@ -503,10 +510,13 @@ fn value_of(ty: MetricType, v: Option<sample_value::Value>) -> Result<Value, Bod
         (MetricType::Gauge, Some(V::GaugeU64(n))) => Ok(Value::Gauge(Number::U64(n))),
         (MetricType::Gauge, Some(V::GaugeF64(x))) => Ok(Value::Gauge(Number::F64(x))),
         (MetricType::Info, Some(V::Info(true))) => Ok(Value::Info),
-        (MetricType::Histogram, Some(V::Histogram(h))) => Ok(Value::Histogram {
-            buckets: h.buckets,
-            sum: h.sum,
-        }),
+        // SEAM-18 INV-TEL-47: the registered bucket set at decode, before any sample is kept (review M2)
+        (MetricType::Histogram, Some(V::Histogram(h))) if h.buckets.len() == bucket_count => {
+            Ok(Value::Histogram {
+                buckets: h.buckets,
+                sum: h.sum,
+            })
+        }
         _ => Err(BodyError::WrongValue),
     }
 }
@@ -635,6 +645,67 @@ mod tests {
             Err(BodyError::WrongValue)
         );
         assert_eq!(decode_snapshot(&[0xff, 0xff]), Err(BodyError::Malformed));
+    }
+
+    /// DENY (review M2): a histogram whose bucket count is not its family's registered set's is refused at decode, one
+    /// over and far over, in namespace scope and in the system snapshot; ALLOW: the registered count still decodes.
+    #[test]
+    fn a_histogram_off_its_registered_bucket_count_is_refused_at_decode() {
+        let reg = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+        let sys_reg = metrics::MD_LIST_PAGE_SECONDS.buckets.len();
+        assert!(
+            reg > 0 && sys_reg > 0,
+            "oracle: both are registered histograms"
+        );
+        let fam = |name: &str, labels: &[(&str, &str)], n: usize| FamilyValue {
+            name: name.into(),
+            samples: vec![SampleValue {
+                labels: labels
+                    .iter()
+                    .map(|(k, v)| LabelPair {
+                        key: (*k).into(),
+                        value: (*v).into(),
+                    })
+                    .collect(),
+                value: Some(sample_value::Value::Histogram(HistogramValue {
+                    buckets: vec![1; n],
+                    sum: 0.5,
+                })),
+            }],
+        };
+        let ns = ExportScope::Namespace("ns_a".to_owned());
+        let s3 = |n| {
+            fam(
+                metrics::S3_REQUEST_DURATION_SECONDS.name,
+                &[("op", "GetObject"), ("outcome", "ok")],
+                n,
+            )
+        };
+        assert!(decode_family(&ns, s3(reg)).is_ok());
+        for n in [reg + 1, reg - 1, 0, 1 << 20] {
+            assert_eq!(decode_family(&ns, s3(n)), Err(BodyError::WrongValue), "{n}");
+        }
+        let snapshot = |n| {
+            MetricsSnapshot {
+                producer_instance: 1,
+                service_name: "s".into(),
+                service_instance_id: "i".into(),
+                families: vec![fam(
+                    metrics::MD_LIST_PAGE_SECONDS.name,
+                    &[("acl", "open"), ("cache", "warm")],
+                    n,
+                )],
+            }
+            .encode_to_vec()
+        };
+        assert!(decode_snapshot(&snapshot(sys_reg)).is_ok());
+        for n in [sys_reg + 1, 1 << 20] {
+            assert_eq!(
+                decode_snapshot(&snapshot(n)),
+                Err(BodyError::WrongValue),
+                "{n}"
+            );
+        }
     }
 
     /// The configuration crosses as the export sinks of the set and is re-checked by `configure`; an audit sink or an

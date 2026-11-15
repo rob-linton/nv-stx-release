@@ -296,7 +296,8 @@ fn an_unknown_name_key_or_namespace_refuses_the_report() {
         ),
         NsMetricsRefusal::Family(BodyError::WrongValue)
     );
-    assert!(matches!(
+    // review M2: a bucket count off the registry's is refused at decode now, before render
+    assert_eq!(
         refused(&|r| {
             if let Some(sample_value::Value::Histogram(h)) =
                 &mut r.families[0].family.as_mut().unwrap().samples[0].value
@@ -304,8 +305,8 @@ fn an_unknown_name_key_or_namespace_refuses_the_report() {
                 h.buckets.pop();
             }
         }),
-        NsMetricsRefusal::Render(_)
-    ));
+        NsMetricsRefusal::Family(BodyError::WrongValue)
+    );
     assert_eq!(
         refused(&|r| r.families[0].namespace = r.families[0].namespace.to_uppercase()),
         NsMetricsRefusal::Namespace
@@ -327,6 +328,39 @@ fn an_unknown_name_key_or_namespace_refuses_the_report() {
         NsMetricsRefusal::Repeated
     );
     assert_eq!(refused(&|r| r.total_families = 2), NsMetricsRefusal::Count);
+}
+
+/// DENY (review M2, XO MAJOR): a report whose histogram carries more buckets than the registered set (one more, and
+/// far more) is refused at decode, in the part that carries it, and the assembler keeps none of it; ALLOW: the
+/// registered count assembles.
+#[test]
+fn an_oversize_histogram_is_refused_at_decode_and_nothing_is_held() {
+    let a = ns(1);
+    let reg = metrics::S3_REQUEST_DURATION_SECONDS.buckets.len();
+    let with = |n: usize| {
+        let mut r = pack_reports(1, 1, 0, &[(a, vec![many(a, 2)])])
+            .parts
+            .remove(0);
+        r.request_id = rid().to_vec();
+        if let Some(sample_value::Value::Histogram(h)) =
+            &mut r.families[0].family.as_mut().unwrap().samples[1].value
+        {
+            h.buckets.resize(n, 7);
+        }
+        r
+    };
+    let mut ok = NsMetricsAssembler::new(rid());
+    assert!(ok.push(with(reg)).unwrap().is_some());
+    for n in [reg + 1, 1 << 20] {
+        let mut x = NsMetricsAssembler::new(rid());
+        assert_eq!(
+            x.push(with(n)),
+            Err(NsMetricsRefusal::Family(BodyError::WrongValue)),
+            "{n}"
+        );
+        assert!(x.namespaces.is_empty(), "{n}: nothing held");
+        assert_eq!((x.families, x.last), (0, None), "{n}");
+    }
 }
 
 /// A scripted lb on the session: answers `Hello` with `ack` and each query with the next packed part (its request ID
