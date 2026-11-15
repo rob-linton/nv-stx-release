@@ -18,7 +18,7 @@ use nv_stx_package::{
 };
 
 /// One named mutation of a test input.
-type Edit<T> = fn(&mut T);
+pub(crate) type Edit<T> = fn(&mut T);
 
 const REAL_POLICY: &str = "packaging/trust/pre-release.trust-policy.json";
 const PLATFORM: &str = "schemas/formats/fixtures/artifact/platform-generic-x86_64-nvme.json";

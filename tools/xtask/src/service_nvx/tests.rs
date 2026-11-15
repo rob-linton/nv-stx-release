@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::provider_nvx::tests::{
-    dist_with, fixture_policy, ids, inventory, keys, opts, refusal, scratch, sign, tree, verdict,
+    Edit, dist_with, fixture_policy, ids, inventory, keys, opts, refusal, scratch, sign, tree,
+    verdict,
 };
 use nv_stx_build::record::BuildRecord;
 use nv_stx_package::dsse::b64_decode;
@@ -120,7 +121,7 @@ fn the_producer_refuses_a_dist_output_it_must_not_release() {
         check_dist(&kms_dist(), kms(), Some("generic-host")).ok(),
         "PRESERVE: a matching flag"
     );
-    let cases: [(&str, fn(&mut BuildRecord)); 5] = [
+    let cases: [(&str, Edit<BuildRecord>); 5] = [
         (
             "a kms-service release takes clean release builds only",
             |r| r.source.dirty = true,
