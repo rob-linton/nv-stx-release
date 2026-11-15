@@ -31,7 +31,9 @@
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
 //! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a stripe of a chunked
-//! PUT or of a part over one page (kind 6/7 handoffs) is not coded yet (A2, B2), so those paths find no parity.
+//! PUT or of a part over one page (kind 6/7 handoffs) is not coded yet (A2), so those paths find no parity. S4.12b B2: a
+//! part within one page may be several stripes; its group (`RecordGroups`) holds every one of them, so every stripe's
+//! parity retires and every stripe's `0x25` row drops with the part.
 //! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV

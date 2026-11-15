@@ -2,18 +2,18 @@
 //! body of `n` stripes within one page into exactly `n × k` records (S4.12b A1, `ec_limits`' even cut).
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
-//! (more stripes than one page holds, a multipart part over one stripe or of at most the inline size, a sealed or
-//! stream-lane session, one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1`
-//! replicas of, or a node where fewer than `m + 2` pools take the namespace's writes) is written as `m + 1` full copies
-//! on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer than `m + 1` such pools it is refused
+//! (more stripes than one page holds, whether a whole body or a multipart part; a part of at most the inline size; a
+//! sealed or stream-lane session; one that cuts into fewer than `k` records; an inline-sized body PD does not keep `m +
+//! 1` replicas of; or a node where fewer than `m + 2` pools take the namespace's writes) is written as `m + 1` full
+//! copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer than `m + 1` such pools it is refused
 //! `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written with fewer copies. An empty body writes no
-//! record, and an inline body PD keeps `m + 1` replicas of stays inline. S4.12 B1: an UploadPart of one stripe is coded
-//! as a whole PUT is.
+//! record, and an inline body PD keeps `m + 1` replicas of stays inline. S4.12 B1 / S4.12b B2: an UploadPart within one
+//! page is coded as a whole PUT is, in one stripe or several (`ec_limits`' even cut).
 //!
 //! S4.12 D1 (operator q127, XO 15 November 2026): with `n` write pools, `m + 2 <= n < k + m`, the stripe narrows to
 //! `k' = n - m` data members and keeps all `m` parity ([`stripe_width`]): 3+2 on five pools, 2+2 on four. Every rule
-//! that sizes the stripe takes `k'` (the plan's `k`): one stripe is `k'` records of the record size, so a whole body
-//! cuts into `n` stripes of `k'` records within one page (S4.12b A1) and a part over `k' x` the record size is copied
+//! that sizes the stripe takes `k'` (the plan's `k`): one stripe is `k'` records of the record size, so a whole body or
+//! a part cuts into `n` stripes of `k'` records within one page (S4.12b A1, B2) and one over a page is copied
 //! (`MultiStripe`). The SEAM-04 §3.12 descriptor carries `k'`, and the GET, publication and reclaim read `k` from it.
 //! The runtime state that yields fewer write pools than `k + m` is a pool whose placement gate refuses the namespace
 //! (`serve::write_scopes` leaves it out: past high-water, not placed, no allocation of the namespace); start opens every
@@ -171,13 +171,12 @@ pub(crate) struct EcChoice<'a> {
     pub(crate) copies: Option<Copies<'a>>,
 }
 
-/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of `n` stripes within one page keeps its
-/// plan and takes records of `ceil(len / (n × k))` bytes (S4.12b A1); (S4.12 B1) an UploadPart of one stripe keeps its
-/// plan and takes records of `ceil(len / k)` bytes; `k` is the plan's own (S4.12 D1: `k'` on a node with fewer write
-/// pools than `k + m`). Every other PUT under the layout keeps `limits` and is copied (Rob q125): any other target
-/// (`NotWholeObject`), a body over one page of stripes (`MultiStripe`, the stream lane: S4.12b A2) or a part over one
-/// stripe (`MultiStripe`, B2), one that cuts into fewer than `k` records or a part of at most the inline size
-/// (`TooSmall`), or a node without the stripe's pools. An inline-sized body stays inline only when PD keeps at least
+/// The choice and the engine limits a PUT is accepted with. A whole-object PUT or (S4.12 B1, S4.12b B2) an UploadPart
+/// of `n` stripes within one page keeps its plan and takes records of `ceil(len / (n × k))` bytes (S4.12b A1's even
+/// cut); `k` is the plan's own (S4.12 D1: `k'` on a node with fewer write pools than `k + m`). Every other PUT under the
+/// layout keeps `limits` and is copied (Rob q125): any other target (`NotWholeObject`), a body or part over one page of
+/// stripes (`MultiStripe`, the stream lane: S4.12b A2), one that cuts into fewer than `k` records or a part of at most
+/// the inline size (`TooSmall`), or a node without the stripe's pools. An inline-sized body stays inline only when PD keeps at least
 /// `m + 1` replicas ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with `inline_max = 0` and copied.
 /// The bench start's one-sync hold is not taken under the layout (`route_put`), so a coded or copied PUT is never held.
 pub(crate) fn limits<'a>(
@@ -208,8 +207,9 @@ pub(crate) fn limits<'a>(
             limits,
         )
     };
-    // S4.12 B1 (plan row (b)): an UploadPart of at most one stripe is coded as a whole PUT is, its stripe rows committed
-    // with its part (`multipart::commit_part`); a larger part is still copied (`MultiStripe`, B2)
+    // S4.12 B1 (plan row (b)), S4.12b B2: an UploadPart within one page is coded as a whole PUT is, in one stripe or
+    // several, its stripe rows committed with its part (`multipart::commit_part`); a part over one page is still copied
+    // (`MultiStripe`, A2)
     let (len, part) = match &admitted.target {
         AdmittedTarget::Put { declared_len, .. } => (*declared_len, false),
         AdmittedTarget::Part { declared_len, .. } => (*declared_len, true),
@@ -262,10 +262,6 @@ pub(crate) fn limits<'a>(
         return not_coded(copies, limits, EcPlain::Pools);
     };
     match ec_limits(len, plan.k, &limits) {
-        // S4.12 B1: a part of more than one stripe is still copied (B2 codes it)
-        Ok(l) if part && len.div_ceil(l.record_size) > u64::from(plan.k) => {
-            not_coded(copies, limits, EcPlain::MultiStripe)
-        }
         Ok(l) => (
             EcChoice {
                 coded: Some(plan),

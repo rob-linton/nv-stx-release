@@ -546,14 +546,16 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         precheck_part(staged, req.leaves.len())?.bucket
     };
-    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body. S4.12 B1:
-    // a coded part is one stripe of at most 16 records, so it never stages leaf pages (a larger part is copied, B2)
+    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body. S4.12 B1,
+    // S4.12b B2: a coded part is at most one page of stripes (16 records), so it never stages leaf pages (a part over one
+    // page is copied until A2)
     if staged.inline.is_some() || (staged.ec.is_some() && !req.leaves.is_empty()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // S4.12 B1: a coded part's StripeDescriptor `0x25` row commits with its part row and its members' directory rows
-    // (the parity entries and owners `staged_manifest` stamps), so a committed part is always rebuildable; checked
-    // against the part by `precheck` above (which, without `ec-provisional`, refuses any stripe)
+    // S4.12 B1, S4.12b B2: a coded part's StripeDescriptor `0x25` rows, one per stripe, commit with its part row and its
+    // members' directory rows (each stripe's parity entries and owners `staged_manifest` stamps), so a committed part is
+    // always rebuildable, every stripe of it; checked against the part by `precheck` above (which, without
+    // `ec-provisional`, refuses any stripe). SEAM-05 INV-IO-04: at most 16 data records, so at most 16 / k stripes
     #[cfg(feature = "ec-provisional")]
     let descriptors = super::publication::stripe::descriptor_rows(staged)?;
     if !is_part_number(u32::from(req.part_number)) {
@@ -737,7 +739,7 @@ async fn commit_part_with<Md: MetadataAuthority>(
         for (k, v) in &owners {
             txn.put_if_revision(k, v, None)?;
         }
-        // S4.12 B1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+        // S4.12 B1, S4.12b B2: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
         #[cfg(feature = "ec-provisional")]
         for (k, v) in &descriptors {
             txn.put_if_revision(k, v, None)?;

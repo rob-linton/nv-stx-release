@@ -7063,6 +7063,167 @@ mod bed_rerun {
                 }
             }
 
+            /// S4.12b B2 oracle of an object `body` the route acknowledged on `bed` as one multipart part (completed),
+            /// `n` of whose pools (0..n) took the namespace's writes: coded as `stripes` stripes of `k' + 2` (`k' = n -
+            /// 2`), never copied. Each decoded StripeDescriptor (`0x25`) row carries k' and m 2 and one fragment length
+            /// (`ec_limits`' even cut: `ceil(len / (stripes x k'))`), the stripes' data lengths add up to the part, and
+            /// (stripes > 1) each stripe's `group_sha256` is the SHA-256 of exactly its own slice, never the part's;
+            /// one directory entry per member with one placement, member `i` of every stripe on pool `i` (so each
+            /// stripe's `n` members on `n` distinct pools); CP-014's own scan finds, on pool `i < n`, exactly the
+            /// stripes' member `i` records and nothing on the refused pools. A GET reads it back exact with every
+            /// pool open and with EVERY pair of the `n` write pools lost. DENY: three of them lost is refused
+            /// `IO_INTEGRITY_FAILURE` and releases no byte.
+            fn b2_assert_route_striped(
+                rt: &tokio::runtime::Runtime,
+                bed: &crate::exec::serve::drive_tests::ec_tests::Bed,
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                body: &[u8],
+                n: usize,
+                stripes: usize,
+            ) {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let sha = |b: &[u8]| {
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+                        .as_ref()
+                        .to_vec()
+                };
+                let len = body.len() as u64;
+                let k = u8::try_from(n - 2).unwrap();
+                let rs = len.div_ceil(stripes as u64 * u64::from(k));
+                let ds: Vec<_> = mem
+                    .rows_of::<StripeDescriptorBody>()
+                    .iter()
+                    .map(|d| decode_stripe_descriptor(d.as_bytes()).unwrap())
+                    .collect();
+                assert_eq!(
+                    ds.len(),
+                    stripes,
+                    "one StripeDescriptor (0x25) row per stripe"
+                );
+                let mut total = 0u64;
+                for d in &ds {
+                    assert_eq!(
+                        (d.coding_scheme, d.k, d.m, d.members.len()),
+                        (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2, n),
+                        "k' = n - m, m kept"
+                    );
+                    assert_eq!(d.fragment_length, rs, "the even cut");
+                    total += d.stripe_data_length;
+                }
+                assert_eq!(total, len, "the stripes are the whole part");
+                // each stripe's group digest is its own slice's (owner ruling 1(c)), by the test's own digests
+                let whole = sha(body);
+                let mut slices: Vec<Vec<u8>> = (0..stripes)
+                    .map(|j| {
+                        let a = (j as u64 * u64::from(k) * rs) as usize;
+                        let b = ((j as u64 + 1) * u64::from(k) * rs).min(len) as usize;
+                        sha(&body[a..b])
+                    })
+                    .collect();
+                let mut groups: Vec<Vec<u8>> = ds.iter().map(|d| d.group_sha256.to_vec()).collect();
+                if stripes > 1 {
+                    assert!(
+                        groups.iter().all(|g| *g != whole),
+                        "never the part's digest"
+                    );
+                }
+                slices.sort();
+                groups.sort();
+                assert_eq!(groups, slices, "each stripe's group is its own slice");
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    stripes * n,
+                    "k' data and m parity records per stripe, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    let d = ds
+                        .iter()
+                        .find(|d| d.stripe_id.to_vec() == s.stripe_id)
+                        .expect("its stripe has a descriptor");
+                    assert_eq!(e.record_id, d.members[i].record_id.to_vec(), "member {i}");
+                    assert_eq!(
+                        e.placements.len(),
+                        1,
+                        "member {i}: one placement, no copies"
+                    );
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: pool p holds member p of every stripe, nothing on a refused pool
+                let scanned = rt.block_on(on_pools(bed));
+                for (p, held) in scanned.iter().enumerate() {
+                    if p < n {
+                        let mut want: Vec<[u8; 16]> =
+                            ds.iter().map(|d| d.members[p].record_id).collect();
+                        let mut got: Vec<[u8; 16]> = held.iter().map(|r| *r.as_bytes()).collect();
+                        want.sort_unstable();
+                        got.sort_unstable();
+                        assert_eq!(got, want, "pool {p}: member {p} of every stripe");
+                    } else {
+                        assert!(
+                            held.is_empty(),
+                            "refused pool {p} took a write: {scanned:?}"
+                        );
+                    }
+                }
+                let m = rt.block_on(ec_plain_measure(bed, mem, KEY, body));
+                assert!(
+                    m.coded
+                        && m.descriptors == stripes
+                        && m.data == stripes * (n - 2)
+                        && m.parity == stripes * 2,
+                    "coded k'+2 in {stripes} stripes, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..n {
+                    for b in a + 1..n {
+                        let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [n - 3, n - 2, n - 1], [0, 2, n - 1]] {
+                    let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
             /// EC-PLAIN-CASE (d), CONVERTED by S4.12 D1 (operator q127, XO 15 November 2026; it asserted the interim
             /// 3 copies for five write pools): through the REAL `route_put_with` on six real CP-014 pools (so the
             /// start's `parse_layout` accepts 4+2: six pool roots) of which pool 5 is past its 80 % high-water (the
@@ -7668,30 +7829,56 @@ mod bed_rerun {
                 }
             }
 
-            /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
-            /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
-            /// bytes, larger than one stripe (`ec_limits` answers `MultiStripe`), is never coded and never one copy:
-            /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
-            /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
+            /// S4.12 B1 test (4), CONVERTED by S4.12b B2 (it asserted B1's interim rule, a part over one stripe stays 3
+            /// copies; B2 codes a part within one page in several stripes), through the REAL `route_put_with`
+            /// ([`b1_route_part_and_complete`] at 128-byte records, so one stripe is 512 bytes). ALLOW: an UploadPart of
+            /// 1000 bytes, over one stripe and within one page (`ec_limits`: 2 stripes of 4 records of 125 bytes), is
+            /// coded by its part commit as two 4+2 stripes, never copied: two `0x25` rows, each stripe's 6 members on
+            /// the 6 pools (CP-014's scan), each its own group digest; after CompleteMultipartUpload the object reads
+            /// back exact with every pair of the six pools lost. DENY: three lost releases nothing
+            /// ([`b2_assert_route_striped`]).
             #[test]
-            fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
+            fn s412b_b2_a_part_over_one_stripe_is_coded_as_two_4_plus_2_stripes() {
+                let limits = EngineLimits {
+                    record_size: 128,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits)
+                        .map(|l| 1000u64.div_ceil(l.record_size)),
+                    Ok(8),
+                    "harness: the part is two stripes within one page"
+                );
+                assert!(1000 > 4 * limits.record_size, "harness: over one stripe");
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b2-over", limits);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 6, 2);
+            }
+
+            /// S4.12b B2 PRESERVE (Rob q125; S4.12b A2 not built), through the REAL `route_put_with`
+            /// ([`b1_route_part_and_complete`] at 50-byte records): an UploadPart of 1000 bytes needs 20 records, 5
+            /// stripes, more than one page holds (`ec_limits` answers `MultiStripe`), so it is never coded and never
+            /// one copy: 3 full copies on pools 0, 1 and 2 (20 records, each with 3 placements, no descriptor or
+            /// parity), read back after Complete with any 2 of them lost and refused with all 3.
+            #[test]
+            fn s412b_b2_a_part_over_one_page_stays_three_copies() {
+                use nv_stx_object_io::pipeline::ec::{EcPlain, ec_limits};
+
                 use crate::exec::serve::drive_tests::ec_tests::{
                     assert_three_copies, ec_plain_measure,
                 };
 
                 let limits = EngineLimits {
-                    record_size: 128,
+                    record_size: 50,
                     ..RECORD_PATH
                 };
-                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
-                // over one stripe (k x the record size) on its own
-                assert!(
-                    1000 > 4 * limits.record_size,
-                    "harness: the part is over one stripe"
+                assert_eq!(
+                    ec_limits(1000, 4, &limits).map(|_| ()),
+                    Err(EcPlain::MultiStripe),
+                    "harness: the part is over one page of stripes"
                 );
-                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b2-page", limits);
                 let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 8, "a part over one stripe, completed");
+                assert_three_copies(&m, 20, "a part over one page, completed");
             }
 
             /// S4.12 D1 x B1, through the REAL `route_put_with` ([`b1_route_part_and_complete_on`] at the record path,
@@ -7706,37 +7893,34 @@ mod bed_rerun {
                 d1_assert_route_coded(&rt, &bed, &mem, &body, 5);
             }
 
-            /// S4.12 D1 x B1, PRESERVE (the part-size rule takes the stripe's own k'), through the REAL
-            /// `route_put_with` at 300-byte records with pool 5 past high-water: the 1000-byte part fits one 4+2 stripe
-            /// (4 x 300 >= 1000, coded on six pools) but not one 3+2 stripe (3 x 300 < 1000: `ec_limits` with k' = 3
-            /// answers `MultiStripe`), so it is never coded short of its own stripe and never one copy: 3 full copies on
-            /// pools 0, 1 and 2 (4 records, each with 3 placements, no descriptor or parity), read back after Complete
-            /// with any 2 of them lost and refused with all 3.
+            /// S4.12 D1 x B1, CONVERTED by S4.12b B2 (it asserted that a part over one k' stripe stays 3 copies; B2 codes
+            /// a part within one page in several stripes of the plan's own k'), through the REAL `route_put_with` at
+            /// 300-byte records with pool 5 past high-water (five write pools). ALLOW: the 1000-byte part is over one
+            /// 3+2 stripe (3 x 300 < 1000) and within one page, so `ec_limits` with k' = 3 cuts it into 2 stripes of 3
+            /// records of 167 bytes, and its part commit codes it as two 3+2 stripes on pools 0..5, nothing on pool 5
+            /// (CP-014's scan), never copied; after Complete it reads back with every pair of the 5 lost. DENY: 3 of
+            /// them lost releases nothing ([`b2_assert_route_striped`]).
             #[test]
-            fn s412_d1_a_part_on_five_write_pools_over_k_prime_records_is_three_copies() {
+            fn s412b_b2_a_part_on_five_write_pools_over_one_k_prime_stripe_is_two_3_plus_2_stripes()
+            {
                 use nv_stx_object_io::pipeline::ec::ec_limits;
-
-                use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, ec_plain_measure,
-                };
 
                 let limits = EngineLimits {
                     record_size: 300,
                     ..RECORD_PATH
                 };
                 assert!(
-                    ec_limits(1000, 4, &limits).is_ok(),
-                    "harness: the part fits one 4+2 stripe"
-                );
-                // S4.12b A1 merge: `exec::ec::limits` copies a part over one stripe of the plan's k' records
-                assert!(
                     1000 > 3 * limits.record_size,
                     "harness: the part is over one 3+2 stripe"
                 );
+                assert_eq!(
+                    ec_limits(1000, 3, &limits).map(|l| l.record_size),
+                    Ok(167),
+                    "harness: two stripes of 3 records"
+                );
                 let (bed, mem, body, rt) =
-                    b1_route_part_and_complete_on("d1-part-over", limits, &[5]);
-                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 4, "a part over k' records on five write pools");
+                    b1_route_part_and_complete_on("b2-d1-part", limits, &[5]);
+                b2_assert_route_striped(&rt, &bed, &mem, &body, 5, 2);
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject

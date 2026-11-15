@@ -19,7 +19,7 @@
 //!
 //! Rob q125 (14 November 2026): anything this slice does not code (a body of more stripes than one page holds, the
 //! stream lane, one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a
-//! sealed or stream-lane session, a multipart part over one stripe, a node without `m + 2` write pools) is never written
+//! sealed or stream-lane session, a multipart part over one page, a node without `m + 2` write pools) is never written
 //! as one copy: it is written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at
 //! debug with its [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
 //!
@@ -28,9 +28,10 @@
 //! the session's cut, the descriptor, publication, the GET rebuild and reclaim) takes `k` from the plan or the
 //! descriptor, never from the layout.
 //!
-//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
-//! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
-//! Complete references its manifest unchanged.
+//! S4.12 B1 / S4.12b B2: an UploadPart within one page is coded as a whole PUT is, in one stripe or several
+//! ([`ec_limits`]' even cut); its stripe rows (the data entries' stripes, the parity entries and owners, one
+//! StripeDescriptor `0x25` per stripe) commit with its part (`super::multipart::commit_part`), and Complete references
+//! its manifest unchanged.
 
 use std::sync::Arc;
 
@@ -131,8 +132,8 @@ pub enum EcPlain {
     /// The body is carried inline in its version (B4).
     Inline,
     /// The body's stripes take more records than one manifest page holds (more than `max_inline_records`, so a body
-    /// over 64 MiB at k = 4 and the 4 MiB record size): the stream lane, which S4.12b A2 codes. A body of several
-    /// stripes within one page is coded ([`ec_limits`]).
+    /// over 64 MiB at k = 4 and the 4 MiB record size): the stream lane, which S4.12b A2 codes. A body or (S4.12b B2) a
+    /// part of several stripes within one page is coded ([`ec_limits`]).
     MultiStripe,
     /// The session is not a fresh whole-object body written as records on the shared lane (held, striped, a stream
     /// lane, already fed).
