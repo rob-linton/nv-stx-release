@@ -16,7 +16,13 @@
 //!    new protection is verified and committed before the old location is released; the old segment is the sweep's,
 //!    after the grace). The placement's `placement_generation` is kept (INV-IO-35 reading of 16 November 2026).
 //!
-//! Parity members (R1b), copies (R1c) and a lost pool with no spare (R1d) are not repaired here.
+//! R1b: a PARITY member a rebuild found unreadable is offered the same way, its fragment re-encoded from the `k` data
+//! fragments by the stripe's coder (the PUT's) and checked against its descriptor CRC32C before it is queued; the same
+//! repair writes it (the PUT wrote parity records with the data records' kind, representation, lease and TLVs). A
+//! parity member is read only by a rebuild, so a parity loss with every data member readable is not found by a GET
+//! (residual: no scrub reads parity yet).
+//!
+//! Copies (R1c) and a lost pool with no spare (R1d) are not repaired here.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -401,7 +401,8 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
 
 impl EcStripe {
     /// S4.12b R1a: offers the rebuilt data member `index` (its bytes checked against the descriptor CRC32C by the
-    /// rebuild) to the host's repair queue, with a verified sibling's header fields; nothing without a queue or a
+    /// rebuild), or since R1b a re-encoded parity member (the PUT wrote both with the same non-physical header fields),
+    /// to the host's repair queue, with a verified sibling's header fields; nothing without a queue or a
     /// sibling (logged), and never more than once per member while queued ([`RepairQueue::offer`]).
     fn offer_repair(&self, index: usize, bytes: &[u8]) {
         let Some(queue) = &self.repair else {
@@ -426,7 +427,7 @@ impl EcStripe {
             tracing::warn!(
                 stripe = ?self.stripe_id,
                 member = index,
-                "io.get: a rebuilt data member has no verified sibling header; it is not offered for repair"
+                "io.get: a rebuilt stripe member has no verified sibling header; it is not offered for repair"
             );
             return;
         };
@@ -451,7 +452,7 @@ impl EcStripe {
             tracing::warn!(
                 stripe = ?self.stripe_id,
                 member = index,
-                "io.get: a lost erasure-coded data member is queued for repair"
+                "io.get: a lost erasure-coded stripe member is queued for repair"
             );
         }
     }
@@ -510,6 +511,8 @@ impl EcStripe {
         let (k, n) = (usize::from(self.k), self.members.len());
         let mut frags: Vec<Option<Vec<u8>>> = vec![None; n];
         let mut missing = vec![lost];
+        // S4.12b R1b: the members whose own read failed here (bound on this node, not a pool absent: that is R1d's)
+        let mut unreadable = Vec::new();
         let mut have = 0usize;
         for (i, (member, scope)) in self.members.iter().zip(scopes).enumerate() {
             if have == k {
@@ -536,7 +539,10 @@ impl EcStripe {
                     }
                     have = have.saturating_add(1);
                 }
-                None => missing.push(i),
+                None => {
+                    missing.push(i);
+                    unreadable.push(i);
+                }
             }
         }
         if have < k || n > 64 {
@@ -579,9 +585,74 @@ impl EcStripe {
             m = self.m,
             "io.get: an erasure-coded record rebuilt from its stripe"
         );
+        self.offer_unreadable(&out, &unreadable);
         let out = Arc::new(out);
         *self.rebuilt.lock().map_err(|_| GetError::Internal)? = Some(Arc::clone(&out));
         Ok(out)
+    }
+
+    /// S4.12b R1b: offers for repair every member this rebuild found unreadable: a data member with its rebuilt bytes,
+    /// a parity member with its parity re-encoded from the `k` data fragments by the stripe's coder (the PUT's), each
+    /// checked against its descriptor CRC32C here (and again by the repair); a coder refusal or a mismatch offers
+    /// nothing (logged), never guessed bytes (SEAM-16 INV-EXT-39).
+    fn offer_unreadable(&self, data: &[Vec<u8>], unreadable: &[usize]) {
+        if self.repair.is_none() || unreadable.is_empty() {
+            return;
+        }
+        let k = usize::from(self.k);
+        for &i in unreadable.iter().filter(|&&i| i < k) {
+            if let Some(bytes) = data.get(i) {
+                self.offer_repair(i, bytes);
+            }
+        }
+        if unreadable.iter().all(|&i| i < k) {
+            return;
+        }
+        // the data fragments zero-padded to the fragment length, as the PUT encoded them (SEAM-04 §3.12)
+        let inputs: Vec<Box<[u8]>> = data
+            .iter()
+            .map(|d| {
+                let mut b = d.clone();
+                b.resize(self.fragment_length, 0);
+                b.into_boxed_slice()
+            })
+            .collect();
+        let outputs: Vec<Box<[u8]>> = (0..self.m)
+            .map(|_| vec![0u8; self.fragment_length].into_boxed_slice())
+            .collect();
+        let parity = match self
+            .coder
+            .encode(self.k, self.m, CoderBufs { inputs, outputs })
+        {
+            Ok(b) if b.outputs.len() == usize::from(self.m) => b.outputs,
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    "io.get: the stripe's parity could not be re-encoded; an unreadable parity member is not offered for repair"
+                );
+                return;
+            }
+        };
+        for &i in unreadable.iter().filter(|&&i| i >= k) {
+            let (Some(p), Some(member)) = (
+                i.checked_sub(k).and_then(|j| parity.get(j)),
+                self.members.get(i),
+            ) else {
+                continue;
+            };
+            let Some(bytes) = p.get(..member.span) else {
+                continue;
+            };
+            if crc32c(bytes) != member.crc {
+                tracing::warn!(
+                    stripe = ?self.stripe_id,
+                    member = i,
+                    "io.get: a re-encoded parity member differs from its descriptor CRC32C; it is not offered for repair"
+                );
+                continue;
+            }
+            self.offer_repair(i, bytes);
+        }
     }
 }
 
