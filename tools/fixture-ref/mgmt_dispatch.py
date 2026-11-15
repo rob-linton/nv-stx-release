@@ -146,8 +146,8 @@ MIN = dict(op=b"a.b", chain=(), if_match=None, body=b"", deadline=1)
 # one query parameter (on MIN, so each case below breaks exactly one rule of fields 5-7)
 SYSTEM = dict(MIN, chain=((KIND_SYSTEM, CLUSTER),), path=((b"ingress_group_id", GROUP_TEXT),),
               query=((b"frontend", b"fe1"),))
-# 8 path parameters at every bound: unique names p0..p6 and one of 64 bytes, 128-byte printable values (` ~`)
-PATH_8 = tuple((b"p%d" % i, b" ~" * 64) for i in range(7)) + ((b"a" + b"_" * 63, b"x"),)
+# 8 path parameters at every bound: unique names p0..p6 and one of 64 bytes, 128-byte visible values (`!~`: no space, nv-stx3's SEAM-17 ruling)
+PATH_8 = tuple((b"p%d" % i, b"!~" * 64) for i in range(7)) + ((b"a" + b"_" * 63, b"x"),)
 
 CASES = [
     # name, op, expect, why, bytes

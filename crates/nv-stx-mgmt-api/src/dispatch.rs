@@ -516,7 +516,7 @@ pub struct ParamsBreach {
 /// (S5.8 slice 1, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7.
 ///
 /// - **`path_params`:** at most [`MAX_PATH_PARAMS`] entries; names unique and matching `[a-z][a-z0-9_]{0,63}`; values
-///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII (0x20..=0x7E) with no `/`.
+///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of visible ASCII (0x21..=0x7E: no space) with no `/`.
 /// - **`query`:** at most [`MAX_PARAMS`] entries; names 1..=[`MAX_PARAM_NAME_BYTES`] bytes; values at most
 ///   [`MAX_PARAM_VALUE_BYTES`] bytes.
 ///
@@ -564,7 +564,7 @@ pub fn params_breach(path_params: &[Param], query: &[Param]) -> Result<(), Param
         if !p
             .value
             .bytes()
-            .all(|c| (0x20..=0x7e).contains(&c) && c != b'/')
+            .all(|c| (0x21..=0x7e).contains(&c) && c != b'/')
         {
             return Err(breach(path, "value_charset"));
         }

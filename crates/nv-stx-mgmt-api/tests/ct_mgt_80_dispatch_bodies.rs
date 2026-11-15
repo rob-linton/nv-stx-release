@@ -162,7 +162,7 @@ fn expected_request(name: &str) -> DispatchRequest {
         "req-system-params" => system(),
         "req-path-params-8" => DispatchRequest {
             path_params: (0..7)
-                .map(|i| p(&format!("p{i}"), &" ~".repeat(64)))
+                .map(|i| p(&format!("p{i}"), &"!~".repeat(64)))
                 .chain([p(&format!("a{}", "_".repeat(63)), "x")])
                 .collect(),
             ..system()
@@ -738,14 +738,14 @@ fn s58_path_params_query_and_the_system_chain() {
     // nv-stx3's ruling change (16 November 2026): System = 4; 3 is Bucket's (#2394), never System's
     assert_eq!(ScopeKind::System as i32, 4);
     assert!(ScopeKind::try_from(3).is_err());
-    // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte printable values (space and
-    // `~` included); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
+    // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte visible values (`!` and
+    // `~`, the range's ends); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
     let long_name = format!("a{}", "_".repeat(MAX_PARAM_NAME_BYTES - 1));
     let mut path_at: Vec<Param> = (0..MAX_PATH_PARAMS - 1)
         .map(|i| {
             p(
                 &format!("p{i}"),
-                &" ~".repeat(MAX_PATH_PARAM_VALUE_BYTES / 2),
+                &"!~".repeat(MAX_PATH_PARAM_VALUE_BYTES / 2),
             )
         })
         .collect();
@@ -763,7 +763,7 @@ fn s58_path_params_query_and_the_system_chain() {
     let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), "v"))
         .collect();
-    let bad_path: [(&str, Vec<Param>); 12] = [
+    let bad_path: [(&str, Vec<Param>); 13] = [
         ("9 entries", nine),
         ("uppercase name", vec![p("Ingress", "v")]),
         ("leading digit", vec![p("1a", "v")]),
@@ -772,6 +772,7 @@ fn s58_path_params_query_and_the_system_chain() {
         ("65-byte name", vec![p(&format!("{long_name}x"), "v")]),
         ("repeated name", vec![p("a", "v"), p("a", "w")]),
         ("slash", vec![p("a", "ig_x/y")]),
+        ("space", vec![p("a", "ig x")]),
         ("tab", vec![p("a", "ig\tx")]),
         ("DEL", vec![p("a", "ig\u{7f}")]),
         ("empty value", vec![p("a", "")]),
@@ -851,6 +852,7 @@ fn s58_params_breach_names_the_bound() {
             "value_length",
         ),
         (vec![p("a", "ig_x/y")], "value_charset"),
+        (vec![p("a", "ig x")], "value_charset"),
         (vec![p("a", "ig\tx")], "value_charset"),
         (vec![p("a", "ig\u{7f}")], "value_charset"),
     ];
