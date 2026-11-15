@@ -444,6 +444,66 @@ pub fn effective_permission(
     )
 }
 
+/// (S4.21 `internal.auz.evaluate`; nv-stx7's condition 3 on PR/auz-evaluate) The assurance level an evaluate
+/// dispatch decides at: the request carries none, so the floor. An action whose `min_assurance` is above it is a
+/// [`Permission::StepUp`], which [`evaluate_permits`] never counts as permission. Raising it needs the session's
+/// assurance on the wire (owed).
+pub const EVALUATE_ASSURANCE: u8 = 1;
+
+/// (S4.21) Storage's `internal.auz.evaluate` decision over what it read itself: whether `principal`, homed `home` and
+/// `Active` (the caller has already checked its row and generation), may perform `target.action` holding `bindings` at
+/// `now_ns`. [`effective_permission`] at [`EVALUATE_ASSURANCE`], with no implicit tenant-root grant (the evaluate read
+/// holds no TenantRecord; owed). Only [`Permission::Allow`] is `true`; a step-up or a deny is `false`.
+#[must_use]
+pub fn evaluate_permits(
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    evaluate_permits_over(
+        crate::catalogue::ACTIONS,
+        crate::catalogue::BUILTIN_ROLES,
+        principal,
+        home,
+        target,
+        bindings,
+        now_ns,
+    )
+}
+
+/// [`evaluate_permits`] over explicit catalogues (the tests add synthetic rows).
+pub(crate) fn evaluate_permits_over(
+    actions: &[crate::catalogue::ActionRow],
+    roles: &[crate::catalogue::BuiltinRole],
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    let view = PrincipalView {
+        id: principal,
+        home,
+        active: true,
+        assurance: EVALUATE_ASSURANCE,
+        active_tenant_root_of: None,
+    };
+    matches!(
+        evaluate(
+            IMPLICIT_TENANT_ROOT_KEY_ADMIN,
+            actions,
+            roles,
+            &view,
+            target,
+            bindings,
+            now_ns,
+        ),
+        Permission::Allow(_)
+    )
+}
+
 /// Whether every condition of a binding holds for `principal` and `target` at `now_ns`.
 fn conditions_hold(cs: &[Condition], p: &PrincipalView, t: &AuthzTarget, now_ns: u64) -> bool {
     let now_ms = now_ns / 1_000_000;

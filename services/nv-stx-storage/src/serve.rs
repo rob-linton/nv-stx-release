@@ -453,7 +453,9 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        match start_and_serve(cfg, read).await {
+        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
+        // start grows it further (train-20261114T234830Z)
+        match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
@@ -997,6 +999,11 @@ pub(crate) async fn product_prestart(
                     e.s1_boot(),
                     time,
                     crate::scc_metadata::backup_policy::backup_development(cfg),
+                    // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
+                    start
+                        .bootstrap
+                        .as_ref()
+                        .map(crate::product_start::Checked::digest),
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());

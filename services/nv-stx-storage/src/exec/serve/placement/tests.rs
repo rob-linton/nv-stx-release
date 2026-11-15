@@ -309,3 +309,74 @@ fn the_guard_refuses_a_stale_epoch_or_a_pool_no_longer_active() {
     // and both see the same current snapshot accepted
     assert_eq!(place_one(&seen, &seen, POOL, [1; 16]), Ok(()));
 }
+
+/// WP-D3-05 slice 1: two open pools, `free_a` and `free_b` bytes free, as the data path's pools and write scopes.
+fn two_pools(free_a: u64, free_b: u64) -> Vec<super::super::PoolData> {
+    [(free_a, 0xA0u8), (free_b, 0xB0u8)]
+        .into_iter()
+        .map(|(free, id)| super::super::PoolData {
+            id: [id; 16],
+            allocations: Vec::new(),
+            placement: Some(pool(free).0),
+        })
+        .collect()
+}
+
+fn scopes_of(pools: &[super::super::PoolData]) -> Vec<(super::super::DriveId, ())> {
+    pools.iter().map(|p| (p.id, ())).collect()
+}
+
+/// WP-D3-05 slice 1: once read, the emptier pool is the home of every PUT, whatever the rotation cursor.
+#[test]
+fn the_home_of_two_pools_with_unequal_free_space_is_the_emptier_one() {
+    let pools = two_pools(30 * GIB, 90 * GIB);
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..8 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, 1, "cursor {cursor}: the pool with 90 GiB free");
+        assert!(!is_round_robin(&pick));
+    }
+}
+
+/// WP-D3-05 slice 1: with no reading (or a stale one) the home is main's plain rotation, never a guess at room.
+#[test]
+fn without_a_fresh_reading_the_home_is_the_plain_rotation() {
+    let pools = two_pools(30 * GIB, 90 * GIB);
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..4 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, cursor % 2, "never read: rotation");
+        assert!(is_round_robin(&pick));
+    }
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let later = now + CAPACITY_STALE + Duration::from_secs(1);
+    let pick = home_of(&pools, &scopes, later, 1);
+    assert_eq!(pick.index, 1);
+    assert!(
+        is_round_robin(&pick),
+        "a reading older than CAPACITY_STALE is unknown"
+    );
+}
+
+/// WP-D3-05 slice 1: equal pools rotate exactly as main did.
+#[test]
+fn equal_pools_rotate_as_before() {
+    let pools = two_pools(50 * GIB, 50 * GIB);
+    for p in &pools {
+        p.placement.as_ref().unwrap().refresh();
+    }
+    let scopes = scopes_of(&pools);
+    let now = Instant::now();
+    for cursor in 0..4 {
+        let pick = home_of(&pools, &scopes, now, cursor);
+        assert_eq!(pick.index, cursor % 2);
+        assert!(!is_round_robin(&pick));
+    }
+}

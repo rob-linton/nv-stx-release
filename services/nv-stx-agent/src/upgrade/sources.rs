@@ -207,6 +207,9 @@ impl CardSources {
 }
 
 impl PlanSources for CardSources {
+    fn target_identity(&self, i: &PlanInputs<'_>) -> Check {
+        start::manifest_identity(i)
+    }
     fn cpu_bsp_abi(&self, i: &PlanInputs<'_>) -> Check {
         if let Some(f) = self.unprobed() {
             return Check::Fail(
