@@ -1452,32 +1452,14 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         mut buf: Vec<u8>,
     ) -> Result<(Representation, Vec<u8>, Vec<Tlv>), NvStxError> {
         let len = u64::try_from(buf.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let before = nv_stx_format::record::RecordHeaderV1 {
-            required_features: 0,
-            optional_features: 0,
-            kind: RecordKind::DataChunk,
-            representation_version: RAW.representation_version,
-            chunking_code: RAW.chunking.code,
-            chunking_version: RAW.chunking.version,
-            checksum_code: RAW.checksum_code,
-            compression_code: RAW.compression.code,
-            compression_version: RAW.compression.version,
-            encryption_code: RAW.encryption.code,
-            encryption_version: RAW.encryption.version,
-            tenant: *self.scope.tenant.as_bytes(),
-            namespace: *self.scope.namespace.as_bytes(),
-            security_domain: *self.security_domain.as_bytes(),
-            record_id: *record_id.as_bytes(),
-            allocation_id: [0; 16],
-            allocation_generation: 0,
-            segment_generation: 0,
-            logical_length: len,
-            stored_length: len,
-            check_block_size: 0,
-            record_sequence: 0,
-            staging_lease_id: [0; 16],
-            tlvs: vec![self.profile_context.clone()],
-        };
+        let before = data_header(
+            *self.scope.tenant.as_bytes(),
+            *self.scope.namespace.as_bytes(),
+            *self.security_domain.as_bytes(),
+            *record_id.as_bytes(),
+            len,
+            vec![self.profile_context.clone()],
+        );
         let mut header = before.clone();
         let sealer = self
             .sealer
@@ -1495,7 +1477,48 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         };
         Ok((representation, buf, header.tlvs))
     }
+}
 
+/// The header of a raw kind-1 data record of `len` bytes as a sealer receives it (every AAD field set, the physical
+/// fields zero). S4.12b C1: a sealed stripe's rebuilt member is framed from it too, with the escrowed suite and TLVs, so
+/// the open binds the AAD its seal bound (SEAM-04 §3.11).
+pub(super) fn data_header(
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+    security_domain: [u8; 16],
+    record_id: [u8; 16],
+    len: u64,
+    tlvs: Vec<Tlv>,
+) -> nv_stx_format::record::RecordHeaderV1 {
+    nv_stx_format::record::RecordHeaderV1 {
+        required_features: 0,
+        optional_features: 0,
+        kind: RecordKind::DataChunk,
+        representation_version: RAW.representation_version,
+        chunking_code: RAW.chunking.code,
+        chunking_version: RAW.chunking.version,
+        checksum_code: RAW.checksum_code,
+        compression_code: RAW.compression.code,
+        compression_version: RAW.compression.version,
+        encryption_code: RAW.encryption.code,
+        encryption_version: RAW.encryption.version,
+        tenant,
+        namespace,
+        security_domain,
+        record_id,
+        allocation_id: [0; 16],
+        allocation_generation: 0,
+        segment_generation: 0,
+        logical_length: len,
+        stored_length: len,
+        check_block_size: 0,
+        record_sequence: 0,
+        staging_lease_id: [0; 16],
+        tlvs,
+    }
+}
+
+impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// WP-M0-20 4c slice 2b: [`Self::write_pending`] for a sealed session. Each gathered record is sealed in its own
     /// buffer by the session's sealer, then the batch is written in one `write_records` call (one `fdatasync`), each
     /// record under the suite the sealer applied and with its key TLVs. A failure of any seal fails the session before

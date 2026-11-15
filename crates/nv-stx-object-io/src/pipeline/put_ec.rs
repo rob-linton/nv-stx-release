@@ -11,18 +11,20 @@
 use std::sync::Arc;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::Representation;
 use nv_stx_encoded_store::store::{EncodedStore, StoreOps, StoreScope, WriteIo};
 use nv_stx_errors::{NvStxError, err, io};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::desc::MediaClass;
-use nv_stx_format::record::RecordKind;
+use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, TLV_EC_ESCROW, encode_escrow};
+use nv_stx_format::record::{RecordKind, TLV_CRITICAL, TLV_EC_FRAGMENT, Tlv};
 use nv_stx_format::segment::LaneClass;
 use nv_stx_format::stripe::{
     CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
     StripeFragment, StripeMember, encode_stripe_descriptor,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{EcGroupId, SecurityDomainId};
+use nv_stx_types::id::{EcGroupId, RecordId, SecurityDomainId};
 
 use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, ParityCoder};
@@ -102,9 +104,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.inline.is_some()
             || self.holds_record()
             || self.stream.is_some()
-            // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
-            || self.sealer.is_some()
             || self.cutter.received() > 0
+        {
+            return plain(EcPlain::Session);
+        }
+        // S4.12b C1 (the SEAM-04 owner's format-advance ruling): a sealed stripe writes kind-3 parity with its members'
+        // escrow, StorageFormatVersion 2, so only for a namespace pinned at 2 or later (the kernel's per-request format,
+        // no second switch); below that a sealed PUT stays m + 1 sealed copies
+        if self.sealer.is_some()
+            && ctx.storage_format().0 < nv_stx_format::ec_fragment::STORAGE_FORMAT_V2
         {
             return plain(EcPlain::Session);
         }
@@ -196,6 +204,26 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .map(super::Payload::into_flat)
             .collect();
         let rs = usize::try_from(self.record_size).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // S4.12b C1: encrypt, then code (the SEAM-04 owner's q125 ruling). A sealed session seals each data record first,
+        // under its own record ID (in its AAD), and the parity is computed over the ciphertext, so a member rebuilt from
+        // the stripe is exactly the ciphertext its tag covers (SEAM-05 INV-IO-09: no data byte is written unsealed)
+        let mut sealed: Vec<SealedMember> = Vec::new();
+        let payloads = if self.sealer.is_some() {
+            let mut out = Vec::with_capacity(payloads.len());
+            for p in payloads {
+                let record_id = ids.record_id()?;
+                let (representation, buf, tlvs) = self.seal_record(record_id, p)?;
+                sealed.push(SealedMember {
+                    record_id,
+                    representation,
+                    tlvs,
+                });
+                out.push(buf);
+            }
+            out
+        } else {
+            payloads
+        };
         let Self {
             ec,
             receipts,
@@ -246,13 +274,58 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let payloads = data;
         let stripe_id = ids.ec_group_id()?;
         let rs64 = self_len(rs)?;
+        // a sealed stripe's parity is kind 3 with EC_FRAGMENT and the data members' escrow (StorageFormatVersion 2)
+        let escrow = if sealed.is_empty() {
+            None
+        } else {
+            let stripe_data_length = payloads
+                .iter()
+                .try_fold(0u64, |n, p| n.checked_add(self_len(p.len()).ok()?));
+            let (coding_scheme, coding_matrix_version) = s.coder.scheme();
+            Some(ParityEscrow {
+                fragment: EcFragment {
+                    stripe_id: *stripe_id.as_bytes(),
+                    coding_scheme,
+                    coding_matrix_version,
+                    k: s.k,
+                    m: s.m,
+                    fragment_index: s.k,
+                    stripe_data_length: stripe_data_length
+                        .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+                    fragment_length: rs64,
+                    stripe_generation: 1,
+                    topology_generation: s.topology_generation,
+                },
+                escrow: escrow_value(&sealed)?,
+            })
+        };
         let mut members = Vec::with_capacity(k.saturating_add(m));
         let mut fragments = Vec::with_capacity(k.saturating_add(m));
         let mut records = Vec::with_capacity(k.saturating_add(m));
         for (i, payload) in payloads.into_iter().chain(parity).enumerate() {
             let index = u8::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let span = u32::try_from(payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-            let record_id = ids.record_id()?;
+            let (record_id, kind, representation, tlvs) = match (sealed.get(i), &escrow) {
+                // a sealed data member: its own ID, the suite the sealer applied and its sealing TLVs
+                (Some(d), _) => (
+                    d.record_id,
+                    RecordKind::DataChunk,
+                    d.representation,
+                    d.tlvs.clone(),
+                ),
+                (None, Some(p)) => (
+                    ids.record_id()?,
+                    RecordKind::EcFragment,
+                    RAW,
+                    p.tlvs(profile_context, index)?,
+                ),
+                (None, None) => (
+                    ids.record_id()?,
+                    RecordKind::DataChunk,
+                    RAW,
+                    vec![profile_context.clone()],
+                ),
+            };
             members.push(StripeMember {
                 record_id: *record_id.as_bytes(),
                 group_offset: u64::from(index)
@@ -267,13 +340,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             });
             records.push(OwnedRecord {
                 record_id,
-                kind: RecordKind::DataChunk,
+                kind,
                 security_domain: *security_domain,
-                representation: RAW,
+                representation,
                 logical_length: u64::from(span),
                 payload,
                 parts: Vec::new(),
-                tlvs: vec![profile_context.clone()],
+                tlvs,
                 staging_lease: *staging_lease,
             });
         }
@@ -313,6 +386,73 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         });
         Ok(())
     }
+}
+
+/// A sealed stripe's data member, sealed before the parity is computed: its ID, the suite the sealer applied and its
+/// header's TLVs (PROFILE_CONTEXT then the sealer's key TLVs, in header order).
+struct SealedMember {
+    record_id: RecordId,
+    representation: Representation,
+    tlvs: Vec<Tlv>,
+}
+
+/// What every parity record of a sealed stripe carries besides its PROFILE_CONTEXT: its `EC_FRAGMENT` (all but the
+/// index are the stripe's) and the `EC_ESCROW` value of the stripe's `k` data members.
+struct ParityEscrow {
+    fragment: EcFragment,
+    escrow: Vec<u8>,
+}
+
+impl ParityEscrow {
+    /// Parity fragment `index`'s TLVs: PROFILE_CONTEXT, EC_FRAGMENT and EC_ESCROW, each CRITICAL and outside the AAD
+    /// (SEAM-04 §3.9, §3.12; parity is raw, so it has no AAD of its own).
+    fn tlvs(&self, profile_context: &Tlv, index: u8) -> Result<Vec<Tlv>, NvStxError> {
+        let fragment = EcFragment {
+            fragment_index: index,
+            ..self.fragment
+        }
+        .encode()
+        .map_err(|_| refuse(err::ERR_INTERNAL))?;
+        Ok(vec![
+            profile_context.clone(),
+            Tlv {
+                typ: TLV_EC_FRAGMENT,
+                flags: TLV_CRITICAL,
+                value: fragment,
+            },
+            Tlv {
+                typ: TLV_EC_ESCROW,
+                flags: TLV_CRITICAL,
+                value: self.escrow.clone(),
+            },
+        ])
+    }
+}
+
+/// The `EC_ESCROW` value of a sealed stripe's data members, in member order: each one's record ID, suite and header
+/// TLVs exactly as sealed, so a rebuilt member is framed with the header its tag was computed over (the SEAM-04 owner's
+/// q125 ruling 1(a)).
+///
+/// # Errors
+/// `ERR_INTERNAL` when the codec refuses the escrow (a sealer's TLVs outside the escrowable set): nothing is written.
+fn escrow_value(sealed: &[SealedMember]) -> Result<Vec<u8>, NvStxError> {
+    let entries: Vec<EscrowEntry> = sealed
+        .iter()
+        .map(|d| EscrowEntry {
+            record_id: *d.record_id.as_bytes(),
+            encryption_code: d.representation.encryption.code,
+            encryption_version: d.representation.encryption.version,
+            tlvs: d.tlvs.clone(),
+        })
+        .collect();
+    encode_escrow(&entries).map_err(|e| {
+        tracing::error!(
+            err.code = "ERR_INTERNAL",
+            pf.code = e.code(),
+            "io.put: a sealed stripe's escrow does not encode; nothing is written"
+        );
+        refuse(err::ERR_INTERNAL)
+    })
 }
 
 /// `n` as a u64 (checked).

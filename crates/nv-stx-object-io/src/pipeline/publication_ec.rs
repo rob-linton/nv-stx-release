@@ -11,6 +11,7 @@ use nv_stx_format::stripe::decode_stripe_descriptor;
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
 
+use super::super::put::RAW;
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
@@ -51,6 +52,17 @@ pub(super) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         {
             return Err(bad());
         }
+    }
+    // S4.12b C1 (SEAM-04 owner's q125 condition 4): the data members carry one representation (the bucket's suite, or
+    // raw), and parity is always raw: it is computed over the members' stored bytes and needs no key (INV-PF-05)
+    let data_repr = req.receipts.first().map(|r| r.representation);
+    if req
+        .receipts
+        .iter()
+        .any(|r| Some(r.representation) != data_repr)
+        || ec.parity.iter().any(|p| p.representation != RAW)
+    {
+        return Err(bad());
     }
     Ok(())
 }

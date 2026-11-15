@@ -2,7 +2,8 @@
 //! one-stripe body into exactly `k` records.
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
-//! (more than one stripe, a multipart part, a sealed or stream-lane session, one that cuts into fewer than `k` records,
+//! (more than one stripe, a multipart part, a sealed session of a namespace below StorageFormatVersion 2 (S4.12b C1),
+//! a stream-lane session, one that cuts into fewer than `k` records,
 //! an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `k + m` pools take the
 //! namespace's writes) is written as `m + 1` full copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer
 //! than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written

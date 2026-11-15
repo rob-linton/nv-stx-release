@@ -2192,7 +2192,7 @@ async fn ec_plain_case_c_sealed_session() {
     .unwrap();
     assert!(
         !s.set_ec(&enc, w.coded.unwrap()).unwrap(),
-        "harness: a sealed session is not coded"
+        "S4.12b C1 DENY: a sealed session of a StorageFormatVersion 1 namespace is not coded"
     );
     assert!(
         s.set_copies(&enc, w.copies.unwrap()).unwrap(),
@@ -2223,6 +2223,189 @@ async fn ec_plain_case_c_sealed_session() {
     let md = publish_ready(&enc, &req, &ready).await;
     let m = ec_plain_measure_with(&bed, &md, key, &body, Some(EC_PLAIN_XOR)).await;
     assert_three_copies(&m, 4, "(c-session) sealed");
+}
+
+/// S4.12b C1: a stand-in for CP-011's sealer that binds the SEAM-04 §3.11 AAD as an AEAD does: it sets the suite 0x0202,
+/// appends KEY_CONTEXT (IN_AAD, naming the record), computes the AAD of the header so far, and keeps
+/// `crc32c(aad ‖ plaintext)` as the "tag" in AEAD_PARAMS; the payload is XORed with the record ID. Its opener
+/// ([`AadXorOpener`]) recomputes the tag over the AAD of the header it is handed, so a rebuilt member opens only when it
+/// is framed with exactly the header its seal bound (identity, lengths, codes and IN_AAD TLVs in header order).
+struct AadXorSealer;
+
+/// The tag [`AadXorSealer`] keeps: CRC32C of the header's AAD then the plaintext.
+fn aad_tag(header: &nv_stx_format::record::RecordHeaderV1, plain: &[u8]) -> Option<[u8; 4]> {
+    let mut aad = Vec::new();
+    nv_stx_format::record::record_aad_into(header, &mut aad).ok()?;
+    aad.extend_from_slice(plain);
+    Some(nv_stx_format::crc32c::crc32c(&aad).to_le_bytes())
+}
+
+/// XORs `buf` with the record ID, repeated.
+fn xor_with(buf: &mut [u8], id: &[u8; 16]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= id[i % 16];
+    }
+}
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for AadXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv,
+        };
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: [&header.record_id[..], &header.record_id[..], &[0x4B; 8]].concat(),
+        });
+        let tag = aad_tag(header, buf)
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())?;
+        xor_with(buf, &header.record_id);
+        header.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            // the tag, then nonce bytes; reserved bytes 28..32 zero (SEAM-04 §3.9)
+            value: [&tag[..], &[0x33; 24], &[0; 4]].concat(),
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+/// [`AadXorSealer`]'s opener: undoes the XOR and checks the tag over the AAD of the header it is handed; on a mismatch
+/// it zeroes the buffer and refuses (`Authentication`), as an AEAD open does.
+struct AadXorOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for AadXorOpener {
+    fn open(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        use nv_stx_object_io::pipeline::seal::OpenError;
+        let kept = header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::record::TLV_AEAD_PARAMS)
+            .and_then(|t| t.value.get(..4));
+        xor_with(buf, &header.record_id);
+        if kept.is_none() || kept != aad_tag(header, buf).as_ref().map(|t| &t[..]) {
+            buf.fill(0);
+            return Err(OpenError::Authentication);
+        }
+        Ok(())
+    }
+}
+
+/// S4.12b C1, ALLOW (a namespace at StorageFormatVersion 2): a sealed one-stripe PUT is coded 4+2, encrypt then code:
+/// the 4 data records are sealed (0x0202) and the 2 parity records raw kind 3 with the members' escrow. A GET reads the
+/// same bytes healthy, and with any one or two pools lost: every lost data record is rebuilt as ciphertext, checked
+/// against the descriptor, framed from a parity record's escrow and opened through the AAD-checking opener (so the
+/// escrow reproduces the sealed header, its IN_AAD TLVs in header order). DENY: three pools lost (beyond m) is refused
+/// with `IO_INTEGRITY_FAILURE` and no byte. (The StorageFormatVersion 1 DENY, still m + 1 sealed copies, is
+/// [`ec_plain_case_c_sealed_session`].)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses_a_third() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-sealed");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"ec-c1-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(
+        s.set_ec(&enc, w.coded.unwrap()).unwrap(),
+        "a sealed session of a StorageFormatVersion 2 namespace is coded"
+    );
+    let mut rids = EcIds(Ids(0xC7, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready.ec().is_some() && ready.copies().is_none(),
+        "coded, not copied"
+    );
+    assert!(
+        ready.receipts().len() == 4
+            && ready
+                .receipts()
+                .iter()
+                .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    // the directory: 4 sealed data entries and 2 raw parity entries, all naming the stripe
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let enc_of = |e: &RecordDirectoryEntry| {
+        e.representation
+            .as_ref()
+            .and_then(|r| r.encryption.as_ref())
+            .map(|t| t.code)
+    };
+    let index = |e: &RecordDirectoryEntry| e.stripe.as_ref().map(|s| s.member_index);
+    assert_eq!(entries.len(), 6);
+    for e in &entries {
+        let i = index(e).expect("every record names the stripe");
+        let want = if i < 4 { 0x0202 } else { 0x0201 };
+        assert_eq!(enc_of(e), Some(want), "member {i}: data sealed, parity raw");
+    }
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [
+        &[0][..],
+        &[3],
+        &[4],
+        &[0, 1],
+        &[0, 4],
+        &[2, 3],
+        &[1, 5],
+        &[4, 5],
+    ] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    for lost in [&[0, 4, 5][..], &[0, 1, 4], &[1, 2, 3]] {
+        for range in [None, Some((RS - 3000, RS + 5000))] {
+            let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
+            refused(&format!("{lost:?} {range:?}"), &got, e);
+        }
+    }
 }
 
 /// A whole-object PUT of `body` at `key` written as 3 copies (Rob q125: `exec::ec::copy_plan` from home pool 0, so on
