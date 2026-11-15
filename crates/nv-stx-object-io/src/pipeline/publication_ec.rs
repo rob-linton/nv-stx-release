@@ -10,7 +10,7 @@
 //! - each stripe's StripeDescriptor `0x25` row holds its SEAM-04 §3.12 descriptor bytes verbatim.
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_format::stripe::decode_stripe_descriptor;
+use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
 
@@ -43,7 +43,7 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     let scope = req.ctx.scope();
     let mut total = 0u64;
     for (j, (s, data)) in ec.stripes.iter().zip(req.receipts.chunks(k)).enumerate() {
-        let d = decode_stripe_descriptor(&s.descriptor).map_err(|_| bad())?;
+        let (d, tag) = decode_stripe_descriptor_authenticated(&s.descriptor).map_err(|_| bad())?;
         // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
         if d.k != ec.k
             || d.m != ec.m
@@ -64,6 +64,11 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         let sealed = data
             .iter()
             .any(|r| r.representation.encryption != RAW.encryption);
+        // S4.12b C2 (SEAM-04 owner's C2 ruling): a stripe whose data members are sealed publishes a tagged (v2)
+        // descriptor, a raw one an untagged (v1) descriptor; the tag itself was computed by this PUT's own authenticator
+        if tag.is_some() != sealed {
+            return Err(bad());
+        }
         let group_ok = if n == 1 && !sealed {
             d.group_sha256 == *req.verdict.digest()
         } else {

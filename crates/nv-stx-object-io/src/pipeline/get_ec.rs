@@ -20,7 +20,6 @@ use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, TLV_EC_ESCROW, decode_escrow};
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::record::{RecordHeaderV1, RecordKind, TLV_EC_FRAGMENT};
-use nv_stx_format::stripe::decode_stripe_descriptor;
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey};
 use nv_stx_metadata::records::record_directory::{
@@ -31,6 +30,7 @@ use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomain
 
 use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
+use super::super::stripe_auth::{DescriptorAuth, DescriptorRefusal, check_descriptor};
 use super::{
     CheckRange, GetError, Integrity, MAX_READ_WINDOW, PlannedRead, RecordCheck, Served,
     Unsupported, VerifyError, Window, expected_from_directory, fetch, md, record_check, reported,
@@ -82,10 +82,18 @@ fn unusable(stripe: &[u8], why: &'static str) {
 }
 
 /// The stripes one plan has read, so the records of one stripe share it.
-#[derive(Default)]
-pub(super) struct StripeCache(Vec<Arc<EcStripe>>);
+pub(super) struct StripeCache(
+    Vec<Arc<EcStripe>>,
+    /// S4.12b C2: the engine's manifest-auth authenticator, a sealed stripe's descriptor tag is checked with.
+    Option<Arc<dyn DescriptorAuth>>,
+);
 
 impl StripeCache {
+    /// An empty cache whose sealed stripes' descriptors are checked with `auth`.
+    pub(super) fn new(auth: Option<Arc<dyn DescriptorAuth>>) -> Self {
+        Self(Vec::new(), auth)
+    }
+
     /// The stripe `sref` names, for the record of `entry`, read once per plan from `snap`, and that record's member
     /// index; `None` when the stripe does not check out (warned), so the record is read without it.
     ///
@@ -112,7 +120,7 @@ impl StripeCache {
             }
             Some(s) => Some(Arc::clone(s)),
             None => {
-                let s = read_stripe(snap, req, coder, raw, sealed).await?;
+                let s = read_stripe(snap, req, coder, raw, sealed, self.1.as_deref()).await?;
                 if let Some(s) = &s {
                     self.0.push(Arc::clone(s));
                 }
@@ -142,6 +150,7 @@ async fn read_stripe<Sn: ReadSnapshot>(
     coder: &Arc<dyn ParityCoder>,
     raw: [u8; 16],
     sealed: bool,
+    auth: Option<&dyn DescriptorAuth>,
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
     let Ok(stripe_id) = EcGroupId::from_bytes(raw) else {
         unusable(&raw, "stripe_id is not an EcGroupId");
@@ -155,9 +164,24 @@ async fn read_stripe<Sn: ReadSnapshot>(
         unusable(&raw, "no StripeDescriptor row");
         return Ok(None);
     };
-    let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
-        unusable(&raw, "the descriptor does not decode");
-        return Ok(None);
+    // S4.12b C2 (SEAM-04 §3.12 [ARCH], the SEAM-04 owner's C2 ruling): a sealed stripe's descriptor is v2 with a tag
+    // that verifies under the domain's manifest-auth key, a raw one's v1; a strip, injection or bad tag is an integrity
+    // failure before any byte, never a read of the record without its stripe
+    let d = match check_descriptor(body.record.as_bytes(), sealed, auth) {
+        Ok(d) => d,
+        Err(DescriptorRefusal::Malformed) => {
+            unusable(&raw, "the descriptor does not decode");
+            return Ok(None);
+        }
+        Err(DescriptorRefusal::Integrity(why)) => {
+            tracing::warn!(
+                stripe = ?raw,
+                why,
+                "io.get: an erasure-coded record's stripe descriptor failed its authentication; refused before any byte"
+            );
+            return Err(GetError::Integrity(Integrity::Stripe));
+        }
+        Err(DescriptorRefusal::Key(e)) => return Err(GetError::Key(e)),
     };
     if d.stripe_id != raw {
         unusable(&raw, "the descriptor names another stripe");

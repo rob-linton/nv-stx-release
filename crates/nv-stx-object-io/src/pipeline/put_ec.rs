@@ -25,13 +25,14 @@ use nv_stx_format::record::{RecordKind, TLV_CRITICAL, TLV_EC_FRAGMENT, Tlv};
 use nv_stx_format::segment::LaneClass;
 use nv_stx_format::stripe::{
     CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    StripeFragment, StripeMember,
 };
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{EcGroupId, RecordId, SecurityDomainId};
 
 use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
+use super::super::stripe_auth::{DescriptorAuth, encode_descriptor};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
     answered_all, bind_store_scope, refuse, seal_record_with,
@@ -50,6 +51,8 @@ pub(super) struct EcState<'s> {
     /// S4.12b A1: the stripes this body cuts into (the planned records over `k`).
     stripes: usize,
     written: Vec<Written>,
+    /// S4.12b C2: the host's manifest-auth authenticator, which a sealed stripe's descriptor is tagged with.
+    auth: Option<Arc<dyn DescriptorAuth>>,
 }
 
 /// A written stripe: its ID, its members and their CRCs in member order, the parity records' receipts, and its data
@@ -197,6 +200,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             _hold: hold,
             stripes,
             written: Vec::with_capacity(stripes),
+            auth: None,
         });
         Ok(true)
     }
@@ -204,6 +208,19 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// Whether this session writes erasure-coded stripes (S4.12 slice 1).
     pub fn erasure_coded(&self) -> bool {
         self.ec.is_some()
+    }
+
+    /// S4.12b C2: injects the manifest-auth authenticator this session's stripe descriptors are tagged with (a sealed
+    /// stripe's descriptor is v2 and refuses without one; a raw stripe's is v1 and never tagged). Whether it was set:
+    /// only after [`Self::set_ec`] took the plan.
+    pub fn set_descriptor_auth(&mut self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        match self.ec.as_mut() {
+            Some(s) => {
+                s.auth = Some(auth);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Writes the next stripe: the `k` gathered records and their `m` parity fragments, one record per pool, all at
@@ -518,6 +535,7 @@ fn self_len(n: usize) -> Result<u64, NvStxError> {
 /// data's SHA-256, or for a one-stripe body the engine's own SHA-256 of the body) and its parity receipts.
 pub(super) fn rows(
     ec: Option<&EcState<'_>>,
+    sealed: bool,
     scope: &StoreScope,
     security_domain: SecurityDomainId,
     record_size: u64,
@@ -560,7 +578,8 @@ pub(super) fn rows(
             fragments: w.fragments.clone(),
             group_sha256,
         };
-        let descriptor = encode_stripe_descriptor(&d).map_err(|_| refuse(err::ERR_INTERNAL))?;
+        // S4.12b C2 (SEAM-04 §3.12 [ARCH]): a sealed stripe's descriptor is v2 with its manifest-auth tag, a raw one's v1
+        let descriptor = encode_descriptor(&d, sealed, s.auth.as_deref())?;
         stripes.push(EcStripeRows {
             stripe_id: w.stripe_id,
             descriptor,
