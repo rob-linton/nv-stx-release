@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Independent reference for the host-journal `0x8050 DevelopmentModeTransition` payload (payload_version 1; SEAM-19
-§3.21; nv-stx3's ruling of 7 November 2026, the payload text a seam note): golden vectors for crates/nv-stx-config
-(`devmode_record`). Written from the payload rules with dcbor_ref.py's hand-encoder (RFC 8949 §4.2.1), never from the
+"""Independent reference for the host-journal `0x8050 DevelopmentModeTransition` payload (payload_versions 1 and 2;
+SEAM-19 §3.21; nv-stx3's rulings of 7 November 2026 (v1) and 14 November 2026 (v2), the payload text a seam note):
+golden vectors for crates/nv-stx-config (`devmode_record`). Written from the payload rules with dcbor_ref.py's hand-encoder (RFC 8949 §4.2.1), never from the
 Rust codec.
 
 Keys: 1 mode (uint, a SEAM-19 §3.21 NodeMode tag: 0 production, 1 entering_development, 2 development, 3 disabling,
@@ -9,13 +9,21 @@ Keys: 1 mode (uint, a SEAM-19 §3.21 NodeMode tag: 0 production, 1 entering_deve
 1..64 bytes of printable ASCII 0x20..0x7e). Keys 1-3 are required. Any other key is refused (the sketch's
 transition_step, workspace, requalification and session ID are not in v1).
 
+v2 is the requalification record (the ProductionIneligible -> Production step) alone: keys 1-4 as v1, mode must be 0
+(production), and key 5 `requalification` is required: a map {1..4 flags, each `true` (a stored false is refused),
+5 rotated_key_epoch (uint >= 1), 6 fresh_admission {1 admission_id bstr 16, 2 issued_at_ms uint, 3 decision_sha256
+bstr 32}}. Every key is required; any other key, at any level, is refused. Key 5 under v1 is UnknownKey.
+
 Lines:
   accept <label> <mode-code> <bytes>
   refuse <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule
   refuse-version <label> <payload_version> <bytes>   refused as UnknownPayloadVersion
+  refuse-v1 <label> <class> <bytes>   (v2 file) refused under payload_version 1
+In the v1 file `refuse` lines decode under payload_version 1; in the v2 file under payload_version 2. Each refuse
+vector breaks exactly one rule.
 <bytes> is parts joined by "+": a part is lowercase hex, or "<hh>*<n>" for n >= 64 copies of the byte hh.
 
-Run: python3 -I tools/fixture-ref/devmode_record_ref.py [--print | --check]
+Run: python3 -I tools/fixture-ref/devmode_record_ref.py [--print | --check | --write]
 """
 
 import os
@@ -26,6 +34,7 @@ from dcbor_ref import N, enc, head  # noqa: E402  (the independent RFC 8949 hand
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "crates", "nv-stx-config", "tests", "vectors", "devmode-record-v1.txt")
+OUT2 = os.path.join(ROOT, "crates", "nv-stx-config", "tests", "vectors", "devmode-record-v2.txt")
 
 MODES = {0: "production", 1: "entering-development", 2: "development", 3: "disabling", 4: "production-ineligible"}
 PRINTABLE = "".join(chr(c) for c in range(0x20, 0x7F))  # the 95 printable ASCII characters
@@ -103,6 +112,113 @@ def noncanonical():
     return out
 
 
+def adm(upd=None):
+    a = {1: bytes([0x5A]) * 16, 2: 1_793_491_200_001, 3: bytes([0xA5]) * 32}
+    a.update(upd or {})
+    return {k: v for k, v in a.items() if v is not None}
+
+
+def rq(upd=None, admission=None):
+    r = {1: True, 2: True, 3: True, 4: True, 5: 4, 6: adm(admission)}
+    r.update(upd or {})
+    return {k: v for k, v in r.items() if v is not None}
+
+
+def rec2(upd=None, rq_upd=None, adm_upd=None):
+    """A requalification by root from a terminal: production at epoch 3 (the disable's), key epoch 4."""
+    r = {1: 0, 2: 3, 3: 0, 4: "pts/0", 5: rq(rq_upd, adm_upd)}
+    r.update(upd or {})
+    return {k: v for k, v in r.items() if v is not None}
+
+
+ACCEPT2 = [
+    ("requalify-root-pts", 0, rec2()),
+    ("no-tty", 0, rec2({4: None})),
+    ("rotated-epoch-1", 0, rec2(rq_upd={5: 1})),
+    ("rotated-epoch-max", 0, rec2(rq_upd={5: 2**64 - 1})),
+    ("issued-at-0", 0, rec2(adm_upd={2: 0})),
+    ("issued-at-max", 0, rec2(adm_upd={2: 2**64 - 1})),
+    ("admission-bytes-zero", 0, rec2(adm_upd={1: bytes(16), 3: bytes(32)})),
+    ("admission-bytes-ff", 0, rec2(adm_upd={1: b"\xff" * 16, 3: b"\xff" * 32})),
+    ("epoch-max", 0, rec2({2: 2**64 - 1})),
+]
+
+REFUSE2 = [
+    ("no-requalification", "Rule", rec2({5: None})),
+    ("requalification-null", "Rule", {**rec2(), 5: None}),
+    ("requalification-array", "Rule", rec2({5: [True, True, True, True, 4]})),
+    ("requalification-empty-map", "Rule", rec2({5: {}})),
+    ("unknown-top-key-6", "UnknownKey", {**rec2(), 6: 0}),
+    ("unknown-top-key-0", "UnknownKey", {**rec2(), 0: 0}),
+    ("unknown-rq-key-7", "UnknownKey", rec2(rq_upd={7: True})),
+    ("unknown-rq-key-0", "UnknownKey", rec2(rq_upd={0: True})),
+    ("text-rq-key", "UnknownKey", {**rec2(), 5: {**rq(), "rotated_key_epoch": 4}}),
+    ("unknown-admission-key-4", "UnknownKey", rec2(adm_upd={4: 0})),
+    ("negative-admission-key", "UnknownKey", rec2(adm_upd={N(0): 0})),
+    ("rotated-epoch-0", "Rule", rec2(rq_upd={5: 0})),
+    ("rotated-epoch-text", "Rule", rec2(rq_upd={5: "4"})),
+    ("rotated-epoch-negative", "Rule", rec2(rq_upd={5: N(0)})),
+    ("rotated-epoch-missing", "Rule", rec2(rq_upd={5: None})),
+    ("admission-missing", "Rule", rec2(rq_upd={6: None})),
+    ("admission-array", "Rule", rec2(rq_upd={6: [bytes(16), 0, bytes(32)]})),
+    ("admission-id-15", "Rule", rec2(adm_upd={1: bytes(15)})),
+    ("admission-id-17", "Rule", rec2(adm_upd={1: bytes(17)})),
+    ("admission-id-text", "Rule", rec2(adm_upd={1: "0" * 16})),
+    ("admission-id-missing", "Rule", rec2(adm_upd={1: None})),
+    ("issued-at-negative", "Rule", rec2(adm_upd={2: N(0)})),
+    ("issued-at-text", "Rule", rec2(adm_upd={2: "1"})),
+    ("issued-at-missing", "Rule", rec2(adm_upd={2: None})),
+    ("sha256-31", "Rule", rec2(adm_upd={3: bytes(31)})),
+    ("sha256-33", "Rule", rec2(adm_upd={3: bytes(33)})),
+    ("sha256-missing", "Rule", rec2(adm_upd={3: None})),
+    ("mode-256", "Rule", rec2({1: 256})),
+    ("epoch-0", "Rule", rec2({2: 0})),
+    ("uid-2-pow-32", "Rule", rec2({3: 2**32})),
+    ("tty-empty", "Rule", rec2({4: ""})),
+]
+for k, name in [(1, "dev-artifacts-removed"), (2, "verified-core-restored"),
+                (3, "verified-providers-and-config-restored"), (4, "state-sanitized-or-reprovisioned")]:
+    REFUSE2.append((f"flag-false-{name}", "Rule", rec2(rq_upd={k: False})))
+    REFUSE2.append((f"flag-missing-{name}", "Rule", rec2(rq_upd={k: None})))
+    REFUSE2.append((f"flag-uint-{name}", "Rule", rec2(rq_upd={k: 1})))
+    REFUSE2.append((f"flag-null-{name}", "Rule", {**rec2(), 5: {**rq(), k: None}}))
+for code, name in MODES.items():
+    if code != 0:
+        # per nv-stx3's v2 ruling, key 5 travels only on the step to production
+        REFUSE2.append((f"requalification-on-mode-{name}", "Rule", rec2({1: code})))
+
+
+def noncanonical2():
+    good = enc(rec2())
+    out = []
+    a = enc(adm())
+    assert good.count(a) == 1 and a[0] == 0xA3
+    k1 = enc(1) + enc(bytes([0x5A]) * 16)
+    k2 = enc(2) + enc(1_793_491_200_001)
+    assert a[1:1 + len(k1) + len(k2)] == k1 + k2
+    swapped = a[:1] + k2 + k1 + a[1 + len(k1) + len(k2):]
+    out.append(("nested-keys-out-of-order", "Malformed", good.replace(a, swapped)))
+    out.append(("nested-indefinite-map", "Malformed", good.replace(a, b"\xbf" + a[1:] + b"\xff")))
+    out.append(("trailing-byte", "Malformed", good + b"\x00"))
+    return out
+
+
+def render2() -> str:
+    lines = ["# 0x8050 DevelopmentModeTransition payload v2: generated by tools/fixture-ref/devmode_record_ref.py"]
+    for label, mode, value in ACCEPT2:
+        lines.append(f"accept {label} {mode} {packed(enc(value))}")
+    for label, cls, value in REFUSE2:
+        lines.append(f"refuse {label} {cls} {packed(enc(value))}")
+    for label, cls, raw in noncanonical2():
+        lines.append(f"refuse {label} {cls} {packed(raw)}")
+    # forward-only: key 5 is never read under v1, and a v1 record is never v2
+    lines.append(f"refuse-v1 v2-record-under-v1 UnknownKey {packed(enc(rec2()))}")
+    lines.append(f"refuse-v1 v2-record-no-tty-under-v1 UnknownKey {packed(enc(rec2({4: None})))}")
+    lines.append(f"refuse v1-record-under-v2 Rule {packed(enc(rec()))}")
+    lines.append(f"refuse v1-production-under-v2 Rule {packed(enc(rec({1: 0, 2: 3})))}")
+    return "\n".join(lines) + "\n"
+
+
 RUN = 64
 
 
@@ -137,22 +253,28 @@ def render() -> str:
         lines.append(f"refuse {label} {cls} {packed(enc(value))}")
     for label, cls, raw in noncanonical():
         lines.append(f"refuse {label} {cls} {packed(raw)}")
-    # A valid v1 body under any other payload_version is refused by type, before its bytes are read.
-    for version in (0, 2, 65535):
+    # A valid v1 body under an unknown payload_version is refused by type, before its bytes are read (2 is the
+    # requalification version: the v2 file covers it).
+    for version in (0, 3, 65535):
         lines.append(f"refuse-version payload-version-{version} {version} {packed(enc(rec()))}")
     return "\n".join(lines) + "\n"
 
 
 def main() -> int:
-    text = render()
+    outs = [(OUT, render()), (OUT2, render2())]
     if "--print" in sys.argv:
-        sys.stdout.write(text)
+        sys.stdout.write("".join(t for _, t in outs))
         return 0
     if "--check" in sys.argv:
-        ok = os.path.exists(OUT) and open(OUT).read() == text
-        print("devmode-record vectors up to date" if ok else f"devmode-record vectors differ from {OUT}")
-        return 0 if ok else 1
-    sys.stdout.write(text)
+        bad = [p for p, t in outs if not (os.path.exists(p) and open(p).read() == t)]
+        print("devmode-record vectors up to date" if not bad else f"devmode-record vectors differ: {bad}")
+        return 0 if not bad else 1
+    if "--write" in sys.argv:
+        for p, t in outs:
+            with open(p, "w") as f:
+                f.write(t)
+        return 0
+    sys.stdout.write("".join(t for _, t in outs))
     return 0
 
 

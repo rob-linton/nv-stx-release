@@ -81,7 +81,7 @@ int main(int argc, char **argv) {
     bi.hdr.struct_size = sizeof bi;
     EXPECT(api.build_info(&bi, NULL) == NVSTX_OK);
     EXPECT((bi.build_flags & NVSTX_BUILD_NULL_BACKEND) != 0);
-    EXPECT(bi.abi_major == 1 && bi.abi_minor == 0);
+    EXPECT(bi.abi_major == 1 && bi.abi_minor == 1); /* ABI 1.1 (S0.9 task 3) */
     EXPECT(strcmp(bi.seam_version, NVSTX_SHIM_SEAM_VERSION) == 0);
   }
   if (api.ctx_create != NULL && api.ctx_destroy != NULL) {

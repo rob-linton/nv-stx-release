@@ -6,10 +6,12 @@
 //! the CloudEvents 1.0 structured-mode JSON event a sink will receive, counts it in `events_matched`, and logs one
 //! bounded line with the event id and body length. An object the filter skips is counted in `events_skipped`.
 //!
-//! Slice 1 builds and counts the event; delivery to an HTTPS sink through the broker's egress (allowlist, no
-//! redirects, bounded responses, `https-webhook-v1` signature) and the outbox checkpoint with dead-letter are the next
-//! slices. The worker sees request metadata only, never object bytes (SEAM-16 INV-EXT-32). `plugin!` generates
-//! `main`, which speaks `nvwk/1` to the broker on fd 3.
+//! Slice 2 piece A delivers it: when the settings name a `destination`, the event is POSTed once through the broker's
+//! egress (host method 0x0011, profile `https-webhook-v1`): the broker resolves the name to the operator's destination
+//! for this namespace, signs the body (Standard Webhooks v1, `webhook-id` = the event id) and follows no redirect. The
+//! worker never sees the URL or the key. A 2xx counts in `events_delivered`, anything else in `events_undelivered`. The
+//! outbox checkpoint with retries and dead-letter is piece B. The worker sees request metadata only, never object bytes
+//! (SEAM-16 INV-EXT-32). `plugin!` generates `main`, which speaks `nvwk/1` to the broker on fd 3.
 #![forbid(unsafe_code)]
 
 use nv_stx_plugin_sdk::prelude::*;
@@ -27,18 +29,23 @@ pub struct Settings {
     /// Only keys ending with this produce an event.
     #[config(max_len = 1024)]
     pub key_suffix: Option<String>,
+    /// The webhook destination each event is POSTed to: the name the operator configured for this namespace, never a
+    /// URL. Absent: events are built and counted, and not sent.
+    #[config(max_len = 64)]
+    pub destination: Option<String>,
 }
 
-/// The binding's key filter, read from its canonical settings JSON.
+/// The binding's key filter and destination, read from its canonical settings JSON.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Filter {
     prefix: Option<String>,
     suffix: Option<String>,
+    destination: Option<String>,
 }
 
 impl Filter {
     /// Reads the filter from the binding's settings as canonical JSON (RFC 8785): a flat object whose only keys are
-    /// `key_prefix` and `key_suffix`, each a string, each at most once. Anything else is refused, so a filter the
+    /// `key_prefix`, `key_suffix` and `destination`, each a string, each at most once. Anything else is refused, so a filter the
     /// agent did not validate never narrows or widens what is sent.
     fn parse(json: &str) -> Result<Filter, Reason> {
         let mut r = Reader {
@@ -57,6 +64,7 @@ impl Filter {
                 let slot = match name.as_str() {
                     "key_prefix" => &mut f.prefix,
                     "key_suffix" => &mut f.suffix,
+                    "destination" => &mut f.destination,
                     _ => return Err(Reason::new("settings: unknown key")),
                 };
                 if slot.replace(value).is_some() {
@@ -223,14 +231,44 @@ fn notification(filter: &Filter, id: &str, ev: &CommittedEvent) -> Option<String
 /// The package's approved counters (`nv-stx-plugin.toml` `[[metrics]]`).
 const EVENTS_MATCHED: &str = "events_matched";
 const EVENTS_SKIPPED: &str = "events_skipped";
+const EVENTS_DELIVERED: &str = "events_delivered";
+const EVENTS_UNDELIVERED: &str = "events_undelivered";
 
 /// The message of the one log line per event: fixed text, never built from request data.
 const EVENT_LOG: &str = "cp-001 built an object.committed event";
+/// The message of the one log line per delivery attempt.
+const DELIVERY_LOG: &str = "cp-001 sent an object.committed event";
 
-/// Builds the event for a committed object the binding's filter passes, and counts it; counts a skipped one. The log
-/// line carries the event id and body length only, never the key, bucket or metadata. Telemetry is observability only
-/// and never fails the observer (SEAM-18 INV-TEL-36). Settings that do not parse, or an event with no correlation key,
-/// are author errors: nothing is built.
+/// Whether a destination's answer delivered the event: a 2xx. A 3xx is not followed and is not a delivery.
+fn delivered(status: u16) -> bool {
+    (200..=299).contains(&status)
+}
+
+/// Sends `body` to the binding's destination, if it names one, and counts and logs the outcome: the status, or the
+/// host's refusal code. One attempt (S4.23 slice 2 piece A); the outbox and retries are piece B.
+fn deliver(ev: &CommittedEvent, destination: &str, id: &str, body: &str) {
+    let (ok, outcome) = match ev.webhook(destination, id, body.as_bytes()) {
+        Ok(status) => (delivered(status), status.to_string()),
+        Err(e) => (false, e.code().to_owned()),
+    };
+    let counter = if ok {
+        EVENTS_DELIVERED
+    } else {
+        EVENTS_UNDELIVERED
+    };
+    let _ = ev.emit_counter(counter, 1);
+    let _ = ev.log_fields(
+        if ok { Level::Info } else { Level::Warn },
+        DELIVERY_LOG,
+        &[("event_id", id), ("outcome", outcome.as_str())],
+    );
+}
+
+/// Builds the event for a committed object the binding's filter passes, counts it, and sends it to the binding's
+/// destination when the settings name one; counts a skipped one. The log lines carry the event id, body length and
+/// delivery outcome only, never the key, bucket or metadata. Telemetry and delivery never fail the observer (SEAM-18
+/// INV-TEL-36; SEAM-16 INV-EXT-24: the PUT was already acknowledged). Settings that do not parse, or an event with no
+/// correlation key, are author errors: nothing is built.
 #[hook("object.committed")]
 fn notify_committed(ev: &CommittedEvent) -> Result<(), Reason> {
     let filter = Filter::parse(ev.config_json())?;
@@ -248,6 +286,9 @@ fn notify_committed(ev: &CommittedEvent) -> Result<(), Reason> {
                 EVENT_LOG,
                 &[("event_id", id.as_str()), ("body_len", len.as_str())],
             );
+            if let Some(d) = filter.destination.as_deref() {
+                deliver(ev, d, &id, &body);
+            }
         }
         None => {
             let _ = ev.emit_counter(EVENTS_SKIPPED, 1);
@@ -280,8 +321,13 @@ mod author_unit_tests {
             filter(r#"{"key_prefix":"in/","key_suffix":".jpg"}"#),
             Filter {
                 prefix: Some("in/".into()),
-                suffix: Some(".jpg".into())
+                suffix: Some(".jpg".into()),
+                destination: None,
             }
+        );
+        assert_eq!(
+            filter(r#"{"destination":"ops-hook","key_prefix":"in/"}"#).destination,
+            Some("ops-hook".into())
         );
         assert_eq!(
             filter(r#"{"key_prefix":"a\"\\é😀"}"#).prefix,
@@ -295,6 +341,8 @@ mod author_unit_tests {
             r#"{"key_prefix":null}"#,
             r#"{"other":"x"}"#,
             r#"{"key_prefix":"a","key_prefix":"b"}"#,
+            r#"{"destination":"a","destination":"b"}"#,
+            r#"{"destination":1}"#,
             r#"{"key_prefix":"a"} "#,
             r#"{"key_prefix":"a",}"#,
             r#"{"key_prefix":"a"#,
@@ -337,6 +385,13 @@ mod author_unit_tests {
         };
         assert_eq!(r.string().ok().as_deref(), Some("in/\"q\"\\\n\u{1}é.jpg"));
         assert_eq!(hex(&[0, 0xab, 0x10]), "00ab10");
+    }
+
+    #[test]
+    fn unit_only_a_2xx_is_a_delivery() {
+        assert!(delivered(200) && delivered(204) && delivered(299));
+        // a redirect is never followed, so it is not a delivery
+        assert!(!delivered(301) && !delivered(308) && !delivered(404) && !delivered(500) && !delivered(199));
     }
 
     #[test]

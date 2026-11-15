@@ -1,0 +1,237 @@
+//! `cargo xtask package-service --nvx --role <role>`: the unsigned role-service `.nvx` of one `cargo xtask dist`
+//! output and its signing request (S5.3, WP-D4-03 task 1; SEAM-19 §3.2, §3.5, §3.14).
+//!
+//! - **Input.** One `cargo xtask dist -p <package>` output directory (`--dist DIR`): the binary,
+//!   `build-record.v1.json` and `sbom.cdx.json`. Nothing is compiled here, so `nv-stx-build::pipeline` stays the one
+//!   build path (SEAM-01 INV-WS-56). The record must be a clean, non-development `card` release build of exactly the
+//!   role's binary, binding the binary and SBOM by SHA-256 (`provider_nvx::check_release_dist`, shared with
+//!   `package-provider`).
+//! - **The role.** [`ROLES`] names each role this command packages, with its `artifact_kind`, `execution_class` and
+//!   the shipped unit, read byte for byte from `packaging/`. The rows match `nv-stx-helper`'s `ROLE_UNITS` (kind,
+//!   class, entrypoint and unit name), so the release the helper's InstallRelease takes is one its role activation
+//!   accepts.
+//! - **The manifest.** SEAM-19's core from the record and the caller's flags, the configless descriptor of
+//!   `package-core`, no `extension` (not a plugin or provider), empty `privileges`, and `units` naming the packed
+//!   unit file by path and SHA-256 (SEAM-19 §3.14 `units`; the verifier binds it, the helper's activation requires it).
+//! - **The output.** The `.nvx` and `signing-request.json` through `core_nvx::write_unsigned`, so
+//!   `tools/signing/nvx-sign.py` signs it unchanged. Nothing here signs (SEAM-19 §3.15; D10).
+
+use crate::core_nvx::{Identities, NvxOpts, PackFile};
+use crate::package_core::{DistOutput, read_dist};
+use crate::provider_nvx::{check_release_dist, file_name};
+use crate::util::{Findings, sha256_hex};
+use anyhow::{Context, Result, bail};
+use nv_stx_package::ArtifactManifest;
+use nv_stx_package::manifest::FileMode;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+/// One role service this command packages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Role {
+    /// The role (`nv-stx-helper` `ROLE_UNITS[].role`).
+    pub name: &'static str,
+    /// The Cargo package, which is also its one binary and the release's entrypoint.
+    pub package: &'static str,
+    /// SEAM-19 `artifact_kind`.
+    pub kind: &'static str,
+    /// SEAM-19 `execution_class`.
+    pub class: &'static str,
+    /// The role unit (SEAM-19 §3.2).
+    pub unit: &'static str,
+    /// The unit text, byte for byte the shipped `packaging/` file.
+    pub unit_text: &'static [u8],
+}
+
+/// The roles `package-service` packages. kms is the one role `nv-stx-helper` installs (InstallRelease takes
+/// kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026) and activates (`Activation::Required`). The
+/// data-service roles (storage, lb) are later rows: storage's activation is still `NotYet` and lb has no role row.
+pub const ROLES: [Role; 1] = [Role {
+    name: "kms",
+    package: "nv-stx-kms",
+    kind: "kms-service",
+    class: "kms-service",
+    unit: "nv-stx-kms.service",
+    unit_text: include_bytes!("../../../packaging/kms/systemd/nv-stx-kms.service"),
+}];
+
+/// Where the unit file sits in the release (the path `nv-stx-helper`'s role tests lay out).
+pub const UNIT_DIR: &str = "units";
+/// The configless descriptor, as `package-core` packs it.
+pub const CONFIG_PATH: &str = "share/config.schema.json";
+const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
+
+/// The row of `name`, if [`ROLES`] has one.
+pub fn role(name: &str) -> Option<&'static Role> {
+    ROLES.iter().find(|r| r.name == name)
+}
+
+/// The named error of a dist output whose recorded features include a bed-only or development feature.
+pub const BED_FEATURE_REFUSED: &str = "PACKAGE_SERVICE_BED_FEATURE_REFUSED";
+
+/// Bed-only and development features a release-signed role service never carries, by name: the KMS's unsigned
+/// admission-signers decoder (SEAM-13 INV-ID-56), the development gate, the bed config source and the failpoint
+/// feature. [`bed_only_feature`] also refuses any other `dev-*` or `bed-*` feature, so a new bed feature is refused
+/// before anyone lists it here.
+pub const BED_ONLY_FEATURES: [&str; 4] = [
+    "dev-admission-signers",
+    "dev-gate",
+    "bed-config-source",
+    "dev-failpoints",
+];
+
+/// Whether `feature` is one a release-signed role service never carries ([`BED_ONLY_FEATURES`], or a `dev-*` or
+/// `bed-*` name).
+pub fn bed_only_feature(feature: &str) -> bool {
+    BED_ONLY_FEATURES.contains(&feature)
+        || feature.starts_with("dev-")
+        || feature.starts_with("bed-")
+}
+
+/// Every reason `d` cannot become `r`'s release (empty when it can).
+pub fn check_dist(d: &DistOutput, r: &Role, want_profile: Option<&str>) -> Findings {
+    let mut f = check_release_dist(
+        d,
+        r.package,
+        r.package,
+        want_profile,
+        &format!("a {} release", r.kind),
+    );
+    // SEAM-19 INV-DEP-11: a production-signed release never carries a bed-only or development feature, whatever
+    // `development_only` says (the XO ruling of 15 November 2026 on #2577: a KMS with dev-admission-signers would ship
+    // development admission signers)
+    for feat in d.record.features.iter().filter(|x| bed_only_feature(x)) {
+        f.err(format!(
+            "{BED_FEATURE_REFUSED}: {}: feature {feat} is bed-only or development and is never packaged for release signing",
+            r.package
+        ));
+    }
+    f
+}
+
+/// The manifest template and the files, in `.nvx` order.
+pub fn assemble(
+    role: &Role,
+    d: &DistOutput,
+    ids: &Identities,
+    o: &NvxOpts,
+) -> Result<(ArtifactManifest, Vec<PackFile>)> {
+    let r = &d.record;
+    let bin = role.package;
+    let short_rev = r
+        .source
+        .revision
+        .get(..12)
+        .context("source.revision shorter than 12")?;
+    let entry_path = format!("bin/{bin}");
+    let unit_path = format!("{UNIT_DIR}/{}", role.unit);
+    let record_path = format!("share/build-record.{bin}.json");
+    let sbom_path = format!("share/sbom.{bin}.cdx.json");
+    let features: Vec<&str> = r
+        .cpu_baseline
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut target = json!({
+        "triple": r.target,
+        "cpu_features": features,
+        "glibc_max": r.binary.glibc_max.strip_prefix("GLIBC_").unwrap_or(&r.binary.glibc_max),
+        "kernel_min": o.kernel_min,
+        "os": [], "bsp": [], "cards": []
+    });
+    if let Some(p) = &r.deployment_profile {
+        target["deployment_profile"] = json!(p);
+    }
+    let manifest = json!({
+        "schema": "nv-stx.artifact.v1",
+        "artifact_kind": role.kind,
+        "name": bin,
+        "version": r.version,
+        "release_id": format!("{bin}-{}-{short_rev}", r.version),
+        "publisher": {"id": ids.publisher_id, "display": "nv-stx pre-release"},
+        "execution_class": role.class,
+        "target": target,
+        "abi": {},
+        "entrypoints": [{"name": bin, "path": entry_path, "kind": "service"}],
+        // the role unit (SEAM-19 §3.14 `units`), bound by digest; the helper activates only a release listing it
+        "units": [{"unit": role.unit, "path": unit_path, "sha256": sha256_hex(role.unit_text)}],
+        "files": [],
+        "dependencies": [],
+        "privileges": {},
+        "resources": {
+            "memory_bytes": o.memory_bytes, "memlock_bytes": 0, "cpu_milli": o.cpu_milli,
+            "hugepages_2m": 0, "disk_bytes": 0
+        },
+        "config": {"descriptor_path": CONFIG_PATH, "schema_sha256": sha256_hex(CONFIGLESS_SCHEMA)},
+        "build": {
+            "source_revision": r.source.revision,
+            "source_tree_sha256": r.source.tree_sha256,
+            "lockfile_sha256": r.lockfile_sha256,
+            "toolchain_rustc": r.toolchain.rustc,
+            "records": [{"entrypoint": bin, "path": record_path}]
+        },
+        "sbom": {"path": sbom_path, "format": "cyclonedx-json"},
+        "license": {"spdx": o.license_spdx, "redistribution": false},
+        // SEAM-19 INV-DEP-11: a clean release build (check_dist) under a production policy
+        "development_only": false,
+        "security_version": o.security_version,
+        "total_size_bytes": 0
+    });
+    let m: ArtifactManifest = serde_json::from_value(manifest).context("service manifest")?;
+    let files = vec![
+        (entry_path, FileMode::Executable, d.binary.clone()),
+        (unit_path, FileMode::ReadOnly, role.unit_text.to_vec()),
+        (
+            CONFIG_PATH.to_owned(),
+            FileMode::ReadOnly,
+            CONFIGLESS_SCHEMA.to_vec(),
+        ),
+        (record_path, FileMode::ReadOnly, d.record_bytes.clone()),
+        (sbom_path, FileMode::ReadOnly, d.sbom.clone()),
+    ];
+    Ok((m, files))
+}
+
+/// Command options.
+#[derive(Clone, Debug)]
+pub struct Opts {
+    pub role: String,
+    pub dist: PathBuf,
+    pub out: PathBuf,
+    pub deployment_profile: Option<String>,
+    pub nvx: NvxOpts,
+}
+
+/// Entry point of `package-service`.
+pub fn run(root: &Path, o: &Opts) -> Result<bool> {
+    // the stamp gate of `xtask dist` for the build it packages, as `package-provider` runs it
+    match crate::seam_stamp::dist_gate(root) {
+        Ok(None) => {}
+        Ok(Some(note)) => println!("package-service: {note}"),
+        Err(e) => {
+            eprintln!("package-service: {e}");
+            return Ok(false);
+        }
+    }
+    let Some(r) = role(&o.role) else {
+        bail!(
+            "package-service: unknown role {:?} (one of {:?})",
+            o.role,
+            ROLES.map(|r| r.name)
+        );
+    };
+    let d = read_dist(&o.dist, r.package)?;
+    let f = check_dist(&d, r, o.deployment_profile.as_deref());
+    if !f.ok() {
+        return Ok(f.report("package-service"));
+    }
+    let ids = crate::core_nvx::load_identities(&o.nvx.trust_policy)?;
+    let (template, files) = assemble(r, &d, &ids, &o.nvx)?;
+    let name = file_name(&template)?;
+    std::fs::create_dir_all(&o.out).with_context(|| format!("creating {}", o.out.display()))?;
+    crate::core_nvx::write_unsigned(&o.out, &name, template, &files, &ids, "package-service")?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests;
