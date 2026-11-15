@@ -758,7 +758,7 @@ pub(crate) fn run_recover(
     });
     if let (OsAction::Restart, true, Some(m)) = (a.action, acted, report.as_object_mut()) {
         m.insert("after".to_owned(), after);
-        // SEAM-19 §3.22: a restart is a new process
+        // A restart is a new process (SEAM-19 §3.22)
         m.insert(
             "volatile_context".to_owned(),
             json!("lost: the restarted agent is a new process; reconcile the operations it lists as awaiting \
