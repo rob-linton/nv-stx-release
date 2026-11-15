@@ -13,6 +13,8 @@
 
 // The §3.7 transaction vocabulary and the §3.8/§3.9 stripe and publication key set (D36 S1a).
 pub mod authority;
+// (S1.18 (C) slice 1) The T2 Administrative audit families 0x20-0x22: keys, records and range bounds.
+pub mod admin_audit;
 pub mod broker;
 // The `nv-stx.bed-metadata-source.v1` catalog document's one parser (S1.23 P11; CP-019 re-exports it).
 pub mod catalog;

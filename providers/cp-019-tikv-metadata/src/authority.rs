@@ -49,6 +49,9 @@ use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
+use nv_stx_metadata::admin_audit::{
+    AdminAuditBatchKey, AdminAuditEventKey, admin_audit_batch_range, admin_audit_event_range,
+};
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::authority::NodeWindowKey;
 use nv_stx_metadata::authority::{
@@ -63,6 +66,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
+use nv_stx_metadata::records::admin_audit::{AdminAuditBatch, AdminAuditEvent};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::binding_settings::{
     BINDING_SETTINGS_CAP, LINEAGE_CAP, check_caps, check_lineage_caps,
@@ -1029,12 +1033,20 @@ fn owner(scope: &MetadataScope) -> Result<(TenantId, NamespaceId), MdError> {
 /// The value header a write of `R` carries under `scope`, its revision set at commit. A system-scope administrative
 /// record (the `ClusterBootstrap` scope's latch) carries the all-zero owner §3.5 requires; every other scope stamps its
 /// own tenant and namespace. The writer sets `required_caps` to the body's own ([`Record::required_caps`]; C2).
-fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
+pub(crate) fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
     let (t, n) = match (scope.domain(), scope.tenant_id(), scope.namespace_id()) {
         // SEAM-03 INV-MD-05: a system administrative value's owner is all-zero, which the read path checks against
         // the key header (`value::check_ownership`)
         (DomainClass::Administrative, None, None) if R::DOMAIN == DomainClass::Administrative => {
             ([0u8; 16], [0u8; 16])
+        }
+        // SEAM-03 INV-MD-05: (WP-D3-19 task 2) a tenant administrative value's owner is the tenant, with no namespace,
+        // also when a namespace target's limits scope writes it beside that namespace's own rows
+        (_, Some(t), _)
+            if R::DOMAIN == DomainClass::Administrative
+                && scope.purpose() == nv_stx_metadata::authority::ScopePurpose::LimitsAdmin =>
+        {
+            (*t.as_bytes(), [0u8; 16])
         }
         // (P9 9b-3, nv-stx5's ruling) the tenant-rows bootstrap scope: its tenant's 0x01 and root 0x04 are stamped
         // (tenant, 0), its system-scope 0x2B and 0x02 all-zero
@@ -1048,6 +1060,13 @@ fn header_of<R: Record>(scope: &MetadataScope) -> Result<ValueHeader, MdError> {
             } else {
                 (*t.as_bytes(), [0u8; 16])
             }
+        }
+        // SEAM-03 INV-MD-05: (S1.18 (C)) any other tenant-scope administrative value's owner is the tenant, its
+        // namespace all-zero; the read path checks the tenant against the key's `01 20 01 ‖ tenant` header
+        (DomainClass::Administrative, Some(t), None)
+            if R::DOMAIN == DomainClass::Administrative =>
+        {
+            (*t.as_bytes(), [0u8; 16])
         }
         _ => {
             let (t, n) = owner(scope)?;
@@ -3643,6 +3662,68 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(MdCodecError::ValueMalformed("audit batch row outside its range").into());
         }
         Ok(Some((key, body)))
+    }
+
+    async fn last_admin_audit_batch(
+        &mut self,
+        partition: u16,
+    ) -> Result<Option<(AdminAuditBatchKey, AdminAuditBatch)>, MdError> {
+        // SEAM-03 INV-MD-07: one partition of this transaction's own Administrative 0x22 range, newest first, one row,
+        // read at the start timestamp (never locked: a stale read over-reports the T2 lag, so the bound fails closed)
+        let r = admin_audit_batch_range(&self.scope, partition)?;
+        // SEAM-03 INV-MD-02: (S1.18 (C)) the purpose's family gate and its partition-prefix bound, before the store
+        self.gate.scan_range::<AdminAuditBatch>(&r)?;
+        let mut pairs = self
+            .txn
+            .scan_reverse(r.start..r.end, 1)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let Some(p) = pairs.next() else {
+            return Ok(None);
+        };
+        let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+        let k = Vec::<u8>::from(k);
+        // SEAM-03 INV-MD-02: the key's header is proven to be the scope's before its tuple is parsed
+        let key = AdminAuditBatchKey::decode_under(&self.scope, &k)?;
+        // SEAM-03 INV-MD-05: the §3.5 owner check before the body is released
+        let body = decode::<AdminAuditBatch>(&self.scope, &k, &v)?.record;
+        if key.partition != partition {
+            return Err(
+                MdCodecError::ValueMalformed("admin audit batch row outside its range").into(),
+            );
+        }
+        Ok(Some((key, body)))
+    }
+
+    async fn admin_audit_events_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<(AdminAuditEventKey, AdminAuditEvent)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(
+                MdCodecError::KeyMalformed("admin audit read limit outside 1..=256").into(),
+            );
+        }
+        let r = admin_audit_event_range(&self.scope, partition, after)?;
+        // SEAM-03 INV-MD-02: (S1.18 (C)) the sealer's family gate and its partition-prefix bound, before the store
+        self.gate.scan_range::<AdminAuditEvent>(&r)?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut out = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            let key = AdminAuditEventKey::decode_under(&self.scope, &k)?;
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
+            let event = decode::<AdminAuditEvent>(&self.scope, &k, &v)?.record;
+            out.push((key, event));
+        }
+        Ok(out)
     }
 
     async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
