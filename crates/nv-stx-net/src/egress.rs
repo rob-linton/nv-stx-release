@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use nv_stx_types::CredentialRef;
 use nv_stx_types::generation::ConfigGeneration;
-use nv_stx_types::id::EgressGrantId;
+use nv_stx_types::id::{BindingId, EgressGrantId};
 use rustls::pki_types::ServerName;
 
 use crate::error::{EgressDenial, NetError};
@@ -39,6 +39,9 @@ pub enum EgressOwner {
     Provider(&'static str),
     /// nv-stx-lb (E-07: `storage.rpc` on the Control plane; S5.6-3a).
     Lb,
+    /// A plugin binding, whose connection the SEAM-16 broker opens for it (E-12: CP-001's notification destination;
+    /// S4.23 slice 2). The worker itself never dials (SEAM-16 INV-EXT-60).
+    Binding(BindingId),
 }
 
 /// The §3.5 egress row a grant serves.
@@ -49,6 +52,9 @@ pub enum EgressPurpose {
     E07,
     /// E-10: CP-006's export to an OTLP destination the node's `S/observability/config` names (S4.22 S2b-2).
     E10,
+    /// E-12: CP-001's notifications to one authenticated HTTPS destination, dialled by the SEAM-16 broker for the
+    /// binding (S4.23 slice 2).
+    E12,
     /// E-17: nv-stx-console to a marketplace or private registry.
     E17,
     /// E-18: nv-stx-console's package import from a configured source.
@@ -61,6 +67,7 @@ impl EgressPurpose {
         match self {
             EgressPurpose::E07 => "E-07",
             EgressPurpose::E10 => "E-10",
+            EgressPurpose::E12 => "E-12",
             EgressPurpose::E17 => "E-17",
             EgressPurpose::E18 => "E-18",
         }
