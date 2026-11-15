@@ -185,11 +185,17 @@ pub struct PublishRequest<'a> {
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
     pub writer: Option<HeldWriter>,
-    /// S4.12 slice 1: an erasure-coded PUT's stripe ([`super::put::PutReady::ec`]): its StripeDescriptor `0x25` row and
-    /// its parity records' RecordDirectory `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and
-    /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
+    /// S4.12 slice 1: an erasure-coded PUT's stripes ([`super::put::PutReady::ec`]; S4.12b A1: one per `k` data records,
+    /// at most one page of records): each stripe's StripeDescriptor `0x25` row and its parity records' RecordDirectory
+    /// `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and every data record's entry names its
+    /// own stripe. `None` for every other publication; `Some` without the cargo
     /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
+    /// Rob q125: a PUT or part written as `m + 1` full copies under an EC layout ([`super::put::PutReady::copies`]):
+    /// each record's RecordDirectory `0x22` entry gets one `Placement` per copy, its receipt's first and then its
+    /// copies' in pool order, all at `placement_generation`. `None` for every other publication; `Some` with `ec`,
+    /// inline or a job, or copies that are not exactly the receipts' records, is `ERR_INTERNAL` before any transaction.
+    pub copies: Option<&'a super::ec::CopyRows>,
     /// S3.3 (WP-D2-03): the kernel's release decision on a gated publication, written into the version release row
     /// ([`ReleaseRecord`]); `None` (every ungated publication) writes `Released`, no receipts and generation 0.
     pub release: Option<&'a ReleaseRecord>,
@@ -598,13 +604,84 @@ fn generation_exists(ctx: &RequestContext, generation: InternalGenerationId) -> 
     e
 }
 
-/// The RecordDirectory entry of one durable record (SEAM-03 §3.6.3, from the SEAM-04 receipt).
-fn directory_entry(
-    r: &DurabilityReceipt,
-    placement_generation: u64,
-) -> Result<RecordDirectoryEntry, NvStxError> {
+/// One copy's `Placement` (SEAM-03 §3.6.3, from its SEAM-04 receipt).
+fn placement(r: &DurabilityReceipt, placement_generation: u64) -> Result<Placement, NvStxError> {
     let locator = nv_stx_format::locator::encode_locator(&r.locator)
         .map_err(|_| refuse(err::ERR_INTERNAL))?;
+    Ok(Placement {
+        node_id: r.node.as_bytes().to_vec(),
+        pool_id: r.locator.pool_id.to_vec(),
+        locator: locator.to_vec(),
+        placement_generation,
+        allocation_generation: r.allocation_generation,
+        flush_profile: u32::from(r.flush_profile.code()),
+        qualification: u32::from(r.qualification.code()),
+        writer_epoch: r.writer_epoch,
+    })
+}
+
+/// The most placements one RecordDirectory entry holds (SEAM-03 `repeated Placement`, 1..=8).
+const MAX_PLACEMENTS: usize = 8;
+
+/// Rob q125: a copied publication's copies agree with its records: none with a stripe, an inline body or a job; one
+/// set per receipt, each copy the same record as its receipt (ID, owner, security domain, representation, lengths and
+/// payload CRC), every copy of a record on its own pool, and at most [`MAX_PLACEMENTS`] placements per entry.
+///
+/// # Errors
+/// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).
+fn check_copies(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
+    let Some(c) = req.copies else {
+        return Ok(());
+    };
+    let bad = || refuse(err::ERR_INTERNAL);
+    if req.ec.is_some()
+        || req.inline.is_some()
+        || req.job.is_some()
+        || c.extra.len() != req.receipts.len()
+    {
+        return Err(bad());
+    }
+    for (r, copies) in req.receipts.iter().zip(&c.extra) {
+        if copies.is_empty() || copies.len() >= MAX_PLACEMENTS {
+            return Err(bad());
+        }
+        for (i, x) in copies.iter().enumerate() {
+            if x.record_id != r.record_id
+                || x.tenant != r.tenant
+                || x.namespace != r.namespace
+                || x.security_domain != r.security_domain
+                || x.representation != r.representation
+                || x.logical_length != r.logical_length
+                || x.stored_length != r.stored_length
+                || x.payload_crc32c != r.payload_crc32c
+                // SEAM-05 INV-IO-16: each copy on its own pool
+                || x.locator.pool_id == r.locator.pool_id
+                || copies[..i]
+                    .iter()
+                    .any(|y| y.locator.pool_id == x.locator.pool_id)
+            {
+                return Err(bad());
+            }
+        }
+        if c.of(&r.record_id).as_ptr() != copies.as_ptr() {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+/// The RecordDirectory entry of one durable record (SEAM-03 §3.6.3, from the SEAM-04 receipt), with one placement for
+/// the receipt and (Rob q125) one more for each of its `copies` on other pools, in order (each the same record,
+/// checked by [`check_copies`]).
+fn directory_entry(
+    r: &DurabilityReceipt,
+    copies: &[DurabilityReceipt],
+    placement_generation: u64,
+) -> Result<RecordDirectoryEntry, NvStxError> {
+    let placements = core::iter::once(r)
+        .chain(copies)
+        .map(|c| placement(c, placement_generation))
+        .collect::<Result<Vec<_>, NvStxError>>()?;
     Ok(RecordDirectoryEntry {
         record_id: r.record_id.as_bytes().to_vec(),
         security_domain: r.security_domain.as_bytes().to_vec(),
@@ -617,16 +694,8 @@ fn directory_entry(
         }),
         logical_length: r.logical_length,
         stored_length: r.stored_length,
-        placements: vec![Placement {
-            node_id: r.node.as_bytes().to_vec(),
-            pool_id: r.locator.pool_id.to_vec(),
-            locator: locator.to_vec(),
-            placement_generation,
-            allocation_generation: r.allocation_generation,
-            flush_profile: u32::from(r.flush_profile.code()),
-            qualification: u32::from(r.qualification.code()),
-            writer_epoch: r.writer_epoch,
-        }],
+        // SEAM-05 INV-IO-01: every durable copy is a placement of the one entry (SEAM-03 `repeated Placement`, 1..=8)
+        placements,
         protection_state: ProtectionState::Protected as i32,
         live_generation: 1,
         payload_crc32c: r.payload_crc32c,
@@ -710,6 +779,8 @@ fn precheck_with<'c>(
     if req.ec.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // Rob q125: a copied body's copies are exactly its records, each on distinct pools, before any transaction
+    check_copies(req)?;
     // SEAM-05 OD-IO-03: one inline manifest page of at most 16 extents, or, for a PUT the caller gave chunk identities
     // (PILOT, the XO's GO of 6 November 2026), one chunk sub-manifest per 16 records under one ASSEMBLY root of at most
     // 509 entries. A caller with no chunk identities (the multipart part commit) keeps the one-page bound
@@ -999,10 +1070,11 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     leaf_manifest(req, req.manifest_id, req.receipts)
 }
 
-/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication.
+/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication (S4.12b: crate-visible, so a part commit
+/// writes its stripes' rows with the same builders).
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec.rs"]
-mod stripe;
+pub(crate) mod stripe;
 
 /// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
 /// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
@@ -1164,7 +1236,11 @@ fn leaf_page(
                     key: req.put.key.clone(),
                     record: r.record_id,
                 },
-                directory_entry(r, req.placement_generation)?,
+                directory_entry(
+                    r,
+                    req.copies.map_or(&[][..], |c| c.of(&r.record_id)),
+                    req.placement_generation,
+                )?,
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
@@ -2033,9 +2109,9 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
-    // S4.12 slice 1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+    // S4.12 slice 1: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]
-    if let Some((k, v)) = stripe::descriptor_row(req)? {
+    for (k, v) in stripe::descriptor_rows(req)? {
         txn.put_if_revision(&k, &v, None)?;
     }
     let evidence = capture(req, current.as_ref(), metered, metering)?;

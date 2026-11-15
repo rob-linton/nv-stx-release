@@ -5,6 +5,7 @@
 // (null half), CT-FFI-15 (sanitizer suite), CT-FFI-04 (fault injection, FI build).
 #include <poll.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -188,7 +190,8 @@ void test_discovery() {
   // Not implemented engines say so; nothing claims SIMULATED or PRESENT without an implementation.
   CHECK(caps[NVSTX_ENGINE_DOCA_AES_GCM - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
   CHECK(caps[NVSTX_ENGINE_NIXL - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
-  CHECK(caps[NVSTX_ENGINE_CUOBJ_SERVER - 1].support == NVSTX_SUPPORT_NOT_IMPLEMENTED);
+  // S0.9 task 3: the null backend emulates the cuObject server engine (test_cuobj_* below).
+  CHECK(caps[NVSTX_ENGINE_CUOBJ_SERVER - 1].support == NVSTX_SUPPORT_SIMULATED);
   nvstx_counter_t ctr[4];
   CHECK(T.dev_counters(dev, ctr, 4, &n, nullptr) == NVSTX_OK && n == 0);  // absent, not zero
 
@@ -211,6 +214,308 @@ void test_discovery() {
   CHECK(T.dev_close(dev, nullptr) == NVSTX_OK);
   CHECK(T.dev_close(dev, nullptr) == NVSTX_E_STALE_HANDLE);
   CHECK(T.ctx_destroy(ctx, nullptr) == NVSTX_OK);
+}
+
+// ---------------------------------------------------------------- S0.9 task 3: CUOBJ_SERVER (null backend, SIMULATED)
+// A P-5 cuObject RDMA descriptor (WP-M0-09 vendor facts P-5): addr:size:rkey:lid:dctn:gid_flag:gid.
+std::string p5(uint64_t addr, uint32_t size, uint32_t rkey = 0xabcd, uint32_t dctn = 0xc0de, char flag = '0',
+               const char *gid = "00000000000000000000000000000000") {
+  char b[128];
+  std::snprintf(b, sizeof b, "%016llx:%08x:%08x:%04x:%06x:%c:%s", static_cast<unsigned long long>(addr), size, rkey,
+                0u, dctn, flag, gid);
+  return std::string(b);
+}
+
+nvstx_engine_config_t cuobj_cfg(uint32_t depth) {
+  nvstx_engine_config_t e = ecfg(depth);
+  e.endpoint_family = NVSTX_ENDPOINT_IPV4;
+  e.endpoint_port = 4242;
+  const uint8_t a[4] = {192, 0, 2, 7};
+  std::memcpy(e.endpoint_addr, a, sizeof a);
+  return e;
+}
+
+nvstx_op_t cuobj_op(uint32_t kind, const nvstx_range_t *local, uint32_t n, const std::string &tok, uint64_t off,
+                    uint64_t len, uint64_t owner, uint64_t corr = 0) {
+  nvstx_op_t op;
+  std::memset(&op, 0, sizeof op);
+  op.hdr.struct_size = sizeof op;
+  op.hdr.struct_version = 1;
+  op.op_kind = kind;
+  op.correlation_id = corr;
+  op.owner_tag = owner;
+  if (kind == NVSTX_OP_CUOBJ_PUSH) {
+    op.src = local;
+    op.n_src = n;
+  } else {
+    op.dst = local;
+    op.n_dst = n;
+  }
+  op.params.cuobj.token = reinterpret_cast<const uint8_t *>(tok.data());
+  op.params.cuobj.token_len = static_cast<uint32_t>(tok.size());
+  op.params.cuobj.remote_offset = off;
+  op.params.cuobj.length = len;
+  return op;
+}
+
+// ABI 1.1 engine_open: CUOBJ_SERVER needs a valid endpoint; other engines ignore it; reserved1 must be zero.
+void test_cuobj_engine_open() {
+  nvstx_ctx_config_t c = config();
+  nvstx_name_t n = name("nvstx_null0");
+  nvstx_handle_t ctx{}, dev{}, eng{};
+  CHECK(T.ctx_create(&c, &ctx, nullptr) == NVSTX_OK && T.dev_open(ctx, &n, 0, &dev, nullptr) == NVSTX_OK);
+  nvstx_engine_caps_t caps[8];
+  uint32_t nc = 0;
+  CHECK(T.dev_capabilities(dev, caps, 8, &nc, nullptr) == NVSTX_OK);
+  const nvstx_engine_caps_t &k7 = caps[NVSTX_ENGINE_CUOBJ_SERVER - 1];
+  CHECK(k7.support == NVSTX_SUPPORT_SIMULATED && k7.directions == (NVSTX_DIR_PULL | NVSTX_DIR_PUSH));
+  CHECK(k7.max_task_bytes == (1ull << 30) && k7.max_sge == 10 && k7.max_token_len == 4096);
+  CHECK(k7.limit_source == (NVSTX_LIMIT_SRC_MAX_TASK_BYTES | NVSTX_LIMIT_SRC_MAX_SGE));
+  CHECK(std::strcmp(k7.vendor_lib_version, "null-backend") == 0);  // never the vendor's version on the null backend
+  nvstx_error_detail_t d = det();
+  nvstx_engine_config_t e = ecfg(8);  // a 1.1 struct without an endpoint
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, &d) == NVSTX_E_INVALID_ARGUMENT);
+  CHECK(d.message_id == nvstx::msg::kCuobjEndpoint);
+  e = cuobj_cfg(8);
+  e.hdr.struct_size = NVSTX_ENGINE_CONFIG_SIZE_V1_0;  // a 1.0 caller: the endpoint bytes are never read
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = cuobj_cfg(8);
+  e.endpoint_port = 0;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = cuobj_cfg(8);
+  e.endpoint_addr[9] = 1;  // IPv4 with bytes beyond the first four
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = cuobj_cfg(8);
+  e.endpoint_family = 5;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = cuobj_cfg(8);
+  std::memset(e.endpoint_addr, 0, sizeof e.endpoint_addr);  // the unspecified address names no device
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = cuobj_cfg(8);
+  e.reserved1 = 1;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  e = ecfg(8);
+  e.reserved1 = 1;  // reserved stays zero for every engine
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  // Paired positives: IPv4 and IPv6 endpoints open; a DMA engine ignores an endpoint and still opens from a 1.0 struct.
+  e = cuobj_cfg(8);
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  e = cuobj_cfg(8);
+  e.endpoint_family = NVSTX_ENDPOINT_IPV6;
+  e.endpoint_addr[15] = 1;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  e = cuobj_cfg(8);
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  e = ecfg(8);
+  e.hdr.struct_size = NVSTX_ENGINE_CONFIG_SIZE_V1_0;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  e.hdr.struct_size = NVSTX_ENGINE_CONFIG_SIZE_V1_0 - 1;
+  CHECK(T.engine_open(dev, NVSTX_ENGINE_DOCA_DMA, &e, &eng, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+  CHECK(T.dev_close(dev, nullptr) == NVSTX_OK && T.ctx_destroy(ctx, nullptr) == NVSTX_OK);
+}
+
+// CT-FFI-21 (off-card half, SIMULATED) and SEAM-10 §3.7 rule 8: the 1 GiB and 10-SGE call limits are refused with
+// LIMIT_EXCEEDED and no completion, after a 1 GiB - 1 call over 10 ranges was accepted and completed on the same
+// engine; token and window rules. The local memory is a PROT_NONE reservation: any byte the null engine touched
+// would fault, so a completion proves no data moved.
+void test_cuobj_limits_and_token() {
+  constexpr uint64_t kGiB = 1ull << 30;
+  const size_t span = static_cast<size_t>(kGiB + (64u << 10));
+  void *mem = ::mmap(nullptr, span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  CHECK(mem != MAP_FAILED);
+  if (mem == MAP_FAILED) return;
+  static uint8_t ro[256];
+  {
+    Fixture f(16);  // only for its teardown order; the CUOBJ engine is opened below on its device
+    CHECK(f.ok);
+    nvstx_engine_config_t e = cuobj_cfg(16);
+    nvstx_handle_t eng{};
+    CHECK(T.engine_open(f.dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_OK);
+    const nvstx_handle_t big = f.reg(mem, span, RW, 7), rd = f.reg(ro, sizeof ro, NVSTX_ACCESS_LOCAL_READ, 7);
+    CHECK(big.raw && rd.raw);
+    const std::string tok = p5(0x7f0000000000ull, 0x50000000u);  // a 1.25 GiB client region
+    std::vector<nvstx_completion_t> all;
+    nvstx_error_detail_t d = det();
+    nvstx_handle_t task{};
+
+    // 1 GiB - 1 over 10 ranges: accepted and completed QUIESCED with bytes_out == length (paired positive first).
+    nvstx_range_t r10[10];
+    const uint64_t part = (kGiB - 1) / 10;
+    uint64_t off = 0;
+    for (int i = 0; i < 10; ++i) {
+      const uint64_t len = i < 9 ? part : (kGiB - 1) - 9 * part;
+      r10[i] = nvstx_range_t{big, off, len};
+      off += len;
+    }
+    nvstx_op_t op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, r10, 10, tok, 0, kGiB - 1, 7, 1);
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+    CHECK(drain(eng, &all) == 1 && all[0].status == NVSTX_OK && (all[0].flags & NVSTX_CF_QUIESCED) &&
+          all[0].bytes_out == kGiB - 1 && all[0].correlation_id == 1);
+    // Exactly 1 GiB is still within the limit (the limit is inclusive), as a PULL into the same ranges.
+    r10[9].length += 1;
+    op = cuobj_op(NVSTX_OP_CUOBJ_PULL, r10, 10, tok, 0, kGiB, 7, 2);
+    all.clear();
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+    CHECK(drain(eng, &all) == 1 && all[0].status == NVSTX_OK && all[0].bytes_out == kGiB);
+    // 1 GiB + 1: LIMIT_EXCEEDED, refused before anything else, and no completion ever comes (never split).
+    r10[9].length += 1;
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, r10, 10, tok, 0, kGiB + 1, 7, 3);
+    CHECK(T.submit(eng, &op, &task, &d) == NVSTX_E_LIMIT_EXCEEDED && d.message_id == nvstx::msg::kTaskTooLarge);
+    all.clear();
+    CHECK(drain(eng, &all) == 0);
+    // 11 ranges: LIMIT_EXCEEDED, no completion.
+    nvstx_range_t r11[11];
+    for (int i = 0; i < 11; ++i) r11[i] = nvstx_range_t{big, static_cast<uint64_t>(i) * 4096u, 4096};
+    op = cuobj_op(NVSTX_OP_CUOBJ_PULL, r11, 11, tok, 0, 11 * 4096, 7, 4);
+    d = det();
+    CHECK(T.submit(eng, &op, &task, &d) == NVSTX_E_LIMIT_EXCEEDED && d.message_id == nvstx::msg::kTaskTooLarge);
+    CHECK(drain(eng, &all) == 0);
+    op = cuobj_op(NVSTX_OP_CUOBJ_PULL, r11, 10, tok, 0, 10 * 4096, 7, 5);  // paired: ten of them are accepted
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK && drain(eng, &all) == 1 && all[0].status == NVSTX_OK);
+
+    // Token rules (rule 8): non-null, 1..max_token_len, a P-5 descriptor, the window inside its region.
+    nvstx_range_t one{big, 0, 4096};
+    auto refused = [&](const nvstx_op_t &o, nvstx_status_t want, uint32_t msg_id) {
+      nvstx_error_detail_t dd = det();
+      nvstx_handle_t tt{};
+      const nvstx_status_t st = T.submit(eng, &o, &tt, &dd);
+      if (st != want || dd.message_id != msg_id) std::printf("  cuobj refusal: got %d message %u\n", st, dd.message_id);
+      return st == want && dd.message_id == msg_id;
+    };
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.params.cuobj.token = nullptr;
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kNullArgument));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.params.cuobj.token_len = 0;
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kNullArgument));
+    const std::string longtok(4097, 'a');
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, longtok, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_LIMIT_EXCEEDED, nvstx::msg::kCuobjToken));
+    const std::string opaque(80, 'a');  // not P-5: refused, never passed on unchecked (fail closed)
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, opaque, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    std::string bad = tok;
+    bad[16] = '-';  // a field separator replaced
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, bad, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    bad = tok;
+    bad[3] = 'g';  // not a hex digit
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, bad, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    const std::string zero_size = p5(0x1000, 0), zero_rkey = p5(0x1000, 4096, 0), zero_dct = p5(0x1000, 4096, 1, 0);
+    for (const std::string *z : {&zero_size, &zero_rkey, &zero_dct}) {
+      op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, *z, 0, 4096, 7);
+      CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    }
+    const std::string stray_gid = p5(0x1000, 8192, 1, 1, '0', "000000000000000000000000000000ff");
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, stray_gid, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    const std::string wraps = p5(0xfffffffffffff000ull, 0x2000);  // the region's end overflows 64 bits
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, wraps, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    const std::string small = p5(0x1000, 8192);
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, small, 4097, 4096, 7);  // window end 8193 > 8192
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, small, UINT64_MAX, 4096, 7);  // offset + length overflows
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    // Paired positives: the window ending exactly at the region's end; a GID-routed (RoCE) descriptor in upper case.
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, small, 4096, 4096, 7, 9);
+    all.clear();
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK && drain(eng, &all) == 1 && all[0].bytes_out == 4096);
+    const std::string roce = p5(0xABCDEF000000ull, 8192, 0xBEEF, 0x1234, '1', "FE800000000000000000000000000001");
+    op = cuobj_op(NVSTX_OP_CUOBJ_PULL, &one, 1, roce, 0, 4096, 7, 10);
+    all.clear();
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK && drain(eng, &all) == 1 && all[0].status == NVSTX_OK);
+
+    // Shape rules: length equals the local total; ranges on one side only; access, owner and reserved bytes.
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4095, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kInvalidOp));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 0, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kCuobjToken));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.dst = &one;
+    op.n_dst = 1;
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kInvalidOp));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 0, tok, 0, 4096, 7);
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kNullArgument));
+    nvstx_range_t rdr{rd, 0, 128};
+    op = cuobj_op(NVSTX_OP_CUOBJ_PULL, &rdr, 1, tok, 0, 128, 7);  // a PULL writes local memory: LOCAL_WRITE needed
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kAccessDenied));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &rdr, 1, tok, 0, 128, 7, 11);  // paired: a PUSH only reads it
+    all.clear();
+    CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK && drain(eng, &all) == 1 && all[0].status == NVSTX_OK);
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 8);
+    CHECK(refused(op, NVSTX_E_OWNER_MISMATCH, nvstx::msg::kOwnerMismatch));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.params.cuobj.reserved = 1;
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kReservedNonZero));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.params.raw[40] = 1;  // past the cuObject parameter block
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kReservedNonZero));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.op_kind = NVSTX_OP_DMA_COPY;
+    CHECK(refused(op, NVSTX_E_INVALID_ARGUMENT, nvstx::msg::kInvalidOp));
+    op = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &one, 1, tok, 0, 4096, 7);
+    op.dst = &one;
+    op.n_dst = 1;  // a cuObject op on the DMA engine is not that engine's op
+    CHECK(T.submit(f.eng, &op, &task, nullptr) == NVSTX_E_INVALID_ARGUMENT);
+    all.clear();
+    CHECK(drain(eng, &all) == 0);  // none of the refusals produced a completion
+    CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+  }
+  ::munmap(mem, span);
+}
+
+// CT-FFI-35 (off-card half, SIMULATED) and SEAM-10 INV-FFI-32: a second task on a token while one is outstanding is
+// BUSY and changes nothing; another token is unaffected; once the first task's QUIESCED completion is reaped, the
+// token is accepted again.
+void test_cuobj_one_task_per_token() {
+  Fixture f(16);
+  CHECK(f.ok);
+  nvstx_engine_config_t e = cuobj_cfg(16);
+  nvstx_handle_t eng{};
+  CHECK(T.engine_open(f.dev, NVSTX_ENGINE_CUOBJ_SERVER, &e, &eng, nullptr) == NVSTX_OK);
+  static uint8_t buf[4 * 4096];
+  const nvstx_handle_t r = f.reg(buf, sizeof buf, RW, 3);
+  CHECK(r.raw != 0);
+  const std::string t1 = p5(0x10000, 65536), t2 = p5(0x20000, 65536);
+  nvstx_range_t a{r, 0, 4096}, b{r, 4096, 4096}, c{r, 8192, 4096};
+  nvstx_handle_t ta{}, tb{}, tc{};
+  nvstx_op_t opa = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &a, 1, t1, 0, 4096, 3, 1);
+  CHECK(T.submit(eng, &opa, &ta, nullptr) == NVSTX_OK);
+  // Same token, outstanding first task: BUSY, whatever the direction or window.
+  nvstx_op_t opb = cuobj_op(NVSTX_OP_CUOBJ_PULL, &b, 1, t1, 8192, 4096, 3, 2);
+  nvstx_error_detail_t d = det();
+  CHECK(T.submit(eng, &opb, &tb, &d) == NVSTX_E_BUSY && d.message_id == nvstx::msg::kCuobjTokenBusy);
+  const std::string t1_copy = t1;  // a copied token is the same token (the bytes decide)
+  opb = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &b, 1, t1_copy, 0, 4096, 3, 2);
+  CHECK(T.submit(eng, &opb, &tb, nullptr) == NVSTX_E_BUSY);
+  // Another token is not affected.
+  nvstx_op_t opc = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &c, 1, t2, 0, 4096, 3, 3);
+  CHECK(T.submit(eng, &opc, &tc, nullptr) == NVSTX_OK);
+  std::vector<nvstx_completion_t> all;
+  CHECK(drain(eng, &all) == 2);  // the first and the third: the refused one never completes
+  bool saw2 = false;
+  for (const nvstx_completion_t &x : all) saw2 = saw2 || x.correlation_id == 2;
+  CHECK(!saw2 && all[0].status == NVSTX_OK && (all[0].flags & NVSTX_CF_QUIESCED) && all[1].status == NVSTX_OK);
+  // Reaped QUIESCED: the token is free again (paired positive).
+  opb = cuobj_op(NVSTX_OP_CUOBJ_PULL, &b, 1, t1, 8192, 4096, 3, 4);
+  CHECK(T.submit(eng, &opb, &tb, nullptr) == NVSTX_OK);
+  // A cancelled (never started) task also releases its token when its completion is reaped.
+  nvstx_op_t opd = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &c, 1, t2, 0, 4096, 3, 5);
+  nvstx_handle_t td{};
+  CHECK(T.submit(eng, &opd, &td, nullptr) == NVSTX_OK && T.cancel(td, nullptr) == NVSTX_OK);
+  all.clear();
+  CHECK(drain(eng, &all) == 2);
+  opd = cuobj_op(NVSTX_OP_CUOBJ_PUSH, &c, 1, t2, 0, 4096, 3, 6);
+  CHECK(T.submit(eng, &opd, &td, nullptr) == NVSTX_OK);
+  all.clear();
+  CHECK(drain(eng, &all) == 1 && all[0].status == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
 }
 
 // Task 2a (/check-your-work finding): a lazily discovering backend (DOCA) has no devices when ctx_create sizes the
@@ -1061,6 +1366,9 @@ int main() {
   test_discovery_after_ctx_create();
   test_dma_validation_and_copy();
   test_completion_order_is_submit_order();
+  test_cuobj_engine_open();
+  test_cuobj_limits_and_token();
+  test_cuobj_one_task_per_token();
   test_lifecycle();
   test_log_and_snapshot();
   test_engine_race();

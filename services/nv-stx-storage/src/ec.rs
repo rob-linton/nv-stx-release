@@ -2,7 +2,8 @@
 //! and the one place a parity coder reaches nv-stx-storage.
 //!
 //! Absent (the default), nothing changes: every PUT is written plain, byte-identical to the base. Set, a whole-object
-//! PUT of one stripe is written as `k` data and `m` parity records on `k + m` distinct pools of this node, and a GET
+//! PUT of one stripe is written as `k` data and `m` parity records on `k + m` distinct pools of this node (S4.12b A1: a
+//! body of several stripes within one page as several such stripes, each on the same `k + m` pools), and a GET
 //! rebuilds a lost record from its stripe (`nv_stx_object_io::pipeline::ec`). Coding scheme 0x8001 (software Cauchy
 //! over GF(2^8)/0x11D) is SEAM-04 `OD-PF-14 provisional`: generic-host only, replaceable at M2.
 //!
@@ -89,6 +90,14 @@ pub(crate) fn parse_layout(
     if m < 1 {
         return Err("m must be at least 1 (a layout with no parity protects nothing)");
     }
+    // Rob q125 (#2413 review M1): a body that is not coded is stored as m + 1 copies, one placement each in one
+    // RecordDirectory entry, which holds at most MAX_PLACEMENTS (SEAM-03 record-directory.v1 `placements` 1..=8). A
+    // larger m could never publish its copies, so it is refused at config load, before any write (fail closed)
+    if usize::from(m) >= nv_stx_metadata::records::record_directory::MAX_PLACEMENTS {
+        return Err(
+            "m must be at most 7 (a body that is not coded is stored as m + 1 copies, at most 8 placements)",
+        );
+    }
     let n = k.saturating_add(m);
     if n > MAX_EC_MEMBERS {
         return Err("k + m must be at most 16");
@@ -117,11 +126,34 @@ pub(crate) fn installed_coder(provider: &EcProviderConfig) -> Result<Arc<dyn Par
     cabi::load(provider)
 }
 
+/// Rob q125 (XO ruling of 14 November 2026): PD's `replication.max-replicas`, read at the PUT's decision time, never
+/// from configuration. Under an EC layout a body inline in its version row (B4) counts as protected only when TiKV
+/// keeps at least `m + 1` replicas of it; below that, or unknown, the body is not inlined and is written as `m + 1`
+/// pool copies (`exec::ec::limits`). Tests inject a fixed count.
+pub(crate) trait PdReplicas: Send + Sync {
+    /// PD's `max-replicas`; `None` when it cannot be read.
+    fn max_replicas(&self) -> Option<u64>;
+}
+
+/// The reader a node has today: neither the vendored TiKV client (its PD client has no replication-config call) nor any
+/// client in this process reads PD's `/pd/api/v1/config/replicate`, so the count is unknown and an inline body under
+/// an EC layout is written as `m + 1` pool copies (fail safe: never counted as protected without the count).
+#[derive(Debug, Default)]
+pub(crate) struct UnreadPdReplicas;
+
+impl PdReplicas for UnreadPdReplicas {
+    fn max_replicas(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// The EC layout with its coder, as the exec server takes it ([`crate::exec::serve::ExecHost::with_ec`]).
 #[derive(Clone)]
 pub(crate) struct EcSetup {
     pub(crate) layout: EcLayout,
     pub(crate) coder: Arc<dyn ParityCoder>,
+    /// Rob q125: PD's `max-replicas` reader ([`PdReplicas`]); [`UnreadPdReplicas`] unless a test injects one.
+    pub(crate) replicas: Arc<dyn PdReplicas>,
 }
 
 impl core::fmt::Debug for EcSetup {
@@ -183,7 +215,11 @@ pub(crate) fn setup(
             coder.scheme()
         ));
     }
-    Ok(Some(EcSetup { layout, coder }))
+    Ok(Some(EcSetup {
+        layout,
+        coder,
+        replicas: Arc::new(UnreadPdReplicas),
+    }))
 }
 
 #[cfg(test)]

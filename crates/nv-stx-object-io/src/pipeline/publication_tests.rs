@@ -933,6 +933,7 @@ impl Case {
             retention: Default::default(),
             writer: None,
             ec: None,
+            copies: None,
             release: None,
         }
     }
@@ -3834,3 +3835,8 @@ fn absent_bucket_record_keeps_the_new_generation_as_null_and_hands_nothing_off()
 // S6.28 L1: group publication (several PUTs in one transaction)
 #[path = "group_tests.rs"]
 mod group_tests;
+
+// S4.12b A1: the publication of a body of several erasure-coded stripes
+#[cfg(feature = "ec-provisional")]
+#[path = "publication_ec_tests.rs"]
+mod publication_ec_tests;

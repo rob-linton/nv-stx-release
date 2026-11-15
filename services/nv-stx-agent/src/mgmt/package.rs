@@ -173,12 +173,26 @@ pub(crate) fn open_for_node(
         journal,
         effective_staging_budget(staging_budget),
     ) {
-        Ok(p) => Some(Arc::new(
-            p.with_devmode(devmode)
+        Ok(p) => {
+            let p = p
+                .with_devmode(devmode)
                 .with_builtin_trust(builtin)
                 .with_card_sources(&dir)
-                .with_retention(retention),
-        )),
+                .with_retention(retention);
+            // the release layout the provider supervisors walk (`SupervisorConfig::bed`): a bed's state root, owned by
+            // its owner, only in the test-only bed-probe-root build
+            #[cfg(feature = "bed-probe-root")]
+            let p = match bed_state {
+                Some(s) => p.with_release_layout(ReleaseLayout {
+                    root: s.to_path_buf(),
+                    state: &[],
+                    owner: fs::metadata(s)
+                        .map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m)),
+                }),
+                None => p,
+            };
+            Some(Arc::new(p))
+        }
         Err(e) => {
             tracing::warn!(
                 f.path = %dir.display(),
@@ -251,10 +265,34 @@ pub(crate) struct PackageHost {
     /// provider process has a session up from which admitted release (S2.2 task 5d-a); unset (a test's store, or
     /// before they start), no provider process is known to run.
     providers: std::sync::OnceLock<Arc<super::providers::ProviderSet>>,
+    /// Where the restart reconciliation of an installation left `activating` reads `installations/<instance>/`
+    /// (`super::installations::reconcile`): the card's layout unless [`PackageHost::with_release_layout`] sets a bed's.
+    release_layout: ReleaseLayout,
     /// S1.4 (a) (`super::installations`): the admitted preset's drop-ins by unit, sent before a provider's Start. Unset
     /// (a test's store, an unbudgeted preset): none is sent.
     preset_dropins: std::sync::OnceLock<super::unit_requests::PresetDropins>,
     inner: Mutex<Inner>,
+}
+
+/// The root, the directories from it to the state directory and the owner every component must have, as
+/// `crate::release::ReleaseRoot` takes them: `/`, `var/lib/nv-stx` and root on a card; a bed's state root, none and
+/// its owner on a bed (as `super::providers::SupervisorConfig::bed`).
+#[derive(Clone, Debug)]
+pub(crate) struct ReleaseLayout {
+    pub(crate) root: PathBuf,
+    pub(crate) state: &'static [&'static str],
+    pub(crate) owner: u32,
+}
+
+impl ReleaseLayout {
+    /// The card's layout.
+    pub(crate) fn card() -> Self {
+        Self {
+            root: PathBuf::from(super::providers::PRODUCTION_ROOT),
+            state: &crate::release::CARD_STATE,
+            owner: 0,
+        }
+    }
 }
 
 /// What one installation step holds (S1.7 PR-2, `super::installations`): the operation store and served staged
@@ -373,6 +411,33 @@ struct Upload {
 
 /// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
 /// production-verified one always; a development-verified one only in `Development` at its own epoch.
+/// S2.3 task 5: the core upgrade's `signature_policy` plan check, the staged record's eligibility ([`eligible`]) at the
+/// persisted mode and epoch `now`, with a detail either way. A failure is `DEP_DEV_ONLY_ARTIFACT` (ruling R2).
+pub(crate) fn signature_policy_check(
+    mode: Mode,
+    epoch: Option<u64>,
+    now: ModeState,
+) -> crate::upgrade::start::Check {
+    use crate::upgrade::start::Check;
+    let at = epoch.map_or_else(|| "none".to_owned(), |e| e.to_string());
+    if eligible(mode, epoch, Some(now)) {
+        Check::Pass(format!(
+            "staged {mode:?} (development epoch {at}) at mode {}, epoch {}",
+            now.mode.as_str(),
+            now.epoch.get()
+        ))
+    } else {
+        Check::Fail(
+            dep::DEP_DEV_ONLY_ARTIFACT,
+            format!(
+                "signature_policy: a {mode:?} core accepted at development epoch {at} is not usable at mode {}, epoch {}",
+                now.mode.as_str(),
+                now.epoch.get()
+            ),
+        )
+    }
+}
+
 pub(crate) fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
     match mode {
         Mode::Production => true,
@@ -978,6 +1043,7 @@ impl PackageHost {
                 HELPER_WAIT,
             ),
             providers: std::sync::OnceLock::new(),
+            release_layout: ReleaseLayout::card(),
             preset_dropins: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner::default()),
         };
@@ -1748,7 +1814,7 @@ impl PackageHost {
         sources: &dyn crate::upgrade::start::PlanSources,
     ) -> Result<CoreUpdateStarted, CoreUpdateRefusal> {
         use crate::upgrade::request::{CoreUpdate, queue_core_update};
-        use crate::upgrade::start::{self, Check, HistoryError, PlanTarget};
+        use crate::upgrade::start::{self, HistoryError, PlanTarget};
         use nv_stx_config::upgrade_record as urec;
         // a start reads its plan first (the journal alone, released before the staged record's lock)
         // who asked: the route's actor or node-root, whose audit record joins the 0x8041 record's batch
@@ -1790,7 +1856,9 @@ impl PackageHost {
             }
         };
         let digest = &digest;
-        // #1466 review M1: the staged record must be served and eligible at the node's mode and epoch now
+        // #1466 review M1: the staged record must be served and eligible at the node's mode and epoch now (ruling R2:
+        // an ineligible core is refused with nothing journalled); the `signature_policy` check re-decides it under the
+        // mode lock below
         let rec = self.staged_record(digest).map_err(|r| match r {
             StagedRefusal::NotServed => CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND),
             StagedRefusal::Ineligible(c) => CoreUpdateRefusal::Code(c),
@@ -1826,9 +1894,9 @@ impl PackageHost {
                 .map(|(mode, epoch)| ModeState { mode, epoch })
                 .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?,
         };
-        if !eligible(rec.mode, rec.development_epoch, Some(mode)) {
-            return Err(CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT));
-        }
+        // SEAM-19 INV-DEP-14: the staged core is usable at the persisted mode and epoch, re-read under the lock (S2.3
+        // task 5: a real `signature_policy` check; it fails when a transition landed after the read above)
+        let signature_policy = signature_policy_check(rec.mode, rec.development_epoch, mode);
         let epoch =
             NonZeroU64::new(mode.epoch.get()).ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let node = j
@@ -1879,13 +1947,9 @@ impl PackageHost {
             to_digest: digest.0,
             from_digest,
             epoch,
-            target_identity: Check::Pass("the staged record is this node's journal's".to_owned()),
-            signature_policy: Check::Pass(format!(
-                "staged {:?} at mode {}, epoch {}",
-                rec.mode,
-                mode.mode.as_str(),
-                epoch
-            )),
+            // S2.3 task 5: from the staged core's kept, digest-checked manifest (SEAM-19 §3.15 steps 1-4)
+            target_identity: sources.target_identity(&inputs),
+            signature_policy,
             planned: planned.clone(),
             pass_state,
         };
@@ -2192,6 +2256,20 @@ impl PackageHost {
         self
     }
 
+    /// A bed's (or a test's) release layout for the restart reconciliation ([`ReleaseLayout`]; the card's is the
+    /// default).
+    #[cfg(any(test, feature = "bed-probe-root"))]
+    #[must_use]
+    pub(crate) fn with_release_layout(mut self, layout: ReleaseLayout) -> Self {
+        self.release_layout = layout;
+        self
+    }
+
+    /// See [`Self::with_release_layout`].
+    pub(crate) fn release_layout(&self) -> &ReleaseLayout {
+        &self.release_layout
+    }
+
     /// Where an installation queues its helper requests, where it reads their results, and how long it waits.
     pub(crate) fn helper(&self) -> (&Path, &Path, std::time::Duration) {
         (&self.helper.0, &self.helper.1, self.helper.2)
@@ -2456,6 +2534,76 @@ impl PackageHost {
     pub(crate) fn set_management_ready(&self) {
         self.upgrade_mem().ready = true;
         self.reconcile_upgrades(false);
+    }
+
+    /// The package facts a requalification reads (S5.5, SEAM-19 §3.21 `Requalification` keys 5.1-5.3): how many
+    /// staged artifacts are not signature-verified (development-verified trees still on the card), whether the running
+    /// core's staged record says `verified`, and whether every active installation's artifact does. Takes the journal's
+    /// lock alone, then `inner`. Every fact that cannot be read is `None`, and a core or artifact with no staged record
+    /// is not verified: the caller fails closed, never reports an invented fact.
+    pub(crate) fn requalification_facts(&self) -> crate::devmode::PackageFacts {
+        use nv_stx_config::installation_record::InstallationState;
+        use nv_stx_mgmt_api::upgrade::Loaded;
+        let installed: Option<Vec<[u8; 32]>> = self.journal.lock().ok().and_then(|j| {
+            let fold = nv_stx_config::provider_run::fold(j.frames().iter().map(|f| {
+                (
+                    f.seq,
+                    f.record_type,
+                    f.payload_version,
+                    f.payload.as_slice(),
+                )
+            }))
+            .ok()?;
+            Some(
+                nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
+                    .iter()
+                    .filter_map(|i| fold.deciding(i))
+                    .filter(|(_, r)| r.state == InstallationState::Active)
+                    .map(|(_, r)| r.artifact)
+                    .collect(),
+            )
+        });
+        let loaded = self.upgrade_sources.loaded();
+        let inner = self.lock();
+        let verified = |d: &[u8; 32]| {
+            inner
+                .staged
+                .get(d)
+                .is_some_and(|s| s.signature_status == SignatureCode::Verified)
+        };
+        crate::devmode::PackageFacts {
+            development_artifacts: Some(
+                inner
+                    .staged
+                    .values()
+                    .filter(|s| s.signature_status != SignatureCode::Verified)
+                    .count(),
+            ),
+            core_verified: match loaded {
+                Loaded::Known(d) => Some(verified(&d)),
+                Loaded::Unknown => None,
+            },
+            providers_verified: installed.map(|v| v.iter().all(verified)),
+        }
+    }
+
+    /// S2.3 G1 (WP-D1-03 task 3): after readiness, repeat the after-start pass while an upgrade is still `installing`,
+    /// `restarting` or `committing` (each pass moves a record one step), at most `passes` times with `sleep` between
+    /// them, so the upgrade reaches its outcome without anyone's `GET`. Returns the passes run. Bounded: it never
+    /// outlives `passes`, and each pass is [`Self::reconcile_upgrades`]'s own (the committing gate still decides).
+    pub(crate) fn drive_upgrade_reconcile(&self, passes: u32, sleep: &dyn Fn()) -> u32 {
+        let pending = || {
+            self.journal
+                .lock()
+                .is_ok_and(|j| crate::upgrade::reconcile::pending(j.frames()))
+        };
+        let mut ran = 0;
+        while ran < passes && pending() {
+            sleep();
+            self.reconcile_upgrades(false);
+            ran += 1;
+        }
+        ran
     }
 
     /// HELLO keys 15 and 16 (SEAM-23 §3.10.1): the running core's measured digest (all zero while it is unknown, as

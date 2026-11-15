@@ -801,6 +801,7 @@ async fn the_product_opening_opens_nothing_without_a_catalog() {
         CatalogPoolRows::NONE,
         Some(OWN),
         None,
+        crate::config::DEFAULT_LARGE_RECORD_LANES,
         Default::default(),
         Box::new(Unhosted),
     );
@@ -816,6 +817,82 @@ async fn the_product_opening_opens_nothing_without_a_catalog() {
             .map(String::as_str),
         Some("no-registration-source")
     );
+}
+
+// ---- large-record lanes (`[metadata] large_record_lanes`) -----------------------------------------------------
+
+/// A CP-014 lifecycle config for a test that only builds the lifecycle (nothing is opened).
+fn lane_lcc() -> nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycleConfig {
+    nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycleConfig {
+        host: nv_stx_cp_014_xfs_store::discovery::HostRoots::card(),
+        ids: Arc::new(KernelSegmentIds::new()),
+        repr: Arc::new(nv_stx_cp_014_xfs_store::store::BaselineRepr),
+        provider_digest: STUB_PROVIDER_DIGEST_UNTIL_E5,
+        target_size_bytes: SEGMENT_TARGET_BYTES,
+        first_segment_generation: STUB_FIRST_SEGMENT_GENERATION_UNTIL_S8,
+    }
+}
+
+/// The opening's large-record lane line, through the subscriber `main` installs: ONE INFO line per opening whose
+/// `large_record_lanes` field is the effective count (the default 4, and the bounds 1 and 8), never `[redacted]` (the
+/// old bed line's field named `key` was), and the lifecycle it returns gives every store it opens that count.
+#[test]
+fn the_opening_logs_the_effective_large_record_lane_count_at_info() {
+    use nv_stx_cp_014_xfs_store::lifecycle::XfsLifecycle;
+    #[derive(Clone, Default)]
+    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl crate::log::LineSink for Buf {
+        fn write_line(&self, line: &[u8]) {
+            if let Ok(mut b) = self.0.lock() {
+                b.extend_from_slice(line);
+            }
+        }
+    }
+    // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
+    for n in [crate::config::DEFAULT_LARGE_RECORD_LANES, 1, 8] {
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("info"));
+        let lc = tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            with_large_lanes(XfsLifecycle::new(lane_lcc()), n)
+        });
+        assert_eq!(lc.large_record_lanes(), n, "the lifecycle's count");
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|r: &serde_json::Value| !r["f"]["large_record_lanes"].is_null())
+            .collect();
+        assert_eq!(lines.len(), 1, "one line per opening: {text}");
+        assert_eq!(lines[0]["sev"], "INFO", "{text}");
+        assert_eq!(lines[0]["f"]["large_record_lanes"], n, "{text}");
+        assert!(!text.contains(nv_stx_telemetry::log::REDACTED), "{text}");
+    }
+}
+
+/// Wiring, product build: a storage config without `large_record_lanes` gives the product opening a CP-014 lifecycle
+/// whose every store fans large records over 4 lanes (CP-014's lifecycle test shows the count reaches the store).
+#[cfg(not(feature = "bed-config-source"))]
+#[tokio::test(start_paused = true)]
+async fn the_product_opening_takes_4_large_record_lanes_when_the_key_is_absent() {
+    let cfg = crate::config::tests::valid_config("lrl-absent");
+    assert_eq!(cfg.large_record_lanes, 4);
+    let mut o = product_opening(
+        &mounts(&[A]),
+        Handle::current(),
+        CatalogPoolRows::NONE,
+        Some(OWN),
+        cfg.small_record_lanes,
+        cfg.large_record_lanes,
+        Default::default(),
+        Box::new(Unhosted),
+    );
+    assert_eq!(o.opener.inputs.lc.large_record_lanes(), 4);
+    o.abort();
 }
 
 // ---- the GET engine's hosting ---------------------------------------------------------------------------------
@@ -1576,4 +1653,67 @@ async fn c0_another_nodes_unconfigured_row_still_lets_this_node_start() {
         r.statuses
     );
     assert_eq!(hosted.load(Ordering::SeqCst), 1);
+}
+
+// ---- q121 data_read_advice: the config readback --------------------------------------------------------------
+
+/// q121 (XO order of 13 November 2026): the "storage data I/O mode" INFO line, the readback the A/B kits match, names
+/// the advice the pools take: each word as configured, and the architecture default (`sequential` on aarch64, `none`
+/// elsewhere) when the key is absent. The oracle is the logged text, not the value passed in.
+#[cfg(feature = "provider-cp-014")]
+#[test]
+fn q121_the_data_io_info_line_names_the_read_advice() {
+    use nv_stx_cp_014_xfs_store::data_io::{DataIo, ReadAdvice};
+
+    /// The advice word the one INFO line logged for `io`.
+    fn logged_advice(io: &DataIo) -> String {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let w = log.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(sub, || log_data_io(io));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(text.matches("storage data I/O mode").count(), 1, "{text}");
+        let at = text
+            .find("read_advice=")
+            .expect("the line names read_advice")
+            + "read_advice=".len();
+        text[at..]
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned()
+    }
+
+    for (advice, word) in [
+        (ReadAdvice::Sequential, "sequential"),
+        (ReadAdvice::None, "none"),
+    ] {
+        let io = DataIo {
+            read_advice: advice,
+            ..DataIo::default()
+        };
+        assert_eq!(logged_advice(&io), word, "{advice:?}");
+    }
+    let want = if cfg!(target_arch = "aarch64") {
+        "sequential"
+    } else {
+        "none"
+    };
+    assert_eq!(logged_advice(&DataIo::default()), want, "absent key");
 }

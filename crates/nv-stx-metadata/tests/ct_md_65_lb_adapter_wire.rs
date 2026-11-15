@@ -273,6 +273,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     }
 }
 
@@ -327,6 +328,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         bucket_has_folders: false,
         folders: Vec::new(),
         caller_mapping: None,
+        role_bindings: Vec::new(),
     }
 }
 

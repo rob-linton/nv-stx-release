@@ -22,6 +22,9 @@ pub mod writer_lock;
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
 pub mod audit_batch;
+// The T2 administrative audit bodies: AuditEvent 0x20 (verbatim), AuditHead 0x21 and AuditBatch 0x22 (verbatim), S1.18
+// (C) slice 1 (SEAM-18 schemas 0x1202, 0x1203 and 0x1201).
+pub mod admin_audit;
 // The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
@@ -54,12 +57,23 @@ pub mod cluster_session;
 // KMS 2e (ii-a2): SEAM-14 §3.3 TenantRecord 0x01 (minimal subset; pilot schema 0x0332), read only by the namespace
 // security-profile update's owner check; no bed or product writer yet (owed).
 pub mod tenant_record;
+// P9 9b-3: SEAM-03 §3.4.6 TenantNameIndex 0x02 (pilot schema 0x0339), the system-scope tenant-name uniqueness row,
+// written with TenantRecord 0x01 in one transaction.
+pub mod tenant_name_index;
+// P9 9b-3: the shared pure builder of a new tenant's 0x01, 0x02 and root 0x04 rows (bootstrap T1 and S1.18).
+pub mod tenant_create;
+// S1.18 cluster-session issuer (codecs slice): the product realm's local account rows, PrincipalByLoginName 0x05,
+// LocalCredential 0x25 and ProductRealm 0x03 (pilot schemas 0x0336-0x0338); P9 9b-3 writes the root's, a later S1.18
+// slice reads them.
+pub mod local_account;
 // Every body's schema_id is unique, SEAM-03 §3.6 (the central list and its completeness check).
 #[cfg(test)]
 #[path = "schema_ids_tests.rs"]
 mod schema_ids_tests;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
+// WP-D3-19 task 2: a tenant's or namespace's configured limits, LimitsConfig admin 0x09 (pilot schema 0x1504).
+pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
@@ -76,3 +90,6 @@ pub mod backup;
 pub mod node_window;
 // P9 9b-1: the administrative system-scope first-tenant bootstrap latch, ClusterBootstrap 0x2B (pilot schema 0x0324).
 pub mod cluster_bootstrap;
+// S4.7 S1 (WP-D3-07): SEAM-14 §3.9 role bindings, administrative RoleBinding 0x06 and NamespaceRoleBinding 0x43
+// (schemas 0x0E02/0x0E01, the SEAM-03 owner's ruling of 14 November 2026).
+pub mod role_binding;

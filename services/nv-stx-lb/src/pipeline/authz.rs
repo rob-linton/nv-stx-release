@@ -23,8 +23,9 @@ use std::sync::Arc;
 
 use nv_stx_auth::decision::{
     AuthorizationEvaluator, AuthzRequest, AuthzTarget, ChoiceError, EvaluatorChoice,
-    PolicySnapshot, choose_evaluator, resolve_evaluator,
+    PolicySnapshot, RoleGrants, choose_evaluator, resolve_evaluator,
 };
+use nv_stx_auth::rbac;
 use nv_stx_errors::{ErrorCode, auz, dep, err, md};
 use nv_stx_kernel::authority::{
     AcceptRefusal, AcceptedDecision, AuthorityRefusal, CheckedPolicyFacts, CredentialFacts,
@@ -1110,8 +1111,9 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
     /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
     pub(crate) version_selected: bool,
-    /// (S4.6 Object Lock slice 2) A PutObjectRetention carrying `x-amz-bypass-governance-retention: true`, as CP-021
-    /// read it once (`retention::bypass_governance`); false for every other request.
+    /// (S4.6 Object Lock slice 2) A PutObjectRetention, or (S4.6) a DELETE naming a version, carrying
+    /// `x-amz-bypass-governance-retention: true`, as CP-021 read it once (`retention::bypass_governance`); false for
+    /// every other request.
     pub(crate) bypass_requested: bool,
     /// (S4.7) A GetObject's or HeadObject's Windows-layer inputs; `None` for every other request (no layer applies).
     pub(crate) windows: Option<WindowsInputs<'a>>,
@@ -1411,6 +1413,15 @@ pub(crate) fn decide(
         // checked against the endpoint's (SEAM-07 INV-S3-03; binding checks 2 and 4 as the lb can read them)
         namespace_member: Some(ev.principal),
         guards,
+        // S4.7 slice 3: the member's own namespace role bindings, read in the same snapshot (SEAM-03 field 11)
+        role_grants: Some(RoleGrants {
+            home: parts.grant.facts.home,
+            bindings: answer
+                .role_bindings
+                .iter()
+                .filter_map(|b| role_binding_of(b, &ev.principal))
+                .collect(),
+        }),
     };
     let decision = evaluate(evaluator.as_ref(), &req, &snap)?;
     // S4.7 (SEAM-14 §3.10 L3): a GetObject's or HeadObject's folder ACL layer, composed with the product decision; an
@@ -1426,19 +1437,22 @@ pub(crate) fn decide(
     let accepted =
         accept_decision(&input, accept_guards, &target, &action, accept_of).map_err(accept_code)?;
     // S4.6 Object Lock slice 2 (the SEAM-14 owner's Q2 conditions): the bypass is a second decision, only when asked
-    let bypass_governance =
-        if parts.bypass_requested && parts.op == S3OperationId::PutObjectRetention {
-            governance_bypass_allowed(
-                evaluator.as_ref(),
-                parts.restriction,
-                &input,
-                &req,
-                &snap,
-                &decision,
-            )
-        } else {
-            None
-        };
+    // (S4.6, SEAM-06 §3.14.2) and for a DELETE naming a version, the same helper on the same snapshot (condition 6)
+    let bypass_governance = if parts.bypass_requested
+        && (parts.op == S3OperationId::PutObjectRetention
+            || (parts.op == S3OperationId::DeleteObject && parts.version_selected))
+    {
+        governance_bypass_allowed(
+            evaluator.as_ref(),
+            parts.restriction,
+            &input,
+            &req,
+            &snap,
+            &decision,
+        )
+    } else {
+        None
+    };
     Ok(Decided {
         bypass_governance,
         accepted,
@@ -1536,6 +1550,61 @@ fn evaluate(
 ///
 /// # Errors
 /// `AUZ_POLICY_CHANGED` for either generation moved; `ERR_INTERNAL` for a guard missing from the answer.
+/// (S4.7 slice 3) One answered NamespaceRoleBinding as the decision reads it, when it is `principal`'s own and
+/// `Active`; `None` for another subject, a group, or a field the decision cannot hold (a non-UTF-8 prefix), so a binding
+/// that does not convert grants nothing.
+fn role_binding_of(
+    b: &nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+    principal: &nv_stx_types::id::PrincipalId,
+) -> Option<rbac::HeldBinding> {
+    use nv_stx_metadata::records::role_binding::{
+        BindingBody as _, BindingScopeKind, RoleBindingState, binding_condition::Condition as C,
+        binding_subject::Subject,
+    };
+    use nv_stx_types::id::{NamespaceId, RoleBindingId, RoleId, TenantId};
+    fn id16(b: &[u8]) -> Option<[u8; 16]> {
+        b.try_into().ok()
+    }
+    let own = matches!(b.subject(), Some(Subject::PrincipalId(p)) if p.as_slice() == principal.as_bytes().as_slice());
+    if !own || b.binding_state() != Some(RoleBindingState::Active) {
+        return None;
+    }
+    let s = b.scope()?;
+    let t = TenantId::from_bytes(id16(&s.tenant_id)?).ok()?;
+    let n = NamespaceId::from_bytes(id16(&s.namespace_id)?).ok()?;
+    let bucket = || BucketId::from_bytes(id16(&s.bucket_id)?).ok();
+    let scope = match BindingScopeKind::try_from(s.kind).ok()? {
+        BindingScopeKind::Namespace => rbac::ResourceScope::Namespace(t, n),
+        BindingScopeKind::Bucket => rbac::ResourceScope::Bucket(t, n, bucket()?),
+        BindingScopeKind::Prefix => {
+            rbac::ResourceScope::Prefix(t, n, bucket()?, String::from_utf8(s.prefix.clone()).ok()?)
+        }
+        BindingScopeKind::Invalid | BindingScopeKind::System | BindingScopeKind::Tenant => {
+            return None;
+        }
+    };
+    let conditions = b
+        .conditions()
+        .iter()
+        .map(|c| match c.condition? {
+            C::NotBeforeMs(v) => Some(rbac::Condition::NotBefore(v)),
+            C::NotAfterMs(v) => Some(rbac::Condition::NotAfter(v)),
+            C::MinAssurance(v) => Some(rbac::Condition::MinAssurance(u8::try_from(v).ok()?)),
+            C::RequireReason(_) => Some(rbac::Condition::RequireReason),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(rbac::HeldBinding {
+        binding: RoleBindingId::from_bytes(id16(b.binding_id())?).ok()?,
+        principal: *principal,
+        role: RoleId::from_bytes(id16(b.role_id())?).ok()?,
+        scope,
+        conditions,
+        active: true,
+        // the field, never prost's getter (which reads an absent bound as 0)
+        not_after_ns: b.not_after_ns,
+    })
+}
+
 fn check_fences(parts: &DecideParts<'_>, answer: &PolicyStateAnswer) -> Result<(), ErrorCode> {
     let ev = parts.evidence;
     let internal = |what: &str| {
@@ -1778,6 +1847,7 @@ impl NamespaceDecided {
             target: target.clone(),
         };
         let snap = PolicySnapshot {
+            role_grants: None,
             scope,
             bucket: Some(bucket),
             policy_generation: self.input.policy_generation(),
@@ -1883,6 +1953,7 @@ impl NamespaceDecided {
             target: target.clone(),
         };
         let snap = PolicySnapshot {
+            role_grants: None,
             scope,
             bucket: None,
             policy_generation: self.input.policy_generation(),

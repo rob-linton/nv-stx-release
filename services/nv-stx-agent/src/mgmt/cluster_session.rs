@@ -26,15 +26,17 @@
 //!   error kind or the status only. The untrusted-time refusal is rate-limited ([`ClockLog`]): the first one and each
 //!   change of `clock_state` warn, naming the cause; repeats log at debug.
 //!
-//! **Interim, fail closed (both in the PR body).**
-//! - *Launch token.* The agent holds no storage launch instance token until the role supervisor launches storage
-//!   (WP-D3-14 task 0), so in production [`SupervisorStorageScc`] dials nothing and every lookup is a store failure:
-//!   503 `AUZ_DEPENDENCY_UNAVAILABLE`.
-//! - *Read-only.* The idle deadline is never extended here (the issuer/refresh slice's CAS write).
+//! **Launch token.** [`SupervisorStorageScc`] holds the instance token of the storage launch the agent's storage
+//! launch (`super::storage_launch`) ran through the helper, set by [`SupervisorStorageScc::hold`] only after the helper
+//! said `executed`. Until then (no admitted storage release, a refused launch, no helper result) it dials nothing and
+//! every lookup is a store failure: 503 `AUZ_DEPENDENCY_UNAVAILABLE` (fail closed).
+//!
+//! **Interim, fail closed.** *Read-only:* the idle deadline is never extended here (the issuer/refresh slice's CAS
+//! write).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use nv_stx_auth::AuthError;
@@ -54,8 +56,33 @@ pub(crate) const OP_SESSION_RESOLVE: &str = "internal.auz.session_resolve";
 /// SEAM-14 OD-AUZ-05 (R-A's bound, kept for storage's reading): the largest error accepted, 5 s either side, so the
 /// widest interval is twice this.
 pub(crate) const MAX_ERROR_MS: u64 = 5_000;
-/// The bound on each SCC send and receive, on the monotonic clock.
+/// The bound on each SCC send and receive, on the monotonic clock; also the bound on the wait for the one shared
+/// storage session ([`SupervisorStorageScc`]).
 const SCC_TIMEOUT: Duration = Duration::from_secs(4);
+/// The longest park between two tries of [`lock_within`].
+const MAX_PARK: Duration = Duration::from_millis(8);
+
+/// Takes `m` within `bound` on the monotonic clock (`std::time::Instant`), or `None` when another holder kept it that
+/// long: a `try_lock` loop parking 1 ms, doubling up to [`MAX_PARK`], never past the bound. A poisoned lock is taken as
+/// it is (as `lock().unwrap_or_else(PoisonError::into_inner)` does). Blocking: callers run off the async runtime.
+pub(crate) fn lock_within<T>(m: &Mutex<T>, bound: Duration) -> Option<MutexGuard<'_, T>> {
+    // a bound past the clock's range cannot be measured: refused, never an unbounded wait
+    let deadline = Instant::now().checked_add(bound)?;
+    let mut park = Duration::from_millis(1);
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(park.min(left));
+        park = park.saturating_mul(2).min(MAX_PARK);
+    }
+}
 
 /// The agent's monotonic clock: the one time source it reads itself (never a wall clock).
 pub(crate) trait Monotonic: Send + Sync {
@@ -244,24 +271,31 @@ type Dial = dyn Fn() -> std::io::Result<Box<dyn SccTransport + Send>> + Send + S
 type Shared = Option<(Arc<InstanceToken>, SccSession<Box<dyn SccTransport + Send>>)>;
 
 /// (#2250 review M1) How many requests may wait for, or use, the one storage session at once; one more is answered
-/// [`SccFailure::Busy`] (503) with nothing sent. Each exchange is bounded by [`SCC_TIMEOUT`] per packet, so a request's
-/// wait is bounded too.
+/// [`SccFailure::Busy`] (503) with nothing sent. The wait for the session itself is bounded by [`SCC_TIMEOUT`] on the
+/// monotonic clock ([`lock_within`]); past it the request is answered [`SccFailure::Busy`] with nothing sent.
 pub(crate) const MAX_SCC_QUEUE: usize = 8;
 
 /// The storage role's supervisor socket (SEAM-12 0x0005, `<runtime>/supervisor/storage/supervisor.sock`) and the
-/// instance token of its current launch, which the role supervisor sets when it launches nv-stx-storage (SEAM-19
-/// §3.6); without one nothing is dialled.
+/// instance token of its current launch, which the agent's storage launch (`super::storage_launch`) holds once the
+/// helper ran that launch (SEAM-19 §3.6, §3.7); without one nothing is dialled.
+///
+/// This is the one storage token source of the agent (nv-stx3's condition): `lifecycle::serve` owns it in one `Arc`,
+/// shared by the cluster session check, the cluster dispatch's relayed writes and the storage launch, and any later
+/// storage SCC user takes the same `Arc`.
 ///
 /// (#2250 review M1) Storage serves at most two agent SCC connections (`scc_metadata` `MAX_AGENT_CONNECTIONS`), so
 /// the agent keeps one: opened on first use, shared by every cluster request (the session check and the security
 /// profile's relayed write alike), used by one at a time under a lock with at most [`MAX_SCC_QUEUE`] waiting. A
 /// session whose exchange failed after a part was sent is dropped and the next request opens another; so is one
-/// checked against an earlier launch.
+/// checked against an earlier launch (a new [`SupervisorStorageScc::hold`] replaces the token the session was opened
+/// with, so the next request drops that session before it sends anything).
 pub(crate) struct SupervisorStorageScc {
     dial: Box<Dial>,
     launch: Mutex<Option<Arc<InstanceToken>>>,
     shared: Mutex<Shared>,
     queued: AtomicUsize,
+    /// The bound on the wait for `shared` ([`SCC_TIMEOUT`]; a test's shorter one).
+    lock_wait: Duration,
 }
 
 /// One place in the queue, given back on drop.
@@ -291,6 +325,7 @@ impl SupervisorStorageScc {
             launch: Mutex::new(launch),
             shared: Mutex::new(None),
             queued: AtomicUsize::new(0),
+            lock_wait: SCC_TIMEOUT,
         }
     }
 
@@ -301,6 +336,28 @@ impl SupervisorStorageScc {
         dial: impl Fn() -> std::io::Result<Box<dyn SccTransport + Send>> + Send + Sync + 'static,
     ) -> Self {
         Self::with_dial(Box::new(dial), Some(Arc::new(token)))
+    }
+
+    /// Holds `token` as the current storage launch's: only a role whose `HelloAck` returns it is used from now on, and
+    /// a shared session opened under an earlier launch is dropped by the next request. Called only after the helper's
+    /// result says the launch carrying it ran.
+    pub(crate) fn hold(&self, token: InstanceToken) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(token));
+    }
+
+    /// Holds no launch: every request answers [`SccFailure::NotSent`], without a dial, until the next
+    /// [`SupervisorStorageScc::hold`].
+    pub(crate) fn release(&self) {
+        *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Whether a launch is held (the tests' view of the launch state).
+    #[cfg(test)]
+    pub(crate) fn holds_launch(&self) -> bool {
+        self.launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// Runs `exchange` on the shared session (opening one if there is none, or it broke, or it was checked against
@@ -328,7 +385,15 @@ impl SupervisorStorageScc {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .ok_or(SccFailure::NotSent)?;
-        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        // the wait for the one session is bounded on the monotonic clock: past it, 503 with nothing sent, as a full
+        // queue is (never an unbounded wait behind a slow exchange)
+        let Some(mut shared) = lock_within(&self.shared, self.lock_wait) else {
+            tracing::warn!(
+                wait_ms = u64::try_from(self.lock_wait.as_millis()).unwrap_or(u64::MAX),
+                "storage SCC: the shared session stayed busy past the wait; answered 503 with nothing sent"
+            );
+            return Err(SccFailure::Busy);
+        };
         let usable = shared
             .as_ref()
             .is_some_and(|(t, s)| Arc::ptr_eq(t, &token) && !s.broken());
@@ -396,8 +461,21 @@ pub(crate) fn resolve_id(request: &RequestId) -> [u8; 16] {
     }
 }
 
-/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time).
-fn storage_untrusted(answer: &DispatchResponse) -> bool {
+/// (S4.21) The request ID of the one re-resolve after an evaluate's `STALE`: as [`resolve_id`], under the label
+/// "nv-stx/agent/session-reresolve/v1", so it never repeats the first lookup's ID on the shared session.
+pub(crate) fn reresolve_id(request: &RequestId) -> [u8; 16] {
+    let mut input = b"nv-stx/agent/session-reresolve/v1\x00".to_vec();
+    input.extend_from_slice(request.as_bytes());
+    let digest = nv_stx_package::sha256(&input);
+    match digest.first_chunk::<16>() {
+        Some(id) if *id != [0; 16] => *id,
+        _ => *request.as_bytes(),
+    }
+}
+
+/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time). The cluster login's lookup
+/// and issue read it too ([`super::cluster_login`]).
+pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
     #[derive(serde::Deserialize)]
     struct P {
         detail_code: Option<String>,
@@ -444,17 +522,39 @@ impl ClusterVerifier {
         presented: Option<&str>,
         request: &RequestId,
     ) -> Result<VerifiedClusterSession, ErrorCode> {
-        let mut resolve = |h: &TokenHash| self.resolve(h, request);
+        self.verify_as(presented, resolve_id(request))
+    }
+
+    /// (S4.21) [`ClusterVerifier::verify`] again for the same HTTP request, after `internal.auz.evaluate` answered
+    /// `STALE` (nv-stx7's ruling: one re-resolve): its lookup takes its own derived ID ([`reresolve_id`]), since the
+    /// shared SCC session refuses an ID it has seen.
+    ///
+    /// # Errors
+    /// As [`ClusterVerifier::verify`].
+    pub(crate) fn reverify(
+        &self,
+        presented: Option<&str>,
+        request: &RequestId,
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        self.verify_as(presented, reresolve_id(request))
+    }
+
+    fn verify_as(
+        &self,
+        presented: Option<&str>,
+        id: [u8; 16],
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        let mut resolve = |h: &TokenHash| self.resolve(h, id);
         // SEAM-14 INV-AUZ-49: verified for ClusterMgmt(<the cluster storage serves>) only; a missing or non-bearer
         // header is the empty text, refused by the parse like an unknown token
         cluster_session::verify_cluster_access(presented.unwrap_or(""), &mut resolve)
             .map_err(refusal)
     }
 
-    /// One lookup by `hash`, and the trusted time its answer brings.
-    fn resolve(&self, hash: &TokenHash, request: &RequestId) -> Result<ResolveAnswer, StoreError> {
+    /// One lookup by `hash` under dispatch ID `id`, and the trusted time its answer brings.
+    fn resolve(&self, hash: &TokenHash, id: [u8; 16]) -> Result<ResolveAnswer, StoreError> {
         let rq = DispatchRequest {
-            request_id: resolve_id(request).to_vec(),
+            request_id: id.to_vec(),
             operation: OP_SESSION_RESOLVE.to_owned(),
             // the hash only, never the token text; nothing here logs it (DispatchRequest's Debug prints its length)
             body: hash.as_bytes().to_vec(),
@@ -526,3 +626,9 @@ fn refusal(e: AuthError) -> ErrorCode {
 pub(crate) fn is_unavailable(code: ErrorCode) -> bool {
     code == auz::AUZ_TIME_UNTRUSTED || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
 }
+
+// S4.21: the `internal.auz.evaluate` client (its product caller: the racks route, `super::racks_dispatch`)
+pub(crate) mod evaluate;
+
+#[cfg(test)]
+mod tests;

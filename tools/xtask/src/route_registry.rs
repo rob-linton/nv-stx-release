@@ -514,6 +514,34 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         if row.audit_code == Some(0) {
             err("audit_code 0 is not a code".into());
         }
+        // SEAM-17 INV-MGT-12: (WP-D3-19 task 2; rulings of nv-stx8 and nv-stx, 14 November 2026, made method-based by
+        // the XO's ruling of 15 November 2026 for S4.21's audited racks read) a ProductDispatch row's method decides
+        // it: a POST, PUT, PATCH or DELETE is a mutation, which the agent's cluster relay keys and whose 2xx must carry
+        // an audit_ref, so it needs idempotency required and an audit_code; a GET is a read, never keyed
+        // (idempotency not_applicable), and may carry an audit_code (a read audit). Structural, no exemption list;
+        // other route classes keep their declared idempotency (SEAM-17 §3.6)
+        if row.class.kind == "product_dispatch" {
+            let mutating = row.method != "GET";
+            let want = if mutating {
+                "required"
+            } else {
+                "not_applicable"
+            };
+            if row.idempotency != want {
+                err(format!(
+                    "product_dispatch: {} {} with idempotency {}: a POST, PUT, PATCH or DELETE row needs \
+                     idempotency required and a GET row not_applicable",
+                    row.method, row.path_template, row.idempotency
+                ));
+            }
+            if mutating && row.audit_code.is_none() {
+                err(format!(
+                    "product_dispatch: {} {} with no audit_code: a POST, PUT, PATCH or DELETE row needs an \
+                     audit_code",
+                    row.method, row.path_template
+                ));
+            }
+        }
         if !(200..300).contains(&row.openapi.success.status) {
             err(format!(
                 "success status {} is not 2xx",
@@ -1514,7 +1542,24 @@ mod tests {
 
     /// A `product_dispatch` row at cluster authority only, with class `{"kind":"product_dispatch","role":role}` and no
     /// roles (a cluster-only row takes none).
+    /// A `product_dispatch` row as [`dispatch_row_raw`], made consistent with the method rules: a mutating method
+    /// carries an audit_code and a required key, a GET neither.
     fn dispatch_row(op: &str, method: &str, path: &str, role: &str) -> String {
+        let r = dispatch_row_raw(op, method, path, role);
+        if method == "GET" {
+            return r;
+        }
+        r.replacen(r#""audit_code":null"#, r#""audit_code":7"#, 1)
+            .replacen(
+                r#""idempotency":"not_applicable""#,
+                r#""idempotency":"required""#,
+                1,
+            )
+    }
+
+    /// A `product_dispatch` row built from [`row`] with its audit_code and idempotency left as `row` sets them
+    /// (none, `not_applicable`), for the tests of the method and audit rules themselves.
+    fn dispatch_row_raw(op: &str, method: &str, path: &str, role: &str) -> String {
         row(op, method, path)
             .replacen(
                 r#""class":{"kind":"builtin"}"#,
@@ -1581,6 +1626,115 @@ mod tests {
             rows.push(ok);
             assert_eq!(errs(&rows), "");
         }
+    }
+
+    /// WP-D3-19 task 2 (rulings of nv-stx8 and nv-stx, 14 November 2026; the XO's method-based ruling of 15 November
+    /// 2026): a `product_dispatch` row's method decides its idempotency, and a mutation needs an audit_code.
+    /// DENY: an audited POST, PUT, PATCH or DELETE with idempotency not_applicable or optional; a mutating row with a
+    /// required key and no audit_code; a GET with idempotency required, audited or not. Each refusal names the row's
+    /// method and path. ALLOW: an audited PATCH with its required key; S4.21's audited racks GET (audit_code, no key);
+    /// an unaudited GET.
+    #[test]
+    fn s419b_a_product_dispatch_rows_method_decides_its_key_and_its_audit_code() {
+        let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
+        let audit_rule = "a POST, PUT, PATCH or DELETE row needs an audit_code";
+        let pd = |method: &str, path: &str, audit: &str, idem: &str| {
+            dispatch_row_raw("ns.a.op", method, path, r#","role":"product_admin""#)
+                .replacen(
+                    r#""audit_code":null"#,
+                    &format!(r#""audit_code":{audit}"#),
+                    1,
+                )
+                .replacen(
+                    r#""idempotency":"not_applicable""#,
+                    &format!(r#""idempotency":"{idem}""#),
+                    1,
+                )
+        };
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            for idem in ["not_applicable", "optional"] {
+                let mut rows = good();
+                rows.push(pd(method, "/v1/a", "7", idem));
+                let e = errs(&rows);
+                assert!(e.contains(idem_rule), "{method} {idem}: {e}");
+                assert!(
+                    e.contains(&format!("{method} /v1/a")),
+                    "{method} {idem}: {e}"
+                );
+            }
+            let mut rows = good();
+            rows.push(pd(method, "/v1/a", "null", "required"));
+            let e = errs(&rows);
+            assert!(
+                e.contains(audit_rule) && !e.contains(idem_rule),
+                "{method}: {e}"
+            );
+        }
+        // nv-stx5: a GET is never keyed, audited or not
+        for audit in ["7", "null"] {
+            let mut rows = good();
+            rows.push(pd("GET", "/v1/a", audit, "required"));
+            let e = errs(&rows);
+            assert!(
+                e.contains(idem_rule) && e.contains("GET /v1/a"),
+                "{audit}: {e}"
+            );
+        }
+        // ALLOW
+        let racks = dispatch_row_raw(
+            "namespaces.observability.racks.read",
+            "GET",
+            "/v1/racks/{item_id}/snapshot",
+            r#","role":"rack_telemetry""#,
+        )
+        .replacen(r#""audit_code":null"#, r#""audit_code":102"#, 1);
+        for ok in [
+            pd("PATCH", "/v1/a", "7", "required"),
+            racks,
+            pd("GET", "/v1/a", "null", "not_applicable"),
+        ] {
+            let mut rows = good();
+            rows.push(ok.clone());
+            assert_eq!(errs(&rows), "", "{ok}");
+        }
+    }
+
+    /// PRESERVE (SEAM-17 owner nv-stx, 15 November 2026): the method rule binds `product_dispatch` rows only. Builtin,
+    /// local-only and recovery non-GETs keep their declared idempotency (SEAM-17 §3.6: keys are for create, action
+    /// and job POSTs): an audited builtin `POST /v1/auth/sessions` with idempotency not_applicable validates, and the
+    /// committed registry's own login row is exactly that and generates.
+    #[test]
+    fn s419b_a_builtin_post_keeps_its_declared_idempotency() {
+        let mut rows = good();
+        rows.push(
+            row("auth.sessions.create", "POST", "/v1/auth/sessions").replacen(
+                r#""audit_code":null"#,
+                r#""audit_code":8"#,
+                1,
+            ),
+        );
+        rows.push(row("a.b", "PATCH", "/v1/b"));
+        assert_eq!(errs(&rows), "");
+        let registry: Value = serde_json::from_str(
+            &std::fs::read_to_string(crate::root().join("schemas/openapi/route-registry.v1.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let login = registry["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "auth.sessions.create")
+            .unwrap();
+        assert_eq!(
+            (
+                &login["method"],
+                &login["class"]["kind"],
+                &login["idempotency"]
+            ),
+            (&json!("POST"), &json!("builtin"), &json!("not_applicable"))
+        );
+        generate(&crate::root()).unwrap();
     }
 
     /// KMS 2e (ii-a2) ALLOW: a `product_dispatch` row with a `ProviderRole` wire name compiles to

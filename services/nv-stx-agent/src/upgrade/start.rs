@@ -61,6 +61,8 @@ pub(crate) struct PlanInputs<'a> {
 /// The node's facts the plan checks read (WP-D1-03 task 1). The product's are `upgrade::sources::CardSources`; a store
 /// opened without them has [`NoSources`], which fails each check closed; a test double supplies them.
 pub(crate) trait PlanSources {
+    /// `target_identity`: the staged core's identity (SEAM-19 §3.15 steps 1-4); the product's is [`manifest_identity`].
+    fn target_identity(&self, i: &PlanInputs<'_>) -> Check;
     /// `cpu_bsp_abi`: the staged core against the node's CPU, BSP and ABI.
     fn cpu_bsp_abi(&self, i: &PlanInputs<'_>) -> Check;
     /// `generations`: `(core_generation, config_generation)` from the journal, or the failing check. A config
@@ -76,6 +78,9 @@ pub(crate) trait PlanSources {
 pub(crate) struct NoSources;
 
 impl PlanSources for NoSources {
+    fn target_identity(&self, _: &PlanInputs<'_>) -> Check {
+        Check::no_source("target_identity")
+    }
     fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
         Check::no_source("cpu_bsp_abi")
     }
@@ -87,6 +92,28 @@ impl PlanSources for NoSources {
     }
     fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
         Err(Check::no_source("drain"))
+    }
+}
+
+/// S2.3 task 5: `target_identity` from the staged core's kept manifest (read and checked against the artifact digest
+/// at every plan and start): it must be readable and name a core.
+pub(crate) fn manifest_identity(i: &PlanInputs<'_>) -> Check {
+    match i.manifest {
+        None => Check::Fail(
+            dep::DEP_NOT_READY,
+            "target_identity: the staged core's kept manifest cannot be read".to_owned(),
+        ),
+        Some(m) if m.artifact_kind != nv_stx_types::ArtifactKind::Core => Check::Fail(
+            dep::DEP_TARGET_MISMATCH,
+            format!(
+                "target_identity: the staged manifest is a {:?} artifact, not a core",
+                m.artifact_kind
+            ),
+        ),
+        Some(m) => Check::Pass(format!(
+            "staged core {} {}, its kept manifest digest-checked",
+            m.name, m.version
+        )),
     }
 }
 
@@ -317,6 +344,9 @@ pub(crate) mod tests {
     pub(crate) struct AllPass;
 
     impl PlanSources for AllPass {
+        fn target_identity(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
         fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
@@ -329,6 +359,31 @@ pub(crate) mod tests {
         fn drain(&self, _: &PlanInputs<'_>) -> Result<Drain, Check> {
             Ok(Drain::NotRequired)
         }
+    }
+
+    /// S2.3 task 5: `target_identity` from the kept manifest. DENY: none readable is `DEP_NOT_READY`; a non-core
+    /// manifest is `DEP_TARGET_MISMATCH`. ALLOW: a core manifest passes, naming it.
+    #[test]
+    fn target_identity_reads_the_kept_manifest() {
+        let bytes = crate::upgrade::sources::tests::core_manifest(
+            "aarch64-unknown-linux-gnu",
+            &"ab".repeat(32),
+            1,
+        );
+        let mut m: nv_stx_package::ArtifactManifest = serde_json::from_slice(&bytes).unwrap();
+        let with = |m: Option<&nv_stx_package::ArtifactManifest>| {
+            manifest_identity(&PlanInputs {
+                frames: &[],
+                manifest: m,
+            })
+        };
+        assert!(matches!(with(None), Check::Fail(c, _) if c == dep::DEP_NOT_READY));
+        match with(Some(&m)) {
+            Check::Pass(d) => assert!(d.contains("kept manifest digest-checked"), "{d}"),
+            Check::Fail(c, d) => panic!("a core manifest must pass: {c:?} {d}"),
+        }
+        m.artifact_kind = nv_stx_types::ArtifactKind::Plugin;
+        assert!(matches!(with(Some(&m)), Check::Fail(c, _) if c == dep::DEP_TARGET_MISMATCH));
     }
 
     /// No frames and no manifest: what a test double ignores.

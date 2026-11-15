@@ -640,15 +640,22 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      [--dev-limitation <registered>]... [--source-revision <40-hex>] [--step-timeout-s <s>]\n       \
      nv-stx-scenarios scenario run <scenario.toml> --actor <name>=<ip:port>,<sni>,<0600 creds file>,<bucket>... \
      --ca <ca.pem> --out <dir> [same options]  (one --actor per declared [[actor]]; never with --endpoint, --host, \
-     --creds or --bucket)";
+     --creds or --bucket)\n       \
+     mgmt steps add [--mgmt <https://host[:port]>,<0600 token file>] (no [[actor]]) or \
+     [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
+     [--var <name>=<value>]...";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
 /// a key the cleanup could not delete is named on stderr (`left behind: <key>`) and never changes the exit code.
 /// Credentials come only from the 0600 file (`Credentials::from_file`), never from argv, and are never printed. A
 /// scenario with `[[actor]]` binds each actor with `--actor <name>=<ip:port>,<sni>,<creds file>,<bucket>` (WP-D3-01
-/// task 3) under the shared `--ca`; the bound set must be exactly the declared one.
+/// task 3) under the shared `--ca`; the bound set must be exactly the declared one. `mgmt` steps (S2.9 part A) go to
+/// the management endpoint of `--mgmt <url>,<token file>` or, per actor, `--mgmt-actor <name>=<url>,<token file>`,
+/// under the same `--ca`; the session token comes only from its 0600 file (`mgmt::read_secret_file`) and is never
+/// printed. `--var <name>=<value>` seeds a placeholder.
 fn scenario_cmd(args: &[String]) -> ExitCode {
+    use nv_stx_scenarios::mgmt;
     use nv_stx_scenarios::s3load::tls;
     use nv_stx_scenarios::scenario::{Scenario, run};
     use nv_stx_scenarios::sigv4::Credentials;
@@ -711,7 +718,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             Bound::Single(run::Endpoint {
                 addr,
                 host,
-                tls,
+                tls: tls.clone(),
                 bucket,
                 region,
                 creds,
@@ -789,11 +796,68 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             .ok()
             .filter(|d| !d.is_zero())
             .ok_or("--step-timeout-s must be positive")?;
+        // every value of a repeatable flag
+        let all = |flag: &str| -> Result<Vec<&String>, String> {
+            args.iter()
+                .enumerate()
+                .filter(|(_, a)| *a == flag)
+                .map(|(i, _)| args.get(i + 1).ok_or(format!("{flag} needs a value")))
+                .collect()
+        };
+        let mgmt_client = |what: &str, v: &str| -> Result<Arc<mgmt::HttpsClient>, String> {
+            let (url, token) = v.split_once(',').ok_or_else(|| {
+                format!("{what}: expected <https://host[:port]>,<0600 token file>")
+            })?;
+            let endpoint = mgmt::Endpoint::parse(url).map_err(|e| format!("{what}: {e}"))?;
+            let token = mgmt::read_secret_file(std::path::Path::new(token))
+                .map_err(|e| format!("{what}: {e}"))?;
+            Ok(Arc::new(mgmt::HttpsClient::new(
+                endpoint,
+                tls.clone(),
+                token,
+            )))
+        };
+        let mut mgmt_bound = Vec::new();
+        let single = all("--mgmt")?;
+        let per_actor = all("--mgmt-actor")?;
+        if !single.is_empty() && !per_actor.is_empty() {
+            return Err("--mgmt and --mgmt-actor do not mix".to_owned());
+        }
+        for v in single {
+            mgmt_bound.push(run::MgmtBinding {
+                actor: None,
+                client: mgmt_client("--mgmt", v)?,
+            });
+        }
+        for v in per_actor {
+            let (name, rest) = v.split_once('=').ok_or_else(|| {
+                format!("--mgmt-actor `{v}` is not <name>=<https://host[:port]>,<token file>")
+            })?;
+            mgmt_bound.push(run::MgmtBinding {
+                actor: Some(name.to_owned()),
+                client: mgmt_client(&format!("--mgmt-actor {name}"), rest)?,
+            });
+        }
+        run::check_mgmt(&sc, mgmt_bound.iter().map(|m| m.actor.as_deref()))?;
+        let mut vars = std::collections::BTreeMap::new();
+        for v in all("--var")? {
+            let (name, value) = v
+                .split_once('=')
+                .ok_or_else(|| format!("--var `{v}` is not <name>=<value>"))?;
+            if !nv_stx_scenarios::scenario::valid_var_name(name) {
+                return Err(format!("--var `{name}` is not 1-64 of [a-z0-9_]"));
+            }
+            if vars.insert(name.to_owned(), value.to_owned()).is_some() {
+                return Err(format!("--var `{name}` is given twice"));
+            }
+        }
         let opts = run::Options {
             level,
             source_revision,
             dev_limitations,
             step_timeout,
+            vars,
+            mgmt: mgmt_bound,
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))
@@ -1964,6 +2028,91 @@ mod tests {
         }
     }
 
+    /// WP-D0-03's real-target check on the S1.19 generic EC2 node (lane nv-stx2, 15 November 2026). The T1-37 plans pin
+    /// i4i.16xlarge, which no bed in use runs, and the runner refuses any other instance type (`runner.rs`). The `-2`
+    /// x86_64 plan is the `-1` definition with only its run id, scratch paths, topology name and target type changed.
+    /// Its target is the S1.19 session's node as the approval register's row names it, an independent source.
+    #[test]
+    fn wp_d0_03_probe_plan_2_targets_the_s119_node_and_is_read_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = root.join("benchmarks/dev0/runs");
+        let one = read_plan(
+            dir.join("dev0-wp-d0-03-probe-generic-x86_64-1.plan.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let path = dir.join("dev0-wp-d0-03-probe-generic-x86_64-2.plan.json");
+        let path = path.to_str().unwrap();
+        let two = read_plan(path).unwrap();
+        // the target: the S1.19 row's "One <type> node"
+        let register =
+            std::fs::read_to_string(root.join("benchmarks/m0/APPROVAL-REGISTER.md")).unwrap();
+        let row = register
+            .lines()
+            .find(|l| l.contains("PR/register-s119-x86-session"))
+            .expect("the S1.19 x86 session row is in the approval register");
+        let words: Vec<&str> = row.split_whitespace().collect();
+        let node_type = words
+            .windows(3)
+            .find(|w| w[0] == "One" && w[2] == "node")
+            .map(|w| w[1])
+            .expect("the S1.19 row names `One <type> node`");
+        let it = two.target.as_ref().unwrap().instance_type.clone().unwrap();
+        assert_eq!(it, node_type, "the -2 plan does not target the S1.19 node");
+        // a definition like -1: refused for missing provenance only; with provenance valid, and the preflight admits
+        // the S1.19 node's type and refuses another
+        let err = load_host_plan(path).unwrap_err();
+        assert!(err.contains("needs build provenance"), "{err}");
+        let mut g = two.clone();
+        interim_provenance(&mut g);
+        assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()));
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        for (product, admitted) in [(it.as_str(), true), ("i4i.16xlarge", false)] {
+            let out: &'static str = Box::leak(
+                format!(
+                    "write_cache=write back\nmodel={IS_RAW}\nproduct_name={product}\nvirt=amazon\n"
+                )
+                .into_boxed_str(),
+            );
+            let mut bed = Bed {
+                out,
+                status: Some(0),
+                calls: 0,
+            };
+            let mut p = g.clone();
+            assert_eq!(
+                host_preflight(&mut p, &mut bed).is_ok(),
+                admitted,
+                "-2 on {product}"
+            );
+        }
+        // the same read-only probe as -1: only the run id, scratch paths, topology and target differ
+        assert_eq!(two.run_id, "dev0-wp-d0-03-probe-generic-x86_64-2");
+        assert_eq!(two.qualifies, one.qualifies);
+        assert_eq!(two.purpose, one.purpose);
+        assert!(two.level.is_generic_host());
+        assert!(!two.guard.uses_data_disk && two.guard.data_mount.is_none());
+        assert!(two.guard.stop_units.is_empty() && two.guard.created_units.is_empty());
+        assert_eq!(two.guard.workload[..2], ["./host-facts", "facts"]);
+        assert_eq!(two.probes.len(), 1);
+        assert_eq!(two.probes[0].argv, one.probes[0].argv);
+        assert!(two.pin.is_none() && two.provenance.is_none());
+        let rename = |s: &str| s.replace("x86_64-1", "x86_64-2");
+        assert_eq!(two.scratch_dir, rename(&one.scratch_dir));
+        let names = |p: &nv_stx_testkit::runner::RunPlan| {
+            p.artifacts
+                .iter()
+                .map(|a| (a.name.clone(), a.local.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&two), names(&one));
+        assert_eq!(
+            two.target.as_ref().unwrap().host_class,
+            one.target.as_ref().unwrap().host_class
+        );
+    }
+
     #[test]
     fn ssh_argv_is_fixed_and_never_carries_a_script() {
         let a = ssh_args("/run/user/1000/w/ssh_config");
@@ -1977,6 +2126,220 @@ mod tests {
         assert!(
             a.contains(&"ControlMaster=no".to_owned()),
             "a client never becomes a master"
+        );
+    }
+
+    /// WP-D0-01 (S1.1) generic baseline as one guarded plan (lane nv-stx2, 15 November 2026): the EC2 runbook's §3
+    /// steps 2-4 and 6 (`tests/benchmarks/m0/EC2-RUNBOOK.md`) in its order, on the S1.19 session's node before any core
+    /// is installed. The clock (step 1) is the plan's own probe. Its target is the S1.19 row's node (the register, an
+    /// independent source), its inline mapping is main's EC2 mapping, and the workload only reads the host and writes
+    /// under its own scratch directory.
+    #[test]
+    fn wp_d0_01_baseline_plan_follows_the_ec2_runbook_and_is_read_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = root.join("benchmarks/dev0/runs");
+        let path = dir.join("dev0-wp-d0-01-baseline-generic-x86_64-1.plan.json");
+        let path = path.to_str().unwrap();
+        let plan = read_plan(path).unwrap();
+        let probe_plan = read_plan(
+            dir.join("dev0-wp-d0-03-probe-generic-x86_64-1.plan.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        // the target: the S1.19 row's "One <type> node"
+        let register =
+            std::fs::read_to_string(root.join("benchmarks/m0/APPROVAL-REGISTER.md")).unwrap();
+        let row = register
+            .lines()
+            .find(|l| l.contains("PR/register-s119-x86-session"))
+            .expect("the S1.19 x86 session row is in the approval register");
+        let words: Vec<&str> = row.split_whitespace().collect();
+        let node_type = words
+            .windows(3)
+            .find(|w| w[0] == "One" && w[2] == "node")
+            .map(|w| w[1])
+            .expect("the S1.19 row names `One <type> node`");
+        let it = plan.target.as_ref().unwrap().instance_type.clone().unwrap();
+        assert_eq!(
+            it, node_type,
+            "the baseline plan does not target the S1.19 node"
+        );
+        // a definition: refused for missing provenance only; with provenance valid, and the preflight admits the
+        // node's type and refuses another
+        let err = load_host_plan(path).unwrap_err();
+        assert!(err.contains("needs build provenance"), "{err}");
+        let mut g = plan.clone();
+        interim_provenance(&mut g);
+        assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()));
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        for (product, admitted) in [(it.as_str(), true), ("c7i.16xlarge", false)] {
+            let out: &'static str = Box::leak(
+                format!(
+                    "write_cache=write back\nmodel={IS_RAW}\nproduct_name={product}\nvirt=amazon\n"
+                )
+                .into_boxed_str(),
+            );
+            let mut bed = Bed {
+                out,
+                status: Some(0),
+                calls: 0,
+            };
+            let mut p = g.clone();
+            assert_eq!(
+                host_preflight(&mut p, &mut bed).is_ok(),
+                admitted,
+                "baseline on {product}"
+            );
+        }
+        assert_eq!(plan.qualifies, vec!["WP-D0-01".to_owned()]);
+        assert!(plan.ct_ids.is_empty() && plan.level.is_generic_host());
+        assert!(plan.pin.is_none() && plan.provenance.is_none());
+        // the clock first (runbook step 1): the same staged clock-preflight probe as WP-D0-03's
+        assert_eq!(plan.probes.len(), 1);
+        assert_eq!(plan.probes[0].argv, probe_plan.probes[0].argv);
+        let names = |p: &nv_stx_testkit::runner::RunPlan| {
+            p.artifacts
+                .iter()
+                .map(|a| (a.name.clone(), a.local.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&plan), names(&probe_plan));
+        // read-only: no data disk, no unit, no root, nothing that changes a device or a mount
+        let gd = &plan.guard;
+        assert!(!gd.uses_data_disk && gd.data_mount.is_none());
+        assert!(gd.stop_units.is_empty() && gd.created_units.is_empty());
+        assert_eq!(gd.workload.len(), 3);
+        assert_eq!(gd.workload[..2], ["/bin/sh", "-c"]);
+        let sh = gd.workload[2].as_str();
+        for bad in [
+            "sudo",
+            "mkfs",
+            "mount",
+            "wipefs",
+            "dd ",
+            "rm ",
+            "systemctl",
+            "losetup",
+            "parted",
+            "nvme ",
+            "chown",
+            "chmod",
+            "tee",
+        ] {
+            assert!(!sh.contains(bad), "the baseline workload runs `{bad}`");
+        }
+        let out = format!("{}/out", plan.scratch_dir);
+        assert!(sh.starts_with(&format!("set -u; O={out}; ")), "{sh}");
+        // every redirect writes under $O (the scratch directory's out/)
+        for (i, _) in sh.match_indices('>') {
+            let target = sh[i + 1..].trim_start_matches('>').trim_start();
+            assert!(
+                target.starts_with("$O/") || target.starts_with("$M") || target.starts_with("&1"),
+                "a redirect outside the scratch directory: {}",
+                &target[..target.len().min(40)]
+            );
+        }
+        // the inline mapping is main's EC2 mapping
+        let mapping = std::fs::read_to_string(
+            root.join("../schemas/config/presets/ec2-generic-host.v1.toml"),
+        )
+        .unwrap();
+        let line = mapping
+            .lines()
+            .find(|l| l.starts_with("instance_store_model_strings"))
+            .expect("main's EC2 mapping line");
+        assert!(
+            sh.contains(&format!("'{line}' > $M")),
+            "the inline mapping is not main's: {line}"
+        );
+        // the runbook's order: health pre, facts, classify every namespace, snapshot, idle, snapshot, snapdiff, health post
+        let order = [
+            "./host-facts health --out $O --phase pre",
+            "./host-facts facts --out $O/facts --mapping $M",
+            "for d in /dev/nvme*n1; do ./host-facts classify $d --mapping $M",
+            "./host-facts snapshot --out $O/before.json",
+            "sleep ",
+            "./host-facts snapshot --out $O/after.json",
+            "./host-facts snapdiff $O/before.json $O/after.json",
+            "./host-facts health --out $O --phase post",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|s| {
+                sh.find(s)
+                    .unwrap_or_else(|| panic!("the workload lacks `{s}`"))
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|w| w[0] < w[1]),
+            "out of the runbook's order: {at:?}"
+        );
+        // the idle window: at most 30 minutes (runbook step 4), inside the guard's maximum with room for the steps
+        let idle: u64 = sh[at[4] + "sleep ".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!((60..=1800).contains(&idle), "idle {idle} s");
+        assert!(
+            gd.max_duration_s >= idle + 120,
+            "max {} s for idle {idle} s",
+            gd.max_duration_s
+        );
+        // the pass marker is the one the script prints only when snapdiff found no gate change
+        let done = plan
+            .assertions
+            .iter()
+            .find_map(|a| match a {
+                nv_stx_testkit::runner::AssertionSpec::StdoutContains { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("a stdout-contains assertion");
+        assert_eq!(done, "nv-stx-d0-01-baseline-done snapdiff=0");
+        assert!(
+            sh.ends_with("echo nv-stx-d0-01-baseline-done snapdiff=$r; exit $r"),
+            "{sh}"
+        );
+        // every step's output reaches the record: the runner fetches only result.json, samples.jsonl and the
+        // workload's stdout/stderr from out/, then removes the scratch directory (`runner::execute`), so the
+        // workload prints each file it wrote on stdout from an EXIT trap (early exits too); the list is explicit, so
+        // card-guard's own files in out/ are never echoed
+        let dump_at = sh
+            .find("D(){ for f in ")
+            .expect("the workload dumps its outputs");
+        let dump = &sh[dump_at..sh[dump_at..].find("; do ").unwrap() + dump_at];
+        assert!(
+            sh.contains("trap D EXIT; ") && sh.find("trap D EXIT").unwrap() < at[0],
+            "the dump is not armed before the first step"
+        );
+        for f in [
+            "$O/health-pre.json",
+            "$O/facts/host-facts.json",
+            "$O/classify/*.txt",
+            "$O/before.json",
+            "$O/after.json",
+            "$O/snapdiff.json",
+            "$O/health-post.json",
+        ] {
+            assert!(dump.contains(f), "the dump misses {f}");
+        }
+        for (i, _) in sh.match_indices("> $O/") {
+            let target: String = sh[i + 2..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ';')
+                .collect();
+            let covered = dump.contains(&target)
+                || (target.starts_with("$O/classify/") && target.ends_with(".txt"));
+            assert!(covered, "{target} is written but never reaches stdout");
+        }
+        assert!(
+            !dump.contains("workload.stdout") && !dump.contains("$O/*"),
+            "the dump must name its files"
         );
     }
 }

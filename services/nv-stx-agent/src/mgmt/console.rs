@@ -334,6 +334,12 @@ fn channel_target(
     })
 }
 
+/// Whether a credential issued at `credential` key epoch may dial under the floors' current `current` one: only at the
+/// same epoch, never when the floors cannot be read (S5.5 slice 2: an MK rotation leaves the channel down).
+fn credential_at_key_epoch(credential: u64, current: Option<u64>) -> bool {
+    current == Some(credential)
+}
+
 /// The MK's current `KeyEpoch` (SEAM-13 `IdentityFloors`), read for the create body and the seal's AAD.
 pub(crate) trait KeyEpochs: Send + Sync {
     /// The current key epoch, or `None` when the floors cannot be read.
@@ -525,8 +531,15 @@ impl ConsoleHost {
 
     /// Starts the channel of `b` (an `active` `0x8021` with its key 5-9 and 13, on `node`), replacing the running one.
     /// A binding with `channel_enabled` false, a provisioned trust or a chain the card cannot use starts nothing (and
-    /// still stops the older task).
-    fn start_channel(&self, b: &ConsoleBinding, node: NodeId, journal_high_seq: u64) {
+    /// still stops the older task). `key_epoch` is the floors' current key epoch, read by the caller before it took the
+    /// journal lock (the floors handle locks the same journal: reading it here, under that lock, would deadlock).
+    fn start_channel(
+        &self,
+        b: &ConsoleBinding,
+        node: NodeId,
+        journal_high_seq: u64,
+        key_epoch: Option<u64>,
+    ) {
         let mut slot = self.channel_slot();
         if let Some(old) = slot.take() {
             old.task.abort();
@@ -542,6 +555,18 @@ impl ConsoleHost {
             );
             return;
         };
+        // S5.5 slice 2 (the SEAM-23 owner's Q4 ruling): after an MK recovery rotation the credential names the old MK;
+        // the channel stays down, fail closed with no grace, until a recovery re-authorization journals a credential at
+        // the floors' key epoch (the binding stays active). Unreadable floors dial nothing either
+        if !credential_at_key_epoch(target.key_epoch, key_epoch) {
+            tracing::warn!(
+                binding_id = %b.binding_id.to_text(),
+                credential_key_epoch = target.key_epoch,
+                "nvcc/1 channel: the management credential was issued for another MK key epoch (an MK rotation); \
+                 not dialled until `nv-stxctl console renew` re-authorizes it"
+            );
+            return;
+        }
         let state = Arc::new(ChannelState::default());
         // S1.9 C2c: the task re-reads the binding and installs renewals through the journal, never through the host
         let renew = Arc::new(RenewStore::new(
@@ -569,6 +594,8 @@ impl ConsoleHost {
 
     /// At start: the channel of the binding already active, if any (S1.9 C1b-2).
     fn connect_active(&self) {
+        // the floors handle locks itself and then the journal: read it before taking the journal lock
+        let key_epoch = self.epochs.key_epoch();
         let found = {
             let Ok(journal) = self.journal.lock() else {
                 return;
@@ -586,7 +613,7 @@ impl ConsoleHost {
                 .map(|(n, b)| (n, b, next_seq(journal.frames()).saturating_sub(1)))
         };
         if let Some((node, b, high)) = found {
-            self.start_channel(&b, node, high);
+            self.start_channel(&b, node, high, key_epoch);
         }
     }
 
@@ -663,6 +690,52 @@ impl ConsoleHost {
     pub(crate) fn now_unix_ms(&self) -> u64 {
         let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.wall_origin_ms.saturating_add(elapsed)
+    }
+
+    /// Whether the card's wall clock ([`Self::now_unix_ms`]) is behind the notBefore of the management credential the
+    /// console issued to the owning binding (`Active` or `Transferring`, `0x8021` key 9) by more than SEAM-13 §3.25's
+    /// `identity.max_clock_skew_s` default (§3.15 check 2, "validity ± skew"): the console issued it at a time this
+    /// card has not reached yet, so this clock is not trusted (SEAM-12 INV-NET-32, CT-NET-37; bench evidence #2385 run
+    /// 3). No owning binding, or a journal or chain that cannot be read, is no evidence either way: `false`. An expired
+    /// credential is not this signal (SEAM-13 `ID_CERT_EXPIRED`; it renews or needs local re-authorization).
+    pub(crate) fn clock_untrusted(&self) -> bool {
+        let chain: Option<Vec<rustls::pki_types::CertificateDer<'static>>> = {
+            let Ok(journal) = self.journal.lock() else {
+                return false;
+            };
+            let Ok(f) = fold(journal.frames()) else {
+                return false;
+            };
+            f.bindings
+                .iter()
+                .find(|b| matches!(b.state, BindingState::Active | BindingState::Transferring))
+                .and_then(|b| b.established.as_ref())
+                .map(|e| {
+                    e.credential_chain
+                        .iter()
+                        .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+                        .collect()
+                })
+        };
+        let Some((not_before_s, _)) = chain
+            .as_deref()
+            .and_then(nv_stx_identity::cert::mgmt_credential_validity)
+        else {
+            return false;
+        };
+        let now_s = self.now_unix_ms() / 1000;
+        let skew_s = nv_stx_config::bootstrap::identity::DEFAULT_MAX_CLOCK_SKEW_S;
+        // SEAM-12 INV-NET-32: TLS validity is never evaluated against a clock behind the issuer's
+        let behind = now_s.saturating_add(skew_s) < not_before_s;
+        if behind {
+            tracing::warn!(
+                now_unix_s = now_s,
+                credential_not_before_unix_s = not_before_s,
+                max_clock_skew_s = skew_s,
+                "readiness: the wall clock is behind the management credential's notBefore; clock_untrusted"
+            );
+        }
+        behind
     }
 
     /// The poller's timing.
@@ -983,6 +1056,9 @@ impl ConsoleHost {
             expected_console_identity: r.pin.identity.clone(),
             requested_actions: r.requested_actions.clone(),
             claim_ref: r.claim_id,
+            // a pairing names no prior binding
+            prior_binding: None,
+            recovery: false,
         };
         let a = console_contact::create(&r.console_url, &r.pin, &req, r.g)
             .await
@@ -1196,7 +1272,8 @@ impl ConsoleHost {
     /// has raised the floor past `t.g` meanwhile.
     fn start_poller(self: &Arc<Self>, t: PollTarget, secrets: ClaimSecrets) {
         let mut inner = self.lock();
-        if inner.floor != t.g {
+        // a re-authorization reserves nothing (SEAM-23 §3.6.3): its binding is not gated by the floor
+        if t.kind != ConsoleClaimKind::Reauthorization && inner.floor != t.g {
             tracing::info!(
                 binding_generation = t.g,
                 "console redeem: superseded before polling started"
@@ -1216,6 +1293,12 @@ impl ConsoleHost {
     /// Whether `t` is still the binding at the floor, still pending, with its claim still authorized at `t.rev` and
     /// not consumed (checked before every poll).
     pub(crate) fn still_current(&self, t: &PollTarget) -> bool {
+        if t.kind == ConsoleClaimKind::Reauthorization {
+            let Ok(journal) = self.journal.lock() else {
+                return false;
+            };
+            return fold(journal.frames()).is_ok_and(|f| reauth::still_reauthorizable(&f, t));
+        }
         let inner = self.lock();
         if inner.floor != t.g {
             return false;
@@ -1232,6 +1315,9 @@ impl ConsoleHost {
     /// at the floor, the claim no longer the authorized one, an `0x8020` names it already, another binding is active
     /// or transferring, or the floors cannot be read; an outcome-unknown append is never retried (a restart re-folds).
     pub(crate) fn activate(&self, t: &PollTarget, request_key: [u8; 32], r: Redeemed) {
+        if t.kind == ConsoleClaimKind::Reauthorization {
+            return self.activate_reauth(t, request_key, r);
+        }
         // the floors handle locks itself and then the journal: read it before taking either lock
         let Some(key_epoch) = self.epochs.key_epoch() else {
             tracing::error!(
@@ -1354,7 +1440,7 @@ impl ConsoleHost {
                 );
                 // S1.9 C1b-2: the channel dials only after the activation is durable
                 match NodeId::from_bytes(node) {
-                    Ok(node) => self.start_channel(&active, node, last),
+                    Ok(node) => self.start_channel(&active, node, last, Some(key_epoch)),
                     Err(_) => tracing::error!("nvcc/1 channel: the journal's node is not an ID"),
                 }
             }
@@ -1376,6 +1462,9 @@ impl ConsoleHost {
     /// at rev + 1 in state `failed` with `cause` and nothing sealed, and J1 `con.binding.removed`, one `fdatasync`.
     /// Nothing is journalled when the binding is no longer the pending one at the floor.
     pub(crate) fn fail(&self, t: &PollTarget, cause: ClaimCause) {
+        if t.kind == ConsoleClaimKind::Reauthorization {
+            return self.fail_reauth(t, cause);
+        }
         let inner = self.lock();
         let Ok(mut journal) = self.journal.lock() else {
             tracing::error!("console redeem: the journal lock is poisoned; nothing is journalled");
@@ -1493,6 +1582,10 @@ impl ConsoleHost {
             eligible.map(|(c, b)| (c, b, node_id))
         };
         let Some((claim, b, node_id)) = found else {
+            // S5.5 slice 2: a re-authorization's claim resumes when no pairing does (the card has one poller)
+            if self.resume_reauth(key_epoch) {
+                return;
+            }
             tracing::info!("console redeem: no claim to resume");
             return;
         };
@@ -1856,6 +1949,7 @@ pub(crate) mod desired;
 pub(crate) mod dev;
 pub(crate) mod dispatch;
 pub(crate) mod faults;
+pub(crate) mod reauth;
 pub(crate) mod renew;
 
 #[cfg(test)]

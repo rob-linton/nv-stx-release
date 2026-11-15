@@ -459,3 +459,261 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
         );
     }
 }
+
+/// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
+/// with no `If-Match`, field 8 unset, and a tag the client sent anyway is not carried. DENY: the profile row still
+/// refuses a missing one (428), and several tags are refused on either row (412).
+#[test]
+fn s47_5_a_row_without_a_revision_rule_dispatches_without_if_match() {
+    let path = "/v1/namespaces/ns_01h00000000000000000000035/role-bindings";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+    assert_eq!(row.operation.0, "namespaces.role_bindings.create");
+    let body = br#"{"principal_id":"pr_01h00000000000000000000036","role":"namespace.admin"}"#;
+    let at = |if_match| RouteInput {
+        row,
+        path,
+        params: &p,
+        if_match,
+        idempotency_key: Ok(Some(KEY)),
+        body,
+    };
+    for sent in [None, Some("\"r9\"")] {
+        let o = outer_request(&session(), &at(Ok(sent)), &rid()).unwrap();
+        assert_eq!(o.if_match, None, "{sent:?}");
+        assert_eq!(o.operation, "namespaces.role_bindings.create");
+        assert_eq!(o.target_chain.len(), 2);
+    }
+    // the binding digest does not depend on a tag the row ignores
+    let a = outer_request(&session(), &at(Ok(None)), &rid()).unwrap();
+    let b = outer_request(&session(), &at(Ok(Some("\"r9\""))), &rid()).unwrap();
+    assert_eq!(a.idempotency, b.idempotency);
+    assert_eq!(
+        outer_request(&session(), &at(Err(())), &rid()).unwrap_err(),
+        Refused::Code(err::ERR_REVISION_CONFLICT)
+    );
+    let pp = params();
+    assert_eq!(
+        outer_request(
+            &session(),
+            &input(&pp, Ok(None), Ok(Some(KEY)), BODY),
+            &rid()
+        )
+        .unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+}
+
+/// WP-D3-19 task 2: the `/limits` route of `method` at `path`, with `if_match` and `key` as sent.
+fn limits_run(
+    method: &str,
+    path: &str,
+    if_match: Option<&str>,
+    key: Option<&str>,
+    answer: DispatchResponse,
+    nested: bool,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let (row, params) = nv_stx_mgmt_api::route::resolve(method, path).unwrap();
+    let input = RouteInput {
+        row,
+        path,
+        params: &params,
+        if_match: Ok(if_match),
+        idempotency_key: Ok(key),
+        body: b"",
+    };
+    // CP-023's inner read: fields 4, 9 (none for a read) and 14 and the request ID of the open dispatch
+    let inner = outer_request(&session(), &input, &rid()).map(|o| {
+        let mut i = inner_of(&o);
+        i.operation = "metadata.tenant_limits.get".into();
+        i.encode_to_vec()
+    });
+    let h = Arc::new(Handler {
+        nested: match (&inner, nested) {
+            (Ok(i), true) => vec![i.clone()],
+            _ => Vec::new(),
+        },
+        answer: Ok(answer.clone()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(answer),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    (d.run(&session(), &input, &rid()), h, s)
+}
+
+/// A read's 200 as CP-023 answers it: no audit reference, revision 1.
+fn view() -> DispatchResponse {
+    DispatchResponse {
+        status: 200,
+        body: br#"{"etag":"\"r1\""}"#.to_vec(),
+        etag_revision: Some(1),
+        audit_ref: Vec::new(),
+    }
+}
+
+/// WP-D3-19 task 2, owner nv-stx8's conditions (b) and (e), tenancy deny/allow. ALLOW: `GET /v1/tenants/{tenant_id}/limits`
+/// for the session's home tenant builds the chain `[tenant]` with no If-Match and no field 9 (the registry row reads
+/// neither, whatever was sent), its nested read without field 9 is relayed, and its 200 with no audit reference passes
+/// through with its revision. DENY: another tenant's, an unparseable and a missing-prefix tenant are each `AUZ_DENIED`
+/// with nothing dispatched.
+#[test]
+fn s419b_a_tenant_read_acts_on_the_home_tenant_only_and_passes_its_200_through() {
+    let home = format!(
+        "/v1/tenants/{}/limits",
+        TenantId::from_bytes(TENANT).unwrap()
+    );
+    let (r, h, s) = limits_run("GET", &home, Some("\"r9\""), Some(KEY), view(), true);
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+    assert_eq!(
+        s.forwards.lock().unwrap().len(),
+        1,
+        "the nested read is relayed"
+    );
+    let row = nv_stx_mgmt_api::route::resolve("GET", &home).unwrap();
+    let o = outer_request(
+        &session(),
+        &RouteInput {
+            row: row.0,
+            path: &home,
+            params: &row.1,
+            if_match: Ok(Some("\"r9\"")),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"",
+        },
+        &rid(),
+    )
+    .unwrap();
+    assert_eq!(o.target_chain.len(), 1);
+    assert_eq!(
+        (o.target_chain[0].kind, o.target_chain[0].id.as_slice()),
+        (ScopeKind::Tenant as i32, TENANT.as_slice())
+    );
+    assert_eq!((o.if_match, o.idempotency.is_none()), (None, true));
+    let foreign = format!(
+        "/v1/tenants/{}/limits",
+        TenantId::from_bytes([0x62; 16]).unwrap()
+    );
+    for path in [foreign.as_str(), "/v1/tenants/tn_not-a-tenant/limits"] {
+        let (r, h, s) = limits_run("GET", path, None, None, view(), true);
+        assert_eq!(r.unwrap_err(), Refused::Code(auz::AUZ_DENIED), "{path}");
+        assert_eq!(*h.calls.lock().unwrap(), 0, "{path}: nothing dispatched");
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// Conditions (a) and (c): the namespace read needs neither header and no audit reference; the namespace change still
+/// needs If-Match (428) and its key, and its 2xx without an audit reference is still `ERR_OUTCOME_UNKNOWN`. A read
+/// whose answer never came is `ERR_DEPENDENCY_UNAVAILABLE` (nothing to reconcile).
+#[test]
+fn s419b_the_registry_decides_the_headers_and_the_audit_reference() {
+    const NS_LIMITS: &str = "/v1/namespaces/ns_01h00000000000000000000035/limits";
+    let (r, _, _) = limits_run("GET", NS_LIMITS, None, None, view(), false);
+    assert_eq!(
+        r.unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
+    );
+    let (r, h, _) = limits_run("PATCH", NS_LIMITS, None, Some(KEY), view(), false);
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Code(err::ERR_PRECONDITION_REQUIRED)
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    let (r, _, _) = limits_run("PATCH", NS_LIMITS, Some("\"r1\""), None, view(), false);
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    let (r, _, _) = limits_run("PATCH", NS_LIMITS, Some("\"r1\""), Some(KEY), view(), false);
+    assert!(
+        matches!(r.unwrap_err(), Refused::Unknown(_)),
+        "an audited 2xx without its audit reference"
+    );
+    // a read whose dispatch left with no answer
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", NS_LIMITS).unwrap();
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Err(|| RouteFailure::Unknown),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(view()),
+    });
+    let d = ClusterDispatch::new(h as Arc<dyn RouteHandler>, s as Arc<dyn StorageScc>);
+    let input = RouteInput {
+        row,
+        path: NS_LIMITS,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+    };
+    assert_eq!(
+        d.run(&session(), &input, &rid()).unwrap_err(),
+        Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE)
+    );
+}
+
+/// The XO's method-based ruling (15 November 2026), relay halves. DENY: an audited mutation (`PATCH` of a namespace's
+/// `/limits`, audit_code 101, idempotency required) sent without its key is `ERR_IDEMPOTENCY_KEY_REQUIRED`, nothing
+/// dispatched. ALLOW: S4.21's audited racks GET (audit_code 102, idempotency not_applicable) is relayed as a read with
+/// no key: no field 9, and its 200 without an `audit_ref` passes through.
+#[test]
+fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_key() {
+    const NS_LIMITS: &str = "/v1/namespaces/ns_01h00000000000000000000035/limits";
+    let (r, h, _) = limits_run("PATCH", NS_LIMITS, Some("\"r1\""), None, view(), false);
+    assert_eq!(
+        r.unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 0, "nothing dispatched");
+    const RACKS: &str = "/v1/namespaces/ns_01h00000000000000000000035/observability/racks/snapshot";
+    let (row, params) = nv_stx_mgmt_api::route::resolve("GET", RACKS).unwrap();
+    assert_eq!(
+        (row.audit_code, row.idempotency),
+        (
+            Some(102),
+            nv_stx_mgmt_api::route::IdempotencyRule::NotApplicable
+        )
+    );
+    let input = RouteInput {
+        row,
+        path: RACKS,
+        params: &params,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: b"",
+    };
+    let o = outer_request(&session(), &input, &rid()).unwrap();
+    assert!(o.idempotency.is_none(), "a read carries no field 9");
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(view()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(view()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        s as Arc<dyn StorageScc>,
+    );
+    assert_eq!(
+        d.run(&session(), &input, &rid()).unwrap(),
+        Routed::Ok(200, br#"{"etag":"\"r1\""}"#.to_vec(), Some(1))
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}

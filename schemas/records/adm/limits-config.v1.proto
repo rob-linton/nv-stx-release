@@ -1,0 +1,39 @@
+// x-nv-stx-seam: SEAM-21
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-21 §3.8.3 (OD-ADM-10) record body for a tenant's or namespace's configured limits (WP-D3-19 task 2): SEAM-03
+// LimitsConfig `0x09` (administrative domain, under the owning tenant's scope), keyed `(scope_kind:u8,
+// scope_id:id128)`, `schema_id` 0x1504 (a pilot allocation in SEAM-21's 0x15xx range), `schema_version` 1. The SEAM-03
+// §3.6.11 row and the key-layout `schemas` entry are owed in the daily docs PR.
+//
+// Interim (SEAM-21 owner ruling, 13 Nov 2026): only this configured document is written until the tenant envelope and
+// namespace grant (BudgetGrant 0x0A, WP-D3-19 task 3) exist. Nothing admits against it; `/limits` reports
+// enforced_generation "0" and apply_state "pending". Task 3's first apply enforces a document that has no enforced
+// record and then stamps both generations equal; it never treats it as stale.
+//
+// The Rust mirror is `nv-stx-metadata::records::limits_config` (hand-written; shape checks only, OD-MD-25). CP-019
+// writes and reads it; nv-stx-admission decodes the terms.
+//
+// Rules (every violation is MD_VALUE_MALFORMED; a writer never stores what a reader refuses, INV-MD-38):
+// - scope_kind: SEAM-21 §3.3, 0x02 Tenant or 0x03 Namespace, equal to the key's.
+// - scope_id: 16 bytes, not all zero, equal to the key's.
+// - configured_generation: >= 1; each write advances it by exactly one. The ETag is "lim-<generation>", and a scope with
+//   no document has ETag "lim-0". A document whose entries are all removed stays (empty), so a generation is never
+//   reused.
+// - entries: the BucketLimitEntry rules of bucket-limits.v1.proto (at most 64, dimension strictly ascending, LimitValue
+//   and BurstPolicy record forms, guaranteed 0).
+// - commit_id: the CommitId of the transaction that wrote this generation, 16 bytes, not all zero. The write is a
+//   self-marked administrative commit (no publication marker), so an undetermined commit is settled by reading it.
+syntax = "proto3";
+
+package nvstx.adm.v1;
+
+import "bucket-limits.v1.proto";
+
+message LimitsConfigDocument {
+  uint32 scope_kind = 1;                  // 0x02 Tenant, 0x03 Namespace
+  bytes scope_id = 2;                     // TenantId or NamespaceId
+  uint64 configured_generation = 3;       // >= 1
+  repeated BucketLimitEntry entries = 4;  // <= 64, dimension strictly ascending
+  bytes commit_id = 5;                    // CommitId, the write's reconcile identity
+}
