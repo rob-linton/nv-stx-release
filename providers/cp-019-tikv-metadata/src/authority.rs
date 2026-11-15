@@ -3863,23 +3863,22 @@ fn not_found() -> MdError {
 }
 
 impl TikvTxn<'_> {
-    /// BED ONLY (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether a commit the membership fence refused (`e`,
-    /// `MD_INSTANCE_FENCED`) is still admitted because its whole write set is a withdraw-only batch, decided from the
-    /// decoded writes alone ([`crate::fence_exemption::withdraw_only`]) in this transaction's own ObjectIo namespace
-    /// scope, with no guard key and no lease row. Logged at WARN when admitted.
+    /// BED ONLY (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether this transaction's whole write set is a
+    /// withdraw-only batch, decided from the decoded writes alone ([`crate::fence_exemption::withdraw_only`]) in its own
+    /// ObjectIo namespace scope, with no guard key and no lease row. Read from the buffered writes, so it is called
+    /// BEFORE `apply` takes them (review HIGH-1: decided after `apply`, the set was always empty and never admitted).
     #[cfg(feature = "bed-config-source")]
-    fn fenced_withdrawal(&self, e: &MdError) -> bool {
+    fn withdraw_only_set(&self) -> Result<usize, &'static str> {
         use crate::fence_exemption::{FencedWrite, withdraw_only};
         use nv_stx_metadata::authority::ScopePurpose;
-        if e.code() != md::MD_INSTANCE_FENCED
-            || self.scope.purpose() != ScopePurpose::ObjectIo
-            || !self.absent.is_empty()
-            || !self.lease_rows.is_empty()
-        {
-            return false;
+        if self.scope.purpose() != ScopePurpose::ObjectIo {
+            return Err("not an ObjectIo scope");
+        }
+        if !self.absent.is_empty() || !self.lease_rows.is_empty() {
+            return Err("guard keys or lease rows in the transaction");
         }
         let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
-            return false;
+            return Err("no namespace scope");
         };
         let writes = self.buf.muts.iter().map(|m| FencedWrite {
             key: &m.key,
@@ -3889,7 +3888,18 @@ impl TikvTxn<'_> {
             },
             absent: matches!(m.expect, Expect::Absent),
         });
-        match withdraw_only(writes, (*t.as_bytes(), *n.as_bytes())) {
+        withdraw_only(writes, (*t.as_bytes(), *n.as_bytes()))
+    }
+
+    /// BED ONLY (S6.23 M6b-2): whether a commit the membership fence refused (`e`) is still admitted: only
+    /// `MD_INSTANCE_FENCED`, and only when [`Self::withdraw_only_set`], taken before `apply`, found a withdraw-only
+    /// batch (`decided`). Logged at WARN when admitted.
+    #[cfg(feature = "bed-config-source")]
+    fn fenced_withdrawal(e: &MdError, decided: Result<usize, &'static str>) -> bool {
+        if e.code() != md::MD_INSTANCE_FENCED {
+            return false;
+        }
+        match decided {
             Ok(markers) => {
                 tracing::warn!(
                     markers,
@@ -4983,6 +4993,9 @@ impl GuardedTxn for TikvTxn<'_> {
             Err(e) => return Err(self.abort(e).await),
         }
         let muts = self.buf.muts.len();
+        // S6.23 M6b-2 (review HIGH-1): decided from the buffered writes before `apply` takes them
+        #[cfg(feature = "bed-config-source")]
+        let withdraw_only = self.withdraw_only_set();
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -5000,7 +5013,7 @@ impl GuardedTxn for TikvTxn<'_> {
                     self.txn.x_age(),
                 )
                 .await
-            && !self.fenced_withdrawal(&e)
+            && !Self::fenced_withdrawal(&e, withdraw_only)
         {
             return Err(self.abort(e).await);
         }
