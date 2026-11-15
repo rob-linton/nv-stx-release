@@ -197,6 +197,16 @@ impl Console {
         &self.store
     }
 
+    /// The session of access token `token`, verified as the router verifies a bearer (for tests that drive a handler
+    /// past the route's action gate, to reach a check inside it).
+    #[cfg(test)]
+    pub(crate) fn session_for_test(&self, token: &str) -> Result<VerifiedSession, ErrorCode> {
+        let standing = |p| self.standing(p);
+        self.sessions
+            .verify_access(token, &self.audience(), &standing, self.now_ms())
+            .map_err(session_refusal)
+    }
+
     /// The cached bytes' path of `artifact`, for tests that seed the package cache beside the running API.
     #[cfg(test)]
     pub(crate) fn cache_file(&self, artifact: &str) -> Option<std::path::PathBuf> {

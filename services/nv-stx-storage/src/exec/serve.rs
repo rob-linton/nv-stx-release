@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -368,8 +368,12 @@ pub(crate) struct DataPath {
     pub(crate) drives: Arc<DriveSet<OpenPool>>,
     /// In `drives`' pool order.
     pools: Vec<PoolData>,
-    /// S6.27: the node-wide round-robin a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object.
+    /// S6.27: the node-wide rotation cursor a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object;
+    /// WP-D3-05 slice 1: CP-013's headroom pick turns it among the pools with near-best room. It counts every pick.
     next_start: AtomicUsize,
+    /// WP-D3-05 slice 1: the picks among more than one pool that fell back to the plain rotation (no pool's capacity
+    /// known with room); touched only then, so the PUT path's one shared counter stays `next_start`.
+    homes_round_robin: AtomicU64,
     /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
     /// `bed_stripe` chooses `Record` for its A/B).
     stripe: StripeMode,
@@ -414,11 +418,18 @@ impl DataPath {
         write_scopes(&self.pools, ctx, capability)
     }
 
-    /// S6.27: the next home index `h` into `n` write scopes (`n` > 0).
-    fn home(&self, n: usize) -> usize {
-        self.next_start
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n.max(1)
+    /// S6.27: the next home index `h` into `scopes` (non-empty). WP-D3-05 slice 1: CP-013's headroom pick over the
+    /// pools' last capacity readings, turned by the node-wide cursor; the plain rotation when no pool is known with room.
+    fn home<T>(&self, scopes: &[(DriveId, T)]) -> usize {
+        let cursor = self
+            .next_start
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pick = placement::home_of(&self.pools, scopes, std::time::Instant::now(), cursor);
+        if scopes.len() > 1 && placement::is_round_robin(&pick) {
+            self.homes_round_robin
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        pick.index
     }
 
     /// The kernel WRITE store scope of a request on its home pool `h` (S6.27: the node-wide rotation over the pools
@@ -429,7 +440,7 @@ impl DataPath {
         capability: [u8; 16],
     ) -> Result<StoreScope, placement::WriteRefusal> {
         let mut scopes = self.write_scopes(ctx, capability)?;
-        let h = self.home(scopes.len());
+        let h = self.home(&scopes);
         Ok(scopes.swap_remove(h).1)
     }
 }
@@ -1983,9 +1994,18 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             drives,
             pools,
             next_start: AtomicUsize::new(0),
+            homes_round_robin: AtomicU64::new(0),
             stripe: self.stripe,
             drive_writers: self.drive_writers,
         });
+        // WP-D3-05 slice 1: keep the pools' capacity readings fresh for the PUT home pick (only with placement rows)
+        if self
+            .data
+            .get()
+            .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
+        {
+            placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
+        }
     }
 
     fn stage_sources(&self) -> Vec<StageSource> {
@@ -3558,9 +3578,9 @@ impl<S: ExecSource> SessionExec<S> {
                 return code(RpcStatus::Failed, r.code());
             }
         };
-        // S6.27: the PUT's home pool `h`, from the node-wide rotation: a single-record, inline, held or stream-lane PUT
+        // S6.27: the PUT's home pool `h` (WP-D3-05: CP-013's headroom pick, else the node-wide rotation): a single-record, inline, held or stream-lane PUT
         // lands wholly there, a striped one starts there (record or batch 0), and its RECLAIM scope is that pool's
-        let h = data.home(scopes.len());
+        let h = data.home(&scopes);
         let Some((home, store_scope)) = scopes.get(h).cloned() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
