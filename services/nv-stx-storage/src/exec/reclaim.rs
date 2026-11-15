@@ -267,6 +267,31 @@ pub(crate) struct Reclaimer {
     /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
     /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
     scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
+    /// S4.12b M3 (XO ruling option A): the kernel's scrub mint and the namespaces with pools it seeds
+    /// ([`Reclaimer::set_scrub_mint`]), so a namespace no request has noted is scrubbed too.
+    scrub_mint: std::sync::OnceLock<Box<dyn ScrubMint>>,
+}
+
+/// One namespace's scrub authority for one pass: the kernel's scrub context and the capability its store scopes name.
+pub(crate) struct ScrubSpace {
+    pub(crate) ctx: Arc<RequestContext>,
+    pub(crate) capability: [u8; 16],
+}
+
+/// What [`ScrubMint::mint`] answers.
+pub(crate) type ScrubMinted<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<ScrubSpace>> + Send + 'a>>;
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling, 16 November 2026): the namespaces with pools on this
+/// node, and the read-only scrub context the kernel mints for one of them from a live view read now
+/// (`nv_stx_kernel::authority::mint_scrub_context`). Each pass mints afresh, so a revoked or retired namespace is
+/// refused and skipped, and nothing is held between passes.
+pub(crate) trait ScrubMint: Send + Sync {
+    /// The (tenant, namespace) of every allocation on an open pool.
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope>;
+    /// The kernel's scrub context for `scope` and a fresh capability; `None` when the view is not read or the kernel
+    /// refuses the mint (logged by the port).
+    fn mint(&self, scope: nv_stx_types::scope::NamespaceScope) -> ScrubMinted<'_>;
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -295,7 +320,13 @@ impl Reclaimer {
             repair: std::sync::OnceLock::new(),
             coder: std::sync::OnceLock::new(),
             scrub_cursor: Mutex::new(HashMap::new()),
+            scrub_mint: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S4.12b M3: the kernel's scrub mint over this node's namespaces with pools. Set once; whether this call set it.
+    pub(crate) fn set_scrub_mint(&self, mint: Box<dyn ScrubMint>) -> bool {
+        self.scrub_mint.set(mint).is_ok()
     }
 
     /// S4.12b R1a: the queue the GET engine offers lost data members to (the same `Arc` as the engine's). Set once;
@@ -535,11 +566,46 @@ impl Reclaimer {
         }
         // S4.12b R1e: the stripes this pass has scrubbed (each once a pass, whichever pool's sample named it)
         let mut scrubbed: Vec<nv_stx_types::id::EcGroupId> = Vec::new();
-        for Space {
-            ctx,
-            capability: cap,
-            clock,
-        } in spaces
+        // S4.12b M3 (XO ruling option A, 16 November 2026): every namespace with pools that no request has noted (an
+        // archival one, a GET-only one after a restart) is scrubbed too, under the read-only context the kernel mints for
+        // it this pass from a live view read now; such a namespace is scrubbed only (no compaction, sweep or orphans:
+        // nv-stx7's condition 3, parity verify and rewrite only)
+        let mut seeded: Vec<Space> = Vec::new();
+        if let (Some(m), Some(_), Some(_)) =
+            (self.scrub_mint.get(), self.repair.get(), self.coder.get())
+        {
+            let key = |c: &RequestContext| {
+                (
+                    *c.scope().tenant.as_bytes(),
+                    *c.scope().namespace.as_bytes(),
+                )
+            };
+            for scope in m.seeds() {
+                let ns = (*scope.tenant.as_bytes(), *scope.namespace.as_bytes());
+                if spaces.iter().chain(&seeded).any(|s| key(&s.ctx) == ns) {
+                    continue;
+                }
+                if let Some(ScrubSpace { ctx, capability }) = m.mint(scope).await {
+                    seeded.push(Space {
+                        ctx: (*ctx).clone(),
+                        capability,
+                        clock: Arc::new(OrphanClock::default()),
+                    });
+                }
+            }
+        }
+        let all = spaces
+            .into_iter()
+            .map(|s| (s, false))
+            .chain(seeded.into_iter().map(|s| (s, true)));
+        for (
+            Space {
+                ctx,
+                capability: cap,
+                clock,
+            },
+            scrub_only,
+        ) in all
         {
             // a row-less record is an orphan after the same delay, counted from this process's first sighting; C0b: none
             // in a namespace whose start scan quarantined a region (`hold_orphans`)
@@ -547,7 +613,7 @@ impl Reclaimer {
                 *ctx.scope().tenant.as_bytes(),
                 *ctx.scope().namespace.as_bytes(),
             );
-            let orphans = (!self.holds_orphans(&ns)).then_some(Orphans {
+            let orphans = (!scrub_only && !self.holds_orphans(&ns)).then_some(Orphans {
                 live: &self.live,
                 clock: &clock,
                 grace_ms: self.delay_ms,
@@ -567,7 +633,7 @@ impl Reclaimer {
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
-                let compact = rc.ops.contains(COMPACTION_OPS);
+                let compact = !scrub_only && rc.ops.contains(COMPACTION_OPS);
                 // S4.12b R1e (XO M1): the allocation's scrub cursor, advanced by each pass's sample
                 let allocation = *read.allocation.as_bytes();
                 let scrub_from = self
@@ -621,6 +687,10 @@ impl Reclaimer {
                             ),
                         }
                     }
+                }
+                // S4.12b M3: a seeded namespace is scrubbed only
+                if scrub_only {
+                    continue;
                 }
                 // Option (A): a segment the start's replay holds keeps its bytes where they are (never a candidate)
                 let proposed: Vec<_> = plan

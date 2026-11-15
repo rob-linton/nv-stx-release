@@ -4690,3 +4690,109 @@ async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
     );
     assert_eq!(queue.len(), 1, "ALLOW: and queues it");
 }
+
+/// S4.12b M3: a scrub mint that answers `ctx` (the kernel's, in the product) for every seed, or refuses every one.
+struct SeedMint {
+    seeds: Vec<nv_stx_types::scope::NamespaceScope>,
+    ctx: Option<Arc<nv_stx_types::context::RequestContext>>,
+    minted: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::exec::reclaim::ScrubMint for SeedMint {
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope> {
+        self.seeds.clone()
+    }
+    fn mint(
+        &self,
+        _scope: nv_stx_types::scope::NamespaceScope,
+    ) -> crate::exec::reclaim::ScrubMinted<'_> {
+        self.minted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let got = self
+            .ctx
+            .clone()
+            .map(|ctx| crate::exec::reclaim::ScrubSpace {
+                ctx,
+                capability: CAP,
+            });
+        Box::pin(async move { got })
+    }
+}
+
+/// S4.12b M3 (XO ruling option A, 16 November 2026). The namespace is never noted (no PUT, GET or DELETE reaches this
+/// reclaimer, as for an archival namespace after a restart), and parity member 4 of its 4+2 stripe is corrupt. DENY:
+/// while the kernel refuses its scrub context, a pass scrubs nothing and queues nothing. ALLOW: with the kernel's scrub
+/// context for the namespace with pools, the first pass scrubs the stripe and queues member 4, the next repairs it
+/// (no compaction, sweep or orphan: the namespace is scrubbed only), and the object then reads back exact with data
+/// members 0 and 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_m3_an_unnoted_namespace_with_pools_is_scrubbed_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("m3-seed");
+    let body = body();
+    let (md, req) = put(&bed, b"m3-seed", &body, true).await;
+    corrupt(&bed.roots[4]);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+    let seeds = vec![*ctx().scope()];
+
+    // DENY: the kernel refuses the namespace's scrub context this pass
+    let queue = Arc::new(RepairQueue::new());
+    let refused_reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(refused_reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(refused_reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(refused_reclaim.set_scrub_mint(Box::new(SeedMint {
+        seeds: seeds.clone(),
+        ctx: None,
+        minted: std::sync::atomic::AtomicUsize::new(0),
+    })));
+    let run = refused_reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(run.scrub_bad, 0, "a refused mint scrubs nothing: {run:?}");
+    assert!(queue.is_empty(), "and queues nothing");
+
+    // ALLOW: the kernel's scrub context for the un-noted namespace
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(reclaim.set_scrub_mint(Box::new(SeedMint {
+        seeds,
+        ctx: Some(ctx()),
+        minted: std::sync::atomic::AtomicUsize::new(0),
+    })));
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the un-noted namespace's scrub found parity member 4: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    assert_eq!(
+        (
+            first.unlinked_segments,
+            first.relocated_records,
+            first.compact_candidates
+        ),
+        (0, 0, 0),
+        "scrubbed only"
+    );
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let copy = Mem::default();
+    *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    let get = engine(&bed, copy);
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}

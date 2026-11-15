@@ -163,6 +163,10 @@ pub mod op {
     pub const GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
     /// (S4.7) `DeleteFolderSecurity` (71): likewise.
     pub const DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
+    /// (S4.12b M3, SEAM-14 owner nv-stx7's ruling of 16 November 2026, pilot allocation) internal, no
+    /// `S3OperationId`; SEAM-07 §3.9 row owed in the docs PR. The operation of [`super::mint_scrub_context`] only: the
+    /// lb's issuer never admits it (it is no SEAM-07 code), and `nv-stx-metadata`'s request scope refuses it.
+    pub const PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1235,6 +1239,84 @@ pub fn mint_recovery_context(
                 key,
                 selector: nv_stx_types::version::PublicVersionSelector::Current,
             }),
+            authorized_range: None,
+            fencing: FencingRef {
+                namespace_epoch: ns.namespace_epoch,
+                writer: None,
+                placement: None,
+            },
+            admission: local.admission,
+            deadline,
+        },
+    )?;
+    Ok(Arc::new(ctx))
+}
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling of 16 November 2026; kernel feature `recovery-mint`,
+/// enabled only by nv-stx-storage's data path): the context the storage reclaimer scrubs one namespace's erasure-coded
+/// parity under when no request has handed it one (an archival namespace, a GET-only one after a restart). Like
+/// [`mint_recovery_context`], every value comes from the live view or this instance's own admission, never from the
+/// caller, who names only the namespace and `cluster`, this instance's own admitted cluster. The principal is this
+/// storage instance's admitted identity (its admission's ID and generation), kind `ServiceIdentity`, authority the
+/// cluster's (never a node's, INV-AUZ-13), homed in the scope's tenant; the operation is the internal
+/// [`op::PARITY_SCRUB`], access `Read`, with no bucket, endpoint, object, range, writer fence or placement pin. It is a
+/// kernel-internal context: it never stands in for a tenant principal (no authorization, bucket policy or folder ACL
+/// decision is taken on it), and its reads never leave storage (parity verify and rewrite only).
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, or the namespace is unknown to the live view or not `Active` (the view keys by tenant and namespace
+///   and answers only an active one).
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: a scrub context takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-13: the cluster's authority, never a node's, at namespace scope
+#[cfg(feature = "recovery-mint")]
+pub fn mint_scrub_context(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    cluster: ClusterId,
+    request_id: RequestId,
+    deadline: Deadline,
+) -> Result<Arc<RequestContext>, DomainError> {
+    if local.admission.service != local.issuer || local.issuer.role != ServiceRole::Storage {
+        return Err(DomainError::ScopeMismatch);
+    }
+    match live.admission(&local.issuer) {
+        None => return Err(DomainError::ScopeMismatch),
+        Some(a) if a != local.admission => return Err(DomainError::StaleGeneration),
+        Some(_) => {}
+    }
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-02 INV-DM-09: (SEAM-14 owner nv-stx7's condition 1) the principal is this instance's own admitted identity, never a record's or a
+    // request's
+    let identity = *local.admission.admission.as_bytes();
+    let principal = PrincipalContext {
+        principal: PrincipalId::from_bytes(identity)?,
+        kind: PrincipalKind::ServiceIdentity,
+        home: PrincipalHome::Tenant(scope.tenant),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes(identity)?,
+            generation: CredentialGeneration::new(local.admission.generation.get())
+                .ok_or(DomainError::InvalidId)?,
+        },
+        authority: AuthorityScope::Cluster(cluster),
+    };
+    let ctx = RequestContext::mint(
+        &SEAL,
+        RequestContextParts {
+            request_id,
+            issuer: local.issuer,
+            scope,
+            endpoint: None,
+            profile: ns.profile,
+            policy_generation: ns.policy_generation,
+            storage_format: ns.storage_format,
+            principal,
+            operation: op::PARITY_SCRUB,
+            access: AccessClass::Read,
+            bucket: None,
+            object: None,
             authorized_range: None,
             fencing: FencingRef {
                 namespace_epoch: ns.namespace_epoch,
@@ -2779,6 +2861,142 @@ mod tests {
             );
             // PRESERVE on the same fixtures: namespace 3's own bucket from namespace 3
             assert!(recover(&other_ns, &local(), 3, 21, p).is_ok());
+        }
+
+        /// S4.12b M3: the scrub mint on the same live view, for this instance's cluster.
+        #[cfg(feature = "recovery-mint")]
+        fn scrub(
+            l: &Live,
+            local: &LocalService,
+            scope: NamespaceScope,
+        ) -> Result<Arc<RequestContext>, DomainError> {
+            mint_scrub_context(
+                l,
+                local,
+                scope,
+                ClusterId::from_bytes([18; 16]).unwrap(),
+                RequestId::from_bytes([61; 16]).unwrap(),
+                deadline(),
+            )
+        }
+
+        /// S4.12b M3 ALLOW (SEAM-14 owner nv-stx7's ruling, 16 November 2026): an admitted storage instance mints a
+        /// read-only scrub context for an Active namespace: its principal is this instance's admitted identity (kind
+        /// ServiceIdentity, the cluster's authority, homed in the scope's tenant), its operation the internal
+        /// PARITY_SCRUB (no SEAM-07 code), every authority value the live view's, and it names no bucket or object.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn s412b_m3_a_scrub_context_is_this_instances_own_read_only_identity() {
+            use nv_stx_metadata::authority::{MetadataScope, OP_PARITY_SCRUB, ScopePurpose};
+            // independent oracle: the pilot allocation written as a literal, and no S3 operation has it
+            assert_eq!(op::PARITY_SCRUB, OperationCode(0x7F01));
+            assert_eq!(op::PARITY_SCRUB, OP_PARITY_SCRUB);
+            assert!(nv_stx_s3::op::S3OperationId::from_code(0x7F01).is_none());
+            let ctx = scrub(&storage_live(), &local(), ns(2)).unwrap();
+            assert_eq!(*ctx.scope(), ns(2));
+            let p = ctx.principal();
+            assert_eq!(p.kind, PrincipalKind::ServiceIdentity);
+            assert_eq!(
+                *p.principal.as_bytes(),
+                *local().admission.admission.as_bytes(),
+                "the principal is this instance's admitted identity"
+            );
+            assert_eq!(p.home, PrincipalHome::Tenant(ns(2).tenant));
+            assert_eq!(
+                p.authority,
+                AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap())
+            );
+            assert_eq!(ctx.operation(), op::PARITY_SCRUB);
+            assert_eq!(ctx.access(), AccessClass::Read);
+            assert_eq!(ctx.policy_generation(), authority(2, 1).policy_generation);
+            assert_eq!(ctx.issuer(), local().issuer);
+            assert!(ctx.bucket().is_none() && ctx.object().is_none() && ctx.endpoint().is_none());
+            assert!(ctx.fencing().writer.is_none() && ctx.fencing().placement.is_none());
+            // PRESERVE: the maintenance scope the scrub reads and repairs under opens, carrying the scrub's operation
+            let m = MetadataScope::for_maintenance(&ctx, deadline());
+            assert_eq!(m.purpose(), ScopePurpose::GcPlanning);
+            assert_eq!(m.operation(), Some(op::PARITY_SCRUB));
+            assert_eq!(m.namespace_id(), Some(ns(2).namespace));
+        }
+
+        /// S4.12b M3 DENY: another tenant's namespace, an inactive namespace (the live view answers only an Active
+        /// one), a stale admission, a storage instance not admitted now and an lb instance mint nothing; and (nv-stx7's
+        /// condition 2) the scrub context is read-only by enforcement: it opens no request scope, so no publication,
+        /// delete, bucket, principal, identity or folder-security write runs under it.
+        #[cfg(feature = "recovery-mint")]
+        #[test]
+        fn s412b_m3_a_scrub_context_is_refused_outside_the_live_view_and_never_writes() {
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            let l = storage_live();
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([2; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                scrub(&l, &local(), other_tenant).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "another tenant's namespace of the same ID"
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                scrub(&inactive, &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an inactive namespace"
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                scrub(&stale, &local(), ns(2)).unwrap_err(),
+                DomainError::StaleGeneration,
+                "a stale admission"
+            );
+            assert_eq!(
+                scrub(&live(), &local(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "storage not admitted"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                scrub(&lb_admitted, &lb(), ns(2)).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "an lb never mints a scrub context"
+            );
+            // the write refusal: every request scope a publication, delete or admin write opens refuses it
+            let ctx = scrub(&l, &local(), ns(2)).unwrap();
+            let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+            assert_eq!(
+                MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo)
+                    .unwrap_err()
+                    .code(),
+                violation,
+                "a publication or delete"
+            );
+            assert_eq!(
+                MetadataScope::for_bucket_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_principal_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_identity_admin(&ctx).unwrap_err().code(),
+                violation
+            );
+            assert_eq!(
+                MetadataScope::for_folder_security_admin(&ctx)
+                    .unwrap_err()
+                    .code(),
+                violation
+            );
+            // PRESERVE on the same fixtures: namespace 2's own scrub context, and a PutObject context's request scope
+            assert!(scrub(&l, &local(), ns(2)).is_ok());
+            let put = recover(&l, &local(), 2, 20, *authority(2, 1).principal()).unwrap();
+            assert!(MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).is_ok());
         }
 
         /// S6.25 (F) ALLOW: an admitted storage instance mints a grant for an Active namespace; every value is the live
