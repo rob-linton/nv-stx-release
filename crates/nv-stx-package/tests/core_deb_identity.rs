@@ -471,11 +471,57 @@ fn only_the_producers_unit_types_are_installed() {
         "nv-stx-x",
         "nv-stx-x.socket",
         "nv-stx-provider@cp-023.socket",
+        // refused: an older helper must accept every core .deb; the helper renders it (upgrade test)
         "nv-stx-provider-mgmt@.socket",
     ] {
         let (code, detail) = code_and_detail(core_deb(&base, vec![unit(name)]));
         assert_eq!(code, DepCode::ArtifactLayoutInvalid, "{name}: {detail}");
     }
+}
+
+/// Upgrade (XO, zero operator intervention): an installed helper checks a new core `.deb` with its own unit rule, so
+/// the core's systemd units stay exactly the set main shipped when cp-020's management socket became helper-rendered
+/// (written out here, not read from the producer), and that whole set passes the check. A unit added to
+/// `packaging/core/systemd/` fails here first: an older helper might refuse the `.deb` that carries it.
+#[test]
+fn the_core_unit_set_is_the_one_an_older_helper_accepts() {
+    const SHIPPED: [&str; 16] = [
+        "nv-stx-agent.service",
+        "nv-stx-helper.path",
+        "nv-stx-helper.service",
+        "nv-stx-provider@.service",
+        "nv-stx-provider@.socket",
+        "nv-stx-updater.path",
+        "nv-stx-updater.service",
+        "nvstx-core.slice",
+        "nvstx-data-workers.slice",
+        "nvstx-data.slice",
+        "nvstx-dev.slice",
+        "nvstx-kms.slice",
+        "nvstx-meta.slice",
+        "nvstx-mgmt.slice",
+        "nvstx-prov.slice",
+        "nvstx.slice",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/core/systemd");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, SHIPPED, "{}", dir.display());
+    let base: Vec<_> = BINS.iter().map(|n| (*n, bin(n))).collect();
+    let units = SHIPPED
+        .iter()
+        .map(|name| Entry::File {
+            path: format!("/usr/lib/systemd/system/{name}"),
+            mode: FILE_MODE,
+            bytes: std::fs::read(dir.join(name)).unwrap(),
+        })
+        .collect();
+    let ok = core_deb(&base, units);
+    let v = verified(&ok, "core", AdmissionMode::Production);
+    assert!(check_core_deb(&v, ok).is_ok());
 }
 
 // ------------------------------------------------------------------------------------- hand edits of a built .deb

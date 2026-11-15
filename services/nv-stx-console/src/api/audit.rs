@@ -839,6 +839,8 @@ pub(crate) fn refused(
         }),
         source_key: source_key.to_vec(),
         suppressed,
+        // the console's own api, not an agent listener: no authority (S1.18 names agent.mgmt and agent.mgmt.cluster)
+        authority: None,
     };
     let (kind, code, details) = match r {
         LoginRefusal::Failed => (

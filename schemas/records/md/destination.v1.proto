@@ -1,0 +1,40 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6 record body for SEAM-16 §3.8 / §3.24 (S4.18 B3a; SEAM-16 owner ruling, 14 November 2026): Destination
+// `0x0E` (`schema_id` 0x033E, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by `dest_id:id128`.
+// One outbound connector destination of a namespace: the SEAM-12 EgressGrant it dials under and the subset of SEAM-16's
+// ConnectorEgressPolicy the broker enforces. A CP-005 backup destination (purpose E-11) carries the SEAM-24
+// DestinationProfile v1 as opaque bytes (field 16). Decode rules R1, R2 and R4 (§3.6.11); every refusal is
+// MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value header, never in the body (INV-MD-05). Field
+// numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// (scope, ref_id, version): a reference, never a secret value.
+message SecretRef {
+  uint32 scope = 1;   // 1 = namespace; nothing else in v1
+  bytes ref_id = 2;   // the SecretReference 0x0D row's ID, 16 B, never all-zero
+  uint64 version = 3; // >= 1
+}
+
+// 0x033E, family 0x0E.
+message Destination {
+  bytes dest_id = 1;                // 16 B, never all-zero; equal to the key's dest_id
+  bytes egress_grant = 2;           // SEAM-12 EgressGrantId (SEAM-02 0x0049 `xg`), 16 B, never all-zero
+  uint32 owner_kind = 3;            // 1 Provider, 2 Binding; a copy of the grant's owner (equality checked once grants are stored)
+  string owner_provider = 4;        // "cp-NNN" exactly when owner_kind = 1, else empty
+  bytes owner_binding = 5;          // BindingId, 16 B, exactly when owner_kind = 2, else empty
+  uint32 purpose = 6;               // a registered SEAM-12 egress purpose; v1: 11 (E-11, CP-005 backup) only
+  uint32 methods = 7;               // non-empty set of GET 0x01, HEAD 0x02, PUT 0x04, POST 0x08, DELETE 0x10
+  string path_prefix = 8;           // 1..=1024 B, starts "/", no "." or ".." segment, no "//", no NUL/control; by bytes
+  optional string account = 9;      // reserved: absent in v1, a present one is refused
+  SecretRef credential = 10;        // absent when the destination needs none (DevelopmentLoopback)
+  uint32 credential_mode = 11;      // 1 Injected; 2 ScopedTokenToWorker reserved (OD-EXT-10); 0 refused
+  uint64 max_request_bytes = 12;    // >= 1
+  uint64 max_response_bytes = 13;   // >= 1
+  uint32 timeout_ms = 14;           // >= 1
+  uint64 generation = 15;           // >= 1; advanced by every writer on every change
+  bytes backup_profile = 16;        // SEAM-24 DestinationProfile v1 bytes, opaque to MD; non-empty exactly for E-11
+}

@@ -16,6 +16,26 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# S4.18 B1: the accept loops log refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log with
+# tracing::). Already in this crate's graph through nv-stx-runtime
+tracing = { workspace = true }
+# S4.18 B4 step 7: the backup-policy route's handler, as CP-023's security-profile handler: SEAM-17 §3.2.1 dispatch
+# bodies and problem documents (pure code, no `client`); SEAM-20 codes; SEAM-02 IDs (parsed, never minted: storage's
+# kernel mints them); the public JSON body via serde. No I/O: the write goes through the agent to storage
+nv-stx-mgmt-api = { workspace = true }
+nv-stx-errors = { workspace = true }
+nv-stx-types = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
+# L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate enters the lock file
+nv-stx-extension-api = { workspace = true }
+# S4.18 B4 step 7: the route tests build SEAM-18 `AuditRef`s for the INV-MGT-12 check. L1, already in this crate's
+# normal graph through nv-stx-mgmt-api; no crate enters the lock file
+nv-stx-telemetry = { workspace = true }
 
 [lints]
 workspace = true

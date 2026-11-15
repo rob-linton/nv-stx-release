@@ -138,8 +138,9 @@ Layout 2 is `layout_version` u16 = 2, then layout 1's body (§4.1 or §4.2, fiel
 
 - Infrastructure: exactly one record, the `AuthorityRecord` (family `0x01`) at its key. A restore takes its
   `trust_domain`, custody and admitted transport, and refuses it when it disagrees with the manifest.
-- Namespace: every record of families `0x10` (domain), `0x12` (policy), `0x13` (lineage), `0x14` (version), `0x18`
-  (bucket profile) and `0x19` (assignment) whose key is `family ‖ tenant ‖ namespace ‖ …`, in family and then key
+- Namespace: every record of families `0x10` (domain), `0x11` (security-domain default suite, `SecurityDomainRecord`
+  `0x2211`), `0x12` (policy), `0x13` (lineage), `0x14` (version), `0x15` (namespace roots), `0x18` (bucket profile)
+  and `0x19` (assignment) whose key is `family ‖ tenant ‖ namespace ‖ …`, in family and then key
   order. A version's material is carried as stored: the `kms-kwp-ctx-v1` output under its parent version, or a provider
   handle. It is never an unwrapped key, so ARR opens the section but never the material (SEAM-22 INV-KMS-41). The
   layout-1 body's `security_domain_id` is the domain's one security domain, or all zero when it has none or several;

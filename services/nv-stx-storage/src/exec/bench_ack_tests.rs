@@ -12,6 +12,7 @@ use nv_stx_types::id::BucketId;
 use super::bench_ack::{
     BenchAck, MAX_PENDING, MetaRead, OneSyncFallback, READ_BARRIER, Ticket, catalog_fallback,
     cluster_window, meta_bucket, object_meta_gate, policy_drain, read_barrier, versioned_buckets,
+    versioning_drain,
 };
 #[cfg(feature = "bench-ack-before-publish")]
 use super::bench_ack::{MARKER, MARKER_ENV, gate};
@@ -629,6 +630,67 @@ fn a_policy_revoke_waits_for_puts_answered_under_the_old_policy() {
             .is_ok()
     );
     assert!(rt.block_on(policy_drain(None, bucket(3), soon())).is_ok());
+}
+
+/// S6.25 slice 1 (XO MAJOR, 15 November 2026): a PutBucketVersioning is gated BEFORE its commit on the bucket's one-sync
+/// PUTs answered while it was unversioned. DENY: with an answered PUT still publishing, the gate refuses uncommitted at
+/// its deadline (`MD_DEADLINE`, effect `none`), so the change cannot commit ahead of that publication and no later PUT
+/// can supersede it; from the first call the bucket's PUTs take two-sync (no new early answer); before the start's replay
+/// the gate refuses as unavailable. ALLOW: once the publication lands the gate passes, and an idle bucket (or a build
+/// with no background publications) passes at once.
+#[test]
+fn a_versioning_change_waits_for_puts_answered_while_unversioned_and_ends_one_sync() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let soon = || nv_stx_errors::Deadline::after(Instant::now(), Duration::from_millis(20));
+    let later = || nv_stx_errors::Deadline::after(Instant::now(), READ_BARRIER);
+    let ack = Arc::new(BenchAck::default());
+    // DENY: before the start's crash replay finished, refused as unavailable, nothing committed
+    let e = rt
+        .block_on(versioning_drain(Some(&ack), false, bucket(6), soon()))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+    // the PUT was answered one-sync (its ticket admitted); its background publication has not landed
+    let t = ack.admit(bucket(6), b"k").unwrap();
+    // DENY: the deadline runs out first: refused, effect none (the change never committed ahead of the publication)
+    let e = rt
+        .block_on(versioning_drain(Some(&ack), true, bucket(6), soon()))
+        .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_DEADLINE);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::None);
+    // DENY: from the gate on, the bucket's PUTs take two-sync: no new early answer for any key
+    assert!(
+        ack.admit(bucket(6), b"k2").is_none(),
+        "a PUT was answered one-sync after a versioning change began"
+    );
+    // the gate holds while the publication is pending, and passes once it lands
+    let a2 = Arc::clone(&ack);
+    let change =
+        rt.spawn(async move { versioning_drain(Some(&a2), true, bucket(6), later()).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !change.is_finished(),
+        "the versioning change passed its gate while a PUT answered under the unversioned bucket was unpublished"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(change).unwrap().is_ok());
+    // ALLOW: an idle bucket's change passes at once (and still ends one-sync there); another bucket keeps one-sync
+    assert!(
+        rt.block_on(versioning_drain(Some(&ack), true, bucket(7), soon()))
+            .is_ok()
+    );
+    assert!(ack.admit(bucket(7), b"k").is_none());
+    let other = ack.admit(bucket(8), b"k");
+    assert!(other.is_some(), "an unrelated bucket lost one-sync");
+    // ALLOW: a build with no background publications passes, replayed or not
+    assert!(
+        rt.block_on(versioning_drain(None, false, bucket(6), soon()))
+            .is_ok()
+    );
 }
 
 /// Whether `read_barrier` held a Dispatch of kind `k` back while its bucket had a pending publication (it is released
