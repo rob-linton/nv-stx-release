@@ -292,6 +292,10 @@ pub(crate) struct BenchAck {
     /// (`super::audit_reserve`); set once by the exec host (`ExecHost::with_bench`). Unset: no reserve check (tests
     /// of the bench path alone).
     sealer: std::sync::OnceLock<Arc<super::audit_sealer::AuditSealer>>,
+    /// S6.23 (review M4): the exec host's registry of answered PUTs kept unpublished for a later start
+    /// (`bench_replay::GivenUp`), where a live writer-lock refusal is noted for its key's DELETE on this node; set once
+    /// by the exec host (`ExecHost::with_bench`), in every build. Unset: nothing noted (tests of the bench path alone).
+    given_up: std::sync::OnceLock<Arc<super::bench_replay::GivenUp>>,
     /// SEAM-21 slice 2 R6 (flag F1: per process, so one storage node's in-process admissions are not seen by
     /// another's W1): each limited bucket's in-process admitted bytes `P`, behind its own gate; every W1 of the bucket
     /// runs holding it ([`Self::quota_gate`]).
@@ -850,8 +854,9 @@ pub(crate) fn reader_only(ack: Option<Arc<BenchAck>>, holders: usize) -> Option<
 /// acknowledged PUT must stay readable as a noncurrent version). S6.19 (automatic fallback): the start goes on, and the
 /// PUTs of every bucket (`(bucket_id, BucketRecord.versioning)`) that is anything but Unversioned take two-sync
 /// ([`BenchAck::two_sync_bucket`]). Returns those buckets; `None` when a bucket ID does not parse (the caller then
-/// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning must drain the bucket's pending
-/// publications and call [`BenchAck::two_sync_bucket`] before it commits (S6.24 lifts this).
+/// turns one-sync off for the whole process, fail-safe). S4.6's PutBucketVersioning drains the bucket's pending
+/// publications and calls [`BenchAck::two_sync_bucket`] before it commits ([`versioning_drain`], S6.25; S6.24 lifts
+/// this).
 pub(crate) fn versioned_buckets(buckets: &[(Vec<u8>, i32)]) -> Option<Vec<BucketId>> {
     use nv_stx_metadata::records::policy_state::Versioning;
     buckets
@@ -1205,6 +1210,12 @@ impl BenchAck {
         }
     }
 
+    /// S6.23 (review M4): the exec host's kept-write registry, where [`Self::hold_lock_refused`] notes a live writer-lock
+    /// refusal for its key's DELETE. Set once, before any PUT is served.
+    pub(crate) fn set_given_up(&self, given_up: Arc<super::bench_replay::GivenUp>) {
+        let _ = self.given_up.set(given_up);
+    }
+
     /// q90 Q2: this node's window rows; listing runs in [`BenchPut::start`] from now on. Set once, at the start, after
     /// the crash replay.
     #[cfg(feature = "bed-config-source")]
@@ -1483,6 +1494,12 @@ impl BenchAck {
         self.lock()
             .floor_held
             .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
+        // SEAM-05 INV-IO-44: S6.23 (review M4), noted before the ticket is released, so a DELETE of the key on this
+        // node (its read barrier waits for the ticket) withdraws it with the DELETE and the next start never publishes
+        // it over that DELETE
+        if let Some(g) = self.given_up.get() {
+            g.note_kept(job);
+        }
         #[cfg(feature = "bed-config-source")]
         if let Some(w) = self.window.get() {
             w.hold_refused(job.put.bucket);
@@ -1659,6 +1676,53 @@ pub(crate) async fn policy_drain(
     );
     Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
         .effect(Effect::Committed)
+        .build())
+}
+
+/// S6.25 slice 1 (the [`versioned_buckets`] rule, XO MAJOR 15 November 2026): the exec server's gate in front of a
+/// PutBucketVersioning, run BEFORE its commit. A one-sync PUT answered while the bucket was unversioned may still be
+/// publishing in the background; if the change committed first, a later PUT of the key could publish before it, and the
+/// late publication (or its crash replay) would be called Superseded and dropped, losing an acknowledged version that S3
+/// versioning keeps as noncurrent. So, in this order:
+/// - before the start's crash replay finished (`replayed` false), refused as unavailable (retryable
+///   `MD_AUTHORITY_UNAVAILABLE`): the replay may still hold answered PUTs of the bucket that are not in the window yet;
+/// - the bucket's PUTs take two-sync from now on ([`BenchAck::two_sync_bucket`]), so no new early answer starts; this
+///   holds even when the change is then refused (slower, never unsafe), and the next start keeps it from the record;
+/// - every background publication of the bucket answered before this call must finish within `deadline`.
+///
+/// No background publications (`None`) passes at once.
+///
+/// # Errors
+/// `MD_AUTHORITY_UNAVAILABLE` before the replay finished; `MD_DEADLINE` with effect `none` when a publication of the
+/// bucket is still pending at `deadline`: nothing was committed, and the client retries.
+pub(crate) async fn versioning_drain(
+    ack: Option<&BenchAck>,
+    replayed: bool,
+    bucket: BucketId,
+    deadline: nv_stx_errors::Deadline,
+) -> Result<(), NvStxError> {
+    let Some(ack) = ack else {
+        return Ok(());
+    };
+    if !replayed {
+        return Err(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE)
+                .effect(Effect::None)
+                .build(),
+        );
+    }
+    ack.two_sync_bucket(bucket);
+    let bound = deadline.remaining(Instant::now()).unwrap_or(Duration::ZERO);
+    if ack.wait_bucket_async(bucket, bound).await {
+        return Ok(());
+    }
+    tracing::warn!(
+        pending = ack.pending(bucket),
+        "exec: a bucket versioning change refused uncommitted: one-sync PUTs answered before it are still publishing at \
+         its deadline"
+    );
+    Err(NvStxError::builder(nv_stx_errors::md::MD_DEADLINE)
+        .effect(Effect::None)
         .build())
 }
 
@@ -3022,6 +3086,8 @@ fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> 
         // early-answered one holds no lock and publishes under NoWriterLock
         writer: None,
         ec: None,
+        // Rob q125: a copied PUT is never answered early (`PutExec::early_eligible`); its copies go with it regardless
+        copies: job.ready.copies(),
         release: None,
     }
 }

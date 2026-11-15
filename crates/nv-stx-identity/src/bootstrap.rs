@@ -340,6 +340,29 @@ pub fn verify_bootstrap(
     Ok(v)
 }
 
+/// The domain-separation label of [`bootstrap_realm_id`] (P9 9b-3b; nv-stx5's SEAM-03 ruling of 14 November 2026).
+pub const BOOTSTRAP_REALM_LABEL: &[u8] = b"nv-stx/bootstrap/realm/v1";
+
+/// (P9 9b-3b) The first product realm's id for a bootstrap statement's payload digest (the value the ClusterBootstrap
+/// latch records, [`VerifiedBootstrap::payload_digest`] or [`verify_bootstrap_digest`]): the first 16 bytes of
+/// SHA-256(`BOOTSTRAP_REALM_LABEL` ‖ digest), through the SEAM-02 constructor (never all-zero). Deterministic, so
+/// every start with the same statement names the same realm and a resume never mints a second one; not a secret
+/// (nv-stx5's ruling of 14 November 2026: domain-separated, never the digest itself). The one implementation: storage's
+/// first-tenant rows and the agent's realm read (nv-stx8's ProductLogin) both call it.
+///
+/// # Errors
+/// `InvalidId` if the 16 bytes are all zero (probability 2^-128).
+pub fn bootstrap_realm_id(
+    payload_digest: &[u8; 32],
+) -> Result<nv_stx_types::id::RealmId, nv_stx_types::error::DomainError> {
+    let mut input = Vec::with_capacity(BOOTSTRAP_REALM_LABEL.len() + payload_digest.len());
+    input.extend_from_slice(BOOTSTRAP_REALM_LABEL);
+    input.extend_from_slice(payload_digest);
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest(&SHA256, &input).as_ref()[..16]);
+    nv_stx_types::id::RealmId::from_bytes(b)
+}
+
 /// (P9 9b-2; XO ruling of 10 November 2026) The payload digest of a statement that passes every check of
 /// [`verify_bootstrap`] except the validity window, for one use only: an expired statement is a no-op at a storage
 /// start when the ClusterBootstrap latch already records this digest, and refused otherwise. It is not a

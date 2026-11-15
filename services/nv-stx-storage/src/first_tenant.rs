@@ -23,18 +23,29 @@ use nv_stx_cp_019_tikv_metadata::first_tenant::{
     BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
     read_latch,
 };
+use nv_stx_cp_019_tikv_metadata::tenant_create::{TenantInsert, TenantInsertError, insert_tenant};
 use nv_stx_errors::{Deadline, md};
 use nv_stx_identity::service_identity::ServiceIdentity;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService};
-use nv_stx_kernel::bootstrap::{draw_first_tenant_ids, mint_cluster_bootstrap_grant};
+use nv_stx_kernel::bootstrap::{
+    draw_first_tenant_ids, mint_cluster_bootstrap_grant, mint_first_tenant_rows_grant,
+};
 use nv_stx_kernel::ids::{self, Storage};
-use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
+use nv_stx_metadata::authority::{
+    GuardedTxn, MdError, MetadataAuthority, MetadataScope, ProductRealmKey, TenantRecordKey,
+    TxnOptions,
+};
+use nv_stx_metadata::records::local_account::{ProductRealmBody, REALM_ACTIVE};
+use nv_stx_metadata::records::tenant_create::{TenantCreate, tenant_create_rows};
+use nv_stx_metadata::records::tenant_record::TenantRecord;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::{AdmissionRef, BucketContext};
 use nv_stx_types::generation::{AdmissionGeneration, EndpointGeneration};
 use nv_stx_types::id::{
-    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, TenantId,
+    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, PrincipalId,
+    PrincipalKind, TenantId,
 };
+use nv_stx_types::name::TenantName;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use crate::config::StorageConfig;
@@ -272,6 +283,17 @@ pub(crate) async fn run<A: MetadataAuthority>(
     deadline: Deadline,
 ) -> Result<StartOutcome, StartRefused> {
     let digest = checked.digest();
+    // P9 9b-3: the first tenant's name is checked before the latch, so an invalid name writes nothing (SEAM-02 §3.3)
+    let name = match checked {
+        Checked::Current(v) => {
+            Some(TenantName::parse(&v.statement().tenant_name).map_err(|_| {
+                StartRefused::Config(
+                    "first-tenant name is outside the SEAM-02 TenantName rule".to_owned(),
+                )
+            })?)
+        }
+        Checked::Expired(_) => None,
+    };
     let grant =
         mint_cluster_bootstrap_grant(live, local, digest, commit, deadline).map_err(|e| {
             StartRefused::Config(format!("first-tenant bootstrap grant refused: {e:?}"))
@@ -325,7 +347,155 @@ pub(crate) async fn run<A: MetadataAuthority>(
         namespace = %namespace,
         "first-tenant latched"
     );
+    // P9 9b-3: T1's tenant rows, for a current statement (an expired one only re-reads its latch)
+    if let Some(name) = name {
+        let rows = write_tenant_rows(
+            authority,
+            live,
+            local,
+            digest,
+            tenant,
+            &name,
+            &mut *entropy,
+            deadline,
+        )
+        .await?;
+        tracing::info!(
+            outcome = match rows {
+                TenantInsert::Inserted => "inserted",
+                TenantInsert::AlreadyCreated => "already_created",
+            },
+            tenant = %tenant,
+            "first-tenant rows"
+        );
+    }
     Ok(outcome)
+}
+
+/// (P9 9b-3) T1's tenant rows after the latch: the latched `tenant`'s TenantRecord `0x01` (with `name`), its
+/// TenantNameIndex `0x02` and its root's Principal `0x04`, through CP-019's shared `insert_tenant` in one transaction
+/// under the tenant-rows bootstrap scope (the kernel's `mint_first_tenant_rows_grant`: the tenant from the scope,
+/// nv-stx5's ruling of 13 November 2026). A resume reuses the root PrincipalId the existing TenantRecord names, so a
+/// re-run after a committed or ambiguous attempt is `AlreadyCreated`, never a second root.
+///
+/// # Errors
+/// [`StartRefused::Config`]: the grant refused, or a row conflict no restart changes (the name held by another tenant,
+/// a tenant or root row with other content, the scope refused). [`StartRefused::Internal`]: the store, or the draw.
+#[allow(clippy::too_many_arguments)]
+async fn write_tenant_rows<A: MetadataAuthority>(
+    authority: &A,
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    digest: [u8; 32],
+    tenant: TenantId,
+    name: &TenantName,
+    entropy: &mut impl IdEntropy,
+    deadline: Deadline,
+) -> Result<TenantInsert, StartRefused> {
+    let internal = |e: MdError| StartRefused::Internal(format!("first-tenant rows: {}", e.code()));
+    let commit = fresh_commit().map_err(StartRefused::Internal)?;
+    let grant = mint_first_tenant_rows_grant(live, local, digest, commit, tenant, deadline)
+        .map_err(|e| StartRefused::Config(format!("first-tenant rows grant refused: {e:?}")))?;
+    let scope = MetadataScope::for_cluster_bootstrap(grant, deadline);
+    let mut txn = authority
+        .begin(&scope, TxnOptions::publication(scope.deadline()))
+        .await
+        .map_err(internal)?;
+    // a resume: the root the earlier attempt wrote, never a fresh draw
+    let held = match txn.get::<TenantRecord>(&TenantRecordKey { tenant }).await {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(internal(e));
+        }
+    };
+    let root = match held {
+        Some(h) => <[u8; 16]>::try_from(h.record.root_principal.as_slice())
+            .ok()
+            .and_then(|b| PrincipalId::from_bytes(b).ok()),
+        None => ids::mint::<Storage, PrincipalKind>(entropy).ok(),
+    };
+    let Some(root) = root else {
+        let _ = txn.rollback().await;
+        return Err(StartRefused::Internal(
+            "first-tenant root PrincipalId not drawn or not readable".to_owned(),
+        ));
+    };
+    let rows = tenant_create_rows(&TenantCreate {
+        tenant,
+        name: name.clone(),
+        root,
+    });
+    match insert_tenant(&mut txn, &scope, &rows).await {
+        Ok(done) => {
+            // (P9 9b-3b) the first ProductRealm 0x03 in the same transaction: an equal row continues, a different one
+            // refuses; a resume whose tenant rows predate 9b-3b still gets it
+            let wrote = match first_realm(&mut txn, digest).await {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            if done == TenantInsert::Inserted || wrote {
+                // the bootstrap scope's commit is self-marked (no marker row), as the latch's
+                txn.commit(None).await.map_err(internal)?;
+            } else {
+                let _ = txn.rollback().await;
+            }
+            Ok(done)
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(match e {
+                TenantInsertError::NameTaken => {
+                    StartRefused::Config("first-tenant name is held by another tenant".to_owned())
+                }
+                TenantInsertError::TenantExists | TenantInsertError::PrincipalExists => {
+                    StartRefused::Config("first-tenant rows exist with other content".to_owned())
+                }
+                TenantInsertError::Md(e) if e.code() == md::MD_SCOPE_VIOLATION => {
+                    StartRefused::Config(format!("first-tenant rows refused: {}", e.code()))
+                }
+                TenantInsertError::Md(e) => internal(e),
+            })
+        }
+    }
+}
+
+/// (P9 9b-3b) The first ProductRealm `0x03` (SEAM-14 `realm.v1` minimal subset, Active) in T1's rows transaction, its
+/// id `nv_stx_identity::bootstrap::bootstrap_realm_id` of the latched statement's digest: the one derivation the agent's
+/// realm read (nv-stx8's ProductLogin) uses too. Insert-if-absent: `Ok(true)` when written, `Ok(false)` when an equal
+/// row is there (a resume).
+///
+/// # Errors
+/// [`StartRefused::Config`]: a row under that realm id with other content (an operator removes it; no restart changes
+/// it). [`StartRefused::Internal`]: the derivation or the store.
+async fn first_realm<T: GuardedTxn>(txn: &mut T, digest: [u8; 32]) -> Result<bool, StartRefused> {
+    let internal = |e: MdError| StartRefused::Internal(format!("first realm row: {}", e.code()));
+    let realm = nv_stx_identity::bootstrap::bootstrap_realm_id(&digest)
+        .map_err(|e| StartRefused::Internal(format!("first realm id not derived: {e:?}")))?;
+    let key = ProductRealmKey {
+        realm_id: *realm.as_bytes(),
+    };
+    let body = ProductRealmBody {
+        realm_id: realm.as_bytes().to_vec(),
+        state: REALM_ACTIVE,
+    };
+    match txn
+        .get_for_update::<ProductRealmBody>(&key)
+        .await
+        .map_err(internal)?
+    {
+        None => {
+            txn.put_if_revision(&key, &body, None).map_err(internal)?;
+            Ok(true)
+        }
+        Some(held) if held.record == body => Ok(false),
+        Some(_) => Err(StartRefused::Config(
+            "first realm row exists with other content".to_owned(),
+        )),
+    }
 }
 
 /// The `check-front` subcommand (XO ruling of 10 November 2026, option (a); nv-stx8's #1834 phase-2 contract): before
@@ -454,6 +624,10 @@ pub(crate) fn latch_report(read: &Result<Option<BootstrapLatch>, String>) -> (St
         Err(reason) => (format!("latch: unchecked {reason}"), LATCH_UNCHECKED),
     }
 }
+
+// P9 9b-3: T1's tenant rows over a writable gated in-memory store
+#[cfg(test)]
+mod tenant_rows_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
