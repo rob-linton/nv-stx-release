@@ -237,6 +237,9 @@ pub(crate) struct Genesis {
     /// A manifest-auth working key (needs `software`): after the entries above, [`ManifestAuthFixture`] in
     /// [`manifest_auth_entries`] more entries.
     pub(crate) manifest_auth: bool,
+    /// The domain's namespace scope, (tenant, namespace), when a caller pins it (S4.12b C2b-2: storage's route test
+    /// admits one fixed namespace); `None`, every other caller: a fresh random scope.
+    pub(crate) scope: Option<([u8; 16], [u8; 16])>,
 }
 
 /// The development genesis: 1-of-1, a store, version 1 active. It writes entries 1..=8 (10 with `revoke_v1`, and
@@ -249,6 +252,7 @@ pub(crate) const DEV: Genesis = Genesis {
     software: false,
     pool: false,
     manifest_auth: false,
+    scope: None,
 };
 
 /// The entries a `manifest_auth` genesis adds: the domain's policy, the KEK lineage and version, the working-key
@@ -360,9 +364,10 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         &manifest.to_cbe_bytes().unwrap(),
         0o600,
     );
+    let (tenant, namespace) = g.scope.unwrap_or_else(|| (random16(), random16()));
     let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(random16()).unwrap(),
-        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(namespace).unwrap(),
     };
     let mut f = Fixture {
         authority: authority_id.0,

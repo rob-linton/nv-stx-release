@@ -125,12 +125,29 @@ pub(in crate::exec) fn route_wiring<'a>(
     Option<crate::exec::ec::EcWiring<'a>>,
     nv_stx_object_io::pipeline::put::StripePlan<'a>,
 ) {
+    route_wiring_auth(bed, ctx, placement, ec, None)
+}
+
+/// [`route_wiring`] whose EC wiring carries the host's stripe-descriptor authenticator `auth`, as the PUT arm passes
+/// `ExecHost::descriptor_auth` to `exec::ec::wiring` (S4.12b C2b-2).
+pub(in crate::exec) fn route_wiring_auth<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    placement: u64,
+    ec: bool,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> (
+    &'a DriveSet<XfsStore>,
+    StoreScope,
+    Option<crate::exec::ec::EcWiring<'a>>,
+    nv_stx_object_io::pipeline::put::StripePlan<'a>,
+) {
     let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
     assert_eq!(scopes.len(), 6, "every pool takes the namespace's writes");
     let h = 0;
     let home = scopes[h].1.clone();
     let plan = ec.then(|| {
-        let w = ec_wiring(bed, ctx, &scopes, h, placement, None);
+        let w = ec_wiring_auth(bed, ctx, &scopes, h, placement, None, auth);
         assert!(w.coded.is_some(), "six pools take a 4+2 stripe");
         w
     });
@@ -158,6 +175,19 @@ pub(in crate::exec) fn ec_wiring<'a>(
     placement: u64,
     replicas: Option<u64>,
 ) -> crate::exec::ec::EcWiring<'a> {
+    ec_wiring_auth(bed, ctx, scopes, h, placement, replicas, None)
+}
+
+/// [`ec_wiring`] with the host's stripe-descriptor authenticator `auth` (S4.12b C2b-2).
+fn ec_wiring_auth<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    scopes: &[(DriveId, StoreScope)],
+    h: usize,
+    placement: u64,
+    replicas: Option<u64>,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> crate::exec::ec::EcWiring<'a> {
     let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
     let mut setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
         .unwrap()
@@ -173,8 +203,38 @@ pub(in crate::exec) fn ec_wiring<'a>(
             let p = bed.pools.iter().find(|p| p.id == *pool)?;
             super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
         },
-        None,
+        auth,
     )
+}
+
+/// S4.12b C2b-2: the whole object at `key` (`len` bytes) read under `ctx` through a GET engine with the test coder,
+/// `opener` and the descriptor authenticator `auth` injected as `ExecHost` injects the host's (`None`: not injected),
+/// over all of `bed`'s pools and the rows of `md`. The bytes handed out, and the error that ended the GET early.
+#[cfg_attr(not(feature = "provider-cp-011"), allow(dead_code))]
+pub(in crate::exec) async fn read_back_as(
+    bed: &Bed,
+    md: Mem,
+    ctx: Arc<nv_stx_types::context::RequestContext>,
+    (key, len): (&[u8], u64),
+    opener: Option<Arc<dyn nv_stx_object_io::pipeline::seal::RecordOpener>>,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+) -> (Vec<u8>, Option<GetError>) {
+    let engine = engine_bare(bed, md, crate::ec::tests::test_coder());
+    if let Some(o) = opener {
+        assert!(engine.set_record_opener(o));
+    }
+    if let Some(a) = auth {
+        assert!(engine.set_descriptor_auth(a));
+    }
+    read_version_as(
+        &engine,
+        ctx,
+        &put_req(len, key),
+        VersionSelector::Current,
+        None,
+        scopes_without(&bed.pools, &[]),
+    )
+    .await
 }
 
 /// S4.12 review M1: the whole object at `key` (`len` bytes) read through a GET engine with the test coder injected,
@@ -418,6 +478,18 @@ fn engine_with(
     md: Mem,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    let engine = engine_bare(bed, md, coder);
+    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
+    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    engine
+}
+
+/// [`engine_with`] without a descriptor authenticator (S4.12b C2b-2: the caller injects the host's, or none).
+fn engine_bare(
+    bed: &Bed,
+    md: Mem,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -441,8 +513,6 @@ fn engine_with(
         },
     );
     assert!(engine.set_parity_coder(coder));
-    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
-    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     engine
 }
 
@@ -524,6 +594,18 @@ async fn read_version(
     range: Option<(usize, usize)>,
     scopes: ReadScopes,
 ) -> (Vec<u8>, Option<GetError>) {
+    read_version_as(engine, ctx(), req, version, range, scopes).await
+}
+
+/// [`read_version`] under the request context `ctx` (S4.12b C2b-2: an encrypted bucket's GET).
+async fn read_version_as(
+    engine: &GetEngine<Snaps>,
+    ctx: Arc<nv_stx_types::context::RequestContext>,
+    req: &PutRequest,
+    version: VersionSelector,
+    range: Option<(usize, usize)>,
+    scopes: ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
     let get = GetRequest {
         bucket: req.bucket,
         key: req.key.clone(),
@@ -533,7 +615,7 @@ async fn read_version(
             .into(),
     };
     let exec = ExecutionGeneration::new(1).unwrap();
-    let mut g = match engine.get(ctx(), &get, scopes, exec).await {
+    let mut g = match engine.get(ctx, &get, scopes, exec).await {
         Ok(g) => g,
         Err(e) => return (Vec::new(), Some(e)),
     };
@@ -2418,6 +2500,15 @@ impl nv_stx_format::record::ReprRegistry for EcPlainSealedRepr {
 
 /// [`bed`] whose six stores take [`EcPlainSealedRepr`] (a `provider-cp-011` build's pools take sealed records).
 fn ec_plain_sealed_bed(tag: &str) -> Bed {
+    bed_with_repr(tag, Arc::new(EcPlainSealedRepr))
+}
+
+/// [`bed`] whose six stores take the representation registry `repr` (S4.12b C2b-2: `cp011::Cp011Repr`, as a
+/// `provider-cp-011` build's `pools::store_repr` builds them).
+pub(in crate::exec) fn bed_with_repr(
+    tag: &str,
+    repr: Arc<dyn nv_stx_format::record::ReprRegistry + Send + Sync>,
+) -> Bed {
     let Bed { roots, set, pools } = bed(tag);
     drop(set);
     let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
@@ -2440,7 +2531,7 @@ fn ec_plain_sealed_bed(tag: &str) -> Bed {
                     first_segment_generation: 1,
                 },
                 Arc::clone(&ids) as Arc<dyn SegmentIdSource>,
-                Arc::new(EcPlainSealedRepr),
+                Arc::clone(&repr),
             )
         })
         .collect();

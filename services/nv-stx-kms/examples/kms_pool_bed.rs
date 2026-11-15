@@ -109,28 +109,61 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Exactly 32 lowercase hex digits, as 16 bytes; anything else is `None`.
+fn id16_hex(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// `scope=<tenant 32 hex>:<namespace 32 hex>` as (tenant, namespace); anything else is `None`.
+fn scope_arg(arg: &str) -> Option<([u8; 16], [u8; 16])> {
+    let (tenant, namespace) = arg.strip_prefix("scope=")?.split_once(':')?;
+    Some((id16_hex(tenant)?, id16_hex(namespace)?))
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (Some(serve_bin), Some(out)) = (args.next(), args.next()) else {
         panic!(
-            "usage: kms_pool_bed <serve-binary> <out-dir> [manifest-auth|manifest-auth-revoked]"
+            "usage: kms_pool_bed <serve-binary> <out-dir> [manifest-auth|manifest-auth-revoked] \
+             [scope=<tenant32hex>:<ns32hex>]"
         );
     };
     // S4.12b C2b-2: with `manifest-auth` the genesis also holds the domain's manifest-auth working key (storage's
-    // stripe-descriptor tag key); `manifest-auth-revoked` revokes version 1 of each lineage
-    let genesis_of = match args.next().as_deref().and_then(|a| a.to_str()) {
-        None => POOL,
-        Some("manifest-auth") => Genesis {
-            manifest_auth: true,
-            ..POOL
-        },
-        Some("manifest-auth-revoked") => Genesis {
-            manifest_auth: true,
-            revoke_v1: true,
-            ..POOL
-        },
-        Some(other) => panic!("kms_pool_bed: unknown option {other}"),
-    };
+    // stripe-descriptor tag key); `manifest-auth-revoked` revokes version 1 of each lineage; `scope=` pins the
+    // domain's namespace scope (otherwise random), each option at most once
+    let mut genesis_of = POOL;
+    let (mut option, mut scope) = (false, false);
+    for arg in args {
+        let arg = arg
+            .to_str()
+            .unwrap_or_else(|| panic!("kms_pool_bed: unknown option {arg:?}"));
+        match arg {
+            "manifest-auth" | "manifest-auth-revoked" if !option => {
+                option = true;
+                genesis_of.manifest_auth = true;
+                genesis_of.revoke_v1 = arg == "manifest-auth-revoked";
+            }
+            _ if !scope && arg.starts_with("scope=") => {
+                scope = true;
+                genesis_of.scope = Some(
+                    scope_arg(arg)
+                        .unwrap_or_else(|| panic!("kms_pool_bed: malformed option {arg}")),
+                );
+            }
+            other => panic!("kms_pool_bed: unknown option {other}"),
+        }
+    }
     let out = PathBuf::from(out);
     let scratch = Scratch::new("pool-bed");
     let dir = scratch.0.clone();

@@ -143,7 +143,7 @@ fn build_kms() -> (PathBuf, PathBuf) {
 }
 
 /// The running bed: serve stops when its stdin closes (dropped here), and the process is reaped.
-struct Bed {
+pub(in crate::exec) struct Bed {
     child: Child,
     stdin: Option<ChildStdin>,
     /// The bed's output directory, removed on drop.
@@ -177,35 +177,49 @@ fn id16(v: &[u8]) -> [u8; 16] {
 }
 
 /// What storage needs of the bed: its namespace, BEPs and security domain, and storage's provider for it.
-struct Fixture {
+pub(in crate::exec) struct Fixture {
     scope: NamespaceScope,
-    bep: BucketEncryptionProfileId,
+    pub(in crate::exec) bep: BucketEncryptionProfileId,
     other_bep: BucketEncryptionProfileId,
-    security_domain: SecurityDomainId,
-    keys: KeyProviderHandle,
+    pub(in crate::exec) security_domain: SecurityDomainId,
+    pub(in crate::exec) keys: KeyProviderHandle,
     /// S4.12b C2b-2: the manifest-auth working key's lineage (a `manifest-auth` bed only).
-    working_id: Option<[u8; 16]>,
+    pub(in crate::exec) working_id: Option<[u8; 16]>,
 }
 
 fn start_bed() -> (Bed, Fixture) {
-    start_bed_with(None)
+    start_bed_with(None, None)
 }
 
-/// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`).
-fn start_bed_with(option: Option<&str>) -> (Bed, Fixture) {
+/// [`start_bed`] with the bed's genesis option (S4.12b C2b-2: `manifest-auth`, `manifest-auth-revoked`) and, with
+/// `pin`, the domain's namespace pinned to it (S4.12b C2b-2: the route harness admits one fixed namespace).
+pub(in crate::exec) fn start_bed_with(
+    option: Option<&str>,
+    pin: Option<NamespaceScope>,
+) -> (Bed, Fixture) {
     let (serve, example) = build_kms();
     let out = std::env::temp_dir().join(format!(
-        "nvstx-cp011-bed-{}-{}",
+        "nvstx-cp011-bed-{}-{}{}",
         std::process::id(),
-        option.unwrap_or("pool")
+        option.unwrap_or("pool"),
+        if pin.is_some() { "-scoped" } else { "" }
     ));
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
     std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let scope_arg = pin.map(|s| {
+        format!(
+            "scope={}:{}",
+            hex(s.tenant.as_bytes()),
+            hex(s.namespace.as_bytes())
+        )
+    });
     let mut child = Command::new(&example)
         .arg(&serve)
         .arg(&out)
         .args(option)
+        .args(scope_arg)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -279,6 +293,12 @@ fn start_bed_with(option: Option<&str>) -> (Bed, Fixture) {
             .filter(|h| !h.is_empty())
             .map(|h| id16(&unhex(h))),
     };
+    if let Some(s) = pin {
+        assert_eq!(
+            fixture.scope, s,
+            "harness: the bed did not pin the namespace scope"
+        );
+    }
     (bed, fixture)
 }
 
@@ -900,7 +920,7 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
     use nv_stx_object_io::pipeline::stripe_auth::{
         DescriptorRefusal, check_descriptor, encode_descriptor,
     };
-    let (bed, f) = start_bed_with(Some("manifest-auth"));
+    let (bed, f) = start_bed_with(Some("manifest-auth"), None);
     let auth = auth_of(&f);
     let working = f
         .working_id
@@ -939,7 +959,7 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
     );
     drop(bed);
 
-    let (bed, f) = start_bed_with(Some("manifest-auth-revoked"));
+    let (bed, f) = start_bed_with(Some("manifest-auth-revoked"), None);
     let auth = auth_of(&f);
     let working = f
         .working_id
