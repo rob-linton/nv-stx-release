@@ -1355,6 +1355,51 @@
         "required": ["type", "title", "status", "code"],
         "type": "object"
       },
+      "RacksSnapshot": {
+        "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
+        "properties": {
+          "assignment": { "type": "object" },
+          "baseline_epoch": { "pattern": "^[0-9a-f]{16}$", "type": "string" },
+          "clock": {
+            "properties": { "state": { "type": "string" } },
+            "required": ["state"],
+            "type": "object"
+          },
+          "cursor": { "type": ["string", "null"] },
+          "dictionary": { "type": "object" },
+          "generated_at": { "type": ["string", "null"] },
+          "placement": { "type": "object" },
+          "publishers": { "type": "object" },
+          "retained": { "type": ["object", "null"] },
+          "schema": { "enum": ["nvstx.racks.snapshot.v1"], "type": "string" },
+          "scope": {
+            "properties": {
+              "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+            },
+            "required": ["tenant_id", "namespace_id"],
+            "type": "object"
+          },
+          "topology": { "type": "object" },
+          "view": { "type": ["object", "null"] }
+        },
+        "required": [
+          "schema",
+          "scope",
+          "baseline_epoch",
+          "cursor",
+          "generated_at",
+          "clock",
+          "retained",
+          "view",
+          "topology",
+          "dictionary",
+          "assignment",
+          "placement",
+          "publishers"
+        ],
+        "type": "object"
+      },
       "RecoveryBundleImport": {
         "additionalProperties": false,
         "description": "The bundle to verify: a digest the §3.14.2 uploads staged (a profile, or any other artifact alone).",
@@ -3233,6 +3278,44 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/observability/racks/snapshot": {
+      "get": {
+        "operationId": "namespaces.observability.racks.read",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RacksSnapshot" } }
+            },
+            "description": "The namespace's racks-snapshot.v1 document"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape): CP-020's baseline for [the caller's home tenant, this namespace], its retained range, its newest closed interval and the cursor to resume after it. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.racks.read on the path's namespace first, and dispatches to CP-020 only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. What CP-020 does not hold is unavailable with a reason, never an empty list. No query parameters or body are read. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },

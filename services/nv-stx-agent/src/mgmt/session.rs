@@ -1812,8 +1812,9 @@ async fn cluster<S: AsyncRead + Unpin>(
     let rid = *request;
     // the blocking pool logs to this request's subscriber, not only the global one
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let (v2, p2) = (Arc::clone(&verifier), presented.clone());
     let verified = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || verifier.verify(presented.as_deref(), &rid))
+        tracing::dispatcher::with_default(&dispatch, || v2.verify(p2.as_deref(), &rid))
     })
     .await
     .unwrap_or(Err(auz::AUZ_DEPENDENCY_UNAVAILABLE));
@@ -1826,7 +1827,7 @@ async fn cluster<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
-    cluster_route(s, head, host, &session, request).await
+    cluster_route(s, head, host, &session, request, (verifier, presented)).await
 }
 
 /// The one value of header `name`: `Ok(None)` when absent, `Err` when sent more than once.
@@ -1848,6 +1849,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
+    // the verifier and the bearer presented, for the racks route's one re-resolve after a STALE evaluate (S4.21)
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
 ) -> Answer {
     let (if_match, idempotency_key) = (
         one_header(&head.headers, "if-match"),
@@ -1875,6 +1878,15 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     // and this AUZ_DENIED stays as defence in depth
     if !row.roles.is_empty() {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
+    }
+    // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
+    if matches!(
+        row.class,
+        route::RouteClass::ProductDispatch {
+            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
+        }
+    ) {
+        return racks_route(host, row, params, path, session, request, reverify).await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     if !matches!(
@@ -1938,6 +1950,74 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         }),
         // the blocking task panicked: the dispatch may have left, so its effect is unknown
         Err(_) => Answer::Refused(Refusal::problem(err::ERR_OUTCOME_UNKNOWN)),
+    }
+}
+
+/// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
+/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
+async fn racks_route(
+    host: &Arc<ClaimHost>,
+    row: &'static nv_stx_mgmt_api::route::RouteSpec,
+    params: Vec<(&'static str, &str)>,
+    path: &str,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    request: &nv_stx_types::id::RequestId,
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+) -> Answer {
+    use super::cluster_dispatch::{Refused, Routed};
+    let Some(dispatcher) = host.racks_dispatch.clone() else {
+        return Answer::Refused(Refusal::problem(
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+        ));
+    };
+    let (session, request, path) = (*session, *request, path.to_owned());
+    let params: Vec<(&'static str, String)> =
+        params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let routed = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let params: Vec<(&'static str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let input = super::cluster_dispatch::RouteInput {
+                row,
+                path: &path,
+                params: &params,
+                if_match: Ok(None),
+                idempotency_key: Ok(None),
+                body: &[],
+            };
+            let (verifier, presented) = reverify;
+            dispatcher.run(
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
+        })
+    })
+    .await;
+    match routed {
+        Ok(Ok(Routed::Ok(status, body, _))) => Answer::Json(status, body),
+        Ok(Ok(Routed::Problem(status, body))) => {
+            Answer::Text(status, "application/problem+json", body)
+        }
+        // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
+        Ok(Err(Refused::Code(code)))
+            if [
+                auz::AUZ_TOKEN_INVALID,
+                auz::AUZ_TOKEN_EXPIRED,
+                auz::AUZ_SESSION_REVOKED,
+                auz::AUZ_PRINCIPAL_INACTIVE,
+            ]
+            .contains(&code) =>
+        {
+            Answer::Unauthenticated(code)
+        }
+        Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
+        Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => Answer::Refused(Refusal::problem(
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+        )),
     }
 }
 

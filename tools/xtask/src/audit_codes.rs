@@ -98,6 +98,8 @@ pub const CODES: &[(u32, &str)] = &[
     (96, "namespaces.role_bindings.revoke"),
     // S1.6 part 3 (nv-stx3, SEAM-17 owner): POST /v1/system/config/apply
     (97, "system.config.apply"),
+    // 98-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
+    (102, "namespaces.observability.racks.read"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

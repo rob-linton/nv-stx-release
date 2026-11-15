@@ -298,7 +298,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             );
             return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
         }
-        // (S1.18 step 4) the Authorization role serves `internal.auz.session_resolve` alone; any other operation of the
+        // (S1.18 step 4; S4.21) the Authorization role serves `internal.auz.session_resolve` and `internal.auz.evaluate`
+        // alone; any other operation of the
         // role is unsupported, never a silent no-op, whatever its origin
         if handler_role == HandlerRole::Authorization
             && !crate::scc_session::served(&request.operation)
@@ -1223,6 +1224,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
+        // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
+        // SEAM-03 INV-MD-61 OD-MD-36: namespace-to-tenant comes from the stand-in until NamespaceOwnership has a body
+        // and a writer (nv-stx5's ruling, 15 Nov 2026); no stand-in or a namespace newer than the catalog is concealed,
+        // never an allow and never generation 0
+        self.stand_ins.namespace_authority(scope).is_some()
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -1293,6 +1302,10 @@ impl MetadataHandler for ProductHandler {
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {
                 crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
+            }
+            // (S4.21) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
+            crate::scc_session::OP_EVALUATE => {
+                crate::scc_session::evaluate::answer(self, origin, &id, request)
             }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {

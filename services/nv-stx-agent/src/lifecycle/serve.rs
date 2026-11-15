@@ -1077,6 +1077,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::cluster_dispatch::ClusterDispatch::new(
                     std::sync::Arc::clone(&provider_set)
                         as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                ),
+            )))
+            // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
+            // supervised management session, only on its explicit ALLOW
+            .with_racks_dispatch(Some(std::sync::Arc::new(
+                mgmt::racks_dispatch::RacksDispatch::new(
+                    std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(
+                        std::sync::Arc::clone(&provider_set),
+                    )),
                     storage_scc,
                 ),
             )))
