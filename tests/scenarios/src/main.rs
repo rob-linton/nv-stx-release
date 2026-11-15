@@ -2028,6 +2028,91 @@ mod tests {
         }
     }
 
+    /// WP-D0-03's real-target check on the S1.19 generic EC2 node (lane nv-stx2, 15 November 2026). The T1-37 plans pin
+    /// i4i.16xlarge, which no bed in use runs, and the runner refuses any other instance type (`runner.rs`). The `-2`
+    /// x86_64 plan is the `-1` definition with only its run id, scratch paths, topology name and target type changed.
+    /// Its target is the S1.19 session's node as the approval register's row names it, an independent source.
+    #[test]
+    fn wp_d0_03_probe_plan_2_targets_the_s119_node_and_is_read_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = root.join("benchmarks/dev0/runs");
+        let one = read_plan(
+            dir.join("dev0-wp-d0-03-probe-generic-x86_64-1.plan.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let path = dir.join("dev0-wp-d0-03-probe-generic-x86_64-2.plan.json");
+        let path = path.to_str().unwrap();
+        let two = read_plan(path).unwrap();
+        // the target: the S1.19 row's "One <type> node"
+        let register =
+            std::fs::read_to_string(root.join("benchmarks/m0/APPROVAL-REGISTER.md")).unwrap();
+        let row = register
+            .lines()
+            .find(|l| l.contains("PR/register-s119-x86-session"))
+            .expect("the S1.19 x86 session row is in the approval register");
+        let words: Vec<&str> = row.split_whitespace().collect();
+        let node_type = words
+            .windows(3)
+            .find(|w| w[0] == "One" && w[2] == "node")
+            .map(|w| w[1])
+            .expect("the S1.19 row names `One <type> node`");
+        let it = two.target.as_ref().unwrap().instance_type.clone().unwrap();
+        assert_eq!(it, node_type, "the -2 plan does not target the S1.19 node");
+        // a definition like -1: refused for missing provenance only; with provenance valid, and the preflight admits
+        // the S1.19 node's type and refuses another
+        let err = load_host_plan(path).unwrap_err();
+        assert!(err.contains("needs build provenance"), "{err}");
+        let mut g = two.clone();
+        interim_provenance(&mut g);
+        assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()));
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        for (product, admitted) in [(it.as_str(), true), ("i4i.16xlarge", false)] {
+            let out: &'static str = Box::leak(
+                format!(
+                    "write_cache=write back\nmodel={IS_RAW}\nproduct_name={product}\nvirt=amazon\n"
+                )
+                .into_boxed_str(),
+            );
+            let mut bed = Bed {
+                out,
+                status: Some(0),
+                calls: 0,
+            };
+            let mut p = g.clone();
+            assert_eq!(
+                host_preflight(&mut p, &mut bed).is_ok(),
+                admitted,
+                "-2 on {product}"
+            );
+        }
+        // the same read-only probe as -1: only the run id, scratch paths, topology and target differ
+        assert_eq!(two.run_id, "dev0-wp-d0-03-probe-generic-x86_64-2");
+        assert_eq!(two.qualifies, one.qualifies);
+        assert_eq!(two.purpose, one.purpose);
+        assert!(two.level.is_generic_host());
+        assert!(!two.guard.uses_data_disk && two.guard.data_mount.is_none());
+        assert!(two.guard.stop_units.is_empty() && two.guard.created_units.is_empty());
+        assert_eq!(two.guard.workload[..2], ["./host-facts", "facts"]);
+        assert_eq!(two.probes.len(), 1);
+        assert_eq!(two.probes[0].argv, one.probes[0].argv);
+        assert!(two.pin.is_none() && two.provenance.is_none());
+        let rename = |s: &str| s.replace("x86_64-1", "x86_64-2");
+        assert_eq!(two.scratch_dir, rename(&one.scratch_dir));
+        let names = |p: &nv_stx_testkit::runner::RunPlan| {
+            p.artifacts
+                .iter()
+                .map(|a| (a.name.clone(), a.local.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&two), names(&one));
+        assert_eq!(
+            two.target.as_ref().unwrap().host_class,
+            one.target.as_ref().unwrap().host_class
+        );
+    }
+
     #[test]
     fn ssh_argv_is_fixed_and_never_carries_a_script() {
         let a = ssh_args("/run/user/1000/w/ssh_config");
