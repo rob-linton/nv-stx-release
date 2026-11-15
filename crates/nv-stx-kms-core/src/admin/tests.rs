@@ -1545,6 +1545,26 @@ impl Bed {
         handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
     }
 
+    /// Handles a `RetireKey` of v`n` of `kid` for `ctx`, with storage's census proving the campaign complete or not.
+    fn retire(
+        &mut self,
+        ctx: &AdminContext,
+        kid: KeyId,
+        n: u64,
+        campaign_complete: bool,
+    ) -> Result<AdminOutcome, AdminRefusal> {
+        let nonce = self.admitted(ctx, u64::MAX);
+        let op = RetireOp {
+            key: KeyVersionTarget {
+                key_id: kid,
+                version: v(n),
+            },
+            campaign_complete,
+        };
+        let verified = VerifiedAdminRequest::seal(ctx.clone(), op, u64::MAX, nonce);
+        handle_admin(self.store.as_mut().unwrap(), verified, &no_successor)
+    }
+
     /// Handles a `RotateKey` of `kid` for `ctx` with the custody rule `rotation`.
     fn rotate(
         &mut self,
@@ -1659,6 +1679,90 @@ fn inproc_revoke_deny_role_foreign_unknown_and_wrong_state_then_preserve() {
         }
     );
     assert_eq!(bed.rec(3).state, KeyVersionState::Revoked);
+}
+
+// ---- op 0x0223 RetireKey (S4.3 PR-C) --------------------------------------------------------------------------
+
+/// ALLOW (SEAM-22 §3.7 "Retire"; S4.3): after a rotation leaves v3 `DecryptOnly`, a key admin retires it with
+/// storage's census proving the rewrap campaign complete. v3 is `Retired`, v4 stays `Active`, namespace B untouched.
+#[test]
+fn inproc_retire_a_complete_campaign_retires_the_decrypt_only_version() {
+    let mut bed = Bed::new("retire-allow");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
+    let before = bed.rec(3);
+    assert_eq!(before.state, KeyVersionState::DecryptOnly);
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.retire(&ctx, kid_a(), 3, true).unwrap(),
+        AdminOutcome::Retired
+    );
+    let after = bed.rec(3);
+    assert_eq!(after.state, KeyVersionState::Retired);
+    assert_eq!(after.state_generation, before.state_generation + 1);
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+}
+
+/// DENY (SEAM-22 §3.7, INV-KMS-22; SEAM-14 INV-AUZ-15), each followed on the same bed by the PRESERVE retire:
+/// - no census proving the campaign complete (absent, or a record still outstanding) is `KMS_APPROVAL_REQUIRED`: a
+///   record still under v3 would be unreadable once v3 is retired;
+/// - a caller without `namespace.key-admin` is `AUZ_DENIED`;
+/// - namespace B's version named from A is `AUZ_NOT_FOUND`, like an unknown key;
+/// - the `Active` v4, the `Retired` v1 and the `Revoked` v2 are `KMS_STATE_CONFLICT`, even with a complete census.
+///
+/// No refusal changes a version.
+#[test]
+fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve() {
+    let mut bed = Bed::new("retire-deny");
+    let ctx = bed.ctx(requester(), 3, T0);
+    bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
+    let before = bed.rec(3);
+
+    let ctx = bed.ctx(requester(), 3, T0);
+    let err = bed.retire(&ctx, kid_a(), 3, false).unwrap_err();
+    assert_eq!(err, AdminRefusal::ApprovalRequired);
+    assert_eq!(err.code(), Some("KMS_APPROVAL_REQUIRED"));
+    assert_eq!(bed.rec(3), before, "an incomplete campaign changes nothing");
+
+    let mut read_only = bed.ctx(requester(), 3, T0);
+    read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
+    assert_eq!(
+        bed.retire(&read_only, kid_a(), 3, true),
+        Err(AdminRefusal::Denied)
+    );
+
+    let ctx = bed.ctx(requester(), 2, T0);
+    let foreign = bed.retire(&ctx, kid_b(), 2, true).unwrap_err();
+    let ctx = bed.ctx(requester(), 2, T0);
+    let unknown = bed
+        .retire(&ctx, KeyId::from_bytes(id16(0x5e)).unwrap(), 2, true)
+        .unwrap_err();
+    assert_eq!(foreign, AdminRefusal::NotFound);
+    assert_eq!(foreign, unknown);
+    assert_eq!(
+        bed.rec_in(scope_b(), kid_b(), 2).state,
+        KeyVersionState::Active
+    );
+
+    for n in [4, 1, 2] {
+        let ctx = bed.ctx(requester(), n, T0);
+        let err = bed.retire(&ctx, kid_a(), n, true).unwrap_err();
+        assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
+    }
+    assert_eq!(bed.rec(4).state, KeyVersionState::Active);
+    assert_eq!(bed.rec(3), before);
+
+    // PRESERVE: the legitimate retire on the same bed
+    let ctx = bed.ctx(requester(), 3, T0);
+    assert_eq!(
+        bed.retire(&ctx, kid_a(), 3, true).unwrap(),
+        AdminOutcome::Retired
+    );
+    assert_eq!(bed.rec(3).state, KeyVersionState::Retired);
 }
 
 // ---- op 0x0220 RotateKey -------------------------------------------------------------------------------------

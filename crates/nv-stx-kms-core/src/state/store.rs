@@ -2066,6 +2066,52 @@ impl Store {
         })
     }
 
+    /// `RetireKey` through `KmsAdmin` (SEAM-22 §3.7 "Retire", op 0x0223): [`Store::transition_version`] to `Retired`
+    /// and the admitted assertion's `nonce`, in one write transaction. Only a `DecryptOnly` version retires (the
+    /// transition table refuses every other source); it is read only under `scope`.
+    ///
+    /// # Errors
+    /// [`Store::transition_version`]'s; [`NonceWriteFailed`] when the nonce cannot be written, and then nothing
+    /// commits. On any `Err` nothing is written.
+    pub(crate) fn retire_admitted<E: From<StoreError> + From<NonceWriteFailed>>(
+        &self,
+        e: &EntryContext,
+        scope: &NamespaceScope,
+        key_id: &KeyId,
+        version: KeyVersion,
+        nonce: &AdmittedNonce,
+    ) -> Result<(), E> {
+        self.write_or(e, |txn| {
+            // only DecryptOnly retires: the table also takes DestroyPending -> Retired (a cancelled destruction)
+            let from = {
+                let vt = Self::open_table(txn, Family::Version)?;
+                let rec: KeyVersionRecord = self
+                    .get_in(&vt, &version_key(scope, key_id, version.get()))?
+                    .ok_or(StoreError::NotFound("version"))?;
+                rec.state
+            };
+            if from != KeyVersionState::DecryptOnly {
+                return Err(StoreError::IllegalTransition {
+                    from,
+                    to: KeyVersionState::Retired,
+                }
+                .into());
+            }
+            self.transition_in(
+                txn,
+                e,
+                scope,
+                key_id,
+                version,
+                KeyVersionState::Retired,
+                None,
+            )?;
+            self.put_admin_nonce(txn, nonce)
+                .map_err(|_| NonceWriteFailed)?;
+            Ok(())
+        })
+    }
+
     /// The body of [`Store::transition_version`] inside `txn`.
     #[allow(clippy::too_many_arguments)]
     fn transition_in(
