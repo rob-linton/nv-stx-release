@@ -1,0 +1,4 @@
+# MemberLease (infrastructure 0x21), tuple node_id:id128
+# expect: ok
+01 10 21 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A

@@ -25,6 +25,9 @@ then the body: field order and repeats, protobuf decode, canonical re-encode, th
 then SECRET_BODY against the material. Key bytes here are fixed test patterns, never real keys.
 
 Output: schemas/rpc/kms/v1/fixtures/nvkm.v1/cases.tsv, one case per line, tab-separated: name, frame hex, expectation.
+S4.3 adds RewrapEnvelopes (method 0x0022, Request/Response field 50) and its answer, which carries wrapped DEKs only
+and so never a SECRET_BODY flag.
+
 Run: python3 -I tools/fixture-ref/nvkm_ref.py [--print | --check]
   --print: the file on stdout (commit it through the editor)
   --check: compare with the committed file
@@ -255,6 +258,23 @@ def unwrap(domain=None, items=None):
             + b"".join(f_msg(2, i) for i in items))
 
 
+# S4.3: RewrapEnvelopes (0x0022, body field 50), lease.proto: {domain, to_version, items{key_context,
+# wrapped_dek_value}} and its answer {items{wrapped_dek_value | status}} (not secret: no DEK travels).
+def rewrap_item(kc=None, wd=None):
+    return f_bytes(1, key_context() if kc is None else kc) + f_bytes(2, wrapped_dek() if wd is None else wd)
+
+
+def rewrap(domain=None, to=2, items=None):
+    items = [rewrap_item()] if items is None else items
+    return (f_bytes(1, key_domain(OBJECT_RECORD, SECDOM) if domain is None else domain) + f_varint(2, to)
+            + b"".join(f_msg(3, i) for i in items))
+
+
+def rewrapped(items):
+    # each item: ("wd", bytes) or ("status", code)
+    return b"".join(f_msg(1, f_bytes(1, v) if k == "wd" else f_varint(2, v)) for k, v in items)
+
+
 def dek_item(dek=DEK, wd=None):
     return f_bytes(1, dek) + f_bytes(2, wrapped_dek() if wd is None else wd)
 
@@ -371,6 +391,11 @@ def cases():
     add("response-unwrapped-deks", resp_f(response(body=unwrapped([("dek", DEK), ("status", 15)]), tag=49)))
     add("response-unwrapped-deks-all-refused", resp_f(response(body=unwrapped([("status", 6)]), tag=49),
                                                       flags=END))
+    # S4.3: same-profile rewrap
+    add("request-rewrap-envelopes", req_f(request(method=0x0022, body=rewrap(items=[
+        rewrap_item(), rewrap_item(kc=key_context(bep=b16(0x0FFF)), wd=b"\x00")]), tag=50)))
+    add("response-rewrapped-envelopes", resp_f(response(body=rewrapped([("wd", wrapped_dek(version=2)),
+                                                                        ("status", 6)]), tag=50), flags=END))
 
     # ---- header refusals (CT-KEY-04) ----
     h = hello()
@@ -582,6 +607,32 @@ def cases():
         "err SecretFlag")
     add("non-canonical-duplicated-unwrapped-dek", resp_f(response(
         body=f_msg(1, f_bytes(1, DEK) + f_bytes(1, DEK)), tag=49)), "err NotCanonical")
+
+    # ---- S4.3: RewrapEnvelopes and its answer ----
+    def rewrap_f(scope=None, **over):
+        return req_f(request(method=0x0022, scope=scope_ns() if scope is None else scope, body=rewrap(**over),
+                             tag=50))
+
+    add("rewrap-no-items", rewrap_f(items=[]), "err Field(items)")
+    add("rewrap-65-items", rewrap_f(items=[rewrap_item()] * 65), "err Field(items)")
+    add("rewrap-to-version-0", rewrap_f(to=0), "err Field(to_version)")
+    add("rewrap-namespace-wide-purpose", rewrap_f(domain=key_domain(FINGERPRINT, ZERO)), "err Field(domain)")
+    add("rewrap-scope-other-namespace", rewrap_f(scope=scope_ns(namespace=b16(0x0202))), "err Field(scope)")
+    add("rewrap-key-context-39", rewrap_f(items=[rewrap_item(kc=key_context()[:39])]),
+        "err Field(item.key_context)")
+    add("rewrap-wrapped-dek-empty", rewrap_f(items=[rewrap_item(wd=b"")]), "err Field(item.wrapped_dek_value)")
+    add("rewrap-wrapped-dek-513", rewrap_f(items=[rewrap_item(wd=bytes(513))]), "err Field(item.wrapped_dek_value)")
+    add("unwrap-in-rewrap-method", req_f(request(method=0x0022, body=unwrap(), tag=49)), "err Field(body)")
+    add("rewrap-in-unwrap-method", req_f(request(method=0x0021, body=rewrap(), tag=50)), "err Field(body)")
+    add("rewrapped-no-items", resp_f(response(body=b"", tag=50), flags=END), "err Field(items)")
+    add("rewrapped-wrapped-dek-513", resp_f(response(body=rewrapped([("wd", bytes(513))]), tag=50), flags=END),
+        "err Field(item.wrapped_dek_value)")
+    add("rewrapped-status-ok", resp_f(response(body=f_msg(1, key(2, 0) + b"\x00"), tag=50), flags=END),
+        "err Field(item.status)")
+    add("rewrapped-outcome-missing", resp_f(response(body=f_msg(1, b""), tag=50), flags=END),
+        "err Field(item.outcome)")
+    add("rewrapped-with-secret-body", resp_f(response(body=rewrapped([("wd", wrapped_dek(version=2))]), tag=50)),
+        "err SecretFlag")
     return c
 
 
