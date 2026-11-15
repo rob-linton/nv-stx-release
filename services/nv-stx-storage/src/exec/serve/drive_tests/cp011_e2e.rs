@@ -516,6 +516,7 @@ async fn put_publish(
             writer: None,
             quota: None,
             ec: None,
+            copies: None,
             release: None,
         },
     )

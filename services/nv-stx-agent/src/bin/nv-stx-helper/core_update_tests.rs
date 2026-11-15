@@ -20,8 +20,15 @@ use nv_stx_types::id::OperationId;
 use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 
+use nv_stx_config::core_update::CoreUpdateRequest;
+use nv_stx_config::upgrade_record::{
+    CheckResult, CoreUpgradeRecord, Drain, PlanCheckRecord, StateCode,
+};
+use nv_stx_types::generation::DevelopmentEpoch;
+
 use super::{
-    Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update, refusal_line,
+    Authority, Done, InstallFile, Owners, Ports, Refusal, SystemPorts, Taken, core_update,
+    refusal_line,
 };
 use crate::accounts::AgentIds;
 use crate::prepare::ChildStatus;
@@ -125,6 +132,34 @@ fn request_name() -> String {
     format!("{OP}.json")
 }
 
+/// The host journal's word that authorizes `raw`: the persisted epoch is the request's, and its `journal_seq` names
+/// this upgrade's `started` record for this artifact at that epoch (S2.3 task 5).
+fn authority_for(raw: &[u8]) -> Authority {
+    let req = CoreUpdateRequest::parse(raw).unwrap();
+    Authority {
+        epoch: req.expected_development_epoch,
+        at_seq: Some(CoreUpgradeRecord {
+            upgrade_id: req.upgrade_id,
+            to_digest: req.artifact.0,
+            from_digest: [0; 32],
+            expected_core_generation: 0,
+            expected_config_generation: 0,
+            expected_development_epoch: std::num::NonZeroU64::new(
+                req.expected_development_epoch.get(),
+            )
+            .unwrap(),
+            state: StateCode::Started,
+            dep_code: None,
+            drain: Drain::NotRequired,
+            checks: std::array::from_fn(|_| PlanCheckRecord {
+                result: CheckResult::Pass,
+                detail: None,
+            }),
+            loaded_digest_after_restart: None,
+        }),
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- a fake host
 
 /// The updater's world in memory: one queued request, the staged files, and everything it did.
@@ -141,12 +176,19 @@ struct Fake {
     dpkg_runs: Vec<Vec<u8>>,
     dpkg_status: Option<ChildStatus>,
     restarts: usize,
+    /// The host journal's answer (`None`: the journal cannot be read).
+    authority: Option<Authority>,
+    reload_status: Option<ChildStatus>,
+    /// The `systemctl` verbs run, in order.
+    systemctl: Vec<&'static str>,
 }
 
 impl Fake {
     fn with(deb: &[u8], manifest: &[u8], artifact: &ArtifactDigest) -> Self {
+        let raw = request(manifest, artifact);
         let mut f = Self {
-            queue: Some((request_name(), Ok(request(manifest, artifact)))),
+            authority: Some(authority_for(&raw)),
+            queue: Some((request_name(), Ok(raw))),
             ..Self::default()
         };
         f.staged
@@ -219,7 +261,23 @@ impl Ports for Fake {
         Ok(self.dpkg_status.unwrap_or(ChildStatus::Exited(0)))
     }
 
+    fn authority(&mut self, journal_seq: u64) -> Result<Authority, Refusal> {
+        assert_eq!(
+            journal_seq, 7,
+            "the request's journal_seq is the one looked up"
+        );
+        self.authority
+            .clone()
+            .ok_or_else(|| Refusal::transient("DEP_HELPER_REFUSED", "host journal: a torn tail"))
+    }
+
+    fn daemon_reload(&mut self) -> Result<ChildStatus, Refusal> {
+        self.systemctl.push("daemon-reload");
+        Ok(self.reload_status.unwrap_or(ChildStatus::Exited(0)))
+    }
+
     fn restart_agent(&mut self) -> Result<ChildStatus, Refusal> {
+        self.systemctl.push("restart");
         self.restarts += 1;
         Ok(ChildStatus::Exited(0))
     }
@@ -263,6 +321,98 @@ fn a_matching_core_installs_and_the_agent_restarts() {
     );
     assert_eq!(f.install_files_left, 0, "the install file is removed");
     assert_eq!(f.removed_requests, [request_name()]);
+    assert_eq!(
+        f.systemctl,
+        ["daemon-reload", "restart"],
+        "the new core's units load before the restart"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------- authority (S2.3)
+
+/// DENY (S2.3 task 5, INV-DEP-13): a request whose development epoch is no longer the persisted one (development was
+/// disabled or re-entered after the agent queued it) installs nothing, records `failed` with DEP_MODE_EPOCH_STALE.
+#[test]
+fn a_request_of_a_stale_development_epoch_installs_nothing() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let mut f = Fake::with(&deb, &m, &artifact_digest(&m));
+    f.authority.as_mut().unwrap().epoch = DevelopmentEpoch::new(2).unwrap();
+    let r = core_update(&mut f).unwrap_err();
+    assert_refused_untouched(&f, &r, "DEP_MODE_EPOCH_STALE", true);
+    assert!(
+        r.detail.contains("is not the persisted epoch 2"),
+        "{}",
+        r.detail
+    );
+}
+
+/// DENY: a `journal_seq` that names no `0x8041` record, or one that does not authorize this install (another
+/// upgrade, a record that is not `started`, another artifact, another epoch), installs nothing.
+#[test]
+fn a_journal_seq_that_does_not_authorize_this_install_installs_nothing() {
+    type Edit = fn(&mut CoreUpgradeRecord);
+    let cases: [(&str, Option<Edit>); 5] = [
+        ("names no 0x8041", None),
+        (
+            "another upgrade",
+            Some(|r| r.upgrade_id = "op_01h00000000000000000000009".parse().unwrap()),
+        ),
+        ("not `started`", Some(|r| r.state = StateCode::Planned)),
+        ("another artifact", Some(|r| r.to_digest = [7; 32])),
+        (
+            "another development epoch",
+            Some(|r| r.expected_development_epoch = std::num::NonZeroU64::new(3).unwrap()),
+        ),
+    ];
+    for (what, edit) in cases {
+        let deb = core_deb("v1");
+        let m = manifest(&deb, "v1");
+        let mut f = Fake::with(&deb, &m, &artifact_digest(&m));
+        let a = f.authority.as_mut().unwrap();
+        match edit {
+            None => a.at_seq = None,
+            Some(e) => e(a.at_seq.as_mut().unwrap()),
+        }
+        let r = core_update(&mut f).unwrap_err();
+        assert_refused_untouched(&f, &r, "DEP_HELPER_REFUSED", true);
+        assert!(r.detail.contains(what), "{what}: {}", r.detail);
+    }
+}
+
+/// DENY: a host journal that cannot be read refuses (never "no epoch change"), transiently, before any byte is read.
+#[test]
+fn an_unreadable_host_journal_installs_nothing() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let mut f = Fake::with(&deb, &m, &artifact_digest(&m));
+    f.authority = None;
+    let r = core_update(&mut f).unwrap_err();
+    assert_eq!((r.code, r.exit()), ("DEP_HELPER_REFUSED", EX_SOFTWARE));
+    assert!(f.dpkg_runs.is_empty() && f.written.is_empty());
+    assert_eq!(f.restarts, 0);
+    assert_eq!(
+        f.steps,
+        [(Step::Failed, Some("DEP_HELPER_REFUSED".to_owned()))]
+    );
+}
+
+/// A failed `daemon-reload` after the install is an uncertain activation: transient, and the agent is not restarted
+/// under unit files systemd has not loaded.
+#[test]
+fn a_failed_daemon_reload_is_an_uncertain_activation_without_a_restart() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let mut f = Fake::with(&deb, &m, &artifact_digest(&m));
+    f.reload_status = Some(ChildStatus::Exited(1));
+    let r = core_update(&mut f).unwrap_err();
+    assert_eq!(
+        (r.code, r.exit()),
+        ("DEP_ACTIVATION_UNCERTAIN", EX_SOFTWARE)
+    );
+    assert_eq!(f.dpkg_runs, [deb]);
+    assert_eq!(f.systemctl, ["daemon-reload"]);
+    assert_eq!(f.restarts, 0);
 }
 
 /// HIGH-1 of the #1323 review: a request delivered again after its upgrade ran (a lost remove, a re-sent file) never
@@ -486,7 +636,7 @@ impl Scratch {
             Mode::empty(),
         )
         .unwrap();
-        SystemPorts::for_test(
+        let p = SystemPorts::for_test(
             root,
             self.0.clone(),
             Owners {
@@ -497,7 +647,15 @@ impl Scratch {
                     gid: md.gid(),
                 },
             },
-        )
+        );
+        // the host journal is not touched here: it authorizes the queued request, if one parses
+        match std::fs::read(self.0.join("run/nv-stx/updater/queue").join(request_name()))
+            .ok()
+            .filter(|raw| CoreUpdateRequest::parse(raw).is_ok())
+        {
+            Some(raw) => p.with_authority(authority_for(&raw)),
+            None => p,
+        }
     }
 
     fn queue_is_empty(&self) -> bool {
