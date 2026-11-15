@@ -455,7 +455,37 @@ impl BootstrapError {
 
 impl std::error::Error for BootstrapError {}
 
+/// CP-020's fast-listener variable (SEAM-12 §3.3 0x0013 `lb.telemetry.wt`), which `nv-stx-cp-020-rack-telemetry`
+/// reads at start (S4.21, XO decision (b)).
+pub const CP020_FAST_ADDR_ENV: &str = "NVSTX_CP020_FAST_ADDR";
+
+/// The file name of CP-020's fast-address service drop-in, beside the `50-nv-stx.conf` drop-in in
+/// `nv-stx-provider@cp-020.service.d/` (§3.9).
+pub const CP020_FAST_DROPIN: &str = "60-nv-stx-fast.conf";
+
 impl NodeBootstrap {
+    /// CP-020's fast-listener address from this node's configuration (S4.21, XO decision (b)): the IP address of the
+    /// first `[management] bind`, the node's Management-plane address, which SEAM-12 §3.3 gives `lb.telemetry.wt`
+    /// (0x0013), with `port`, that row's default port. The caller reads the port from `nv_stx_net::registry`
+    /// (nv-stx-config sits below nv-stx-net). The bind addresses were checked at parse, so it is never a wildcard;
+    /// `None` for port 0 (SEAM-12 INV-NET-01).
+    #[must_use]
+    pub fn cp020_fast_addr(&self, port: u16) -> Option<SocketAddr> {
+        let ip = self.management.bind.first()?.ip();
+        (port != 0 && !ip.is_unspecified()).then_some(SocketAddr::new(ip, port))
+    }
+
+    /// The exact text of CP-020's fast-address service drop-in ([`CP020_FAST_DROPIN`]): one
+    /// `Environment=NVSTX_CP020_FAST_ADDR=<ip>:<port>` line from [`NodeBootstrap::cp020_fast_addr`]. Nothing in it
+    /// comes from a request. `None` when there is no address.
+    #[must_use]
+    pub fn cp020_fast_dropin(&self, port: u16) -> Option<String> {
+        let addr = self.cp020_fast_addr(port)?;
+        Some(format!(
+            "[Service]\nEnvironment={CP020_FAST_ADDR_ENV}={addr}\n"
+        ))
+    }
+
     /// Parses and validates the text of a `node.toml`.
     ///
     /// # Errors
