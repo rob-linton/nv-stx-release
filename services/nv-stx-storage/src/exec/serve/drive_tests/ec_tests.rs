@@ -1785,22 +1785,22 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     }
 }
 
-/// S4.4 slice 1 (WP-D3-04 task 3): the CP-017 planner decides whether the reclaimer compacts. The S4.3 bed (five plain
-/// PUTs in one segment of pool 0, three DELETEd through the exec DELETE arm) under the product reclaimer's passes:
-/// - HELD: under a policy whose byte bucket is empty (burst 0), the mostly-dead segment is proposed every pass and
-///   deferred every pass: nothing is relocated, the source's file stays, and the survivors keep their records in it.
-/// - TAKEN: the same reclaimer switched to the default policy compacts it (two live records relocated) and a later
-///   pass reclaims the source (its file is gone) and both survivors read back exact.
-///
-/// Oracles independent of the planner: CP-014's segment scan (the source still holds the survivors while held) and the
-/// source's file on the pool. Falsifier: with the planner ignored, the held passes relocate 2 and unlink the source.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compaction() {
+/// The S4.3 bed: five plain PUTs in one segment of pool 0 (`tag`), three DELETEd through the exec DELETE arm, so the
+/// segment is mostly dead with two live records.
+struct MostlyDead {
+    bed: Bed,
+    md: Mem,
+    objects: Vec<(PutRequest, Vec<RecordId>)>,
+    bodies: Vec<Vec<u8>>,
+    pool0: StoreScope,
+    source: nv_stx_encoded_store::store::SegmentRef,
+    source_file: std::path::PathBuf,
+}
+
+async fn mostly_dead(tag: &str, reclaim: &crate::exec::reclaim::Reclaimer) -> MostlyDead {
     use crate::exec::audit_sealer::AuditSealer;
-    use crate::exec::reclaim::Reclaimer;
-    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
     use nv_stx_object_io::pipeline::delete::DeleteRequest;
-    let bed = bed("s44-planner");
+    let bed = bed(tag);
     let md = Mem::default();
     seed_unversioned_bucket(&md);
     let bodies: Vec<Vec<u8>> = (0..5u8)
@@ -1833,11 +1833,6 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
             &bed.pools[0].allocations[0].id,
             &source.segment_id,
         ));
-    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
-    reclaim.set_compaction(CompactionPolicy {
-        burst_bytes: 0,
-        ..CompactionPolicy::default()
-    });
     let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
     for (n, (req, _)) in objects.iter().take(3).enumerate() {
         let tag = 0xD8 + u8::try_from(n).unwrap();
@@ -1846,7 +1841,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
                 &md,
                 &tokio::runtime::Handle::current(),
                 None,
-                &reclaim,
+                reclaim,
                 &sealer,
                 CAP,
                 &DeleteRequest {
@@ -1869,37 +1864,75 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
         })
         .expect("the DELETE commits");
     }
-    let passes = |n: usize| {
-        let (reclaim, md, bed) = (&reclaim, &md, &bed);
-        async move {
-            let mut total = crate::exec::reclaim::ReclaimRun::default();
-            for _ in 0..n {
-                let run = reclaim
-                    .run_once(md, &*bed.set, |ctx, cap| {
-                        bed.pools
-                            .iter()
-                            .filter_map(|p| {
-                                Some((
-                                    super::super::store_scope(
-                                        &p.allocations,
-                                        ctx,
-                                        cap,
-                                        StoreOps::READ,
-                                    )?,
-                                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
-                                ))
-                            })
-                            .collect()
+    MostlyDead {
+        bed,
+        md,
+        objects,
+        bodies,
+        pool0,
+        source,
+        source_file,
+    }
+}
+
+/// `n` product reclaimer passes over `bed`, summed.
+async fn compaction_passes(
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    md: &Mem,
+    bed: &Bed,
+    n: usize,
+) -> crate::exec::reclaim::ReclaimRun {
+    let mut total = crate::exec::reclaim::ReclaimRun::default();
+    for _ in 0..n {
+        let run = reclaim
+            .run_once(md, &*bed.set, |ctx, cap| {
+                bed.pools
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                            super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                        ))
                     })
-                    .await;
-                total.relocated_records += run.relocated_records;
-                total.unlinked_segments += run.unlinked_segments;
-                total.compact_candidates += run.compact_candidates;
-                total.compact_deferred += run.compact_deferred;
-            }
-            total
-        }
-    };
+                    .collect()
+            })
+            .await;
+        total.relocated_records += run.relocated_records;
+        total.unlinked_segments += run.unlinked_segments;
+        total.compact_candidates += run.compact_candidates;
+        total.compact_deferred += run.compact_deferred;
+    }
+    total
+}
+
+/// S4.4 slice 1 (WP-D3-04 task 3): the CP-017 planner decides whether the reclaimer compacts. The S4.3 bed (five plain
+/// PUTs in one segment of pool 0, three DELETEd through the exec DELETE arm) under the product reclaimer's passes:
+/// - HELD: under a policy whose byte bucket is empty (burst 0), the mostly-dead segment is proposed every pass and
+///   deferred every pass: nothing is relocated, the source's file stays, and the survivors keep their records in it.
+/// - TAKEN: the same reclaimer switched to the default policy compacts it (two live records relocated) and a later
+///   pass reclaims the source (its file is gone) and both survivors read back exact.
+///
+/// Oracles independent of the planner: CP-014's segment scan (the source still holds the survivors while held) and the
+/// source's file on the pool. Falsifier: with the planner ignored, the held passes relocate 2 and unlink the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compaction() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let MostlyDead {
+        bed,
+        md,
+        objects,
+        bodies,
+        pool0,
+        source,
+        source_file,
+    } = mostly_dead("s44-planner", &reclaim).await;
+    let passes = |n: usize| compaction_passes(&reclaim, &md, &bed, n);
     let held = passes(4).await;
     assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
     assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
@@ -1936,6 +1969,101 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
     for (i, (req, _)) in objects.iter().enumerate().skip(3) {
         reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
     }
+}
+
+/// Flips one payload byte of record `record` in the segment file at `path`, found by walking its record prefixes.
+fn flip_record_byte(path: &std::path::Path, record: &RecordId) {
+    use nv_stx_format::record::{DecodeOptions, decode_record_prefix, span_len};
+    use nv_stx_format::segment::{decode_segment_header, first_record_offset};
+    let mut bytes = std::fs::read(path).unwrap();
+    let h = decode_segment_header(&bytes[..4096], DecodeOptions::default()).unwrap();
+    let mut off = usize::try_from(first_record_offset(h.record_alignment)).unwrap();
+    loop {
+        let d =
+            decode_record_prefix(&bytes[off..], &BaselineRepr, DecodeOptions::default()).unwrap();
+        if d.header.record_id == *record.as_bytes() {
+            bytes[off + d.prefix_len + 5_000] ^= 0x5A;
+            break;
+        }
+        let span = span_len(
+            d.prefix_len as u64,
+            d.header.stored_length,
+            h.record_alignment,
+        );
+        off += usize::try_from(span.unwrap()).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// S4.4 slice 2 (WP-D3-04 task 1): the scrub quarantines a corrupt record's segment from CP-017. The S4.3 bed's mostly
+/// dead segment, sealed, with one byte of a surviving record flipped on disk.
+/// - CONTROL: before any scrub, the reclaimer proposes the segment for compaction (its planner, burst 0, defers it).
+/// - OFF (`bytes_per_s` 0, the default): a pass reads nothing (bytes 0), reports nothing and holds nothing.
+/// - ON: one pass reports exactly one corrupt record and holds the segment; the reclaimer, now under the default
+///   policy, never proposes it (0 candidates), relocates nothing and keeps its file; a second scrub pass skips it.
+///
+/// Oracles independent of the scrub: the reclaimer's own candidate count and the source's file on the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_scrub_holds_a_corrupt_segment_out_of_compaction_and_off_reads_nothing() {
+    use super::super::scrub::Scrubber;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let m = mostly_dead("s44-scrub", &reclaim).await;
+    for (_, st) in m.bed.set.each() {
+        st.seal_lanes_blocking(Duration::ZERO).unwrap();
+    }
+    flip_record_byte(&m.source_file, &m.objects[3].1[0]);
+    let control = compaction_passes(&reclaim, &m.md, &m.bed, 1).await;
+    assert!(
+        control.compact_candidates >= 1,
+        "CONTROL: proposed: {control:?}"
+    );
+    let pools = || {
+        m.bed
+            .set
+            .each()
+            .map(|(_, s)| s)
+            .zip(m.bed.pools.iter().map(|p| p.allocations.as_slice()))
+    };
+    let off = Scrubber::new(0, CAP);
+    let run =
+        tokio::task::block_in_place(|| off.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(
+        (run.segments, off.bytes_total(), off.corrupt_total()),
+        (0, 0, 0),
+        "OFF"
+    );
+    assert!(!reclaim.is_held(&m.source.segment_id), "OFF: nothing held");
+    let on = Scrubber::new(1 << 30, CAP);
+    let run =
+        tokio::task::block_in_place(|| on.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(
+        (run.corrupt, on.corrupt_total()),
+        (1, 1),
+        "ON: one corrupt record"
+    );
+    assert!(on.bytes_total() > 5 * 300_000, "ON: the segment was read");
+    assert!(
+        reclaim.is_held(&m.source.segment_id),
+        "ON: its segment is held"
+    );
+    reclaim.set_compaction(CompactionPolicy::default());
+    let after = compaction_passes(&reclaim, &m.md, &m.bed, 4).await;
+    assert_eq!(
+        (after.compact_candidates, after.relocated_records),
+        (0, 0),
+        "held: never proposed, nothing relocated"
+    );
+    assert!(m.source_file.exists(), "held: the source's file stays");
+    let again =
+        tokio::task::block_in_place(|| on.run_once(pools(), &reclaim, std::time::Instant::now()));
+    assert_eq!(again.corrupt, 0, "a held segment is not read again");
+    assert_eq!(on.corrupt_total(), 1);
 }
 
 // ---- EC-PLAIN-CASE (Rob q125): the PUTs under `ec_layout` that are not erasure-coded are m + 1 = 3 full copies ----

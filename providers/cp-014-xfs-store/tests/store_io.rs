@@ -3862,3 +3862,92 @@ mod s412b_c0_kind3 {
         assert_eq!(read_all(&st, &sc, &moved[0].copy), p4);
     }
 }
+
+/// CT-PF-19 (S4.4 slice 2, WP-D3-04 task 1): three records in one sealed segment, then one byte flipped inside check
+/// block 1 of record 2. Oracles: the test's own flip offsets and record IDs, and the range and whole reads.
+/// - PRESERVE: the clean sealed segment verifies whole (3 records, seal ok, nothing corrupt); a range read outside
+///   the flipped block still returns the written bytes; an open segment is reported unsealed with nothing read past
+///   its header.
+/// - DENY: the scrub reports exactly record 2 (its ID, offset and `PF_CHECKSUM_MISMATCH`) and verifies the other two;
+///   a range read inside the block and the whole read fail; a flipped seal index byte gives `seal_ok` false; a scope
+///   without READ and a scope of another namespace are refused.
+#[cfg(feature = "object-meta")]
+#[test]
+fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(90 + i, 3 * 4096 + 100)).collect();
+    let recs: Vec<RecordWrite<'_>> = (0..3)
+        .map(|i| record(900 + i as u64, OWNER.security_domain_id, &ps[i], &tlvs))
+        .collect();
+    let rs = block_on(st.write_records(&sc, batch(&recs))).unwrap();
+    let seg = rs[0].locator.segment_id;
+    assert!(rs.iter().all(|r| r.locator.segment_id == seg));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(
+        !v.sealed && v.corrupt.is_empty() && v.records_ok == 0,
+        "open: {v:?}"
+    );
+    assert_eq!(v.bytes_read, 4096, "an open segment: its header only");
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && v.seal_ok, "{v:?}");
+    assert_eq!((v.records_ok, v.corrupt.len()), (3, 0), "clean: {v:?}");
+    let seg_len = std::fs::metadata(pool.file(&segment_path(&OWNER.allocation_id, &seg)))
+        .unwrap()
+        .len();
+    assert!(v.bytes_read <= seg_len && v.bytes_read > 3 * 3 * 4096);
+
+    flip_payload(&pool, &rs[1], 4096 + 5);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: Some(*rs[1].record_id.as_bytes()),
+            offset: rs[1].locator.offset,
+            code: pf::PF_CHECKSUM_MISMATCH,
+        }]
+    );
+    assert_eq!(v.records_ok, 2);
+    assert!(v.seal_ok);
+    let mut buf = vec![0u8; ps[1].len()];
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 0, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][..100], "outside the block");
+    let rec = block_on(st.read_record(&sc, range_req(&rs[1], 2 * 4096, 100), &mut buf)).unwrap();
+    assert_eq!(&rec.payload[..100], &ps[1][2 * 4096..2 * 4096 + 100]);
+    for req in [range_req(&rs[1], 4096, 10), whole_req(&rs[1])] {
+        let e = block_on(st.read_record(&sc, req, &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "inside the block");
+    }
+    flip_payload(&pool, &rs[1], 4096 + 5);
+
+    // a flipped byte of the seal index record's payload
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let mut bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    let b = nv_stx_format::segment::decode_seal_block(&bytes[len - 4096..]).unwrap();
+    let at = b.seal_index_offset as usize;
+    let d = decode_record_prefix(&bytes[at..], &RawCodes, DecodeOptions::default()).unwrap();
+    bytes[at + d.prefix_len + 3] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.sealed && !v.seal_ok, "{v:?}");
+    assert_eq!(v.records_ok, 3);
+    assert_eq!(v.corrupt.len(), 1);
+    assert_eq!(v.corrupt[0].record_id, None);
+
+    for bad in [
+        scope(&OWNER, StoreOps::WRITE),
+        StoreScope {
+            namespace: NamespaceId::from_bytes([0x3E; 16]).unwrap(),
+            ..scope(&OWNER, rw())
+        },
+    ] {
+        assert!(st.verify_segment_blocking(&bad, &seg).is_err());
+    }
+}

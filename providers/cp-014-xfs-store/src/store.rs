@@ -1545,6 +1545,64 @@ impl XfsStore {
         Ok(out)
     }
 
+    /// S4.4 slice 2 (scrub): every segment of the scope's allocation with its file length, for the scrub planner. A
+    /// segment that cannot be opened beneath the root is left out.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ or an allocation that does not match its `ALLOC.desc`; `PF_IO`.
+    #[cfg(feature = "object-meta")]
+    pub fn segment_lengths_blocking(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<([u8; 16], u64)>, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let mut out = Vec::new();
+        for id in self.segment_ids(&alloc)? {
+            let Ok(fd) = rustix::fs::openat2(
+                self.root.as_fd(),
+                crate::lane::segment_path(&alloc, &id).as_str(),
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW,
+                rustix::fs::Mode::empty(),
+                crate::lane::resolve(),
+            ) else {
+                continue;
+            };
+            if let Ok(st) = rustix::fs::fstat(&fd) {
+                out.push((id, u64::try_from(st.st_size).unwrap_or(0)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// S4.4 slice 2 (WP-D3-04 task 1, CT-PF-19): verifies sealed segment `segment` of the scope's allocation whole
+    /// ([`crate::lane::verify_segment`]): every record and the seal. An open segment is reported unsealed, unread.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, or a
+    /// segment of another owner; the header codec's errors; `PF_IO`.
+    #[cfg(feature = "object-meta")]
+    pub fn verify_segment_blocking(
+        &self,
+        scope: &StoreScope,
+        segment: &[u8; 16],
+    ) -> Result<crate::lane::SegmentVerify, PfError> {
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        crate::lane::verify_segment(
+            self.root.as_fd(),
+            scope.allocation.as_bytes(),
+            segment,
+            (scope.tenant.as_bytes(), scope.namespace.as_bytes()),
+            self.reg.as_ref(),
+        )
+    }
+
     /// Option (A) (cargo feature `object-meta`; small-put-parity.md option (A) = F2): every committed object of the
     /// scope's allocation, read from the blocks alone, in full (no replay floor): [`Self::scan_object_meta_bounded`]
     /// with every segment read.

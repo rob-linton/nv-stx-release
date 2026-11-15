@@ -234,6 +234,12 @@ pub(crate) struct Values {
     #[cfg(feature = "data-path")]
     #[serde(default)]
     ec_layout: Option<String>,
+    /// S4.4 slice 2 (`[scrub] bytes_per_s`): the background scrub's byte rate over the sealed segments of every opened
+    /// pool; absent or 0 is off (a new disk reader changes every A/B, so it is opt-in). `data-path` builds only (every
+    /// other build: unknown key, exit 78); a negative or non-integer value refuses the start (exit 78).
+    #[cfg(feature = "data-path")]
+    #[serde(default)]
+    scrub: ScrubValues,
     /// S4.12 slice 2 ([`crate::ec::EC_PROVIDER_KEY`]): the CP-012 provider library `ec_layout` codes with, loaded through
     /// the provider C ABI and pinned by its sha256. Only a `data-path` build accepts it; it is refused without
     /// `ec_layout` (the library is loaded only when the EC profile is selected).
@@ -263,6 +269,15 @@ pub(crate) struct Values {
     #[cfg(feature = "provider-cp-018")]
     #[serde(default)]
     authz: Option<AuthzValues>,
+}
+
+/// S4.4 slice 2: the `[scrub]` table.
+#[cfg(feature = "data-path")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrubValues {
+    #[serde(default)]
+    bytes_per_s: u64,
 }
 
 /// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
@@ -1641,6 +1656,9 @@ pub(crate) struct StorageConfig {
     /// S4.12 slice 1: the EC layout ([`crate::ec::EC_LAYOUT_KEY`]); `None` (the default) writes every PUT plain.
     #[cfg(feature = "data-path")]
     pub(crate) ec_layout: Option<crate::ec::EcLayout>,
+    /// S4.4 slice 2: the scrub's bytes per second (`[scrub] bytes_per_s`); 0 (the default) is off.
+    #[cfg(feature = "data-path")]
+    pub(crate) scrub_bytes_per_s: u64,
     /// S4.12 slice 2: the pinned CP-012 library ([`crate::ec::EC_PROVIDER_KEY`]); present only with `ec_layout`.
     #[cfg(feature = "data-path")]
     pub(crate) ec_provider: Option<crate::ec::EcProviderConfig>,
@@ -2268,6 +2286,8 @@ fn parse_inner(
         object_meta_one_sync_chained: v.object_meta_one_sync_chained,
         #[cfg(feature = "data-path")]
         ec_layout,
+        #[cfg(feature = "data-path")]
+        scrub_bytes_per_s: v.scrub.bytes_per_s,
         #[cfg(feature = "data-path")]
         ec_provider,
         #[cfg(feature = "data-path")]
