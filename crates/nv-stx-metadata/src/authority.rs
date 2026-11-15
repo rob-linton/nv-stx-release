@@ -18,8 +18,7 @@ use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
     ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
-    NamespaceProfileGrant,
-    OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
