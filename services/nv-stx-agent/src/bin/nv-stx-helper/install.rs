@@ -109,8 +109,8 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_PROVIDER_ENTRYPOINTS, interim_provider_account_groups, interim_provider_entrypoint,
-    interim_provider_service_account,
+    INTERIM_PROVIDER_ENTRYPOINTS, INTERIM_PROVIDER_UNITS, interim_provider_account_groups,
+    interim_provider_entrypoint, interim_provider_service_account,
 };
 use nv_stx_config::core_layout::{MAX_FRAGMENT_BYTES, RELEASE_SYSUSERS, parse_release_sysusers};
 use nv_stx_config::helper::{HostedInstance, MAX_GENERATION};
@@ -819,6 +819,16 @@ fn fragment_account(m: &PinnedManifest) -> Result<Option<Account>, Refusal> {
             named.len()
         )));
     };
+    // an account the helper creates itself at Start has that one source: its release brings none, as an older helper
+    // (which has no account for the instance) refuses one too
+    if INTERIM_PROVIDER_UNITS
+        .iter()
+        .any(|r| r.instance == instance && r.helper_account.is_some())
+    {
+        return Err(Refusal::refused(format!(
+            "{instance}'s account is created by the helper at its Start; its release carries no {RELEASE_SYSUSERS}"
+        )));
+    }
     match (
         interim_provider_service_account(instance),
         interim_provider_account_groups(instance),

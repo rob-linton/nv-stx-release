@@ -175,9 +175,11 @@ fn record_fault(e: &MdError) -> bool {
 /// The owner check (module docs "Owner check"): the scope's tenant's TenantRecord `0x01` and the actor's Principal
 /// `0x04` under it, read with locks in this transaction, before anything else.
 ///
+/// (S4.18 B4) The backup-policy create makes the same check ([`crate::backup_policy`]).
+///
 /// # Errors
 /// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
-async fn owner_check<T: BucketAdminTxn>(
+pub(crate) async fn owner_check<T: BucketAdminTxn>(
     txn: &mut T,
     scope: &MetadataScope,
     idem: &ProfileIdempotency,
@@ -232,6 +234,57 @@ async fn owner_check<T: BucketAdminTxn>(
         "namespace profile update refused: the caller is neither this tenant's active root nor granted the update"
     );
     Err(denied())
+}
+
+/// The owner-only check of `actor` at the session's `principal_state_generation` (the tenant's active root; no role
+/// binding grants), for a caller with no idempotency binding (WP-D3-19 task 2: the `/limits` reads, XO ruling of
+/// 14 November 2026). It does not take [`owner_check`]'s role-binding path, which is the profile update's alone.
+///
+/// # Errors
+/// `AUZ_DENIED` for every way the check fails; a store failure as the store's own error.
+pub(crate) async fn owner_check_as<T: BucketAdminTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    actor_id: PrincipalId,
+    principal_state_generation: u64,
+) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-02: the tenant comes from the verified scope, never the request (nv-stx5's ruling B)
+    let tenant = scope
+        .tenant_id()
+        .ok_or_else(|| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+    let fault = |e: MdError| if record_fault(&e) { denied() } else { e };
+    // SEAM-14 INV-AUZ-62: locked reads, so a concurrent root transfer, suspension or generation move conflicts with
+    // this commit instead of racing it (nv-stx5's ruling C; 0x04 locked too, the same write-skew reason)
+    let t = txn
+        .get_for_update::<TenantRecord>(&TenantRecordKey { tenant })
+        .await
+        .map_err(fault)?;
+    let p = txn
+        .get_for_update::<PrincipalRecord>(&PrincipalKey {
+            home: Some(tenant),
+            principal: actor_id,
+        })
+        .await
+        .map_err(fault)?;
+    let actor = actor_id.as_bytes().as_slice();
+    // SEAM-14 INV-AUZ-62 OD-AUZ-30: owner-only with no provider: the Active tenant's root, Active at the generation its
+    // session was verified at, homed in that tenant; nothing else grants
+    let owner = matches!((&t, &p), (Some(t), Some(p))
+        if t.record.state == TENANT_ACTIVE
+            && t.record.root_principal.as_slice() == actor
+            && p.record.state == PRINCIPAL_ACTIVE
+            && p.record.state_generation == principal_state_generation
+            && p.record.principal_id.as_slice() == actor
+            && p.record.home_tenant_id.as_slice() == tenant.as_bytes().as_slice());
+    if owner {
+        Ok(())
+    } else {
+        tracing::info!(
+            purpose = ?scope.purpose(),
+            "owner check refused: the caller is not this tenant's active root"
+        );
+        Err(denied())
+    }
 }
 
 /// The most of a namespace's `0x43` rows the grant check reads: a family at or over it grants nothing (refused, never
@@ -442,6 +495,7 @@ async fn stage<T: BucketAdminTxn, F: ProfileAudit>(
             audit_partition: u32::from(at.partition),
             audit_commit_order: at.commit_order,
             committed_unix_ms: idem.committed_unix_ms,
+            resource_id: Vec::new(),
         },
         None,
     )?;

@@ -136,7 +136,11 @@ fn ct_mgt_77_a_non_root_peer_is_refused_and_uid_0_claims_once() {
     assert_eq!(s.session.principal.login, "admin");
     assert_eq!(s.session.audience, Audience::NodeMgmt(node()).text());
     assert!(s.access_token.expose().starts_with("nvx1a_"));
-    assert!(s.refresh_token.expose().starts_with("nvx1r_"));
+    assert!(
+        s.refresh_token
+            .as_ref()
+            .is_some_and(|r| r.expose().starts_with("nvx1r_"))
+    );
     assert!(!body.contains(PW), "the password is never echoed");
     assert!(
         h.store.has_node_admin().unwrap(),

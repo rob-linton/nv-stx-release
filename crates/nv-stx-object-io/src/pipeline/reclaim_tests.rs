@@ -342,6 +342,7 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1154,6 +1155,7 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1492,6 +1494,7 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1627,6 +1630,7 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1683,6 +1687,7 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -1929,6 +1934,7 @@ fn mp2a_h1_a_put_between_two_completes_never_retires_their_shared_parts() {
             withdraw_ids: &[],
             withdraw_chunks: &[],
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
         },
     ))
@@ -1980,6 +1986,7 @@ fn mp2c_a_named_delete_of_a_completes_version_hands_off_its_upload() {
             now_ns: T0 + 300,
             removed_event_id: None,
             marker_generation: None,
+            bypass_governance: false,
             versioning: None,
             withdraw: &[],
             withdraw_ids: &[],
@@ -2066,6 +2073,7 @@ fn c7_a_deleted_completes_paged_part_is_walked_to_every_leaf_record() {
                 now_ns: T0 + 300,
                 removed_event_id: None,
                 marker_generation: None,
+                bypass_governance: false,
                 versioning: None,
                 withdraw: &[],
                 withdraw_ids: &[],
@@ -2972,6 +2980,85 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
     );
 }
 
+/// S4.12 B1 (plan review M-2, cargo feature `ec-provisional`): a multipart object whose parts mix copied and coded parts
+/// frees every coded part's parity, part by part. Version 0x51 is a 2-part ASSEMBLY: part 0's records are plain (the
+/// lowest record IDs of the object, so the M3 rule, which let the lowest ID decide for the whole version, found no
+/// stripe), part 1's first record is the data member of a stripe with one parity record. ALLOW: retiring 0x51 flips its
+/// four part records and that parity record (5 rows), and drops the stripe's StripeDescriptor `0x25` row once every
+/// member is `Retiring`; running it again flips and drops nothing and fails nothing (the missing descriptor of a retired
+/// stripe is not a fault). PRESERVE: the current version 0x52's own stripe keeps its parity `Protected` and its `0x25`
+/// row.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn b1_a_retired_assemblys_coded_part_frees_its_parity_behind_a_plain_part_and_drops_its_descriptor()
+{
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x51);
+    let (records, _, _) = make_paged(&md, &ctx, 0x51, 2, 509);
+    assert_eq!(put(&md, &ctx, 0x52).superseded, Some(generation(0x51)));
+    let (coded, parity) = (part_record(1, 0), RecordId::from_bytes([0xD5; 16]).unwrap());
+    assert!(
+        records.iter().all(|r| *r >= part_record(0, 0)) && part_record(0, 0) < coded,
+        "harness: the plain part's records are the object's lowest"
+    );
+    stamp_stripe(&md, &ctx, coded, [0xEC; 16], coded, parity);
+    let live_parity = RecordId::from_bytes([0xD6; 16]).unwrap();
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x52),
+        [0xED; 16],
+        record_of(0x52),
+        live_parity,
+    );
+    let descriptor = |b: u8| {
+        read::<StripeDescriptorBody>(
+            &md,
+            &ctx,
+            &StripeDescriptorKey {
+                stripe: nv_stx_types::id::EcGroupId::from_bytes([b; 16]).unwrap(),
+            },
+        )
+    };
+    let scope = maintenance(&ctx);
+    let retire_51 = || {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(0x51, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        retire_51(),
+        5,
+        "four part records and the coded part's parity"
+    );
+    for r in records.iter().chain([&parity]) {
+        assert_eq!(state(&md, &ctx, *r), ProtectionState::Retiring, "{r:?}");
+    }
+    assert!(
+        descriptor(0xEC).is_none(),
+        "the retired stripe's 0x25 row is dropped"
+    );
+    assert_eq!(retire_51(), 0, "idempotent: nothing left to flip");
+    assert_eq!(
+        state(&md, &ctx, live_parity),
+        ProtectionState::Protected,
+        "the current version's parity"
+    );
+    assert!(
+        descriptor(0xED).is_some(),
+        "the current version's 0x25 row stays"
+    );
+}
+
 /// S4.3 slice 2, the moved rule: the current version's record also sits in segment 9, but its `Protected` row names
 /// segment [`ROW_SEGMENT`] (a compaction switched it there), so the copy in segment 9 is stale. KEPT: before the grace
 /// from its first moved sighting, and always without the orphan arm (no clock). TAKEN: at the grace, proposed and
@@ -3144,6 +3231,139 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
             "every row is untouched"
         );
     }
+}
+
+/// S4.4 slice 1 (SEAM-24 INV-BAK-05, SEAM-05 INV-IO-41): while a reclaim floor exists (a backup's unfinished checkpoint
+/// may still read an old locator), nothing is compacted and no moved copy is taken. A moved copy carries no retirement
+/// time to compare with the floor, so the floor's mere presence keeps it.
+/// - DENY (compaction): segment [`ROW_SEGMENT`] holds two dead records (0x41, 0x42, retiring past the delay and at or
+///   below the floor) and one live relocatable record (0x43): with a floor, no compaction is proposed.
+/// - DENY (moved): segment 9 holds a stale copy of 0x43 (its row names [`ROW_SEGMENT`]): with a floor it is never
+///   proposed, however long past the grace; and a proposal made with no floor, its sighting due, is refused under the
+///   lock once a floor exists (nothing unlinked).
+/// - ALLOW: with no floor, the same segment is proposed for compaction with its live record and bytes, and the stale
+///   copy is proposed one grace after its first sighting and unlinked.
+///
+/// Falsifier: without the plan's floor guard the DENY plans equal the ALLOW plans; without the lock's, the due proposal
+/// is unlinked under the floor.
+#[test]
+fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let (r41, r42, r43) = (record_of(0x41), record_of(0x42), record_of(0x43));
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let now = RETIRED_AT + DELAY;
+    let floor = Some(u64::MAX);
+    // compaction
+    let mostly_dead = FakeStore {
+        segments: vec![segment(ROW_SEGMENT, &[r41, r42, r43], true)],
+        ..FakeStore::default()
+    };
+    let plan = |floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &mostly_dead,
+            &scope,
+            &read,
+            now,
+            DELAY,
+            None,
+            true,
+            floor,
+        ))
+        .unwrap()
+    };
+    let denied = plan(floor);
+    assert!(denied.compact.is_empty(), "DENY: a floor, no compaction");
+    assert!(denied.dead.is_empty(), "a live record keeps the segment");
+    let allowed = plan(None);
+    assert_eq!(allowed.compact.len(), 1, "ALLOW: no floor, compacted");
+    let c = &allowed.compact[0];
+    assert_eq!(c.segment.segment_id, [ROW_SEGMENT; 16]);
+    assert_eq!(
+        c.live.iter().map(|l| l.record_id).collect::<Vec<_>>(),
+        vec![r43]
+    );
+    assert_eq!((c.dead, c.live_bytes), (2, 8192));
+    // moved copies
+    let stale = FakeStore {
+        segments: vec![segment(9, &[r43], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let sweep = |t, floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &stale,
+            &scope,
+            &read,
+            t,
+            DELAY,
+            Some(o),
+            true,
+            floor,
+        ))
+        .unwrap()
+        .dead
+    };
+    for t in [now, now + GRACE, now + 100 * GRACE] {
+        assert!(
+            sweep(t, floor).is_empty(),
+            "DENY: a floor keeps the copy at {t}"
+        );
+    }
+    let t = now + 200 * GRACE;
+    assert!(
+        sweep(t, None).is_empty(),
+        "ALLOW: first sighting with no floor"
+    );
+    let due = sweep(t + GRACE, None);
+    assert_eq!(due.len(), 1, "ALLOW: one grace later, proposed");
+    assert!(
+        !block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            floor
+        ))
+        .unwrap(),
+        "DENY: a floor that appeared after the plan refuses the due proposal under the lock"
+    );
+    assert!(
+        stale.reclaimed.lock().unwrap().is_empty(),
+        "nothing unlinked"
+    );
+    assert!(
+        block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            None
+        ))
+        .unwrap(),
+        "ALLOW: the stale copy's segment is unlinked"
+    );
+    assert_eq!(state(&md, &ctx, r43), ProtectionState::Protected);
 }
 
 /// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding

@@ -1,4 +1,4 @@
-//! `nv-stxctl development enable|disable|status` (S1.8 task 2; SEAM-17 §3.18.2, §3.24.2; SEAM-19 §3.21, OD-DEP-13).
+//! `nv-stxctl development enable|disable|rotate-mk|requalify|status` (S1.8 task 2; rotate-mk and requalify S5.5; SEAM-17 §3.18.2, §3.24.2; SEAM-19 §3.21, OD-DEP-13).
 //!
 //! ```text
 //! sudo nv-stxctl development enable --data-area <ref> --reason <text> [--socket <path>]
@@ -24,6 +24,8 @@ use crate::remote::{EXIT_USAGE, problem_exit};
 pub(crate) const USAGE: &str =
     "usage: nv-stxctl development enable --data-area <ref> --reason <text> [--socket <path>]
        nv-stxctl development disable --reason <text> [--socket <path>]
+       nv-stxctl development rotate-mk --reason <text> [--socket <path>]
+       nv-stxctl development requalify --reason <text> [--socket <path>]
        nv-stxctl development status [--socket <path>]";
 /// `agent.admin.local` (SEAM-12 0x0006, SEAM-19 §3.9).
 pub(crate) const ADMIN_SOCKET: &str = "/run/nv-stx/agent/admin.sock";
@@ -31,6 +33,8 @@ pub(crate) const ADMIN_SOCKET: &str = "/run/nv-stx/agent/admin.sock";
 pub(crate) const MGMT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 const ENABLE_PATH: &str = "/local/v1/development/enable";
 const DISABLE_PATH: &str = "/local/v1/development/disable";
+const REQUALIFY_PATH: &str = "/local/v1/development/requalify";
+const ROTATE_MK_PATH: &str = "/local/v1/identity/rotate-mk";
 const STATUS_PATH: &str = "/local/v1/development";
 
 /// A `development` command.
@@ -44,6 +48,11 @@ pub(crate) enum Development {
     },
     /// `disable`.
     Disable { reason: String, socket: PathBuf },
+    /// `requalify` (S5.5): return to production once the agent reads every requirement met; nothing else is sent.
+    Requalify { reason: String, socket: PathBuf },
+    /// `rotate-mk` (S5.5 slice 2): the SEAM-13 §3.5 `MK` recovery rotation of a production-ineligible node; prints the
+    /// new key epoch and `nvfp1:` fingerprint to approve at the verifier, then the agent must restart.
+    RotateMk { reason: String, socket: PathBuf },
     /// `status`.
     Status { socket: PathBuf },
 }
@@ -103,13 +112,29 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Development, String> {
                 socket: PathBuf::from(take(&f, "--socket").unwrap_or_else(|| ADMIN_SOCKET.into())),
             })
         }
+        ["development", "requalify", rest @ ..] => {
+            let f = flags(rest, &["--reason", "--socket"])?;
+            Ok(Development::Requalify {
+                reason: take(&f, "--reason")
+                    .ok_or_else(|| "--reason <text> is required".to_owned())?,
+                socket: PathBuf::from(take(&f, "--socket").unwrap_or_else(|| ADMIN_SOCKET.into())),
+            })
+        }
+        ["development", "rotate-mk", rest @ ..] => {
+            let f = flags(rest, &["--reason", "--socket"])?;
+            Ok(Development::RotateMk {
+                reason: take(&f, "--reason")
+                    .ok_or_else(|| "--reason <text> is required".to_owned())?,
+                socket: PathBuf::from(take(&f, "--socket").unwrap_or_else(|| ADMIN_SOCKET.into())),
+            })
+        }
         ["development", "status", rest @ ..] => {
             let f = flags(rest, &["--socket"])?;
             Ok(Development::Status {
                 socket: PathBuf::from(take(&f, "--socket").unwrap_or_else(|| MGMT_SOCKET.into())),
             })
         }
-        _ => Err("expected `development enable|disable|status`".to_owned()),
+        _ => Err("expected `development enable|disable|rotate-mk|requalify|status`".to_owned()),
     }
 }
 
@@ -124,6 +149,12 @@ pub(crate) fn request(d: &Development, key: &str) -> Result<Vec<u8>, String> {
         ),
         Development::Disable { reason, .. } => {
             (DISABLE_PATH, serde_json::json!({ "reason": reason }))
+        }
+        Development::Requalify { reason, .. } => {
+            (REQUALIFY_PATH, serde_json::json!({ "reason": reason }))
+        }
+        Development::RotateMk { reason, .. } => {
+            (ROTATE_MK_PATH, serde_json::json!({ "reason": reason }))
         }
         Development::Status { .. } => {
             return Ok(format!(
@@ -156,7 +187,10 @@ pub(crate) fn run(d: &Development, out: &mut impl Write, err: &mut impl Write) -
         return EXIT_INTERNAL;
     };
     let (socket, ok) = match d {
-        Development::Enable { socket, .. } | Development::Disable { socket, .. } => (socket, 202),
+        Development::Enable { socket, .. }
+        | Development::Disable { socket, .. }
+        | Development::Requalify { socket, .. }
+        | Development::RotateMk { socket, .. } => (socket, 202),
         Development::Status { socket } => (socket, 200),
     };
     match exchange(socket, &req) {
@@ -288,5 +322,78 @@ mod tests {
         .unwrap();
         assert!(s.starts_with("GET /local/v1/development HTTP/1.1\r\n"));
         assert!(!s.contains("content-length") && !s.contains("idempotency-key"));
+    }
+
+    // S5.5 slice 2: `rotate-mk` sends a reason only, to the admin socket's identity route; no key material is sent
+    #[test]
+    fn rotate_mk_parses_and_sends_a_reason_only() {
+        let d = parse_argv(&["development", "rotate-mk", "--reason", "dev exit"]).unwrap();
+        assert_eq!(
+            d,
+            Development::RotateMk {
+                reason: "dev exit".into(),
+                socket: PathBuf::from(ADMIN_SOCKET),
+            }
+        );
+        let r = String::from_utf8(request(&d, "ik_Z").unwrap()).unwrap();
+        assert!(
+            r.starts_with("POST /local/v1/identity/rotate-mk HTTP/1.1\r\n"),
+            "{r}"
+        );
+        let (_, body) = r.split_once("\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v, serde_json::json!({"reason": "dev exit"}));
+        // DENY: no reason, an empty one, or a flag that would carry a key or fingerprint
+        for bad in [
+            &["development", "rotate-mk"][..],
+            &["development", "rotate-mk", "--reason", ""],
+            &[
+                "development",
+                "rotate-mk",
+                "--reason",
+                "r",
+                "--fingerprint",
+                "nvfp1:x",
+            ],
+        ] {
+            assert!(parse_argv(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    // S5.5: `requalify` sends a reason only, to the admin socket; every requirement is the agent's live reading
+    #[test]
+    fn requalify_parses_and_sends_a_reason_only() {
+        let d = parse_argv(&["development", "requalify", "--reason", "signed core back"]).unwrap();
+        assert_eq!(
+            d,
+            Development::Requalify {
+                reason: "signed core back".into(),
+                socket: PathBuf::from(ADMIN_SOCKET),
+            }
+        );
+        let r = String::from_utf8(request(&d, "ik_Y").unwrap()).unwrap();
+        assert!(
+            r.starts_with("POST /local/v1/development/requalify HTTP/1.1\r\n"),
+            "{r}"
+        );
+        assert!(r.contains("idempotency-key: ik_Y\r\n"));
+        let (_, body) = r.split_once("\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v, serde_json::json!({"reason": "signed core back"}));
+        // DENY: no reason, an empty one, or a flag that would carry a requirement
+        for bad in [
+            &["development", "requalify"][..],
+            &["development", "requalify", "--reason", ""],
+            &[
+                "development",
+                "requalify",
+                "--reason",
+                "r",
+                "--credentials-rotated",
+                "true",
+            ],
+        ] {
+            assert!(parse_argv(bad).is_err(), "{bad:?}");
+        }
     }
 }

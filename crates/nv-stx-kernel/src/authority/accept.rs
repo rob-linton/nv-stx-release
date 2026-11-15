@@ -70,10 +70,14 @@ use nv_stx_auth::capability::guard_digest;
 use nv_stx_auth::decision::{AuthzDecision, AuthzTarget, DecisionEffect, target_digest};
 use nv_stx_types::ActionId;
 use nv_stx_types::canon::Cbe as _;
+use nv_stx_types::generation::PolicyGeneration;
 use nv_stx_types::guard::{PolicyGuardKey, PolicyGuardSet};
 use nv_stx_types::id::PrincipalId;
+#[cfg(feature = "backup-read-mint")]
+use nv_stx_types::principal::PrincipalContext;
 use nv_stx_types::scope::NamespaceScope;
 
+#[cfg(feature = "capabilities")]
 use super::S3AuthorityInput;
 
 /// Why a decision is not accepted. One variant per check, in the order [`accept_decision`] runs them. Nothing is
@@ -114,9 +118,28 @@ pub struct AcceptedDecision {
     scope: NamespaceScope,
     target_digest: [u8; 32],
     action: ActionId,
+    /// (S4.18 B3a) The namespace policy generation the decision was read and accepted at; `None` only for a
+    /// [`Self::for_test`] decision that names none. A consumer that re-reads the live view (the backup read mint)
+    /// refuses a decision accepted at another generation.
+    policy_generation: Option<PolicyGeneration>,
 }
 
 impl AcceptedDecision {
+    /// (S4.18 B3a) The namespace policy generation the decision was accepted at ([`Self::for_test`]: `None` unless
+    /// [`Self::with_policy_generation`] names one).
+    pub fn policy_generation(&self) -> Option<PolicyGeneration> {
+        self.policy_generation
+    }
+
+    /// A test decision accepted at `generation` (tests only, as [`Self::for_test`]).
+    // SEAM-01 INV-WS-40: sealed to listed dev edges; INV-WS-15: never in an artifact
+    #[cfg(any(test, feature = "test-doubles"))]
+    #[must_use]
+    pub fn with_policy_generation(mut self, generation: PolicyGeneration) -> Self {
+        self.policy_generation = Some(generation);
+        self
+    }
+
     /// The bound guard set: the decision's consumed pairs and `Credential(c)` at the verified generation, sorted.
     pub fn guards(&self) -> &PolicyGuardSet {
         &self.guards
@@ -177,6 +200,7 @@ impl AcceptedDecision {
             scope,
             target_digest,
             action,
+            policy_generation: None,
         }
     }
 }
@@ -203,6 +227,7 @@ fn encoded(guards: &PolicyGuardSet) -> (Vec<u8>, [u8; 16]) {
 ///
 /// # Errors
 /// The [`AcceptRefusal`] of the first failing check, or [`AcceptRefusal::Malformed`].
+#[cfg(feature = "capabilities")]
 pub fn accept_decision(
     input: &S3AuthorityInput,
     snapshot_guards: &PolicyGuardSet,
@@ -269,6 +294,112 @@ pub fn accept_decision(
         // SEAM-14 INV-AUZ-21: the action checked equal to the binding's above, kept so an issuer can match it with
         // the context's operation
         action: action.clone(),
+        policy_generation: Some(binding.policy_generation),
+    })
+}
+
+/// (S4.18 B3a; nv-stx7's SEAM-14 rulings R1-R4 of 15 November 2026) Accepts `decision` for a provider-relayed backup
+/// read by `owner`, the verified dispatch owner (never a node or a provider identity; R1), in `scope` at the live
+/// `policy_generation`, acting on `target` with `action`, over the guard pairs `snapshot_guards` the read's policy
+/// snapshot holds. There is no SigV4 credential: the owner's credential is its cluster session, which no consumer may
+/// bind as `Credential(c)` (nv-stx7's ruling of 14 November 2026), so a decision binding any `Credential` pair is
+/// refused, and the kernel binds the R4 set instead.
+///
+/// The checks run in this order, and the first failure is returned:
+/// 1. The effect is `Allow` (a bucket-policy deny stays a deny; R2).
+/// 2. The principal is `owner`'s.
+/// 3. The policy generation is `policy_generation`.
+/// 4. The target digest, recomputed here from `scope` and `target`, and the action are the read's.
+/// 5. Every pair the decision binds is in `snapshot_guards` with the same generation, and none is a `Credential`.
+/// 6. (R4) `snapshot_guards` holds exactly one `NsPolicy` pair, `PrincipalMirror(owner)`, `TenantMirror` and, for a
+///    bucket or object target, `BucketPolicy(bucket)`; each is bound at the generation read.
+///
+/// # Errors
+/// The [`AcceptRefusal`] of the first failing check (`GuardNotRead` for a missing R4 pair or a bound credential), or
+/// [`AcceptRefusal::Malformed`].
+// SEAM-14 INV-AUZ-21: the kernel accepts the owner's decision before any backup-read context exists
+#[cfg(feature = "backup-read-mint")]
+pub fn accept_owner_read_decision(
+    owner: &PrincipalContext,
+    scope: &NamespaceScope,
+    policy_generation: PolicyGeneration,
+    snapshot_guards: &PolicyGuardSet,
+    target: &AuthzTarget,
+    action: &ActionId,
+    decision: &AuthzDecision,
+) -> Result<AcceptedDecision, AcceptRefusal> {
+    let binding = &decision.binding;
+    // SEAM-14 INV-AUZ-21: only an allow is accepted
+    if decision.effect != DecisionEffect::Allow {
+        return Err(AcceptRefusal::NotAllowed(decision.effect));
+    }
+    if binding.principal != owner.principal {
+        return Err(AcceptRefusal::PrincipalMismatch);
+    }
+    // SEAM-14 INV-AUZ-63: read at the live policy generation
+    if binding.policy_generation != policy_generation {
+        return Err(AcceptRefusal::PolicyGenerationMismatch);
+    }
+    let target_digest = target_digest(scope, target);
+    if binding.target_digest != target_digest || binding.action != *action {
+        return Err(AcceptRefusal::TargetMismatch);
+    }
+    let read_at = |k: &PolicyGuardKey| {
+        snapshot_guards
+            .pairs()
+            .find(|(sk, _)| *sk == k)
+            .map(|(_, g)| g)
+    };
+    // SEAM-14 INV-AUZ-21: every bound pair was read, at the generation read; a session is never bound as a credential
+    if !binding
+        .guards
+        .pairs()
+        .all(|(k, g)| read_at(k) == Some(g) && !matches!(k, PolicyGuardKey::Credential { .. }))
+    {
+        return Err(AcceptRefusal::GuardNotRead);
+    }
+    // nv-stx7's R4 (SEAM-14): NsPolicy{stripe} (exactly one read), PrincipalMirror(p), TenantMirror, BucketPolicy(b)
+    let mut ns: Vec<(PolicyGuardKey, NonZeroU64)> = snapshot_guards
+        .pairs()
+        .filter(|(k, _)| matches!(k, PolicyGuardKey::NsPolicy { .. }))
+        .map(|(k, g)| (k.clone(), g))
+        .collect();
+    if ns.len() != 1 {
+        return Err(AcceptRefusal::GuardNotRead);
+    }
+    let mut required = vec![
+        PolicyGuardKey::PrincipalMirror {
+            principal: owner.principal,
+        },
+        PolicyGuardKey::TenantMirror,
+    ];
+    if let Some(bucket) = target.bucket() {
+        required.push(PolicyGuardKey::BucketPolicy { bucket: *bucket });
+    }
+    let mut pairs: Vec<(PolicyGuardKey, NonZeroU64)> = binding
+        .guards
+        .pairs()
+        .map(|(k, g)| (k.clone(), g))
+        .collect();
+    pairs.append(&mut ns);
+    for k in required {
+        let g = read_at(&k).ok_or(AcceptRefusal::GuardNotRead)?;
+        pairs.push((k, g));
+    }
+    // a pair the decision bound and the R4 set both name is one pair (its generation is the snapshot's in both)
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs.dedup_by(|a, b| a.0 == b.0);
+    let guards = PolicyGuardSet::new(pairs).map_err(|_| AcceptRefusal::Malformed)?;
+    let (guard_bytes, guard_digest) = encoded(&guards);
+    Ok(AcceptedDecision {
+        guards,
+        guard_bytes,
+        guard_digest,
+        principal: binding.principal,
+        scope: *scope,
+        target_digest,
+        action: action.clone(),
+        policy_generation: Some(binding.policy_generation),
     })
 }
 

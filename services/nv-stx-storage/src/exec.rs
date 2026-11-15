@@ -198,6 +198,9 @@ pub(crate) mod receipts;
 // measurement-only: the T1 audit reserve's drain profile behind `NV_STX_PROF_RESERVE=1` (off: one relaxed load a site)
 #[cfg(feature = "data-path")]
 pub(crate) mod reserve_prof;
+// measurement-only (S6.28 q126, lab): the metadata client's PD timestamp calls behind `NV_STX_PROF_TSO=1`
+#[cfg(feature = "data-path")]
+pub(crate) mod tso_prof;
 // WP-D2-03 task 3: multipart.part-ready before a part's commit (gate set on a `dev-gate` bed only)
 #[cfg(feature = "data-path")]
 pub(crate) mod part_ready;
