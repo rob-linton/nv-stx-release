@@ -34,6 +34,9 @@ pub enum NativeError {
     Busy,
     /// An operation's shape is wrong before it reaches the shim (counts, sizes, codec), refused in Rust.
     InvalidOp(&'static str),
+    /// S0.9 task 3. An operation above an engine's per-call limit (the cuObject server's 1 GiB and 10 ranges),
+    /// refused in Rust before any native call; never split, never an object-size limit (SEAM-10 INV-FFI-20).
+    LimitExceeded(&'static str),
     /// The shim broke the completion contract (unknown or repeated completion, pin underflow): INV-FFI-10. S16.
     ProtocolViolation(LifecycleError),
 }

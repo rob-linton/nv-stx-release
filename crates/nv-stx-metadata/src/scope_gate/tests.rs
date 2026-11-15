@@ -132,6 +132,15 @@ fn deadline() -> Deadline {
     Deadline::after(Instant::now(), Duration::from_secs(30))
 }
 fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
+    // (S4.21) the namespace authorization read always names its one subject, as its product constructor does
+    if purpose == ScopePurpose::NamespaceAuthzRead {
+        return MetadataScope::for_test_namespace_authz_read(
+            tenant(),
+            ns(n),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -604,7 +613,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04)
+                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x25)
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -615,7 +624,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 10);
+    assert_eq!(admitted, 14);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -680,17 +689,21 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
 /// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
 /// key encoders take the tenant from the scope, and the gate pins each family to its one header and to
 /// insert-if-absent. ALLOW: get and insert of `t`'s 0x01 and of a 0x04 homed `Tenant(t)` under `01 20 01 ‖ t`, of a
-/// 0x02 and (9b-3b) a 0x03 under `01 20 00`, and the latch re-read. DENY, per family: a forged header (another tenant,
-/// or the other scope), an overwrite or a compare-and-set put, a delete; and the encoders refuse another tenant's key.
+/// 0x02, (9b-3b) a 0x03 and (root login) a 0x05 under `01 20 00`, of a 0x25 under `01 20 01 ‖ t`, and the latch
+/// re-read. DENY, per family: a forged header (another tenant, or the other scope), an overwrite or a compare-and-set
+/// put, a delete; and the encoders refuse another tenant's key.
 #[test]
 fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
     use crate::authority::{
-        ClusterBootstrapKey, PrincipalKey, ProductRealmKey, TenantNameIndexKey, TenantRecordKey,
+        ClusterBootstrapKey, LocalCredentialKey, LoginNameKey, PrincipalKey, ProductRealmKey,
+        TenantNameIndexKey, TenantRecordKey,
     };
     use crate::key::{AdminScope, KeyBuf};
     use crate::records::cluster_bootstrap::ClusterBootstrap;
     use crate::records::cluster_session::PrincipalRecord;
-    use crate::records::local_account::{ProductRealmBody, REALM_ACTIVE};
+    use crate::records::local_account::{
+        CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry, ProductRealmBody, REALM_ACTIVE,
+    };
     use crate::records::tenant_name_index::TenantNameIndex;
     use crate::records::tenant_record::TenantRecord;
     use nv_stx_types::generation::CredentialGeneration;
@@ -837,6 +850,82 @@ fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
         g.put(&k03t, &realm, Some(None)),
         "0x03 put under a tenant header",
     );
+    // (root login) PrincipalByLoginName 0x05 at System and LocalCredential 0x25 at the latched tenant: ALLOW get and
+    // insert; DENY overwrite, compare-and-set, delete, and each under the other's header or another tenant's
+    let k05 = LoginNameKey {
+        realm_id: [0xB4; 16],
+        login: b"acme-admin".to_vec(),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(k05.starts_with(&[0x01, 0x20, 0x00, 0x05]));
+    let cred = CredentialId::from_bytes([0x77; 16]).unwrap();
+    let k25 = LocalCredentialKey {
+        home: Some(t),
+        principal: root,
+        credential: cred,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want25 = vec![0x01, 0x20, 0x01];
+    want25.extend([0x0A; 16]);
+    want25.push(0x25);
+    assert!(k25.starts_with(&want25), "{k25:02x?}");
+    let entry = LoginNameEntry {
+        principal_id: vec![0x61; 16],
+        credential_id: vec![0x77; 16],
+        home_tenant_id: vec![0x0A; 16],
+    };
+    let lc = LocalCredentialBody {
+        credential_id: vec![0x77; 16],
+        principal_id: vec![0x61; 16],
+        realm_id: vec![0xB4; 16],
+        verifier: "$argon2id$v=19$m=65536,t=3,p=1$c2FsdA$aGFzaA".into(),
+        generation: 1,
+        must_change: false,
+        state: CREDENTIAL_ACTIVE,
+    };
+    g.get::<LoginNameEntry>(&k05).unwrap();
+    g.get::<LocalCredentialBody>(&k25).unwrap();
+    g.put(&k05, &entry, Some(None)).unwrap();
+    g.put(&k25, &lc, Some(None)).unwrap();
+    for exp in [None, Some(Some(3))] {
+        scope_violation(g.put(&k05, &entry, exp), "a 0x05 overwrite");
+        scope_violation(g.put(&k25, &lc, exp), "a 0x25 overwrite");
+    }
+    scope_violation(g.delete::<LoginNameEntry>(&k05), "a 0x05 delete");
+    scope_violation(g.delete::<LocalCredentialBody>(&k25), "a 0x25 delete");
+    let tail05 = &k05[4..];
+    let tail25 = &k25[want25.len()..];
+    let k05t = forged(AdminScope::Tenant(*t.as_bytes()), 0x05, tail05);
+    let k25s = forged(AdminScope::System, 0x25, tail25);
+    let k25u = forged(AdminScope::Tenant(*u.as_bytes()), 0x25, tail25);
+    scope_violation(
+        g.put(&k05t, &entry, Some(None)),
+        "0x05 under a tenant header",
+    );
+    scope_violation(
+        g.get::<LoginNameEntry>(&k05t),
+        "0x05 read under a tenant header",
+    );
+    scope_violation(
+        g.put(&k25s, &lc, Some(None)),
+        "0x25 under the system header",
+    );
+    scope_violation(
+        g.get::<LocalCredentialBody>(&k25u),
+        "0x25 under another tenant",
+    );
+    scope_violation(
+        LocalCredentialKey {
+            home: Some(u),
+            principal: root,
+            credential: cred,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "another tenant's 0x25 key",
+    );
     // DENY: the encoders take the tenant from the scope, never from the key
     scope_violation(
         TenantRecordKey { tenant: u }.encode(&s).map(|_| ()),
@@ -859,6 +948,191 @@ fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
         .encode(&s)
         .map(|_| ()),
         "a System-homed 0x04",
+    );
+}
+
+/// (WP-D3-19 task 2) The LimitsAdmin gate, against a hand-written oracle: get and put of the administrative
+/// LimitsConfig `0x09` family, and (XO ruling R(1)) get and put of Idempotency `0x0B`, put of OutboxEvent `0x70` and
+/// get and put of OutboxPartitionHead `0x71` in the namespace domain. ALLOW: a namespace target's scope reads its own
+/// document and its tenant's, and compare-and-sets its own; its actor's `0x0B` record is read and inserted; a tenant
+/// target's reads and compare-and-sets the tenant's. DENY: a plain put, a put of the parent (tenant) document under a
+/// namespace target, another namespace's or tenant's document (the key codec refuses to build it, and a forged key
+/// under another tenant's header is refused), another actor's `0x0B` record, an overwrite of the own one, a delete,
+/// scan, marker or unchecked op; a tenant target reaches no `0x0B` row. (S4.19 slice (c)) ALLOW: BucketRecord `0x03`
+/// by get and range read and UsageCounterShard `0x61` by get, for `/usage`; DENY: a put or delete of either, a range
+/// read of `0x61`.
+#[test]
+fn s419b_limits_admin_gate_admits_only_its_targets_documents() {
+    use crate::authority::{IdempotencyRecordKey, LimitsConfigKey};
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::limits_config::LimitsConfigDocument;
+    use nv_stx_types::id::{CommitId, PrincipalId};
+
+    let mut admitted = 0usize;
+    for domain in DOMAINS {
+        for family in 0..=u8::MAX {
+            for op in OPS {
+                let want = match domain {
+                    // the owner check's TenantRecord 0x01 and Principal 0x04 by point get only
+                    DomainClass::Administrative => {
+                        matches!((family, op), (0x09, Get | Put) | (0x01 | 0x04, Get))
+                    }
+                    // (S4.19 slice (c)) the usage read: BucketRecord 0x03 by get and range read, UsageCounterShard
+                    // 0x61 by get; DENY: any put or delete of either, a range read of 0x61
+                    DomainClass::Namespace => matches!(
+                        (family, op),
+                        (0x0B, Get | Put)
+                            | (0x70, Put)
+                            | (0x71, Get | Put)
+                            | (0x03, Get | Scan)
+                            | (0x61, Get)
+                    ),
+                    _ => false,
+                };
+                assert_eq!(
+                    family_admitted(ScopePurpose::LimitsAdmin, domain, family, op),
+                    want,
+                    "{domain:?} family {family:#04x} {op:?}"
+                );
+                admitted += usize::from(want);
+            }
+        }
+    }
+    assert_eq!(admitted, 12);
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+
+    let commit = CommitId::from_bytes([0xC2; 16]).unwrap();
+    let doc = |kind: u8, id: [u8; 16]| LimitsConfigDocument {
+        scope_kind: u32::from(kind),
+        scope_id: id.to_vec(),
+        configured_generation: 1,
+        entries: vec![],
+        commit_id: vec![0xC2; 16],
+    };
+    // a namespace target
+    let s = MetadataScope::for_test_limits_admin(
+        tenant(),
+        Some(ns(2)),
+        commit,
+        deadline(),
+        Some(actor),
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    let idem = |a: u8, sc: &MetadataScope| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(sc)
+    };
+    let rec = IdempotencyRecord::default();
+    g.get::<IdempotencyRecord>(&idem(0x5A, &s).unwrap())
+        .unwrap();
+    g.put::<IdempotencyRecord>(&idem(0x5A, &s).unwrap(), &rec, Some(None))
+        .unwrap();
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B, &s).unwrap()),
+        "another actor's 0x0B get",
+    );
+    scope_violation(
+        g.put::<IdempotencyRecord>(&idem(0x5A, &s).unwrap(), &rec, Some(Some(3))),
+        "0x0B overwrite",
+    );
+    let own = LimitsConfigKey::namespace(ns(2)).encode(&s).unwrap();
+    let parent = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
+    let mut want = vec![0x01, 0x20, 0x01];
+    want.extend_from_slice(tenant().as_bytes());
+    want.extend_from_slice(&[0x09, 0x03]);
+    want.extend_from_slice(ns(2).as_bytes());
+    assert_eq!(own, want);
+    g.get::<LimitsConfigDocument>(&own).unwrap();
+    g.get::<LimitsConfigDocument>(&parent).unwrap();
+    let nd = doc(0x03, *ns(2).as_bytes());
+    g.put(&own, &nd, Some(None)).unwrap();
+    g.put(&own, &nd, Some(Some(4))).unwrap();
+    scope_violation(g.put(&own, &nd, None), "a plain put");
+    let td = doc(0x02, *tenant().as_bytes());
+    scope_violation(g.put(&parent, &td, Some(Some(1))), "the parent's document");
+    scope_violation(
+        LimitsConfigKey::namespace(ns(3)).encode(&s).map(drop),
+        "another namespace's document",
+    );
+    scope_violation(
+        LimitsConfigKey::tenant(TenantId::from_bytes([0x77; 16]).unwrap())
+            .encode(&s)
+            .map(drop),
+        "another tenant's document",
+    );
+    let mut forged = KeyBuf::administrative(AdminScope::Tenant([0x77; 16]), 0x09).unwrap();
+    forged.u8(0x03).id(ns(2).as_bytes()).unwrap();
+    let forged = forged.finish().unwrap();
+    scope_violation(
+        g.get::<LimitsConfigDocument>(&forged),
+        "a key under another tenant's header",
+    );
+    scope_violation(g.delete::<LimitsConfigDocument>(&own), "a delete");
+    scope_violation(g.scan(0x09), "a scan");
+    // (S4.19 slice (c)) the usage read through the per-key checks a real transaction runs: ALLOW the own namespace's
+    // bucket record and counter by get, and its bucket records by range read; DENY another namespace's counter, a
+    // counter put and a counter range read
+    {
+        use crate::authority::{BucketRecordKey, UsageCounterShardKey};
+        use crate::records::policy_state::BucketRecord;
+        use crate::records::quota::UsageCounterShard;
+        use nv_stx_types::id::BucketId;
+        let bucket = BucketId::from_bytes([0x30; 16]).unwrap();
+        let counter = UsageCounterShardKey {
+            bucket,
+            dimension: 0x0004,
+            shard: 0,
+        };
+        g.get::<UsageCounterShard>(&counter.encode(&s).unwrap())
+            .unwrap();
+        g.get::<BucketRecord>(&BucketRecordKey { bucket }.encode(&s).unwrap())
+            .unwrap();
+        g.scan(0x03).unwrap();
+        let foreign = counter.encode(&scope(ScopePurpose::ObjectIo, 3)).unwrap();
+        scope_violation(
+            g.get::<UsageCounterShard>(&foreign),
+            "another namespace's counter",
+        );
+        scope_violation(
+            g.put(
+                &counter.encode(&s).unwrap(),
+                &UsageCounterShard::default(),
+                Some(None),
+            ),
+            "a counter put",
+        );
+        scope_violation(g.scan(0x61), "a counter range read");
+    }
+    scope_violation(g.marker(&standalone()), "a marker row");
+    scope_violation(g.unchecked(), "an unchecked op");
+    scope_violation(refuse_grant_scope(&s), "a restricted purpose");
+
+    // a tenant target: its own document only, and no 0x0B row (it has no namespace header to build one under)
+    let s = MetadataScope::for_test_limits_admin(tenant(), None, commit, deadline(), Some(actor));
+    let mut g = ScopeGate::new(&s).unwrap();
+    let own = LimitsConfigKey::tenant(tenant()).encode(&s).unwrap();
+    g.get::<LimitsConfigDocument>(&own).unwrap();
+    g.put(&own, &td, Some(Some(1))).unwrap();
+    scope_violation(idem(0x5A, &s).map(drop), "a 0x0B key under a tenant target");
+    let ns_form = idem(0x5A, &scope(ScopePurpose::ObjectIo, 2)).unwrap();
+    scope_violation(
+        g.get::<IdempotencyRecord>(&ns_form),
+        "a namespace 0x0B key under a tenant target",
+    );
+    scope_violation(
+        LimitsConfigKey::namespace(ns(2)).encode(&s).map(drop),
+        "a namespace document under a tenant target",
+    );
+    // another purpose never builds the key
+    scope_violation(
+        LimitsConfigKey::tenant(tenant())
+            .encode(&scope(ScopePurpose::ObjectIo, 2))
+            .map(drop),
+        "an ObjectIo scope",
     );
 }
 
@@ -950,7 +1224,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 19] = [
+const EVERY_PURPOSE: [ScopePurpose; 26] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -969,7 +1243,14 @@ const EVERY_PURPOSE: [ScopePurpose; 19] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::ClusterAccountLookup,
+    ScopePurpose::ClusterSessionIssue,
+    ScopePurpose::AdminAudit,
+    ScopePurpose::AdminAuditSeal,
     ScopePurpose::RoleBindingAdmin,
+    ScopePurpose::BackupPolicyAdmin,
+    ScopePurpose::LimitsAdmin,
+    ScopePurpose::NamespaceAuthzRead,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -991,7 +1272,14 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::ClusterSessionRead
-        | ScopePurpose::RoleBindingAdmin => true,
+        | ScopePurpose::ClusterAccountLookup
+        | ScopePurpose::ClusterSessionIssue
+        | ScopePurpose::AdminAudit
+        | ScopePurpose::AdminAuditSeal
+        | ScopePurpose::RoleBindingAdmin
+        | ScopePurpose::BackupPolicyAdmin
+        | ScopePurpose::LimitsAdmin
+        | ScopePurpose::NamespaceAuthzRead => true,
     }
 }
 
@@ -1018,8 +1306,12 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     }
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well
-    assert_eq!(same, 18);
+    // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well; 19 with
+    // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
+    // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
+    // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 25 since S4.18 B4: BackupPolicyAdmin refuses both as
+    // well
+    assert_eq!(same, 25);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1236,6 +1528,106 @@ fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_parti
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
 }
 
+/// S4.18 B4 (SEAM-03 owner nv-stx5): a BackupPolicyAdmin scope inserts its own namespace's BackupPolicy 0xB0 kind 0x01
+/// and Destination 0x0E rows and reads them by key; its actor's 0x0B rows like NamespaceProfileAdmin. DENY: an
+/// overwrite or delete of either, a range read of either, another 0xB0 kind (coverage 0x0C), the profile family 0xC0,
+/// another namespace's rows, another actor's 0x0B, any marker and the unchecked operations.
+#[test]
+fn s418_backup_policy_admin_inserts_only_its_own_policy_and_destination() {
+    use crate::authority::{
+        BackupCoverageKey, BackupPolicyKey, DestinationKey, IdempotencyRecordKey,
+        NamespaceSecurityProfileKey,
+    };
+    use crate::records::backup::BackupCoverage;
+    use crate::records::backup_policy::BackupPolicy;
+    use crate::records::destination::Destination;
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::namespace_security_profile::NamespaceSecurityProfile;
+    use nv_stx_types::id::{BackupPolicyId, CommitId, PrincipalId};
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+    let mk = |n: u8| {
+        MetadataScope::for_test_backup_policy_as(tenant(), ns(n), commit, deadline(), actor)
+    };
+    let s = mk(2);
+    assert_eq!(s.purpose(), ScopePurpose::BackupPolicyAdmin);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let pol = |sc: &MetadataScope| {
+        BackupPolicyKey {
+            policy: BackupPolicyId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let dst = |sc: &MetadataScope| {
+        DestinationKey {
+            dest_id: [0xD5; 16],
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let (p, d) = (BackupPolicy::default(), Destination::default());
+    // ALLOW: point reads and inserts expecting absent
+    g.get::<BackupPolicy>(&pol(&s)).unwrap();
+    g.get::<Destination>(&dst(&s)).unwrap();
+    g.put::<BackupPolicy>(&pol(&s), &p, Some(None)).unwrap();
+    g.put::<Destination>(&dst(&s), &d, Some(None)).unwrap();
+    let idem = |a: u8| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    g.get::<IdempotencyRecord>(&idem(0x5A)).unwrap();
+    // DENY: overwrites (plain or compare-and-set), deletes, range reads
+    scope_violation(
+        g.put::<BackupPolicy>(&pol(&s), &p, None),
+        "policy overwrite",
+    );
+    scope_violation(
+        g.put::<Destination>(&dst(&s), &d, Some(Some(3))),
+        "destination compare-and-set",
+    );
+    scope_violation(g.delete::<BackupPolicy>(&pol(&s)), "policy delete");
+    scope_violation(g.delete::<Destination>(&dst(&s)), "destination delete");
+    scope_violation(g.scan_of::<BackupPolicy>(), "0xB0 range read");
+    scope_violation(g.scan(0x0E), "0x0E range read");
+    // DENY: another 0xB0 kind (the kernel's coverage row) and the profile family
+    let cov = BackupCoverageKey { namespace: ns(2) }.encode(&s).unwrap();
+    scope_violation(g.get::<BackupCoverage>(&cov), "coverage 0x0C read");
+    scope_violation(
+        g.put::<BackupCoverage>(&cov, &BackupCoverage::default(), Some(None)),
+        "coverage 0x0C insert",
+    );
+    let prof = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&s)
+        .unwrap();
+    scope_violation(g.get::<NamespaceSecurityProfile>(&prof), "0xC0 read");
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&prof, &NamespaceSecurityProfile::default(), Some(None)),
+        "0xC0 insert",
+    );
+    // DENY: another namespace's rows, another actor's 0x0B
+    let other = mk(3);
+    scope_violation(
+        g.get::<BackupPolicy>(&pol(&other)),
+        "another namespace's policy",
+    );
+    scope_violation(
+        g.put::<Destination>(&dst(&other), &d, Some(None)),
+        "another namespace's destination",
+    );
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B)),
+        "another actor's 0x0B",
+    );
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
+}
+
 /// KMS 2e (ii-a2), nv-stx5's ruling B (and the Principal 0x04 read ruling C needs): a NamespaceProfileAdmin scope makes
 /// exactly two administrative point gets, each built from the verified scope. ALLOW: its own tenant's TenantRecord
 /// 0x01 and its own actor's Principal 0x04 under that tenant. DENY: another tenant's 0x01 (its key cannot even be built
@@ -1346,3 +1738,15 @@ mod role_binding;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
+#[path = "tests_cluster_issue.rs"]
+mod cluster_issue;
+
+// (S1.18 (C) slice 1) the AdminAudit and AdminAuditSeal tables, their exact-key and bounded-range rules
+#[path = "tests_admin_audit.rs"]
+mod admin_audit;
+
+// (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
+#[path = "tests_namespace_authz.rs"]
+mod namespace_authz;

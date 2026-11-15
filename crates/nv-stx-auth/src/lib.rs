@@ -14,6 +14,7 @@
 
 pub mod action;
 pub mod assertion;
+pub mod authz_evaluate;
 pub mod capability;
 /// The action and built-in role catalogues (SEAM-14 §3.9), hand-written until codegen (S4.7 S1, WP-D3-07).
 pub mod catalogue;

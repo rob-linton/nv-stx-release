@@ -2,6 +2,8 @@
 // submitted to each null engine over a fixed set of registered regions (two owner tags). Whatever submit accepts is
 // drained, so every accepted task completes; ASan/UBSan catch any out-of-bounds access, and a completion that claims
 // success without QUIESCED or with bytes_out beyond the destination ranges aborts.
+// S0.9 task 3: the CUOBJ_SERVER engine is the fourth target; its token points at a P-5 descriptor template the input
+// may mutate, or at raw input bytes, with a fuzzed length (up to past max_token_len).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,8 +13,9 @@
 
 namespace {
 
+constexpr int kEngines = 4;
 nvstx_api_v1_t T;
-nvstx_handle_t g_eng[3];
+nvstx_handle_t g_eng[kEngines];
 nvstx_handle_t g_regions[4];
 uint8_t g_mem[4][4096];
 
@@ -41,14 +44,19 @@ bool setup() {
   std::strcpy(n.name, "nvstx_null0");
   if ((st = T.ctx_create(&c, &ctx, nullptr)) != NVSTX_OK) return report("ctx_create", st);
   if ((st = T.dev_open(ctx, &n, 0, &dev, nullptr)) != NVSTX_OK) return report("dev_open", st);
-  const uint32_t kinds[3] = {NVSTX_ENGINE_DOCA_DMA, NVSTX_ENGINE_DOCA_EC, NVSTX_ENGINE_DOCA_COMPRESS};
-  for (int i = 0; i < 3; ++i) {
+  const uint32_t kinds[kEngines] = {NVSTX_ENGINE_DOCA_DMA, NVSTX_ENGINE_DOCA_EC, NVSTX_ENGINE_DOCA_COMPRESS,
+                                    NVSTX_ENGINE_CUOBJ_SERVER};
+  for (int i = 0; i < kEngines; ++i) {
     nvstx_engine_config_t e;
     std::memset(&e, 0, sizeof e);
     e.hdr.struct_size = sizeof e;
     e.hdr.struct_version = 1;
     e.max_outstanding = 64;
     e.completion_ring = 64;
+    e.endpoint_family = NVSTX_ENDPOINT_IPV4;  // ABI 1.1: needed by CUOBJ_SERVER, ignored by the others
+    e.endpoint_port = 4242;
+    e.endpoint_addr[0] = 10;
+    e.endpoint_addr[3] = 1;
     if ((st = T.engine_open(dev, kinds[i], &e, &g_eng[i], nullptr)) != NVSTX_OK) return report("engine_open", st);
   }
   for (int r = 0; r < 4; ++r) {
@@ -66,7 +74,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   static const bool ok = setup();
   if (!ok) std::abort();
   if (size < 1 + sizeof(nvstx_op_t)) return 0;
-  const uint32_t which = data[0] % 3;
+  const uint32_t which = data[0] % kEngines;
   nvstx_op_t op;
   std::memcpy(&op, data + 1, sizeof op);
   // Ranges: 12 bytes each from the rest of the input (region index, offset u32, length u32 + 3 spare).
@@ -93,6 +101,22 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (nr == 0) op.src = op.dst = nullptr;
   op.hdr.struct_size = data[1] & 1 ? sizeof op : op.hdr.struct_size;
   op.params.aead.aad = nullptr;  // pointer fields would be dereferenced by AES-GCM (not implemented) only
+  if (which == 3) {
+    // The token pointer is always valid for max_token_len (4096) bytes; the shim must never read past token_len.
+    static uint8_t tok[4096];
+    static const char kP5[] = "0000000000001000:00100000:0000abcd:0000:00c0de:0:00000000000000000000000000000000";
+    std::memset(tok, 0, sizeof tok);
+    if (data[1] & 2) {
+      std::memcpy(tok, kP5, sizeof kP5 - 1);  // a valid descriptor (81 bytes), then up to two mutated characters
+      if (data[1] & 4) tok[data[2] % 81] = data[3];
+      if (data[1] & 8) tok[data[4] % 81] = data[5];
+      op.params.cuobj.token_len = (data[1] & 16) ? op.params.cuobj.token_len % 4200 : 81;
+    } else {
+      std::memcpy(tok, data + 1, sizeof op < sizeof tok ? sizeof op : sizeof tok);
+      op.params.cuobj.token_len %= 4200;  // past 4096: LIMIT_EXCEEDED before the bytes are read
+    }
+    op.params.cuobj.token = tok;
+  }
   nvstx_handle_t task{};
   T.submit(g_eng[which], &op, &task, nullptr);
   nvstx_fence_result_t fr;
