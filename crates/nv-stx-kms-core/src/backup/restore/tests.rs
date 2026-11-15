@@ -245,6 +245,185 @@ fn restore_carries_the_namespace_roots_so_a_restored_kek_still_unwraps() {
     );
 }
 
+/// WP-M0-20 task 4c slice 2c, review M2 (HIGH, XO, 13 Nov 2026): a security domain's registered default suite (family
+/// 0x11) travels in the bundle, so one security domain keeps one suite across a restore. The CP-023 principal registers
+/// (namespace, SD, suite A) with a BEP on the source; the bundle carries that one 0x11 record; after the restore into a
+/// fresh card, the restored store holds the same record. DENY: (namespace, SD, suite B) on the restored store is
+/// `KMS_STATE_CONFLICT` and writes nothing (row counts of every family op 0x0201 writes). PRESERVE: (namespace, SD,
+/// suite A) replays all-false with no new rows. (Without the record, suite B would be recorded as a fresh default.)
+#[test]
+fn restore_carries_security_domain_defaults_so_another_suite_is_still_a_conflict() {
+    use crate::admin::{
+        AdminContext, AdminRefusal, AdminRole, Registered, SecurityDomainRegistration,
+        VerifiedAdminRequest, handle_register_security_domain,
+    };
+    use crate::backup::export::tests::open_source;
+    use crate::state::records::SecurityDomainRecord;
+    use crate::state::store::{AdmittedNonce, ViewContext};
+    use nv_stx_types::id::{BucketEncryptionProfileId, PrincipalId, SecurityDomainId};
+
+    const A: (u16, u16) = (0x0202, 1);
+    const B: (u16, u16) = (0x0203, 1);
+    const FAMILIES: [Family; 6] = [
+        Family::Domain,
+        Family::SecurityDomain,
+        Family::Policy,
+        Family::Lineage,
+        Family::Version,
+        Family::BucketProfile,
+    ];
+    let p = genesis_software("restore-sd", 2, 3);
+    let scope = p
+        .software
+        .as_ref()
+        .expect("HARNESS: a software namespace")
+        .scope;
+    let bep = BucketEncryptionProfileId::from_bytes([0x4b; 16]).unwrap();
+    let entry = |at: AuthorityStamp, i: u64| EntryContext {
+        stamp: AuthorityStamp::new(at.term(), at.commit_index() + i, at.member_id()),
+        audit: AuditIndex(at.commit_index() + i),
+        now: now(),
+    };
+    fn view(store: &Store, at: AuthorityStamp) -> crate::state::store::StoreView<'_> {
+        store
+            .view(ViewContext {
+                entry: EntryContext {
+                    stamp: at,
+                    audit: AuditIndex(at.commit_index()),
+                    now: now(),
+                },
+                audit_tier: crate::policy::AuditReserveTier::Normal,
+            })
+            .unwrap()
+    }
+    let rows = |store: &Store, at: AuthorityStamp| -> Vec<u64> {
+        let v = view(store, at);
+        FAMILIES.iter().map(|f| v.row_count(*f).unwrap()).collect()
+    };
+    let register = |store: &Store,
+                    at: AuthorityStamp,
+                    i: u64,
+                    sd: SecurityDomainId,
+                    suite: (u16, u16)|
+     -> Result<Registered, AdminRefusal> {
+        let e = entry(at, i);
+        let mut nonce = [0x5a; 16];
+        nonce[8..].copy_from_slice(&i.to_be_bytes());
+        let admitted = AdmittedNonce {
+            nonce,
+            expires_ms: u64::MAX,
+            high_water_ms: u64::try_from(e.now.upper().as_millis()).unwrap(),
+        };
+        let ctx = AdminContext {
+            principal: PrincipalId::from_bytes([0xc3; 16]).unwrap(),
+            roles: [AdminRole::KeyDomainRegistrar].into_iter().collect(),
+            scope,
+            entry: e,
+            clearance: None,
+            backup_key_dependencies: 0,
+            retained_kms_backups: 0,
+            leader_change_lease_floor: None,
+            retention_strict: false,
+        };
+        let r = SecurityDomainRegistration {
+            security_domain: sd,
+            bep: Some(bep),
+            suite_code: suite.0,
+            suite_version: suite.1,
+        };
+        handle_register_security_domain(
+            store,
+            VerifiedAdminRequest::seal(ctx, r, u64::MAX, admitted),
+            &|_, _| None,
+        )
+    };
+
+    // the source: (namespace, SD, suite A) with a BEP
+    let src = open_source(&p);
+    let sd = *view(&src, p.applied)
+        .domain_record(&scope)
+        .unwrap()
+        .unwrap()
+        .security_domains
+        .first()
+        .expect("HARNESS: the software namespace has a security domain");
+    assert_eq!(
+        register(&src, p.applied, 1, sd, A),
+        Ok(Registered {
+            domain_created: false,
+            security_domain_added: false,
+            bep_created: true,
+            default_recorded: true,
+        })
+    );
+    let recorded = src.security_domain_record(&scope, &sd).unwrap().unwrap();
+    drop(src);
+
+    let bundle = bundle_of(&p);
+    let carried: Vec<_> = namespace_layouts(&bundle, &p.ausk_public, &p.arr)
+        .into_iter()
+        .flat_map(|l| l.records)
+        .filter(|r| r.family == Family::SecurityDomain.code())
+        .collect();
+    assert_eq!(carried.len(), 1, "the bundle carries the one 0x11 record");
+    assert_eq!(
+        SecurityDomainRecord::from_record_bytes(&carried[0].value).unwrap(),
+        recorded
+    );
+
+    let fresh = TempDir::new("restore-sd-card");
+    let r = restore_with(
+        &bundle,
+        &p.ausk_public,
+        fresh.path(),
+        &[&p.shares[0][..], &p.shares[2][..]],
+    )
+    .unwrap();
+    let m = UnsealManifest::from_cbe_bytes(&fs::read(fresh.path().join(MANIFEST_REL)).unwrap())
+        .unwrap();
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: r.ausk_key_id,
+        public_key: &r.ausk_public,
+    }];
+    let opts = OpenOptions::new(
+        KeyAuthorityId::from_bytes(r.authority_id.0).unwrap(),
+        software(),
+    );
+    let shares: Vec<Share> = [&p.shares[0], &p.shares[2]]
+        .iter()
+        .map(|s| Share::decode(&s[..]).unwrap())
+        .collect();
+    let opened = open_store(
+        &fresh.path().join(STATE_SUBDIR),
+        &opts,
+        &pinned,
+        &m,
+        &shares,
+    )
+    .unwrap();
+    let (store, at) = (&opened.store, opened.applied);
+    assert_eq!(
+        store.security_domain_record(&scope, &sd).unwrap(),
+        Some(recorded),
+        "the restore brings the registered default back"
+    );
+    let before = rows(store, at);
+    assert_eq!(before[1], 1);
+
+    // DENY: another suite for the restored (namespace, SD)
+    let err = register(store, at, 1, sd, B).unwrap_err();
+    assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "{err:?}");
+    assert_eq!(rows(store, at), before, "nothing written");
+    assert_eq!(
+        store.security_domain_record(&scope, &sd).unwrap(),
+        Some(recorded)
+    );
+    // PRESERVE: the same triple replays as before
+    assert_eq!(register(store, at, 2, sd, A), Ok(Registered::default()));
+    assert_eq!(rows(store, at), before, "no new rows");
+}
+
 /// ALLOW: export, restore into a fresh state directory, unseal with the same shares, re-export.
 #[test]
 fn restore_rebuilds_the_authority_at_the_next_epoch_under_a_new_member() {

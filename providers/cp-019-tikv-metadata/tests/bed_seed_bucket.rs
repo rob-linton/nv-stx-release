@@ -842,6 +842,7 @@ fn the_owner_only_evaluator_allows_the_seeded_owner_and_denies_a_second_member()
         PolicyGuardSet::new(pairs).unwrap()
     };
     let snapshot_with = |p: PrincipalId, mirrors: bool| PolicySnapshot {
+        role_grants: None,
         scope: sc,
         bucket: Some(bucket),
         policy_generation: PolicyGeneration::new(ns_policy.policy_generation).unwrap(),

@@ -767,6 +767,12 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::ApiGet("/v1/openapi.json".to_owned())),
         ),
         ("api matrix", get(Command::ApiMatrix)),
+        ("api call system.upgrades.list", {
+            let c = super::call::parse("system.upgrades.list", &[], None, None, None).unwrap();
+            client
+                .route_head(c.method, &c.path, c.if_match, None, None)
+                .unwrap()
+        }),
         ("node footprint", get(Command::NodeFootprint)),
         ("plugins upload", client.reserve(key, "{}").unwrap()),
         (
@@ -795,8 +801,24 @@ fn cli_calls_resolve_to_their_operations() {
             client.service_upgrade_start(OP, key).unwrap(),
         ),
         (
+            "upgrades plan",
+            client.core_upgrade_plan_head(key, 2).unwrap(),
+        ),
+        (
+            "upgrades start",
+            client.core_upgrade_start(OP, key).unwrap(),
+        ),
+        (
+            "upgrades show",
+            get(Command::CoreUpgradeShow(OP.to_owned())),
+        ),
+        (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
+        ),
+        (
+            "console register",
+            client.console_register_head(key, 2).unwrap(),
         ),
         // WP-D1-14 task 2: the heads login and logout send
         ("login", login::login_head("h:1", 2).unwrap()),
@@ -1658,6 +1680,196 @@ fn service_upgrades_plan_sends_the_native_dependency_body_under_its_key() {
     }
 }
 
+const CA_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SPKI_HEX: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// `console register` (WP-D1-16 task 1, `/nv-dev-core` step 4). DENY: an `http://` URL, a URL with userinfo, a
+/// missing `--url` or `--ca-sha256`, a short or uppercase anchor hash, a duplicate group, an invalid key, an extra word
+/// and the register options on another verb are all refused by the parser, so nothing reaches the node; a refusal
+/// names the member and never echoes the refused value.
+#[test]
+fn console_register_refuses_a_bad_body_before_any_connection() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let ok = ["console", "register", "--url", "https://pdk.example:8443"];
+    let ca = ["--ca-sha256", CA_HEX];
+    assert!(parse(&[&ok[..], &ca[..]].concat()).is_ok());
+    let upper = CA_HEX.to_ascii_uppercase();
+    for (bad, member) in [
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "http://pdk.example",
+                "--ca-sha256",
+                CA_HEX,
+            ],
+            "console_url",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://u@pdk.example",
+                "--ca-sha256",
+                CA_HEX,
+            ],
+            "console_url",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://pdk.example",
+                "--ca-sha256",
+                "abcd",
+            ],
+            "expected_trust",
+        ),
+        (
+            vec![
+                "console",
+                "register",
+                "--url",
+                "https://pdk.example",
+                "--ca-sha256",
+                upper.as_str(),
+            ],
+            "expected_trust",
+        ),
+        (
+            [&ok[..], &ca[..], &["--spki-sha256", "00"][..]].concat(),
+            "expected_trust",
+        ),
+        (
+            [&ok[..], &ca[..], &["--groups", "observe,observe"][..]].concat(),
+            "requested_groups",
+        ),
+        (
+            [&ok[..], &ca[..], &["--groups", "observe,,dev"][..]].concat(),
+            "requested_groups",
+        ),
+    ] {
+        let e = parse(&bad).unwrap_err();
+        assert!(e.contains(member), "{bad:?}: {e}");
+        assert!(
+            !e.contains("http://") && !e.contains("abcd") && !e.contains("u@"),
+            "{e}"
+        );
+    }
+    for bad in [
+        vec!["console", "register", "--url", "https://pdk.example"],
+        vec!["console", "register", "--ca-sha256", CA_HEX],
+        [&ok[..], &ca[..], &["--idempotency-key", "short"][..]].concat(),
+        [&ok[..], &ca[..], &["extra"][..]].concat(),
+        [&ok[..], &ca[..], &["--if-match", "7"][..]].concat(),
+        vec!["trust", "show", "--url", "https://pdk.example"],
+        vec!["console", "bindings", "show", CB, "--ca-sha256", CA_HEX],
+        vec![
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--groups",
+            "dev",
+        ],
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// `console register` (WP-D1-16 task 1). ALLOW: the verb parses with every option; it sends `POST
+/// /v1/system/console-bindings` with the session token, the key given (or a generated `ik_…` one), the JSON
+/// Content-Type and exactly the body the node's own strict `RegisterConsoleRequest` reads and validates. The 202 exits
+/// 0 with the view on stdout. DENY: a 403 problem (a session without node.admin) exits non-zero and ends with the key
+/// line naming the replay.
+#[test]
+fn console_register_sends_the_checked_body_under_its_key() {
+    use nv_stx_mgmt_api::console::RegisterConsoleRequest as Req;
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let body = Req {
+        console_url: "https://pdk.example:8443".to_owned(),
+        expected_trust: nv_stx_mgmt_api::console::ExpectedTrust {
+            ca_sha256: Some(CA_HEX.to_owned()),
+            spki_sha256: Some(SPKI_HEX.to_owned()),
+        },
+        requested_groups: Some(vec!["observe".to_owned(), "dev".to_owned()]),
+        channel_enabled: None,
+    };
+    let register = |key: Option<&str>| Command::ConsoleRegister {
+        body: body.clone(),
+        key: key.map(str::to_owned),
+    };
+    assert_eq!(
+        parse(&[
+            "console",
+            "register",
+            "--url",
+            "https://pdk.example:8443",
+            "--ca-sha256",
+            CA_HEX,
+            "--spki-sha256",
+            SPKI_HEX,
+            "--groups",
+            "observe,dev",
+            "--idempotency-key",
+            "ik_register_key_000001",
+        ]),
+        Ok(register(Some("ik_register_key_000001")))
+    );
+    let accepted = r#"{"binding_id":"cb_x","user_code":"ABCD-EFGH","fingerprint":"nvfp1:x"}"#;
+    let forbidden =
+        r#"{"type":"about:blank","title":"t","status":403,"detail_code":"MGT_FORBIDDEN"}"#;
+    for (key, answer, tag) in [
+        (Some("ik_register_key_000001"), (202, accepted), "creg-key"),
+        (None, (202, accepted), "creg-gen"),
+        (Some("ik_register_key_000002"), (403, forbidden), "creg-403"),
+    ] {
+        let (code, out, err, req) = run_once(tag, register(key), (answer.0, answer.1.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, sent_body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/console-bindings HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert!(lower.contains(&format!("content-length: {}", sent_body.len())));
+        assert_eq!(operation_of(&text), "system.console_bindings.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(sent_body).unwrap(),
+            serde_json::json!({
+                "console_url": "https://pdk.example:8443",
+                "expected_trust": {"ca_sha256": CA_HEX, "spki_sha256": SPKI_HEX},
+                "requested_groups": ["observe", "dev"],
+            })
+        );
+        let parsed: Req = serde_json::from_str(sent_body).unwrap();
+        let valid = parsed.validate().unwrap();
+        assert_eq!(valid.console_identity, "pdk.example");
+        if answer.0 == 202 {
+            assert_eq!((code, out.as_str()), (0, accepted), "{err}");
+            assert!(key_lines(&err).is_empty(), "{err}");
+        } else {
+            assert_ne!(code, 0);
+            assert!(!out.contains("cb_"), "{out}");
+            assert_eq!(
+                key_lines(&err),
+                [console_register_replay_line(&sent, &body).as_str()]
+            );
+        }
+    }
+}
+
 /// `service-upgrades start` (S2.2 task 7b). The verb parses with and without `--idempotency-key`; a malformed upgrade
 /// ID is a usage error. It sends `POST /v1/system/service-upgrades/{upgrade_id}/start` with the session token, the key
 /// and no body. The 202 exits 0 with the body on stdout; a refusal exits non-zero and ends with the key line naming the
@@ -1721,6 +1933,179 @@ fn service_upgrades_start_sends_no_body_under_its_key() {
             );
         }
     }
+}
+
+/// `upgrades plan`, `upgrades start` and `upgrades show` (S2.3 G9). DENY: a missing expected value, a non-decimal one,
+/// a zero drain deadline, a malformed digest, the plan's options on another verb and a malformed upgrade ID are usage
+/// errors, nothing sent. ALLOW: the plan sends `POST /v1/system/upgrades` with the session token, the key and a body the
+/// server's strict `UpgradePlanRequest` reads and validates (drain `not_required`, or `required` with the deadline); a
+/// refusal ends with the key line naming the whole replay. The start sends `POST /v1/system/upgrades/{id}/start` with no
+/// body; show is `GET /v1/system/upgrades/{id}`.
+#[test]
+fn upgrades_plan_start_and_show_call_the_core_upgrade_routes() {
+    use nv_stx_mgmt_api::upgrade::{DrainPolicy, UpgradePlanRequest};
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let expect = [
+        "--expected-core-generation",
+        "3",
+        "--expected-config-generation",
+        "0",
+        "--expected-development-epoch",
+        "2",
+    ];
+    let plan = |drain: Option<u32>, key: Option<&str>| Command::CoreUpgradePlan {
+        artifact: INSTALL_DIGEST.to_owned(),
+        expected_core_generation: 3,
+        expected_config_generation: 0,
+        expected_development_epoch: 2,
+        drain_deadline: drain,
+        key: key.map(str::to_owned),
+    };
+    let words = |extra: &[&'static str]| -> Vec<&'static str> {
+        [
+            &["upgrades", "plan", INSTALL_DIGEST][..],
+            &expect[..],
+            extra,
+        ]
+        .concat()
+    };
+    assert_eq!(parse(&words(&[])), Ok(plan(None, None)));
+    assert_eq!(
+        parse(&words(&[
+            "--drain-deadline",
+            "30",
+            "--idempotency-key",
+            "ik_core_upgrade_0001"
+        ])),
+        Ok(plan(Some(30), Some("ik_core_upgrade_0001")))
+    );
+    assert_eq!(
+        parse(&["upgrades", "start", OP]),
+        Ok(Command::CoreUpgradeStart {
+            upgrade_id: OP.to_owned(),
+            key: None
+        })
+    );
+    assert_eq!(
+        parse(&["upgrades", "show", OP]),
+        Ok(Command::CoreUpgradeShow(OP.to_owned()))
+    );
+    assert_eq!(
+        get_target(&Command::CoreUpgradeShow(OP.to_owned())),
+        Some(format!("/v1/system/upgrades/{OP}"))
+    );
+    // DENY: usage errors
+    for bad in [
+        vec!["upgrades", "plan", INSTALL_DIGEST],
+        vec![
+            "upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--expected-core-generation",
+            "3",
+            "--expected-config-generation",
+            "0",
+        ],
+        [&["upgrades", "plan", "sha256:XYZ"][..], &expect[..]].concat(),
+        words(&["--drain-deadline", "0"]),
+        [
+            &[
+                "upgrades",
+                "plan",
+                INSTALL_DIGEST,
+                "--expected-core-generation",
+                "x",
+            ][..],
+            &expect[2..],
+        ]
+        .concat(),
+        vec!["upgrades", "start", OP, "--drain-deadline", "5"],
+        vec![
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--expected-core-generation",
+            "3",
+        ],
+        vec!["upgrades", "start", "op_bad"],
+        vec!["upgrades", "show", "op_bad"],
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+    // ALLOW: the plan's request, read back with the server's own strict type
+    let planned = r#"{"upgrade_id":"op_x","state":"planned"}"#;
+    for (drain, key, tag) in [
+        (None, Some("ik_core_upgrade_0001"), "cu-key"),
+        (Some(30), None, "cu-gen"),
+    ] {
+        let (code, out, err, req) = run_once(tag, plan(drain, key), (201, planned.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/upgrades HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.upgrades.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let parsed: UpgradePlanRequest = serde_json::from_str(body).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.artifact_kind, nv_stx_types::ArtifactKind::Core);
+        assert_eq!(parsed.staged_artifact_digest.to_string(), INSTALL_DIGEST);
+        assert_eq!(parsed.expected_core_generation, 3);
+        assert_eq!(parsed.expected_config_generation.get(), 0);
+        assert_eq!(
+            parsed.drain,
+            match drain {
+                Some(deadline_s) => DrainPolicy::Required { deadline_s },
+                None => DrainPolicy::NotRequired {},
+            }
+        );
+        assert_eq!((code, out.as_str()), (0, planned), "{err}");
+        assert!(key_lines(&err).is_empty(), "{err}");
+    }
+    // a refusal names the replay, every expected value included
+    let (code, _out, err, req) = run_once(
+        "cu-refused",
+        plan(Some(30), None),
+        (409, r#"{"code":"revision_conflict"}"#.to_owned()),
+    );
+    let sent = idempotency_key_of(&req).unwrap();
+    assert_ne!(code, 0);
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {sent} (replay: nv-stxctl ... upgrades plan {INSTALL_DIGEST} --expected-core-generation 3 \
+             --expected-config-generation 0 --expected-development-epoch 2 --drain-deadline 30 --idempotency-key {sent})"
+        )
+        .as_str()]
+    );
+    // ALLOW: the start, no body
+    let (code, _out, err, req) = run_once(
+        "cu-start",
+        Command::CoreUpgradeStart {
+            upgrade_id: OP.to_owned(),
+            key: Some("ik_core_upgrade_0002".to_owned()),
+        },
+        (202, r#"{"state":"started"}"#.to_owned()),
+    );
+    let text = String::from_utf8(req.clone()).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with(&format!("POST /v1/system/upgrades/{OP}/start HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(body.is_empty(), "{body}");
+    assert_eq!(operation_of(&text), "system.upgrades.start");
+    assert_eq!(idempotency_key_of(&req).unwrap(), "ik_core_upgrade_0002");
+    assert_eq!(code, 0, "{err}");
 }
 
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
@@ -6467,5 +6852,164 @@ fn the_observability_apply_and_show_verbs() {
         },
     );
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S2.14 (WP-D1-14 generated verbs): `api call <operation> [<param>...]` reaches one registry row with that row's
+/// method, path, body, `If-Match` and key rules, and the node decides who may call it.
+/// - Parse DENY (usage, nothing sent): an operation the registry lacks; a `LocalOnly` row and a `Recovery` row (never on
+///   the network endpoint); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
+///   that could leave its segment; `--file` on a bodiless row; a `Json` row without `--file`; `--if-match` missing where
+///   required or given where not; `--idempotency-key` on a row that reads none; a `Chunk` row.
+/// - Run ALLOW: a node administrator's GET of `system.nodes.get <id>` sends `GET /v1/system/nodes/<id>` with the session
+///   token and prints the 200 body (exit 0); `system.trust.update` sends `PUT /v1/system/trust` with `If-Match`, a
+///   generated `ik_` key, the JSON Content-Type and the 0600 file's exact bytes.
+/// - Run DENY: the node's 403 (`permission_denied`, a caller without the role) exits by its problem, never 0; a body
+///   file others can read (0644) is refused before anything is sent.
+#[test]
+fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let call = |w: &[&str]| parse(&[&["api", "call"][..], w].concat());
+    // ALLOW (parse): the row's own path, parameters in template order
+    let Ok(Command::Call(c)) = call(&["system.nodes.get", "nd_7"]) else {
+        panic!("system.nodes.get parses");
+    };
+    assert_eq!(
+        (c.method, c.path.as_str(), c.keyed, c.body.is_none()),
+        (
+            nv_stx_mgmt_api::route::Method::Get,
+            "/v1/system/nodes/nd_7",
+            false,
+            true
+        )
+    );
+    let Ok(Command::Call(c)) = call(&[
+        "system.trust.update",
+        "--file",
+        "/p.json",
+        "--if-match",
+        "7",
+    ]) else {
+        panic!("system.trust.update parses");
+    };
+    assert_eq!(
+        (c.path.as_str(), c.if_match, c.keyed),
+        ("/v1/system/trust", Some(7), true)
+    );
+    // DENY (parse)
+    for bad in [
+        &["no.such.operation"][..],
+        &["local.node.claim"],
+        &["recovery.get"],
+        &[
+            "namespaces.security_profile.update",
+            "ns_1",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "1",
+        ],
+        &["auth.sessions.create", "--file", "/l.json"],
+        &["auth.sessions.delete_current"],
+        &["system.nodes.get"],
+        &["system.nodes.get", "a", "b"],
+        &["system.nodes.get", ".."],
+        &["system.nodes.get", "a%2Fb"],
+        &["system.nodes.get", "nd_7", "--file", "/x.json"],
+        &["system.nodes.get", "nd_7", "--if-match", "1"],
+        &[
+            "system.nodes.get",
+            "nd_7",
+            "--idempotency-key",
+            "ik_0123456789ABCDEFGHJKMNPQRS",
+        ],
+        &["system.trust.update", "--if-match", "7"],
+        &["system.trust.update", "--file", "/p.json"],
+        &[
+            "system.trust.update",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "x7",
+        ],
+        &["system.plugin_packages.uploads.chunks.update", "pu_1", "0"],
+    ] {
+        assert!(call(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("apicall");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_call = |status: u16, answer: &str, c: Command| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = c;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, String::from_utf8(err).unwrap(), req)
+    };
+    let view = r#"{"node_id":"nd_7"}"#;
+    // ALLOW: the 200 body, exit 0, the session token as the bearer
+    let get = call(&["system.nodes.get", "nd_7"]).unwrap();
+    let (code, out, _, req) = run_call(200, view, get.clone());
+    assert_eq!((code, out.as_slice()), (0, view.as_bytes()));
+    let req = String::from_utf8(req.unwrap()).unwrap();
+    assert!(
+        req.starts_with("GET /v1/system/nodes/nd_7 HTTP/1.1\r\n"),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+        "{req}"
+    );
+    assert!(!req.contains("Idempotency-Key"), "{req}");
+    // DENY: the node refuses a caller without the role; the 403 exits by its problem, never 0
+    let (code, _, _, req) = run_call(403, FORBIDDEN, get);
+    assert!(req.is_some());
+    assert_eq!(code, problem_exit(FORBIDDEN.as_bytes()));
+    assert_ne!(code, 0);
+
+    // ALLOW: the keyed PUT, its If-Match, a generated key and the 0600 file's exact bytes
+    let body = br#"{"schema":"nv-stx.trust-policy.v1"}"#;
+    let file = d.join("policy.json");
+    std::fs::write(&file, body).unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let f = file.to_string_lossy().into_owned();
+    let put = call(&["system.trust.update", "--file", &f, "--if-match", "7"]).unwrap();
+    let (code, _, _, req) = run_call(200, "{}", put.clone());
+    assert_eq!(code, 0);
+    let req = req.unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&req[..at]).unwrap();
+    assert!(
+        head.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nIf-Match: \"7\""), "{head}");
+    assert!(head.contains("\r\nIdempotency-Key: ik_"), "{head}");
+    assert!(
+        head.contains("\r\nContent-Type: application/json"),
+        "{head}"
+    );
+    assert_eq!(&req[at + 4..], body);
+    // a refused keyed call names its key and the replay command
+    let (code, _, err, _) = run_call(403, FORBIDDEN, put.clone());
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("idempotency key: ik_") && err.contains("api call system.trust.update"),
+        "{err}"
+    );
+    // DENY: a body file others can read is refused before anything is sent
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    let (code, out, err, req) = run_call(200, "{}", put);
+    assert_eq!(
+        (code, out.is_empty(), req.is_none()),
+        (EXIT_USAGE, true, true)
+    );
+    assert!(err.contains("0600"), "{err}");
     let _ = std::fs::remove_dir_all(d);
 }

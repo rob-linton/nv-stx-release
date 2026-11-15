@@ -21,7 +21,8 @@ use crate::layering::{ConfigValue, KeyPath};
 pub mod identity;
 
 pub use identity::{
-    FeedVoter, IDENTITY_KEYS, Identity, IdentityFeed, IdentityInput, IdentityStore,
+    FeedRefusal, FeedValues, FeedVoter, IDENTITY_KEYS, Identity, IdentityFeed, IdentityInput,
+    IdentityStore, SERVICE_TTL_MAX_S, VoterValues,
 };
 
 /// The schema tag every bootstrap file names first.
@@ -138,7 +139,7 @@ pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 /// The helper's `UnitControl` acts on `nv-stx-provider@<instance>.socket` only for an instance with a row in
 /// [`INTERIM_PROVIDER_UNITS`], bound to the instance's `0x8032` record when the journal holds one (S2.2 task 5d-b-1,
 /// `crate::provider_run`), so a `Start` also needs the instance listed here.
-pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 2] = [
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 3] = [
     ("cp-023", "nvstx-cp023", "nvstx-cp023"),
     // WP-D3-07 slice 4c: the reference AuthenticationProvider's §3.2 account, no supplementary group (nv-stx4's OK)
     (
@@ -146,7 +147,28 @@ pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 2] = [
         "nvstx-authnreference",
         "nvstx-authnreference",
     ),
+    // CP-020's §3.2 account (§3.4 accounts table: no supplementary group)
+    ("cp-020", "nvstx-cp020", "nvstx-cp020"),
 ];
+
+/// The supplementary groups each [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] account may join, as `(instance, groups)`, in
+/// the same order (SEAM-19 §3.4 accounts table: `nvstx-cp023` joins `nvstx-mdadmin` only to reach the CP-019 broker
+/// socket; `nvstx-authnreference` and `nvstx-cp020` join none). The ceiling `nv-stx-helper` holds a release's
+/// `sysusers.d` fragment to (`core_layout::parse_release_sysusers`).
+pub const INTERIM_PROVIDER_ACCOUNT_GROUPS: [(&str, &[&str]); 3] = [
+    ("cp-023", &["nvstx-mdadmin"]),
+    (INTERIM_AUTHN_REF_INSTANCE, &[]),
+    ("cp-020", &[]),
+];
+
+/// The groups [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] lists for exactly `instance`, or `None`.
+#[must_use]
+pub fn interim_provider_account_groups(instance: &str) -> Option<&'static [&'static str]> {
+    INTERIM_PROVIDER_ACCOUNT_GROUPS
+        .iter()
+        .find(|(i, _)| *i == instance)
+        .map(|&(_, g)| g)
+}
 
 /// The reference `AuthenticationProvider`'s instance (WP-D3-07 slice 4c).
 pub const INTERIM_AUTHN_REF_INSTANCE: &str = "authn-reference";
@@ -178,10 +200,70 @@ pub struct InterimProviderUnit {
     pub socket_group: &'static str,
     /// The service drop-in's further `Environment=` lines, after the release digest and the host uid.
     pub environment: &'static [(&'static str, &'static str)],
+    /// The instance's management socket, for a handler of `nv-stx.mgmt-handler.v1` whose `nvpv/1` host is nv-stx-lb
+    /// or nv-stx-storage (today only cp-020); `None` for an instance the agent hosts itself.
+    pub mgmt: Option<InterimMgmtSocket>,
+    /// The `sysusers.d` line of the instance's §3.2 account when the helper creates it itself at the instance's Start
+    /// (`systemd-sysusers --inline`, idempotent), because its release carries no fragment: an installed older helper
+    /// refuses a fragment for an instance it has no account for, and the release must install under any helper (XO
+    /// q134). `None`: the account comes with the release (§3.4). Held to [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] by
+    /// `core_layout::parse_release_sysusers` in a test.
+    pub helper_account: Option<&'static str>,
+}
+
+/// CP-020's account line, which `nv-stx-helper` applies at cp-020's Start: `nvstx-cp020`, no pinned id, no home, the
+/// default shell, and no supplementary group (SEAM-19 §3.4 accounts table).
+pub const INTERIM_CP020_ACCOUNT_LINE: &str = "u nvstx-cp020 - \"nv-stx provider cp-020\" - -";
+
+/// The data services that may host a provider with a management socket (SEAM-19 §3.5: the
+/// `nv-stx-provider-mgmt@.socket` exists only when the provider's host is nv-stx-lb or nv-stx-storage). An
+/// [`InterimMgmtSocket::data_host`] outside this list is refused by the helper.
+pub const MGMT_DATA_HOSTS: [&str; 2] = ["nvstx-lb", "nvstx-storage"];
+
+/// The management socket of a provider instance whose `nvpv/1` host is a data service and which handles
+/// `nv-stx.mgmt-handler.v1` for nv-stx-agent on its own socket (SEAM-19 §3.5 and §3.9 `provider-mgmt/<instance>/
+/// mgmt.sock`; SEAM-12 0x0063; SEAM-16 §3.19.5). The helper renders its unit file itself
+/// (`/usr/local/lib/systemd/system/<socket>`), because the core `.deb` ships only `nv-stx-provider@.socket` and an
+/// older helper must accept every core `.deb`. Every value is compiled in; the socket is never a unit a request may
+/// name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InterimMgmtSocket {
+    /// `nv-stx-provider-mgmt@<instance>.socket`: the unit file the helper writes, and starts before the `nvpv/1`
+    /// socket.
+    pub socket: &'static str,
+    /// Its `SocketUser=`: the instance's §3.2 account (its `SocketGroup=` is always `nvstx-agent`, the only peer).
+    pub socket_user: &'static str,
+    /// The account of the data service hosting the instance's `nvpv/1` socket, one of [`MGMT_DATA_HOSTS`]: its uid,
+    /// resolved by the helper when it renders, is the service drop-in's `NVSTX_PROVIDER_HOST_UID`.
+    pub data_host: &'static str,
+}
+
+impl InterimMgmtSocket {
+    /// The unit file's exact text (SEAM-19 §3.5 sketch of `nv-stx-provider-mgmt@.socket`, with `SocketUser=` set):
+    /// no `[Install]`, so only the helper starts it.
+    #[must_use]
+    pub fn unit_file(&self) -> String {
+        format!(
+            "# Rendered by nv-stx-helper's UnitControl Start (SEAM-19 §3.5); no package ships this file.\n\
+             [Unit]\n\
+             Description=nv-stx provider %i management socket (nv-stx.mgmt-handler.v1)\n\
+             \n\
+             [Socket]\n\
+             ListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock\n\
+             FileDescriptorName=mgmt\n\
+             Service=nv-stx-provider@%i.service\n\
+             SocketMode=0660\n\
+             SocketUser={}\n\
+             SocketGroup=nvstx-agent\n\
+             RemoveOnStop=yes\n\
+             IPAccounting=yes\n",
+            self.socket_user
+        )
+    }
 }
 
 /// Every provider instance the helper's `UnitControl` may act on.
-pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 2] = [
+pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
     InterimProviderUnit {
         instance: "cp-023",
         socket: "nv-stx-provider@cp-023.socket",
@@ -190,6 +272,8 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 2] = [
         socket_user: INTERIM_CP023_SOCKET_USER,
         socket_group: INTERIM_CP023_SOCKET_GROUP,
         environment: &[],
+        mgmt: None,
+        helper_account: None,
     },
     InterimProviderUnit {
         instance: INTERIM_AUTHN_REF_INSTANCE,
@@ -202,16 +286,60 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 2] = [
             ("NVSTX_AUTHN_REF_ISSUER", INTERIM_AUTHN_REF_ISSUER),
             ("NVSTX_AUTHN_REF_KEYS", INTERIM_AUTHN_REF_KEYS),
         ],
+        mgmt: None,
+        helper_account: None,
+    },
+    // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
+    InterimProviderUnit {
+        instance: "cp-020",
+        socket: "nv-stx-provider@cp-020.socket",
+        service: "nv-stx-provider@cp-020.service",
+        entrypoint: "nv-stx-cp-020-rack-telemetry",
+        socket_user: "nvstx-cp020",
+        socket_group: "nvstx-lb",
+        environment: &[],
+        mgmt: Some(InterimMgmtSocket {
+            socket: "nv-stx-provider-mgmt@cp-020.socket",
+            socket_user: "nvstx-cp020",
+            data_host: "nvstx-lb",
+        }),
+        helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
     },
 ];
 
 impl InterimProviderUnit {
+    /// The service drop-in the helper writes: [`Self::service_dropin`], and for a row with a management socket
+    /// ([`Self::mgmt`]) also `NVSTX_PROVIDER_AGENT_UID=<agent_uid>`, `Sockets=` naming both socket units (the
+    /// service receives both descriptors, told apart by `LISTEN_FDNAMES`), and in `[Unit]` `Requires=` and `After=`
+    /// of the management socket (SEAM-19 §3.5). For such a row `host_uid` is its data host's uid
+    /// ([`InterimMgmtSocket::data_host`]), which the provider checks differs from `agent_uid`; for any other row it is
+    /// the agent's and `agent_uid` is not written.
+    #[must_use]
+    pub fn rendered_service_dropin(
+        &self,
+        release_hex: &str,
+        host_uid: u32,
+        agent_uid: u32,
+        user: &str,
+        group: &str,
+    ) -> String {
+        let mut text = self.service_dropin(release_hex, host_uid, user, group);
+        if let Some(m) = &self.mgmt {
+            text.push_str(&format!(
+                "Environment=NVSTX_PROVIDER_AGENT_UID={agent_uid}\nSockets={} {}\n[Unit]\nRequires={}\nAfter={}\n",
+                self.socket, m.socket, m.socket, m.socket
+            ));
+        }
+        text
+    }
+
     /// The service drop-in's exact text (§3.9 `<service>.d/50-nv-stx.conf`): the one `ExecStart=`, the row's
     /// entrypoint in the resolved release directory whose digest the helper has just admitted (never
     /// `installations/<i>/active`, so a swapped link cannot change what starts); `User=` and `Group=` from the
     /// compiled account table; the admitted release as 64 lowercase hex; the host account's uid; then the row's fixed
     /// environment. Nothing comes from a request. The `nv-stx-provider@.service` template carries no `ExecStart=`,
-    /// `User=` or `Group=`, so an instance whose drop-in was never rendered cannot start.
+    /// `User=` or `Group=`, so an instance whose drop-in was never rendered cannot start. This is the `[Service]` part
+    /// every row shares; the helper writes [`Self::rendered_service_dropin`], which adds a management row's lines.
     #[must_use]
     pub fn service_dropin(
         &self,

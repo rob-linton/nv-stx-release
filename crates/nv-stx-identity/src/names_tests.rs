@@ -228,7 +228,8 @@ fn nvstx_scheme_detection_ignores_case() {
     assert!(!has_nvstx_scheme("spiffe://nvstx/x"));
 }
 
-/// The time errors map to `ID_CERT_EXPIRED`, every other chain error to `ID_CERT_CHAIN_INVALID`.
+/// An expired chain maps to `ID_CERT_EXPIRED`, a not-yet-valid one to `ID_TIME_UNTRUSTED` (the XO's SEAM-13 ruling of 14
+/// November 2026), every other chain error to `ID_CERT_CHAIN_INVALID`.
 #[test]
 fn chain_error_mapping() {
     let t = UnixTime::since_unix_epoch(core::time::Duration::from_secs(10));
@@ -244,7 +245,7 @@ fn chain_error_mapping() {
             time: t,
             not_before: t
         }),
-        IdCode::CertExpired
+        IdCode::TimeUntrusted
     );
     assert_eq!(
         chain_error(webpki::Error::UnknownIssuer),

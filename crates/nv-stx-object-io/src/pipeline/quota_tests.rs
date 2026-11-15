@@ -468,6 +468,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             now_ns: 1_762_000_000_000_000_000,
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
@@ -476,4 +477,89 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
     ));
     assert!(out.is_ok(), "{out:?}");
     assert_eq!(shard(&md, &ctx, b), Some((40, 0)));
+}
+
+/// Stores the context's tenant's and namespace's configured LimitsConfig `0x09` documents, each with
+/// `logical_total_bytes` at `Max(0)` (the tightest ceiling there is), under the tenant's administrative header, as
+/// CP-019's `scope_limits` writes them (WP-D3-19 task 2, S4.19 slice (b)).
+fn seed_scope_limits(md: &Mem, ctx: &RequestContext) {
+    use nv_stx_metadata::key::{AdminScope, KeyBuf};
+    use nv_stx_metadata::records::limits_config::{
+        LIMITS_SCOPE_NAMESPACE, LIMITS_SCOPE_TENANT, LimitsConfigDocument,
+    };
+    let s = ctx.scope();
+    let (t, n) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    for (kind, id) in [(LIMITS_SCOPE_TENANT, t), (LIMITS_SCOPE_NAMESPACE, n)] {
+        let doc = LimitsConfigDocument {
+            scope_kind: u32::from(kind),
+            scope_id: id.to_vec(),
+            configured_generation: 1,
+            entries: vec![BucketLimitEntry {
+                dimension: 0x0004,
+                ceiling: LimitValue::Max(0).to_bytes(),
+                guaranteed: 0,
+                burst: vec![1],
+            }],
+            commit_id: vec![0xC9; 16],
+        };
+        let mut body = Vec::new();
+        doc.encode_body(&mut body).unwrap();
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(t), 0x09).unwrap();
+        k.u8(kind).id(&id).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(k.finish().unwrap(), (body, 1));
+    }
+}
+
+/// SEAM-21 INV-ADM-17 OD-ADM-10 (the SEAM-21 owner's condition 2 for S4.19 slice (b), 13 November 2026): nothing admits
+/// against a configured tenant or namespace limit until task 3 enforces it. With the tenant's and the namespace's
+/// documents both at `Max(0)`, every W1 decision is the one taken without them: a limited bucket (`Max(100)`) admits a
+/// 60-byte PUT, refuses a second one `ADM_QUOTA_EXCEEDED` and admits a 40-byte one, with the same shard; an unlimited
+/// bucket reserves nothing and is never refused.
+#[test]
+fn s419b_a_configured_tenant_or_namespace_limit_changes_no_w1_decision() {
+    let limited_run = |configured: bool| {
+        let (md, ctx, b) = limited(100);
+        if configured {
+            seed_scope_limits(&md, &ctx);
+        }
+        let first = w1(&md, &ctx, &Case::new(0x11, 0x61, &[60]), RES, 0, false).unwrap();
+        publish(&md, &ctx, &Case::new(0x11, 0x61, &[60]), first).unwrap();
+        let over = w1(
+            &md,
+            &ctx,
+            &case_at(0x12, b"photos/b.jpg", 60),
+            [0x52; 16],
+            0,
+            false,
+        )
+        .map_err(|e| e.code());
+        put(&md, &ctx, &case_at(0x13, b"photos/c.jpg", 40), [0x53; 16]);
+        (first, over.err(), shard(&md, &ctx, b))
+    };
+    let without = limited_run(false);
+    assert_eq!(
+        without,
+        (
+            Some(reserved(RES, 60, 100)),
+            Some(adm::ADM_QUOTA_EXCEEDED),
+            Some((100, 0))
+        )
+    );
+    assert_eq!(
+        limited_run(true),
+        without,
+        "a configured scope limit bit at W1"
+    );
+    // an unlimited bucket under Max(0) scope documents: nothing reserved, nothing refused, no quota row written
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket_in(&md, &ctx, Versioning::Unversioned, BucketState::Active);
+    seed_scope_limits(&md, &ctx);
+    let c = Case::new(0x11, 0x61, &[60]);
+    assert_eq!(w1(&md, &ctx, &c, RES, 0, false).unwrap(), None);
+    publish(&md, &ctx, &c, None).unwrap();
+    assert_eq!(quota_rows(&md), 0);
 }

@@ -62,6 +62,9 @@ mod identity_floors;
 // and the mode the package verification policy reads.
 mod devmode;
 
+// S2.12 (SEAM-19 §3.22): the persistent supervision state file recovery tooling verifies the card against.
+mod supervision_state;
+
 // WP-D3-17 B3 (operator ruling q74 (c)): a supervised unit's development leaf, issued on the card from the held
 // development root over agent.svcadmit.local.
 mod service_admission;

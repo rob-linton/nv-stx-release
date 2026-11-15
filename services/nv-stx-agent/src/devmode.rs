@@ -70,7 +70,9 @@ pub(crate) mod tests;
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::Instant;
 
 use nv_stx_config::devmode::NodeMode;
@@ -87,6 +89,7 @@ use serde::Serialize;
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, ModeWriteError, mode_records, persisted_mode};
 use crate::mgmt::console::faults::FaultRegistry;
+use crate::supervision_state::Publisher;
 
 pub(crate) use audit::Peer;
 use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
@@ -320,6 +323,9 @@ pub(crate) struct DevMode {
     /// once at start; every transition (and the attach itself) sends storage a disarm of all its entries.
     #[cfg(feature = "dev-failpoints")]
     storage: std::sync::OnceLock<Arc<dyn crate::mgmt::console::faults::StorageFaults>>,
+    /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
+    /// before `READY=1`; every durable transition after that rewrites the file under the write lock.
+    publisher: OnceLock<Publisher>,
 }
 
 impl std::fmt::Debug for DevMode {
@@ -391,6 +397,7 @@ impl DevMode {
             faults: Arc::default(),
             #[cfg(feature = "dev-failpoints")]
             storage: std::sync::OnceLock::new(),
+            publisher: OnceLock::new(),
         };
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
@@ -656,6 +663,14 @@ impl DevMode {
     /// The current state.
     pub(crate) fn state(&self) -> ModeState {
         *self.read()
+    }
+
+    /// Sets the supervision state file's writer (the first call wins) and writes the current state under the write
+    /// lock, so no transition lands between the read and the write (SEAM-19 §3.22; [`crate::supervision_state`]).
+    pub(crate) fn publish_supervision_state(&self, p: Publisher, when: &str) {
+        let cell = self.write();
+        let p = self.publisher.get_or_init(|| p);
+        p.publish_logged(*cell, when);
     }
 
     /// The node's current identity floors, through the floor store's own `load` (its sync and checks; no other read),
@@ -1023,6 +1038,11 @@ impl DevMode {
                 return Err(Refused::Code(err::ERR_INTERNAL));
             }
         };
+        // S2.12: the supervision state file is withdrawn before the batch, so a crash between the durable batch and the
+        // rewrite never leaves a file naming the state being left ([`crate::supervision_state`], "Withdrawn first")
+        if let Some(p) = self.publisher.get() {
+            p.withdraw_logged("transition");
+        }
         // per SEAM-19 §3.21, the floor advance, the 0x8050 record and the audit record are one batch, one fdatasync
         match self.floors.advance_mode(rec, &[audit]) {
             Ok(_) => {
@@ -1032,6 +1052,9 @@ impl DevMode {
                 };
                 // every transition is durable here, under the write lock
                 self.disarm_faults(*cell);
+                if let Some(p) = self.publisher.get() {
+                    p.publish_logged(*cell, "transition");
+                }
                 Ok(*cell)
             }
             Err(e) => {

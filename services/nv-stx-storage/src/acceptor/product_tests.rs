@@ -419,12 +419,41 @@ fn statement() -> TenantBootstrap {
         nonce: [0x5A; 16],
         issued_at_ms: NOW_MS - 1000,
         not_after_ms: NOW_MS + 600_000,
+        root_login: "acme-admin".to_owned(),
+        root_password_phc: root_phc(),
     }
+}
+
+/// (P9 root login) The statement's root verifier: nv-stx-auth's own hash at the policy floor (the cheapest admitted
+/// parameters), computed once.
+fn root_phc() -> String {
+    static PHC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PHC.get_or_init(|| {
+        nv_stx_auth::local::PasswordPolicy::FLOOR
+            .hash(
+                &nv_stx_auth::local::SecretBytes::new_password(b"correct-horse-battery-staple")
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_str()
+            .to_owned()
+    })
+    .clone()
 }
 
 /// Storage's store under `content`, with its ring-recipient key, both cluster rings sealed to it by the admission
 /// member, and a bootstrap statement signed by `boot_signer`.
 fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair) -> IdentityStore {
+    p9_store_with(w, content, boot_signer, &statement())
+}
+
+/// [`p9_store`] with the bootstrap statement `st`.
+fn p9_store_with(
+    w: &World,
+    content: &TrustBundleContent,
+    boot_signer: &EcdsaKeyPair,
+    st: &TenantBootstrap,
+) -> IdentityStore {
     let mut s = w.storage(content);
     let spki = FileKeyStore::open(&s.key_store)
         .unwrap()
@@ -461,11 +490,7 @@ fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair)
         cp019_token_root: paths[1].clone(),
     });
     let b = w.dir.join("bootstrap");
-    fs::write(
-        &b,
-        sign_bootstrap(&statement(), sign_with(boot_signer)).unwrap(),
-    )
-    .unwrap();
+    fs::write(&b, sign_bootstrap(st, sign_with(boot_signer)).unwrap()).unwrap();
     s.bootstrap_statement = Some(b);
     s
 }
@@ -586,9 +611,23 @@ fn p6_bed(
     Identity,
     nv_stx_types::context::AdmissionRef,
 ) {
+    p6_bed_with(name, &statement())
+}
+
+/// [`p6_bed`] with the bootstrap statement `st`.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn p6_bed_with(
+    name: &str,
+    st: &TenantBootstrap,
+) -> (
+    World,
+    crate::product_start::Checked,
+    Identity,
+    nv_stx_types::context::AdmissionRef,
+) {
     let w = World::new(name);
     let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let s = p9_store_with(&w, &with_boot_member(&w, &boot), &boot, st);
     let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
     let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
     let admission = crate::first_tenant::own_admission(&si).unwrap();
@@ -596,7 +635,7 @@ fn p6_bed(
 }
 
 /// ALLOW over the in-memory metadata double (TEST-ONLY, never integration evidence; a fresh bed's store): the start
-/// claims the latch once, writing exactly one row; a restart with the same statement (another CommitId) and one with the
+/// claims the latch once, writing the latch row and T1's three tenant rows (P9 9b-3); a restart with the same statement (another CommitId) and one with the
 /// statement since expired both answer the latched pair and write nothing; `check-front` for that pair exits 0.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
@@ -621,18 +660,30 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         block_on(start(&mem, &probe, &checked)).unwrap(),
         StartOutcome::Claimed
     ));
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch row alone");
+    assert_eq!(
+        mem.rows.lock().unwrap().len(),
+        P6_CLAIM_ROWS,
+        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b) and the root account's two (root login)"
+    );
+    let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
         block_on(start(&mem, &probe, &checked)).unwrap()
     else {
         panic!("a restart resumes the latched pair")
     };
+    let records = mem.rows_of::<nv_stx_metadata::records::tenant_record::TenantRecord>();
+    assert_eq!(records.len(), 1, "one TenantRecord");
+    assert_eq!(records[0].tenant_id, tenant.as_bytes().to_vec());
     let expired = Checked::Expired(checked.digest());
     assert_eq!(
         block_on(start(&mem, &probe, &expired)).unwrap(),
         StartOutcome::AlreadyLatched { tenant, namespace }
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "nothing more written");
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after_claim,
+        "nothing more written"
+    );
     assert_eq!(
         front_report(&block_on(front(
             &mem, admission, &checked, tenant, namespace
@@ -647,11 +698,17 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         (format!("latch: {tenant} {namespace}"), 0)
     );
     assert_eq!(
-        mem.rows.lock().unwrap().len(),
-        1,
+        *mem.rows.lock().unwrap(),
+        after_claim,
         "read-latch writes nothing"
     );
 }
+
+/// What a fresh bed's claim writes: the 0x2B latch and T1's three tenant rows, 0x01 TenantRecord, 0x02
+/// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`), (P9 9b-3b) the
+/// first ProductRealm 0x03, and (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+const P6_CLAIM_ROWS: usize = 7;
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
 /// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
@@ -686,6 +743,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
     );
     assert!(mem.rows.lock().unwrap().is_empty());
     block_on(start(&mem, &probe, &checked)).unwrap();
+    let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
         block_on(start(&mem, &probe, &checked)).unwrap()
     else {
@@ -698,7 +756,11 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
         ),
         "another statement's digest against the latch is MD_CONFLICT: 78"
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch unchanged");
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after_claim,
+        "the latch and T1's rows unchanged"
+    );
     assert_ne!(tenant, other_t);
     assert_eq!(
         front_report(&block_on(front(
@@ -715,7 +777,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
 /// MED-1 (XO ruling): the latch write is irreversible, so the start re-verifies its own admission immediately before
 /// the claim. DENY: the start's decision revoked since the identity check (the revocation source covers exactly this
 /// admission and generation), or expired since it (the identity's clock two days on), refuses the claim 78 and writes
-/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the one row.
+/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims, writing the latch and T1's three rows.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
 fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
@@ -776,7 +838,32 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
         block_on(start(&mem, &|| probe_under(&covers_none), &checked)).unwrap(),
         StartOutcome::Claimed
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1);
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+}
+
+/// (P9 root login) DENY through the product start: a signed, verified statement whose root verifier is not an Argon2id
+/// PHC within the SEAM-14 §3.4 bounds (here below the floor), or whose root login is outside the §3.3 grammar, is
+/// refused 78 (`Config`) before the latch, and nothing is written. ALLOW is
+/// [`p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it`] (its claim writes the account).
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_a_statement_with_a_bad_root_verifier_or_login_latches_nothing() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+
+    let mut weak = statement();
+    weak.root_password_phc = weak.root_password_phc.replace("m=19456", "m=1024");
+    let mut bad_login = statement();
+    bad_login.root_login = "Acme-Admin".to_owned();
+    for (tag, st) in [("p6-weak-phc", weak), ("p6-bad-login", bad_login)] {
+        let (_w, checked, ident, _) = p6_bed_with(tag, &st);
+        let own = ident.own_admission();
+        let probe = || own.admitted_now().ok();
+        let mem = Mem::default();
+        let r = block_on(start(&mem, &probe, &checked));
+        assert!(matches!(r, Err(StartRefused::Config(_))), "{tag}: {r:?}");
+        assert!(mem.rows.lock().unwrap().is_empty(), "{tag}: no latch row");
+    }
 }
 
 // ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------
@@ -978,6 +1065,8 @@ struct ProductLb {
     store: FileKeyStore,
     chain: Vec<Vec<u8>>,
     decision: Vec<u8>,
+    /// The decision's generation, which the HELLO `admission_ref` names (1; WP-D3-17 L2b: a refreshed lb's is higher).
+    generation: u64,
 }
 
 impl World {
@@ -1003,6 +1092,27 @@ impl World {
             store,
             chain: vec![leaf],
             decision: self.sign(&self.member, &d),
+            generation: 1,
+        }
+    }
+
+    /// (WP-D3-17 L2b coverage) `lb`, made by [`World::product_lb`] with `tag`, re-admitted at `generation` (the lb's
+    /// L2a refresh, on which it re-forms its sessions): the same key and leaf, a new decision.
+    #[cfg(not(feature = "bed-file-identity"))]
+    fn product_lb_refreshed(&self, tag: &str, lb: &ProductLb, generation: u64) -> ProductLb {
+        let store = FileKeyStore::open(self.dir.join(format!("lb-keys-{tag}"))).unwrap();
+        let mut d = self.decision(
+            super::LB_ROLE,
+            leaf_spki_sha256(&lb.chain[0]).unwrap(),
+            LB_NODE,
+            DecisionMode::Production,
+        );
+        d.common.generation = generation;
+        ProductLb {
+            store,
+            chain: lb.chain.clone(),
+            decision: self.sign(&self.member, &d),
+            generation,
         }
     }
 }
@@ -1116,7 +1226,7 @@ fn lb_handshake(
         admission_result: lb.decision.clone(),
         admission_ref: Some(proto::AdmissionRef {
             admission_id: vec![0xA1; 16],
-            generation: 1,
+            generation: lb.generation,
             service: Some(proto::ServiceInstanceRef {
                 node_id: LB_NODE.to_vec(),
                 role: u32::from(super::LB_ROLE),
@@ -1862,6 +1972,31 @@ fn l2_bound_the_per_dispatch_check_refuses_an_expired_own_decision() {
     assert_eq!(exec_admitted_at(own, u64::MAX), Err(ExecExpired::Own));
 }
 
+/// WP-D3-17 L2b, the lb peer's half of the per-Dispatch check (deferred from L2a, now that the lb re-forms its sessions
+/// on a refreshed decision). ALLOW: 1 ms before the lb's `not_after`, not revoked. DENY: at and past its `not_after`
+/// (`ID_ADMISSION_EXPIRED`); revoked by an entry the feed applied (`ID_ADMISSION_REVOKED`), however far its
+/// `not_after`. The revocation callback is asked only for an unexpired decision (no feed read for an expired one).
+#[test]
+fn l2b_the_per_dispatch_check_refuses_an_expired_or_revoked_lb() {
+    use super::{ExecExpired, exec_peer_admitted_at};
+    let peer = NOW_MS + L2_TTL_MS;
+    assert_eq!(exec_peer_admitted_at(peer, peer - 1, || false), Ok(()));
+    assert_eq!(
+        exec_peer_admitted_at(peer, peer, || panic!("expired: no feed read")),
+        Err(ExecExpired::Peer)
+    );
+    assert_eq!(
+        exec_peer_admitted_at(peer, u64::MAX, || false),
+        Err(ExecExpired::Peer)
+    );
+    assert_eq!(
+        exec_peer_admitted_at(u64::MAX, NOW_MS, || true),
+        Err(ExecExpired::PeerRevoked)
+    );
+    assert_eq!(ExecExpired::Peer.code(), IdCode::AdmissionExpired);
+    assert_eq!(ExecExpired::PeerRevoked.code(), IdCode::AdmissionRevoked);
+}
+
 /// L2a review M2 (fail closed), the per-Dispatch check on the identity's clock (`ExecAdmission::check`, the call
 /// `answer_exec` makes) over storage's real verified own decision (valid from `NOW_MS` for a day). DENY: the product
 /// clock's unsynchronised answer (0, `product_start::synced_clock`) is no trusted time and refuses, though the
@@ -1880,6 +2015,8 @@ fn l2_m2_the_per_dispatch_check_refuses_an_unsynchronised_clock() {
     let with = |clock: super::Clock| ExecAdmission {
         own: Arc::clone(&ident.held),
         clock,
+        peer_not_after_ms: u64::MAX,
+        peer_revocation: None,
     };
     // DENY
     assert_eq!(with(unsynced).check(), Err(ExecExpired::NoTrustedTime));
@@ -1966,6 +2103,214 @@ fn l2_bound_storage_rpc_on_an_established_session_follows_storage_s_decision() {
     );
 }
 
+// ---- WP-D3-17 L2b HIGH fix round: the feed watch on the product path (the XO's HIGH 2; SEAM-19 conditions (b), (d)) --
+
+/// The feed's test clock: the identity's injected time.
+fn feed_now() -> u64 {
+    NOW_MS
+}
+
+/// A feed entry revoking every decision of `node` (SEAM-13 §3.16 subject `Node`, no key-epoch bound).
+#[cfg(not(feature = "bed-file-identity"))]
+fn revoke_node(node: [u8; 16]) -> nv_stx_identity::revocation::RevocationEntry {
+    nv_stx_identity::revocation::RevocationEntry {
+        id: [0xE6; 16],
+        subject: nv_stx_identity::revocation::Subject::Node {
+            node_id: node,
+            below_key_epoch: None,
+        },
+        reason: 1,
+        effective_generation: 1,
+        effective_from_ms: NOW_MS - 1,
+        issued_by: MEMBER_ID,
+    }
+}
+
+/// `s` as the product `[identity.store]` table (the paths the test world wrote).
+#[cfg(not(feature = "bed-file-identity"))]
+fn store_table(s: &IdentityStore) -> serde_json::Value {
+    let hex: String = s
+        .root_spki_sha256
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let p = |p: &std::path::Path| p.to_str().unwrap().to_owned();
+    serde_json::json!({
+        "root_spki_sha256": hex,
+        "trust_bundle": p(&s.trust_bundle),
+        "service_cert_chain": p(&s.service_cert_chain),
+        "key_store": p(&s.key_store),
+        "admission_result": p(&s.admission_result),
+    })
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b) (absence is explicit), on the product identity in every build.
+/// DENY: no `[identity.feed]` with a production identity (its verified bundle's domain `prod`) refuses, naming
+/// `identity.feed`, and raises no advisory. ALLOW, one input departing (the admitted identity's trust domain, a `dev-*`
+/// one): the start goes on with no feed and the advisory `revocation_feed_unconfigured`, an advisory never a reason
+/// (`STATUS=` names it under "advisories").
+#[test]
+fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-absent");
+    let s = w.storage(&w.content());
+    // DENY
+    let mut prod = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = prod.configure_feed(None, feed_now).unwrap_err();
+    assert!(e.0.starts_with("identity.feed"), "{e}");
+    assert!(prod.feed.is_none());
+    assert!(prod.feed_state().advisories().is_empty());
+    // ALLOW
+    let mut dev = Identity::load_product(&s, at_now, "test").unwrap();
+    dev.peers.trust_domain = "dev-0123456789abcdef".to_owned();
+    dev.configure_feed(None, feed_now).unwrap();
+    assert!(dev.feed.is_none());
+    assert_eq!(
+        dev.feed_state().advisories(),
+        vec![AdvisoryCode::RevocationFeedUnconfigured]
+    );
+    assert_eq!(
+        super::feed_status(&dev.feed_state()),
+        "; advisories: revocation_feed_unconfigured"
+    );
+    // S4.17: the STATUS= line as serve.rs sends it (time part, feed part, then engines::status_text's "; data=..."
+    // verdict) reads back to the advisories in the agent, and a line without the part reads none
+    let line = format!(
+        "serving; t2 ok{}; data=ready",
+        super::feed_status(&dev.feed_state())
+    );
+    assert_eq!(
+        AdvisoryCode::from_status(&line),
+        vec![AdvisoryCode::RevocationFeedUnconfigured]
+    );
+    let line = format!(
+        "serving; t2 ok{}; data=not_ready (pools_not_open)",
+        super::feed_status(&prod.feed_state())
+    );
+    assert!(AdvisoryCode::from_status(&line).is_empty());
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (b), B1 (nv-stx): the dev/prod decision is the admitted identity's,
+/// never a free-text configuration value. DENY: a production-admitted node (bundle domain `prod`) whose product
+/// `node.toml` is full of dev-looking strings (every `identity.store` path under a `dev-0123456789abcdef` directory,
+/// `dev-*` topology labels) and has no `[identity.feed]` is still refused with exit 78, through the product start's own
+/// step (`serve::product_feed`).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_a_production_node_with_dev_looking_config_still_refuses_without_the_feed() {
+    let w = World::new("dev-0123456789abcdef");
+    let s = w.storage(&w.content());
+    let cfg = crate::config::tests::product_config(
+        serde_json::json!({ "store": store_table(&s) }),
+        serde_json::json!({
+            "site": "dev-0123456789abcdef",
+            "rack": "dev-bed",
+            "server": "dev-storage-0"
+        }),
+    )
+    .unwrap();
+    assert!(cfg.identity_feed.is_none());
+    assert!(
+        cfg.identity_store
+            .as_ref()
+            .unwrap()
+            .trust_bundle
+            .to_str()
+            .unwrap()
+            .contains("dev-0123456789abcdef")
+    );
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = crate::serve::product_feed(&mut ident, &cfg, feed_now).unwrap_err();
+    assert_eq!(e.exit_code(), 78, "{e}");
+    assert!(e.to_string().contains("identity.feed"), "{e}");
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b, the SEAM-19 key owner's condition (d): a product-feature build (no bed feature) parses
+/// `[identity.feed]` from its product configuration, starts the watch on the product identity (the bundle's feed-sign
+/// member as the voter's key, storage's product leaf and key store for the client; the voter never answers, so the
+/// feed stays never-read: the advisory `revocation_feed_stale`, never a refusal), and refuses a revoked peer. ALLOW: an
+/// unrevoked lb's decision passes the HELLO check and the per-request checks (Dispatch's and META/`BindRelayPool`'s) on
+/// the stale feed. DENY, after an entry revoking the lb's node is applied to that running feed: the same decision at
+/// HELLO is `ID_ADMISSION_REVOKED`, and the per-request checks of the session formed before it refuse (`PeerRevoked`).
+/// DENY: a feed whose `cluster_id` is not the verified bundle's is refused at start.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_product_build_parses_the_feed_starts_the_watch_and_refuses_a_revoked_lb() {
+    use super::{ExecAdmission, ExecExpired, RevocationCheck};
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-product-feed");
+    let s = w.storage(&w.content());
+    let voter = NodeId::from_bytes([0x11; 16]).unwrap().to_text();
+    let topology = serde_json::json!({ "site": "s1", "rack": "r1", "server": "storage-0" });
+    let cfg = crate::config::tests::product_config(
+        serde_json::json!({
+            "store": store_table(&s),
+            "feed": crate::config::tests::feed_values(MEMBER_ID, &voter, CLUSTER),
+        }),
+        topology.clone(),
+    )
+    .unwrap();
+    assert!(cfg.identity_feed.is_some(), "parsed in a product build");
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    crate::serve::product_feed(&mut ident, &cfg, feed_now).unwrap();
+    assert!(ident.feed.is_some(), "the watch runs");
+    assert_eq!(
+        ident.feed_state().advisories(),
+        vec![AdvisoryCode::RevocationFeedStale],
+        "never read yet: stale, an advisory"
+    );
+    // ALLOW: an unrevoked lb on the stale feed
+    let (chain, d) = w.lb(
+        &w.svc_ca,
+        super::LB_ROLE,
+        &w.member,
+        DecisionMode::Production,
+    );
+    let (_, v) = verify_lb_credentials(&ident, &chain, &d).expect("admitted on a stale feed");
+    let admitted = ExecAdmission {
+        own: Arc::clone(&ident.held),
+        clock: at_now,
+        peer_not_after_ms: v.decision.common.not_after_ms,
+        peer_revocation: ident.feed.as_ref().map(|f| {
+            (
+                Arc::clone(f),
+                Arc::new(RevocationCheck::new(v.decision.clone())),
+            )
+        }),
+    };
+    assert_eq!(admitted.check(), Ok(()));
+    assert_eq!(admitted.check_peer(), Ok(()));
+    // the lb is revoked: an entry the running feed applied
+    ident
+        .feed_client()
+        .unwrap()
+        .test_enforce(&[revoke_node(LB_NODE)])
+        .unwrap();
+    // DENY
+    assert_eq!(
+        id_code(verify_lb_credentials(&ident, &chain, &d)),
+        code(IdCode::AdmissionRevoked)
+    );
+    assert_eq!(admitted.check(), Err(ExecExpired::PeerRevoked));
+    assert_eq!(admitted.check_peer(), Err(ExecExpired::PeerRevoked));
+    assert_eq!(ExecExpired::PeerRevoked.code(), IdCode::AdmissionRevoked);
+    // DENY: another cluster's feed
+    let other = crate::config::tests::product_config(
+        serde_json::json!({
+            "store": store_table(&s),
+            "feed": crate::config::tests::feed_values(MEMBER_ID, &voter, [0x5D; 16]),
+        }),
+        topology,
+    )
+    .unwrap();
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let e = crate::serve::product_feed(&mut ident, &other, feed_now).unwrap_err();
+    assert!(e.to_string().contains("identity.feed.cluster_id"), "{e}");
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
 // ---- S5.6-3a slice 1a: storage.rpc (SEAM-12 0x0020) over TCP and tls.service mTLS ------------------------------------
 
 use std::io::{Read as _, Write as _};
@@ -1997,6 +2342,8 @@ struct TlsLb {
     store: Arc<FileKeyStore>,
     chain: Vec<Vec<u8>>,
     decision: Vec<u8>,
+    /// The decision's generation, which the HELLO `admission_ref` names (1; WP-D3-17 L2b: a refreshed lb's is higher).
+    generation: u64,
 }
 
 impl World {
@@ -2088,6 +2435,26 @@ impl World {
             store: Arc::new(store),
             chain: vec![leaf],
             decision: self.sign(signer, &d),
+            generation: 1,
+        }
+    }
+
+    /// (WP-D3-17 L2b coverage) `lb` re-admitted by the member at `generation` (the lb's L2a refresh, on which it
+    /// re-forms its sessions): the same key and leaf (its admission URI names the same admission), a new decision.
+    #[cfg(not(feature = "bed-file-identity"))]
+    fn lb_tls_refreshed(&self, lb: &TlsLb, generation: u64) -> TlsLb {
+        let mut d = self.decision(
+            super::LB_ROLE,
+            leaf_spki_sha256(&lb.chain[0]).unwrap(),
+            LB_NODE,
+            DecisionMode::Production,
+        );
+        d.common.generation = generation;
+        TlsLb {
+            store: Arc::clone(&lb.store),
+            chain: lb.chain.clone(),
+            decision: self.sign(&self.member, &d),
+            generation,
         }
     }
 
@@ -2237,7 +2604,7 @@ fn tcp_session(
         admission_result: lb.decision.clone(),
         admission_ref: Some(proto::AdmissionRef {
             admission_id: ADMISSION.to_vec(),
-            generation: 1,
+            generation: lb.generation,
             service: Some(proto::ServiceInstanceRef {
                 node_id: LB_NODE.to_vec(),
                 role: u32::from(super::LB_ROLE),
@@ -2589,4 +2956,315 @@ fn the_storage_rpc_plan_binds_the_control_address_only() {
     assert!(plan(&rpc("eth1", "0.0.0.0", None)).is_err());
     assert!(plan(&rpc("eth1", "::", None)).is_err());
     assert!(plan(&rpc("tmfifo_net0", "192.168.100.2", None)).is_err());
+}
+
+// ---- WP-D3-17 L2b coverage (the XO's cells before the PR): a stale feed alerts and never refuses; revoked and expired
+// ---- are refused on every path
+
+/// `ident`'s feed over `[identity.feed]` beside its store `s`, started by the product start's own step
+/// (`serve::product_feed`): the world's one feed-sign member as the voter, at a loopback port nothing answers on, so the
+/// feed stays never read: stale, the advisory `revocation_feed_stale`.
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2b_stale_feed(ident: &mut Identity, s: &IdentityStore) -> Arc<super::RunningFeed> {
+    use nv_stx_config::readiness::AdvisoryCode;
+    let voter = NodeId::from_bytes([0x11; 16]).unwrap().to_text();
+    let cfg = crate::config::tests::product_config(
+        serde_json::json!({
+            "store": store_table(s),
+            "feed": crate::config::tests::feed_values(MEMBER_ID, &voter, CLUSTER),
+        }),
+        serde_json::json!({ "site": "s1", "rack": "r1", "server": "storage-0" }),
+    )
+    .unwrap();
+    crate::serve::product_feed(ident, &cfg, feed_now).unwrap();
+    let feed = Arc::clone(ident.feed.as_ref().expect("harness: the watch runs"));
+    assert!(feed.client.is_stale(), "harness: never read, stale");
+    assert!(
+        feed.advisories()
+            .contains(&AdvisoryCode::RevocationFeedStale),
+        "harness: the stale alert is an advisory"
+    );
+    feed
+}
+
+/// One Unix session on `listener` (at `path`) against the acceptor context `ctx`: storage's half on a thread through
+/// [`super::serve_admitted`] (as [`one_session_with`]), the lb's half here as `lb`, one REQUEST once Ready.
+#[cfg(not(feature = "bed-file-identity"))]
+fn l2b_unix_session(
+    w: &World,
+    path: &std::path::Path,
+    listener: &SeqpacketListener,
+    ctx: &Arc<ProcessCtx>,
+    lb: &ProductLb,
+) -> Saw {
+    let stop = Arc::new(AtomicBool::new(false));
+    let lb_sock = connect(path).unwrap();
+    let server = listener.accept().unwrap();
+    let (c, st) = (Arc::clone(ctx), Arc::clone(&stop));
+    let t = std::thread::spawn(move || {
+        let cred = server.peer_cred().unwrap();
+        let pid = u32::try_from(cred.pid).unwrap();
+        super::serve_admitted(server, cred, pid, &c, &st);
+    });
+    let saw = lb_handshake(w, lb, &lb_sock, path, &[proto::Envelope::default()]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(lb_sock);
+    t.join().unwrap();
+    saw
+}
+
+/// WP-D3-17 L2b coverage, storage refusing a revoked lb over Unix (`rpc.sock`), end to end through the product
+/// acceptor's real HELLO on one identity whose feed is STALE throughout (never read). Storage has no notion of an initial
+/// or a re-established session: each is a new HELLO from the lb, so both are one row; a re-formed session (the lb's L2a
+/// refresh) is a new HELLO with the lb's refreshed decision (generation 2, same key and leaf).
+/// - ALLOW: a new session and a re-formed one are Ready (a REQUEST answered): a stale feed never refuses.
+/// - DENY, once the running feed applied an entry revoking the lb's node (still stale): a new (initial or
+///   re-established) session and a re-formed one are each refused at HELLO with `ID_ADMISSION_REVOKED`, never Ready.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_stale_feed_a_revoked_lb_is_refused_at_every_unix_hello_and_a_valid_one_is_served() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-unix-cells");
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    let path = w.dir.join("rpc.sock");
+    let listener = SeqpacketListener::bind(&path, 0o660).unwrap();
+    let ctx = Arc::new(
+        ProcessCtx::new(
+            ident,
+            &path,
+            topology(),
+            None,
+            PeerRule::Account { lb: u32::MAX - 1 },
+        )
+        .unwrap(),
+    );
+    let lb = w.product_lb("l2b-unix", &w.svc_ca, super::LB_ROLE);
+    let reformed = w.product_lb_refreshed("l2b-unix", &lb, 2);
+    let served = Saw::Ready {
+        statuses: vec![nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()],
+    };
+    // ALLOW, stale
+    for (phase, who) in [("new", &lb), ("re-formed", &reformed)] {
+        assert_eq!(
+            l2b_unix_session(&w, &path, &listener, &ctx, who),
+            served,
+            "ALLOW {phase}"
+        );
+    }
+    // the lb's node revoked by an entry the running feed applied; the feed stays stale
+    feed.client.test_enforce(&[revoke_node(LB_NODE)]).unwrap();
+    assert!(feed.client.is_stale());
+    assert_eq!(feed.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
+    // DENY
+    let revoked = Saw::Refused(nv_stx_errors::id::ID_ADMISSION_REVOKED.get());
+    for (phase, who) in [
+        ("new (initial or re-established)", &lb),
+        ("re-formed", &reformed),
+    ] {
+        assert_eq!(
+            l2b_unix_session(&w, &path, &listener, &ctx, who),
+            revoked,
+            "DENY {phase}"
+        );
+    }
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b coverage, storage refusing a revoked lb over `storage.rpc` (loopback TCP and `tls.service` mTLS, the
+/// real TCP acceptor), its identity's feed STALE throughout (never read).
+/// - ALLOW: a new session and a re-formed one (the lb's refreshed decision, generation 2) are Ready (a REQUEST
+///   answered `METHOD_UNSUPPORTED`): a stale feed never refuses.
+/// - DENY, once the running feed applied an entry revoking the lb's node (still stale): a new (initial or
+///   re-established) session and a re-formed one are each refused at HELLO with `ID_ADMISSION_REVOKED`, never Ready.
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_stale_feed_a_revoked_lb_is_refused_at_every_storage_rpc_hello_and_a_valid_one_is_served() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new_tls("l2b-tcp-cells");
+    let s = w.storage_tls(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    let tls = ident.rpc_tls_config().unwrap();
+    let ctx = Arc::new(product_ctx_from(ident, &w.dir.join("rpc.sock")));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = super::tcp::TcpAcceptor::spawn(listener, ctx, tls, true).unwrap();
+    let lb = w.lb_tls("l2b", &w.svc_ca, (LB_NODE, "lb"), super::LB_ROLE, &w.member);
+    let reformed = w.lb_tls_refreshed(&lb, 2);
+    let served = TcpSaw::Ready {
+        statuses: vec![nv_stx_rpc::status::RpcStatus::MethodUnsupported.to_wire()],
+    };
+    // ALLOW, stale
+    for (phase, who) in [("new", &lb), ("re-formed", &reformed)] {
+        assert_eq!(tcp_session(&w, who, addr, None), served, "ALLOW {phase}");
+    }
+    // the lb's node revoked by an entry the running feed applied; the feed stays stale
+    feed.client.test_enforce(&[revoke_node(LB_NODE)]).unwrap();
+    assert!(feed.client.is_stale());
+    assert_eq!(feed.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
+    // DENY
+    let revoked = TcpSaw::Refused(nv_stx_errors::id::ID_ADMISSION_REVOKED.get());
+    for (phase, who) in [
+        ("new (initial or re-established)", &lb),
+        ("re-formed", &reformed),
+    ] {
+        assert_eq!(tcp_session(&w, who, addr, None), revoked, "DENY {phase}");
+    }
+    drop(acceptor);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// WP-D3-17 L2b coverage: a stale feed never extends an expired decision on storage's side, and storage's own admission
+/// (the input of `scc_metadata::ProductHandler::live`, `admitted_now().ok()`) follows the applied entries on it. One
+/// product identity started on a short-lived agent-served decision ([`L2_TTL_MS`]), its feed stale throughout.
+/// - ALLOW, inside both lifetimes: the lb's decision passes HELLO, the per-Dispatch check passes, and storage's own
+///   admission is admitted (so `live()` carries it and the grant can be minted).
+/// - DENY, three seconds on: the lb's HELLO is `ID_ADMISSION_EXPIRED`; storage's own admission is `Expired` (`live()`
+///   gives no admission); the per-Dispatch check refuses for storage's own expiry (`ExecExpired::Own`); once storage's
+///   own decision is refreshed, the lb's expired decision alone refuses the Dispatch and the META/`BindRelayPool` check
+///   (`ExecExpired::Peer`), while storage's own refreshed admission is admitted again (ALLOW).
+/// - DENY: an entry revoking storage's own node, applied on the stale feed, refuses its own admission (`Revoked`).
+#[cfg(not(feature = "bed-file-identity"))]
+#[test]
+fn l2b_stale_feed_never_extends_an_expired_decision_and_the_own_admission_follows_its_entries() {
+    use super::{ExecAdmission, ExecExpired, RevocationCheck};
+    use crate::own_admission::NotAdmitted;
+    use nv_stx_config::readiness::AdvisoryCode;
+    let w = World::new("l2b-stale-expired");
+    let s = w.storage(&w.content());
+    let last = served_for(&w, &s, &w.member, |d| {
+        d.common.not_after_ms = NOW_MS + L2_TTL_MS;
+    });
+    let (mut ident, _) = Identity::load_product_from(&s, at_now, "test", Some(&last)).unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    // the own decision lives L2_TTL_MS, not above the 120 s threshold: the lifetime check's advisory beside the stale one
+    assert_eq!(
+        feed.advisories(),
+        vec![
+            AdvisoryCode::RevocationFeedStale,
+            AdvisoryCode::RevocationFeedStalenessNotBelowAdmissionLifetime
+        ]
+    );
+    // the lb: a leaf for a day, a decision for L2_TTL_MS
+    let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+    let leaf = w
+        .svc_ca
+        .issue_leaf(
+            key.public_key().as_ref(),
+            "lb",
+            Some(&uri(LB_NODE, "lb")),
+            NOW_S - 300,
+            NOW_S + 86_400,
+        )
+        .unwrap();
+    let mut d = w.decision(
+        super::LB_ROLE,
+        leaf_spki_sha256(&leaf).unwrap(),
+        LB_NODE,
+        DecisionMode::Production,
+    );
+    d.common.not_after_ms = NOW_MS + L2_TTL_MS;
+    let peer = w.sign(&w.member, &d);
+    let chain = vec![leaf];
+    let (_, v) = verify_lb_credentials(&ident, &chain, &peer).expect("ALLOW: admitted, stale feed");
+    let held = Arc::clone(&ident.held);
+    let admitted = |clock: super::Clock| ExecAdmission {
+        own: Arc::clone(&held),
+        clock,
+        peer_not_after_ms: v.decision.common.not_after_ms,
+        peer_revocation: Some((
+            Arc::clone(&feed),
+            Arc::new(RevocationCheck::new(v.decision.clone())),
+        )),
+    };
+    // ALLOW
+    assert_eq!(admitted(at_now).check(), Ok(()));
+    assert!(ident.own_admission().admitted_now().is_ok());
+    // DENY: expired, the feed still stale
+    ident.clock = three_s_on;
+    assert_eq!(
+        id_code(verify_lb_credentials(&ident, &chain, &peer)),
+        code(IdCode::AdmissionExpired)
+    );
+    assert_eq!(
+        ident.own_admission().admitted_now(),
+        Err(NotAdmitted::Expired)
+    );
+    assert_eq!(admitted(three_s_on).check(), Err(ExecExpired::Own));
+    let fresh = served_for(&w, &s, &w.member, |d| d.common.generation = 3);
+    assert_eq!(ident.accept_served(&fresh), Ok(3));
+    assert_eq!(admitted(three_s_on).check(), Err(ExecExpired::Peer));
+    assert_eq!(admitted(three_s_on).check_peer(), Err(ExecExpired::Peer));
+    // ALLOW: storage's own refreshed admission on the stale feed
+    assert!(ident.own_admission().admitted_now().is_ok());
+    // DENY: storage's own node revoked by an applied entry, the feed still stale
+    feed.client
+        .test_enforce(&[revoke_node(STORAGE_NODE)])
+        .unwrap();
+    assert_eq!(
+        ident.own_admission().admitted_now(),
+        Err(NotAdmitted::Revoked)
+    );
+    assert!(feed.client.is_stale());
+    // the refreshed own decision lives 10 min: the lifetime advisory cleared, the stale one stays
+    assert_eq!(feed.advisories(), vec![AdvisoryCode::RevocationFeedStale]);
+    let _ = fs::remove_dir_all(&w.dir);
+}
+
+/// q122 at the SCC session (XO, 14 Nov 2026): `internal.auz.session_resolve`'s live view
+/// (`scc_metadata::session_live`, the whole of `ProductHandler::live`) over storage's shared own admission, its feed
+/// stale (never read) throughout.
+/// - ALLOW: the view carries storage's admission, and the same shared feed carries the `revocation_feed_stale` alert:
+///   a stale feed alerts and never refuses.
+/// - DENY: an entry revoking storage's own node, applied on the still-stale feed, leaves the view with no admission
+///   (the kernel refuses the grant), the alert still raised.
+#[cfg(all(
+    not(feature = "bed-file-identity"),
+    feature = "provider-cp-019",
+    feature = "data-path"
+))]
+#[test]
+fn q122_stale_feed_the_scc_session_live_view_keeps_the_admission_and_the_feed_alerts() {
+    use nv_stx_config::readiness::AdvisoryCode;
+    use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+    let w = World::new("q122-scc-live");
+    let s = w.storage(&w.content());
+    let mut ident = Identity::load_product(&s, at_now, "test").unwrap();
+    let feed = l2b_stale_feed(&mut ident, &s);
+    let own = ident.own_admission();
+    let admitted = own
+        .admitted_now()
+        .expect("harness: storage's own decision is current");
+    let issuer = ServiceInstanceRef {
+        node: NodeId::from_bytes(STORAGE_NODE).unwrap(),
+        role: ServiceRole::Storage,
+    };
+    let local = nv_stx_kernel::authority::LocalService {
+        issuer,
+        admission: admitted,
+    };
+    // ALLOW: admitted on the stale feed, and the shared feed alerts
+    let live = crate::scc_metadata::session_live(&own, local);
+    assert_eq!(live.admission, Some(admitted));
+    assert!(feed.client.is_stale());
+    assert!(
+        feed.advisories()
+            .contains(&AdvisoryCode::RevocationFeedStale)
+    );
+    // DENY: storage's own node revoked by an applied entry, the feed still stale and still alerting
+    feed.client
+        .test_enforce(&[revoke_node(STORAGE_NODE)])
+        .unwrap();
+    assert_eq!(
+        crate::scc_metadata::session_live(&own, local).admission,
+        None
+    );
+    assert!(feed.client.is_stale());
+    assert!(
+        feed.advisories()
+            .contains(&AdvisoryCode::RevocationFeedStale)
+    );
+    let _ = fs::remove_dir_all(&w.dir);
 }

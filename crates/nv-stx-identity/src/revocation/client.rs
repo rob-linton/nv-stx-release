@@ -23,6 +23,11 @@
 //! **What a consumer reads.** [`FeedClient::is_fresh`] is rule 3 (the age of the last applied message's
 //! `issued_at_ms`, never its arrival); [`FeedClient::with_view`] gives the view to `RevocationView::verify_decision`.
 //! A refused message changes nothing, so the view only ever holds verified state.
+//!
+//! **The watch** (WP-D3-17 L2b, [`super::watch`]). A second thread looks at the feed every `WATCH_TICK` and raises the
+//! stale alert (a WARN per crossing, a reminder every minute); [`FeedClient::is_stale`] is the readiness reason's input,
+//! [`FeedClient::age_seconds`] the gauge, and [`FeedClient::revision`] the per-Dispatch check's O(1) key. A stale feed is
+//! never a refusal: the consumer keeps serving on unexpired admissions and every entry already applied.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -37,6 +42,7 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use super::RevocationView;
 use super::quorum::{QuorumRead, Voter};
+use super::watch::{Alarm, Health, WATCH_TICK};
 use crate::decision::MemberKey;
 use crate::keystore::ServiceKeyStore;
 use crate::tls::mgmt::KeyStoreTlsKey;
@@ -136,49 +142,228 @@ pub fn svc_leaf_client_config(
         .map_err(|_| "verifier.api client configuration")
 }
 
-/// A running feed client; dropping it stops the thread after its current read.
+/// The view and what every apply records beside it ([`Health`]).
+#[derive(Debug)]
+struct Shared {
+    view: Mutex<RevocationView>,
+    health: Health,
+}
+
+impl Shared {
+    /// Runs `f` on the locked view, then records its entry count (still under the lock, so the count never runs ahead of
+    /// the entries a reader finds).
+    fn update<R>(&self, f: impl FnOnce(&mut RevocationView) -> R) -> R {
+        let mut v = self.view.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = f(&mut v);
+        self.health.entries(v.entries().len());
+        r
+    }
+}
+
+/// A running feed client; dropping it stops its threads after their current step.
 #[derive(Debug)]
 pub struct FeedClient {
-    view: Arc<Mutex<RevocationView>>,
+    shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
     now_ms: fn() -> u64,
+    max_staleness_ms: u64,
 }
 
 impl FeedClient {
-    /// Starts the client thread.
+    /// Starts the client thread, with no stale alert: a consumer whose own rule decides what a stale feed means
+    /// (nv-stx-kms's `KmsAdmin` check). nv-stx-storage, nv-stx-lb and nv-stx-agent use [`FeedClient::spawn_alerting`].
     ///
     /// # Errors
     /// `InvalidInput` for no voter, more than `MAX_MEMBER_KEYS`, or a member or key named twice; otherwise the thread
     /// could not be started.
     pub fn spawn(cfg: FeedClientConfig) -> std::io::Result<FeedClient> {
+        Self::start(cfg, false)
+    }
+
+    /// [`FeedClient::spawn`] plus the watch thread (WP-D3-17 L2b, operator ruling q122: the stale alert of
+    /// [`super::watch`], its WARN and the gauge [`super::watch::FEED_AGE_METRIC`], whose registry row names exactly the
+    /// services that alert: storage, the lb and the agent).
+    ///
+    /// # Errors
+    /// As [`FeedClient::spawn`].
+    pub fn spawn_alerting(cfg: FeedClientConfig) -> std::io::Result<FeedClient> {
+        Self::start(cfg, true)
+    }
+
+    fn start(cfg: FeedClientConfig, alerting: bool) -> std::io::Result<FeedClient> {
         let read = quorum_read(&cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let view = Arc::new(Mutex::new(RevocationView::new(
-            &cfg.trust_domain,
-            cfg.cluster_id,
-        )));
+        let shared = Arc::new(Shared {
+            view: Mutex::new(RevocationView::new(&cfg.trust_domain, cfg.cluster_id)),
+            health: Health::default(),
+        });
         let stop = Arc::new(AtomicBool::new(false));
-        let now_ms = cfg.now_ms;
-        let (v, s) = (Arc::clone(&view), Arc::clone(&stop));
+        let (now_ms, max_staleness_ms) = (cfg.now_ms, cfg.max_staleness_ms);
+        let client = FeedClient {
+            shared: Arc::clone(&shared),
+            stop: Arc::clone(&stop),
+            now_ms,
+            max_staleness_ms,
+        };
+        if alerting {
+            let watcher = FeedClient {
+                shared: Arc::clone(&shared),
+                stop: Arc::clone(&stop),
+                now_ms,
+                max_staleness_ms,
+            };
+            std::thread::Builder::new()
+                .name("revocation-feed-watch".into())
+                .spawn(move || watch(&watcher))?;
+        }
+        let s = Arc::clone(&stop);
         std::thread::Builder::new()
             .name("revocation-feed".into())
-            .spawn(move || run(&cfg, read, &v, &s))?;
-        Ok(FeedClient { view, stop, now_ms })
+            .spawn(move || run(&cfg, read, &shared, &s))?;
+        Ok(client)
     }
 
     /// §3.16 rule 3: a snapshot is held and the last applied message is at most `max_staleness_ms` old, on the
     /// configured clock.
     pub fn is_fresh(&self, max_staleness_ms: u64) -> bool {
         let now = (self.now_ms)();
-        self.view
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_fresh(now, max_staleness_ms)
+        self.with_view(|v| v.is_fresh(now, max_staleness_ms))
+    }
+
+    /// WP-D3-17 L2b: the feed is stale at the configured `identity.feed.max_staleness_s`, or holds no snapshot yet (a
+    /// fresh start that has not read the feed is stale: alert and serve). An alert only, never a refusal.
+    pub fn is_stale(&self) -> bool {
+        !self.is_fresh(self.max_staleness_ms)
+    }
+
+    /// The configured `identity.feed.max_staleness_s`, in milliseconds.
+    pub fn max_staleness_ms(&self) -> u64 {
+        self.max_staleness_ms
+    }
+
+    /// The gauge [`super::watch::FEED_AGE_METRIC`]: whole seconds since the last applied snapshot or watch message, on
+    /// the monotonic clock; `None` until the first (never a fake 0 or a huge value).
+    pub fn age_seconds(&self) -> Option<u64> {
+        self.shared
+            .health
+            .last_applied()
+            .map(|(at, _)| at.elapsed().as_secs())
+    }
+
+    /// The generation the last applied snapshot or watch message left; `None` until the first.
+    pub fn last_applied_seq(&self) -> Option<u64> {
+        self.shared.health.last_applied().map(|(_, g)| g)
+    }
+
+    /// The applied set's revision (its entry count, which only grows): one atomic load, for
+    /// [`super::watch::RevocationCheck`].
+    pub fn revision(&self) -> u64 {
+        self.shared.health.revision()
     }
 
     /// Runs `f` on the current view.
     pub fn with_view<R>(&self, f: impl FnOnce(&RevocationView) -> R) -> R {
-        f(&self.view.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&self
+            .shared
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// Unit-test support: a client with no thread, fed through the same apply path as the running one.
+#[cfg(test)]
+impl FeedClient {
+    pub(crate) fn detached(
+        trust_domain: &str,
+        cluster_id: [u8; 16],
+        max_staleness_ms: u64,
+        now_ms: fn() -> u64,
+    ) -> FeedClient {
+        FeedClient {
+            shared: Arc::new(Shared {
+                view: Mutex::new(RevocationView::new(trust_domain, cluster_id)),
+                health: Health::default(),
+            }),
+            stop: Arc::new(AtomicBool::new(true)),
+            now_ms,
+            max_staleness_ms,
+        }
+    }
+
+    /// One message applied as the client thread applies it (the entry count, then the apply record).
+    pub(crate) fn apply_for_test(
+        &self,
+        bytes: &[u8],
+        keys: &[MemberKey<'_>],
+    ) -> Result<u64, super::FeedError> {
+        let now = (self.now_ms)();
+        let g = self.shared.update(|v| v.apply_at(bytes, keys, now, 0))?;
+        self.shared.health.applied(g);
+        Ok(g)
+    }
+
+    /// The watch thread's own loop ([`watch`]) run on the calling thread for about `d`, then stopped, so a test's
+    /// thread-scoped subscriber sees exactly what the watch thread logs (WP-D3-17 L2b coverage: the stale WARN).
+    pub(crate) fn watch_here_for(&self, d: std::time::Duration) {
+        self.stop.store(false, Ordering::Relaxed);
+        let stop = Arc::clone(&self.stop);
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(d);
+            stop.store(true, Ordering::Relaxed);
+        });
+        watch(self);
+        let _ = timer.join();
+    }
+}
+
+/// Consumer test support (WP-D3-17 L2b, the SEAM-19 key owner's condition (d): a consumer's unit test holds a revoked
+/// peer against its real per-request check). Test tooling only: feature `bed-test-pki`, which only `[dev-dependencies]`
+/// enable, so no product or bed binary has it.
+#[cfg(any(test, feature = "bed-test-pki"))]
+impl FeedClient {
+    /// A client with no thread over an empty view (no snapshot: stale), as a consumer's test feed.
+    pub fn test_detached(
+        trust_domain: &str,
+        cluster_id: [u8; 16],
+        max_staleness_ms: u64,
+        now_ms: fn() -> u64,
+    ) -> FeedClient {
+        FeedClient {
+            shared: Arc::new(Shared {
+                view: Mutex::new(RevocationView::new(trust_domain, cluster_id)),
+                health: Health::default(),
+            }),
+            stop: Arc::new(AtomicBool::new(true)),
+            now_ms,
+            max_staleness_ms,
+        }
+    }
+
+    /// `entries` enforced as a restart-read answer's are on receipt ([`RevocationView::enforce`], the entry count moving
+    /// with them), on this client's view whether or not its thread runs: the test stand-in for a verified feed message.
+    ///
+    /// # Errors
+    /// As [`RevocationView::enforce`].
+    pub fn test_enforce(&self, entries: &[super::RevocationEntry]) -> Result<(), super::FeedError> {
+        self.shared.update(|v| v.enforce(entries))
+    }
+}
+
+/// The watch thread: every [`WATCH_TICK`], the stale alert's next step (module `watch`), until the client is dropped.
+fn watch(c: &FeedClient) {
+    let mut alarm = Alarm::default();
+    while !c.stop.load(Ordering::Relaxed) {
+        // SEAM-13 INV-ID-10: (L2b) a stale feed is an alert (WARN, readiness reason, gauge), never a refusal
+        if let Some(e) = alarm.step(c.is_stale(), std::time::Instant::now()) {
+            super::watch::log(
+                e,
+                c.age_seconds(),
+                c.max_staleness_ms / 1000,
+                c.last_applied_seq(),
+            );
+        }
+        std::thread::sleep(WATCH_TICK);
     }
 }
 
@@ -205,14 +390,9 @@ fn quorum_read(cfg: &FeedClientConfig) -> Result<QuorumRead, super::FeedError> {
     )
 }
 
-fn run(
-    cfg: &FeedClientConfig,
-    mut read: QuorumRead,
-    view: &Mutex<RevocationView>,
-    stop: &AtomicBool,
-) {
+fn run(cfg: &FeedClientConfig, mut read: QuorumRead, view: &Shared, stop: &AtomicBool) {
     // SEAM-13 INV-ID-10: (r10) the first snapshot after a start is a majority read; until it completes the view
-    // holds no generation, so every rule 3 check refuses as stale
+    // holds no generation, so rule 3 reads it as stale (L2b: an alert, never a refusal)
     let mut backoff = BACKOFF_MIN;
     'restart: loop {
         for (i, voter) in cfg.voters.iter().enumerate() {
@@ -228,11 +408,7 @@ fn run(
             match answer {
                 // SEAM-13 INV-ID-10: (r11) an answer's entries are enforced on receipt, before the quorum
                 Ok(entries) => {
-                    if let Err(e) = view
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .enforce(&entries)
-                    {
+                    if let Err(e) = view.update(|v| v.enforce(&entries)) {
                         tracing::warn!(reason = %e, "restart-read entries not enforced");
                     }
                 }
@@ -241,12 +417,9 @@ fn run(
                 }
             }
             if let Some(q) = read.complete((cfg.now_ms)()) {
-                match view
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .install_quorum(&q)
-                {
+                match view.update(|v| v.install_quorum(&q)) {
                     Ok(g) => {
+                        view.health.applied(g);
                         tracing::info!(
                             generation = g,
                             voters = read.voters(),
@@ -372,7 +545,7 @@ fn fetch_snapshot(voter: &FeedVoter) -> Result<Vec<u8>, &'static str> {
 fn session(
     cfg: &FeedClientConfig,
     voter: &FeedVoter,
-    view: &Mutex<RevocationView>,
+    view: &Shared,
     stop: &AtomicBool,
 ) -> Result<(), &'static str> {
     let mut s = connect(voter)?;
@@ -423,11 +596,7 @@ fn recv(s: &mut Tls, id: u64) -> Result<Message, &'static str> {
 }
 
 /// Verify and apply one 0x08 message at the configured time; the generation now held.
-fn apply(
-    cfg: &FeedClientConfig,
-    view: &Mutex<RevocationView>,
-    m: &Message,
-) -> Result<u64, &'static str> {
+fn apply(cfg: &FeedClientConfig, view: &Shared, m: &Message) -> Result<u64, &'static str> {
     let Message::RevocationFeed(f) = m else {
         return Err("not a feed message");
     };
@@ -440,11 +609,12 @@ fn apply(
         })
         .collect();
     let now = (cfg.now_ms)();
-    view.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .apply_at(&f.feed, &keys, now, cfg.max_skew_ms)
+    let g = view
+        .update(|v| v.apply_at(&f.feed, &keys, now, cfg.max_skew_ms))
         .map_err(|e| {
             tracing::warn!(reason = %e, "revocation feed message refused");
             "feed message refused"
-        })
+        })?;
+    view.health.applied(g);
+    Ok(g)
 }

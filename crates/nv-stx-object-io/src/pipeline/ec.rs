@@ -13,9 +13,15 @@
 //! it reaches the engine as a [`ParityCoder`] the host injects. The one coding scheme is 0x8001, software Cauchy over
 //! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
 //!
-//! Anything this slice does not cover is written plain, exactly as with the key off, and logged at debug (`ec.plain`
-//! with its reason): a body larger than `k` records of the record size (multi-stripe is the next slice), one that cuts
-//! into fewer than `k` records, an inline body, a held (one-sync) record, a stream lane, a multipart part.
+//! Rob q125 (14 November 2026): anything this slice does not code (a body larger than `k` records of the record size,
+//! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed or
+//! stream-lane session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one
+//! copy: it is written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug
+//! with its [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//!
+//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
+//! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
+//! Complete references its manifest unchanged.
 
 use std::sync::Arc;
 
@@ -106,7 +112,8 @@ impl core::fmt::Debug for EcPlan<'_> {
     }
 }
 
-/// Why a PUT under an EC layout is written plain (logged at debug as `ec.plain`).
+/// Why a PUT under an EC layout is not erasure-coded (logged at debug as `ec.plain` or `ec.copies`); Rob q125: such a
+/// PUT is written as `m + 1` full copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EcPlain {
     /// The body is empty or cuts into fewer than `k` records.
@@ -119,10 +126,11 @@ pub enum EcPlain {
     /// The session is not a fresh whole-object body written as records on the shared lane (held, striped, a stream
     /// lane, already fed).
     Session,
-    /// The PUT is a multipart part, or the bench path's early answer would publish without the stripe.
+    /// The target is neither a whole-object PUT nor (S4.12 B1) an UploadPart, or the bench path's early answer would
+    /// publish without the stripe.
     NotWholeObject,
-    /// No gather budget for the stripe's buffers.
-    NoBudget,
+    /// Fewer pools take the namespace's writes than `k + m`, or the placement generation is 0.
+    Pools,
 }
 
 /// The engine limits of a PUT of `len` bytes written as one stripe of `k` data records: record size
@@ -178,6 +186,61 @@ impl EcRows {
     /// The SEAM-04 §3.12 descriptor bytes.
     pub fn descriptor(&self) -> &[u8] {
         &self.descriptor
+    }
+}
+
+/// Rob q125 (14 November 2026): under an EC layout, a body that is not erasure-coded is written as `m + 1` full copies
+/// on `m + 1` distinct pools ([`super::put::PutSession::set_copies`]), so it survives the loss of `m` pools as a coded
+/// stripe does. Member 0 is the session's home pool (its own scope); each pool's scope is kernel-minted for WRITE.
+pub struct CopyPlan<'s> {
+    pub drives: &'s dyn DynDriveIo,
+    /// `(pool, scope)` of copies `0..m + 1`, all distinct and open in `drives`; copy 0 is the session's home pool.
+    pub pools: Vec<(DriveId, StoreScope)>,
+}
+
+impl core::fmt::Debug for CopyPlan<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CopyPlan")
+            .field("copies", &self.pools.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a finished copied PUT publishes beside its records' receipts ([`super::put::PutReady::copies`]): for each
+/// record, in object order, the receipts of its copies on the plan's pools `1..`, each the same record (ID,
+/// representation, lengths, CRC) durable on another pool. Built only by the session that wrote them; publication puts
+/// each copy into its record's RecordDirectory entry as one more `Placement` (SEAM-03 `repeated Placement`, 1..=8).
+#[derive(Clone, Debug)]
+pub struct CopyRows {
+    /// `extra[i]`: the copies of record `i` beyond its receipt in [`super::put::PutReady::receipts`].
+    pub(crate) extra: Vec<Vec<DurabilityReceipt>>,
+    /// Record ID to its index in `extra`.
+    pub(crate) index: std::collections::HashMap<[u8; 16], usize>,
+}
+
+impl CopyRows {
+    /// The rows of `extra` (record `i`'s copies beyond its receipt), indexed by record ID.
+    #[cfg_attr(not(feature = "ec-provisional"), allow(dead_code))]
+    pub(crate) fn new(extra: Vec<Vec<DurabilityReceipt>>) -> Self {
+        let index = extra
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.first().map(|r| (*r.record_id.as_bytes(), i)))
+            .collect();
+        Self { extra, index }
+    }
+
+    /// The copies of `record` beyond its own receipt; empty for a record this PUT did not copy.
+    pub fn of(&self, record: &nv_stx_types::id::RecordId) -> &[DurabilityReceipt] {
+        self.index
+            .get(record.as_bytes())
+            .and_then(|&i| self.extra.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Every record's copies, in object order.
+    pub fn extra(&self) -> &[Vec<DurabilityReceipt>] {
+        &self.extra
     }
 }
 

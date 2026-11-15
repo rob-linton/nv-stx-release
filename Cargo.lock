@@ -2099,6 +2099,8 @@ dependencies = [
 name = "nv-stx-backup"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "nv-stx-format",
  "nv-stx-types",
 ]
 
@@ -2185,8 +2187,10 @@ dependencies = [
 name = "nv-stx-cp-005-backup"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "tracing",
 ]
 
 [[package]]
@@ -2317,10 +2321,12 @@ dependencies = [
  "http",
  "kio",
  "nv-stx-extension-api",
+ "nv-stx-mgmt-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
  "quinn",
  "rcgen",
  "rustix",
@@ -2437,6 +2443,7 @@ dependencies = [
  "nv-stx-alloc-count",
  "nv-stx-errors",
  "nv-stx-extension-api",
+ "nv-stx-net",
  "nv-stx-package",
  "nv-stx-plugin-sdk",
  "nv-stx-plugin-sdk-rt",
@@ -2445,7 +2452,9 @@ dependencies = [
  "nv-stx-types",
  "prost 0.14.4",
  "rustix",
+ "rustls",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2962,10 +2971,12 @@ dependencies = [
  "nv-stx-cp-012-ec",
  "nv-stx-cuobject-rdma",
  "nv-stx-extension",
+ "nv-stx-extension-api",
  "nv-stx-locks",
  "nv-stx-net",
  "nv-stx-provider-abi",
  "nv-stx-testkit",
+ "nv-stx-types",
  "rcgen",
  "rustls",
  "serde",
@@ -3029,6 +3040,7 @@ dependencies = [
  "nv-stx-transport",
  "nv-stx-types",
  "nv-stx-version-lifecycle-reference",
+ "prometheus",
  "prost 0.14.4",
  "rcgen",
  "rustix",
@@ -3134,6 +3146,7 @@ name = "nv-stxctl"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-backup",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",

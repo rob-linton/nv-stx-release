@@ -48,7 +48,7 @@
         "name": "deployment_id",
         "in": "path",
         "required": true,
-        "description": "A deployment's ID; its form is frozen with the slice that serves it",
+        "description": "A deployment's ID: its deployment job's SEAM-02 DeploymentJobId text form (dj_…); a malformed ID is the concealed 404",
         "schema": {"type": "string"}
       },
       "request_id": {"name": "request_id", "in": "path", "required": true, "description": "A SEAM-18 RequestId text form", "schema": {"type": "string"}},
@@ -230,6 +230,77 @@
           "session_id": {"type": "string"},
           "trust_anchors": {"type": "array", "items": {"type": "string"}},
           "verification": {"type": "string", "enum": ["verified", "not_required_development"]}
+        }
+      },
+      "DeploymentRequest": {
+        "description": "POST D/deployments. Unknown members are refused (a deployment never sets mode or development_epoch)",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifact_digest", "artifact_kind", "target"],
+        "properties": {
+          "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "artifact_kind": {"description": "SEAM-02 §3.7c ArtifactKind; only core is served (another kind is ERR_UNSUPPORTED)", "type": "string"},
+          "target": {"description": "One of the session's pinned cards, its canonical SEAM-02 NodeId text form", "type": "string"}
+        }
+      },
+      "DeploymentRolloutView": {
+        "description": "One card's SEAM-23 §3.18.2 rollout state in the deployment's job; the optional members appear only when set",
+        "type": "object",
+        "required": ["attempt", "node_id", "state", "updated_at", "verified_bytes"],
+        "properties": {
+          "attempt": {"type": "integer", "minimum": 0, "maximum": 65535},
+          "disconnected_at": {"description": "When the card's channel went away after the upgrade's start (Rfc3339Millis)", "type": "string"},
+          "effective_generation": {"type": "integer", "minimum": 0},
+          "error_code": {"description": "A registered SEAM-20 code name", "type": "string"},
+          "installation_id": {"type": "string"},
+          "loaded_digest": {"description": "The core the card reported loaded after its restart", "type": "string"},
+          "node_id": {"type": "string"},
+          "operation_id": {"type": "string"},
+          "state": {"type": "string", "enum": ["desired", "waiting", "downloading", "verifying", "staged", "installing", "active", "failed", "cancelled"]},
+          "updated_at": {"description": "SEAM-17 §3.4 Rfc3339Millis; null when the stored time does not convert", "type": ["string", "null"]},
+          "upgrade_id": {"description": "The card's CoreUpgrade operation (op_…), once planned", "type": "string"},
+          "upload_id": {"type": "string"},
+          "verified_bytes": {"type": "integer", "minimum": 0},
+          "wait_reason": {"description": "SEAM-23 §3.18.2 WaitReason", "type": "string"},
+          "warnings": {"description": "The card's warning codes (SEAM-23 INV-CON-50)", "type": "array", "items": {"type": "string"}}
+        }
+      },
+      "DeploymentView": {
+        "description": "A D/deployments deployment: the session that created it and its deployment job's view (the /v1/system/deployment-jobs job, action core_upgrade)",
+        "type": "object",
+        "required": [
+          "action", "artifact", "artifact_kind", "counts", "created_at", "created_by", "deployment_job_id", "desired_generation", "devices",
+          "drain", "excluded", "excluded_total", "excluded_truncated", "offline_safety", "revision", "session_id", "state", "target_warnings",
+          "target_warnings_total", "target_warnings_truncated", "targets"
+        ],
+        "properties": {
+          "action": {"type": "string", "enum": ["core_upgrade"]},
+          "artifact": {"$ref": "#/components/schemas/ArtifactDigest"},
+          "artifact_kind": {"description": "The cache entry's kind at create (core), empty when the digest was not cached", "type": "string"},
+          "counts": {"description": "Rollouts per state", "type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+          "created_at": {"description": "SEAM-17 §3.4 Rfc3339Millis; null when the stored time does not convert", "type": ["string", "null"]},
+          "created_by": {"description": "The creating administrator, SEAM-02 PrincipalId text form", "type": "string"},
+          "deployment_job_id": {"description": "The deployment's ID, its job's dj_…", "type": "string"},
+          "desired_generation": {"type": "integer", "minimum": 1},
+          "devices": {"type": "array", "items": {"$ref": "#/components/schemas/DeploymentRolloutView"}},
+          "drain": {"description": "Whether the core upgrade's plan requires a drain (default true)", "type": "boolean"},
+          "excluded": {
+            "type": "array",
+            "items": {"type": "object", "additionalProperties": false, "required": ["device", "reason"], "properties": {"device": {"type": "string"}, "reason": {"type": "string"}}}
+          },
+          "excluded_total": {"type": "integer", "minimum": 0},
+          "excluded_truncated": {"type": "boolean"},
+          "offline_safety": {"description": "SEAM-23 §3.18.3: not_applicable (the console has no cluster association)", "type": "string"},
+          "revision": {"type": "integer", "minimum": 1},
+          "session_id": {"description": "The development session that created it", "type": "string"},
+          "state": {"description": "SEAM-23 §3.18.4", "type": "string", "enum": ["created", "running", "completed", "failed"]},
+          "target_warnings": {
+            "type": "array",
+            "items": {"type": "object", "additionalProperties": false, "required": ["device", "reason"], "properties": {"device": {"type": "string"}, "reason": {"type": "string"}}}
+          },
+          "target_warnings_total": {"type": "integer", "minimum": 0},
+          "target_warnings_truncated": {"type": "boolean"},
+          "targets": {"description": "The one card, nd_…", "type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string"}}
         }
       },
       "EpochPin": {
@@ -993,51 +1064,66 @@
       "parameters": [{"$ref": "#/components/parameters/session_id"}],
       "post": {
         "operationId": "dev.sessions.deployments.create",
-        "summary": "Create a deployment through the ordinary upload, installation, PCFG and /v1/system/upgrades operations (SEAM-17 §3.18.5 D/deployments)",
+        "summary": "Deploy a core artifact to one of the session's pinned cards (SEAM-17 §3.18.5 D/deployments; S2.6): the ordinary /v1/system/deployment-jobs core_upgrade job (one card, group size 1), built and recorded by the same rules with its con.job.created record and linked to the session; activation is that job's /v1/system/upgrades plan and start on the card, and nothing here changes the card's mode or epoch. Idempotency-Key required (ERR_IDEMPOTENCY_KEY_REQUIRED), scoped to the session: the same key and body answer the same deployment with 201, another body under the key is ERR_IDEMPOTENCY_KEY_REUSED. An unknown member (mode, development_epoch) is ERR_MALFORMED_MESSAGE; an artifact_kind other than core is ERR_UNSUPPORTED (profiles later); needs the session's deployments operation (else CON_ACTION_NOT_DELEGATED) and console:jobs.run (else AUZ_DENIED); a card the session did not pin is CON_TARGET_MISMATCH; a cached artifact of another kind is MGT_FIELD_INVALID; each with nothing recorded. An artifact that is not cached and verified is recorded failed (201, the job's state failed)",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeploymentRequest"}}}},
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "201": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeploymentView"}}}, "description": "The deployment, or the one its Idempotency-Key and body created"},
+          "400": {"$ref": "#/components/responses/Problem"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
           "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       },
       "get": {
         "operationId": "dev.sessions.deployments.list",
-        "summary": "The session's deployments (SEAM-17 §3.18.5 D/deployments)",
+        "summary": "The session's deployments, in creation order (SEAM-17 §3.18.5 D/deployments); a job created through /v1/system/deployment-jobs or by another session is not listed",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["items"],
+                  "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/DeploymentView"}}}
+                }
+              }
+            },
+            "description": "The session's deployments"
+          },
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/deployments/{deployment_id}": {
       "parameters": [{"$ref": "#/components/parameters/session_id"}, {"$ref": "#/components/parameters/deployment_id"}],
       "get": {
         "operationId": "dev.sessions.deployments.get",
-        "summary": "One deployment (SEAM-17 §3.18.5 D/deployments)",
+        "summary": "One deployment of the session (SEAM-17 §3.18.5 D/deployments); another session's or a plain deployment job's ID is the concealed 404",
         "responses": {
-          "2XX": {"description": "Not served yet: the request and response bodies are frozen with the slice that serves it"},
+          "200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeploymentView"}}}, "description": "The deployment"},
           "401": {"$ref": "#/components/responses/Problem"},
           "403": {"$ref": "#/components/responses/Problem"},
           "404": {"$ref": "#/components/responses/Problem"},
-          "501": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         },
         "security": [{"consoleSession": []}],
-        "x-nv-stx-feature": "API-P06",
-        "x-nv-stx-stage": "DEV-1"
+        "x-nv-stx-action": "dev.session",
+        "x-nv-stx-feature": "API-P06"
       }
     },
     "/dev/v1/sessions/{session_id}/runs": {

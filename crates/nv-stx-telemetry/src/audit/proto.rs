@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458770, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -648,8 +648,11 @@ pub mod audit_details {
         /// 0x00070011 `mgt.namespace.security_profile_updated` (SEAM-17; KMS 2e (ii-a2)).
         #[prost(message, tag = "458769")]
         MgtNamespaceSecurityProfileUpdated(super::MgtNamespaceSecurityProfileUpdated),
-        /// 0x00070012 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
-        #[prost(message, tag = "458770")]
+        /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
+        #[prost(message, tag = "458773")]
+        MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
+        /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
+        #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
@@ -915,6 +918,25 @@ pub struct MgtNamespaceSecurityProfileUpdated {
     pub key_fingerprint: Vec<u8>,
 }
 
+/// `MgtNamespaceLimitsUpdated` (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
+/// limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
+/// values, and the key's fingerprint, never the `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtNamespaceLimitsUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The replaced generation (0: the namespace had none).
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// The new generation: `from_generation + 1`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_fingerprint: Vec<u8>,
+}
+
 /// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
 /// payload.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1040,6 +1062,9 @@ pub struct MgtLoginRefused {
     /// Refusals of the same kind from the same source folded into the source's previous window.
     #[prost(uint32, tag = "3")]
     pub suppressed: u32,
+    /// (S1.18) The accepting listener's authority, `node` or `cluster`; absent in records written before it.
+    #[prost(string, optional, tag = "4")]
+    pub authority: Option<String>,
 }
 
 /// `ReserveTier` (§3.9).

@@ -59,6 +59,7 @@ use nv_stx_extension_api::provider_channel::host::{
     ChannelError, FamilyRef, HostSession, Incoming, ProviderExpectation, Timeouts,
 };
 use nv_stx_telemetry::export::channel::{self as export_channel, BodyError};
+use nv_stx_telemetry::export::r2;
 
 use super::metrics_read::SystemMetricSource;
 use super::observability_store::{ExportReport, ExportStatus, ObservabilityHost};
@@ -334,6 +335,8 @@ pub(crate) struct ExportContext {
     pub(crate) producer_instance: u64,
     /// `service.instance.id`: the node ID's text form.
     pub(crate) service_instance_id: String,
+    /// S4.22 S4: R2 audit delivery (`audit_batches`, `audit_ack`); `None` leaves both methods undeclared.
+    pub(crate) audit: Option<Arc<super::audit_export::AuditExportHost>>,
 }
 
 impl std::fmt::Debug for ExportContext {
@@ -1769,7 +1772,10 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control, missi
                     }
                     // KMS 2e (ii-a2): CP-023's session carries routed dispatches, so it is never read behind their
                     // back; it is watched under its lock instead
-                    None if cfg.spec.instance == CP023.instance => {
+                    // S4.21: CP-020's management session carries the racks route's dispatches the same way
+                    None if cfg.spec.instance == CP023.instance
+                        || cfg.spec.instance == CP020.instance =>
+                    {
                         drop(watch);
                         watch_routes(control)
                     }
@@ -1937,10 +1943,28 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
     ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
     {
+        self.route_to(&CP023, request, relay)
+    }
+}
+
+impl ProviderSet {
+    /// One routed request on `spec`'s supervised session (CP-023, or CP-020's management session), held for the whole
+    /// dispatch (nested requests included); [`RouteFailure::NotSent`] when the instance is not hosted or not running.
+    fn route_to(
+        &self,
+        spec: &ProviderSpec,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
         use super::cluster_dispatch::RouteFailure;
         let slot = HOSTED
             .iter()
-            .position(|s| s.instance == CP023.instance)
+            .position(|s| s.instance == spec.instance)
             .ok_or(RouteFailure::NotSent)?;
         let control = self
             .running
@@ -1950,17 +1974,71 @@ impl super::cluster_dispatch::RouteHandler for ProviderSet {
             .and_then(Option::as_ref)
             .map(|s| Arc::clone(&s.control))
             .ok_or(RouteFailure::NotSent)?;
-        let mut held = control
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // the admitted release of the session held now (its supervisor set it before storing the session)
-        let digest = self
-            .running_release(CP023.instance)
-            .ok_or(RouteFailure::NotSent)?;
-        let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
-        super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
+        route_on(
+            spec.instance,
+            &control,
+            CP023_SESSION_WAIT,
+            || self.running_release(spec.instance),
+            request,
+            relay,
+        )
     }
+}
+
+/// S4.21: the racks routes' handler, CP-020's supervised management session (`provider-mgmt/cp-020/mgmt.sock`).
+pub(crate) struct RackTelemetryRoute(pub(crate) Arc<ProviderSet>);
+
+impl super::cluster_dispatch::RouteHandler for RackTelemetryRoute {
+    fn dispatch(
+        &self,
+        request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+        relay: &mut dyn FnMut(
+            &[u8; 32],
+            nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+        )
+            -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+    ) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure>
+    {
+        self.0.route_to(&CP020, request, relay)
+    }
+}
+
+/// The bound on a routed request's wait for CP-023's session, on the monotonic clock. The route runs inside the
+/// listener's 10 s request deadline (`listener::HEAD_TIMEOUT`, which covers the whole request and its handler) after the
+/// cluster session check, whose SCC exchange is bounded by 4 s per packet (`cluster_session`'s `SCC_TIMEOUT`); 4 s here
+/// keeps the two waits inside that deadline. The idle watcher holds the session only for a peek once a second
+/// ([`ROUTE_WATCH`]), so a wait past 4 s means another routed dispatch holds it (up to `ROUTE_DEADLINE`, 30 s): the
+/// request is answered 503 rather than queued behind it, and the blocking threads stay bounded.
+const CP023_SESSION_WAIT: Duration = Duration::from_secs(4);
+
+/// One routed request on `control`'s session, after a wait for it of at most `wait` ([`CP023_SESSION_WAIT`] in
+/// production): past it, [`RouteFailure::NotSent`] (503 `EXT_PROVIDER_UNAVAILABLE`), with nothing sent and neither
+/// `digest` nor `relay` called. `digest` gives the admitted release of the session held (its supervisor set it before
+/// storing the session).
+fn route_on(
+    instance: &'static str,
+    control: &Control,
+    wait: Duration,
+    digest: impl FnOnce() -> Option<[u8; 32]>,
+    request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+    relay: &mut dyn FnMut(
+        &[u8; 32],
+        nv_stx_extension_api::provider_channel::host::NestedRequest<'_>,
+    ) -> nv_stx_extension_api::provider_channel::host::NestedAnswer,
+) -> Result<nv_stx_mgmt_api::dispatch::DispatchResponse, super::cluster_dispatch::RouteFailure> {
+    use super::cluster_dispatch::RouteFailure;
+    // bounded on the monotonic clock: never an unbounded wait behind another routed dispatch
+    let Some(mut held) = super::cluster_session::lock_within(&control.session, wait) else {
+        tracing::warn!(
+            provider = instance,
+            wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "cluster dispatch: the provider's session stayed busy past the wait; answered 503 with nothing sent"
+        );
+        return Err(RouteFailure::NotSent);
+    };
+    let digest = digest().ok_or(RouteFailure::NotSent)?;
+    let session = held.as_mut().ok_or(RouteFailure::NotSent)?;
+    super::cluster_dispatch::dispatch_on(session, &digest, request, relay)
 }
 
 fn liveness(mut watch: UnixStream) -> String {
@@ -1991,7 +2069,12 @@ fn serve_export(ctx: &ExportContext, control: &Control) -> String {
     let Some(Some(family)) = family else {
         return "the session did not negotiate nv-stx.telemetry-export.v1".to_owned();
     };
-    let methods = [(family, export_channel::METHOD_METRICS_SNAPSHOT)];
+    // S4.22 S4: the R2 methods are declared only when the host serves audit delivery
+    let mut methods = vec![(family, export_channel::METHOD_METRICS_SNAPSHOT)];
+    if ctx.audit.is_some() {
+        methods.push((family, r2::METHOD_AUDIT_BATCHES));
+        methods.push((family, r2::METHOD_AUDIT_ACK));
+    }
     let mut carried = 0u64;
     while !control.stopped() {
         let mut held = lock();
@@ -2029,7 +2112,16 @@ fn serve_export(ctx: &ExportContext, control: &Control) -> String {
         match session.next_request(EXPORT_WAIT, EXPORT_FRAME, &methods) {
             Ok(Incoming::Idle) => {}
             Ok(Incoming::Request(req)) => {
-                let answer = snapshot_answer(ctx, &req.body);
+                let answer = match (req.method, ctx.audit.as_deref()) {
+                    // SEAM-18 INV-TEL-06: R2 delivery only through the audit host, never the metrics answer
+                    (r2::METHOD_AUDIT_BATCHES, Some(a)) => {
+                        super::audit_export::batches_answer(a, &req.body)
+                    }
+                    (r2::METHOD_AUDIT_ACK, Some(a)) => {
+                        super::audit_export::ack_answer(a, &req.body)
+                    }
+                    _ => snapshot_answer(ctx, &req.body),
+                };
                 if let Err(e) = session.respond(req, answer) {
                     return format!("RESPONSE failed: {e:?}");
                 }

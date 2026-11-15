@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+pub mod limits;
 pub mod provider;
+pub mod role_bindings;
 pub mod security_profile;
 
 pub use provider::serve_listener;

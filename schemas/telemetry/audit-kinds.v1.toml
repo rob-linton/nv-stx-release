@@ -665,6 +665,46 @@ details_schema = "audit-event.v1.proto#MgtNamespaceSecurityProfileUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# `role_binding_created` / `role_binding_revoked` (S4.7 slice 5): a namespace role binding (SEAM-03 0x43) created or
+# revoked by the tenant's root over `POST /v1/namespaces/{namespace_id}/role-bindings` and
+# `.../role-binding-revocations`; CP-019 writes the row in the change's own transaction, with its NsPolicy bump and
+# idempotency record, as the security-profile update's. Never sampled. Actor the dispatch's principal, target the
+# binding (`resource_kind` "role_binding", its ID), `action` 95 / 96, origin http-cluster. No details message yet: the
+# subject and role are in the binding the target names. A revoke of a binding already revoked writes nothing and no
+# event.
+[[kind]]
+code           = 0x00070012
+name           = "mgt.namespace.role_binding_created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+[[kind]]
+code           = 0x00070013
+name           = "mgt.namespace.role_binding_revoked"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
+# WP-D3-19 task 2 (S4.19 slice (b); SEAM-18 owner ruling of 14 November 2026): a namespace's configured limits moved to
+# their next generation. Written by CP-019 as the `audit.required` outbox event of the generation's own transaction (T1,
+# outbox partition 0), as the security-profile kind above. Never sampled. Actor the dispatch's principal, target the
+# namespace. Details: the old and new generations (INV-TEL-43) and the request key's 8-byte fingerprint, never the
+# Idempotency-Key; no limit values. Code 0x00070015: 0x00070012-13 are main's role-binding kinds (#2293), 0x00070014 is
+# nv-stx3's `mgt.config.applied`.
+[[kind]]
+code           = 0x00070015
+name           = "mgt.namespace.limits_updated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtNamespaceLimitsUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
+
 # S2.13 PR-3 (the SEAM-17/18/19 owner's ruling of 13 November 2026; nv-stx's SEAM-05 §3.29 condition 4): the card's
 # relay of a storage failpoint to nv-stx-storage over the supervisor channel, on its J1 node stream, A1 (never sampled).
 # An arm (action 1) or disarm (2) is written through the audit-only door BEFORE the send, and no record means no send;
@@ -673,9 +713,12 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP
 # point, the selector's namespace and bucket and its key prefix LENGTH, an arm's expiry and hit bound, the nvcc/1 request
 # id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload. Action: the console route's
 # audit code for an arm or disarm (91, 92), 6 `local.development.disable` for the disable's disarm-all, 94
-# `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's.
+# `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's;
+# 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
+# 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026); 0x00070017
+# is the next free code.
 [[kind]]
-code           = 0x00070012
+code           = 0x00070016
 name           = "mgt.dev.fault"
 stream         = "node"
 requirement    = "A1"
