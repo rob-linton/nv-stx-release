@@ -2010,6 +2010,62 @@ fn s623_m6a_member_fence_reads_unless_fresh_on_tikv_time() {
     assert!(member_row_fenced(Some(&row)));
 }
 
+/// S6.23 M6a stall guard (XO, 15 November 2026): a fresh `X` obtained `fresh_ms` or more ago on the monotonic clock
+/// (a stall between the last lock and the prewrite) takes the read path at `X`; a fresh `X` obtained moments ago does
+/// not, and a stale `X` reads whatever its age.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_member_fence_reads_after_a_stall() {
+    let ts = |ms: u64| ms << 18;
+    let (fresh_ms, renewed) = (19_000, ts(1_000_000) | 3);
+    let fresh_x = Some(ts(1_010_000));
+    // ALLOW: fresh on TiKV time, a small elapsed: no read
+    assert_eq!(
+        fence_read_at_aged(
+            ts(1_009_000),
+            fresh_x,
+            renewed,
+            fresh_ms,
+            Duration::from_millis(3)
+        ),
+        None
+    );
+    assert_eq!(
+        fence_read_at_aged(
+            ts(1_009_000),
+            fresh_x,
+            renewed,
+            fresh_ms,
+            Duration::from_millis(18_999)
+        ),
+        None
+    );
+    // DENY the skip: fresh on TiKV time but obtained L or more ago: the read at X
+    for age in [19_000, 60_000] {
+        assert_eq!(
+            fence_read_at_aged(
+                ts(1_009_000),
+                fresh_x,
+                renewed,
+                fresh_ms,
+                Duration::from_millis(age)
+            ),
+            fresh_x
+        );
+    }
+    // a stale X reads with no elapsed at all
+    assert_eq!(
+        fence_read_at_aged(
+            ts(1_009_000),
+            Some(ts(1_019_000)),
+            renewed,
+            fresh_ms,
+            Duration::ZERO
+        ),
+        Some(ts(1_019_000))
+    );
+}
+
 /// S6.23 M6a (XO, 15 November 2026: TSO is ~22 % of a c1 PUT on arm64), the fence takes no TSO of its own: its `X` is
 /// the transaction's own latest `for_update_ts` (vendored patch 0009), the start timestamp when it locked nothing.
 /// A fresh pessimistic commit admits with no read at all (`None`: no snapshot, so no timestamp); a stale one reads at

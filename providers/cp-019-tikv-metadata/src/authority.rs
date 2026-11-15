@@ -2057,7 +2057,8 @@ pub struct TikvAuthority {
 /// The check (`TikvTxn::commit_many`, after every lock of the transaction is held and before its prewrite): `X` is the
 /// transaction's own latest `for_update_ts` ([`fence_ts`]; vendored patch 0009), no TSO of its own (the XO, 15
 /// November 2026: TSO is already ~22 % of a c1 PUT on arm64); unless [`fence_needs_read`] says `X` is within
-/// `fresh_ms` of that lease write, the own row is read at `X`; a fenced row ([`MemberLease::fenced_at_generation`]
+/// `fresh_ms` of that lease write and was obtained less than `fresh_ms` ago on the monotonic clock
+/// ([`fence_read_at_aged`]), the own row is read at `X`; a fenced row ([`MemberLease::fenced_at_generation`]
 /// non-zero: a release committed at or before `X`) refuses the commit `MD_INSTANCE_FENCED` with nothing written.
 ///
 /// Why `X` is enough. Every key this commit locked was locked at a `for_update_ts` `F_k <= X` (the client pushes each
@@ -2115,6 +2116,25 @@ pub fn fence_read_at(
 ) -> Option<u64> {
     let x = fence_ts(start_ts, for_update_ts);
     fence_needs_read(x, renewed_ts, fresh_ms).then_some(x)
+}
+
+/// BED ONLY (S6.23 M6a stall guard, XO 15 November 2026): [`fence_read_at`], except that a commit whose `X` was obtained
+/// `fresh_ms` or more ago on this process's monotonic clock (`x_age`, from before the request that obtained it) reads
+/// at `X` even when `X` is fresh on TiKV time: a stall between the last lock and the prewrite cannot land a commit
+/// judged fresh after a release. `fresh_ms` (L), not T − L: stricter, and no new input.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn fence_read_at_aged(
+    start_ts: u64,
+    for_update_ts: Option<u64>,
+    renewed_ts: u64,
+    fresh_ms: u64,
+    x_age: Duration,
+) -> Option<u64> {
+    if x_age.as_millis() >= u128::from(fresh_ms) {
+        return Some(fence_ts(start_ts, for_update_ts));
+    }
+    fence_read_at(start_ts, for_update_ts, renewed_ts, fresh_ms)
 }
 
 /// BED ONLY (S6.23 M6a): whether an own MemberLease row read by the fence says a release fenced this node (absent: no
@@ -2826,16 +2846,19 @@ impl TikvAuthority {
         &self,
         start_ts: u64,
         for_update_ts: Option<u64>,
+        x_age: Duration,
     ) -> Result<(), MdError> {
         let Some(f) = self.member_fence.get() else {
             return Ok(());
         };
-        // X: the transaction's own latest for_update_ts (every lock it holds was taken at or below it), no new TSO
-        let Some(x) = fence_read_at(
+        // X: the transaction's own latest for_update_ts (every lock it holds was taken at or below it), no new TSO;
+        // obtained L or more ago (a stall): read anyway
+        let Some(x) = fence_read_at_aged(
             start_ts,
             for_update_ts,
             f.renewed_ts.load(Ordering::Acquire),
             f.fresh_ms,
+            x_age,
         ) else {
             return Ok(());
         };
@@ -3419,7 +3442,7 @@ impl MetadataAuthority for TikvAuthority {
         }
         Ok(TikvTxn {
             // S6.28 step 2: every request of this transaction goes through the deployment's head placement
-            txn: crate::head_place::PlacedTxn::new(txn, self.placement()),
+            txn: crate::head_place::PlacedTxn::new(txn, self.placement()).with_x_at(t),
             scope: scope.clone(),
             gate,
             buf: WriteBuffer::new(&opts),
@@ -4567,6 +4590,7 @@ impl GuardedTxn for TikvTxn<'_> {
                 .check_member_fence(
                     self.txn.start_timestamp().version(),
                     self.txn.for_update_timestamp().map(|t| t.version()),
+                    self.txn.x_age(),
                 )
                 .await
         {
