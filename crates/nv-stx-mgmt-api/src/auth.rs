@@ -192,8 +192,10 @@ pub struct SessionView {
 pub struct LoginResponse {
     /// `nvx1a_...`.
     pub access_token: Secret,
-    /// `nvx1r_...`.
-    pub refresh_token: Secret,
+    /// `nvx1r_...`; absent for an access-only session (S1.18: a cluster session on `agent.mgmt.cluster` has no
+    /// refresh token, nv-stx7's ruling Q6), never sent as `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<Secret>,
     /// The session.
     pub session: SessionView,
 }
