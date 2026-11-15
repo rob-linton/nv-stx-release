@@ -211,6 +211,56 @@
         "required": ["policy_id"],
         "type": "object"
       },
+      "BackupPolicyVerify": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (S4.18 B3a, interim): the checkpoint sequence as a decimal string (a u64; anything else is 400) and the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material). Unknown members are refused",
+        "properties": {
+          "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "trust_anchor": {
+            "maxLength": 124,
+            "minLength": 124,
+            "pattern": "^[A-Za-z0-9+/]{122}==$",
+            "type": "string"
+          }
+        },
+        "required": ["seq", "trust_anchor"],
+        "type": "object"
+      },
+      "BackupPolicyVerifyResult": {
+        "additionalProperties": false,
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason. The result holds against the caller-supplied trust anchor only (verified_against); the route does not vouch for the anchor, and names it only by trust_anchor_sha256, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "properties": {
+          "objects": { "maximum": 3, "minimum": 0, "type": "integer" },
+          "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "refused": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": { "maxLength": 512, "type": "string" },
+                "reason": { "maxLength": 64, "type": "string" }
+              },
+              "required": ["key", "reason"],
+              "type": "object"
+            },
+            "maxItems": 3,
+            "type": "array"
+          },
+          "seq": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "trust_anchor_sha256": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "verified": { "type": "boolean" },
+          "verified_against": { "enum": ["caller_supplied_trust_anchor"], "type": "string" }
+        },
+        "required": [
+          "policy_id",
+          "seq",
+          "verified",
+          "objects",
+          "refused",
+          "trust_anchor_sha256",
+          "verified_against"
+        ],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -3384,6 +3434,67 @@
         "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt.cluster",
         "x-nv-stx-max-body-bytes": 4096,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        },
+        {
+          "in": "path",
+          "name": "policy_id",
+          "required": true,
+          "schema": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.backup_policies.verify",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyVerify" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyVerifyResult" } }
+            },
+            "description": "The verify result: whether the checkpoint verified, and each refused object's key and reason",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store: the result is never cached or stored",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Verify one checkpoint of a backup policy's repository against the operator's trust anchor (S4.18 B3a, interim: the XO and the SEAM-17 owners, 15 November 2026; SEAM-24 §3.10.2, §3.18.2; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Non-mutating: no Idempotency-Key and no If-Match are read, nothing is journaled, written or stored, and the answer is synchronous (never 202), Cache-Control: no-store. Owner only; a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The server derives the keys ckpt/<seq>.mf and ckpt/<seq>.seal under the policy's repository, reads each (at most 256 KiB) through storage's repository.get (0x0102), and reports the result; a tampered object is a reported verify failure, not a 5xx. Retired (lifecycle retired, code kept) when the checkpoint-ID verify route lands",
+        "x-nv-stx-action": "mgmt:namespaces.backup_policies.verify",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 512,
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
