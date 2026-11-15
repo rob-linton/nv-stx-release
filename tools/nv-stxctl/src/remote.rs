@@ -1,6 +1,6 @@
 //! The remote management client (WP-D0-05 PR-1; SEAM-17 §3.24.1 grammar, SEAM-13 §3.13 `mgmt-tls-v1`).
 //!
-//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] [--output table|json]
+//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] [--output agent|table|json|raw]
 //! <command>`, commands:
 //!
 //! - `health show`;
@@ -77,8 +77,9 @@
 //!   list) is exit 2 with nothing sent. The 202 view (binding ID, user code, the card's fingerprint) goes to stdout;
 //!   the console administrator approves only the request whose fingerprint matches the one read from the card
 //!   (CT-ID-17). Without `--idempotency-key` a key is generated, and a failure ends with its replay command;
-//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
-//!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
+//! - `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` and `logout` (WP-D1-14
+//!   task 2, [`login`]): the password from the file, the operator host's SSM helper (S2.19 slice 2), or, only with
+//!   `--password-prompt` (S2.19 D2), typed at a prompt on stdin with echo off when stdin is a terminal; `POST
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
 //!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer;
 //! - `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
@@ -97,8 +98,9 @@
 //!   disabled verification.
 //! - The node's identity is printed to stderr once the response arrived over the verified connection; the response
 //!   body goes to stdout (a `204` prints nothing). `--output` (S6-R9, SEAM-17 §3.24.1) applies to every remote verb:
-//!   `table`, the default, is the body followed by a newline; `json` is the body bytes exactly as received. `yaml` is
-//!   refused as a usage error until a slice needs it.
+//!   `table` is the body followed by a newline (or the verb's table); `json` and `raw` are the body bytes exactly as
+//!   received. `agent`, the default (S2.19 slice 2, D1), runs the verb as `json` and prints `crate::agent`'s envelope.
+//!   `yaml` is refused as a usage error until a slice needs it.
 //! - Each request goes on its own verified connection (`Connection: close`).
 //! - Exit codes (SEAM-20 §3.26): 0 for a 2xx; a problem document exits by its kind and effect (`unauthenticated` is
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
@@ -194,7 +196,7 @@ mod call;
 mod family;
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n       \
+pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
      (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
      commands: health show\n          \
      capabilities show\n          \
@@ -225,7 +227,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      accounts list\n          \
-     accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
+     accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
@@ -262,7 +264,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
-     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node or console authority)\n          \
+     login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node or console authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority)\n          \
      profile list\n          \
@@ -577,12 +579,12 @@ pub(crate) enum Command {
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
     AccountsList,
-    /// `accounts create` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts`, the password read from `password_file`
-    /// (mode 0600, the caller's) when the request is built, never from argv.
+    /// `accounts create` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts`, the password read from its 0600 file (the
+    /// caller's) or, S2.19 slice 2, the operator host's SSM helper when the request is built, never from argv.
     AccountCreate {
         login: String,
         roles: Vec<String>,
-        password_file: PathBuf,
+        password: login::PasswordSource,
         /// The caller's `--idempotency-key`, else one generated when the request is built (WP-D1-14 task 3).
         key: Option<String>,
     },
@@ -637,12 +639,12 @@ pub(crate) enum Command {
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
     OperationShow(String),
-    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2, [`login`]): `POST /v1/auth/sessions`; the
-    /// access token goes to the token file. Without the file (`None`), the password is typed on stdin, a terminal,
-    /// with echo off (WP-D1-14 (15)).
+    /// `login --username <name> --password-file <path>|--password-ssm <name>|--password-prompt` (WP-D1-14 task 2,
+    /// [`login`]; S2.19 slice 2 the sources): `POST /v1/auth/sessions`; the access token goes to the token file. With
+    /// `--password-prompt` the password is typed on stdin, a terminal, with echo off (WP-D1-14 (15); opt-in, D2).
     Login {
         username: String,
-        password_file: Option<PathBuf>,
+        password: login::PasswordSource,
     },
     /// `login --subject <subject> --key-file <path>` (S4.7, WP-D3-07 task 4, `login::keypair`): the `ref-keypair`
     /// provider login, `POST /v1/auth/challenges` then `.../complete`, signed with the Ed25519 key in the file; the
@@ -669,23 +671,47 @@ impl Command {
     }
 }
 
-/// `--output` (S6-R9; SEAM-17 §3.24.1): how a response body is printed.
+/// `--output` (S6-R9; SEAM-17 §3.24.1; S2.19 slice 2, D1): how a command's answer is printed.
+///
+/// `Agent` is always the default, with no TTY or pipe sniffing: `main` runs the command as `Json` and prints the
+/// versioned envelope ([`crate::agent`]). `Raw` is `Json` for every verb (the body, or `system metrics`' exposition,
+/// byte for byte). The command code itself only ever sees `Table` or `Json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Output {
-    /// The current rendering: the body, then a newline.
+    /// S2.19 D1: one `nv-stxctl.v1` JSON envelope on stdout ([`crate::agent`]).
     #[default]
+    Agent,
+    /// The human rendering: tables, or the body then a newline.
     Table,
     /// The response body bytes unchanged (SEAM-17 §3.24.1: exact numeric tokens preserved).
     Json,
+    /// Today's bytes exactly, as `Json`.
+    Raw,
 }
 
-/// An `--output` value: `table` or `json`; `yaml` is refused until a slice needs it (S6-R9).
+impl Output {
+    /// The value as the flag and the profile file spell it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Table => "table",
+            Self::Json => "json",
+            Self::Raw => "raw",
+        }
+    }
+}
+
+/// An `--output` value: `agent`, `table`, `json` or `raw`; `yaml` is refused until a slice needs it (S6-R9).
 pub(crate) fn output(s: &str) -> Result<Output, String> {
     match s {
+        "agent" => Ok(Output::Agent),
         "table" => Ok(Output::Table),
         "json" => Ok(Output::Json),
-        "yaml" => Err("--output yaml is not supported yet: use table or json".to_owned()),
-        _ => Err(format!("--output {s}: use table or json")),
+        "raw" => Ok(Output::Raw),
+        "yaml" => {
+            Err("--output yaml is not supported yet: use agent, table, json or raw".to_owned())
+        }
+        _ => Err(format!("--output {s}: use agent, table, json or raw")),
     }
 }
 
@@ -1608,6 +1634,8 @@ pub(crate) struct Fallback {
     pub(crate) token_file: Option<PathBuf>,
     /// The profile's `output`.
     pub(crate) output: Option<Output>,
+    /// The profile's `ssm_helper` (S2.19 slice 2): `--password-ssm` is refused without it.
+    pub(crate) ssm_helper: Option<PathBuf>,
 }
 
 /// Parses argv (without the program name) with no profile: explicit flags only.
@@ -1628,6 +1656,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     // WP-D1-14 task 2: `login`'s own options
     let (mut username, mut password_file) = (None, None);
+    // S2.19 slice 2: the other two password sources (`--password-prompt` is a bare flag, `login` only)
+    let (mut password_ssm, mut password_prompt) = (None, false);
     // S4.7: `login`'s ref-keypair options
     let (mut subject, mut key_file) = (None, None);
     let mut output_flag = None;
@@ -1689,6 +1719,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             }
             continue;
         }
+        if a == "--password-prompt" {
+            if password_prompt {
+                return Err("--password-prompt given twice".to_owned());
+            }
+            password_prompt = true;
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
@@ -1696,6 +1733,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--resume" => &mut resume,
             "--username" => &mut username,
             "--password-file" => &mut password_file,
+            "--password-ssm" => &mut password_ssm,
             "--subject" => &mut subject,
             "--key-file" => &mut key_file,
             // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
@@ -2051,9 +2089,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["config", "export"], None) => Command::ConfigExport,
         (["accounts", "list"], None) => Command::AccountsList,
         (["accounts", "create"], None) => {
-            let (Some(l), Some(r), Some(f)) = (login, roles, password_file) else {
-                return Err("accounts create needs --login, --roles and --password-file".to_owned());
+            let (Some(l), Some(r)) = (login, roles) else {
+                return Err(
+                    "accounts create needs --login, --roles and --password-file or --password-ssm"
+                        .to_owned(),
+                );
             };
+            // S2.19 slice 2: a 0600 file or the operator host's SSM helper; never a prompt
+            let password = login::password_source(
+                "accounts create",
+                password_file,
+                password_ssm.take(),
+                password_prompt,
+                false,
+                fb.ssm_helper.as_deref(),
+            )?;
             // the node decides which roles are grantable; the CLI only splits the list
             let roles: Vec<String> = r.split(',').map(str::to_owned).collect();
             if roles.iter().any(String::is_empty) {
@@ -2062,7 +2112,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             Command::AccountCreate {
                 login: l.to_owned(),
                 roles,
-                password_file: PathBuf::from(f),
+                password,
                 key: valid_key(key)?,
             }
         }
@@ -2237,13 +2287,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["login"], None) => {
             let Some(u) = username else {
                 return Err(format!(
-                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
+                    "login needs --username <name> and one password source; {}",
                     login::PASSWORD_ARGUMENT
                 ));
             };
+            // S2.19 slice 2 (D2): no default source, so a missing password is exit 2 and never a prompt
             Command::Login {
                 username: login::username(u)?,
-                password_file: password_file.map(PathBuf::from),
+                password: login::password_source(
+                    "login",
+                    password_file,
+                    password_ssm.take(),
+                    password_prompt,
+                    true,
+                    fb.ssm_helper.as_deref(),
+                )?,
             }
         }
         (["logout"], None) => Command::Logout,
@@ -2337,6 +2395,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         )
     {
         return Err("--bucket-id belongs to `index list` and `bucket versions` only".to_owned());
+    }
+    // S2.19 slice 2: the `login --username` and `accounts create` arms took --password-ssm; one left was given elsewhere
+    if password_ssm.is_some() {
+        return Err(
+            "--password-ssm belongs to `login --username` and `accounts create` only".to_owned(),
+        );
+    }
+    if password_prompt && !matches!(command, Command::Login { .. }) {
+        return Err("--password-prompt belongs to `login --username` only".to_owned());
     }
     if (subject.is_some() || key_file.is_some()) && !matches!(command, Command::KeyLogin { .. }) {
         return Err("--subject and --key-file belong to `login` only".to_owned());
@@ -2568,6 +2635,7 @@ fn report_failure(r: &Remote, f: &Failure, err: &mut impl Write) {
 
 /// The node's identity line, once a response came over the verified connection.
 fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
+    crate::agent::seen_node(pin.node_id.to_text());
     let _ = writeln!(
         err,
         "node {} fingerprint {} (verified: mgmt-tls-v1, pinned by {})",
@@ -2598,6 +2666,8 @@ pub(crate) fn exchange_over(
     parts: &[&[u8]],
 ) -> Result<(u16, Vec<u8>), Failure> {
     let lost = |msg: String| Failure { msg, sent: true };
+    // S2.19 slice 2: the envelope's endpoint and key (recorded only while an envelope is being built)
+    crate::agent::seen_request(|| format!("https://{host}:{port}"), parts.first().copied());
     let mut tls = connect_over(host, port, cfg)?;
     for part in parts {
         tls.write_all(part).map_err(|e| lost(e.to_string()))?;
@@ -2621,6 +2691,7 @@ pub(crate) fn exchange_over(
     }
     let (status, at) =
         response_head(&resp)?.ok_or_else(|| lost("no complete HTTP response".to_owned()))?;
+    crate::agent::seen_response(status, resp.get(..at).unwrap_or_default());
     Ok((status, resp.get(at..).unwrap_or_default().to_vec()))
 }
 
@@ -3091,22 +3162,11 @@ pub(crate) fn run_paced(
     };
     // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
     match &r.command {
-        Command::Login {
-            username,
-            password_file,
-        } => {
-            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+        Command::Login { username, password } => {
+            // WP-D1-14 (15): with --password-prompt the password is typed on stdin, which must be a terminal
             let stdin = io::stdin();
             let w = login::NodeWire { r, pin };
-            return login::run_login(
-                &w,
-                username,
-                password_file.as_deref(),
-                stdin.as_fd(),
-                owned,
-                out,
-                err,
-            );
+            return login::run_login(&w, username, password, stdin.as_fd(), owned, out, err);
         }
         Command::KeyLogin { subject, key_file } => {
             // the audience the node pins into the login, from the MK pin (never from the answer)
@@ -3281,7 +3341,7 @@ pub(crate) fn run_paced(
         Command::AccountCreate {
             login,
             roles,
-            password_file,
+            password,
             key,
         } => {
             // WP-D1-14 task 3: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
@@ -3292,7 +3352,26 @@ pub(crate) fn run_paced(
                     return EXIT_INTERNAL;
                 }
             };
-            let password = match load_password(password_file, owned) {
+            // S2.19 slice 2: the 0600 file, or the operator host's SSM helper (the parser allows no prompt here)
+            let read = match password {
+                login::PasswordSource::File(path) => load_password(path, owned),
+                login::PasswordSource::Ssm(s) => crate::secrets::fetch(s).and_then(|w| {
+                    std::str::from_utf8(&w.0)
+                        .ok()
+                        .filter(|p| !p.contains(['\n', '\r']))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            format!(
+                                "SSM parameter {} must hold exactly one password line",
+                                s.name
+                            )
+                        })
+                }),
+                login::PasswordSource::Prompt => {
+                    Err(login::no_password_source("accounts create", false))
+                }
+            };
+            let password = match read {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = writeln!(err, "nv-stxctl: {e}");
