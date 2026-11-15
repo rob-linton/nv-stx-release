@@ -1056,6 +1056,7 @@ impl DerivedSink {
             // client's held lock on the destination key refuses it
             writer: None,
             ec: None,
+            copies: None,
             // S6.25 item 1(b): the metering of a derived output is not wired (the metered transitions are the PUT's
             // only, as `metering_at_start` says), so it writes no metering.evidence event, as before the switch
             metering_event_id: None,

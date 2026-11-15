@@ -782,7 +782,8 @@ impl CommittedFeed {
                             job.jobs.heartbeat(job.md, job.scope, job.bucket, job.lease).await
                         }
                         LeaseStep::Checkpoint(p) => {
-                            job.jobs.checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await
+                            // slice 5b: the worker's checkpoint is rate bounded; the feed's own outcome write is not
+                            job.jobs.worker_checkpoint(job.md, job.scope, job.bucket, job.lease, &p).await
                         }
                     };
                     if let Err(e) = &r {
