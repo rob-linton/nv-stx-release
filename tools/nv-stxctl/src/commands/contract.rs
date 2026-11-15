@@ -146,7 +146,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 14
+    // the route registry: 21
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -245,6 +245,62 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         ClusterNotServed,
         Some("slice 11"),
         "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "namespaces.limits.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.limits.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.observability.racks.read",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "namespaces.usage.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.limits.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.limits.update",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
+    ),
+    allow(
+        Registry,
+        "tenants.usage.get",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
+         slice 1)",
     ),
     // /dev/v1: 18
     dev("dev.sessions.start", "slice 6"),

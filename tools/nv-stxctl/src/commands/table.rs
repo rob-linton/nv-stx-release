@@ -2128,6 +2128,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.limits.get", "LimitsView"),
+    ("namespaces.limits.update", "LimitsWritten"),
+    ("namespaces.observability.racks.read", "RacksSnapshot"),
+    ("namespaces.usage.get", "UsageView"),
+    ("tenants.limits.get", "LimitsView"),
+    ("tenants.limits.update", "LimitsWritten"),
+    ("tenants.usage.get", "UsageView"),
 ];
 
 /// A value form.
