@@ -402,16 +402,39 @@ mod tests {
         }
     }
 
-    /// A default build has no provider: a versioning write is 501 NotImplemented, and object-io is given none (so a
-    /// versioned record's PUT or DELETE is 501 there too).
-    #[cfg(not(feature = "provider-version-lifecycle"))]
+    /// S4.6 (XO, 15 November 2026): the default and generic builds install the reference provider (`main.rs`
+    /// `version_lifecycle_is_in_every_release_set` holds both sets to it), so this build decides a versioning write and
+    /// hands object-io the provider for PUT (`put::version_policy`, the release gate) and DELETE alike. DENY pair: with
+    /// no provider (a build without the feature) a versioning write is still 501 NotImplemented, never a default.
+    #[cfg(feature = "provider-version-lifecycle")]
     #[test]
-    fn the_default_build_answers_501_not_installed() {
-        assert!(installed().is_none());
-        assert!(object_policy().is_none());
-        let e = decider(installed()).err().unwrap();
+    fn the_default_build_installs_the_provider_and_none_is_501() {
+        assert!(installed().is_some());
+        assert!(decider(installed()).is_ok());
+        assert!(object_policy().is_some());
+        assert!(super::super::put::version_policy().is_some());
+        let e = decider(None).err().unwrap();
         assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+    }
+
+    /// S4.6: installing the provider changes nothing for an unversioned bucket. Its PUT and key DELETE get the same
+    /// decision with the provider as without one (object-io's no-provider answers), so an unversioned bucket's objects
+    /// behave as on a build without the feature.
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn an_unversioned_bucket_decides_as_with_no_provider() {
+        use nv_stx_object_io::pipeline::versioning::{delete_disposition, publish_disposition};
+        let p = object_policy().unwrap();
+        let unversioned = Versioning::Unversioned as i32;
+        assert_eq!(
+            publish_disposition(Some(p), unversioned).unwrap(),
+            publish_disposition(None, unversioned).unwrap()
+        );
+        assert_eq!(
+            delete_disposition(Some(p), unversioned).unwrap(),
+            delete_disposition(None, unversioned).unwrap()
+        );
     }
 
     /// The feature build installs the reference provider, for the versioning write and for object-io alike.
