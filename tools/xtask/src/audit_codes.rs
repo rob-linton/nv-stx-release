@@ -96,15 +96,19 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
-    // 97-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
+    // 97 is held by another lane and 98/99 by the backup PR: absent here on purpose
+    // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
+    (100, "tenants.limits.update"),
+    (101, "namespaces.limits.update"),
+    // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
 /// - 4 `package.upload`: the upload session's four routes are one audited action (SEAM-17 §3.2 table row 4).
 /// - 8 `auth.sessions.create`: completing a login challenge creates the session, the same audited action.
-/// - 102 `namespaces.observability.racks.read`: the racks snapshot and its SSE stream are one read of one view under
-///   one action (S4.21).
+/// - 102 `namespaces.observability.racks.read`: the racks snapshot, its SSE stream and its fast-session ticket are one
+///   read of one view under one action (S4.21; the ticket's audit code, XO ruling of 15 November 2026 21:4x).
 pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
     (
         4,
@@ -121,6 +125,7 @@ pub const ROUTE_FAMILIES: &[(u32, &[&str])] = &[
         &[
             "namespaces.observability.racks.read",
             "namespaces.observability.racks.stream",
+            "namespaces.observability.racks.sessions.create",
         ],
     ),
 ];

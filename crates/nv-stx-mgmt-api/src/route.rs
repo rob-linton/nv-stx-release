@@ -362,13 +362,15 @@ mod tests {
                     "code 8 is the login family's alone"
                 );
             } else if *code == RACKS_FAMILY {
-                // S4.21 (XO ruling, 15 November 2026): the racks snapshot and its SSE stream are one audited read
+                // S4.21 (XO rulings, 15 November 2026): the racks snapshot, its SSE stream and its fast-session
+                // ticket are one audited read
                 let mut sorted = ops.clone();
                 sorted.sort_unstable();
                 assert_eq!(
                     sorted,
                     [
                         "namespaces.observability.racks.read",
+                        "namespaces.observability.racks.sessions.create",
                         "namespaces.observability.racks.stream"
                     ],
                     "code 102 is the racks family's alone"

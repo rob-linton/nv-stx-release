@@ -2187,8 +2187,10 @@ dependencies = [
 name = "nv-stx-cp-005-backup"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-extension-api",
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
+ "tracing",
 ]
 
 [[package]]
@@ -3139,6 +3141,7 @@ name = "nv-stxctl"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "nv-stx-backup",
  "nv-stx-config",
  "nv-stx-errors",
  "nv-stx-identity",
