@@ -447,7 +447,7 @@ fn record_of(
 ) -> InstallationRecord {
     InstallationRecord {
         installation_id: InstallationId::from_bytes([id; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact,
         generation,
         state,

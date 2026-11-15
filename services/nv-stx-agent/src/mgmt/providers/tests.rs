@@ -1308,7 +1308,7 @@ fn install_record(
     use nv_stx_config::installation_record::{DesiredState, InstallationRecord, InstallationState};
     InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([id; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact: exe_digest(),
         generation,
         state,
