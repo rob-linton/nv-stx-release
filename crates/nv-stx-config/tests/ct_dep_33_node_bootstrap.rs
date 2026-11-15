@@ -287,7 +287,10 @@ fn ct_dep_33_the_schema_enum_is_the_hostable_list() {
         .map(|x| x.as_str().unwrap())
         .collect();
     assert_eq!(schema, HOSTABLE_PROVIDERS);
-    assert_eq!(schema, ["cp-023", "cp-020", "cp-006", "authn-reference"]);
+    assert_eq!(
+        schema,
+        ["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"]
+    );
     // every schema member parses, alone
     for name in schema {
         let b =

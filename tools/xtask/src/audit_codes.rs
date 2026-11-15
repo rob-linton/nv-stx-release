@@ -96,6 +96,8 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
+    (98, "namespaces.backup_policies.create"),
+    (99, "namespaces.backup_policies.verify"),
     // 97 is held by another lane and 98/99 by the backup PR: absent here on purpose
     // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
     (100, "tenants.limits.update"),

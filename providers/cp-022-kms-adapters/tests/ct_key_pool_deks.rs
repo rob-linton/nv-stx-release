@@ -1,9 +1,10 @@
-//! WP-M0-20 task 4c slice 2a: `local-software` pool DEKs (SEAM-22 §3.17 `IssuePoolDeks` / `UnwrapPoolDek`, §3.10
-//! "Pool batches" and "Remote unwrap" row 13; SEAM-15 mode 2). The KEK is lent as its persistence form under the NRK;
-//! each DEK is fresh from the OS generator and wrapped with SEAM-15 `aes256-kwp-ctx-v1` under the KEK and a typed
-//! `WrapContext v1`. Oracle: the KEK bytes the test itself wrapped under the NRK, and kms-core's `aes256-kwp-ctx-v1`,
-//! which `crates/nv-stx-kms-core/tests/ct_key_aes256_kwp_ctx_v1.rs` holds to the independent Python reference. Each
-//! denial is paired with the permitted case (MVP §18 L1291).
+//! WP-M0-20 task 4c slice 2a: `local-software` pool DEKs (SEAM-22 §3.17 `IssuePoolDeks` / `UnwrapPoolDek` and (S4.3)
+//! `RewrapPoolDek`, §3.10 "Pool batches", "Remote unwrap" row 13 and "Same-profile rewrap" row 13; SEAM-15 mode 2).
+//! The KEK is lent as its persistence form under the NRK; each DEK is fresh from the OS generator and wrapped with
+//! SEAM-15 `aes256-kwp-ctx-v1` under the KEK and a typed `WrapContext v1`. Oracle: the KEK bytes the test itself
+//! wrapped under the NRK, and kms-core's `aes256-kwp-ctx-v1`, which
+//! `crates/nv-stx-kms-core/tests/ct_key_aes256_kwp_ctx_v1.rs` holds to the independent Python reference. Each denial
+//! is paired with the permitted case (MVP §18 L1291).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
 use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
@@ -231,5 +232,132 @@ fn tampered_or_foreign_pool_unwraps_are_refused() {
     assert_eq!(
         unwrap(&mut session, pool(&kek, &r), wrap_ctx(&kb), &wrapped),
         Err(CustodyError::NamespaceMismatch)
+    );
+}
+
+/// The NRK slot, version and `kek_bytes`' persistence form under it for `kek` (a key whose bytes differ per version).
+fn roots_with(kek: &KeyRef, kek_bytes: &[u8; KEY_LEN]) -> Roots {
+    let mut r = roots(kek);
+    r.blob = kwp_ctx_v1_wrap(&NRK, &kek_wrap_context(kek, &r.root), kek_bytes).unwrap();
+    r
+}
+
+fn rewrap(
+    s: &mut NamespaceSession,
+    (src, rs): (&KeyRef, &Roots),
+    w: &[u8],
+    (dst, rd): (&KeyRef, &Roots),
+    dst_ctx: WrapContext,
+) -> Result<[u8; 40], CustodyError> {
+    match s.execute(ProviderOperation::RewrapPoolDek {
+        source: pool(src, rs),
+        source_ctx: wrap_ctx(src),
+        wrapped: w,
+        target: pool(dst, rd),
+        target_ctx: dst_ctx,
+    })? {
+        ProviderResult::PoolRewrapped { kek, wrapped } => {
+            assert_eq!(kek, *dst);
+            Ok(wrapped)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// S4.3 (SEAM-22 §3.10 "Same-profile rewrap" row 13; SEAM-15 INV-KEY-32). ALLOW: a DEK issued under version 3 of a key
+/// and rewrapped to version 4 (other KEK bytes) opens under version 4's KEK bytes and context to the same DEK (the
+/// oracle is kms-core's `aes256-kwp-ctx-v1` with the test's own KEK bytes), `UnwrapPoolDek` under version 4 returns it,
+/// and the version 3 wrap still opens (a rewrap never changes the source). DENY: a tampered source wrap is
+/// `UnwrapFailed` with no wrap returned; a target of another key ID, an earlier version or a target context of another
+/// version is refused before the provider sees it.
+#[test]
+fn a_rewrapped_pool_dek_opens_under_the_later_version_only_within_its_lineage() {
+    const KEK4: [u8; KEY_LEN] = [0x5d; KEY_LEN];
+    let s = scope(1);
+    let (v3, v4) = (keyref(s, 0x11, 3), keyref(s, 0x11, 4));
+    let (r3, r4) = (roots(&v3), roots_with(&v4, &KEK4));
+    let mut session = open(s);
+    let (dek, wrapped) = match session
+        .execute(ProviderOperation::IssuePoolDeks(
+            pool(&v3, &r3),
+            wrap_ctx(&v3),
+            1,
+        ))
+        .unwrap()
+    {
+        ProviderResult::PoolDeks { deks, .. } => (bytes(&deks[0].dek), deks[0].wrapped),
+        other => panic!("{other:?}"),
+    };
+
+    let moved = rewrap(
+        &mut session,
+        (&v3, &r3),
+        &wrapped,
+        (&v4, &r4),
+        wrap_ctx(&v4),
+    )
+    .unwrap();
+    assert_ne!(moved, wrapped);
+    let mut oracle = [0u8; KEY_LEN];
+    key_wrap_v1_unwrap_into(&KEK4, &wrap_ctx(&v4), &moved, &mut oracle).unwrap();
+    assert_eq!(
+        oracle, dek,
+        "the target KEK opens the new wrap to the same DEK"
+    );
+    assert_eq!(
+        unwrap(&mut session, pool(&v4, &r4), wrap_ctx(&v4), &moved).unwrap(),
+        dek
+    );
+    assert_eq!(
+        unwrap(&mut session, pool(&v3, &r3), wrap_ctx(&v3), &wrapped).unwrap(),
+        dek,
+        "the source wrap is unchanged"
+    );
+    assert_eq!(
+        unwrap(&mut session, pool(&v3, &r3), wrap_ctx(&v3), &moved),
+        Err(CustodyError::UnwrapFailed),
+        "the new wrap is not a source wrap"
+    );
+
+    // DENY
+    let mut t = wrapped;
+    t[0] ^= 0x01;
+    assert_eq!(
+        rewrap(&mut session, (&v3, &r3), &t, (&v4, &r4), wrap_ctx(&v4)),
+        Err(CustodyError::UnwrapFailed)
+    );
+    let other = keyref(s, 0x12, 4);
+    let ro = roots_with(&other, &KEK4);
+    assert_eq!(
+        rewrap(
+            &mut session,
+            (&v3, &r3),
+            &wrapped,
+            (&other, &ro),
+            wrap_ctx(&other)
+        ),
+        Err(CustodyError::ContextMismatch)
+    );
+    let v2 = keyref(s, 0x11, 2);
+    let r2 = roots_with(&v2, &KEK4);
+    assert_eq!(
+        rewrap(
+            &mut session,
+            (&v3, &r3),
+            &wrapped,
+            (&v2, &r2),
+            wrap_ctx(&v2)
+        ),
+        Err(CustodyError::ContextMismatch)
+    );
+    assert_eq!(
+        rewrap(
+            &mut session,
+            (&v3, &r3),
+            &wrapped,
+            (&v4, &r4),
+            wrap_ctx(&v3)
+        ),
+        Err(CustodyError::ContextMismatch)
     );
 }
