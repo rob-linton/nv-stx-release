@@ -83,7 +83,7 @@ use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
 use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{AgentIdentity, DevRoot, DevRootError};
-use nv_stx_identity::floors::{FloorError, FloorStore};
+use nv_stx_identity::floors::{FloorError, FloorStore, IdentityFloors};
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::NodeId;
@@ -95,7 +95,7 @@ use crate::mgmt::console::faults::FaultRegistry;
 use crate::supervision_state::Publisher;
 
 pub(crate) use audit::Peer;
-use audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_REQUALIFY, DevEvent};
+use audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_REQUALIFY, ACTION_ROTATE_MK, DevEvent};
 
 /// SEAM-17 §3.18.2's precondition names, in its table order.
 pub(crate) const CHECKS: [&str; 8] = [
@@ -411,7 +411,9 @@ impl std::fmt::Debug for DevMode {
 fn write_code(e: &ModeWriteError) -> ErrorCode {
     match e {
         ModeWriteError::Journal(c) => *c,
-        ModeWriteError::Record | ModeWriteError::Requalification(_) => err::ERR_INTERNAL,
+        ModeWriteError::Record
+        | ModeWriteError::Requalification(_)
+        | ModeWriteError::Rotation(_) => err::ERR_INTERNAL,
         ModeWriteError::Floors(f) => match f {
             FloorError::Rollback { .. } | FloorError::Immutable { .. } => id::ID_FLOOR_ROLLBACK,
             FloorError::Unavailable => mgt::MGT_LOCAL_PERSIST_FAILED,
@@ -793,6 +795,11 @@ impl DevMode {
                 "development mode: armed failpoints disarmed at the transition"
             );
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.wall_origin_ms.saturating_add(ms)
     }
 
     fn now_ns(&self) -> i64 {
@@ -1213,7 +1220,11 @@ impl DevMode {
             .last_mode_batch_key_epoch()
             .map_err(floors_code)?;
         let disabled_at = self.disabled_at_ms();
-        let no_root = std::fs::symlink_metadata(&self.dev_identity).is_err();
+        // L3 of the 1a+1b review: only a root that is not there counts as removed; an unreadable path fails closed
+        let no_root = matches!(
+            std::fs::symlink_metadata(&self.dev_identity),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
         let key_epoch = floors.key_epoch;
         // SEAM-13 INV-ID-19: the admission is the verifier's, for this card at its rotated MK epoch, production
         let fresh_admission = decision
@@ -1336,6 +1347,50 @@ impl DevMode {
             "development mode: requalified, production (local root, agent.admin.local)"
         );
         Ok(after)
+    }
+
+    /// `identity rotate-mk` from `peer` (uid 0; the listener refused every other uid first): the `MK` recovery rotation
+    /// of SEAM-13 §3.5, the `credentials_rotated` requirement of a requalification. Only from `ProductionIneligible`,
+    /// under this state's write lock (no transition runs beside it). The new `MK`'s fingerprint is for the out-of-band
+    /// approval at the verifier; the agent must restart before it presents the new key (its TLS identities and the
+    /// attester hold the old `MK` certificate until then).
+    ///
+    /// # Errors
+    /// [`Refused`]: a state the rotation does not run from, or the persistence failure.
+    pub(crate) fn rotate_mk(&self, peer: Peer, reason: &str) -> Result<IdentityFloors, Refused> {
+        let cell = self.write();
+        let before = *cell;
+        if before.mode != NodeMode::ProductionIneligible {
+            let why = Refused::Entry {
+                reasons: vec![TRANSITION_NOT_ALLOWED],
+                mode: before.mode,
+            };
+            return Err(self.refuse(peer, ACTION_ROTATE_MK, before, why));
+        }
+        let audit = audit::record(self.node, self.now_ns(), peer, DevEvent::MkRotated).map_err(|e| {
+            tracing::warn!(error = %e, "identity: no audit record for the MK rotation; nothing written");
+            Refused::Code(err::ERR_INTERNAL)
+        })?;
+        let issued_at_ms = self.now_ms();
+        // (SEAM-13 §3.3 item 8) The 0x8010 record, the 0x8013 floors at key epoch + 1 and this audit record are one
+        // Recovery-class batch; the old MK is destroyed only after it is durable
+        let floors = self
+            .floors
+            .rotate_mk_recovery(issued_at_ms, &[audit])
+            .map_err(|e| {
+                tracing::warn!(error = ?e, "identity: the MK recovery rotation was not completed");
+                Refused::Code(write_code(&e))
+            })?;
+        drop(cell);
+        tracing::warn!(
+            f.uid = peer.uid,
+            f.key_epoch = floors.key_epoch.get(),
+            f.mk_fingerprint = %floors.mk_fingerprint.display(),
+            f.reason = reason,
+            "identity: MK recovery rotation persisted (local root, agent.admin.local); approve the new fingerprint at \
+             the verifier and restart the agent"
+        );
+        Ok(floors)
     }
 
     /// The status view (SEAM-17 §3.18.3 projection, preconditions and history).
