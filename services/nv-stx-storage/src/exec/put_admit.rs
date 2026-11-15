@@ -119,14 +119,18 @@ pub(crate) fn supervised(w: &crate::config::DevWorkerConfig) -> std::io::Result<
             w.exe.clone(),
         )
         .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-        let s = Arc::new(SupervisedGate::new(launcher, key));
+        // S3.7: `ext.hook.timeout` and `ext.worker.kill` from the bed fault path (a `dev-failpoints` build only)
+        let s = Arc::new(
+            super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)),
+        );
         return Ok(Supervised {
             gate: s.clone(),
             observe: s,
         });
     }
     let launcher = LocalDevLauncher::new(w.exe.clone(), w.scratch.clone())?;
-    let s = Arc::new(SupervisedGate::new(launcher, key));
+    let s =
+        Arc::new(super::failpoint::ExtArms::from_env().apply(SupervisedGate::new(launcher, key)));
     Ok(Supervised {
         gate: s.clone(),
         observe: s,

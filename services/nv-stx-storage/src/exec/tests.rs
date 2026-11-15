@@ -4663,6 +4663,11 @@ mod put_admit_gate {
     }
 
     pub(super) fn put_ctx() -> Arc<RequestContext> {
+        put_ctx_for(KEY)
+    }
+
+    /// [`put_ctx`] for the object key `key`.
+    pub(super) fn put_ctx_for(key: &[u8]) -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),
             target_scope: ns(A),
@@ -4676,7 +4681,7 @@ mod put_admit_gate {
                 context: bucket_ctx(BUCKET),
             }),
             object: Some(ObjectTarget::Unresolved {
-                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                key: ObjectKey::from_wire_bytes(key).unwrap(),
                 selector: PublicVersionSelector::Current,
             }),
             authorized_range: None,
@@ -5147,6 +5152,93 @@ mod put_admit_gate {
                 put(br#"{"mode":"strict"}"#, &[(b"probe-id", b"p-1")]),
                 denied
             );
+            drop(gate);
+            let _ = std::fs::remove_dir_all(scratch);
+        }
+
+        /// S3.7 (WP-D2-07 task 3; EX-D2-02's faults): the bed fault path's `ext.*` points on the `[dev_worker]` route,
+        /// through the PutObject arm's gate step (`then_put`) with the real `plugins/pdk-probe` worker:
+        /// - `ext.hook.timeout` (armed key prefix): the PUT is refused with `EXT_HOOK_TIMEOUT` and the PUT arm never
+        ///   runs (nothing staged or published), and the next PUT is served by a fresh worker;
+        /// - `ext.worker.kill` (armed key prefix): the PUT is refused with `EXT_WORKER_CRASHED`, the arm never runs,
+        ///   and the next PUT is served by a fresh worker;
+        /// - PRESERVE: an unarmed key's PUT is admitted and its arm runs once, on the same worker.
+        ///
+        /// Local development launch, never isolation evidence (SEAM-16 §3.21).
+        #[cfg(feature = "dev-failpoints")]
+        #[test]
+        fn s37_the_ext_failpoints_refuse_a_supervised_put_before_its_arm_and_a_fresh_worker_serves_next()
+         {
+            use nv_stx_extension::supervisor::LocalDevLauncher;
+            let (exe, digest) = super::built_pdk_probe();
+            let scratch =
+                std::env::temp_dir().join(format!("nvstx-storage-s37-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).unwrap();
+            let gate = crate::exec::failpoint::ExtArms::parse(
+                "ext.hook.timeout=c4fault-admit/,ext.worker.kill=c4fault-kill/",
+            )
+            .apply(SupervisedGate::new(
+                LocalDevLauncher::new(exe, scratch.clone()).unwrap(),
+                WorkerKey {
+                    binding: crate::exec::put_admit::DEV_WORKER_BINDING,
+                    generation: 1,
+                    digest,
+                },
+            ));
+            // the probe's default rule admits a PUT carrying `probe-id`
+            let t = px::PutTarget {
+                user_metadata: vec![px::UserMetadataEntry {
+                    name: b"probe-id".to_vec(),
+                    value: b"p-1".to_vec(),
+                }],
+                ..target(false)
+            };
+            let mem = Mem::default();
+            let arms = std::cell::Cell::new(0);
+            let put = |key: &[u8]| {
+                crate::exec::put_admit::then_put(
+                    &gate,
+                    Some(digest),
+                    false,
+                    Some((None, &mem)),
+                    |f| block_on(f),
+                    &put_ctx_for(key),
+                    &t,
+                    || arms.set(arms.get() + 1),
+                )
+                .map_err(|(_, c)| c)
+            };
+            let pid = || gate.supervisor().worker_pid();
+            // PRESERVE: unarmed keys are admitted on one worker
+            assert_eq!(put(b"plain/a"), Ok(()));
+            let pid1 = pid().expect("a worker serves");
+            assert_eq!(put(b"plain/b"), Ok(()));
+            assert_eq!((pid(), arms.get()), (Some(pid1), 2));
+            // ext.hook.timeout: refused before the arm, the worker replaced
+            assert_eq!(
+                put(b"c4fault-admit/a"),
+                Err(nv_stx_errors::ext::EXT_HOOK_TIMEOUT)
+            );
+            assert_eq!((pid(), arms.get()), (None, 2));
+            assert_eq!(put(b"plain/c"), Ok(()));
+            let pid2 = pid().expect("a fresh worker serves");
+            assert_ne!(pid2, pid1);
+            assert_eq!(arms.get(), 3);
+            // ext.worker.kill: refused before the arm, the worker killed and replaced
+            assert_eq!(
+                put(b"c4fault-kill/a"),
+                Err(nv_stx_errors::ext::EXT_WORKER_CRASHED)
+            );
+            assert_eq!((pid(), arms.get()), (None, 3));
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid2}")).exists(),
+                "the killed worker is still there"
+            );
+            assert_eq!(put(b"plain/d"), Ok(()));
+            let pid3 = pid().expect("a fresh worker serves");
+            assert!(pid3 != pid1 && pid3 != pid2, "{pid1} {pid2} {pid3}");
+            assert_eq!(arms.get(), 4);
             drop(gate);
             let _ = std::fs::remove_dir_all(scratch);
         }

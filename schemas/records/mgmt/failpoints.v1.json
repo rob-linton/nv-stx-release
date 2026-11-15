@@ -1,11 +1,12 @@
 {
   "x-nv-stx-seam": "SEAM-17",
   "x-nv-stx-seam-version": "1.0",
-  "description": "SEAM-17 §3.18.6 failpoint registry (S2.13 WP-D1-13): every failpoint a dev-failpoints build compiles, its process, the actions its site applies (any other action is refused at dev.faults.arm with ERR_UNSUPPORTED) and the seam that owns the step. A build without dev-failpoints compiles none and refuses every arm. The agent's compiled table (services/nv-stx-agent/src/mgmt/console/faults.rs FAILPOINTS) is tested against this file.",
+  "description": "SEAM-17 §3.18.6 failpoint registry (S2.13 WP-D1-13): every failpoint a dev-failpoints build compiles, its process, how it is armed, the actions its site applies and the seam that owns the step. A build without dev-failpoints compiles none and refuses every arm. `armed_by` is `dev.faults.arm` (the PDK fault API, SEAM-17 §3.18.6: any action not listed is refused with ERR_UNSUPPORTED) or `bed-env` (the process's bed fault path, the NVSTX_BED_FAILPOINTS variable read once at start, `<name>=<object-key prefix>` items; such a point has one fixed effect, its `site`, and lists no actions). The agent's compiled table (services/nv-stx-agent/src/mgmt/console/faults.rs FAILPOINTS) is tested against this file's `dev.faults.arm` rows.",
   "failpoints": [
     {
       "name": "mgt.journal.after_append_before_fsync",
       "process": "nv-stx-agent",
+      "armed_by": "dev.faults.arm",
       "actions": ["delay", "error", "crash"],
       "seam": "SEAM-19",
       "site": "the host journal's batch append: the batch's bytes are written, its fdatasync not yet run; an error is a failed fdatasync (outcome unknown, the journal read-only until a restart)"
@@ -13,9 +14,26 @@
     {
       "name": "mgt.journal.after_persist_before_reply",
       "process": "nv-stx-agent",
+      "armed_by": "dev.faults.arm",
       "actions": ["delay", "error", "crash"],
       "seam": "SEAM-19",
       "site": "the host journal's batch append: the batch is durable and committed, the caller not yet answered; an error is the lost reply of a durable write (outcome unknown, the journal read-only until a restart)"
+    },
+    {
+      "name": "ext.hook.timeout",
+      "process": "nv-stx-storage",
+      "armed_by": "bed-env",
+      "actions": [],
+      "seam": "SEAM-16",
+      "site": "the worker supervisor's call site (nv_stx_extension::supervisor, WorkerSupervisor::serve), the [dev_worker] supervised route only, every hook it serves, in a storage built with dev-worker and dev-failpoints: a call whose object key starts with the armed prefix runs with its deadline spent, so the session fails the INVOKE as timed out (EXT_HOOK_TIMEOUT), the gate refuses, and the worker is replaced as on any timeout"
+    },
+    {
+      "name": "ext.worker.kill",
+      "process": "nv-stx-storage",
+      "armed_by": "bed-env",
+      "actions": [],
+      "seam": "SEAM-16",
+      "site": "the worker supervisor's call site (nv_stx_extension::supervisor, WorkerSupervisor::serve), the [dev_worker] supervised route only, every hook it serves, in a storage built with dev-worker and dev-failpoints: for a call whose object key starts with the armed prefix the worker is stopped, the INVOKE sent, and the worker killed while the call waits for its answer (EXT_WORKER_CRASHED), the gate refuses, and the next call is served by a fresh worker; the nvpv/1 development gate (nv-stx-plugin dev --serve) is not covered"
     }
   ]
 }

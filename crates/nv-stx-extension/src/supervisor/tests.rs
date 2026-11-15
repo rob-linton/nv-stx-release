@@ -499,3 +499,129 @@ fn the_real_sdk_worker_is_started_served_and_replaced() {
         "the last worker outlived the move to another pin"
     );
 }
+
+/// S3.7: the failpoints' names are SEAM-20 §3.28's, an empty prefix arms nothing, and a call is matched by its object
+/// key's prefix only (no key, no match). No worker is involved: nothing is signalled.
+#[cfg(feature = "dev-failpoints")]
+#[test]
+fn s37_failpoints_are_named_and_armed_by_object_key_prefix_only() {
+    assert_eq!(CallFault::HookTimeout.name(), "ext.hook.timeout");
+    assert_eq!(CallFault::WorkerKill.name(), "ext.worker.kill");
+    for f in CallFault::ALL {
+        assert_eq!(CallFault::parse(f.name()), Some(f));
+    }
+    assert_eq!(CallFault::parse("ext.outbox.duplicate"), None);
+    let (_, s) = supervisor();
+    let s = s.with_failpoints(vec![
+        (CallFault::HookTimeout, Vec::new()),
+        (CallFault::WorkerKill, b"k/".to_vec()),
+        (CallFault::HookTimeout, b"t/".to_vec()),
+    ]);
+    assert_eq!(s.faults.len(), 2, "an empty prefix armed");
+    assert_eq!(s.fault_at(Some(b"k/a")), Some(CallFault::WorkerKill));
+    assert_eq!(s.fault_at(Some(b"t/a")), Some(CallFault::HookTimeout));
+    // PRESERVE: another key, or a call on no object, is never matched
+    assert_eq!(s.fault_at(Some(b"x/k/a")), None);
+    assert_eq!(s.fault_at(None), None);
+}
+
+/// S3.7 on the real SDK worker (the `seccomp_worker` example), through the supervisor's one call site:
+/// - `ext.hook.timeout` (armed key): `EXT_HOOK_TIMEOUT`, the worker ended, and the next call served at once by a fresh
+///   process;
+/// - `ext.worker.kill` (armed key): `EXT_WORKER_CRASHED` after the worker was held stopped and killed mid-call (the
+///   call took at least the hold and far less than its deadline, so it was not a timeout), the process gone and
+///   reaped, and the next call served at once by a fresh process;
+/// - PRESERVE: an unarmed key is served normally, on the same worker.
+#[cfg(all(feature = "local-launch", feature = "dev-failpoints"))]
+#[test]
+fn s37_the_failpoints_take_the_real_timeout_and_crash_paths_on_the_real_worker() {
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../../tests/support/dep_info.rs"]
+    mod dep_info;
+
+    let alive = |pid: i32| std::path::Path::new(&format!("/proc/{pid}")).exists();
+    let exe = dep_info::example("seccomp_worker");
+    let bytes = std::fs::read(&exe).unwrap();
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(d.as_ref());
+    let scratch = std::env::temp_dir().join(format!("nvstx-supervisor-fp-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    let k1 = WorkerKey {
+        binding: [0xB1; 16],
+        generation: 1,
+        digest,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s2 = scratch.clone();
+    std::thread::spawn(move || {
+        let gate = SupervisedGate::new(LocalDevLauncher::new(exe, s2).unwrap(), k1)
+            .with_failpoints(vec![
+                (CallFault::HookTimeout, b"fp-t/".to_vec()),
+                (CallFault::WorkerKill, b"fp-k/".to_vec()),
+            ]);
+        let ds: &[(&[u8], &[u8])] = &[(b"dataset-id", b"ds-1")];
+        let call = |object: &[u8]| {
+            gate.supervisor().gate_on(
+                &k1,
+                &BindingConfigOffer::default(),
+                Some(object),
+                hook(),
+                view(ds),
+                DEADLINE,
+            )
+        };
+        let pid = || gate.supervisor().worker_pid();
+        let warm = call(b"plain/a");
+        let pid1 = pid().unwrap();
+        let unarmed = call(b"plain/b");
+        let same = pid() == Some(pid1);
+        let timeout = call(b"fp-t/a");
+        let ended_after_timeout = pid().is_none();
+        let after_timeout = call(b"plain/c");
+        let pid2 = pid().unwrap();
+        let t = std::time::Instant::now();
+        let kill = call(b"fp-k/a");
+        let took = t.elapsed();
+        let ended_after_kill = pid().is_none();
+        let after_kill = call(b"plain/d");
+        let pid3 = pid().unwrap();
+        let _ = tx.send((
+            (warm, unarmed, same),
+            (timeout, ended_after_timeout, after_timeout),
+            (kill, took, ended_after_kill, after_kill),
+            (pid1, pid2, pid3),
+        ));
+    });
+    let (
+        (warm, unarmed, same),
+        (timeout, ended_after_timeout, after_timeout),
+        (kill, took, ended_after_kill, after_kill),
+        (pid1, pid2, pid3),
+    ) = rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the supervised run did not finish: a hang");
+    let _ = std::fs::remove_dir_all(&scratch);
+    // PRESERVE: an unarmed key is served, on the same worker
+    assert_eq!(warm, Ok(GateOutcome::Continue));
+    assert_eq!(unarmed, Ok(GateOutcome::Continue));
+    assert!(same, "an unarmed call replaced the worker");
+    // ext.hook.timeout: the real timeout path, then a fresh worker at once
+    assert_eq!(timeout, Err(ExtError::HookTimeout));
+    assert!(ended_after_timeout, "the timed-out worker was kept");
+    assert_eq!(after_timeout, Ok(GateOutcome::Continue));
+    assert!(!alive(pid1), "the timed-out worker was not reaped");
+    // ext.worker.kill: killed mid-call (held at least KILL_AFTER, well inside the deadline), then a fresh worker
+    assert_eq!(kill, Err(ExtError::WorkerCrashed));
+    assert!(
+        took >= KILL_AFTER && took < DEADLINE / 2,
+        "the kill call took {took:?}"
+    );
+    assert!(ended_after_kill, "the killed worker was kept");
+    assert_eq!(after_kill, Ok(GateOutcome::Continue));
+    assert!(!alive(pid2), "the killed worker was not reaped");
+    assert!(
+        pid1 != pid2 && pid2 != pid3 && pid1 != pid3,
+        "{pid1} {pid2} {pid3}"
+    );
+}

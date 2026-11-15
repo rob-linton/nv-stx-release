@@ -671,8 +671,10 @@ pub(crate) fn journal_point(
 mod tests {
     use super::*;
 
-    /// The compiled [`FAILPOINTS`] table is `schemas/records/mgmt/failpoints.v1.json`'s list, name for name, process
-    /// for process and action for action (both builds: the table is the registry a `dev-failpoints` build serves).
+    /// The compiled [`FAILPOINTS`] table is `schemas/records/mgmt/failpoints.v1.json`'s list of the points armed by
+    /// `dev.faults.arm`, name for name, process for process and action for action (both builds: the table is the
+    /// registry a `dev-failpoints` build serves). S3.7: every row names how it is armed, `dev.faults.arm` or `bed-env`
+    /// (a process's bed fault path, which this agent never arms), and only the agent's points are armed here.
     #[test]
     fn the_compiled_failpoints_are_the_registry_file_s() {
         let doc: serde_json::Value = serde_json::from_str(include_str!(
@@ -680,10 +682,21 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(doc["x-nv-stx-seam"], "SEAM-17");
-        let file: Vec<(String, String, Vec<String>)> = doc["failpoints"]
-            .as_array()
-            .unwrap()
+        let rows = doc["failpoints"].as_array().unwrap();
+        for p in rows {
+            let by = p["armed_by"].as_str().unwrap_or_else(|| panic!("{p}"));
+            assert!(matches!(by, "dev.faults.arm" | "bed-env"), "{p}");
+            // the agent's points are armed through dev.faults.arm alone; a bed-env point is another process's
+            assert_eq!(
+                p["process"] == "nv-stx-agent",
+                by == "dev.faults.arm",
+                "{p}"
+            );
+            assert!(valid_failpoint(p["name"].as_str().unwrap()), "{p}");
+        }
+        let file: Vec<(String, String, Vec<String>)> = rows
             .iter()
+            .filter(|p| p["armed_by"] == "dev.faults.arm")
             .map(|p| {
                 (
                     p["name"].as_str().unwrap().to_owned(),

@@ -128,11 +128,12 @@ impl Failpoints {
         let mut arms = Vec::new();
         #[cfg(feature = "dev-failpoints")]
         let mut after_ack = Vec::new();
-        // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`)
+        // the `audit.t1.*` seal failpoints are the audit sealer's (`audit_sealer::SealFailpoint`), and in a
+        // `dev-worker` + `dev-failpoints` build the `ext.*` ones are the worker supervisor's ([`ExtArms`])
         for item in spec
             .split(',')
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.starts_with("audit.t1."))
+            .filter(|s| !s.is_empty() && !s.starts_with("audit.t1.") && !ext_owned(s))
         {
             #[cfg(feature = "dev-failpoints")]
             if let Some((W7::AfterAck, prefix)) = item
@@ -202,6 +203,87 @@ impl Failpoints {
     }
 }
 
+/// Whether the spec item `item` is the worker supervisor's (an `ext.*` name, in a build that has [`ExtArms`]); every
+/// other build treats it as any unknown name (logged, never armed).
+fn ext_owned(item: &str) -> bool {
+    cfg!(all(feature = "dev-worker", feature = "dev-failpoints")) && item.starts_with("ext.")
+}
+
+/// S3.7 (WP-D2-07 task 3; SEAM-20 §3.28 names): the worker supervisor's failpoints from the same [`ENV`] spec, by
+/// object-key prefix: `ext.hook.timeout=<prefix>` and `ext.worker.kill=<prefix>`. They act at the supervisor's one call
+/// site, so on every hook the `[dev_worker]` route serves (`nv_stx_extension::supervisor`, module docs "Failpoints"):
+/// - `ext.hook.timeout`: the call runs with its deadline spent; the gate refuses with `EXT_HOOK_TIMEOUT` and the
+///   worker is replaced, as on a real timeout.
+/// - `ext.worker.kill`: the worker is killed while the call waits for its answer; the gate refuses with
+///   `EXT_WORKER_CRASHED` and the next call is served by a fresh worker, as after a real crash.
+///
+/// Compiled only in a `dev-worker` (so `bed-config-source`) build with `dev-failpoints`; any other build ignores the
+/// names like every unknown one. An unknown `ext.*` name or an empty prefix is logged and arms nothing.
+#[cfg(feature = "dev-worker")]
+#[derive(Debug, Default)]
+pub(crate) struct ExtArms {
+    #[cfg(feature = "dev-failpoints")]
+    arms: Vec<(nv_stx_extension::supervisor::CallFault, Vec<u8>)>,
+}
+
+#[cfg(feature = "dev-worker")]
+impl ExtArms {
+    /// From [`ENV`], read once by the caller at start; unset arms nothing.
+    pub(crate) fn from_env() -> Self {
+        std::env::var(ENV).map_or_else(|_| Self::default(), |spec| Self::parse(&spec))
+    }
+}
+
+#[cfg(all(feature = "dev-worker", feature = "dev-failpoints"))]
+impl ExtArms {
+    /// The `ext.*` items of `spec`, in order (logged as armed).
+    pub(crate) fn parse(spec: &str) -> Self {
+        use nv_stx_extension::supervisor::CallFault;
+        let mut arms = Vec::new();
+        for item in spec.split(',').map(str::trim).filter(|s| ext_owned(s)) {
+            match item
+                .split_once('=')
+                .and_then(|(n, prefix)| Some((CallFault::parse(n)?, prefix)))
+            {
+                Some((p, prefix)) if !prefix.is_empty() => {
+                    tracing::warn!(failpoint = p.name(), prefix, "bed failpoint armed");
+                    arms.push((p, prefix.as_bytes().to_vec()));
+                }
+                _ => tracing::warn!(
+                    item,
+                    "bed failpoint ignored: not <name>=<non-empty key prefix>"
+                ),
+            }
+        }
+        Self { arms }
+    }
+
+    /// `gate` with these failpoints armed on its supervisor.
+    pub(crate) fn apply<L: nv_stx_extension::supervisor::WorkerLauncher>(
+        self,
+        gate: nv_stx_extension::supervisor::SupervisedGate<L>,
+    ) -> nv_stx_extension::supervisor::SupervisedGate<L> {
+        gate.with_failpoints(self.arms)
+    }
+}
+
+/// A build without `dev-failpoints`: no `ext.*` point is compiled, so nothing is armed.
+#[cfg(all(feature = "dev-worker", not(feature = "dev-failpoints")))]
+impl ExtArms {
+    /// Arms nothing; the caller's spec is read only for the W6 points.
+    pub(crate) fn parse(_spec: &str) -> Self {
+        Self::default()
+    }
+
+    /// `gate` unchanged.
+    pub(crate) fn apply<L: nv_stx_extension::supervisor::WorkerLauncher>(
+        self,
+        gate: nv_stx_extension::supervisor::SupervisedGate<L>,
+    ) -> nv_stx_extension::supervisor::SupervisedGate<L> {
+        gate
+    }
+}
+
 /// The undetermined outcome a failpoint reports: the same error a lost commit answer gives (SEAM-20 INV-ERR-13).
 pub(crate) fn ambiguous(p: W6, commit_id: CommitId) -> NvStxError {
     tracing::warn!(
@@ -265,6 +347,37 @@ mod tests {
             Failpoints::parse("io.w6.before_commit=fp7-").at(&key("fp7-1")),
             Some(W6::BeforeCommit)
         );
+    }
+
+    /// S3.7: in a `dev-worker` + `dev-failpoints` build the `ext.*` items arm the worker supervisor by key prefix, beside
+    /// the W6 arms and without changing them; an unknown `ext.*` name or an empty prefix arms nothing.
+    #[cfg(all(feature = "dev-worker", feature = "dev-failpoints"))]
+    #[test]
+    fn the_ext_failpoints_arm_the_supervisor_by_key_prefix() {
+        use nv_stx_extension::supervisor::CallFault;
+        let spec = "ext.hook.timeout=c4fault-admit/, io.w6.before_commit=fpb-, ext.worker.kill=c4fault-pp/, \
+                    ext.worker.kill=, ext.outbox.duplicate=x/";
+        assert_eq!(
+            ExtArms::parse(spec).arms,
+            vec![
+                (CallFault::HookTimeout, b"c4fault-admit/".to_vec()),
+                (CallFault::WorkerKill, b"c4fault-pp/".to_vec()),
+            ]
+        );
+        // PRESERVE: the W6 parser keeps its own arm and takes none of the ext items
+        let fp = Failpoints::parse(spec);
+        assert_eq!(fp.arms, vec![(W6::BeforeCommit, b"fpb-".to_vec())]);
+        assert_eq!(fp.at(&key("c4fault-admit/a")), None);
+    }
+
+    /// S3.7, DENY: a build without `dev-failpoints` compiles no `ext.*` point: the names arm nothing anywhere.
+    #[cfg(all(feature = "dev-worker", not(feature = "dev-failpoints")))]
+    #[test]
+    fn without_dev_failpoints_the_ext_names_arm_nothing() {
+        let fp = Failpoints::parse("ext.hook.timeout=c4fault-admit/,ext.worker.kill=c4fault-pp/");
+        assert!(fp.arms.is_empty());
+        assert_eq!(fp.at(&key("c4fault-admit/a")), None);
+        let _ = ExtArms::parse("ext.hook.timeout=c4fault-admit/");
     }
 
     #[test]
