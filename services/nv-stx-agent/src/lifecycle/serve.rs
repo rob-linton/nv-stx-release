@@ -822,6 +822,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
     }
+    // S2.12, per SEAM-19 §3.22: the supervision state file in the agent's state directory, at READY and then after every
+    // durable mode transition, so SSH/OS recovery can prove the card even after this process has crashed. Without the
+    // mode state (fail closed above) a file left by an earlier run is removed, never left to name a stale state
+    let publisher = crate::supervision_state::Publisher::new(
+        root.clone(),
+        node.node_id.to_text(),
+        node.fingerprint.display(),
+    );
+    match devmode.as_ref() {
+        Some(dm) => dm.publish_supervision_state(publisher, "ready"),
+        None => publisher.withdraw_logged("ready without the mode state"),
+    }
     // WP-D0-04 task 7: management and data readiness, kept apart per role (INV-DEP-31). No role runs under the agent
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
     // unconfigured. STATUS= is display only (SEAM-19 L547)
