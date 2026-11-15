@@ -418,6 +418,73 @@ mod tests {
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
     }
 
+    /// S4.6 (XO, 15 November 2026), security-relevant: the default build versions a bucket and deletes a named version
+    /// under GOVERNANCE only with the bypass, through the SHIPPED provider (no test-bound policy), on the same object-io
+    /// gates a PutBucketVersioning, a PUT and a DELETE ?versionId run. ALLOW: a lock-enabled bucket goes Enabled, a PUT
+    /// publishes a versioned version, a GOVERNANCE retention is set on it, and the version DELETE with the bypass passes
+    /// the removal gate. DENY: the same DELETE without the bypass is `LK_RETENTION_ACTIVE`; COMPLIANCE refuses even with
+    /// the bypass (`LK_COMPLIANCE_IMMUTABLE`); a legal hold refuses even with the bypass (`LK_LEGAL_HOLD_ACTIVE`).
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn the_default_build_versions_a_bucket_and_deletes_a_governance_version_only_with_the_bypass() {
+        use nv_stx_errors::lk;
+        use nv_stx_locks::UnixMillis;
+        use nv_stx_object_io::pipeline::versioning::{
+            admit_versioning_change, lock_enabled_at_create, publish_disposition, removal_gate,
+            with_legal_hold, with_retention,
+        };
+        let p: &dyn VersionPolicy =
+            object_policy().expect("the default build installs the provider");
+        assert!(
+            decider(installed()).is_ok(),
+            "PutBucketVersioning is decided, not 501"
+        );
+        // a bucket created with Object Lock (S3: versioning Enabled with it), then versioned
+        let bucket64 = lock_enabled_at_create(Some(p)).unwrap();
+        admit_versioning_change(true, Versioning::Enabled).unwrap();
+        let d = publish_disposition(Some(p), Versioning::Enabled as i32).unwrap();
+        assert_eq!(
+            d.version,
+            PublicVersion::Versioned,
+            "a PUT into an Enabled bucket makes a versioned version"
+        );
+        let until = UnixMillis::from_millis(4_102_444_800_000); // 2100: far in the future
+        let governed = with_retention(
+            Some(p),
+            &bucket64,
+            &[],
+            Some(Retention {
+                mode: RetentionMode::Governance,
+                retain_until: until,
+            }),
+        )
+        .unwrap();
+        // DENY: no bypass
+        let e = removal_gate(Some(p), &governed, false).unwrap_err();
+        assert_eq!(e.code(), lk::LK_RETENTION_ACTIVE);
+        // ALLOW: the version DELETE whose token holds RETENTION_BYPASS
+        removal_gate(Some(p), &governed, true).unwrap();
+        // DENY: a legal hold beside the GOVERNANCE retention holds even with the bypass
+        let held = with_legal_hold(Some(p), &bucket64, &governed, LegalHold::On).unwrap();
+        let e = removal_gate(Some(p), &held, true).unwrap_err();
+        assert_eq!(e.code(), lk::LK_LEGAL_HOLD_ACTIVE);
+        // DENY: COMPLIANCE, bypass or not
+        let compliant = with_retention(
+            Some(p),
+            &bucket64,
+            &[],
+            Some(Retention {
+                mode: RetentionMode::Compliance,
+                retain_until: until,
+            }),
+        )
+        .unwrap();
+        for bypass in [false, true] {
+            let e = removal_gate(Some(p), &compliant, bypass).unwrap_err();
+            assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE, "bypass {bypass}");
+        }
+    }
+
     /// S4.6: installing the provider changes nothing for an unversioned bucket. Its PUT and key DELETE get the same
     /// decision with the provider as without one (object-io's no-provider answers), so an unversioned bucket's objects
     /// behave as on a build without the feature.
