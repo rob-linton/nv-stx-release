@@ -156,6 +156,57 @@ pub fn digest_of(envelope: &serde_json::Map<String, Value>) -> Result<String, Co
     digest_without(envelope, "digest")
 }
 
+/// Renders a role's effective configuration file (SEAM-19 §3.10, the agent's side of [`EffectiveConfig::parse`]): the
+/// envelope around `values`, its digest over the canonical JSON without `digest`, as canonical bytes. It refuses what
+/// `parse` would refuse (generation 0, a release that is not 64 lowercase hex digits, an empty preset, a value outside
+/// the canonical subset), so every file it returns parses for `role`. Pure: the file is written by the caller
+/// (`nv_stx_runtime::effective_file::install`).
+pub fn render(
+    role: &str,
+    generation: u64,
+    release: &str,
+    preset: &str,
+    values: Value,
+    provenance: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<u8>, ConfigError> {
+    if role.is_empty() {
+        return Err(ConfigError::Envelope("role"));
+    }
+    if generation == 0 {
+        return Err(ConfigError::Envelope("generation"));
+    }
+    if !is_lower_hex_64(release) {
+        return Err(ConfigError::Envelope("release"));
+    }
+    if preset.is_empty() {
+        return Err(ConfigError::Envelope("preset"));
+    }
+    let mut env = serde_json::Map::new();
+    // Per SEAM-02: the generation is a decimal string on the wire
+    env.insert("generation".into(), Value::String(generation.to_string()));
+    env.insert("preset".into(), Value::String(preset.to_owned()));
+    env.insert(
+        "provenance".into(),
+        Value::Object(
+            provenance
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect(),
+        ),
+    );
+    env.insert("release".into(), Value::String(release.to_owned()));
+    env.insert("role".into(), Value::String(role.to_owned()));
+    env.insert("schema".into(), Value::String(SCHEMA.to_owned()));
+    env.insert("values".into(), values);
+    let d = digest_of(&env)?;
+    env.insert("digest".into(), Value::String(d));
+    let bytes = canonical(&Value::Object(env))?;
+    if bytes.len() > MAX_FILE_BYTES {
+        return Err(ConfigError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 /// SHA-256, lowercase hex, of the canonical JSON of `map` without its `member`. The one code path of
 /// [`digest_of`] (`digest`) and `bom::digest_of` (`bom_digest`, SEAM-19 §3.27), so the two cannot drift.
 pub(crate) fn digest_without(

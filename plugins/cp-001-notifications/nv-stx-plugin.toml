@@ -13,15 +13,20 @@ entry     = "bin/nv-stx-cp-001-notifications"
 [hooks]
 "object.committed" = { bundle = "observe", required = false }
 
-# Capabilities gate host methods (SEAM-16 §3.14): one counter (0x000A) per committed object and one log line (0x000B)
-# per built event. Egress (egress:https-webhook-v1) arrives with the delivery slice.
+# Capabilities gate host methods (SEAM-16 §3.14): counters (0x000A), bounded log lines (0x000B), and one signed POST
+# per event to the binding's configured webhook destination (0x0011 egress_request, profile https-webhook-v1; S4.23
+# slice 2 piece A).
 [capabilities."log.emit"]
 version = "1"
-reason  = "one bounded log line, the event id and body length, per notification event built"
+reason  = "bounded log lines, the event id, body length and delivery outcome, per notification event"
 
 [capabilities."metric.emit"]
 version = "1"
-reason  = "counts of the committed objects that produced an event and of those the key filter skipped"
+reason  = "counts of the events built, skipped by the key filter, delivered and not delivered"
+
+[capabilities."egress:https-webhook-v1"]
+version = "1"
+reason  = "one signed POST of each event to the webhook destination the operator configured for the namespace"
 
 # The approved metrics (SEAM-16 §3.12.4): the binding's approved set is exactly this list.
 [[metrics]]
@@ -33,3 +38,13 @@ help = "committed objects whose key passed the binding's filter and produced a n
 name = "events_skipped"
 kind = "counter"
 help = "committed objects whose key the binding's filter skipped"
+
+[[metrics]]
+name = "events_delivered"
+kind = "counter"
+help = "events the binding's webhook destination answered with a 2xx"
+
+[[metrics]]
+name = "events_undelivered"
+kind = "counter"
+help = "events sent to the binding's webhook destination that got no 2xx answer, or that the host refused"
