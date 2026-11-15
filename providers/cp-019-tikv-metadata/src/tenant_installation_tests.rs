@@ -84,6 +84,7 @@ fn tenant(mem: &Mem, tenant: [u8; 16], root: u8, state: u32, who: u8) {
         root_principal: vec![root; 16],
         state,
         state_generation: 4,
+        name: "acme".to_owned(),
     };
     plant(
         mem,
