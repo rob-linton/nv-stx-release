@@ -418,6 +418,14 @@ pub trait PublishGate: Send + Sync + core::fmt::Debug {
     /// # Errors
     /// The refusal; never `MD_CONFLICT` (a gate never asks for a retry).
     fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError>;
+
+    /// (S4.7) Whether this gate decides on NsPolicy stripe 0. `true` (the default) joins stripe 0 to the attempt's
+    /// fenced BucketRecord batch; `false` reads exactly what an ungated attempt reads, and the gate sees
+    /// [`GateFacts::policy_stripe0`] as `None` (a derived output in a bucket without folders, which decides on the
+    /// BucketRecord alone).
+    fn reads_policy_stripe(&self) -> bool {
+        true
+    }
 }
 
 /// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
@@ -2010,6 +2018,19 @@ async fn attempt<T: GuardedTxn + Send>(
         None => {
             txn.get_fenced_lock_ahead::<BucketRecord>(&bucket_key, epoch, &ahead)
                 .await?
+        }
+        // (S4.7) a gate on the BucketRecord alone: exactly an ungated attempt's read, then the gate on it, before any
+        // write and again on every conflict retry
+        Some(gate) if !gate.reads_policy_stripe() => {
+            let bucket = txn
+                .get_fenced_lock_ahead::<BucketRecord>(&bucket_key, epoch, &ahead)
+                .await?;
+            gate.admit(&GateFacts {
+                bucket: bucket.as_ref().map(|b| &b.record),
+                policy_stripe0: None,
+            })
+            .map_err(gate_refused)?;
+            bucket
         }
         Some(gate) => {
             // the D36 permit-view fold: NsPolicy stripe 0 joins the fenced read's batch, at this attempt's start

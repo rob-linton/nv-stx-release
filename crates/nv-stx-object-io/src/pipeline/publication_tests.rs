@@ -3511,6 +3511,138 @@ fn s47_folder_derived_a_job_publication_runs_its_gate_before_any_write() {
     assert_eq!(read_job(&md, &ctx), job_row());
 }
 
+/// (S4.7) A gate on the BucketRecord alone ([`PublishGate::reads_policy_stripe`] false), as storage's derived output
+/// in a bucket without folders carries: it records the `folders_ever` its attempt read and refuses one that is set.
+#[derive(Debug, Default)]
+struct BucketGate {
+    seen: Mutex<Vec<Option<bool>>>,
+}
+
+impl PublishGate for BucketGate {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        assert!(
+            facts.policy_stripe0.is_none(),
+            "a stripe-free gate is shown none"
+        );
+        let ever = facts.bucket.map(|b| b.folders_ever);
+        self.seen.lock().unwrap().push(ever);
+        if ever == Some(true) {
+            return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+        }
+        Ok(())
+    }
+
+    fn reads_policy_stripe(&self) -> bool {
+        false
+    }
+}
+
+/// `ctx`'s Active, Unversioned bucket, with `folders_ever` as given.
+fn seed_bucket_folders(md: &Mem, ctx: &RequestContext, folders_ever: bool) {
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_types::Cbe as _;
+    let b = bucket_ctx();
+    let rec = BucketRecord {
+        bucket_id: b.bucket.as_bytes().to_vec(),
+        name: b"photos".to_vec(),
+        owner_principal: vec![6; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Unversioned as i32,
+        encryption_profile: b.encryption.id.as_bytes().to_vec(),
+        pipeline_generation: b.pipeline_generation.get(),
+        bucket_policy_generation: 1,
+        state: BucketState::Active as i32,
+        context: b.to_cbe_vec(),
+        provider_attachment: Vec::new(),
+        folders_ever,
+    };
+    let key = BucketRecordKey { bucket: b.bucket }
+        .encode(&scope(ctx))
+        .unwrap();
+    let mut body = Vec::new();
+    rec.encode_body(&mut body).unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+/// (S4.7, SEAM-14 §3.16) A derived output in a bucket whose fresh read saw no folder carries a gate on the attempt's
+/// own BucketRecord. PRESERVE: on an unchanged bucket it adds no read: the same per-key reads, single reads and batches
+/// as the same publication with no gate (NsPolicy stripe 0, seeded, is never read), and it commits. DENY: a first
+/// folder created between the fresh read and the publication (`folders_ever` now set) refuses the attempt retryably,
+/// `IO_PUBLISH_CONFLICT`, before any write: no commit, no marker, the job row as it was. On a conflict retry the gate runs
+/// again, on the retry's own read.
+#[test]
+fn s47_folder_derived_a_bucket_gate_adds_no_read_and_refuses_a_first_folder() {
+    let ctx = context();
+    let c = derived_case();
+    let job = || ScriptJob {
+        fence: 3,
+        refuse_on: 0,
+        runs: Mutex::new(0),
+    };
+    let fresh = |folders_ever: bool| {
+        let md = Mem::default();
+        seed_job(&md, &ctx);
+        seed_stripe0(&md, &ctx, 4);
+        seed_bucket_folders(&md, &ctx, folders_ever);
+        md
+    };
+    let reads = |md: &Mem| {
+        let s = md.0.lock().unwrap();
+        (s.reads_of.clone(), s.single_reads, s.batch_reads)
+    };
+    let stripe_key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    // the baseline: the same derived publication with no gate
+    let base = fresh(false);
+    let j = job();
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    block_on(publish_paced(&base, &req, &TestPacer::new())).unwrap();
+    // PRESERVE
+    let md = fresh(false);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let out = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(*gate.seen.lock().unwrap(), vec![Some(false)]);
+    assert_eq!(reads(&md), reads(&base), "the gate adds no read");
+    assert!(
+        !reads(&md).0.contains_key(&stripe_key),
+        "stripe 0 is never read"
+    );
+    // DENY
+    let md = fresh(true);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::io::IO_PUBLISH_CONFLICT);
+    assert_eq!(*gate.seen.lock().unwrap(), vec![Some(true)]);
+    let (_, commits, markers, rows) = counts(&md);
+    assert_eq!(
+        (commits, markers, rows),
+        (0, 0, 3),
+        "only the seeded job, stripe and bucket"
+    );
+    assert_eq!(read_job(&md, &ctx), job_row());
+    // a conflict retry runs the gate again on its own read
+    let md = fresh(false);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let (j, gate) = (job(), BucketGate::default());
+    let mut req = c.req(&ctx);
+    req.job = Some(&j);
+    req.gate = Some(&gate);
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    assert_eq!(*gate.seen.lock().unwrap(), vec![Some(false), Some(false)]);
+}
+
 /// DENY: a kernel verdict never publishes without a job (a client PUT cannot skip its permit), and a job never
 /// publishes with a client's permit verdict; both are refused before any transaction.
 #[test]

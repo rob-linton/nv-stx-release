@@ -218,12 +218,12 @@ fn proposal(invoker: Option<[u8; 16]>) -> DerivedOutputProposal {
     }
 }
 
-/// `fresh_read` of `p` at qualified time [`T`]: the publication gate it hands on (`None`: no folder bucket), or its
+/// `fresh_read` of `p` at qualified time [`T`]: the publication gate it hands on, or its
 /// refusal; and how many times it read the clock.
 fn decide(
     reads: &Reads<'_>,
     p: &DerivedOutputProposal,
-) -> (Result<Option<FolderDecisionGate>, PublishFailure>, usize) {
+) -> (Result<FolderDecisionGate, PublishFailure>, usize) {
     let clock_reads = AtomicUsize::new(0);
     let time = || {
         clock_reads.fetch_add(1, Ordering::SeqCst);
@@ -296,9 +296,10 @@ fn s47_folder_derived_allow_with_file_add_file_publishes() {
     let fx = fixture();
     let reads = Reads::new(folder_bucket(rights::FILE_WRITE_DATA), &fx);
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
-    let gate = out.unwrap().expect("a folder bucket's output is gated");
+    let gate = out.unwrap();
     assert_eq!(clock_reads, 1, "trusted time read once, for the folder");
-    assert_eq!(gate.policy, 4);
+    assert_eq!(gate, FolderDecisionGate::Decided { policy: 4 });
+    assert!(gate.reads_policy_stripe());
     let at = |g: u64| {
         let stripe = PolicyStripe {
             policy_generation: g,
@@ -336,7 +337,7 @@ fn s47_folder_derived_allow_with_file_add_file_publishes() {
         &fx,
     );
     let (out, clock_reads) = decide(&reads, &proposal(Some(INVOKER)));
-    assert_eq!(out.unwrap().map(|g| g.policy), Some(4));
+    assert_eq!(out.unwrap(), FolderDecisionGate::Decided { policy: 4 });
     assert_eq!(clock_reads, 0);
 }
 
@@ -392,9 +393,11 @@ fn s47_folder_derived_deny_with_no_sid_mapping() {
     );
 }
 
-/// PRESERVE: a bucket that never had a folder publishes as before: admitted with no gate and no clock read, in exactly
-/// the snapshots and round trips the fresh read took before S4.7 (`read_exec_facts`, an identical store), even with a
-/// folder row present that a read would find (the gate is the flag) and with no invoker; and its facts are those.
+/// PRESERVE: a bucket that never had a folder publishes as before: admitted with no clock read, in exactly the
+/// snapshots and round trips the fresh read took before S4.7 (`read_exec_facts`, an identical store), even with a folder
+/// row present that a read would find (the gate is the flag) and with no invoker; and its facts are those. Its gate,
+/// `NoFolders`, reads no stripe (object-io's `s47_folder_derived_a_bucket_gate_adds_no_read_and_refuses_a_first_folder`
+/// proves the publication then reads exactly what an ungated one does) and admits the unchanged bucket.
 #[test]
 fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     let fx = fixture();
@@ -408,7 +411,21 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     for invoker in [Some(INVOKER), None] {
         let reads = Reads::new(seeded(closed), &fx);
         let (out, clock_reads) = decide(&reads, &proposal(invoker));
-        assert!(out.unwrap().is_none(), "no gate: the publication as before");
+        let gate = out.unwrap();
+        assert_eq!(gate, FolderDecisionGate::NoFolders);
+        assert!(
+            !gate.reads_policy_stripe(),
+            "no read added to the publication"
+        );
+        let unchanged = bucket_record(BucketState::Active);
+        assert_eq!(
+            gate.admit(&GateFacts {
+                bucket: Some(&unchanged),
+                policy_stripe0: None,
+            })
+            .map_err(|e| e.code()),
+            Ok(())
+        );
         assert_eq!(clock_reads, 0, "no time read");
         assert_eq!(
             (reads.store().snapshots(), reads.store().trips()),
@@ -431,6 +448,45 @@ fn s47_folder_derived_preserve_a_bucket_without_folders_reads_as_before() {
     assert_eq!(
         decide(&reads, &proposal(Some(INVOKER))).0.unwrap_err(),
         PublishFailure::Retry(md::MD_AUTHORITY_UNAVAILABLE)
+    );
+}
+
+/// DENY: a first folder created between a derived output's fresh read and its publication. The fresh read saw a bucket
+/// that never had a folder, so nothing was decided and the publication carries `NoFolders`; the folder's create opened
+/// the gate (`folders_ever`, which folder_admin sets with the folder), so the attempt's own BucketRecord read refuses it
+/// retryably (`IO_PUBLISH_CONFLICT`: nothing is published on that attempt). The job's next delivery reads afresh and
+/// decides with the folder read: denied, as the folder grants the invoker read only.
+#[test]
+fn s47_folder_derived_deny_a_first_folder_created_before_the_publication() {
+    let fx = fixture();
+    let before = Reads::new(
+        seeded(Seed {
+            folders_ever: false,
+            folder: None,
+            mapping: true,
+        }),
+        &fx,
+    );
+    let gate = decide(&before, &proposal(Some(INVOKER))).0.unwrap();
+    assert_eq!(gate, FolderDecisionGate::NoFolders);
+    // the attempt's own BucketRecord, after the first folder's create
+    let opened = BucketRecord {
+        folders_ever: true,
+        ..bucket_record(BucketState::Active)
+    };
+    assert_eq!(
+        gate.admit(&GateFacts {
+            bucket: Some(&opened),
+            policy_stripe0: None,
+        })
+        .map_err(|e| e.code()),
+        Err(io::IO_PUBLISH_CONFLICT)
+    );
+    // the retry's fresh read decides with the folder read
+    let after = Reads::new(folder_bucket(rights::FILE_READ_DATA), &fx);
+    assert_eq!(
+        decide(&after, &proposal(Some(INVOKER))).0.unwrap_err(),
+        DENIED
     );
 }
 

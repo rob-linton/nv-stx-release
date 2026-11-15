@@ -23,7 +23,9 @@
 //!   write (the job dead-letters); unqualified time is retried. The publication then rechecks, on each attempt's own
 //!   NsPolicy stripe 0, the policy generation the decision read (every folder change advances it), so a change committed
 //!   before the attempt refuses it retryably (`IO_PUBLISH_CONFLICT`) and one after it waits in CP-019's writer drain. A
-//!   bucket that never had a folder reads and decides exactly as before.
+//!   bucket that never had a folder reads and decides exactly as before, and its publication checks, on the
+//!   BucketRecord every attempt already reads, that it still has none: a first folder created since refuses the attempt
+//!   retryably, so the output is decided with the folder read (no window is left undecided).
 //! - **Context.** `kernel::authority::mint_job_context`: the source event's tenant, namespace and epoch only, this
 //!   publication's fresh namespace and bucket read, the extension job's own principal ([`job_principal`]), a fresh
 //!   deadline. A moved epoch mints nothing.
@@ -362,33 +364,58 @@ fn add_file_allowed(
     Err(folder_denied("no_windows_layer_linked"))
 }
 
-/// (S4.7) A folder bucket's derived output: the NsPolicy stripe 0 generation its folder decision read in the fresh
-/// snapshot, rechecked in every publication attempt on that attempt's own stripe 0 read (SEAM-05 `PublishGate`, as the
-/// bed PUT's permit fold and the pre-publish answer's). Every folder create, put or delete advances all the namespace's
-/// stripes, so a folder change committed before the attempt began refuses it, retryably, and the job decides again; one
-/// committed after it waits for this transaction in CP-019's writer drain before it is acknowledged.
-#[derive(Debug)]
-pub(super) struct FolderDecisionGate {
-    pub(super) policy: u64,
+/// (S4.7) The publication gate every derived output carries (SEAM-05 `PublishGate`), so its folder decision is never
+/// left undecided between the fresh read and the commit. Each publication attempt checks it on its own reads at its
+/// start timestamp; a refusal is retryable (`IO_PUBLISH_CONFLICT`), and the job decides again on a fresh read. A folder
+/// change committed after an attempt began waits for that attempt in CP-019's writer drain before it is acknowledged.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum FolderDecisionGate {
+    /// A bucket with folders: the NsPolicy stripe 0 generation the decision read in the fresh snapshot, rechecked on the
+    /// attempt's own stripe 0 read (as the bed PUT's permit fold and the pre-publish answer's). Every folder create, put
+    /// or delete advances all the namespace's stripes.
+    Decided { policy: u64 },
+    /// A bucket whose fresh read said it never had a folder (nothing decided): the attempt's own BucketRecord, which
+    /// every publication attempt reads anyway, must still say so. A first folder created since opens the gate
+    /// (`folders_ever`), and the output is then decided with the folder read. No read of its own.
+    NoFolders,
 }
 
 impl PublishGate for FolderDecisionGate {
     fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
-        let now = facts.policy_stripe0.map(|s| s.policy_generation);
-        if now != Some(self.policy) {
-            tracing::warn!(
-                decided_policy = self.policy,
-                current_policy = now,
-                "exec: a derived output's folder decision is stale at its commit; retried (IO_PUBLISH_CONFLICT)"
-            );
-            return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+        match self {
+            Self::Decided { policy } => {
+                let now = facts.policy_stripe0.map(|s| s.policy_generation);
+                if now != Some(*policy) {
+                    tracing::warn!(
+                        decided_policy = *policy,
+                        current_policy = now,
+                        "exec: a derived output's folder decision is stale at its commit; retried (IO_PUBLISH_CONFLICT)"
+                    );
+                    return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+                }
+            }
+            Self::NoFolders => {
+                // an absent bucket is answered by the publication's own bucket check after the gate
+                if facts.bucket.is_some_and(|b| b.folders_ever) {
+                    tracing::warn!(
+                        "exec: a derived output's bucket gained a folder since its fresh read; retried (IO_PUBLISH_CONFLICT)"
+                    );
+                    return Err(NvStxError::builder(nv_stx_errors::io::IO_PUBLISH_CONFLICT).build());
+                }
+            }
         }
         Ok(())
+    }
+
+    fn reads_policy_stripe(&self) -> bool {
+        // SEAM-03 INV-MD-34: a bucket without folders reads exactly what it read before S4.7
+        matches!(self, Self::Decided { .. })
     }
 }
 
 /// The publication's fresh read and, in a bucket with folders, its folder decision (S4.7): one snapshot, nothing
-/// written. The gate is `Some` exactly in a bucket with folders.
+/// written. The gate the publication carries: [`FolderDecisionGate::Decided`] in a bucket with folders,
+/// [`FolderDecisionGate::NoFolders`] otherwise.
 ///
 /// # Errors
 /// As [`authority_read`] and [`folder_decision`]; a failed read is retried (`MD_AUTHORITY_UNAVAILABLE`).
@@ -397,16 +424,20 @@ pub(super) async fn fresh_read<S: PolicyStateStore, G: GuardStandIns>(
     scope: &NamespaceScope,
     p: &DerivedOutputProposal,
     time: &(dyn Fn() -> Option<TimeWindow> + Sync),
-) -> Result<(JobAuthorityRead, Option<FolderDecisionGate>), PublishFailure> {
+) -> Result<(JobAuthorityRead, FolderDecisionGate), PublishFailure> {
     let (facts, folders) = reads
         .job_facts(scope, p.bucket, Some((&p.output.key, p.invoker)))
         .await
         .map_err(|_| PublishFailure::Retry(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE))?;
     let fresh = authority_read(scope, p.bucket, facts)?;
     // SEAM-14 §3.16: the invoking principal's folder rights, decided before anything is written
-    let gate = folder_decision(&folders, &p.output.key, time)?.then(|| FolderDecisionGate {
-        policy: fresh.policy_generation.get(),
-    });
+    let gate = if folder_decision(&folders, &p.output.key, time)? {
+        FolderDecisionGate::Decided {
+            policy: fresh.policy_generation.get(),
+        }
+    } else {
+        FolderDecisionGate::NoFolders
+    };
     Ok((fresh, gate))
 }
 
@@ -732,8 +763,9 @@ impl DerivedSink {
             committed_event_id: Some(committed),
             // SEAM-21 INV-ADM-02: the decision read above (`None`: an unlimited bucket, nothing counted)
             quota,
-            // (S4.7) a bucket with folders: the folder decision's policy generation, rechecked in every attempt
-            gate: folder_gate.as_ref().map(|g| g as &dyn PublishGate),
+            // (S4.7) every attempt rechecks the folder decision (a folder bucket's policy generation) or that the bucket
+            // still has no folder (its own BucketRecord read, no read added)
+            gate: Some(&folder_gate),
             job: Some(&job),
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
             // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
