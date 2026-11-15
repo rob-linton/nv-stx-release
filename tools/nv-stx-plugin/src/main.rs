@@ -18,6 +18,7 @@
 
 mod build;
 mod check;
+mod core_cmd;
 mod dev;
 mod failure;
 mod pack;
@@ -51,12 +52,18 @@ nv-stx-plugin test [--dir <project>] [--host-only]\n       \
 nv-stx-plugin dev --invoke <hook> [--dir <project> | --worker <exe>] [--config <file.json>] \
 [--meta <key>=<value>]... [--content-type <type>] \
 [--bucket <b> --key <k> --size <n>, object.committed and object.pre-publish only] \
-[--body <file>, object.committed only]\n       \
+[--body <file>, object.committed only] [--webhook-destinations <file.toml>]\n       \
 nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --worker <exe>] \
 [--config <file.json>] [--dep <field>=<json>]... [--search <text>] [--cursor <c>] [--page-size <1-200>]\n       \
 nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
 [--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
-nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>] \
+[--webhook-destinations <file.toml>]\n       \
+nv-stx-plugin core bootstrap --package <core.nvx> [--deb <file>] --trust-policy <file.json> --host <h> \
+--account <login> --known-hosts <file> --session <ds_…> [--profile <p> | --endpoint <url> --pin <sha256:…> \
+--token-file <f>] [--nv-stxctl <exe>] [--ssh <exe>] [--ssh-keygen <exe>]\n       \
+nv-stx-plugin core update --package <core.nvx> --target <nd_…> [--wait <seconds>] [console flags] \
+[--nv-stxctl <exe>]\n       \
 nv-stx-plugin core recover --session <ds_…> --card <nd_…> (--inspect | --restart) --ssh-host <host[:port]> \
 --ssh-key-file <0600 path> [--profile <nv-stxctl profile>] [--nv-stxctl <path>] [--json]";
 
@@ -493,6 +500,22 @@ fn main() -> ExitCode {
             },
         },
         // a run command: before a suite starts the nv-stxctl table, after it a run outcome (SEAM-20 §3.26, 0.6)
+        // WP-D1-06 tasks 5-6 (SEAM-23 §3.19): the core bootstrap over pinned SSH and the core update over the channel
+        Some((verb, rest)) if verb == "core" => {
+            let verb = format!("core {}", rest.first().map_or("", String::as_str));
+            match core_cmd::parse_core(rest)
+                .map_err(Failure::usage)
+                .and_then(|c| match c {
+                    core_cmd::CoreCmd::Bootstrap(a) => core_cmd::run_bootstrap(&a),
+                    core_cmd::CoreCmd::Update(a) => core_cmd::run_update(&a),
+                }) {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                    ExitCode::SUCCESS
+                }
+                Err(f) => fail(&verb, f),
+            }
+        }
         Some((verb, rest)) if verb == "test" => {
             match run::parse_test(rest)
                 .map_err(Failure::usage)
