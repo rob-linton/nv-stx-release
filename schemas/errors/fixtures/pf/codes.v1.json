@@ -14,6 +14,7 @@
     "PF_NO_CAPACITY": "0x0400000A insufficient_capacity after_change none",
     "PF_FLUSH_FAILED": "0x0400000B device_lost reselect none",
     "PF_LENGTH_OVERFLOW": "0x0400000C limit_exceeded no none",
-    "PF_IO": "0x0400000D device_lost reselect none"
+    "PF_IO": "0x0400000D device_lost reselect none",
+    "PF_REPAIR_NOT_NEEDED": "0x0400000E state_conflict no none"
   }
 }
