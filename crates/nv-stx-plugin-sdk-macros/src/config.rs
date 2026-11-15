@@ -10,11 +10,16 @@
 //! | `String` | `#[config(max_len = N)]`, 1 ≤ N ≤ 65 536 | `{"maxLength":N,"type":"string"}` |
 //! | `String` | `#[config(one_of = ["a", "b"])]`, 1-64 unique values | `{"enum":[..],"maxLength":<longest>,"type":"string"}` |
 //! | `i8`..`i64`, `u8`..`u64` | `#[config(min = A, max = B)]`, A ≤ B, both in the type's range | `{"maximum":B,"minimum":A,"type":"integer"}` |
+//! | `i8`..`i64`, `u8`..`u64` | `#[config(min = A, max = B, step = S)]`, as above, S ≥ 1, B = A + k·S | `{"maximum":B,"minimum":A,"type":"integer","x-nv-stx-step":{"base":"A","size":"S"}}` |
 //! | `bool` | none | `{"type":"boolean"}` |
+//!
+//! A stepped integer admits A, A + S, A + 2S, .. up to B: the step's base is the minimum, and the maximum must be on
+//! the grid so that it can be chosen (SEAM-17 §3.16.4 `x-nv-stx-step`, admitted by `nv_stx_mgmt_api::pcfg` since the
+//! exact-number engine; its size and base are canonical decimal strings).
 //!
 //! `Option<T>` of any row is the same node, left out of `required`; every other field is required. The root is
 //! `{"additionalProperties":false,"properties":{..},"required":[..],"type":"object"}`. Anything else (another type, a
-//! step, a callback, an unknown attribute key) is a compile error: the subset is widened in SEAM-17 first, never here.
+//! callback, an unknown attribute key) is a compile error: the subset is widened in SEAM-17 first, never here.
 //!
 //! The embedded form is [`MAGIC`], the schema's length as 4 little-endian bytes, then the schema. `plugin!(..,
 //! config = T, ..)` keeps it in the worker's bytes; nothing reads it at run time.
@@ -44,6 +49,7 @@ struct Opts {
     one_of: Option<Vec<String>>,
     min: Option<i128>,
     max: Option<i128>,
+    step: Option<i128>,
 }
 
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
@@ -217,9 +223,13 @@ fn parse_opts(rest: &[TokenTree]) -> Result<Opts, String> {
                 dup(o.max.is_some())?;
                 o.max = Some(integer(v)?);
             }
+            "step" => {
+                dup(o.step.is_some())?;
+                o.step = Some(integer(v)?);
+            }
             other => {
                 return Err(format!(
-                    "#[config(..)]: unknown key {other} (max_len, one_of, min, max; a step or a callback is not in the \
+                    "#[config(..)]: unknown key {other} (max_len, one_of, min, max, step; a callback is not in the \
                      admitted subset yet)"
                 ));
             }
@@ -352,9 +362,9 @@ fn valid_name(n: &str) -> bool {
 }
 
 fn string_node(name: &str, o: &Opts) -> Result<String, String> {
-    if o.min.is_some() || o.max.is_some() {
+    if o.min.is_some() || o.max.is_some() || o.step.is_some() {
         return Err(format!(
-            "#[config]: field {name}: a String takes max_len or one_of, not min/max"
+            "#[config]: field {name}: a String takes max_len or one_of, not min/max/step"
         ));
     }
     match (&o.one_of, o.max_len) {
@@ -413,8 +423,19 @@ fn int_node(name: &str, t: &str, o: &Opts) -> Result<String, String> {
             "#[config]: field {name}: min ≤ max, both within {t} and within ±(2^53 - 1)"
         ));
     }
+    let Some(step) = o.step else {
+        return Ok(format!(
+            r#"{{"maximum":{max},"minimum":{min},"type":"integer"}}"#
+        ));
+    };
+    // the step's base is the minimum; a maximum off the grid could never be chosen, so it is refused here
+    if step < 1 || (max - min) % step != 0 {
+        return Err(format!(
+            "#[config]: field {name}: step ≥ 1, and max - min is a multiple of step"
+        ));
+    }
     Ok(format!(
-        r#"{{"maximum":{max},"minimum":{min},"type":"integer"}}"#
+        r#"{{"maximum":{max},"minimum":{min},"type":"integer","x-nv-stx-step":{{"base":"{min}","size":"{step}"}}}}"#
     ))
 }
 
@@ -512,6 +533,7 @@ mod tests {
             one_of: one_of.map(|v| v.iter().map(|s| (*s).to_owned()).collect()),
             min,
             max,
+            step: None,
         };
         assert_eq!(
             string_node("k", &o(Some(64), None, None, None)).unwrap(),
@@ -533,6 +555,41 @@ mod tests {
         assert!(int_node("n", "i64", &o(None, None, Some(5), Some(4))).is_err());
         assert!(int_node("n", "i64", &o(None, None, Some(1), None)).is_err());
         assert!(int_node("n", "u64", &o(None, None, Some(0), Some(1 << 53))).is_err());
+    }
+
+    #[test]
+    fn a_stepped_integer_pairs_allow_and_deny() {
+        let o = |min, max, step| Opts {
+            min: Some(min),
+            max: Some(max),
+            step,
+            ..Opts::default()
+        };
+        assert_eq!(
+            int_node("n", "u32", &o(4, 256, Some(4))).unwrap(),
+            r#"{"maximum":256,"minimum":4,"type":"integer","x-nv-stx-step":{"base":"4","size":"4"}}"#
+        );
+        assert_eq!(
+            int_node("n", "i32", &o(-10, 10, Some(5))).unwrap(),
+            r#"{"maximum":10,"minimum":-10,"type":"integer","x-nv-stx-step":{"base":"-10","size":"5"}}"#
+        );
+        // one value is a grid of one
+        assert!(int_node("n", "u8", &o(7, 7, Some(3))).is_ok());
+        assert!(int_node("n", "u32", &o(4, 256, Some(0))).is_err(), "step 0");
+        assert!(
+            int_node("n", "u32", &o(4, 256, Some(-4))).is_err(),
+            "step < 0"
+        );
+        assert!(
+            int_node("n", "u32", &o(4, 255, Some(4))).is_err(),
+            "max off the grid"
+        );
+        let s = Opts {
+            max_len: Some(4),
+            step: Some(1),
+            ..Opts::default()
+        };
+        assert!(string_node("k", &s).is_err(), "a String takes no step");
     }
 
     #[test]

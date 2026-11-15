@@ -63,6 +63,15 @@ const fn row(
 const DEVICES_READ: &str = "console:devices.read";
 const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
+/// The SEAM-23 §3.4.3 "Registered to this console, different `MK`" row: approving a recovery re-authorization. No
+/// route row requires it; approve (`console:devices.approve`) asks for it in addition ([`RECOVER`]). Not a read, so
+/// `console.admin` holds it and `console.read-only` does not.
+const DEVICES_RECOVER: &str = "console:devices.recover";
+/// What approving a recovery re-authorization requires besides the approve route's own action.
+pub(crate) const RECOVER: Required = Required::Action {
+    action: DEVICES_RECOVER,
+    read: false,
+};
 const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
 const TRUST_ADMIN: &str = "console:trust.admin";
@@ -256,6 +265,16 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("GET", "/dev/v1/sessions/*/artifacts", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions/*/artifacts", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/artifacts/*", DEV_SESSION, false),
+    // S2.6: D/deployments; the list is a read, the create and the item are not (the create also needs
+    // `console:jobs.run`, checked in its handler as S/deployment-jobs checks it)
+    row("GET", "/dev/v1/sessions/*/deployments", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/deployments", DEV_SESSION, false),
+    row(
+        "GET",
+        "/dev/v1/sessions/*/deployments/*",
+        DEV_SESSION,
+        false,
+    ),
     row("*", "/dev/v1/sessions/*/bundles", DEV_SESSION, false),
     row("GET", "/dev/v1/sessions/*/bundles/*", DEV_SESSION, false),
     row(
@@ -524,6 +543,24 @@ mod tests {
             DEV_SESSION,
             false,
         ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/deployments",
+            DEV_SESSION,
+            true,
+        ),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/deployments",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/deployments/dj_x",
+            DEV_SESSION,
+            false,
+        ),
         ("POST", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x/bundles/1", DEV_SESSION, false),
@@ -657,5 +694,23 @@ mod tests {
         assert!(holds(Unknown(9), Required::OwnAccount));
         assert!(!holds(Unknown(9), read));
         assert!(!holds(Unknown(0), write));
+    }
+
+    /// Per SEAM-23 §3.4.3, `console:devices.recover` is held by `console.admin` only (ALLOW), never by `console.read-only`
+    /// or an unknown role (DENY); no route row requires it, so it is never a route's gate.
+    #[test]
+    fn only_console_admin_holds_devices_recover() {
+        use ConsoleRole::{Admin, ReadOnly, Unknown};
+        assert_eq!(
+            RECOVER,
+            Required::Action {
+                action: "console:devices.recover",
+                read: false
+            }
+        );
+        assert!(holds(Admin, RECOVER));
+        assert!(!holds(ReadOnly, RECOVER));
+        assert!(!holds(Unknown(3), RECOVER));
+        assert!(ROUTE_ACTIONS.iter().all(|r| r.action != DEVICES_RECOVER));
     }
 }

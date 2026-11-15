@@ -214,7 +214,8 @@ message HostCall {
   bytes args = 3;           // the method's argument message, encoded (ReadRangeArgs for 0x0001, DescribeArgs for
                             // 0x0002, LogRecord for 0x000B, StateGetArgs for 0x0006, StateCasArgs for 0x0007,
                             // EmitMetricArgs for 0x000A, CheckpointArgs for 0x0008, HeartbeatArgs for 0x0009,
-                            // BeginOutputArgs for 0x0003, WriteOutputArgs for 0x0004, FinishOutputArgs for 0x0005)
+                            // BeginOutputArgs for 0x0003, WriteOutputArgs for 0x0004, FinishOutputArgs for 0x0005,
+                            // EgressRequestArgs for 0x0011)
   map<string, Extension> extensions = 100;
 }
 
@@ -225,7 +226,8 @@ message HostResult {
   bytes value = 2;    // the method's result message, encoded; empty for log and emit_metric (ReadRangeValue for
                       // 0x0001, then DATA on the call's stream; PermittedMetadata for 0x0002, StateGetValue for
                       // 0x0006, StateCasValue for 0x0007, BeginOutputValue for 0x0003, WriteOutputValue for 0x0004,
-                      // FinishOutputValue for 0x0005); empty with every error status
+                      // FinishOutputValue for 0x0005, EgressRequestValue for 0x0011); empty with every error
+                      // status
   map<string, Extension> extensions = 100;
 }
 
@@ -436,5 +438,29 @@ message FinishOutputArgs {
 // 0x0005 finish_output's value, the staged result.
 message FinishOutputValue {
   uint64 length = 1;  // the staged output's length
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0011 egress_request (S4.23 slice 2 piece A; SEAM-16 §3.12.4, §3.24; capability egress:<profile>). The one profile
+// is https-webhook-v1: the broker POSTs `body` to the destination the operator configured under `destination` for the
+// binding's namespace (a SEAM-12 E-12 grant), signed with that destination's key (Standard Webhooks v1, OD-EXT-22).
+// The worker names the destination; it never sees its URL, address or key, and the broker follows no redirect. The
+// call's allowlist target is `profile`, so a binding without egress:<profile> is EXT_CAPABILITY_DENIED. Refusals:
+// args over 40 KiB, that do not read or carry an unknown critical extension, a delivery_id outside
+// [A-Za-z0-9_-]{1,128}, a body over 32 KiB or past 4 calls in one invocation: EXT_WORKER_RESOURCE_EXCEEDED; a
+// destination that is not configured, or belongs to another namespace: EXT_CAPABILITY_DENIED (a counted denial); a
+// session the host gave no egress: EXT_UNSUPPORTED; no answer from the destination (its address refused by the egress
+// policy, a dial, TLS or I/O failure, a timeout): EXT_DEPENDENCY_UNAVAILABLE. Any HTTP answer is OK, with its status.
+message EgressRequestArgs {
+  string profile = 1;      // "https-webhook-v1"
+  string destination = 2;  // the configured destination's name, never a URL
+  string delivery_id = 3;  // the webhook-id, the same on every attempt of one delivery (CP-001: the CloudEvents id)
+  bytes body = 4;          // at most 32768 bytes, sent and signed exactly as given (application/json)
+  map<string, Extension> extensions = 100;
+}
+
+// 0x0011 egress_request's OK value.
+message EgressRequestValue {
+  uint32 status = 1;  // the destination's HTTP status; 2xx is delivered, a 3xx is never followed
   map<string, Extension> extensions = 100;
 }

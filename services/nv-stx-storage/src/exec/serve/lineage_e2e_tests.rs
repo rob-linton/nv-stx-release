@@ -65,7 +65,7 @@ mod verify;
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -537,7 +537,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// One real CP-014 pool over a plain directory under `mount` (`POOL.desc`, `t/`, the namespace's allocation and its
-/// `ALLOC.desc`, as `bed-pool-init` lays them out), opened by CP-014's `bed_plain_dir` lifecycle.
+/// `ALLOC.desc`, as the bed's pool initialiser lays them out), opened by CP-014's `bed_plain_dir` lifecycle.
 async fn open_pool(mount: &Path) -> Result<OpenPool, String> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
@@ -937,6 +937,7 @@ async fn bed(t: &real_tikv::RealTikv, rt: tokio::runtime::Handle) -> Result<Bed,
             placement: None,
         }],
         next_start: AtomicUsize::new(0),
+        homes_round_robin: AtomicU64::new(0),
         stripe: DEFAULT_STRIPE,
         drive_writers: false,
     });

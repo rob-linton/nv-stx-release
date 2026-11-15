@@ -500,6 +500,41 @@ pub fn read_emit_metric_args(body: &[u8]) -> R<EmitMetricArgsView<'_>> {
     Ok(v)
 }
 
+/// The args of host method 0x0011 `egress_request` (`EgressRequestArgs`), read in place (S4.23 slice 2 piece A).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EgressRequestArgsView<'a> {
+    /// Field 1, the egress profile, borrowed.
+    pub profile: &'a str,
+    /// Field 2, the destination's configured name, borrowed.
+    pub destination: &'a str,
+    /// Field 3, the `webhook-id`, borrowed.
+    pub delivery_id: &'a str,
+    /// Field 4, the body, borrowed.
+    pub body: &'a [u8],
+    /// As [`HelloView::unknown_critical`].
+    pub unknown_critical: bool,
+}
+
+/// Reads an `EgressRequestArgs` body.
+pub fn read_egress_request_args(body: &[u8]) -> R<EgressRequestArgsView<'_>> {
+    let mut v = EgressRequestArgsView::default();
+    let mut ext = Extensions::default();
+    let mut c = Cur::new(body);
+    while !c.done() {
+        let (tag, wt) = c.key()?;
+        match tag {
+            1 => v.profile = c.string(wt)?,
+            2 => v.destination = c.string(wt)?,
+            3 => v.delivery_id = c.string(wt)?,
+            4 => v.body = c.bytes(wt)?,
+            EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
+            _ => c.skip(wt, tag, RECURSION_LIMIT)?,
+        }
+    }
+    v.unknown_critical = ext.any_critical();
+    Ok(v)
+}
+
 /// Reads a `HELLO` body.
 pub fn read_hello(body: &[u8]) -> R<HelloView<'_>> {
     let mut v = HelloView::default();

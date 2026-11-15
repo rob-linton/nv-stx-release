@@ -35,6 +35,11 @@
 
 #include "codec.hpp"
 #include "doca_caps.hpp"
+#ifdef NVSTX_HAVE_CUOBJ
+// S0.9 task 3: CUOBJ_SERVER (engine kind 7) over libcuobjserver, compiled in with -DNVSTX_CUOBJ_BACKEND=ON.
+#include "backend_cuobj.hpp"
+#include "cuobj.hpp"
+#endif
 #include "doca_ec_plan.hpp"
 #include "objects.hpp"
 
@@ -260,12 +265,25 @@ class DocaBackend final : public Backend {
     o.ec_engine = true;          // task 2b-ii: this build implements the EC engine (plan E6)
     o.decompress_engine = true;  // S0.9 PR B: and the decompress engine
     doca_caps::map(o, out8);
+#ifdef NVSTX_HAVE_CUOBJ
+    // S0.9 task 3: the engine is implemented and libcuobjserver.so.2 is linked (the library loads only with it), so
+    // the engine is PRESENT; its fence proof and limits stay qualify-in-M0 (vendor-pins.toml), so the report says
+    // present_unqualified. The limits are the pinned ones (limit_source), max_outstanding has no vendor query (0),
+    // and the version is the build pin: the library has no runtime version query (cuobj.hpp).
+    cuobj::fill_caps(out8[NVSTX_ENGINE_CUOBJ_SERVER - 1], NVSTX_SUPPORT_PRESENT, 0, cuobj::kPinnedVersion);
+#endif
   }
   bool engine_implemented(uint32_t kind) const noexcept override {
+#ifdef NVSTX_HAVE_CUOBJ
+    if (kind == NVSTX_ENGINE_CUOBJ_SERVER) return true;
+#endif
     return kind == NVSTX_ENGINE_DOCA_EC || kind == NVSTX_ENGINE_DOCA_COMPRESS;
   }
 
   nvstx_status_t engine_open(Engine &e) noexcept override {
+#ifdef NVSTX_HAVE_CUOBJ
+    if (e.kind == NVSTX_ENGINE_CUOBJ_SERVER) return cuobj_backend::engine_open(e);
+#endif
     if (e.kind == NVSTX_ENGINE_DOCA_COMPRESS) return open_decompress(e);
     if (e.kind != NVSTX_ENGINE_DOCA_EC) return NVSTX_E_UNSUPPORTED;
     DocaDevice &dd = devices_[e.dev->index];
@@ -312,6 +330,9 @@ class DocaBackend final : public Backend {
   }
 
   void engine_close(Engine &e) noexcept override {
+#ifdef NVSTX_HAVE_CUOBJ
+    if (e.kind == NVSTX_ENGINE_CUOBJ_SERVER) return cuobj_backend::engine_close(e);
+#endif
     auto *de = static_cast<DocaEngine *>(e.backend_state);
     if (de == nullptr) return;
     // Completions that arrived after a fence quarantined their tasks: their DOCA objects can go now.
@@ -334,6 +355,9 @@ class DocaBackend final : public Backend {
   }
 
   nvstx_status_t submit(Engine &e, Task &t) noexcept override {
+#ifdef NVSTX_HAVE_CUOBJ
+    if (e.kind == NVSTX_ENGINE_CUOBJ_SERVER) return cuobj_backend::submit(e, t);
+#endif
     auto *de = static_cast<DocaEngine *>(e.backend_state);
     if (de == nullptr) return NVSTX_E_INTERNAL;
     if (t.op_kind == NVSTX_OP_DECOMPRESS && de->cmp != nullptr) return submit_decompress(de, t);
@@ -390,6 +414,9 @@ class DocaBackend final : public Backend {
   }
 
   uint32_t progress(Engine &e, Done *out, uint32_t cap) noexcept override {
+#ifdef NVSTX_HAVE_CUOBJ
+    if (e.kind == NVSTX_ENGINE_CUOBJ_SERVER) return cuobj_backend::progress(e, out, cap);
+#endif
     auto *de = static_cast<DocaEngine *>(e.backend_state);
     if (de == nullptr) return 0;
     while (de->count < de->ring.size() && doca_pe_progress(de->pe) != 0) {

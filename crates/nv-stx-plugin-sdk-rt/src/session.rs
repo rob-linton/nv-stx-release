@@ -556,5 +556,6 @@ with_extensions!(
     proto::StreamWindow,
     proto::BeginOutputValue,
     proto::WriteOutputValue,
-    proto::FinishOutputValue
+    proto::FinishOutputValue,
+    proto::EgressRequestValue
 );

@@ -402,6 +402,65 @@ pub fn describe(source_handle: &[u8]) -> Result<proto::PermittedMetadata, HostEr
     call_decoded(METHOD_DESCRIBE, &args)
 }
 
+/// Host method 0x0011 `egress_request` (SEAM-16 §3.12.4, §3.24; S4.23 slice 2 piece A).
+pub const METHOD_EGRESS_REQUEST: u16 = 0x0011;
+/// The one egress profile, `egress:https-webhook-v1`'s target.
+pub const PROFILE_HTTPS_WEBHOOK_V1: &str = "https-webhook-v1";
+/// The largest body one `egress_request` sends; a larger one is refused before sending.
+pub const EGRESS_MAX_BODY: usize = 32 * 1024;
+/// The longest destination name and delivery id.
+const EGRESS_MAX_NAME: usize = 64;
+const EGRESS_MAX_ID: usize = 128;
+
+/// Host method 0x0011 `egress_request` with the profile `https-webhook-v1` (S4.23 slice 2 piece A): the host POSTs
+/// `body` to the destination the operator configured as `destination` for this binding's namespace, signed with that
+/// destination's key under the `webhook-id` `delivery_id`, and answers the destination's HTTP status (2xx is
+/// delivered; a 3xx is never followed). The worker never sees the URL or the key. Refused before sending: a destination
+/// outside `[a-z0-9][a-z0-9._-]{0,63}`, a delivery id outside `[A-Za-z0-9_-]{1,128}` and a body over
+/// [`EGRESS_MAX_BODY`]. The host's refusals: `EXT_CAPABILITY_DENIED` (no `egress:https-webhook-v1`, or a destination
+/// this binding may not use), `EXT_UNSUPPORTED` (the host gives this worker no egress), `EXT_WORKER_RESOURCE_EXCEEDED`
+/// (past 4 calls in one invocation), `EXT_DEPENDENCY_UNAVAILABLE` (no answer from the destination).
+pub fn webhook(destination: &str, delivery_id: &str, body: &[u8]) -> Result<u16, HostError> {
+    let mut d = destination.bytes();
+    let name_ok = d
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && destination.len() <= EGRESS_MAX_NAME
+        && d.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+        });
+    if !name_ok {
+        return Err(HostError::Refused(
+            "a destination name is not [a-z0-9][a-z0-9._-]{0,63}",
+        ));
+    }
+    let id_ok = (1..=EGRESS_MAX_ID).contains(&delivery_id.len())
+        && delivery_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+    if !id_ok {
+        return Err(HostError::Refused(
+            "a delivery id is not [A-Za-z0-9_-]{1,128}",
+        ));
+    }
+    if body.len() > EGRESS_MAX_BODY {
+        return Err(HostError::Refused("an egress body is at most 32 KiB"));
+    }
+    let args = proto::EgressRequestArgs {
+        profile: PROFILE_HTTPS_WEBHOOK_V1.to_owned(),
+        destination: destination.to_owned(),
+        delivery_id: delivery_id.to_owned(),
+        body: body.to_vec(),
+        extensions: Default::default(),
+    }
+    .encode_to_vec();
+    let v: proto::EgressRequestValue = call_decoded(METHOD_EGRESS_REQUEST, &args)?;
+    u16::try_from(v.status)
+        .ok()
+        .filter(|s| (100..=599).contains(s))
+        .ok_or(HostError::Refused("the host answered no HTTP status"))
+}
+
 /// Host method 0x0009 `heartbeat` (SEAM-16 §3.12.4, job context; S3.4).
 pub const METHOD_HEARTBEAT: u16 = 0x0009;
 /// Host method 0x0008 `checkpoint` (SEAM-16 §3.12.4, job context; S3.4).

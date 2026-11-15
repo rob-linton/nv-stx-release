@@ -16,6 +16,7 @@
 #include <new>
 
 #include "codec.hpp"
+#include "cuobj.hpp"
 #include "fault.hpp"
 #include "guard.hpp"
 #include "messages.hpp"
@@ -113,18 +114,20 @@ void cancel_queued_locked(Engine &e) {
 // Task 2b-i: turns one finished device task into its completion. Unchanged from the synchronous loop: INV-FFI-07 and
 // the Complete fault point.
 void finish_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, nvstx_status_t xs, uint64_t produced,
-                   bool quiesced = true) {
+                   bool quiesced = true, int64_t vendor_code = 0, uint32_t vendor_component = 0) {
   // Task 2b-ii: a failure the device could not prove finished carries no QUIESCED; its regions stay pinned.
   if (xs != NVSTX_OK && !quiesced) {
-    push_ready_locked(e, t, xs, 0, 0, 0, NVSTX_VC_DOCA);
-    ctx.log.push(kLogError, NVSTX_VC_DOCA, msg::kFenceUnproven, "device error without proof of quiescence: pinned");
+    const uint32_t vc = vendor_component != 0 ? vendor_component : NVSTX_VC_DOCA;
+    push_ready_locked(e, t, xs, 0, 0, vendor_code, vc);
+    ctx.log.push(kLogError, vc, msg::kFenceUnproven, "device error without proof of quiescence: pinned");
     return;
   }
   // SEAM-10 INV-FFI-07: success is status 0, QUIESCED and bytes_out equal to the expected length.
   if (xs == NVSTX_OK && produced != t->expected_bytes) xs = NVSTX_E_DATA_INTEGRITY;
   if (xs != NVSTX_OK) {
     // The device is done with the memory (QUIESCED); no bytes are reported as produced.
-    push_ready_locked(e, t, xs, NVSTX_CF_QUIESCED, 0, 0, NVSTX_VC_SHIM);
+    push_ready_locked(e, t, xs, NVSTX_CF_QUIESCED, 0, vendor_code,
+                      vendor_component != 0 ? vendor_component : NVSTX_VC_SHIM);
     ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kDataIntegrity, "task failed: data integrity");
     return;
   }
@@ -163,7 +166,8 @@ void drain_device_locked(Context &ctx, Engine &e) {
           break;
         }
       if (!t) continue;  // a backend reporting a task it never got: ignored, never released
-      finish_locked(ctx, e, t, done[i].status, done[i].produced, done[i].quiesced);
+      finish_locked(ctx, e, t, done[i].status, done[i].produced, done[i].quiesced, done[i].vendor_code,
+                    done[i].vendor_component);
     }
   }
 }
@@ -216,6 +220,9 @@ void run_queue_locked(Context &ctx, Engine &e) {
 void reap_locked(Context &ctx, Engine &e, const std::shared_ptr<Task> &t, uint32_t flags) noexcept {
   if ((flags & NVSTX_CF_QUIESCED) != 0) {
     drop_refs(*t);  // SEAM-10 INV-FFI-06: every range's reference, only on a QUIESCED reap
+    // SEAM-10 INV-FFI-32: the token is free again only once the device is proven done with its task; without
+    // QUIESCED it stays taken, so no second operation can run on a descriptor the device may still use.
+    if (!t->cuobj_token.empty()) e.cuobj_tokens.erase(t->cuobj_token);
   } else {
     ctx.log.push(kLogWarn, NVSTX_VC_SHIM, msg::kFenceUnproven, "completion without QUIESCED: regions stay pinned");
   }
@@ -386,6 +393,61 @@ nvstx_status_t validate_compress(Context &ctx, const Engine &e, const nvstx_op_t
   return NVSTX_OK;
 }
 
+// S0.9 task 3: CUOBJ_PULL (client -> server: the vendor reads the client's window into the local ranges) and
+// CUOBJ_PUSH (server -> client: the local ranges are written into the client's window). SEAM-10 §3.7 rule 8, checked
+// here before any vendor call and again in Rust (engine.rs) first.
+nvstx_status_t validate_cuobj(Context &ctx, const Engine &e, const nvstx_op_t *op, const nvstx_engine_caps_t &caps,
+                              Task *t, nvstx_error_detail_t *d) {
+  const bool push = op->op_kind == NVSTX_OP_CUOBJ_PUSH;
+  if (!push && op->op_kind != NVSTX_OP_CUOBJ_PULL)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "op not for engine");
+  if (op->op_flags != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown op flag");
+  const nvstx_params_cuobj_t &p = op->params.cuobj;
+  if (p.reserved != 0 || !params_zero_from(op, sizeof(nvstx_params_cuobj_t)))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "reserved cuObject parameter bytes not zero");
+  // The local ranges are the sources of a PUSH and the destinations of a PULL; the other side has none.
+  const uint32_t n_local = push ? op->n_src : op->n_dst;
+  const nvstx_range_t *local = push ? op->src : op->dst;
+  if ((push ? op->n_dst : op->n_src) != 0)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "cuObject ops have local ranges on one side only");
+  if (n_local == 0 || local == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "missing ranges");
+  // SEAM-10 INV-FFI-20: the counts and limits are checked (INV-FFI-05) before the range array or the token is read;
+  // over a limit is LIMIT_EXCEEDED, never split.
+  if (n_local > caps.max_sge) return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "more ranges than max_sge");
+  if (p.length > caps.max_task_bytes)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "task larger than max_task_bytes");
+  if (p.token == nullptr || p.token_len == 0)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "missing token");
+  if (p.token_len > caps.max_token_len)
+    return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kCuobjToken, "token longer than max_token_len");
+  // SEAM-10 INV-FFI-05: the window must lie inside the descriptor's authorized range wherever that range is known
+  // (§3.7 rule 8).
+  // The shim knows it only from the P-5 descriptor format, so a token that does not parse as one is refused: the
+  // check fails closed instead of passing an unchecked window to the vendor library.
+  cuobj::Descriptor desc;
+  if (!cuobj::parse_descriptor(p.token, p.token_len, &desc))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kCuobjToken, "token is not a cuObject RDMA descriptor");
+  uint64_t remote = 0;
+  if (p.length == 0 || !cuobj::window_inside(desc, p.remote_offset, p.length, &remote))
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kCuobjToken, "window outside the descriptor's region");
+  const uint32_t need = push ? NVSTX_ACCESS_LOCAL_READ : NVSTX_ACCESS_LOCAL_WRITE;
+  nvstx_status_t st = collect(ctx, e, local, n_local, op->owner_tag, need, push ? &t->src : &t->dst, d);
+  if (st != NVSTX_OK) return st;
+  // SEAM-10 INV-FFI-05: the sum is overflow-checked; the length must be exactly the local ranges' total.
+  uint64_t sum = 0;
+  for (const RangeRef &r : push ? t->src : t->dst)
+    if (__builtin_add_overflow(sum, r.length, &sum))
+      return fail(d, NVSTX_E_LIMIT_EXCEEDED, msg::kTaskTooLarge, "local ranges overflow");
+  if (sum != p.length)
+    return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "length differs from the local ranges' total");
+  st = check_disjoint(*t, d);  // destinations of a PULL never overlap one another
+  if (st != NVSTX_OK) return st;
+  t->cuobj_token.assign(reinterpret_cast<const char *>(p.token), p.token_len);
+  t->cuobj_remote = remote;
+  t->expected_bytes = p.length;  // SEAM-10 INV-FFI-07: success needs bytes_out == length
+  return NVSTX_OK;
+}
+
 nvstx_status_t validate_op(Context &ctx, const Engine &e, const nvstx_op_t *op, Task *t, nvstx_error_detail_t *d) {
   if (op == nullptr) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "null op");
   if (op->hdr.struct_size < sizeof(nvstx_op_t))
@@ -394,7 +456,9 @@ nvstx_status_t validate_op(Context &ctx, const Engine &e, const nvstx_op_t *op, 
     return fail(d, NVSTX_E_ABI_MISMATCH, msg::kUnknownRequiredFlag, "unknown required flag");
   if (op->key.raw != NVSTX_HANDLE_NULL_RAW || op->peer.raw != NVSTX_HANDLE_NULL_RAW)
     return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "key/peer not used by this engine");
-  if (op->n_src == 0 || op->n_dst == 0 || op->src == nullptr || op->dst == nullptr)
+  // cuObject ops have ranges on one side only; validate_cuobj checks them.
+  if (e.kind != NVSTX_ENGINE_CUOBJ_SERVER &&
+      (op->n_src == 0 || op->n_dst == 0 || op->src == nullptr || op->dst == nullptr))
     return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kNullArgument, "missing ranges");
   nvstx_engine_caps_t caps[kEngineKinds];
   backend().capabilities(e.dev->index, caps);
@@ -403,6 +467,7 @@ nvstx_status_t validate_op(Context &ctx, const Engine &e, const nvstx_op_t *op, 
     case NVSTX_ENGINE_DOCA_DMA: return validate_dma(ctx, e, op, c, t, d);
     case NVSTX_ENGINE_DOCA_EC: return validate_ec(ctx, e, op, c, t, d);
     case NVSTX_ENGINE_DOCA_COMPRESS: return validate_compress(ctx, e, op, c, t, d);
+    case NVSTX_ENGINE_CUOBJ_SERVER: return validate_cuobj(ctx, e, op, c, t, d);
     default: return fail(d, NVSTX_E_UNSUPPORTED, msg::kEngineNotImplemented, "engine not implemented in this build");
   }
 }
@@ -437,6 +502,10 @@ nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, c
   if (eng->failed.load(std::memory_order_acquire))
     return fail(d, NVSTX_E_INTERNAL, msg::kEngineFailed, "engine fail-stopped");
   if (eng->outstanding >= eng->max_outstanding) return fail(d, NVSTX_E_QUEUE_FULL, msg::kQueueFull, "queue full");
+  // SEAM-10 INV-FFI-32: at most one outstanding cuObject task per token on this engine. Checked and taken under the
+  // engine lock, so two concurrent submits on one token cannot both pass.
+  if (!t->cuobj_token.empty() && eng->cuobj_tokens.count(t->cuobj_token) != 0)
+    return fail(d, NVSTX_E_BUSY, msg::kCuobjTokenBusy, "a task on this token is still outstanding");
 
   const auto refused = [&](const Region &r) -> nvstx_status_t {
     if ((r.inflight.load(std::memory_order_acquire) & kRegionDead) != 0)
@@ -471,8 +540,15 @@ nvstx_status_t engine_submit(Context &ctx, const std::shared_ptr<Engine> &eng, c
       return from(d, hr);
     }
     try {
+      if (!t->cuobj_token.empty()) eng->cuobj_tokens.insert(t->cuobj_token);  // released in reap_locked
+    } catch (...) {
+      ctx.tasks.destroy(t->handle);
+      throw;
+    }
+    try {
       eng->queued.push_back(t);
     } catch (...) {
+      if (!t->cuobj_token.empty()) eng->cuobj_tokens.erase(t->cuobj_token);
       ctx.tasks.destroy(t->handle);
       throw;
     }

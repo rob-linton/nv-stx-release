@@ -16,6 +16,14 @@ path = "src/main.rs"
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-provider-sdk = { workspace = true }
+# S4.18 B1: the accept loops log refused and ended nvpv/1 sessions (SEAM-18 owns the fields; CLAUDE.md: log with
+# tracing::). Already in this crate's graph through nv-stx-runtime
+tracing = { workspace = true }
+
+[dev-dependencies]
+# tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
+# L2 crate already in this crate's normal graph through nv-stx-provider-sdk; no crate enters the lock file
+nv-stx-extension-api = { workspace = true }
 
 [lints]
 workspace = true

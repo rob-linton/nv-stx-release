@@ -419,12 +419,41 @@ fn statement() -> TenantBootstrap {
         nonce: [0x5A; 16],
         issued_at_ms: NOW_MS - 1000,
         not_after_ms: NOW_MS + 600_000,
+        root_login: "acme-admin".to_owned(),
+        root_password_phc: root_phc(),
     }
+}
+
+/// (P9 root login) The statement's root verifier: nv-stx-auth's own hash at the policy floor (the cheapest admitted
+/// parameters), computed once.
+fn root_phc() -> String {
+    static PHC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PHC.get_or_init(|| {
+        nv_stx_auth::local::PasswordPolicy::FLOOR
+            .hash(
+                &nv_stx_auth::local::SecretBytes::new_password(b"correct-horse-battery-staple")
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_str()
+            .to_owned()
+    })
+    .clone()
 }
 
 /// Storage's store under `content`, with its ring-recipient key, both cluster rings sealed to it by the admission
 /// member, and a bootstrap statement signed by `boot_signer`.
 fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair) -> IdentityStore {
+    p9_store_with(w, content, boot_signer, &statement())
+}
+
+/// [`p9_store`] with the bootstrap statement `st`.
+fn p9_store_with(
+    w: &World,
+    content: &TrustBundleContent,
+    boot_signer: &EcdsaKeyPair,
+    st: &TenantBootstrap,
+) -> IdentityStore {
     let mut s = w.storage(content);
     let spki = FileKeyStore::open(&s.key_store)
         .unwrap()
@@ -461,11 +490,7 @@ fn p9_store(w: &World, content: &TrustBundleContent, boot_signer: &EcdsaKeyPair)
         cp019_token_root: paths[1].clone(),
     });
     let b = w.dir.join("bootstrap");
-    fs::write(
-        &b,
-        sign_bootstrap(&statement(), sign_with(boot_signer)).unwrap(),
-    )
-    .unwrap();
+    fs::write(&b, sign_bootstrap(st, sign_with(boot_signer)).unwrap()).unwrap();
     s.bootstrap_statement = Some(b);
     s
 }
@@ -586,9 +611,23 @@ fn p6_bed(
     Identity,
     nv_stx_types::context::AdmissionRef,
 ) {
+    p6_bed_with(name, &statement())
+}
+
+/// [`p6_bed`] with the bootstrap statement `st`.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+fn p6_bed_with(
+    name: &str,
+    st: &TenantBootstrap,
+) -> (
+    World,
+    crate::product_start::Checked,
+    Identity,
+    nv_stx_types::context::AdmissionRef,
+) {
     let w = World::new(name);
     let boot = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
-    let s = p9_store(&w, &with_boot_member(&w, &boot), &boot);
+    let s = p9_store_with(&w, &with_boot_member(&w, &boot), &boot, st);
     let checked = check(&s, None, at_now).unwrap().bootstrap.unwrap();
     let (ident, si) = Identity::load_product_with_source(&s, at_now, "test").unwrap();
     let admission = crate::first_tenant::own_admission(&si).unwrap();
@@ -596,7 +635,7 @@ fn p6_bed(
 }
 
 /// ALLOW over the in-memory metadata double (TEST-ONLY, never integration evidence; a fresh bed's store): the start
-/// claims the latch once, writing exactly one row; a restart with the same statement (another CommitId) and one with the
+/// claims the latch once, writing the latch row and T1's three tenant rows (P9 9b-3); a restart with the same statement (another CommitId) and one with the
 /// statement since expired both answer the latched pair and write nothing; `check-front` for that pair exits 0.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
@@ -621,18 +660,30 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         block_on(start(&mem, &probe, &checked)).unwrap(),
         StartOutcome::Claimed
     ));
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch row alone");
+    assert_eq!(
+        mem.rows.lock().unwrap().len(),
+        P6_CLAIM_ROWS,
+        "the latch row, T1's three tenant rows (P9 9b-3), the realm row (9b-3b) and the root account's two (root login)"
+    );
+    let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
         block_on(start(&mem, &probe, &checked)).unwrap()
     else {
         panic!("a restart resumes the latched pair")
     };
+    let records = mem.rows_of::<nv_stx_metadata::records::tenant_record::TenantRecord>();
+    assert_eq!(records.len(), 1, "one TenantRecord");
+    assert_eq!(records[0].tenant_id, tenant.as_bytes().to_vec());
     let expired = Checked::Expired(checked.digest());
     assert_eq!(
         block_on(start(&mem, &probe, &expired)).unwrap(),
         StartOutcome::AlreadyLatched { tenant, namespace }
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "nothing more written");
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after_claim,
+        "nothing more written"
+    );
     assert_eq!(
         front_report(&block_on(front(
             &mem, admission, &checked, tenant, namespace
@@ -647,11 +698,17 @@ fn p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it() {
         (format!("latch: {tenant} {namespace}"), 0)
     );
     assert_eq!(
-        mem.rows.lock().unwrap().len(),
-        1,
+        *mem.rows.lock().unwrap(),
+        after_claim,
         "read-latch writes nothing"
     );
 }
+
+/// What a fresh bed's claim writes: the 0x2B latch and T1's three tenant rows, 0x01 TenantRecord, 0x02
+/// TenantNameIndex and the 0x04 root PrincipalRecord (P9 9b-3, `first_tenant::write_tenant_rows`), (P9 9b-3b) the
+/// first ProductRealm 0x03, and (P9 root login) the root's PrincipalByLoginName 0x05 and LocalCredential 0x25.
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+const P6_CLAIM_ROWS: usize = 7;
 
 /// DENY, one input each from the ALLOW: `check-front` before the latch exits 3, and for another `tn_` after it exits 4
 /// (another `ns_` 5); an expired statement on a fresh bed claims nothing, and after the claim a statement the latch
@@ -686,6 +743,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
     );
     assert!(mem.rows.lock().unwrap().is_empty());
     block_on(start(&mem, &probe, &checked)).unwrap();
+    let after_claim = mem.rows.lock().unwrap().clone();
     let StartOutcome::Resumed { tenant, namespace } =
         block_on(start(&mem, &probe, &checked)).unwrap()
     else {
@@ -698,7 +756,11 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
         ),
         "another statement's digest against the latch is MD_CONFLICT: 78"
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1, "the latch unchanged");
+    assert_eq!(
+        *mem.rows.lock().unwrap(),
+        after_claim,
+        "the latch and T1's rows unchanged"
+    );
     assert_ne!(tenant, other_t);
     assert_eq!(
         front_report(&block_on(front(
@@ -715,7 +777,7 @@ fn p6_check_front_refuses_before_the_latch_and_for_another_tenant() {
 /// MED-1 (XO ruling): the latch write is irreversible, so the start re-verifies its own admission immediately before
 /// the claim. DENY: the start's decision revoked since the identity check (the revocation source covers exactly this
 /// admission and generation), or expired since it (the identity's clock two days on), refuses the claim 78 and writes
-/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims the one row.
+/// no latch row. PRESERVE: the same decision under a revocation source that covers it not claims, writing the latch and T1's three rows.
 #[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
 #[test]
 fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
@@ -776,7 +838,32 @@ fn p6_an_admission_no_longer_held_at_the_claim_writes_no_latch() {
         block_on(start(&mem, &|| probe_under(&covers_none), &checked)).unwrap(),
         StartOutcome::Claimed
     );
-    assert_eq!(mem.rows.lock().unwrap().len(), 1);
+    assert_eq!(mem.rows.lock().unwrap().len(), P6_CLAIM_ROWS);
+}
+
+/// (P9 root login) DENY through the product start: a signed, verified statement whose root verifier is not an Argon2id
+/// PHC within the SEAM-14 §3.4 bounds (here below the floor), or whose root login is outside the §3.3 grammar, is
+/// refused 78 (`Config`) before the latch, and nothing is written. ALLOW is
+/// [`p6_a_fresh_bed_latches_the_pair_once_and_check_front_exits_0_for_it`] (its claim writes the account).
+#[cfg(all(feature = "first-tenant", feature = "bed-config-source"))]
+#[test]
+fn p6_a_statement_with_a_bad_root_verifier_or_login_latches_nothing() {
+    use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+    use crate::first_tenant::{StartRefused, start};
+
+    let mut weak = statement();
+    weak.root_password_phc = weak.root_password_phc.replace("m=19456", "m=1024");
+    let mut bad_login = statement();
+    bad_login.root_login = "Acme-Admin".to_owned();
+    for (tag, st) in [("p6-weak-phc", weak), ("p6-bad-login", bad_login)] {
+        let (_w, checked, ident, _) = p6_bed_with(tag, &st);
+        let own = ident.own_admission();
+        let probe = || own.admitted_now().ok();
+        let mem = Mem::default();
+        let r = block_on(start(&mem, &probe, &checked));
+        assert!(matches!(r, Err(StartRefused::Config(_))), "{tag}: {r:?}");
+        assert!(mem.rows.lock().unwrap().is_empty(), "{tag}: no latch row");
+    }
 }
 
 // ---- S1.23 P7b: the product start's catalog (step 5) and the pools' rows from it ----------------------------------
@@ -2086,6 +2173,21 @@ fn l2b_no_feed_refuses_a_production_identity_and_advises_a_dev_one() {
         super::feed_status(&dev.feed_state()),
         "; advisories: revocation_feed_unconfigured"
     );
+    // S4.17: the STATUS= line as serve.rs sends it (time part, feed part, then engines::status_text's "; data=..."
+    // verdict) reads back to the advisories in the agent, and a line without the part reads none
+    let line = format!(
+        "serving; t2 ok{}; data=ready",
+        super::feed_status(&dev.feed_state())
+    );
+    assert_eq!(
+        AdvisoryCode::from_status(&line),
+        vec![AdvisoryCode::RevocationFeedUnconfigured]
+    );
+    let line = format!(
+        "serving; t2 ok{}; data=not_ready (pools_not_open)",
+        super::feed_status(&prod.feed_state())
+    );
+    assert!(AdvisoryCode::from_status(&line).is_empty());
     let _ = fs::remove_dir_all(&w.dir);
 }
 
