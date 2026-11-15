@@ -239,6 +239,14 @@ pub(crate) const DEV: Genesis = Genesis {
     rotated: false,
 };
 
+impl Genesis {
+    /// The genesis a test starts from ([`DEV`]); a test names only the fields it is about, with
+    /// `..Genesis::test_default()`, so a new field is added in [`DEV`] alone. Const, as the tests' genesis consts need.
+    pub(crate) const fn test_default() -> Self {
+        DEV
+    }
+}
+
 /// The entries a `pool` genesis adds: the domain's BEP, then namespace B's domain, policy, assignment, lineage,
 /// version and BEP.
 pub(crate) const POOL_ENTRIES: u64 = 7;

@@ -202,6 +202,49 @@ pub struct PublishRequest<'a> {
     pub release: Option<&'a ReleaseRecord>,
 }
 
+#[cfg(test)]
+impl<'a> PublishRequest<'a> {
+    /// The one full literal of a request in the tests: fixed non-zero test IDs, no records, `None` and `false` for
+    /// every optional input. A test overrides only the fields it is about with `..PublishRequest::test_default(..)`,
+    /// so a new field breaks this function and nothing else.
+    pub(crate) fn test_default(
+        ctx: &'a RequestContext,
+        put: &'a PutRequest,
+        verdict: &'a PermitVerdict,
+    ) -> Self {
+        Self {
+            ctx,
+            put,
+            verdict,
+            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: &[],
+            inline: None,
+            etag: Vec::new(),
+            committed_at_ns: 0,
+            tso_ordered: false,
+            answered: false,
+            placement_generation: 1,
+            quota: None,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            retention: RetentionJudgement::default(),
+            writer: None,
+            ec: None,
+            copies: None,
+            release: None,
+        }
+    }
+}
+
 /// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
 /// (SEAM-03 ProcessingState `0x81`), taken from the kernel's release decision by the caller. object-io writes it as
 /// given, sorted; SEAM-03 R6 refuses the row, so nothing commits, unless the refs are unique, at most 32, under a
