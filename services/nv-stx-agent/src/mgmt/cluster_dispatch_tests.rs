@@ -590,7 +590,8 @@ fn s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin() {
         assert_eq!(origin.provider, instance, "{role:?}");
         assert_eq!(origin.provider_code, 0x0101);
     }
-    for role in [ProviderRole::Metadata] {
+    {
+        let role = ProviderRole::Metadata;
         let (r, h, s) = run_role(role);
         assert_eq!(r, Err(Refused::Code(err::ERR_FEATURE_PLANNED)), "{role:?}");
         assert_eq!(*h.calls.lock().unwrap(), 0);
