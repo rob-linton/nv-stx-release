@@ -37,7 +37,7 @@
 //! - **External evidence** (S2.12, WP-D1-12 task 5): `POST /local/v1/audit/external-evidence` imports SSH/OS evidence
 //!   after a core outage, one `0x0043` record and one `dev.os_action.reconciled` event per item ([`evidence`]). Same
 //!   order as the reprovision route: the head refusals; outside the initial pid namespace, and for a non-root peer,
-//!   403 `MGT_LOCAL_ONLY_OPERATION` before the body is read, audited `dev.mode.refused` with audit_code 107; then for
+//!   403 `MGT_LOCAL_ONLY_OPERATION` before the body is read, audited `dev.mode.refused` with audit_code 110; then for
 //!   uid 0: POST only, the framing (at most [`evidence::MAX_REQUEST_BYTES`]), the `Idempotency-Key`, the body; 201.
 //!
 //! Residuals (in the PR body): the 202 carries no `0x0040` operation and the `Idempotency-Key` is required but not

@@ -752,7 +752,7 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # §3.22 "SSH/OS recovery"; SEAM-18 §3.7 sequencing). Written by the agent in the item's own LocalOnly batch,
 # after the item's 0x0043 ExternalEvidence record (its body); the journal seq is the import order, never backdated:
 # `occurred_unix_ns` is the import time and the action's own time is the source's `Reconciled.original_unix_ns`
-# (original_source os or ssh, importer the agent). `action` 107 (`local.audit.external_evidence.create`, provisional,
+# (original_source os or ssh, importer the agent). `action` 110 (`local.audit.external_evidence.create`, XO 15 Nov 22:1x,
 # not a route-registry row); actor node-root (uid 0, the peer's gid and pid); target the development session; mode
 # stamp the node's mode at the import; origin_flags 0 (none of §3.5 field 24's bits applies). Details the session,
 # the action, the command, its exit and the body's SHA-256 and length, never the body. Evidence never changes

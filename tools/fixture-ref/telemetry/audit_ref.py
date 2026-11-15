@@ -1050,8 +1050,8 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
-# S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 107 local.audit.external_evidence.create
-K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 107
+# S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
+K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 56, 57
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 58, 59
@@ -1813,7 +1813,7 @@ def goldens():
         g[name] = ev
     # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
     # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
-    # development session; action 107; no request ID; the 0x0043 body named by its SHA-256 and length. An ssh restart
+    # development session; action 110; no request ID; the 0x0043 body named by its SHA-256 and length. An ssh restart
     # with its exit status in production, then an os inspect with no exit status in development
     for n, name, orig, act, cmd, exit_code, mode in (
             (90, "kind-dev-os-action-reconciled", 2, 2, "systemctl restart nv-stx-agent", 0, {"production": {}}),

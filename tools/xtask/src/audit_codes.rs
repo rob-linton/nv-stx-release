@@ -102,9 +102,9 @@ pub const CODES: &[(u32, &str)] = &[
     (101, "namespaces.limits.update"),
     // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
-    // 103-106 are taken by PRs not yet on main (open PR branches, 15 November 2026); S2.12 takes 107 (provisional,
-    // pending the XO's register): POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
-    (107, "local.audit.external_evidence.create"),
+    // 103-106 are on open PR branches and 107-109 are plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
+    // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
+    (110, "local.audit.external_evidence.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

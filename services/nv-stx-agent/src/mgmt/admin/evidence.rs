@@ -49,9 +49,9 @@ use crate::mgmt::listener::OsEntropy;
 
 /// The route.
 pub(crate) const EVIDENCE_PATH: &str = "/local/v1/audit/external-evidence";
-/// The route's SEAM-17 MGT audit_code, 107 `local.audit.external_evidence.create` (provisional; not a route-registry
+/// The route's SEAM-17 MGT audit_code, 110 `local.audit.external_evidence.create` (XO 15 Nov 22:1x; not a route-registry
 /// row, as `local.core.update`).
-pub(crate) const ACTION_EXTERNAL_EVIDENCE: u32 = 107;
+pub(crate) const ACTION_EXTERNAL_EVIDENCE: u32 = 110;
 /// The operation name in the details' common block.
 pub(crate) const OPERATION: &str = "local.audit.external_evidence.create";
 /// The most items in one request: an outage's handful of inspect and restart actions, and at most 16 batches (16

@@ -291,7 +291,7 @@ fn node_root_imports_two_items_in_order() {
 }
 
 /// DENY (SEAM-17 OD-MGT-13, local-only `node-root`): uid 1000 is refused 403 `MGT_LOCAL_ONLY_OPERATION` before its
-/// body is read, audited `dev.mode.refused` with audit_code 107, and nothing else is written; so is node-root when the
+/// body is read, audited `dev.mode.refused` with audit_code 110, and nothing else is written; so is node-root when the
 /// agent is not in the initial pid namespace. PRESERVE: node-root on the same card then imports.
 #[test]
 fn a_non_root_peer_is_refused_and_audited_and_nothing_is_written() {
