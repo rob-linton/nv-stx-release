@@ -83,6 +83,7 @@ const USAGE: &str = "usage: cargo xtask <command>
   evidence validate PATH            validate build records and verification manifests (§3.20)
   evidence validate --gate production PATH
                                     also refuse any run record that cannot stand for a production-gate CT (WP-D4-02)
+  evidence nodata [PATH]            NO DATA and harness-failure runs, listed per gate (default evidence/runs; WP-D4-02)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -229,6 +230,10 @@ pub fn run(args: &[String]) -> Result<bool> {
             // WP-D4-02 task 4: `evidence validate [--gate production] [PATH]`, the gate before or after the path
             let (gate, path) = evidence::validate_args(&args[2..])?;
             evidence::run_gate(&root, &path, gate)
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("nodata") => {
+            // WP-D4-02 task 6: the per-gate list of NO DATA and harness-failure runs
+            evidence::run_nodata(&root, &args[2..])
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {
