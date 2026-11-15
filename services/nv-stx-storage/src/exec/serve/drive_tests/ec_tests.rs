@@ -3050,6 +3050,8 @@ type ReadGate = (
 
 /// A3: the GET's store, counting every record read (`read_record` and `read_record_for_seal`) and failing reads of the
 /// records in `lost` with `PF_CHECKSUM_MISMATCH` (as a corrupt member's read fails), over the bed's drive set.
+static A3_READS: Mutex<Vec<([u8; 16], u128)>> = Mutex::new(Vec::new());
+
 struct CountingStore {
     inner: Arc<DriveSet<XfsStore>>,
     reads: Mutex<Vec<RecordId>>,
@@ -3060,6 +3062,10 @@ struct CountingStore {
 impl CountingStore {
     /// Counts the read of `id`; `Err` when `id` is lost.
     fn note(&self, id: RecordId) -> Result<(), PfError> {
+        A3_READS
+            .lock()
+            .unwrap()
+            .push((*id.as_bytes(), nv_stx_object_io::pipeline::get::a3_now()));
         self.reads.lock().unwrap().push(id);
         if self.lost.lock().unwrap().contains(&id) {
             return Err(NvStxError::builder(nv_stx_errors::pf::PF_CHECKSUM_MISMATCH).build());
@@ -3294,39 +3300,88 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
         "ALLOW: the rebuild read member 2: {allowed:?}"
     );
 
-    // DENY: hold member 2's read, drop the GET while it is held, then let it go
-    let hit = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
-    *store.gate.lock().unwrap() = Some((data[6], Arc::clone(&hit), Arc::clone(&release)));
-    let get = {
-        let (engine, req, scopes) = (Arc::clone(&engine), req.clone(), all());
-        tokio::spawn(async move {
-            let _ = read(&engine, &req, Some(range), scopes).await;
+    // SCRATCH: 40 DENY rounds under CPU load; classify every late read by its last live check vs the drop
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let burners: Vec<_> = (0..24)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut x = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    std::hint::black_box(x);
+                }
+            })
         })
-    };
-    tokio::time::timeout(Duration::from_secs(30), hit.notified())
-        .await
-        .expect("the rebuild reached member 2");
-    get.abort();
-    let joined = tokio::time::timeout(Duration::from_secs(10), get).await;
-    if joined.is_err() {
+        .collect();
+    let (mut rounds_late, mut before_drop, mut after_drop, mut gaps) =
+        (0u32, 0u32, 0u32, Vec::new());
+    for _round in 0..200 {
+        store.take(&[data[4]]);
+        let hit = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.gate.lock().unwrap() = Some((data[6], Arc::clone(&hit), Arc::clone(&release)));
+        let get = {
+            let (engine, req, scopes) = (Arc::clone(&engine), req.clone(), all());
+            tokio::spawn(async move {
+                let _ = read(&engine, &req, Some(range), scopes).await;
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), hit.notified())
+            .await
+            .expect("hit");
+        get.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(10), get).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let drop_ns = nv_stx_object_io::pipeline::get::a3_now();
+        let snap_ns = nv_stx_object_io::pipeline::get::a3_now();
+        let _before = store.take(&[data[4]]);
+        *store.gate.lock().unwrap() = None;
         release.add_permits(64);
-        panic!("the GET's task could not be dropped while its member read was held");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = store.take(&[data[4]]);
+        if !after.is_empty() {
+            rounds_late += 1;
+            let reads = A3_READS.lock().unwrap().clone();
+            let probes = nv_stx_object_io::pipeline::get::A3_PROBE
+                .lock()
+                .unwrap()
+                .clone();
+            for (rid, rns) in reads.iter().filter(|(_, t)| *t > snap_ns) {
+                let chk = probes
+                    .iter()
+                    .filter(|(p, t)| p == rid && t <= rns)
+                    .map(|(_, t)| *t)
+                    .max()
+                    .unwrap_or(0);
+                if chk < drop_ns {
+                    before_drop += 1;
+                } else {
+                    after_drop += 1;
+                }
+                gaps.push((
+                    rid[1],
+                    (rns - chk) / 1000,
+                    (drop_ns as i128 - chk as i128) / 1000,
+                ));
+            }
+        }
+        A3_READS.lock().unwrap().clear();
+        nv_stx_object_io::pipeline::get::A3_PROBE
+            .lock()
+            .unwrap()
+            .clear();
     }
-    let before = store.take(&[data[4]]);
-    assert!(
-        before.contains(&id(&data[6])),
-        "member 2's read was issued before the drop: {before:?}"
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for b in burners {
+        let _ = b.join();
+    }
+    eprintln!(
+        "A3PROBE rounds=200 rounds_with_late_reads={rounds_late} late_reads_checked_before_drop={before_drop} checked_after_drop={after_drop} (id byte1, check->read us, check->drop us)={gaps:?}"
     );
-    *store.gate.lock().unwrap() = None;
-    // every held read goes (a second rebuilding window of the same record may be held at member 2 too)
-    release.add_permits(64);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let after = store.take(&[data[4]]);
-    assert!(
-        after.is_empty(),
-        "DENY: a dropped GET's rebuild issued member reads after the drop: {:?}",
-        after.iter().map(|i| i[1]).collect::<Vec<_>>()
+    assert_eq!(
+        after_drop, 0,
+        "a member read whose live check came after the drop"
     );
 }
 

@@ -1074,6 +1074,7 @@ async fn fetch<S: EncodedStore>(
     if !win.live.load(Ordering::Acquire) {
         return Err(GetError::Backpressure);
     }
+    a3_probe(*win.req.record_id.as_bytes());
     // SEAM-09 INV-TR-01: the lease's owner scope is this window's request, never another stream's
     let mut lease = match &win.slot {
         // R-E read-into-slot: the lb granted this slot for this window; the ledger checks the slot may be leased to this
@@ -3077,3 +3078,19 @@ impl GetSession {
 #[cfg(test)]
 #[path = "get_tests.rs"]
 mod tests;
+
+/// SCRATCH PROBE (s412b_a3 flake triage, never committed): (record, wall ns) of every passed `live` check before a read.
+#[doc(hidden)]
+pub static A3_PROBE: std::sync::Mutex<Vec<([u8; 16], u128)>> = std::sync::Mutex::new(Vec::new());
+#[doc(hidden)]
+pub fn a3_now() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+pub(crate) fn a3_probe(id: [u8; 16]) {
+    if let Ok(mut v) = A3_PROBE.lock() {
+        v.push((id, a3_now()));
+    }
+}

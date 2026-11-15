@@ -409,6 +409,7 @@ impl EcStripe {
             if !live.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(GetError::Backpressure);
             }
+            crate::pipeline::get::a3_probe(*member.req.record_id.as_bytes());
             match read_member(store, scope, member).await {
                 Some(mut b) => {
                     // a data fragment is zero-padded to the fragment length for the computation (SEAM-04 §3.12)
