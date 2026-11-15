@@ -98,7 +98,10 @@
 //!   ready) from the registry and the card's live HELLO.
 //! - `POST /dev/v1/sessions/{ds}/reset` and `…/reseed` ([`reset_workspace`], WP-D1-04 task 5): the creator asks for
 //!   a new disposable workspace; the session's workspace generation goes up by one and nothing else changes (pins,
-//!   binding, floors, registry). The card side is `pending` until `dev.workspace.reset|reseed` is carried.
+//!   binding, floors, registry). For an active session it then sends `dev.workspace.reset|reseed` to each pinned
+//!   card over its live channel; the card replaces the workspace and drops the session's armed faults, and its answer
+//!   is stored as `applied`, `refused` or `unknown`. A created session's card, or one with no live channel, stays
+//!   `pending`.
 //! - Planned rows ([`planned`]; nv-stx3's rulings of 10 November 2026, INV-MGT-34, and (a) on #1798): every operation
 //!   `schemas/openapi/nv-stx-dev.v1.openapi.json` marks with `x-nv-stx-stage` ([`planned_rows`] reads the list from
 //!   the document; the `debug-sessions` family is retired, not planned) answers `ERR_FEATURE_PLANNED` (501
@@ -107,7 +110,7 @@
 //!   stays the concealed 404.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): `reset`/`reseed` reach no card yet; no `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): no `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
