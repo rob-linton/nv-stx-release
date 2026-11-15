@@ -6,8 +6,12 @@
 //!   the media holding it was lost before.
 //! - S3 every acked write not on lost media is published by the end of the run (after heal, restart and drain).
 //! - M8 a committed membership record changes no entry but its writer's; a new record seeds every other entry.
-//! - L1 (no-fault runs only): every started node's own entry is Joining or Active in the last record, and no last read
-//!   is a 503.
+//! - A1 (S6.23 M4): a node commits its own entry Active only if every other member of the record it CASed over that
+//!   may hold an ack (Joining, Active, Draining, Declared-seeded) had a lease row write committed no more than one TTL
+//!   (stretched by the slowest clock rate, 900 per mille, plus 1 ms) before that node's lease read: a member seen as
+//!   Declared-seeded with no live lease at the check's read never lets it be Active.
+//! - L1 (no-fault runs only): every started node's own entry is Active in the last record (every seeded node started
+//!   in the drain), and no last read is a 503.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +46,10 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     let mut lost: BTreeSet<u64> = BTreeSet::new();
     let mut members: Option<BTreeMap<usize, (i32, u64)>> = None;
     let mut started: BTreeSet<usize> = BTreeSet::new();
+    // A1: per node, its last committed lease write (global µs, TTL ms), and its running process's last lease read
+    let mut lease_written: BTreeMap<usize, (u64, u32)> = BTreeMap::new();
+    let mut lease_read: BTreeMap<usize, u64> = BTreeMap::new();
+    let active = MemberState::Active as i32;
     for (at, e) in log.iter().enumerate() {
         match e {
             Ev::Ack {
@@ -75,6 +83,7 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 media_lost: true,
             } => {
                 lost.extend(unpub.remove(node).unwrap_or_default());
+                lease_read.remove(node);
             }
             Ev::Read {
                 node,
@@ -148,6 +157,17 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             }
             Ev::Start { node } => {
                 started.insert(*node);
+                lease_read.remove(node);
+            }
+            Ev::LeaseWrite {
+                node,
+                at_us,
+                ttl_ms,
+            } => {
+                lease_written.insert(*node, (*at_us, *ttl_ms));
+            }
+            Ev::LeaseRead { node, at_us } => {
+                lease_read.insert(*node, *at_us);
             }
             Ev::Members { writer, entries } => {
                 let new: BTreeMap<usize, (i32, u64)> =
@@ -168,13 +188,38 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                         format!("node {writer} committed a record changing another entry"),
                     );
                 }
+                let was_active = members
+                    .as_ref()
+                    .and_then(|m| m.get(writer))
+                    .is_some_and(|(s, _)| *s == active);
+                if !was_active && new.get(writer).is_some_and(|(s, _)| *s == active) {
+                    for (n, (s, _)) in &new {
+                        if n == writer || !may_hold_ack(*s) {
+                            continue;
+                        }
+                        let fresh = lease_read.get(writer).is_some_and(|r| {
+                            lease_written.get(n).is_some_and(|(w, ttl)| {
+                                w + u64::from(*ttl) * 1000 * 1000 / 900 + 1000 >= *r
+                            })
+                        });
+                        if !fresh {
+                            return bad(
+                                "A1",
+                                at,
+                                format!(
+                                    "node {writer} committed Active while member {n} (state {s}) showed no lease \
+                                     write within a TTL before its check's read"
+                                ),
+                            );
+                        }
+                    }
+                }
                 members = Some(new);
             }
-            Ev::Crash { .. }
-            | Ev::Stop { .. }
-            | Ev::Partition { .. }
-            | Ev::Heal { .. }
-            | Ev::Cov { .. } => {}
+            Ev::Crash { node, .. } | Ev::Stop { node } => {
+                lease_read.remove(node);
+            }
+            Ev::Partition { .. } | Ev::Heal { .. } | Ev::Cov { .. } => {}
         }
     }
     if let Some((node, vid)) = unpub.iter().find_map(|(n, s)| s.first().map(|v| (*n, *v))) {
@@ -186,22 +231,33 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
         );
     }
     if liveness {
-        let joined = |s: i32| s == MemberState::Joining as i32 || s == MemberState::Active as i32;
         for n in &started {
             if !members
                 .as_ref()
                 .and_then(|m| m.get(n))
-                .is_some_and(|(s, _)| joined(*s))
+                .is_some_and(|(s, _)| *s == active)
             {
                 return bad(
                     "L1",
                     log.len(),
-                    format!("node {n} started but its own entry is not Joining or Active"),
+                    format!("node {n} started but its own entry is not Active at the end"),
                 );
             }
         }
     }
     Ok(())
+}
+
+/// A member state that may hold a one-sync ack (A1).
+fn may_hold_ack(s: i32) -> bool {
+    [
+        MemberState::Joining,
+        MemberState::Active,
+        MemberState::Draining,
+        MemberState::DeclaredSeeded,
+    ]
+    .iter()
+    .any(|m| *m as i32 == s)
 }
 
 /// What a run exercised, counted from its log (the coverage floor of the fixed seeds).
@@ -231,6 +287,10 @@ pub(super) struct Counts {
     pub(super) ambiguous_members: u64,
     pub(super) ambiguous_leases: u64,
     pub(super) ambiguous_rows: u64,
+    /// S6.23 M4: committed Active CASes, ambiguous ones, and reads refused for an UNKNOWN member.
+    pub(super) active_cases: u64,
+    pub(super) ambiguous_actives: u64,
+    pub(super) unknown_refusals: u64,
 }
 
 impl Counts {
@@ -260,6 +320,9 @@ impl Counts {
         f(&mut self.ambiguous_members, o.ambiguous_members);
         f(&mut self.ambiguous_leases, o.ambiguous_leases);
         f(&mut self.ambiguous_rows, o.ambiguous_rows);
+        f(&mut self.active_cases, o.active_cases);
+        f(&mut self.ambiguous_actives, o.ambiguous_actives);
+        f(&mut self.unknown_refusals, o.unknown_refusals);
     }
 }
 
@@ -267,6 +330,7 @@ impl Counts {
 pub(super) fn counts(log: &[Ev], c: &mut Counts) {
     let mut unpub: BTreeMap<u64, (usize, u8)> = BTreeMap::new();
     let mut at_admission: Vec<BTreeMap<u64, (usize, u8)>> = Vec::with_capacity(log.len());
+    let mut own: BTreeMap<usize, i32> = BTreeMap::new();
     for e in log {
         at_admission.push(unpub.clone());
         match e {
@@ -317,7 +381,18 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
             Ev::Start { .. } => c.starts += 1,
             Ev::Stop { .. } => c.stops += 1,
             Ev::Partition { .. } => c.partitions += 1,
-            Ev::Members { .. } => c.member_writes += 1,
+            Ev::Members { writer, entries } => {
+                c.member_writes += 1;
+                let active = MemberState::Active as i32;
+                let now = entries
+                    .iter()
+                    .find(|(n, _, _)| n == writer)
+                    .map(|(_, s, _)| *s);
+                if now == Some(active) && own.get(writer) != Some(&active) {
+                    c.active_cases += 1;
+                }
+                own = entries.iter().map(|(n, s, _)| (*n, *s)).collect();
+            }
             Ev::Cov { what, .. } => match what {
                 Cov::FastPass => c.fast_passes += 1,
                 Cov::HandshakeLapsed => c.handshakes_lapsed += 1,
@@ -329,8 +404,10 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::AmbiguousMembership => c.ambiguous_members += 1,
                 Cov::AmbiguousLease => c.ambiguous_leases += 1,
                 Cov::AmbiguousRow => c.ambiguous_rows += 1,
+                Cov::AmbiguousActive => c.ambiguous_actives += 1,
+                Cov::UnknownRefused => c.unknown_refusals += 1,
             },
-            Ev::Heal { .. } => {}
+            Ev::Heal { .. } | Ev::LeaseWrite { .. } | Ev::LeaseRead { .. } => {}
         }
     }
 }

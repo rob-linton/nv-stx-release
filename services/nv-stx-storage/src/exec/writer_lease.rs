@@ -30,6 +30,9 @@
 //!   ClusterMembership entry to Joining with its lease generation (`super::membership`), which the `writer-lease`
 //!   thread does right after its acquire, retried at each renewal until it commits (two-sync meanwhile, counted with
 //!   the admissions that found no lease).
+//! - **Active** (S6.23 M4, `super::membership::activate`): once joined, each pass runs the Active check over the
+//!   record it read and CASes this process's entry Active when it passes ([`WriterLease::active`]); until then the
+//!   node's cross-node serving waits on the record's UNKNOWN members ([`WriterLease::cross_node_gated`]).
 //!
 //! Slices C2 (holders publish after the bound or at a fence, needs slice B) and C3 (quarantine of a returning fenced
 //! node) build on this row.
@@ -155,6 +158,14 @@ pub(crate) struct WriterLease {
     /// S6.23 M3: the ack-capable member count of the ClusterMembership record at the `writer-lease` thread's last read
     /// ([`Self::ack_members`]); 0: no snapshot, or the last read failed or found no record.
     ack_members: AtomicU64,
+    /// S6.23 M4: this process's own entry is Active at its generation (always `true` when no join is required).
+    active: AtomicBool,
+    /// S6.23 M4: the last Active check's serving verdict while not Active ([`Self::cross_node_gated`]).
+    serving: Mutex<super::membership::Serving>,
+    /// S6.23 M4: the other members' lease rows as this process last read them.
+    watch: super::membership::LeaseWatch,
+    /// S6.23 M7: a record above this binary's protocol was seen (its ERROR line is written once).
+    protocol_refused: AtomicBool,
 }
 
 impl core::fmt::Debug for WriterLease {
@@ -216,6 +227,10 @@ impl WriterLease {
             holder: Mutex::new(Holder::default()),
             joined: AtomicBool::new(true),
             ack_members: AtomicU64::new(0),
+            active: AtomicBool::new(true),
+            serving: Mutex::new(super::membership::Serving::Clear),
+            watch: super::membership::LeaseWatch::default(),
+            protocol_refused: AtomicBool::new(false),
         }
     }
 
@@ -256,7 +271,103 @@ impl WriterLease {
     #[must_use]
     pub(crate) fn require_join(self) -> Self {
         self.joined.store(false, Ordering::Release);
+        // S6.23 M4: not Active, and nothing served across nodes, until the Active check has run
+        self.active.store(false, Ordering::Release);
+        *self.serving.lock().unwrap_or_else(PoisonError::into_inner) =
+            super::membership::Serving::Unread;
         self
+    }
+
+    /// S6.23 M4: this process's own membership entry is Active at its generation (or no join is required).
+    pub(crate) fn active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// S6.23 M4: this process's own entry committed Active (one INFO line at the change).
+    pub(crate) fn note_active(&self) {
+        if !self.active.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                generation = self.generation(),
+                "S6.23 M4: this node's own cluster membership entry is Active"
+            );
+        }
+    }
+
+    /// S6.23 M4: the serving verdict of the last Active check (one line per change: WARN naming the UNKNOWN members, or
+    /// when unjudged; INFO when clear).
+    pub(crate) fn note_serving(&self, now: super::membership::Serving) {
+        use super::membership::Serving;
+        let mut s = self.serving.lock().unwrap_or_else(PoisonError::into_inner);
+        if *s == now {
+            return;
+        }
+        match &now {
+            Serving::Unknown(nodes) => tracing::warn!(
+                unknown = ?nodes,
+                "S6.23 M4: Declared-seeded members show no live lease (UNKNOWN): this Joining node answers its \
+                 cross-node reads and deletes 503 until they do"
+            ),
+            Serving::Unread => tracing::warn!(
+                "S6.23 M4: the membership could not be judged: this Joining node answers its cross-node reads and \
+                 deletes 503"
+            ),
+            Serving::Clear => tracing::info!(
+                "S6.23 M4: no member is UNKNOWN: this Joining node serves cross-node reads"
+            ),
+        }
+        *s = now;
+    }
+
+    /// S6.23 M4: the members this process's cross-node serving waits on: `None` when it serves (Active, no join
+    /// required, or no member UNKNOWN); `Some` (empty when the membership could not be judged) otherwise.
+    #[cfg(test)]
+    pub(crate) fn serving_refusal(&self) -> Option<Vec<NodeId>> {
+        use super::membership::Serving;
+        if self.active() {
+            return None;
+        }
+        match &*self.serving.lock().unwrap_or_else(PoisonError::into_inner) {
+            Serving::Clear => None,
+            Serving::Unread => Some(Vec::new()),
+            Serving::Unknown(n) => Some(n.clone()),
+        }
+    }
+
+    /// S6.23 M4: whether a cross-node read, DELETE or Complete on this node is refused (retryable 503) by the
+    /// membership: not Active and the last check found an UNKNOWN member or could not judge. One atomic load once
+    /// Active.
+    pub(crate) fn cross_node_gated(&self) -> bool {
+        !self.active()
+            && *self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+                != super::membership::Serving::Clear
+    }
+
+    /// S6.23 M7: a record whose `protocol_floor` is above this binary's protocol (one ERROR line per process).
+    pub(crate) fn refuse_protocol(&self, floor: u32) {
+        if !self.protocol_refused.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                protocol_floor = floor,
+                protocol = super::membership::MEMBERSHIP_PROTOCOL,
+                "S6.23 M7: the cluster membership record needs a newer membership protocol than this binary runs: \
+                 this process neither joins nor acks one-sync, and answers cross-node reads 503"
+            );
+        }
+    }
+
+    /// S6.23 M7: whether this process refused a record above its protocol.
+    #[cfg(test)]
+    pub(crate) fn protocol_refused(&self) -> bool {
+        self.protocol_refused.load(Ordering::Acquire)
+    }
+
+    /// This node's clock now.
+    pub(crate) fn now(&self) -> Duration {
+        self.clock.now()
+    }
+
+    /// S6.23 M4: the other members' lease liveness.
+    pub(crate) fn watch(&self) -> &super::membership::LeaseWatch {
+        &self.watch
     }
 
     /// S6.23 M2: this process's own membership entry committed Joining at its lease generation.
@@ -450,7 +561,8 @@ pub(crate) fn spawn_renewals(
 /// One pass of the `writer-lease` thread: [`WriterLease::renew_once`], then, once this process holds a generation and
 /// until it committed, its own membership entry's join (`super::membership::join_once`, bounded retries on a
 /// conflict). A failed join leaves the lease not held for an ack (two-sync) and is retried at the next pass. S6.23 M3:
-/// with `join`, every pass then reads the membership record for [`WriterLease::ack_members`].
+/// with `join`, every pass then reads the membership record for [`WriterLease::ack_members`]; S6.23 M4: and, until
+/// this process is Active, runs the Active check over it (`super::membership::activate`).
 pub(crate) fn renew_and_join(
     lease: &WriterLease,
     port: &dyn LeasePort,
@@ -469,6 +581,12 @@ pub(crate) fn renew_and_join(
                     "S6.23 M2: this node's own cluster membership entry is Joining; its one-sync acks may start"
                 );
             }
+            Err(e) if e.code() == nv_stx_errors::md::MD_SCHEMA_TOO_NEW => {
+                // M7: the floor is read again below; the ERROR line is written once
+                tracing::debug!(
+                    "S6.23 M7: the membership record is above this binary's protocol; not joined"
+                );
+            }
             Err(e) => tracing::warn!(
                 code = %e.code(),
                 "S6.23 M2: this node's own cluster membership entry could not be written; its one-sync PUTs take \
@@ -478,11 +596,31 @@ pub(crate) fn renew_and_join(
     }
     // S6.23 M3: the membership snapshot for the advisory count (holders_advertise); a failed read clears it (fail
     // closed: a multi-node Complete takes two-sync until the next pass reads it)
+    // S6.23 M4: the same read feeds the Active check (and, M7, the protocol refusal) until this process is Active
     if let Some(j) = join {
         match j.port.read() {
-            Ok(rec) => lease.note_members(rec.as_ref().map(|(r, _)| r)),
+            Ok(rec) => {
+                lease.note_members(rec.as_ref().map(|(r, _)| r));
+                if let Some((r, _)) = &rec
+                    && r.protocol_floor > super::membership::MEMBERSHIP_PROTOCOL
+                {
+                    lease.refuse_protocol(r.protocol_floor);
+                }
+                // only a process whose own lease row was just written checks (a failed renewal keeps the last
+                // verdict; a lost lease never goes Active)
+                if !lease.active() {
+                    if !lease.joined() {
+                        lease.note_serving(super::membership::Serving::Unread);
+                    } else if r == Renewal::Renewed {
+                        super::membership::activate(lease, j, rec.as_ref());
+                    }
+                }
+            }
             Err(e) => {
                 lease.note_members(None);
+                if !lease.active() {
+                    lease.note_serving(super::membership::Serving::Unread);
+                }
                 tracing::debug!(code = %e.code(), "S6.23 M3: the membership record was not read; no advertise count");
             }
         }

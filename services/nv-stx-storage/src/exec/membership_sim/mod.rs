@@ -5,7 +5,11 @@
 //! Events: PUT (one-sync after the listing, two-sync when the listing or the lease fails), background publication,
 //! GET, DeleteObject, DeleteBucket (J1b), tick, refresh, lease renewal with the join, crash (with or without media
 //! loss), restart with replay, partition and heal of node to TiKV, a late node's join (seeded or absent), planned
-//! leave. Rules: S1, S2, S3, M8 on every run; L1 on the no-fault runs.
+//! leave. Rules: S1, S2, S3, M8, A1 on every run; L1 on the no-fault runs.
+//!
+//! S6.23 M4: each lease renewal pass also runs the real Active check and CAS (`membership::activate`), and each
+//! node's barrier is gated on its membership verdict while Joining (`NodeWindows::gate_on`). A1 (checker) judges every
+//! Active commit against the lease writes the log holds; L1 needs every started node Active at the end.
 //!
 //! S6.23 M3 (e): with faults, a write port call (membership CAS, lease acquire or renewal, NodeWindow row write) may
 //! commit and answer its still-running caller an error (`MD_AMBIGUOUS_COMMIT` or a transport error), each counted by a
@@ -100,6 +104,7 @@ fn cfg(seed: u64, faults: bool) -> Cfg {
         faults,
         skip_listing: false,
         mutate_seen: false,
+        m4_gate: true,
     }
 }
 
@@ -115,11 +120,12 @@ fn all_hold(from: u64, n: u64, faults: bool) -> Counts {
     c
 }
 
-/// S1, S2, S3 and M8 on the fixed seeds, with every fault drawn (between operations and at port calls), and the
+/// S1, S2, S3, M8 and A1 on the fixed seeds, with every fault drawn (between operations and at port calls), and the
 /// coverage floor: every event kind, reads that meet another node's acked unpublished write (refused and passed), and
 /// what slice 2 adds (cache passes, handshakes run out, the Q4 race, a restart's held bucket, J1a refusals, one-sync
 /// acks after a takeover, crashes inside an operation), and S6.23 M3 (e)'s ambiguous commits (a membership CAS, a lease
-/// acquire or renewal and a NodeWindow row write that committed while their caller, still running, got an error).
+/// acquire or renewal and a NodeWindow row write that committed while their caller, still running, got an error), and
+/// S6.23 M4's Active CASes (plain and ambiguous) and the Joining node's 503s for an UNKNOWN member.
 #[test]
 fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
     let c = all_hold(0, SEEDS, true);
@@ -146,17 +152,22 @@ fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
         ("ambiguous membership CASes", c.ambiguous_members),
         ("ambiguous lease acquires or renewals", c.ambiguous_leases),
         ("ambiguous NodeWindow row writes", c.ambiguous_rows),
+        ("Active CASes", c.active_cases),
+        ("ambiguous Active CASes", c.ambiguous_actives),
+        ("Joining 503s for an UNKNOWN member", c.unknown_refusals),
     ];
     for (what, n) in floors {
         assert!(n > 0, "the fixed seeds never exercised {what}: {c:?}");
     }
 }
 
-/// L1: with no faults, every node (late joiners too) is Joining or Active, and no read is a 503 after the drain; S1,
-/// S2, S3 and M8 hold as well.
+/// L1: with no faults, every node (late joiners too) is Active once every seeded node started (S6.23 M4), and no read
+/// is a 503 after the drain; S1, S2, S3, M8 and A1 hold as well, and the runs reach Active CASes and Joining 503s for an
+/// UNKNOWN member.
 #[test]
 fn s623_p1_sim_no_faults_every_node_joins_and_reads_settle() {
-    all_hold(0, SEEDS, false);
+    let c = all_hold(0, SEEDS, false);
+    assert!(c.active_cases > 0 && c.unknown_refusals > 0, "{c:?}");
 }
 
 /// The first of the fixed seeds whose run under `broken` fails with a message containing one of `rules`, scanned in
@@ -191,12 +202,15 @@ fn s623_p1_sim_checker_bites_without_listing_before_the_stamp() {
 
 /// The oracle sees the Q4 race inside operations: with a refresh publishing its row write's own TSO as `seen` (not
 /// its snapshot), a handshake passes before the other node's cache holds the listing, and S1 fails on some fixed seed
-/// (4 of the 500 at slice 2: 18, 142, 223, 491).
+/// (4 of the 500 at slice 2: 18, 142, 223, 491). S6.23 M4: run with the M4 serving gate off, as through M3: the gate
+/// refuses a Joining node's cross-node reads, which on the fixed seeds left no read for the race to reach (no seed
+/// bit with it on); the product configuration is checked by the other tests.
 #[test]
 fn s623_p1_sim_checker_bites_on_seen_from_the_write_tso() {
     let hit = first_broken(
         |c| Cfg {
             mutate_seen: true,
+            m4_gate: false,
             ..c
         },
         &[": S1 violated"],

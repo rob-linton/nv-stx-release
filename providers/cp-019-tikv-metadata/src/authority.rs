@@ -2314,6 +2314,29 @@ impl TikvAuthority {
         }
     }
 
+    /// BED ONLY (S6.23 M4, the joiner's Active check): the MemberLease `0x21` rows of `nodes`, in order, read at one
+    /// fresh timestamp through the codec's checks (`None` where a node has no row). A read only: the caller judges
+    /// each row's liveness on its own monotonic clock (the row stores no clock reading).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a zero node; a row that does not decode; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_member_leases(
+        &self,
+        nodes: &[nv_stx_types::id::NodeId],
+    ) -> Result<Vec<Option<MemberLease>>, MdError> {
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let mut rows = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let key = member_lease_key(node.as_bytes())?;
+            rows.push(match PolicySnapshot::get(&mut snap, key.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_member_lease(&key, &v)?.0),
+            });
+        }
+        Ok(rows)
+    }
+
     /// BED ONLY (S6.23 M2/M8): writes `new` as the ClusterMembership record by `writer` (this storage node), in one
     /// optimistic transaction that reads the record and puts it at the next record revision
     /// ([`cluster_membership_apply`]): `expected` is the revision the writer read (`None`: the record must be absent,

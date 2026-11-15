@@ -1100,6 +1100,12 @@ impl BenchAck {
         let _ = self.lease.set(lease);
     }
 
+    /// S6.23 M4: this process's writer lease, once set (the start gates its window's barrier on it).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn lease(&self) -> Option<Arc<super::writer_lease::WriterLease>> {
+        self.lease.get().cloned()
+    }
+
     /// S6.23 C1: whether this process may ack a one-sync write now ([`super::writer_lease::WriterLease::held_for_ack`]);
     /// always on one storage node (no lease set) and in a build without the bed source (no cluster one-sync).
     pub(crate) fn lease_held(&self) -> bool {

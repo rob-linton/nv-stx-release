@@ -378,6 +378,9 @@ pub(crate) struct NodeWindows {
     /// removes every one that looks drained before it reads the pending places it decides on; a failed or unknown
     /// write, or a re-read, empties the namespace's set.
     listed_fast: Mutex<HashMap<NamespaceScope, HashSet<BucketId>>>,
+    /// S6.23 M4: this process's writer lease, whose membership verdict gates the cross-node barrier while it is
+    /// Joining ([`Self::gate_on`]); unset (tests of the window alone): never gated.
+    membership: std::sync::OnceLock<Arc<super::writer_lease::WriterLease>>,
 }
 
 impl core::fmt::Debug for NodeWindows {
@@ -425,7 +428,20 @@ impl NodeWindows {
             stats: Stats::default(),
             stats_logged: AtomicU64::new(0),
             listed_fast: Mutex::new(HashMap::new()),
+            membership: std::sync::OnceLock::new(),
         }
+    }
+
+    /// S6.23 M4 (design rev 2 §3 M4 step 3): the cross-node barrier ([`Self::hold_for`], [`Self::fast_pass`]) refuses
+    /// while `lease`'s process is Joining and its last Active check found an UNKNOWN member (or could not judge one).
+    /// Set once, before the rows are shared.
+    pub(crate) fn gate_on(&self, lease: Arc<super::writer_lease::WriterLease>) {
+        let _ = self.membership.set(lease);
+    }
+
+    /// S6.23 M4: the membership refuses this node's cross-node serving now ([`Self::gate_on`]).
+    fn membership_gated(&self) -> bool {
+        self.membership.get().is_some_and(|l| l.cross_node_gated())
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<NamespaceScope, Row>> {
@@ -887,6 +903,7 @@ impl NodeWindows {
         let now = self.clock.now();
         // S6.23: a leaving process serves no read from its cache (its rows say departed)
         let pass = !self.leaving.load(Ordering::Acquire)
+            && !self.membership_gated()
             && self.cache().get(ns).is_some_and(|c| {
                 c.lease_until.is_some_and(|u| now < u)
                     && !c.unpublished_peer
@@ -1216,7 +1233,7 @@ impl NodeWindows {
     /// node rewrote its row after `T_R` with a mark above it (its writes ordered below `T_R` are then published, so a
     /// DELETE committing after the wait is never undone by that node's replay). The rows are re-read every
     /// [`ROW_PERIOD`], at most `bound`; `false` (refused, retryable 503) when the bound runs out or a read fails,
-    /// never a pass (fail closed).
+    /// never a pass (fail closed). S6.23 M4: refused at once while the membership gates this node ([`Self::gate_on`]).
     pub(crate) fn hold_for(
         &self,
         ns: &NamespaceScope,
@@ -1224,6 +1241,13 @@ impl NodeWindows {
         bound: Duration,
         sleep: &dyn Fn(Duration),
     ) -> bool {
+        // S6.23 M4: a Joining node with an UNKNOWN member (a process from before the protocol may hold an answered
+        // write it never listed) serves nothing across nodes: refused, retryable (the members named by the lease
+        // thread's WARN)
+        if self.membership_gated() {
+            self.refusals.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         // q90 Q4: no other node lists the bucket in the leased cache: no metadata call
         if self.fast_pass(ns, bucket) {
             return true;

@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +13,7 @@ use nv_stx_errors::{ErrorCode, NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change,
 };
+use nv_stx_metadata::records::member_lease::MemberLease;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
@@ -56,6 +58,10 @@ struct Record {
     /// Committed creations (writes expecting no record).
     creates: AtomicUsize,
     conflicts: AtomicUsize,
+    /// S6.23 M4: the other members' MemberLease rows.
+    leases: Mutex<BTreeMap<[u8; 16], MemberLease>>,
+    /// S6.23 M4: the next committed write answers an error (an ambiguous commit).
+    lose_answer: Mutex<bool>,
 }
 
 impl Record {
@@ -99,7 +105,38 @@ impl MembershipPort for Record {
             self.creates.fetch_add(1, Ordering::SeqCst);
         }
         *rec = Some((new.clone(), revision));
+        if std::mem::take(&mut *self.lose_answer.lock().unwrap()) {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(revision)
+    }
+
+    fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
+        if let Some(c) = *self.fail.lock().unwrap() {
+            return Err(NvStxError::builder(c).build());
+        }
+        let rows = self.leases.lock().unwrap();
+        Ok(nodes
+            .iter()
+            .map(|n| rows.get(n.as_bytes()).cloned())
+            .collect())
+    }
+}
+
+impl Record {
+    /// `node`'s lease row written (acquired, or renewed once more) by its holder.
+    fn renew(&self, node: [u8; 16]) {
+        let mut rows = self.leases.lock().unwrap();
+        let r = rows.entry(node).or_insert_with(|| MemberLease {
+            node: node.to_vec(),
+            instance: vec![0xB7; 16],
+            generation: 1,
+            renew_seq: 0,
+            ttl_ms: DEFAULT_TTL_MS,
+            renew_ms: DEFAULT_RENEW_MS,
+            fenced_at_generation: 0,
+        });
+        r.renew_seq += 1;
     }
 }
 
@@ -402,4 +439,233 @@ fn s623_m3_the_lease_thread_caches_the_records_ack_capable_members() {
         None,
         "an unreadable record clears the count"
     );
+}
+
+/// The window `start_window` builds on a bed: its barrier gated on `lease` (S6.23 M4), set on `ack`.
+fn gated_window(ack: &BenchAck, lease: &Arc<WriterLease>) -> Arc<NodeWindows> {
+    let w = Arc::new(NodeWindows::new(
+        id(X),
+        Arc::new(MapPort::with(|_| {})) as _,
+    ));
+    w.ready();
+    w.gate_on(Arc::clone(lease));
+    ack.set_window(Arc::clone(&w));
+    w
+}
+
+fn state_of(store: &Record, node: [u8; 16]) -> MemberState {
+    store.get().0.member(&node).unwrap().member_state()
+}
+
+/// S6.23 M4: a lone node (the record names only itself) goes Joining -> Active in one pass and is never gated: its
+/// cross-node barrier passes. Active stays Active (no further write) across the next renewals.
+#[test]
+fn s623_m4_a_lone_node_goes_active_in_one_pass_and_serves() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let w = gated_window(&ack, &lease);
+    assert!(
+        lease.cross_node_gated(),
+        "DENY: not judged before the first pass"
+    );
+    assert!(!w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    let j = join(&store, &[X], true);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(3), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.active());
+    let (rec, rev) = store.get();
+    let x = rec.member(&X).unwrap();
+    assert_eq!(
+        (x.member_state(), x.instance_generation, x.protocol),
+        (MemberState::Active, 3, MEMBERSHIP_PROTOCOL)
+    );
+    assert_eq!(lease.serving_refusal(), None);
+    assert!(w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)));
+    renew_and_join(&lease, &Grant(3), Some(&j));
+    assert_eq!(store.get().1, rev, "Active stays Active: nothing written");
+}
+
+/// S6.23 M4 DENY: a Declared-seeded member with no live lease (UNKNOWN) keeps the joiner Joining, and the joiner's
+/// cross-node barrier (read, DELETE, Complete) answers refused, naming the member; a lease row seen only once is not
+/// live, nor one that stopped changing for a TTL on this node's clock. ALLOW: once the member's lease row changes
+/// between two reads it is no longer UNKNOWN (reads serve), and once it also joined at the protocol floor the joiner
+/// CASes Active.
+#[test]
+fn s623_m4_an_unknown_seeded_member_keeps_the_joiner_joining_and_its_reads_refused() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let w = gated_window(&ack, &lease);
+    let j = join(&store, &[X, Y], false);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.joined());
+    assert_eq!(state_of(&store, X), MemberState::Joining);
+    assert!(!lease.active());
+    assert_eq!(lease.serving_refusal(), Some(vec![id(Y)]), "Y named");
+    assert!(!w.fast_pass(&ns(), bucket(1)));
+    assert!(!w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(
+        !super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)),
+        "DENY: the read answers 503"
+    );
+    // Y's row seen once: its age is unknown, still UNKNOWN
+    store.renew(Y);
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert_eq!(lease.serving_refusal(), Some(vec![id(Y)]));
+    // Y renews, but this node reads again only after a TTL: the write may be a TTL old, still UNKNOWN
+    store.renew(Y);
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS)));
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert_eq!(lease.serving_refusal(), Some(vec![id(Y)]));
+    // ALLOW: Y's row changes between two reads less than a TTL apart: live, so Y is no longer UNKNOWN
+    store.renew(Y);
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_RENEW_MS)));
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert_eq!(lease.serving_refusal(), None);
+    assert!(
+        super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)),
+        "ALLOW: served"
+    );
+    assert!(
+        !lease.active(),
+        "Y Declared-seeded carries no protocol: not Active yet"
+    );
+    assert_eq!(state_of(&store, X), MemberState::Joining);
+    // Y stops renewing for a TTL: not live, UNKNOWN again
+    clock.sleep(Duration::from_millis(u64::from(DEFAULT_TTL_MS)));
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert_eq!(lease.serving_refusal(), Some(vec![id(Y)]));
+    // ALLOW: Y joins (its own entry Joining at the protocol) and renews: X CASes Active
+    join_once(&join(&store, &[X, Y], false), id(Y), 2, &*clock).unwrap();
+    store.renew(Y);
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert!(lease.active());
+    assert_eq!(state_of(&store, X), MemberState::Active);
+    assert_eq!(state_of(&store, Y), MemberState::Joining);
+    assert!(super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)));
+}
+
+/// S6.23 M4: an Active CAS whose answer is lost is decided by the next pass's read (Active, no second write); a
+/// failed lease read is not Active that pass (fail closed: refused, unjudged).
+#[test]
+fn s623_m4_an_ambiguous_active_cas_and_a_failed_lease_read() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], false);
+    renew_and_join(&lease, &Grant(4), Some(&j));
+    join_once(&j, id(Y), 2, &*clock).unwrap();
+    store.renew(Y);
+    renew_and_join(&lease, &Grant(4), Some(&j));
+    store.renew(Y);
+    *store.lose_answer.lock().unwrap() = true;
+    renew_and_join(&lease, &Grant(4), Some(&j));
+    assert_eq!(state_of(&store, X), MemberState::Active, "committed");
+    assert!(!lease.active(), "its answer was lost");
+    let rev = store.get().1;
+    renew_and_join(&lease, &Grant(4), Some(&j));
+    assert!(lease.active(), "the next read decides");
+    assert_eq!(store.get().1, rev);
+    // a fresh process of X, with the store failing every read: not Active, not judged
+    let (_ack2, lease2) = bed_lease(X, &clock);
+    *store.fail.lock().unwrap() = Some(md::MD_QUORUM_UNAVAILABLE);
+    renew_and_join(&lease2, &Grant(5), Some(&j));
+    assert!(!lease2.active());
+    assert_eq!(lease2.serving_refusal(), Some(Vec::new()));
+}
+
+/// S6.23 M4 (pure): Fenced, Removed, Drained and Declared-api members never block Active; a Joining, Active or
+/// Draining member blocks without a live lease or below the protocol floor, and only a Declared-seeded one with no
+/// live lease is UNKNOWN.
+#[test]
+fn s623_m4_the_active_check_by_member_state() {
+    use super::membership::{active_check, lease_subjects};
+    use nv_stx_metadata::records::cluster_membership::Member;
+    let entry = |n: [u8; 16], state: MemberState, protocol: u32| Member {
+        state: state as i32,
+        instance_generation: u64::from(protocol != 0),
+        protocol,
+        ..Member::seeded(n)
+    };
+    let rec = |others: Vec<Member>| ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: MEMBERSHIP_PROTOCOL,
+        created_on_empty: false,
+        members: [vec![entry(X, MemberState::Joining, 1)], others].concat(),
+    };
+    let none = std::collections::BTreeSet::new();
+    let passing = rec(vec![
+        entry(Y, MemberState::Fenced, 0),
+        entry(Z, MemberState::Removed, 0),
+        entry([0x61; 16], MemberState::Drained, 1),
+        entry([0x62; 16], MemberState::DeclaredApi, 0),
+    ]);
+    let c = active_check(&passing, id(X), &none);
+    assert!(c.active && c.unknown.is_empty());
+    assert!(lease_subjects(&passing, id(X)).is_empty(), "no lease read");
+    for state in [
+        MemberState::Joining,
+        MemberState::Active,
+        MemberState::Draining,
+    ] {
+        let r = rec(vec![entry(Y, state, 1)]);
+        let c = active_check(&r, id(X), &none);
+        assert!(
+            !c.active && c.unknown.is_empty(),
+            "{state:?} without a live lease"
+        );
+        let live: std::collections::BTreeSet<[u8; 16]> = [Y].into_iter().collect();
+        assert!(active_check(&r, id(X), &live).active, "{state:?} live");
+        let mut high = r.clone();
+        high.protocol_floor = MEMBERSHIP_PROTOCOL + 1;
+        assert!(
+            !active_check(&high, id(X), &live).active,
+            "{state:?} below the floor"
+        );
+    }
+    let seeded = rec(vec![entry(Y, MemberState::DeclaredSeeded, 0)]);
+    assert_eq!(active_check(&seeded, id(X), &none).unknown, vec![id(Y)]);
+    let live: std::collections::BTreeSet<[u8; 16]> = [Y].into_iter().collect();
+    let c = active_check(&seeded, id(X), &live);
+    assert!(!c.active && c.unknown.is_empty(), "live but never joined");
+}
+
+/// S6.23 M7: a record whose protocol floor is above this binary's: the process neither joins nor acks one-sync (DENY),
+/// writes nothing, logs one ERROR, and its cross-node reads are refused as with an unreadable record.
+#[test]
+fn s623_m7_a_protocol_floor_above_the_binary_refuses_join_and_ack() {
+    use nv_stx_metadata::records::cluster_membership::Member;
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    *store.rec.lock().unwrap() = Some((
+        ClusterMembership {
+            cluster_epoch: 1,
+            protocol_floor: MEMBERSHIP_PROTOCOL + 1,
+            created_on_empty: false,
+            members: vec![Member::seeded(X), Member::seeded(Y)],
+        },
+        5,
+    ));
+    let (ack, lease) = bed_lease(X, &clock);
+    let w = gated_window(&ack, &lease);
+    let j = join(&store, &[X, Y], false);
+    let err = join_once(&j, id(X), 1, &*clock).unwrap_err();
+    assert_eq!(err.code(), md::MD_SCHEMA_TOO_NEW);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(!lease.joined() && !lease.active());
+    assert!(lease.protocol_refused(), "the ERROR line's flag");
+    assert!(ack.admit(bucket(1), b"k").is_none(), "DENY: two-sync");
+    assert_eq!(store.get().1, 5, "nothing written");
+    assert_eq!(lease.serving_refusal(), Some(Vec::new()));
+    assert!(!w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
 }

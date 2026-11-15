@@ -1405,6 +1405,10 @@ impl<S: ExecSource> ExecHost<S> {
             rt: self.rt.clone(),
         });
         let windows = Arc::new(NodeWindows::new(node, port));
+        // S6.23 M4: while this node is Joining, its cross-node barrier waits on the membership's UNKNOWN members
+        if let Some(lease) = bench.lease() {
+            windows.gate_on(lease);
+        }
         // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
         windows.hold_replayed(self.left_unpublished.take());
         windows.ready();

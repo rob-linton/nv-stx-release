@@ -23,7 +23,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, md};
-use nv_stx_metadata::records::cluster_membership::{ClusterMembership, check_own_change};
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, MemberState, check_own_change,
+};
 use nv_stx_metadata::records::member_lease::{LeaseStep, MemberLease, acquire_step, renew_step};
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_types::NamespaceScope;
@@ -49,6 +51,9 @@ const CRASH_PERMILLE: u64 = 2;
 /// chance (per mille) that its answer is lost and the caller, still running, gets an error instead
 /// (`MD_AMBIGUOUS_COMMIT`, or a transport error after the commit: TiKV's real failure mode on these paths).
 const AMBIGUOUS_PERMILLE: u64 = 6;
+/// S6.23 M4: the same for an Active CAS (rarer than the other writes: most fall in the end's drain, where no fault is
+/// drawn), so the fixed seeds reach its ambiguous commit.
+const AMBIGUOUS_ACTIVE_PERMILLE: u64 = 150;
 
 /// Buckets of the one namespace.
 pub(super) const NB: u8 = 3;
@@ -178,6 +183,19 @@ pub(super) enum Ev {
         writer: usize,
         entries: Vec<(usize, i32, u64)>,
     },
+    /// S6.23 M4: `node`'s MemberLease row write committed at global time `at_us` (its answer may be lost), TTL
+    /// `ttl_ms`.
+    LeaseWrite {
+        node: usize,
+        at_us: u64,
+        ttl_ms: u32,
+    },
+    /// S6.23 M4: `node`'s process asked for the other members' lease rows at global time `at_us` (its Active check's
+    /// read; the clock it judges them by was read at the same instant).
+    LeaseRead {
+        node: usize,
+        at_us: u64,
+    },
     /// A coverage mark (no client outcome; the checker ignores it).
     Cov {
         node: usize,
@@ -209,6 +227,11 @@ pub(super) enum Cov {
     AmbiguousLease,
     /// S6.23 M3 (e): a NodeWindow row write committed and its caller got an error.
     AmbiguousRow,
+    /// S6.23 M4: an Active CAS (Joining -> Active) committed and its caller got an error.
+    AmbiguousActive,
+    /// S6.23 M4: a read or DELETE refused while this Joining node saw an UNKNOWN (Declared-seeded, no live lease)
+    /// member.
+    UnknownRefused,
 }
 
 /// The store: one namespace's NodeWindow rows, the member lease rows, the membership record, the published objects
@@ -301,6 +324,9 @@ pub(super) struct Cfg {
     /// Mutation switch (sim store only): a refresh's `seen` publish stores the row write's own TSO `S` instead of its
     /// snapshot `C` (and `seen` never goes back down), the Q4 bug the oracle must catch.
     pub(super) mutate_seen: bool,
+    /// S6.23 M4: each node's barrier is gated on its membership verdict while Joining (`NodeWindows::gate_on`), as
+    /// the product start does. Off only for the seen-mutation bite test (module doc of `super`).
+    pub(super) m4_gate: bool,
 }
 
 /// An operation run on a node's lane.
@@ -370,7 +396,12 @@ impl Port {
     ) -> Result<T, NvStxError> {
         let r = self.call(f)?;
         let w = self.w.upgrade().expect("world");
-        if committed(&r) && w.fault_drawn(AMBIGUOUS_PERMILLE) {
+        let permille = if cov == Cov::AmbiguousActive {
+            AMBIGUOUS_ACTIVE_PERMILLE
+        } else {
+            AMBIGUOUS_PERMILLE
+        };
+        if committed(&r) && w.fault_drawn(permille) {
             w.cov(self.i, cov);
             // SEAM-20 INV-ERR-13: an ambiguous commit carries its reconcile reference (as CP-019 raises it)
             return Err(if w.below(2) == 0 {
@@ -515,6 +546,8 @@ impl LeasePort for Port {
                 )
                 .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
                 let a = lease_answer(&mut db, node, step);
+                drop(db);
+                w.lease_written(self.i, &a);
                 if matches!(
                     a,
                     LeaseCas::Written {
@@ -548,7 +581,10 @@ impl LeasePort for Port {
                     expected,
                 )
                 .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
-                Ok(lease_answer(&mut db, node, step))
+                let a = lease_answer(&mut db, node, step);
+                drop(db);
+                w.lease_written(self.i, &a);
+                Ok(a)
             },
         )
     }
@@ -564,8 +600,16 @@ impl MembershipPort for Port {
         expected: Option<u64>,
         new: &ClusterMembership,
     ) -> Result<u64, NvStxError> {
+        // S6.23 M4: only the Active CAS writes the writer's own entry Active
+        let activating = new
+            .member(writer.as_bytes())
+            .is_some_and(|m| m.member_state() == MemberState::Active);
         self.write_call(
-            Cov::AmbiguousMembership,
+            if activating {
+                Cov::AmbiguousActive
+            } else {
+                Cov::AmbiguousMembership
+            },
             |_| true,
             |w| {
                 let rev = {
@@ -592,6 +636,21 @@ impl MembershipPort for Port {
                 Ok(rev)
             },
         )
+    }
+    fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
+        // the caller read its clock just before this call, at this global instant (no yield in between)
+        let w = self.w.upgrade().expect("world");
+        w.push(Ev::LeaseRead {
+            node: self.i,
+            at_us: w.now_us.load(Ordering::Acquire),
+        });
+        self.call(|w| {
+            let db = w.db();
+            Ok(nodes
+                .iter()
+                .map(|n| db.leases.get(n.as_bytes()).map(|(r, _)| r.clone()))
+                .collect())
+        })
     }
 }
 
@@ -689,6 +748,17 @@ impl World {
 
     fn cov(&self, node: usize, what: Cov) {
         self.push(Ev::Cov { node, what });
+    }
+
+    /// S6.23 M4: logs a committed lease row write of node `i`.
+    fn lease_written(&self, i: usize, a: &LeaseCas) {
+        if matches!(a, LeaseCas::Written { .. }) {
+            self.push(Ev::LeaseWrite {
+                node: i,
+                at_us: self.now_us.load(Ordering::Acquire),
+                ttl_ms: self.lease_ms.0,
+            });
+        }
     }
 
     fn log_len(&self) -> usize {
@@ -973,6 +1043,10 @@ impl World {
             holders: self.holders.clone(),
             empty: true,
         };
+        // S6.23 M4: the window's barrier waits on the membership while this process is Joining
+        if self.cfg.m4_gate {
+            win.gate_on(Arc::clone(&lease));
+        }
         s.seen.store(0, Ordering::Release);
         s.listing.store(false, Ordering::Release);
         s.pool.lock().retain(|p| p.t != 0);
@@ -1152,6 +1226,9 @@ impl World {
     /// The real cross-node barrier (`hold_for`, which tries `fast_pass` first: asked here too, with no yield between,
     /// to mark a cache pass).
     fn barrier(&self, i: usize, p: &Proc, b: u8) -> bool {
+        if p.lease.serving_refusal().is_some_and(|n| !n.is_empty()) {
+            self.cov(i, Cov::UnknownRefused);
+        }
         if p.win.fast_pass(&scope(), bid(b)) {
             self.cov(i, Cov::FastPass);
         }
