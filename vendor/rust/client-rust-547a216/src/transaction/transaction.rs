@@ -817,6 +817,18 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.timestamp.clone()
     }
 
+    /// nv-stx patch 0009: the transaction's latest `for_update_ts`, the highest timestamp any of its pessimistic lock
+    /// requests was sent with (pushed before each request, so a failed one's included; the first request's is the
+    /// start timestamp, patch 0005). `None` for an optimistic transaction or one that has requested no lock. Every lock
+    /// the transaction holds was taken at a `for_update_ts` at or below it, and it is a PD timestamp (or the start
+    /// timestamp), so a snapshot may read at it.
+    pub fn for_update_timestamp(&self) -> Option<Timestamp> {
+        match &self.options.kind {
+            TransactionKind::Pessimistic(t) if t.version() != 0 => Some(t.clone()),
+            _ => None,
+        }
+    }
+
     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
     ///
     /// Returns the TTL set on the transaction's locks by TiKV.

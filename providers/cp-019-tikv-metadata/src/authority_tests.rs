@@ -1974,9 +1974,9 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     assert!(!release_allowed(false, false, true));
 }
 
-/// S6.23 M6a (review HIGH-2), the membership fence's pure halves. Freshness is judged on TiKV time only: the fence TSO
-/// `X` (taken with every lock held) against the commit TSO of this process's own last lease write; within `fresh_ms`
-/// no read, at or past it (or with no lease write known, as in a start replay) the own row is read. A row fenced at any
+/// S6.23 M6a (review HIGH-2), the membership fence's pure halves. Freshness is judged on TiKV time only: the fence
+/// timestamp `X` (the transaction's latest for_update_ts, every lock held) against the commit TSO of this process's
+/// own last lease write; within `fresh_ms` no read, at or past it (or with no lease write known, as in a start replay) the own row is read. A row fenced at any
 /// generation refuses; an absent row (no process of the protocol ever held it) or an unfenced one admits.
 #[cfg(feature = "bed-config-source")]
 #[test]
@@ -2008,6 +2008,62 @@ fn s623_m6a_member_fence_reads_unless_fresh_on_tikv_time() {
     // DENY: the release's fence
     row.fenced_at_generation = 5;
     assert!(member_row_fenced(Some(&row)));
+}
+
+/// S6.23 M6a (XO, 15 November 2026: TSO is ~22 % of a c1 PUT on arm64), the fence takes no TSO of its own: its `X` is
+/// the transaction's own latest `for_update_ts` (vendored patch 0009), the start timestamp when it locked nothing.
+/// A fresh pessimistic commit admits with no read at all (`None`: no snapshot, so no timestamp); a stale one reads at
+/// exactly that `X`, never a newer one. DENY: a transaction begun before a release whose head lock lost to the later
+/// DELETE is retaken at a fresh `for_update_ts`, which raises `X` past the release, so it reads and is refused.
+/// (No in-process TiKV/PD double exists for `TikvAuthority`, the client's mock being `#[cfg(test)]` inside the
+/// vendored crate, so the count of TSO calls is pinned through this decision, the only input of
+/// `check_member_fence`, whose read is a pinned `snapshot_at(Some(x))`.)
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_member_fence_takes_no_tso_of_its_own() {
+    let ts = |ms: u64| ms << 18;
+    let (fresh_ms, renewed) = (19_000, ts(1_000_000) | 3);
+    // X: the latest for_update_ts, the start timestamp without a lock (only unlocked inserts), never below the start
+    assert_eq!(
+        fence_ts(ts(1_000_100), Some(ts(1_000_250) | 9)),
+        ts(1_000_250) | 9
+    );
+    assert_eq!(fence_ts(ts(1_000_100), None), ts(1_000_100));
+    assert_eq!(fence_ts(ts(1_000_100), Some(ts(1_000_100))), ts(1_000_100));
+    // ALLOW, fresh: begun and last locked within L of the renewal (or the renewal came after its last lock): no read
+    assert_eq!(
+        fence_read_at(ts(1_010_000), Some(ts(1_018_999)), renewed, fresh_ms),
+        None
+    );
+    assert_eq!(
+        fence_read_at(ts(990_000), Some(ts(995_000)), renewed, fresh_ms),
+        None
+    );
+    assert_eq!(fence_read_at(ts(1_010_000), None, renewed, fresh_ms), None);
+    // stale or no anchor: the read is at the transaction's own X
+    assert_eq!(
+        fence_read_at(ts(1_010_000), Some(ts(1_019_000) | 1), renewed, fresh_ms),
+        Some(ts(1_019_000) | 1)
+    );
+    assert_eq!(
+        fence_read_at(ts(1_010_000), Some(ts(1_010_000)), 0, fresh_ms),
+        Some(ts(1_010_000))
+    );
+    // DENY: begun fresh (start 1_005_000); the release commits at 1_030_000 and a DELETE at 1_031_000; the head lock
+    // first asked at the start timestamp loses to the DELETE (PessimisticRetry) and is retaken at 1_031_500: X is that
+    // retake, past L, so the own row is read at it, sees the release's fence, and the commit is refused
+    let x = fence_read_at(ts(1_005_000), Some(ts(1_031_500)), renewed, fresh_ms);
+    assert_eq!(x, Some(ts(1_031_500)));
+    let fenced = MemberLease {
+        node: vec![0x59; 16],
+        instance: vec![0xA1; 16],
+        generation: 5,
+        renew_seq: 2,
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        fenced_at_generation: 5,
+    };
+    assert!(x.is_some() && member_row_fenced(Some(&fenced)));
 }
 
 /// S6.23 J1a, the pure half of `bed_put_node_window`'s listing check: only the buckets a write ADDS to the row are read

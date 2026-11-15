@@ -1,0 +1,29 @@
+nv-stx patch 0009 (S6.23 M6a, lane nv-stx5, 15 Nov 2026; XO: TSO is ~22 % of a c1 PUT on arm64): a read accessor
+`Transaction::for_update_timestamp`, the transaction's latest for_update_ts (the maximum the client already keeps in
+its options and sends with the prewrite), `None` for an optimistic transaction or one that has requested no lock.
+CP-019's membership fence reads its own lease row at it instead of taking a TSO of its own. No behaviour changes.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index bebdcd3f4..e4a8a98ec 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -817,6 +817,18 @@ impl<PdC: PdClient> Transaction<PdC> {
+         self.timestamp.clone()
+     }
+ 
++    /// nv-stx patch 0009: the transaction's latest `for_update_ts`, the highest timestamp any of its pessimistic lock
++    /// requests was sent with (pushed before each request, so a failed one's included; the first request's is the
++    /// start timestamp, patch 0005). `None` for an optimistic transaction or one that has requested no lock. Every lock
++    /// the transaction holds was taken at a `for_update_ts` at or below it, and it is a PD timestamp (or the start
++    /// timestamp), so a snapshot may read at it.
++    pub fn for_update_timestamp(&self) -> Option<Timestamp> {
++        match &self.options.kind {
++            TransactionKind::Pessimistic(t) if t.version() != 0 => Some(t.clone()),
++            _ => None,
++        }
++    }
++
+     /// Send a heart beat message to keep the transaction alive on the server and update its TTL.
+     ///
+     /// Returns the TTL set on the transaction's locks by TiKV.

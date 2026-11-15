@@ -2054,15 +2054,27 @@ pub struct TikvAuthority {
 /// self-fence bound L) and the commit TSO of this process's last own lease write (0: none known, as in a start replay,
 /// which runs before the lease).
 ///
-/// The check (`TikvTxn::commit_many`, after every lock of the transaction is held and before its prewrite): a fresh TSO
-/// `X`, then, unless [`fence_needs_read`] says `X` is within `fresh_ms` of that lease write, the own row read at `X`;
-/// a fenced row ([`MemberLease::fenced_at_generation`] non-zero: a release committed before `X`) refuses the commit
-/// `MD_INSTANCE_FENCED` with nothing written. Why `X` and not the start timestamp: publication is pessimistic, and a
-/// lock that loses to a newer write is taken again at a fresh `for_update_ts` and reads the newest value
-/// (`TikvTxn::lock_batch`), so a transaction begun before a release can still lock and read the head a later DELETE
-/// left. Every lock of this transaction (the ObjectHead's included) is held at a `for_update_ts` below `X`; a release
-/// committing after `X` is followed by any DELETE of the key, whose own locking read of the head waits on this lock,
-/// so that DELETE orders after this commit (or rolls this transaction back once its lock TTL ran out).
+/// The check (`TikvTxn::commit_many`, after every lock of the transaction is held and before its prewrite): `X` is the
+/// transaction's own latest `for_update_ts` ([`fence_ts`]; vendored patch 0009), no TSO of its own (the XO, 15
+/// November 2026: TSO is already ~22 % of a c1 PUT on arm64); unless [`fence_needs_read`] says `X` is within
+/// `fresh_ms` of that lease write, the own row is read at `X`; a fenced row ([`MemberLease::fenced_at_generation`]
+/// non-zero: a release committed at or before `X`) refuses the commit `MD_INSTANCE_FENCED` with nothing written.
+///
+/// Why `X` is enough. Every key this commit locked was locked at a `for_update_ts` `F_k <= X` (the client pushes each
+/// request's `for_update_ts` into the transaction's maximum before sending it, `TikvTxn::lock_batch` and `read_at`
+/// retake a lost lock at a fresh one, and every lock of the write set is taken by `apply` before this check); TiKV
+/// grants a pessimistic lock at `F` only if no write on the key committed after `F` (else a PessimisticRetry
+/// conflict, retaken at a fresh, larger `F`, which then raises `X`), and the client sends no lock-with-conflict
+/// mode. An unlocked insert (vendored patch 0004) is constraint-checked at prewrite against every write committed after the
+/// start timestamp, which is at or below `X`. So no write on a key of this commit committed in `(F_k, acquisition]`,
+/// and a later one waits on this lock. A release committed at or before `X`: the read at `X` sees it (fresh cannot
+/// apply: fresh means `X < renewal + L < renewal + T <` the release's commit). A release committed after `X`, and any
+/// DELETE after it (so committing after `X >= F_k`): it cannot have committed before this commit's lock of the key
+/// (that lock would have conflicted and been retaken above it), so it waits on that lock and orders after this commit
+/// (or rolls this transaction back once its lock TTL ran out). Not the start timestamp alone: a lock that loses to a
+/// newer write is retaken at a fresh `for_update_ts` and reads the newest value, so a transaction begun before a
+/// release can still lock and read the head a later DELETE left; that retake raises `X` above the DELETE, so above the
+/// release.
 #[cfg(feature = "bed-config-source")]
 #[derive(Debug)]
 pub(crate) struct MemberFence {
@@ -2072,14 +2084,37 @@ pub(crate) struct MemberFence {
     logged: std::sync::atomic::AtomicBool,
 }
 
-/// BED ONLY (S6.23 M6a): whether a commit whose fence TSO is `x_ts` must read its own lease row: no own lease write is
-/// known (`renewed_ts` 0), or `x_ts` is `fresh_ms` or more (TSO physical milliseconds) past it. Within `fresh_ms` no
+/// BED ONLY (S6.23 M6a): whether a commit whose fence timestamp ([`fence_ts`]) is `x_ts` must read its own lease row:
+/// no own lease write is known (`renewed_ts` 0), or `x_ts` is `fresh_ms` or more (TSO physical milliseconds) past it. Within `fresh_ms` no
 /// release can have committed: the observer must see the row unchanged for T (`membership.release_after_ms`, above the
 /// self-fence bound plus a margin) from at or after that write's commit before its release transaction starts.
 #[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn fence_needs_read(x_ts: u64, renewed_ts: u64, fresh_ms: u64) -> bool {
     renewed_ts == 0 || (x_ts >> 18).saturating_sub(renewed_ts >> 18) >= fresh_ms
+}
+
+/// BED ONLY (S6.23 M6a): the fence timestamp `X` of a pessimistic write commit ([`MemberFence`]): its own latest
+/// `for_update_ts`, or its start timestamp when it requested no lock (`None`; its only writes are then unlocked
+/// inserts, constraint-checked against the start timestamp). Never a TSO of its own.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn fence_ts(start_ts: u64, for_update_ts: Option<u64>) -> u64 {
+    for_update_ts.map_or(start_ts, |f| f.max(start_ts))
+}
+
+/// BED ONLY (S6.23 M6a): the fence's one decision over the transaction's own timestamps: `None` admits with no read
+/// (fresh), `Some(x)` reads the own row at `x` = [`fence_ts`]. No arm takes a TSO.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn fence_read_at(
+    start_ts: u64,
+    for_update_ts: Option<u64>,
+    renewed_ts: u64,
+    fresh_ms: u64,
+) -> Option<u64> {
+    let x = fence_ts(start_ts, for_update_ts);
+    fence_needs_read(x, renewed_ts, fresh_ms).then_some(x)
 }
 
 /// BED ONLY (S6.23 M6a): whether an own MemberLease row read by the fence says a release fenced this node (absent: no
@@ -2781,21 +2816,31 @@ impl TikvAuthority {
     }
 
     /// The fence of a write commit ([`MemberFence`]): called with every lock of the transaction held, before its
-    /// prewrite. No fence installed: nothing.
+    /// prewrite, with the transaction's start timestamp and latest `for_update_ts`. No fence installed: nothing.
     ///
     /// # Errors
     /// `MD_INSTANCE_FENCED` when the own lease row is fenced (nothing is written; the caller keeps its record for M6b);
     /// a row that does not decode; the metadata store's (fail closed: the commit is not made).
     #[cfg(feature = "bed-config-source")]
-    async fn check_member_fence(&self) -> Result<(), MdError> {
+    async fn check_member_fence(
+        &self,
+        start_ts: u64,
+        for_update_ts: Option<u64>,
+    ) -> Result<(), MdError> {
         let Some(f) = self.member_fence.get() else {
             return Ok(());
         };
-        // X: a TSO taken now, after every lock of the transaction (each lock's for_update_ts is below it)
-        let (x, mut snap) = self.snapshot_at(None).await?;
-        if !fence_needs_read(x, f.renewed_ts.load(Ordering::Acquire), f.fresh_ms) {
+        // X: the transaction's own latest for_update_ts (every lock it holds was taken at or below it), no new TSO
+        let Some(x) = fence_read_at(
+            start_ts,
+            for_update_ts,
+            f.renewed_ts.load(Ordering::Acquire),
+            f.fresh_ms,
+        ) else {
             return Ok(());
-        }
+        };
+        // a pinned snapshot at X: no TSO (inside this transaction's own active-set entry, start_ts <= X)
+        let (_, mut snap) = self.snapshot_at(Some(x)).await?;
         let key = member_lease_key(&f.node)?;
         let row = match PolicySnapshot::get(&mut snap, key.clone()).await? {
             None => None,
@@ -4513,10 +4558,17 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(self.abort(e).await);
         }
         self.phases.apply_us = us_since(t);
-        // S6.23 M6a (review HIGH-2): a released process commits no write; checked with every lock held, before prewrite
+        // S6.23 M6a (review HIGH-2): a released process commits no write; checked with every lock held, before prewrite,
+        // at the transaction's own latest for_update_ts (vendored patch 0009; no TSO of its own)
         #[cfg(feature = "bed-config-source")]
         if muts > 0
-            && let Err(e) = self.owner.check_member_fence().await
+            && let Err(e) = self
+                .owner
+                .check_member_fence(
+                    self.txn.start_timestamp().version(),
+                    self.txn.for_update_timestamp().map(|t| t.version()),
+                )
+                .await
         {
             return Err(self.abort(e).await);
         }
