@@ -142,13 +142,16 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
 /// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
-/// (P9 9b-3b) ProductRealm `0x03`, whose keys are system-scope. CP-019's `header_of` and its in-memory double stamp by
-/// this one rule (nv-stx5's ruling).
+/// (P9 9b-3b) ProductRealm `0x03` and (P9 root login) PrincipalByLoginName `0x05`, whose keys are system-scope. CP-019's
+/// `header_of` and its in-memory double stamp by this one rule (nv-stx5's ruling).
 pub fn system_owned(purpose: ScopePurpose, family: u8) -> bool {
     purpose == ScopePurpose::ClusterBootstrap
         && matches!(
             family,
-            FAMILY_CLUSTER_BOOTSTRAP | FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM
+            FAMILY_CLUSTER_BOOTSTRAP
+                | FAMILY_TENANT_NAME_INDEX
+                | FAMILY_PRODUCT_REALM
+                | FAMILY_PRINCIPAL_BY_LOGIN_NAME
         )
 }
 
@@ -166,9 +169,9 @@ pub fn family_admitted(
     }
     if purpose == ScopePurpose::ClusterBootstrap {
         // SEAM-03 INV-MD-02: the system-scope bootstrap scope reaches its one latch (nv-stx5, Q1) and (P9 9b-3, nv-stx5's
-        // ruling of 13 November 2026) T1's three tenant rows and (P9 9b-3b) the first ProductRealm `0x03`, point gets and
-        // writes only: no range read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's
-        // (`own_key`, `put`)
+        // ruling of 13 November 2026) T1's three tenant rows, (P9 9b-3b) the first ProductRealm `0x03` and (P9 root
+        // login) the root's PrincipalByLoginName `0x05` and LocalCredential `0x25`, point gets and writes only: no range
+        // read, no delete. The headers, and insert-if-absent for the T1 rows, are the gate's (`own_key`, `put`)
         return domain == DomainClass::Administrative
             && matches!(
                 family,
@@ -177,6 +180,8 @@ pub fn family_admitted(
                     | FAMILY_TENANT_NAME_INDEX
                     | FAMILY_PRINCIPAL
                     | FAMILY_PRODUCT_REALM
+                    | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                    | FAMILY_LOCAL_CREDENTIAL
             )
             && matches!(op, Get | Put);
     }
@@ -543,15 +548,16 @@ impl ScopeGate {
         // (P9 9b-3, nv-stx5's ruling) the bootstrap scope: 0x2B and 0x02 under the system header, 0x01 and 0x04 under
         // the latched tenant's header only (none without a latched tenant); a forged header is refused here
         let header = match (self.purpose, family) {
-            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL) => {
-                self.boot_tenant_header.as_deref().unwrap_or_default()
-            }
-            // (P9 9b-3b) 0x03 as 0x02: the system header, under a latched-tenant grant only
-            (ScopePurpose::ClusterBootstrap, FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM)
-                if self.boot_tenant_header.is_none() =>
-            {
-                &[]
-            }
+            // (P9 root login) 0x25 as 0x04: the root's credential lives at its home, the latched tenant
+            (
+                ScopePurpose::ClusterBootstrap,
+                FAMILY_TENANT_RECORD | FAMILY_PRINCIPAL | FAMILY_LOCAL_CREDENTIAL,
+            ) => self.boot_tenant_header.as_deref().unwrap_or_default(),
+            // (P9 9b-3b) 0x03 as 0x02, and (P9 root login) 0x05: the system header, under a latched-tenant grant only
+            (
+                ScopePurpose::ClusterBootstrap,
+                FAMILY_TENANT_NAME_INDEX | FAMILY_PRODUCT_REALM | FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+            ) if self.boot_tenant_header.is_none() => &[],
             _ => self.header.as_slice(),
         };
         if header.is_empty() || !key.starts_with(header) || !named {
@@ -668,6 +674,8 @@ impl ScopeGate {
                     | FAMILY_TENANT_NAME_INDEX
                     | FAMILY_PRINCIPAL
                     | FAMILY_PRODUCT_REALM
+                    | FAMILY_PRINCIPAL_BY_LOGIN_NAME
+                    | FAMILY_LOCAL_CREDENTIAL
             )
             && expected != Some(None)
         {
