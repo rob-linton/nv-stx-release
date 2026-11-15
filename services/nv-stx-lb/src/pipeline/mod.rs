@@ -1329,9 +1329,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             // CompleteMultipartUpload is decided afresh here (never cached, the Create's decision never carries) and
             // pinned as a PutObject is (CompleteTarget.expected_head): it is the step that publishes, UploadPart and
             // UploadPartCopy only stage
+            // (S4.7 folder ACL, the SEAM-14 owner's ListParts ruling) a ListParts of a key shows an upload's part sizes,
+            // ETags and Initiator: it takes the decision a PutObject of that key gets (whoever may complete the upload
+            // may see its parts); it publishes nothing, so its pin is unused
             S3OperationId::PutObject
             | S3OperationId::CreateMultipartUpload
-            | S3OperationId::CompleteMultipartUpload => Some(authz::WindowsAccess::Put),
+            | S3OperationId::CompleteMultipartUpload
+            | S3OperationId::ListParts => Some(authz::WindowsAccess::Put),
             _ => list_ask.as_ref().map(|(access, _, _)| *access),
         };
         let windows_op = windows_access.is_some();

@@ -2547,6 +2547,59 @@ fn s47_folder_put_create_multipart_upload_is_refused_early() {
     assert_authorized(&a[1], "A's Create");
 }
 
+/// (The SEAM-14 owner's ListParts ruling) A ListParts of `own/dir/k` takes the decision a PutObject of that key gets.
+/// - DENY: under a folder that grants the owner only FILE_READ_DATA (no FILE_ADD_FILE for the new key), the owner's
+///   ListParts is 403 `AccessDenied` before any ListParts reaches the metadata adapter;
+/// - ALLOW: the folder grants FILE_ADD_FILE: the same ListParts is served, with one ListParts call;
+/// - PRESERVE: in a bucket that never had a folder, a ListParts is served as before.
+#[test]
+fn s47_folder_list_parts_is_decided_as_a_put_of_its_key() {
+    let parts = || {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own/dir/k",
+            "uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, d) = one(
+        "p-s47lp-deny",
+        missing_key(put_world(sd(&[(ALLOW, OI | CI, READ, user())]), Vec::new())),
+        parts(),
+    );
+    assert_refused(&a, 403, "AccessDenied", "ListParts without FILE_ADD_FILE");
+    assert_eq!(a.code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(
+        d.calls(double::LIST_PARTS),
+        0,
+        "refused before any ListParts"
+    );
+
+    let (a, d) = one(
+        "p-s47lp-allow",
+        missing_key(put_world(sd(&[(ALLOW, CI, WRITE, user())]), Vec::new())),
+        parts(),
+    );
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "ListParts under FILE_ADD_FILE"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+
+    let (a, d) = one("p-s47lp-plain", world(), parts());
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "PRESERVE: a bucket that never had a folder"
+    );
+    assert_eq!(d.calls(double::LIST_PARTS), 1);
+}
+
 /// `d` whose key `own/dir/k` has a delete marker as its current version (SEAM-03 field 15 beside field 13), put by the
 /// seeded owner, until an overwrite lands.
 fn marker_head(mut d: Double) -> Double {
