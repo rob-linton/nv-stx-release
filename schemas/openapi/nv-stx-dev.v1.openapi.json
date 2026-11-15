@@ -505,8 +505,33 @@
             "maxItems": 64,
             "items": {"description": "An operation name: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
           },
+          "ssh_recovery": {"$ref": "#/components/schemas/SshRecoveryRequest"},
           "ttl_s": {"description": "Session lifetime in seconds; default 28800 (8 h)", "type": "integer", "minimum": 60, "maximum": 86400},
           "workspace": {"description": "The disposable workspace: 1-64 of [a-z0-9._-]", "type": "string", "pattern": "^[a-z0-9._-]{1,64}$"}
+        }
+      },
+      "SshRecoveryRequest": {
+        "description": "The session's SSH recovery scope (SEAM-17 §3.18.5 SshRecoveryScope; WP-D1-12 task 1): the one session card SSH/OS recovery may reach, its pinned SSH host key, the login account and the allowed actions. Default none (no SSH recovery). Only these members, so no key, password or token is ever stored; anything malformed is ERR_MALFORMED_MESSAGE",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account", "actions", "host_key_sha256"],
+        "properties": {
+          "account": {"description": "A login name", "type": "string", "pattern": "^[a-z_][a-z0-9_-]{0,31}$"},
+          "actions": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": {"type": "string", "enum": ["inspect", "restart"]}},
+          "card": {"description": "SEAM-02 NodeId text form, one of the session's cards; may be left out when the session pins exactly one card", "type": "string"},
+          "host_key_sha256": {"description": "The card's OpenSSH SHA-256 host key fingerprint, as ssh-keygen -l prints it", "type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"}
+        }
+      },
+      "SshRecoveryView": {
+        "description": "A session's SSH recovery scope as stored",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["account", "actions", "card", "host_key_sha256"],
+        "properties": {
+          "account": {"type": "string"},
+          "actions": {"type": "array", "items": {"type": "string", "enum": ["inspect", "restart"]}},
+          "card": {"description": "SEAM-02 NodeId text form", "type": "string"},
+          "host_key_sha256": {"type": "string", "pattern": "^SHA256:[A-Za-z0-9+/]{43}$"}
         }
       },
       "SessionView": {
@@ -520,6 +545,7 @@
           "external_test_endpoints",
           "permitted_operations",
           "session_id",
+          "ssh_recovery",
           "state",
           "workspace",
           "workspace_generation",
@@ -533,6 +559,7 @@
           "external_test_endpoints": {"type": "array", "items": {"type": "string"}},
           "permitted_operations": {"type": "array", "items": {"type": "string"}},
           "session_id": {"description": "SEAM-02 DevSessionId `ds_...`", "type": "string"},
+          "ssh_recovery": {"description": "The SSH recovery scope; null when the session grants none", "anyOf": [{"$ref": "#/components/schemas/SshRecoveryView"}, {"type": "null"}]},
           "state": {"type": "string", "enum": ["created", "active", "stopping", "stopped", "invalidated"]},
           "workspace": {"type": "string"},
           "workspace_generation": {"description": "u64, decimal string: 1, then one more per D/reset or D/reseed", "type": "string", "pattern": "^[1-9][0-9]{0,19}$"},

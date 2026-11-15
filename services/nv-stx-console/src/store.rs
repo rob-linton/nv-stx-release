@@ -105,7 +105,7 @@ pub(crate) use enrollment::{
     FaultCleanup, FaultLifetime, FaultProbability, FaultState, FaultTarget, FaultTrigger,
     GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation, ProfileDeployment,
     ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice, RunHeartbeat, RunOutcome,
-    RunState, TargetWarning, TxnError, WorkspaceReset, WorkspaceResetKind,
+    RunState, SshRecoveryScope, TargetWarning, TxnError, WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The journal's file name in the state directory.

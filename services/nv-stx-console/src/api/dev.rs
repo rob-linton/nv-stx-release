@@ -4,7 +4,13 @@
 //! - `POST /dev/v1/sessions` (console session): pins the exact cards, the disposable workspace, the permitted
 //!   operations and the external test endpoints. Session admission (§3.20.1): every card is registered to this
 //!   console and its binding delegates the `dev` group; an unknown card is the concealed 404, a card without `dev` is
-//!   `CON_ACTION_NOT_DELEGATED`. The session is durable before the answer and starts `created`.
+//!   `CON_ACTION_NOT_DELEGATED`. The session is durable before the answer and starts `created`. An optional
+//!   `ssh_recovery` {`card`, `host_key_sha256`, `account`, `actions`} (SEAM-17 §3.18.5 `SshRecoveryScope`; WP-D1-12
+//!   task 1) names the one session card SSH/OS recovery may reach (`card` may be left out when the session pins one
+//!   card), that card's SSH host key fingerprint pin (`SHA256:` and 43 base64, as `ssh-keygen -l` prints it), the login
+//!   account and a non-empty set of `inspect` and `restart`; anything else is malformed. It is stored with the session
+//!   and returned on every session read (`null` when absent). The console never reaches the card over SSH: the tool
+//!   (`nv-stx-plugin core recover`) reads the scope and refuses anything outside it.
 //! - `GET /dev/v1/sessions`, `GET /dev/v1/sessions/{ds}` (console session).
 //! - `POST /dev/v1/sessions/{ds}/os-actions`, `GET …/os-actions` (console session): the SSH/OS actions the tooling
 //!   reports in a session (SEAM-23 §3.20.4 `OsActionRecord`): `inspect` or `restart` of a discovered unit on one of the
@@ -101,7 +107,7 @@
 //!   stays the concealed 404.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
-//! 404. Interim (PR body): `reset`/`reseed` reach no card yet; no `ssh_recovery` scope, `If-Match` or `Idempotency-Key`;
+//! 404. Interim (PR body): `reset`/`reseed` reach no card yet; no `If-Match` or `Idempotency-Key`;
 //! expiry reads the system clock. Every session write is on the C1 chain in its own batch: the create
 //! (`con.dev_session.created`, audit code 62), `start` and the fence, and stop, OS actions, builds, build cancels,
 //! artifacts, bundles and core bootstraps (one `con.dev_session.operation` kind, audit codes 63-69; nv-stx3's ruling,
@@ -140,8 +146,8 @@ use crate::store::{
     CardWorkspaceOutcome, CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevFault, DevRun,
     DevSession, DevSessionState, Enrollment, FaultAction, FaultCleanup, FaultLifetime,
     FaultProbability, FaultState, FaultTarget, FaultTrigger, HeartbeatSource, OsAction,
-    OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, TxnError, WorkspaceReset,
-    WorkspaceResetKind,
+    OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState, SshRecoveryScope, TxnError,
+    WorkspaceReset, WorkspaceResetKind,
 };
 
 /// The session collection.
@@ -205,6 +211,57 @@ struct CreateRequest {
     external_test_endpoints: Vec<String>,
     #[serde(default)]
     ttl_s: Option<u64>,
+    #[serde(default)]
+    ssh_recovery: Option<SshRecoveryRequest>,
+}
+
+/// The create's `ssh_recovery` (SEAM-17 §3.18.5; WP-D1-12 task 1). Only these members, so no key, password or token
+/// can reach the store. `card` may be left out when the session pins exactly one card.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshRecoveryRequest {
+    #[serde(default)]
+    card: Option<String>,
+    host_key_sha256: String,
+    account: String,
+    actions: Vec<OsActionKind>,
+}
+
+impl SshRecoveryRequest {
+    /// The stored scope for a session pinning `cards` (canonical `nd_…`), or `None` when the request is malformed: a
+    /// card outside the session (or none named while the session has several), a fingerprint not in OpenSSH's SHA-256
+    /// form, an account that is not a login name, or an action list that is empty or repeats an action.
+    fn scope(self, cards: &[String]) -> Option<SshRecoveryScope> {
+        let card = match self.card {
+            Some(c) => NodeId::parse_text(&c).ok()?.to_text(),
+            None if cards.len() == 1 => cards.first()?.clone(),
+            None => return None,
+        };
+        let distinct = self
+            .actions
+            .iter()
+            .enumerate()
+            .all(|(i, a)| !self.actions.iter().take(i).any(|b| b == a));
+        (cards.contains(&card)
+            && valid_host_key_fingerprint(&self.host_key_sha256)
+            && valid_account(&self.account)
+            && !self.actions.is_empty()
+            && distinct)
+            .then_some(SshRecoveryScope {
+                card,
+                host_key_sha256: self.host_key_sha256,
+                account: self.account,
+                actions: self.actions,
+            })
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SshRecoveryView {
+    card: String,
+    host_key_sha256: String,
+    account: String,
+    actions: Vec<OsActionKind>,
 }
 
 #[derive(Debug, Serialize)]
@@ -222,6 +279,8 @@ struct SessionView {
     state: DevSessionState,
     created_at: Option<Rfc3339Millis>,
     expires_at: Option<Rfc3339Millis>,
+    /// The SSH recovery scope, `null` when the session grants none.
+    ssh_recovery: Option<SshRecoveryView>,
 }
 
 /// The last workspace replacement asked for, and each session card's answer to its `dev.workspace.reset|reseed`.
@@ -313,6 +372,12 @@ fn view(x: &DevSession) -> SessionView {
         state: x.state,
         created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
         expires_at: Rfc3339Millis::from_unix_millis(x.expires_unix_ms),
+        ssh_recovery: x.ssh_recovery.as_ref().map(|r| SshRecoveryView {
+            card: r.card.clone(),
+            host_key_sha256: r.host_key_sha256.clone(),
+            account: r.account.clone(),
+            actions: r.actions.clone(),
+        }),
     }
 }
 
@@ -469,6 +534,11 @@ pub(crate) async fn create(
     {
         return malformed();
     }
+    let ssh_recovery = match req.ssh_recovery.map(|r| r.scope(&cards)) {
+        None => None,
+        Some(Some(s)) => Some(s),
+        Some(None) => return malformed(),
+    };
     let Ok(ds) = DevSessionId::generate(&mut entropy()) else {
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
@@ -488,6 +558,7 @@ pub(crate) async fn create(
         created_unix_ms: now,
         expires_unix_ms: expires,
         workspace_reset: None,
+        ssh_recovery,
     };
     let who = audit::admin(session);
     let c = Arc::clone(console);
