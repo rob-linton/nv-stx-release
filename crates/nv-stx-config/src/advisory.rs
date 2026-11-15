@@ -38,13 +38,88 @@ impl AdvisoryCode {
             AdvisoryCode::RevocationFeedUnconfigured => "revocation_feed_unconfigured",
         }
     }
+
+    /// The advisory named `name` (its wire name), `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.as_str() == name)
+    }
+
+    /// S4.17 (q122 follow-up): the part of a role's systemd `STATUS=` line that names `advisories`,
+    /// `"advisories: a, b"`, empty when there are none. nv-stx-lb and nv-stx-storage write it, and the agent reads it
+    /// back with [`AdvisoryCode::from_status`] into `GET /v1/readiness` `data.advisories`.
+    pub fn status_part(advisories: &[Self]) -> String {
+        if advisories.is_empty() {
+            return String::new();
+        }
+        let names: Vec<&str> = advisories.iter().map(|a| a.as_str()).collect();
+        format!("{STATUS_KEY}{}", names.join(", "))
+    }
+
+    /// The advisories a `STATUS=` text names in its [`AdvisoryCode::status_part`], in [`AdvisoryCode::ALL`] order
+    /// without repeats. A name outside the closed set is dropped (an alert this build cannot represent is not
+    /// invented), and a text with no part names none. Display text never makes a role not ready: this feeds advisories
+    /// only, never readiness reasons.
+    pub fn from_status(text: &str) -> Vec<Self> {
+        let Some((_, rest)) = text.split_once(STATUS_KEY) else {
+            return Vec::new();
+        };
+        let part = rest.split(';').next().unwrap_or("");
+        let named: Vec<Self> = part
+            .split(',')
+            .filter_map(|n| Self::from_name(n.trim()))
+            .collect();
+        Self::ALL
+            .into_iter()
+            .filter(|a| named.contains(a))
+            .collect()
+    }
 }
+
+/// The marker that opens [`AdvisoryCode::status_part`].
+const STATUS_KEY: &str = "advisories: ";
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::AdvisoryCode;
+
+    /// S4.17: the `STATUS=` part round-trips through the agent's reader. ALLOW: each subset, inside the lb's and
+    /// storage's surrounding text, reads back. DENY: no part, an unknown name and a reason code's name read nothing.
+    #[test]
+    fn s4_17_the_status_part_reads_back_and_unknown_names_are_dropped() {
+        use AdvisoryCode::*;
+        for set in [
+            vec![RevocationFeedStale],
+            vec![
+                RevocationFeedStale,
+                RevocationFeedStalenessNotBelowAdmissionLifetime,
+            ],
+            vec![RevocationFeedUnconfigured],
+        ] {
+            let part = AdvisoryCode::status_part(&set);
+            assert_eq!(AdvisoryCode::from_status(&format!("serving; {part}")), set);
+            assert_eq!(
+                AdvisoryCode::from_status(&format!("ready; t2 ok; {part}; pools 1/1")),
+                set
+            );
+        }
+        assert_eq!(AdvisoryCode::status_part(&[]), "");
+        for none in [
+            "serving",
+            "",
+            "serving; advisories: revocation_feed_gone",
+            "degraded; advisories: pools_not_open, RevocationFeedStale",
+        ] {
+            assert!(AdvisoryCode::from_status(none).is_empty(), "{none}");
+        }
+        assert_eq!(
+            AdvisoryCode::from_status(
+                "serving; advisories: bogus, revocation_feed_stale, revocation_feed_stale"
+            ),
+            vec![RevocationFeedStale]
+        );
+    }
 
     /// WP-D3-17 L2b, the SEAM-19 key owner's condition (a): the advisory set is closed. ALLOW: each of the three names
     /// round-trips, and `as_str` is the serde name. DENY: a name outside the set, a reason code's name and a near-miss
