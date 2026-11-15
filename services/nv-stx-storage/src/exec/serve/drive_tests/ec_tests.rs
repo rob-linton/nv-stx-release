@@ -434,10 +434,21 @@ async fn read(
     range: Option<(usize, usize)>,
     scopes: ReadScopes,
 ) -> (Vec<u8>, Option<GetError>) {
+    read_version(engine, req, VersionSelector::Current, range, scopes).await
+}
+
+/// [`read`] of the version `version` selects.
+async fn read_version(
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    version: VersionSelector,
+    range: Option<(usize, usize)>,
+    scopes: ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
     let get = GetRequest {
         bucket: req.bucket,
         key: req.key.clone(),
-        version: VersionSelector::Current,
+        version,
         range: range
             .map(|(a, b)| ByteRange::new(a as u64, b as u64).unwrap())
             .into(),
@@ -971,8 +982,16 @@ fn id16(fill: u8, tag: u8) -> [u8; 16] {
 /// The context's bucket record, unversioned and Active, as CreateBucket writes it: a DELETE refuses without one, and a
 /// publication hands its superseded version to CP-017 only with one.
 fn seed_unversioned_bucket(md: &Mem) {
+    seed_bucket(
+        md,
+        nv_stx_metadata::records::policy_state::Versioning::Unversioned,
+    );
+}
+
+/// [`seed_unversioned_bucket`] with the bucket's versioning state `versioning`.
+fn seed_bucket(md: &Mem, versioning: nv_stx_metadata::records::policy_state::Versioning) {
     use nv_stx_metadata::authority::{BucketRecordKey, Record, RecordKey, ScopePurpose};
-    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+    use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
     use nv_stx_types::Cbe;
     let c = ctx();
     let b = c.bucket().unwrap();
@@ -981,7 +1000,7 @@ fn seed_unversioned_bucket(md: &Mem) {
         name: b"photos".to_vec(),
         owner_principal: vec![6; 16],
         created_at_ns: 1,
-        versioning: Versioning::Unversioned as i32,
+        versioning: versioning as i32,
         encryption_profile: b.encryption.id.as_bytes().to_vec(),
         pipeline_generation: b.pipeline_generation.get(),
         bucket_policy_generation: 1,
@@ -1009,6 +1028,24 @@ async fn put_into(
     ec: bool,
     tag: u8,
     generation: u8,
+) -> (PutRequest, Vec<RecordId>) {
+    put_into_with(bed, md, key, body, ec, tag, generation, None).await
+}
+
+/// [`put_into`] published under the version-lifecycle provider `versioning` (`None`: the unversioned row).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "put_into's arguments and the provider"
+)]
+async fn put_into_with(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    ec: bool,
+    tag: u8,
+    generation: u8,
+    versioning: Option<&dyn nv_stx_object_io::pipeline::versioning::VersionPolicy>,
 ) -> (PutRequest, Vec<RecordId>) {
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -1080,7 +1117,7 @@ async fn put_into(
             metering_event_id: None,
             gate: None,
             job: None,
-            versioning: None,
+            versioning,
             writer: None,
             quota: None,
             retention: Default::default(),
@@ -2999,4 +3036,279 @@ async fn s412_b1_deleting_a_mixed_copies_and_coded_multipart_object_frees_every_
     reads_back(&bed, &engine, &live_req, &live_body, "the live 4+2 object").await;
     let (got, e) = read(&engine, &object, None, scopes_without(&bed.pools, &[])).await;
     assert!(got.is_empty() && e.is_some(), "the deleted object is gone");
+}
+
+// ---- S4.12 B1: the SEAM-05 owner's conditions on deleting a StripeDescriptor row (nv-stx, on #2501) ---------------
+
+/// The S3 versioning rows as a test-bound version-lifecycle provider (the reference provider is in no bed build, as for
+/// `bench_replay_tests::metering`'s): an Enabled bucket's publication is a version of its own and supersedes only the
+/// key's null version, a Suspended one's is the key's null version, an Unversioned one's the unversioned row.
+#[derive(Debug)]
+struct S3Rows;
+
+impl nv_stx_object_io::pipeline::versioning::VersionPolicy for S3Rows {
+    fn on_publish(
+        &self,
+        state: nv_stx_metadata::records::policy_state::Versioning,
+    ) -> nv_stx_object_io::pipeline::versioning::PublishDisposition {
+        use nv_stx_metadata::records::policy_state::Versioning;
+        use nv_stx_object_io::pipeline::versioning::{
+            PublicVersion, PublishDisposition, Supersede, UNVERSIONED_PUBLISH,
+        };
+        match state {
+            Versioning::Enabled => PublishDisposition {
+                version: PublicVersion::Versioned,
+                supersede: Supersede::NullOnly,
+            },
+            Versioning::Suspended => PublishDisposition {
+                version: PublicVersion::Null,
+                supersede: Supersede::NullOnly,
+            },
+            Versioning::Unversioned | Versioning::Unspecified => UNVERSIONED_PUBLISH,
+        }
+    }
+    fn on_delete(
+        &self,
+        state: nv_stx_metadata::records::policy_state::Versioning,
+    ) -> nv_stx_object_io::pipeline::versioning::DeleteDisposition {
+        use nv_stx_metadata::records::policy_state::Versioning;
+        use nv_stx_object_io::pipeline::versioning::{DeleteDisposition, PublicVersion};
+        match state {
+            Versioning::Enabled => DeleteDisposition::Marker(PublicVersion::Versioned),
+            Versioning::Suspended => DeleteDisposition::Marker(PublicVersion::Null),
+            Versioning::Unversioned | Versioning::Unspecified => DeleteDisposition::RemoveCurrent,
+        }
+    }
+    fn writes_attachment(&self) -> bool {
+        false
+    }
+    fn available(&self) -> bool {
+        true
+    }
+}
+
+/// The bytes a GET of the version `version` selects hands out from the snapshot `rows` held from an earlier read
+/// (`get_held`, as storage's exec view serves it), and the error that ended it early.
+async fn read_held(
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    version: VersionSelector,
+    rows: std::collections::BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    scopes: ReadScopes,
+) -> (Vec<u8>, Option<GetError>) {
+    let get = GetRequest {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version,
+        range: None.into(),
+    };
+    let exec = ExecutionGeneration::new(1).unwrap();
+    let mut s = match engine
+        .get_held(
+            ctx(),
+            &get,
+            scopes,
+            exec,
+            nv_stx_object_io::pipeline::get::WholeDigest::Verify,
+            HeldRows(rows),
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let mut got = Vec::new();
+    while let Some(item) = s.next().await {
+        match item {
+            Ok(lease) => got.extend_from_slice(lease.view()),
+            Err(e) => return (got, Some(e)),
+        }
+    }
+    (got, None)
+}
+
+/// S4.12 B1, the SEAM-05 owner's condition 1 on #2501 (a StripeDescriptor `0x25` row is deleted only with the version
+/// that owns its stripe). DENY: in a versioning-Enabled bucket (the provider bound as [`S3Rows`]; the reference
+/// provider is in no bed build), a 4+2 PUT, then a second 4+2 PUT over the same key: a versioned overwrite, so the old
+/// version stays noncurrent and readable by its version. The product reclaimer's passes, and then CP-017's retire
+/// handed the old version exactly as an unversioned overwrite's `gc.handoff` names it (object-io `reclaim::retire`, the
+/// path that deletes a version's descriptor), retire nothing: every row of the old stripe stays `Protected`, both
+/// stripes keep their `0x25` rows and all twelve records stay on their pools. The old version, by its generation, then
+/// reads back exact with two pools lost (two data members; a data and a parity member): its degraded read still
+/// rebuilds. The current version reads back exact. Falsification: a recheck that let an Enabled bucket's noncurrent
+/// version out of the head flips its six rows and deletes its `0x25` row, and the degraded GET then reads the lost data
+/// members without their stripe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_b1_deny_a_versioned_overwrite_keeps_the_old_versions_descriptor_and_it_rebuilds() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_metadata::records::record_directory::{
+        ProtectionState, RecordDirectoryEntry as Entry,
+    };
+    use nv_stx_object_io::pipeline::reclaim::{Superseded, retire};
+    let bed = bed_sized("b1-versioned", M3_SEGMENT);
+    let md = Mem::default();
+    seed_bucket(&md, Versioning::Enabled);
+    let body = body();
+    let new_body: Vec<u8> = body.iter().rev().copied().collect();
+    let key: &[u8] = b"b1-versioned";
+    let (old_req, old) =
+        put_into_with(&bed, &md, key, &body, true, 0xE9, 0x51, Some(&S3Rows)).await;
+    let (new_req, new) =
+        put_into_with(&bed, &md, key, &new_body, true, 0xEA, 0x52, Some(&S3Rows)).await;
+    let both = {
+        let mut v = vec![b1_stripe(0xE9), b1_stripe(0xEA)];
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(
+        b1_descriptors(&md),
+        both,
+        "harness: both versions' stripes have their 0x25 rows"
+    );
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    // as the PUT arm does after its commit (serve.rs `put`)
+    reclaim.note(&ctx(), CAP);
+    reclaim_passes(&bed, &md, &reclaim).await;
+    let c = ctx();
+    let scope = MetadataScope::for_maintenance(
+        &c,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(30)),
+    );
+    let mut next = 0u8;
+    let flipped = retire(
+        &md,
+        &scope,
+        &Superseded {
+            bucket: old_req.bucket,
+            key: old_req.key.clone(),
+            generation: old_req.generation,
+            root: None,
+        },
+        1,
+        || {
+            next = next.wrapping_add(1);
+            Ok(CommitId::from_bytes(id16(0x89, next)).unwrap())
+        },
+    )
+    .await
+    .expect("the retire runs");
+    assert_eq!(
+        flipped, 0,
+        "a noncurrent version of an Enabled bucket retires nothing"
+    );
+    let rows = md.rows_of::<Entry>();
+    for (i, r) in old.iter().enumerate() {
+        let e = rows
+            .iter()
+            .find(|e| e.record_id.as_slice() == r.as_bytes())
+            .unwrap_or_else(|| panic!("the old version's member {i} has its row"));
+        assert_eq!(
+            e.protection_state,
+            ProtectionState::Protected as i32,
+            "the old version's member {i} stays Protected"
+        );
+    }
+    assert_eq!(
+        b1_descriptors(&md),
+        both,
+        "the noncurrent version's 0x25 row stays"
+    );
+    let after = on_pools(&bed).await;
+    kept(&after, &old, "the noncurrent version");
+    kept(&after, &new, "the current version");
+    let engine = engine(&bed, md);
+    for lost in [&[0, 1][..], &[2, 5]] {
+        let (got, e) = read_version(
+            &engine,
+            &old_req,
+            VersionSelector::Generation(old_req.generation),
+            None,
+            scopes_without(&bed.pools, lost),
+        )
+        .await;
+        assert!(e.is_none(), "the noncurrent version, lost {lost:?}: {e:?}");
+        assert!(
+            got == body,
+            "the noncurrent version, lost {lost:?}: {} bytes back, not its PUT's",
+            got.len()
+        );
+    }
+    reads_back(&bed, &engine, &new_req, &new_body, "the current version").await;
+}
+
+/// S4.12 B1, the SEAM-05 owner's condition 2 on #2501 (a reader resolves the StripeDescriptor `0x25` row at its own
+/// snapshot, never at the current timestamp). ALLOW: a 4+2 PUT in an unversioned bucket, and a GET snapshot held from
+/// then (`get_held`, storage's exec view; this double's snapshot is the rows committed when it was taken, as a TiKV
+/// snapshot at its read ts under its §3.14 lease). Then a second 4+2 PUT over the key and the product reclaimer's
+/// passes, its reclamation delay still running (no segment is unlinked): the old version's six rows retire and its
+/// `0x25` row is deleted, committed (only the new stripe's row is left). The held GET, its snapshot from before the
+/// delete, reads the old version back exact with two pools lost (two data members; a data and a parity member): the
+/// descriptor and the member entries come from its snapshot. Falsification, the same GET from a snapshot taken after
+/// the delete: no stripe is found, and the lost data member is read without it (not local).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_b1_allow_a_get_pinned_before_the_descriptor_drop_rebuilds_after_it() {
+    use crate::exec::reclaim::Reclaimer;
+    let bed = bed_sized("b1-pinned", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let new_body: Vec<u8> = body.iter().rev().copied().collect();
+    let key: &[u8] = b"b1-pinned";
+    let (old_req, old) = put_into(&bed, &md, key, &body, true, 0xEB, 0x53).await;
+    // the GET's snapshot, taken before the overwrite and the descriptor's delete
+    let pinned = md.rows.lock().unwrap().clone();
+    let (new_req, new) = put_into(&bed, &md, key, &new_body, true, 0xEC, 0x54).await;
+    let reclaim = Reclaimer::new(Duration::from_secs(3600), crate::stamp::tests::ANY);
+    // as the PUT arm does after its commit (serve.rs `put`)
+    reclaim.note(&ctx(), CAP);
+    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    assert_eq!(
+        unlinked, 0,
+        "harness: the reclamation delay is still running"
+    );
+    assert_eq!(
+        b1_descriptors(&md),
+        vec![b1_stripe(0xEC)],
+        "the overwritten version's 0x25 row is deleted, committed; the current one's stays"
+    );
+    let after = on_pools(&bed).await;
+    kept(&after, &old, "the overwritten version, its delay running");
+    kept(&after, &new, "the current version");
+    // a snapshot taken after the delete (the falsification below)
+    let now = md.rows.lock().unwrap().clone();
+    let engine = engine(&bed, md);
+    for lost in [&[0, 1][..], &[2, 5]] {
+        let (got, e) = read_held(
+            &engine,
+            &old_req,
+            VersionSelector::Current,
+            pinned.clone(),
+            scopes_without(&bed.pools, lost),
+        )
+        .await;
+        assert!(
+            e.is_none(),
+            "pinned before the delete, lost {lost:?}: {e:?}"
+        );
+        assert!(
+            got == body,
+            "pinned before the delete, lost {lost:?}: {} bytes back, not the old version's",
+            got.len()
+        );
+    }
+    let (got, e) = read_held(
+        &engine,
+        &old_req,
+        VersionSelector::Generation(old_req.generation),
+        now,
+        scopes_without(&bed.pools, &[0, 1]),
+    )
+    .await;
+    assert!(
+        got.is_empty() && matches!(e, Some(GetError::NotLocal)),
+        "taken after the delete, lost [0, 1]: {} bytes, {e:?}",
+        got.len()
+    );
+    reads_back(&bed, &engine, &new_req, &new_body, "the current version").await;
 }

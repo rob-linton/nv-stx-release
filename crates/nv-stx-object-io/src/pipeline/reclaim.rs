@@ -1040,6 +1040,16 @@ const STRIPES_PER_TXN: usize = 32;
 /// member still `Protected` keeps its descriptor, so its parity stays findable and every remaining member rebuildable.
 /// Run only after the retirement's flips, so a crash between them leaves the descriptor for the next pass, which finds
 /// the parity through it again. Returns the rows deleted.
+///
+/// The SEAM-05 owner's conditions (nv-stx, on #2501): (1) the row drops only with the version that owns the stripe:
+/// `check` is the same recheck the flips ran, and [`out_of_head`] never holds in a versioning-Enabled bucket, nor for a
+/// Suspended bucket's non-null version, so a versioned overwrite (its old version noncurrent and readable) reaches no
+/// delete here; an upload's parts are retired only when no live completion references them ([`referenced_parts`]: in
+/// a versioned bucket while the completion's version row exists). (2) No reader resolves this row at the current
+/// timestamp: the GET reads it once, at planning, in its own snapshot (`get_ec::read_stripe`), so a GET pinned before
+/// this delete commits still rebuilds. (3) A crash between the flips and this delete is swept by the handoff's replay:
+/// [`consume_handoffs`] advances its cursor only past a handoff whose retire returned, and RecordDirectory rows are
+/// never deleted, so the replayed retire finds the stripe through them again (`stripe_parity`) and deletes the row.
 #[cfg(feature = "ec-provisional")]
 async fn drop_descriptors<M: MetadataAuthority>(
     md: &M,
