@@ -52,6 +52,13 @@ fn total(s: ShardCounts) -> u128 {
     u128::from(s.committed) + u128::from(s.reserved)
 }
 
+/// The test's own model of the stored bytes a commit of net change `d` leaves (independent of `escrow.rs`): the
+/// running sum of committed changes, floored at zero (bytes stored before the limit were never counted, module
+/// docs).
+fn stored_after(stored: i128, d: i128) -> i128 {
+    (stored + d).max(0)
+}
+
 /// One schedule of `steps` steps under `seed`. The ceiling is lowered now and then (a PATCH below usage): the scope
 /// may then sit above it (over-limit, INV-ADM-11), but no step that admits growth may leave it above.
 fn run(seed: u64, steps: usize) {
@@ -59,6 +66,8 @@ fn run(seed: u64, steps: usize) {
     let mut ceiling = 1 + g.upto(1 << 20);
     let mut s = ShardCounts::default();
     let mut open: Vec<Open> = Vec::new();
+    // what the committed counter must equal: every successful commit's net change, every free, nothing else
+    let mut stored: i128 = 0;
     for step in 0..steps {
         let before = s;
         let ctx = format!("seed {seed} step {step} ceiling {ceiling} before {before:?}");
@@ -110,10 +119,13 @@ fn run(seed: u64, steps: usize) {
                 let d = o.delta + drift;
                 match commit_reserved(s, d, o.r, ceiling) {
                     Ok(next) => {
+                        stored = stored_after(stored, d);
                         if d > i128::from(o.r) {
-                            // the excess over the reservation was rechecked on the same counters
+                            // the excess over the reservation was rechecked: the bytes now stored plus every
+                            // reservation still open fit the constraint (the model's figures, not the shard's)
+                            let held: i128 = open.iter().map(|o| i128::from(o.r)).sum();
                             assert!(
-                                total(next) <= u128::from(ceiling),
+                                stored + held <= i128::from(ceiling),
                                 "{ctx}: commit excess past the constraint"
                             );
                         }
@@ -138,8 +150,9 @@ fn run(seed: u64, steps: usize) {
             }
             // a DELETE of counted bytes
             7 => {
-                let len = g.upto(s.committed);
+                let len = g.upto(u64::try_from(stored).unwrap());
                 s = free(s, len);
+                stored -= i128::from(len);
                 assert!(total(s) <= total(before), "{ctx}");
             }
             // a PATCH: the ceiling is lowered (possibly below usage) or raised
@@ -151,6 +164,13 @@ fn run(seed: u64, steps: usize) {
             u128::from(s.reserved),
             held,
             "seed {seed} step {step}: reserved drifted from the open reservations"
+        );
+        // the committed counter is exactly the bytes the model says are stored: a commit that under- or
+        // over-counts, or a free that removes the wrong amount, fails here
+        assert_eq!(
+            i128::from(s.committed),
+            stored,
+            "seed {seed} step {step}: committed drifted from the stored bytes"
         );
     }
     // every open reservation released: nothing stays reserved

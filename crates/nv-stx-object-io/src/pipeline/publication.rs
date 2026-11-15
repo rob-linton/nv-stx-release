@@ -185,9 +185,10 @@ pub struct PublishRequest<'a> {
     /// its fingerprint matched the capability's io; `None` for a PUT that presented no token. `Some` declares
     /// SEAM-03 `Guard::WriterLockHeld` in place of `Guard::NoWriterLock`, in the same lock request (SEAM-06 §3.9).
     pub writer: Option<HeldWriter>,
-    /// S4.12 slice 1: an erasure-coded PUT's stripe ([`super::put::PutReady::ec`]): its StripeDescriptor `0x25` row and
-    /// its parity records' RecordDirectory `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and
-    /// every data record's entry names the stripe. `None` for every other publication; `Some` without the cargo
+    /// S4.12 slice 1: an erasure-coded PUT's stripes ([`super::put::PutReady::ec`]; S4.12b A1: one per `k` data records,
+    /// at most one page of records): each stripe's StripeDescriptor `0x25` row and its parity records' RecordDirectory
+    /// `0x22` and RecordOwner `0x2B` rows commit in the version transaction, and every data record's entry names its
+    /// own stripe. `None` for every other publication; `Some` without the cargo
     /// feature `ec-provisional`, with chunks, inline or for a part is `ERR_INTERNAL` before any transaction.
     pub ec: Option<&'a super::ec::EcRows>,
     /// Rob q125: a PUT or part written as `m + 1` full copies under an EC layout ([`super::put::PutReady::copies`]):
@@ -1069,29 +1070,11 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
     leaf_manifest(req, req.manifest_id, req.receipts)
 }
 
-/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication.
+/// S4.12 slice 1: the stripe rows of an erasure-coded PUT's publication (S4.12b: crate-visible, so a part commit
+/// writes its stripes' rows with the same builders).
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec.rs"]
-mod stripe;
-
-/// S4.12 B1: the StripeDescriptor `0x25` row of an erasure-coded publication or multipart part (the part commit writes
-/// it with its part row, `super::multipart::commit_part`); `None` without a stripe. The caller ran [`precheck`], which
-/// checked the stripe against the request (and, without `ec-provisional`, refuses one).
-///
-/// # Errors
-/// `MD_VALUE_MALFORMED` from the body's bound check (never for a descriptor `precheck` accepted).
-#[cfg(feature = "ec-provisional")]
-pub(crate) fn stripe_descriptor_row(
-    req: &PublishRequest<'_>,
-) -> Result<
-    Option<(
-        nv_stx_metadata::authority::StripeDescriptorKey,
-        nv_stx_metadata::records::record_directory::StripeDescriptorBody,
-    )>,
-    NvStxError,
-> {
-    stripe::descriptor_row(req)
-}
+pub(crate) mod stripe;
 
 /// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
 /// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
@@ -2126,9 +2109,9 @@ async fn attempt<T: GuardedTxn + Send>(
     for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
-    // S4.12 slice 1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+    // S4.12 slice 1: each stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]
-    if let Some((k, v)) = stripe_descriptor_row(req)? {
+    for (k, v) in stripe::descriptor_rows(req)? {
         txn.put_if_revision(&k, &v, None)?;
     }
     let evidence = capture(req, current.as_ref(), metered, metering)?;

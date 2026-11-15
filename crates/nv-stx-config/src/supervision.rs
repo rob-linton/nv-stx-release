@@ -34,7 +34,7 @@ pub struct SupervisionProfile {
     pub core: CoreProfile,
     /// The role, provider, third-party and worker units, templates in their `@.` form.
     pub role_units: Vec<String>,
-    /// The agent's runtime state file (`supervision-state.json`).
+    /// The agent's supervision state file (`supervision-state.json`), in its state directory so it survives a crash.
     pub state_file: String,
     /// The actions recovery tooling must never take, as prose.
     pub forbidden: Vec<String>,
