@@ -4,8 +4,9 @@
 //! to the record size, and writes the stripe's `k + m` fragments at once, one record per pool, each on that pool's own
 //! writer threads ([`DynDriveIo`]); the write that cuts a stripe's last record returns only once all `k + m` are durable
 //! (SEAM-05 INV-IO-01: a stripe is acknowledged only with every fragment durable, SEAM-04 §3.12), so one stripe is in
-//! flight per session. S4.12b A1: a body of `n` stripes within one page ([`super::super::ec::ec_limits`]'s even cut)
-//! writes its stripes in object order and the session keeps each written one; [`PutSession::finish`] then encodes one
+//! flight per session. S4.12b A1: a body of `n` stripes ([`super::super::ec::ec_limits`]'s even cut; A2: over one page
+//! too, the stream lane, whose members still go to each pool's shared lane) writes its stripes in object order and the
+//! session keeps each written one; [`PutSession::finish`] then encodes one
 //! SEAM-04 §3.12 descriptor per stripe, each with its own `group_sha256`: the SHA-256 of that stripe's data bytes (a
 //! second hasher per stripe; for a one-stripe body that is the engine's own SHA-256 of the body, which it reuses). A
 //! stripe whose buffers find no gather budget within [`super::EC_BUDGET_WAIT`] is refused `IO_ADMISSION_REJECTED` (S3
@@ -92,12 +93,13 @@ fn no_budget(bytes: u64, wait: std::time::Duration) {
 
 impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// S4.12 slice 1: writes this PUT as erasure-coded stripes over `plan`: each stripe's `k` records (S4.12b A1: the
-    /// session's planned count is `n × k` records within one page; [`super::super::ec::ec_limits`] sizes them) on pools
-    /// `0..k` and its `m` parity records on pools `k..k + m`, all through `plan.drives`, one stripe at a time. Applies
-    /// before any byte to a fresh whole body written as records on the
-    /// shared lane, not held and not striped; otherwise the session is unchanged and this returns `Ok(false)` (logged
-    /// `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the coder the
-    /// one provisional scheme the descriptor codec knows.
+    /// session's planned count is `n × k` records; [`super::super::ec::ec_limits`] sizes them; A2: over one page too)
+    /// on pools `0..k` and its `m` parity records on pools `k..k + m`, all through `plan.drives` on each pool's shared
+    /// lane, one stripe at a time. Applies before any byte to a fresh whole body written as records, not held (one-sync
+    /// or as a q79 chain), not striped and not sealed; a stream-lane body (over one page) then writes nothing on its
+    /// stream ([`PutSession::stream`] is `None` after). Otherwise the session is unchanged and this returns `Ok(false)`
+    /// (logged `ec.plain` at debug). Every scope must be bound to `ctx` for WRITE, the pools distinct and open, and the
+    /// coder the one provisional scheme the descriptor codec knows.
     ///
     /// The stripe's buffers draw on the gather budget: when too little is left, the session waits for it up to
     /// [`super::EC_BUDGET_WAIT`] (or the request's deadline, if sooner), blocking its thread.
@@ -111,7 +113,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             || self.stripe.is_some()
             || self.inline.is_some()
             || self.holds_record()
-            || self.stream.is_some()
+            || self.chained()
             // WP-M0-20 4c slice 2b: a sealed PUT is written record by record through its own store
             || self.sealer.is_some()
             || self.cutter.received() > 0
@@ -149,7 +151,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 return Err(refuse(err::ERR_INTERNAL));
             }
         }
-        // S4.12b A1: n whole stripes of k records each, within one page (a stream-lane body is refused above)
+        // S4.12b A1: n whole stripes of k records each (A2: over one page too, published in chunks)
         if self.planned < k || !self.planned.is_multiple_of(k) {
             return plain(EcPlain::TooSmall);
         }
@@ -179,6 +181,10 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             }
         };
         self.batch = k;
+        // S4.12b A2: a body over one page (the stream lane) writes nothing on its stream: every stripe's k + m members go
+        // to their pools' shared lanes, as a one-page body's do, so no stream segment of this PUT exists for storage to
+        // reclaim; an abandoned coded PUT's records are orphans for the reclaimer's sweep (PR-2)
+        self.stream = None;
         self.ec = Some(EcState {
             k: plan.k,
             m: plan.m,
@@ -196,6 +202,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// Whether this session writes erasure-coded stripes (S4.12 slice 1).
     pub fn erasure_coded(&self) -> bool {
         self.ec.is_some()
+    }
+
+    /// Whether this session holds a chunked body as a q79 chain ([`PutSession::defer_chained`]): its link records are
+    /// written alone, so it is never coded.
+    fn chained(&self) -> bool {
+        #[cfg(feature = "object-meta")]
+        return self.chain.is_some();
+        #[cfg(not(feature = "object-meta"))]
+        false
     }
 
     /// Writes the next stripe: the `k` gathered records and their `m` parity fragments, one record per pool, all at

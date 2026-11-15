@@ -908,7 +908,7 @@ pub(crate) async fn prime_view<P: PolicySnapshot>(
     snap.prime(second, MIXED_VALUE_MAX).await
 }
 
-async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
+pub(crate) async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     snap: &mut P,
     stand_ins: &G,
     scope: &NamespaceScope,

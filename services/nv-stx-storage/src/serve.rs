@@ -1002,11 +1002,24 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
+                    // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
+                    |h| {
+                        #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+                        let h = h.with_repository_reader(
+                            e.repository_reader(),
+                            cfg.cp018_provider.map(crate::meta_serve::cp018_providers),
+                        );
+                        #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
+                        let h = h.with_repository_reader(e.repository_reader(), None);
+                        h
+                    },
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -1388,6 +1401,13 @@ async fn start_and_serve(
                 size: cfg.size_index,
             })
             .with_audit_reserve_budget(cfg.one_sync_audit_reserve_events)
+            // S6.23 C1: the writer lease, as the instance the bed's holders[] row names (`bed_instance`, required
+            // above), with `[membership]`'s timing
+            .with_member_lease(
+                bed_instance.map(|i| *i.id.as_bytes()),
+                cfg.membership_lease_ttl_ms,
+                cfg.membership_lease_renew_ms,
+            )
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,
