@@ -524,6 +524,7 @@ fn lineage_on() -> LineageBinding {
 fn owner_snapshot(bucket: BucketId, bucket_owner: PrincipalId) -> AuthzSnapshot {
     let g = |n| NonZeroU64::new(n).unwrap();
     AuthzSnapshot {
+        role_grants: None,
         scope: scope(),
         bucket: Some(bucket),
         policy_generation: PolicyGeneration::new(5).unwrap(),
