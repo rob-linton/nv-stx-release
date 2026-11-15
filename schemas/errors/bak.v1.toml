@@ -17,6 +17,22 @@ x-nv-stx-seam-version = "1.0"
 domain = 0x18
 prefix = "BAK"
 
+# - Ordinal 16, BAK_DESTINATION_NOT_QUALIFIED, the sixteenth §6.1 code: nv-stx-storage raises it when the backup-policy
+#   create names a destination its profile does not admit here, a `DevelopmentLoopback` while storage's own local
+#   development switch is off, or a kind this build cannot yet qualify (S4.18 B4; `DestinationProfile::check`).
+[[code]]
+name           = "BAK_DESTINATION_NOT_QUALIFIED"
+ordinal        = 16
+kind           = "unsupported_feature"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bak.destination_not_qualified"
+message        = "The backup destination is not qualified for this cluster."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-24 §6.1 row 16 (unsupported_feature, after_change) and §3.9.1 (DevelopmentLoopback is development mode only); SEAM-20 §3.5 domain 0x18"
+
 [[code]]
 name           = "BAK_REPOSITORY_INTEGRITY"
 ordinal        = 17

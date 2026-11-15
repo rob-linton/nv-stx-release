@@ -34,8 +34,10 @@
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
-//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a stripe of a chunked
-//! PUT or of a part over one page (kind 6/7 handoffs) is not coded yet (A2, B2), so those paths find no parity.
+//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a part over one page
+//! (kind 7/9 handoffs) is not coded yet (B2), so that path finds no parity. S4.12b A2: a chunked PUT's stripes may span
+//! its chunk groups, so a version's stripes are owned against all its records; an unpublished chunked PUT's staged
+//! stripes (kind 4/6 handoffs) retire their parity with their data, and their `0x25` rows stay, as under M3.
 //! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
@@ -861,11 +863,30 @@ async fn version_records<T: GuardedTxn>(
     let Some(groups) = manifest_groups(txn, obj, root).await? else {
         return Ok(None);
     };
+    // S4.12b A2: a chunked PUT's version is an ASSEMBLY over its chunks, one group each, and a stripe of a `k` that does
+    // not divide 16 spans two chunks; the version owns every stripe whose data members are all its records, so each
+    // group's stripes are owned against the version's records, not the group's alone
+    let owners: Vec<RecordId> = groups.groups().flatten().copied().collect();
     let mut stripes = StripeRows::default();
     for g in groups.groups() {
-        stripes.extend(part_stripes(txn, obj, g).await?);
+        stripes.extend(part_stripes(txn, obj, g, &owners).await?);
     }
     Ok(Some((stripes.with_parity(groups.all()), stripes)))
+}
+
+/// `records` (sorted), with, under the cargo feature `ec-provisional`, the parity members of the stripes they complete
+/// ([`part_stripes`]), sorted and deduplicated: S4.12b A2 (review M-2), an unpublished chunked PUT's staged records
+/// ([`retire_staged_chunks`], [`retire_answered_chunks`]). A chunked PUT's stripe commits its descriptor and parity rows
+/// in the chunk of its last data record, after every earlier chunk, so a stripe with a descriptor has all its data
+/// members staged and its parity retires with them; a stripe whose closing chunk never committed has no descriptor (its
+/// parity has no row: an orphan for the sweep).
+async fn with_parity<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    records: Vec<RecordId>,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let stripes = part_stripes(txn, obj, &records, &records).await?;
+    Ok(stripes.with_parity(records))
 }
 
 /// S4.12 B1: the stripes a retirement found among the records it flips (cargo feature `ec-provisional`; always empty
@@ -897,20 +918,23 @@ impl StripeRows {
 }
 
 /// S4.12 B1: [`StripeRows`] of one group of records (a whole PUT's, or one part's manifest: a version's group, or an
-/// aborted, replaced or unreferenced part); empty without `ec-provisional`.
+/// aborted, replaced or unreferenced part); empty without `ec-provisional`. `owners` are the records a stripe's data
+/// members must all be among for its parity to be added: the group's own, or (S4.12b A2) the whole version's, whose
+/// chunk groups a stripe may span.
 #[cfg_attr(not(feature = "ec-provisional"), allow(clippy::unused_async))]
 async fn part_stripes<T: GuardedTxn>(
     txn: &mut T,
     obj: Obj<'_>,
     records: &[RecordId],
+    owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
     #[cfg(feature = "ec-provisional")]
     {
-        stripe_parity(txn, obj, records).await
+        stripe_parity(txn, obj, records, owners).await
     }
     #[cfg(not(feature = "ec-provisional"))]
     {
-        let _ = (txn, obj, records);
+        let _ = (txn, obj, records, owners);
         Ok(StripeRows::default())
     }
 }
@@ -933,7 +957,8 @@ fn parity_kept(stripe: &[u8], why: &'static str) {
 /// them. A stripe is one whole PUT or one whole part, so the group's first record's entry decides: no stripe there,
 /// nothing more (one row read for a plain or copied group). Otherwise every record's entry is read, and each distinct
 /// stripe's StripeDescriptor `0x25` row is decoded (as the GET does, `get_ec`); its parity (members `k..k + m`) is added
-/// only when the descriptor names that stripe and every data member (`0..k`) is one of `records`. Anything else is
+/// only when the descriptor names that stripe and every data member (`0..k`) is one of `owners` (the group's own
+/// records, or S4.12b A2 the whole version's: a chunked PUT's stripe may span two chunk groups). Anything else is
 /// warned and its parity left as it is, except a stripe whose descriptor is gone and none of whose records here is
 /// still `Protected`: [`drop_descriptors`] already finished it (a retirement run again).
 #[cfg(feature = "ec-provisional")]
@@ -941,6 +966,7 @@ async fn stripe_parity<T: GuardedTxn>(
     txn: &mut T,
     obj: Obj<'_>,
     records: &[RecordId],
+    owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
     use nv_stx_format::stripe::decode_stripe_descriptor;
     use nv_stx_metadata::authority::StripeDescriptorKey;
@@ -975,7 +1001,7 @@ async fn stripe_parity<T: GuardedTxn>(
             }
         }
     }
-    let ours: HashSet<[u8; 16]> = records.iter().map(|r| *r.as_bytes()).collect();
+    let ours: HashSet<[u8; 16]> = owners.iter().map(|r| *r.as_bytes()).collect();
     for (raw, protected) in &stripes {
         let Some(id) = <[u8; 16]>::try_from(raw.as_slice())
             .ok()
@@ -1910,7 +1936,7 @@ async fn retire_upload_parts<M: MetadataAuthority>(
                 }
                 let part_records = part_records(&mut txn, scope, obj, &p.record).await?;
                 // S4.12 B1 (review M-2): a coded part's parity, which its manifest does not name, retires with it
-                found.extend(part_stripes(&mut txn, obj, &part_records).await?);
+                found.extend(part_stripes(&mut txn, obj, &part_records, &part_records).await?);
                 out.extend(part_records);
             }
             Ok::<_, NvStxError>(Some((out, found)))
@@ -2717,16 +2743,16 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
                     staged_page_records(&mut txn, scope, Recheck::Staged(c).obj(), *m).await?,
                 );
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, Recheck::Staged(c).obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => return Ok(Some(0)),
         }
     };
@@ -2934,7 +2960,8 @@ async fn replaced_part_step<M: MetadataAuthority>(
                     let records = replaced_records(&mut txn, scope, p).await?;
                     // S4.12 B1 (review M-2): a replaced coded part's parity, which its manifest does not name
                     stripes =
-                        part_stripes(&mut txn, Recheck::PartReplaced(p).obj(), &records).await?;
+                        part_stripes(&mut txn, Recheck::PartReplaced(p).obj(), &records, &records)
+                            .await?;
                     Ok::<_, NvStxError>(Kept::Free(records))
                 }
             }
@@ -3695,16 +3722,16 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
             for m in &c.chunks {
                 out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, check.obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => {
                 ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::debug!(
