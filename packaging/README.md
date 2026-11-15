@@ -80,7 +80,20 @@ base release declares none of them.
 `cargo xtask package-provider` packs the file (0444) for those two instances. `nv-stx-helper`'s InstallRelease checks it
 against the account the verified manifest's entrypoint names (`core_layout::parse_release_sysusers`: one `u` line, no
 pinned id, no home, `m` lines only into the groups §3.4 allows that account, no `g` line). It then runs
-`systemd-sysusers` on the installed file. cp-020's release carries none, because the helper starts no cp-020 unit.
+`systemd-sysusers` on the installed file. cp-020's release carries none, and a helper refuses one: an older helper has
+no cp-020 account and refuses a cp-020 fragment, so the release must not need one. The helper creates `nvstx-cp020`
+itself at every cp-020 Start instead (`systemd-sysusers --inline` with its compiled line, no group; idempotent), then
+checks the account as it checks any provider's.
+
+cp-020 is hosted by nv-stx-lb on `nv-stx-provider@cp-020.socket` (the core template, socket group `nvstx-lb`) and serves
+nv-stx-agent on a second socket, `nv-stx-provider-mgmt@cp-020.socket`. That unit is not in any package: the core `.deb`
+ships only `nv-stx-provider@.socket`, because an installed older helper checks every new core `.deb` against its own
+unit list. `nv-stx-helper`'s UnitControl Start of `nv-stx-provider@cp-020.socket` writes the unit file
+`/usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket` itself (SEAM-19 §3.5: `SocketUser=nvstx-cp020`,
+`SocketGroup=nvstx-agent`, 0660, `RemoveOnStop=yes`), renders the service drop-in with `Sockets=` naming both sockets,
+`Requires=`/`After=` of the management socket, `NVSTX_PROVIDER_HOST_UID` (nv-stx-lb's uid) and
+`NVSTX_PROVIDER_AGENT_UID` (nv-stx-agent's), both read from the installed accounts, then starts the management socket
+before the `nvpv/1` socket. A request naming the management socket itself is refused.
 
 ## console/: the console management-service package (WP-D3-29 task 8 slice 1)
 
@@ -175,7 +188,7 @@ oneshot, below), at most 4 workers of 64 MiB in a 256 MiB nested slice.
 | `../storage/libexec/nv-stx-worker-slots-userdb` (the same source) | `/usr/lib/nv-stx/lb/libexec/`, root:root 0755 | §3.4: the lb release's copy of the generator, run for the lb pool only |
 | `systemd/nv-stx-lbworker-slots.service` | `/usr/local/lib/systemd/system/`, enabled with the release | §3.4: storage's oneshot for the lb pool (`... lb`), `Before=nv-stx-lb.service`; nv-stx-lb.service carries `Requires=` and `After=` on it (SEAM-19). Disjoint from storage's records, so a combined card needs no cross-ordering |
 | `tmpfiles.d/nv-stx-lb.conf` | the release's tmpfiles fragment | §3.9: `/run/nv-stx/lbworkers` (`nvstx-lb:nvstx-lb 0711`, R-21), the lb's per-slot broker sockets |
-| bin `nv-stx-worker-launch` (a second bin of nv-stx-lb, `xtask dist -p nv-stx-lb --bin nv-stx-worker-launch`) | `roles/lb/active/bin/`, beside `nv-stx-lb` | the lb's trusted launcher (R-20): lb slots only (`LbSlotUid`); storage's launcher takes storage slots only. Both run `nv_stx_extension::sandbox::unit_launch::launcher` |
+| bin `nv-stx-worker-launch` (a second bin of nv-stx-lb, cargo name `nv-stx-lb-worker-launch`: `xtask dist -p nv-stx-lb --bin nv-stx-lb-worker-launch`, installed under the name `nv-stx-worker-launch`; no two workspace bins share an output name, cargo #6313, xtask test `no_two_workspace_bins_share_an_output_name`) | `roles/lb/active/bin/nv-stx-worker-launch`, beside `nv-stx-lb` | the lb's trusted launcher (R-20): lb slots only (`LbSlotUid`); storage's launcher takes storage slots only. Both run `nv_stx_extension::sandbox::unit_launch::launcher` |
 
 `crates/nv-stx-testkit/tests/worker_slot_polkit.rs` holds the rule and `LbSlotUid::parse` to the numeric range, and
 `crates/nv-stx-config/tests/lb_worker_units.rs` holds the template to storage's with the ruled differences only and the

@@ -330,6 +330,8 @@ pub(crate) struct Probe {
     pub(crate) entries_live: std::sync::atomic::AtomicUsize,
     /// See `entries_live`.
     pub(crate) entries_peak: std::sync::atomic::AtomicUsize,
+    /// (S4.6) Per accepted decision, whether it carries an allowed GOVERNANCE bypass (the second decision).
+    pub(crate) bypass: std::sync::Mutex<Vec<bool>>,
 }
 
 impl<C> core::fmt::Debug for Pipeline<C> {
@@ -1309,8 +1311,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             // decided, and refused, as one
             version_selected: p.version_selected(),
             // S4.6 Object Lock slice 2 (the SEAM-14 owner's condition 1): the bypass header, read once, by CP-021, and
-            // only for a PutObjectRetention; the lb never reads the raw header again
-            bypass_requested: p.op() == S3OperationId::PutObjectRetention
+            // only for a PutObjectRetention or (S4.6, SEAM-06 §3.14.2) a DELETE naming a version; the lb never reads the
+            // raw header again
+            bypass_requested: (p.op() == S3OperationId::PutObjectRetention
+                || (p.op() == S3OperationId::DeleteObject && p.version_selected()))
                 && nv_stx_cp_021_s3::retention::bypass_governance(&p),
         };
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
@@ -1389,6 +1393,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
         };
         facts.bucket = Some(decided.bucket.bucket);
+        #[cfg(test)]
+        self.probe
+            .bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(decided.bypass_governance.is_some());
         #[cfg(test)]
         self.probe
             .accepted

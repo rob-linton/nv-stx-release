@@ -6831,11 +6831,65 @@ mod bed_rerun {
                 ec.as_ref().is_some_and(|w| w.coded.is_some())
             }
 
+            /// S4.12b A1 through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on six real CP-014 pools
+            /// with the PUT arm's own wiring, at a scaled record size: a 1000-byte body with `record_size = 200` is
+            /// more than one stripe (`ceil(1000 / 4) = 250 > 200`; before A1 it was `MultiStripe` and 3 copies) and is
+            /// now coded as 2 stripes of the even cut (8 records of 125 bytes): 2 StripeDescriptor rows, 8 data and 4
+            /// parity records, one placement each, two records per pool by CP-014's scan, one copy of its bytes on
+            /// disk, read back whole and with its first data record's pool lost.
+            #[test]
+            fn s412b_a1_route_two_stripes_at_a_scaled_record_size() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A2);
+                let bed = six_pools("s412b-a1-route");
+                let (r, md) = ec_plain_route_put(
+                    &rt,
+                    &body,
+                    EngineLimits {
+                        record_size: 200,
+                        ..RECORD_PATH
+                    },
+                    |a| {
+                        let (store, scope, ec, stripe) =
+                            route_wiring(&bed, &a.ctx, a.placement, true);
+                        Wiring {
+                            store,
+                            scope,
+                            stripe: Some(stripe),
+                            ec,
+                        }
+                    },
+                );
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.coded && m.descriptors == 2, "two stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (8, 4), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![2; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
+            }
+
             /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
             /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
-            /// size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the same `MultiStripe`
-            /// test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
-            /// `ec_plain_case_a_full_size_session_multistripe`). ALLOW and GET-LOSS (Rob q125): acknowledged as 5
+            /// size. S4.12b A1: `MultiStripe` now means more stripes than one manifest page holds (the stream lane, A2's
+            /// slice), so the 1000-byte body is cut with `record_size = 50`: 5 stripes of 4, 20 records, over the page's
+            /// 16 (at the 4 MiB default: a body over 64 MiB). ALLOW and GET-LOSS (Rob q125): acknowledged as 20
             /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
             /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
             #[test]
@@ -6850,31 +6904,31 @@ mod bed_rerun {
                     .build()
                     .unwrap();
                 let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits).map(|_| ()),
+                    Err(nv_stx_object_io::pipeline::ec::EcPlain::MultiStripe),
+                    "harness: more stripes than one page"
+                );
                 let bed = six_pools("ecp-a-route");
                 let mut plan_built = false;
-                let (r, md) = ec_plain_route_put(
-                    &rt,
-                    &body,
-                    EngineLimits {
-                        record_size: 200,
-                        ..RECORD_PATH
-                    },
-                    |a| {
-                        let (store, scope, ec, stripe) =
-                            route_wiring(&bed, &a.ctx, a.placement, true);
-                        plan_built = wiring_coded(&ec);
-                        Wiring {
-                            store,
-                            scope,
-                            stripe: Some(stripe),
-                            ec,
-                        }
-                    },
-                );
+                let (r, md) = ec_plain_route_put(&rt, &body, limits, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    plan_built = wiring_coded(&ec);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
                 assert!(plan_built, "harness: the arm built the stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 5, "(a) MultiStripe through the route");
+                assert_three_copies(&m, 20, "(a) MultiStripe through the route");
             }
 
             /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
@@ -7634,13 +7688,11 @@ mod bed_rerun {
 
             /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
             /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
-            /// bytes, larger than one stripe (`ec_limits` answers `MultiStripe`), is never coded and never one copy:
+            /// bytes, larger than one stripe (k x the record size), is never coded and never one copy:
             /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
             /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
             #[test]
             fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
-                use nv_stx_object_io::pipeline::ec::{EcPlain, ec_limits};
-
                 use crate::exec::serve::drive_tests::ec_tests::{
                     assert_three_copies, ec_plain_measure,
                 };
@@ -7649,9 +7701,10 @@ mod bed_rerun {
                     record_size: 128,
                     ..RECORD_PATH
                 };
-                assert_eq!(
-                    ec_limits(1000, 4, &limits).map(|_| ()),
-                    Err(EcPlain::MultiStripe),
+                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
+                // over one stripe (k x the record size) on its own
+                assert!(
+                    1000 > 4 * limits.record_size,
                     "harness: the part is over one stripe"
                 );
                 let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
@@ -7673,14 +7726,13 @@ mod bed_rerun {
 
             /// S4.12 D1 x B1, PRESERVE (the part-size rule takes the stripe's own k'), through the REAL
             /// `route_put_with` at 300-byte records with pool 5 past high-water: the 1000-byte part fits one 4+2 stripe
-            /// (4 x 300 >= 1000, coded on six pools) but not one 3+2 stripe (3 x 300 < 1000: `ec_limits` with k' = 3
-            /// answers `MultiStripe`), so it is never coded short of its own stripe and never one copy: 3 full copies on
-            /// pools 0, 1 and 2 (4 records, each with 3 placements, no descriptor or parity), read back after Complete
-            /// with any 2 of them lost and refused with all 3.
+            /// (4 x 300 >= 1000, coded on six pools) but not one 3+2 stripe (3 x 300 < 1000: `exec::ec::limits` copies
+            /// a part over k' x the record size as `MultiStripe`, B1's rule with the plan's k), so it is never coded
+            /// short of its own stripe and never one copy: 3 full copies on pools 0, 1 and 2 (4 records, each with 3
+            /// placements, no descriptor or parity), read back after Complete with any 2 of them lost and refused with
+            /// all 3.
             #[test]
             fn s412_d1_a_part_on_five_write_pools_over_k_prime_records_is_three_copies() {
-                use nv_stx_object_io::pipeline::ec::{EcPlain, ec_limits};
-
                 use crate::exec::serve::drive_tests::ec_tests::{
                     assert_three_copies, ec_plain_measure,
                 };
@@ -7689,13 +7741,14 @@ mod bed_rerun {
                     record_size: 300,
                     ..RECORD_PATH
                 };
+                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page (a whole PUT of 1000 bytes is two
+                // 3+2 stripes); `exec::ec::limits` copies a part over one stripe (k' x the record size) on its own
                 assert!(
-                    ec_limits(1000, 4, &limits).is_ok(),
+                    1000 <= 4 * limits.record_size,
                     "harness: the part fits one 4+2 stripe"
                 );
-                assert_eq!(
-                    ec_limits(1000, 3, &limits).map(|_| ()),
-                    Err(EcPlain::MultiStripe),
+                assert!(
+                    1000 > 3 * limits.record_size,
                     "harness: the part is over one 3+2 stripe"
                 );
                 let (bed, mem, body, rt) =
@@ -8896,6 +8949,7 @@ mod bed_rerun {
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
+                            bypass_governance: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -9016,6 +9070,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9213,6 +9268,7 @@ mod bed_rerun {
                         removed_event_id: Some(tid(0x68)),
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9449,6 +9505,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],

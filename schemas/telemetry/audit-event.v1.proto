@@ -299,6 +299,7 @@ message AuditDetails {
     MgtRecoveryResumed mgt_recovery_resumed = 458767;                 // 0x0007000F, SEAM-17
     MgtRecoveryJournalRebuilt mgt_recovery_journal_rebuilt = 458768;  // 0x00070010, SEAM-17
     MgtNamespaceSecurityProfileUpdated mgt_namespace_security_profile_updated = 458769;  // 0x00070011, SEAM-17 (KMS 2e)
+    MgtNamespaceLimitsUpdated mgt_namespace_limits_updated = 458773;  // 0x00070015, SEAM-17 (WP-D3-19 task 2)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     IoReplayRecordQuarantined io_replay_record_quarantined = 131074;  // 0x00020002, SEAM-05
     IoPublicationSuperseded io_publication_superseded = 131075;       // 0x00020003, SEAM-05
@@ -429,6 +430,16 @@ message MgtNamespaceSecurityProfileUpdated {
   uint64 to_version = 3;                        // from_version + 1
   uint32 encryption_kind = 4;                   // 1 explicit none, 2 selected
   bytes key_fingerprint = 5;                    // 8 B: the SEAM-20 key fingerprint
+}
+
+// mgt.namespace.limits_updated (WP-D3-19 task 2; SEAM-18 owner ruling of 14 November 2026): a namespace's configured
+// limits moved to their next generation, committed by CP-019 in the generation's own transaction (T1). No limit
+// values; the Idempotency-Key's fingerprint, never the key.
+message MgtNamespaceLimitsUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // the replaced generation (0: the namespace had none)
+  uint64 to_generation = 3;                     // from_generation + 1
+  bytes key_fingerprint = 4;                    // 8 B: the SEAM-20 key fingerprint
 }
 
 // mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
