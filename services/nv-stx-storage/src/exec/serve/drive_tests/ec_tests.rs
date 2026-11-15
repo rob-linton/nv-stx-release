@@ -4515,3 +4515,86 @@ async fn s412b_r1c_a_corrupt_copy_is_rewritten_from_the_copy_read_and_survives_l
         "after the repair, a range: {e:?}"
     );
 }
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026). Parity member 4 of a 4+2 stripe is corrupt on disk and every data member
+/// reads, so a GET reads the object back exact without reading parity and finds nothing (the silent loss of redundancy
+/// R1b left). Before the repair, data members 0 and 1 lost (which needs both parity members) is refused. The
+/// reclaimer's first pass scrubs the stripe's parity, finds member 4 unreadable, re-encodes it from the data and queues
+/// it; its next pass repairs it on its own pool in another segment under the same record ID and placement generation.
+/// The object then reads back exact with data members 0 and 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1e-scrub");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e-scrub", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 4);
+    corrupt(&bed.roots[4]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(
+        queue.len(),
+        0,
+        "a GET that reads every data member never reads parity"
+    );
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[0, 1])).await;
+    refused("before the repair: [0, 1] + corrupt parity 4", &got, e);
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    reclaim.note(&ctx(), CAP);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the scrub found parity member 4: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 4);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}

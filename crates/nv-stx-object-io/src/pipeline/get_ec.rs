@@ -25,7 +25,9 @@ use nv_stx_types::name::ObjectKey;
 use super::super::repair::{RepairIntent, RepairQueue};
 use nv_stx_format::stripe::decode_stripe_descriptor;
 use nv_stx_kernel::resources::buffers::HostPool;
-use nv_stx_metadata::authority::{ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey};
+use nv_stx_metadata::authority::{
+    GuardedTxn, MdError, ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey, Versioned,
+};
 use nv_stx_metadata::records::record_directory::{
     RecordDirectoryEntry, StripeDescriptorBody, StripeRef,
 };
@@ -121,7 +123,15 @@ impl StripeCache {
         let stripe = match self.0.iter().find(|s| *s.stripe_id.as_bytes() == raw) {
             Some(s) => Some(Arc::clone(s)),
             None => {
-                let s = read_stripe(snap, req, coder, repair, raw).await?;
+                let s = read_stripe(
+                    &mut SnapRows(snap),
+                    req.bucket,
+                    &req.key,
+                    coder,
+                    repair,
+                    raw,
+                )
+                .await?;
                 if let Some(s) = &s {
                     self.0.push(Arc::clone(s));
                 }
@@ -144,10 +154,64 @@ impl StripeCache {
     }
 }
 
-/// Reads and cross-checks one stripe: its descriptor and every member's directory entry, in the GET's snapshot.
-async fn read_stripe<Sn: ReadSnapshot>(
+/// Where [`read_stripe`] reads a stripe's descriptor and its members' directory entries: a GET's snapshot
+/// ([`SnapRows`]), or (S4.12b R1e) the scrub's read-only transaction under the host's maintenance scope ([`TxnRows`]:
+/// SEAM-03 §3.7b serves a snapshot only to an `ObjectIo` scope, and the reclaimer reads its rows in transactions).
+pub(super) trait StripeRows: Send {
+    fn descriptor(
+        &mut self,
+        k: &StripeDescriptorKey,
+    ) -> impl Future<Output = Result<Option<Versioned<StripeDescriptorBody>>, MdError>> + Send;
+    fn entries(
+        &mut self,
+        ks: &[RecordDirectoryKey],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<RecordDirectoryEntry>>>, MdError>> + Send;
+}
+
+/// A GET's snapshot as [`StripeRows`].
+pub(super) struct SnapRows<'a, Sn>(pub(super) &'a mut Sn);
+
+impl<Sn: ReadSnapshot> StripeRows for SnapRows<'_, Sn> {
+    fn descriptor(
+        &mut self,
+        k: &StripeDescriptorKey,
+    ) -> impl Future<Output = Result<Option<Versioned<StripeDescriptorBody>>, MdError>> + Send {
+        self.0.get::<StripeDescriptorBody>(k)
+    }
+    fn entries(
+        &mut self,
+        ks: &[RecordDirectoryKey],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<RecordDirectoryEntry>>>, MdError>> + Send
+    {
+        self.0.get_many::<RecordDirectoryEntry>(ks)
+    }
+}
+
+/// S4.12b R1e: a read-only transaction as [`StripeRows`] (nothing locked, nothing written; the caller rolls it back).
+pub(super) struct TxnRows<'a, T>(pub(super) &'a mut T);
+
+impl<T: GuardedTxn> StripeRows for TxnRows<'_, T> {
+    fn descriptor(
+        &mut self,
+        k: &StripeDescriptorKey,
+    ) -> impl Future<Output = Result<Option<Versioned<StripeDescriptorBody>>, MdError>> + Send {
+        self.0.get::<StripeDescriptorBody>(k)
+    }
+    fn entries(
+        &mut self,
+        ks: &[RecordDirectoryKey],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<RecordDirectoryEntry>>>, MdError>> + Send
+    {
+        self.0.get_many::<RecordDirectoryEntry>(ks, false)
+    }
+}
+
+/// Reads and cross-checks one stripe of the object `(bucket, key)`: its descriptor and every member's directory entry,
+/// in the GET's snapshot (or the scrub's transaction).
+async fn read_stripe<Sn: StripeRows>(
     snap: &mut Sn,
-    req: &GetRequest,
+    bucket: BucketId,
+    key: &ObjectKey,
     coder: &Arc<dyn ParityCoder>,
     repair: Option<&Arc<RepairQueue>>,
     raw: [u8; 16],
@@ -157,7 +221,7 @@ async fn read_stripe<Sn: ReadSnapshot>(
         return Ok(None);
     };
     let Some(body) = snap
-        .get::<StripeDescriptorBody>(&StripeDescriptorKey { stripe: stripe_id })
+        .descriptor(&StripeDescriptorKey { stripe: stripe_id })
         .await
         .map_err(md)?
     else {
@@ -183,16 +247,13 @@ async fn read_stripe<Sn: ReadSnapshot>(
             return Ok(None);
         };
         keys.push(RecordDirectoryKey {
-            bucket: req.bucket,
-            key: req.key.clone(),
+            bucket,
+            key: key.clone(),
             record,
         });
     }
     // SEAM-05 INV-IO-14: the members' entries are read under the request's own scope, in this GET's snapshot
-    let entries = snap
-        .get_many::<RecordDirectoryEntry>(&keys)
-        .await
-        .map_err(md)?;
+    let entries = snap.entries(&keys).await.map_err(md)?;
     if entries.len() != keys.len() {
         return Err(GetError::Internal);
     }
@@ -261,8 +322,8 @@ async fn read_stripe<Sn: ReadSnapshot>(
         coder: Arc::clone(coder),
         scopes: OnceLock::new(),
         rebuilt: Mutex::new(None),
-        bucket: req.bucket,
-        key: req.key.clone(),
+        bucket,
+        key: key.clone(),
         repair: repair.cloned(),
         sibling: Mutex::new(None),
         origin: OnceLock::new(),
@@ -390,13 +451,89 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
         }
     }
     let data = stripe
-        .data(store, index, &win.generation, &win.live)
+        .data(store, index, Some(&win.generation), &win.live)
         .await?;
     let bytes = data.get(index).ok_or(GetError::Internal)?;
     if own_read_failed {
         stripe.offer_repair(index, bytes);
     }
     serve_rebuilt(pool, win, bytes)
+}
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026: a parity member is read only by a rebuild, so its loss with every data member
+/// readable was never found): the host's scrub of stripe `raw` of the object `(bucket, key)`, first half: the stripe
+/// read and cross-checked from `rows` (the scrub's read-only transaction), with `queue` as its repair queue; `None`
+/// when it does not check out (warned). [`scrub_read`] is the second half.
+///
+/// # Errors
+/// A metadata failure of the transaction.
+pub(super) async fn scrub_stripe_of<R: StripeRows>(
+    rows: &mut R,
+    coder: &Arc<dyn ParityCoder>,
+    queue: &Arc<RepairQueue>,
+    bucket: BucketId,
+    key: &ObjectKey,
+    raw: [u8; 16],
+) -> Result<Option<Arc<EcStripe>>, GetError> {
+    read_stripe(rows, bucket, key, coder, Some(queue), raw).await
+}
+
+/// The scrub's second half, with no metadata transaction held: every PARITY member on a pool `scopes` (the kernel's
+/// READ scopes of the context `ctx`, lent for its namespace only) reaches is read whole and checked against its
+/// descriptor (identity, span, CRC32C). When one is unreadable, the stripe's `k` data fragments are read (rebuilt when
+/// a data member is unreadable too) and every unreadable member is offered for repair as a GET's rebuild offers it
+/// (R1b: parity re-encoded by the stripe's coder and checked against its CRC32C). Returns the parity member indexes
+/// found unreadable.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s, or one with
+/// fewer than `k` usable members.
+pub(super) async fn scrub_read<S: EncodedStore>(
+    stripe: &Arc<EcStripe>,
+    store: &S,
+    ctx: &Arc<RequestContext>,
+    scopes: &[Arc<StoreScope>],
+) -> Result<Vec<usize>, GetError> {
+    // SEAM-04 INV-PF-06: a stripe is one namespace's; another's is an isolation alarm, never read
+    let own = ctx.scope();
+    if stripe.tenant != *own.tenant.as_bytes() || stripe.namespace != *own.namespace.as_bytes() {
+        return Err(GetError::Integrity(Integrity::Stripe));
+    }
+    let _ = stripe.origin.set(Arc::clone(ctx));
+    let bound = stripe.scopes.get_or_init(|| {
+        stripe
+            .members
+            .iter()
+            .map(|m| {
+                scopes
+                    .iter()
+                    .find(|s| *s.allocation.as_bytes() == m.allocation)
+                    .map(Arc::clone)
+            })
+            .collect()
+    });
+    let k = usize::from(stripe.k);
+    let mut bad = Vec::new();
+    for (i, (member, scope)) in stripe.members.iter().zip(bound).enumerate().skip(k) {
+        let Some(scope) = scope else {
+            continue;
+        };
+        if read_member(store, scope, member).await.is_none() {
+            bad.push(i);
+        }
+    }
+    let Some(&first) = bad.first() else {
+        return Ok(bad);
+    };
+    tracing::warn!(
+        stripe = ?stripe.stripe_id,
+        parity = ?bad,
+        "io.scrub: a parity member of an erasure-coded stripe is unreadable; the stripe's data is read to re-encode it"
+    );
+    let live = std::sync::atomic::AtomicBool::new(true);
+    let data = stripe.data(store, first, None, &live).await?;
+    stripe.offer_unreadable(&data, &bad);
+    Ok(bad)
 }
 
 impl EcStripe {
@@ -487,7 +624,8 @@ impl EcStripe {
         &self,
         store: &S,
         lost: usize,
-        generation: &InternalGenerationId,
+        // the GET's pinned generation, for the integrity report only (`None`: the scrub, which reads no version)
+        generation: Option<&InternalGenerationId>,
         live: &std::sync::atomic::AtomicBool,
     ) -> Result<Arc<Vec<Vec<u8>>>, GetError> {
         if let Some(d) = self.rebuilt.lock().map_err(|_| GetError::Internal)?.clone() {
@@ -501,11 +639,15 @@ impl EcStripe {
                 m = self.m,
                 "io.get: an erasure-coded stripe has fewer than k usable members; nothing of the record is released"
             );
-            reported(
-                GetError::Integrity(Integrity::Stripe),
-                generation,
-                self.members.get(lost).map(|m| m.req.record_id.as_bytes()),
-            )
+            let e = GetError::Integrity(Integrity::Stripe);
+            match generation {
+                Some(g) => reported(
+                    e,
+                    g,
+                    self.members.get(lost).map(|m| m.req.record_id.as_bytes()),
+                ),
+                None => e,
+            }
         };
         let scopes = self.scopes.get().ok_or(GetError::Internal)?;
         let (k, n) = (usize::from(self.k), self.members.len());

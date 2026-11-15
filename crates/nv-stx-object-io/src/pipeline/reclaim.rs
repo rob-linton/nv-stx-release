@@ -2131,7 +2131,22 @@ pub struct CompactSegment {
 pub struct SweepPlan {
     pub dead: Vec<DeadSegment>,
     pub compact: Vec<CompactSegment>,
+    /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`SCRUB_RECORDS_PER_PASS`] records looked up).
+    pub scrub: Vec<ScrubTarget>,
 }
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026): one erasure-coded stripe a pass saw a member of, for the host's parity
+/// scrub (object-io `get::scrub_stripe`): the object its members' directory entries are grouped under, and the stripe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubTarget {
+    pub bucket: nv_stx_types::id::BucketId,
+    pub key: nv_stx_types::name::ObjectKey,
+    pub stripe: nv_stx_types::id::EcGroupId,
+}
+
+/// S4.12b R1e: the scanned records one pass looks up for its scrub sample, from a start that moves with the pass's
+/// clock (every record of the allocation is sampled within `records / SCRUB_RECORDS_PER_PASS` passes a second apart).
+pub const SCRUB_RECORDS_PER_PASS: usize = 8;
 
 /// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
 pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
@@ -2260,6 +2275,46 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut absent = HashSet::new();
     let mut seen_moved = HashSet::new();
     let scanned = segments.len();
+    // S4.12b R1e: the scrub sample, SCRUB_RECORDS_PER_PASS records from a start that moves each second, looked up for
+    // the stripe their entries name
+    let mut scrub: Vec<ScrubTarget> = Vec::new();
+    if records_scanned > 0 {
+        let start = usize::try_from(now_ms / 1000).unwrap_or(0) % records_scanned;
+        let sample: Vec<RecordId> = segments
+            .iter()
+            .flat_map(|s| s.records.iter().map(|r| r.record_id))
+            .cycle()
+            .skip(start)
+            .take(SCRUB_RECORDS_PER_PASS.min(records_scanned))
+            .collect();
+        for record in sample {
+            let found = match owned_entry_keyed(&mut txn, record, false).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            let Some((key, row)) = found else {
+                continue;
+            };
+            let stripe = row
+                .record
+                .stripe
+                .as_ref()
+                .and_then(|s| <[u8; 16]>::try_from(s.stripe_id.as_slice()).ok())
+                .and_then(|b| nv_stx_types::id::EcGroupId::from_bytes(b).ok());
+            if let Some(stripe) = stripe
+                && !scrub.iter().any(|t| t.stripe == stripe)
+            {
+                scrub.push(ScrubTarget {
+                    bucket: key.bucket,
+                    key: key.key,
+                    stripe,
+                });
+            }
+        }
+    }
     for seg in segments {
         if !seg.clean {
             // per pass, never a mark: every tick rescans every segment (cp-014 `scan_blocking` keeps no state), so a
@@ -2406,6 +2461,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     Ok(SweepPlan {
         dead: out,
         compact: compacts,
+        scrub,
     })
 }
 

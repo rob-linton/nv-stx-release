@@ -34,6 +34,8 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_object_io::pipeline::ec::ParityCoder;
+use nv_stx_object_io::pipeline::get::scrub_stripe;
 use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
     TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
@@ -224,6 +226,8 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
     /// rewritten and switched to their new copies.
     pub(crate) repaired_members: usize,
+    /// S4.12b R1e: parity members the scrub found unreadable (each offered for repair, repaired by a later pass).
+    pub(crate) scrub_bad: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -257,6 +261,9 @@ pub(crate) struct Reclaimer {
     /// members of each allocation it holds a compaction scope for, in the same task as the sweep (so a sweep never runs
     /// between a repair's rewrite and its row switch in this process; the switch re-reads the copy under its lock).
     repair: std::sync::OnceLock<Arc<RepairQueue>>,
+    /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
+    /// the parity of the stripes its sample names.
+    coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
 }
 
 fn mint() -> Result<CommitId, NvStxError> {
@@ -283,6 +290,7 @@ impl Reclaimer {
             clock: crate::stamp::TickStamp::new(clock, "reclaim"),
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
             repair: std::sync::OnceLock::new(),
+            coder: std::sync::OnceLock::new(),
         }
     }
 
@@ -290,6 +298,12 @@ impl Reclaimer {
     /// whether this call set it.
     pub(crate) fn set_repair_queue(&self, queue: Arc<RepairQueue>) -> bool {
         self.repair.set(queue).is_ok()
+    }
+
+    /// S4.12b R1e: the parity coder the scrub re-encodes a lost parity member with (the engine's). Set once; whether
+    /// this call set it.
+    pub(crate) fn set_parity_coder(&self, coder: Arc<dyn ParityCoder>) -> bool {
+        self.coder.set(coder).is_ok()
     }
 
     /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
@@ -515,6 +529,8 @@ impl Reclaimer {
                 }
             }
         }
+        // S4.12b R1e: the stripes this pass has scrubbed (each once a pass, whichever pool's sample named it)
+        let mut scrubbed: Vec<nv_stx_types::id::EcGroupId> = Vec::new();
         for Space {
             ctx,
             capability: cap,
@@ -539,6 +555,11 @@ impl Reclaimer {
                 );
                 continue;
             }
+            // S4.12b R1e: the scrub reads under the namespace's READ scope on every pool (a stripe spans pools), lending
+            // the noted context for its namespace only
+            let reads: Vec<Arc<StoreScope>> =
+                pairs.iter().map(|(r, _)| Arc::new(r.clone())).collect();
+            let origin = Arc::new(ctx.clone());
             for (read, rc) in pairs {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
@@ -561,6 +582,31 @@ impl Reclaimer {
                         continue;
                     }
                 };
+                // S4.12b R1e (XO MAJOR, 16 November 2026): the parity scrub of the stripes this pool's sample names; a
+                // parity member found unreadable is re-encoded and queued, and a later pass's drain repairs it
+                if let (Some(queue), Some(coder)) = (self.repair.get(), self.coder.get()) {
+                    for t in &plan.scrub {
+                        if scrubbed.contains(&t.stripe) {
+                            continue;
+                        }
+                        scrubbed.push(t.stripe);
+                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
+                        match scrub_stripe(
+                            md, store, &scope, coder, queue, &origin, &reads, t.bucket, &t.key,
+                            t.stripe,
+                        )
+                        .await
+                        {
+                            Ok(Some(bad)) => run.scrub_bad += bad.len(),
+                            Ok(None) => {}
+                            Err(e) => tracing::warn!(
+                                code = %e.code(),
+                                stripe = ?t.stripe,
+                                "exec: a stripe's parity scrub failed"
+                            ),
+                        }
+                    }
+                }
                 // Option (A): a segment the start's replay holds keeps its bytes where they are (never a candidate)
                 let proposed: Vec<_> = plan
                     .compact

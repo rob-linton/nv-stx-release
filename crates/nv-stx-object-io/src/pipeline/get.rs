@@ -704,6 +704,56 @@ struct Window {
     copy_repair: Option<Arc<CopyRepair>>,
 }
 
+/// S4.12b R1e (XO MAJOR, 16 November 2026): the host's parity scrub of stripe `stripe` of the object `(bucket, key)`.
+/// The stripe's descriptor and member entries are read in one read-only transaction of `md` under the maintenance
+/// `scope` (SEAM-03 §3.7b serves snapshots to `ObjectIo` scopes only), rolled back before any record read; then every
+/// parity member on a pool the kernel's READ `scopes` of the context `ctx` (lent for its namespace only) reach is read
+/// whole and checked against its descriptor, and an unreadable one is re-encoded from the stripe's data and offered to
+/// `queue`, as a GET's rebuild offers it (R1b). Returns the parity member indexes found unreadable; `None` when the
+/// stripe does not check out (warned).
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a stripe of another namespace or with fewer than `k` usable members; metadata failures.
+#[cfg(feature = "ec-provisional")]
+#[allow(clippy::too_many_arguments)]
+pub async fn scrub_stripe<A: MetadataAuthority, S: EncodedStore>(
+    md: &A,
+    store: &S,
+    scope: &MetadataScope,
+    coder: &Arc<dyn super::ec::ParityCoder>,
+    queue: &Arc<super::repair::RepairQueue>,
+    ctx: &Arc<RequestContext>,
+    scopes: &[Arc<StoreScope>],
+    bucket: nv_stx_types::id::BucketId,
+    key: &nv_stx_types::name::ObjectKey,
+    stripe: nv_stx_types::id::EcGroupId,
+) -> Result<Option<Vec<usize>>, NvStxError> {
+    let mut txn = md
+        .begin(
+            scope,
+            nv_stx_metadata::authority::TxnOptions::publication(scope.deadline()),
+        )
+        .await?;
+    let read = ec::scrub_stripe_of(
+        &mut ec::TxnRows(&mut txn),
+        coder,
+        queue,
+        bucket,
+        key,
+        *stripe.as_bytes(),
+    )
+    .await;
+    // read-only: nothing was locked or written
+    let _ = nv_stx_metadata::authority::GuardedTxn::rollback(txn).await;
+    let Some(s) = read.map_err(GetError::into_error)? else {
+        return Ok(None);
+    };
+    ec::scrub_read(&s, store, ctx, scopes)
+        .await
+        .map(Some)
+        .map_err(GetError::into_error)
+}
+
 /// S4.12b R1c: the host's repair queue and the object a GET's records belong to (shared by the GET's windows).
 #[cfg(feature = "ec-provisional")]
 struct CopyRepair {

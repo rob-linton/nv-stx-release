@@ -2000,6 +2000,8 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
             engine.set_repair_queue(Arc::clone(&queue));
             self.reclaim.set_repair_queue(queue);
+            // S4.12b R1e: the reclaimer's parity scrub re-encodes a lost parity member with the same coder
+            self.reclaim.set_parity_coder(Arc::clone(&ec.coder));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
