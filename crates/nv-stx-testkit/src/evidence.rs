@@ -299,7 +299,7 @@ pub struct TargetProfile {
 }
 
 /// One card or node actually used (CPD §6 L267).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeRef {
     /// Card identity (for example `fsp01-bf3`).
@@ -309,6 +309,76 @@ pub struct NodeRef {
     /// Fabric or link used, when any.
     #[serde(default)]
     pub fabric: Option<String>,
+    /// This node's target as observed: `node_id`, card SKU (`card_model`, `part`), firmware, BSP, DOCA, `mode` and
+    /// `mode_epoch` (its DevelopmentEpoch). Required per node on a `multi-card` record (WP-D4-02 task 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetProfile>,
+    /// The node's topology tags (site, rack, server, power domain; SEAM-11) as the run saw them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topology_tags: Vec<String>,
+    /// The topology generation those tags were read at (SEAM-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_generation: Option<u64>,
+    /// Where the evidence that this node is independent of the others lives (a record path or ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independence_ref: Option<String>,
+}
+
+/// WP-D4-02 task 1 (§9.8.10): a `multi-card` record states, for every node, what it ran on and how it was
+/// connected: a `target` with `node_id`, `card_model`, `firmware`, `bsp`, `doca` and `mode` (and `mode_epoch` when the
+/// mode is `development`), its topology tags and generation, the independence-evidence reference and the fabric path
+/// actually used. Fail closed: a missing field is an error, never a default.
+pub fn multi_node_topology_errors(r: &RunRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    if r.level != Level::MultiCard {
+        return e;
+    }
+    for n in &r.topology {
+        let mut lacks: Vec<&str> = Vec::new();
+        match &n.target {
+            None => lacks.push("target"),
+            Some(t) => {
+                for (k, v) in [
+                    ("target.node_id", &t.node_id),
+                    ("target.card_model", &t.card_model),
+                    ("target.firmware", &t.firmware),
+                    ("target.bsp", &t.bsp),
+                    ("target.doca", &t.doca),
+                    ("target.mode", &t.mode),
+                ] {
+                    if v.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        lacks.push(k);
+                    }
+                }
+                if t.mode.as_deref() == Some("development") && t.mode_epoch.is_none() {
+                    lacks.push("target.mode_epoch");
+                }
+            }
+        }
+        if n.topology_tags.is_empty() {
+            lacks.push("topology_tags");
+        }
+        if n.topology_generation.is_none() {
+            lacks.push("topology_generation");
+        }
+        if n.independence_ref
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            lacks.push("independence_ref");
+        }
+        if n.fabric.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            lacks.push("fabric");
+        }
+        if !lacks.is_empty() {
+            e.push(format!(
+                "level multi-card: topology node `{}` lacks {} (WP-D4-02 task 1)",
+                n.card,
+                lacks.join(", ")
+            ));
+        }
+    }
+    e
 }
 
 /// A fixture identity and seed (MVP §18 L1289).
@@ -712,6 +782,9 @@ pub fn validate(r: &RunRecord) -> Verdict {
         err(m);
     }
     for m in hardware_label_errors(r) {
+        err(m);
+    }
+    for m in multi_node_topology_errors(r) {
         err(m);
     }
 
@@ -1462,8 +1535,9 @@ mod tests {
     }
 
     /// CT-TOP-50 (SEAM-11 INV-TOP-48) ALLOW: a one-card record labelled `single-card` is valid and satisfies a
-    /// real-card CT, never a multi-card one; a multi-card record over two distinct cards without the label is valid
-    /// and satisfies a multi-card CT.
+    /// real-card CT, never a multi-card one; a multi-card record over two distinct cards without the label, each node
+    /// stating its target, tags, generation, independence evidence and fabric (WP-D4-02 task 1), is valid and
+    /// satisfies a multi-card CT.
     #[test]
     fn ct_top_50_allow_labelled_single_card_and_two_card_records() {
         let r = valid();
@@ -1473,12 +1547,7 @@ mod tests {
         assert!(satisfies(&p, Level::RealCard));
         assert!(!satisfies(&p, Level::MultiCard));
 
-        let mut m = valid();
-        m["level"] = json!("multi-card");
-        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
-        let mut second = m["topology"][0].clone();
-        second["card"] = json!("lab-bf3-2");
-        m["topology"].as_array_mut().unwrap().push(second);
+        let m = multi_card_record();
         assert!(verdict(&m).is_valid(), "{:?}", verdict(&m).errors);
         assert!(satisfies(&parse(&m).unwrap(), Level::MultiCard));
     }
@@ -1520,6 +1589,86 @@ mod tests {
         );
     }
 
+    /// A two-card record whose every node states what WP-D4-02 task 1 requires (the fixture's target per node, a node
+    /// ID and DevelopmentEpoch, tags, generation, independence evidence and fabric).
+    fn multi_card_record() -> Value {
+        let mut m = valid();
+        m["level"] = json!("multi-card");
+        m["dev_limitations"] = json!(["doca-3.5.0098-dev-only"]);
+        let mut node = m["topology"][0].clone();
+        let mut t = m["target"].clone();
+        t["node_id"] = json!("nd_a");
+        t["mode_epoch"] = json!(12);
+        node["target"] = t;
+        node["topology_tags"] = json!(["site:lab", "rack:r1"]);
+        node["topology_generation"] = json!(4);
+        node["independence_ref"] = json!("evidence/runs/independence-a");
+        node["fabric"] = json!("p0-tor1");
+        let mut second = node.clone();
+        second["card"] = json!("lab-bf3-2");
+        second["target"]["node_id"] = json!("nd_b");
+        second["independence_ref"] = json!("evidence/runs/independence-b");
+        m["topology"] = json!([node, second]);
+        m
+    }
+
+    /// WP-D4-02 task 1 DENY: a multi-card record is refused for each node that lacks its target, a target field, the
+    /// DevelopmentEpoch of a development-mode node, its tags or generation, its independence evidence or its fabric;
+    /// a real-card record (one card, `single-card`) is not asked for them.
+    #[test]
+    fn wp_d4_02_task_1_multi_card_nodes_state_target_tags_independence_and_fabric() {
+        let m = multi_card_record();
+        assert!(verdict(&m).is_valid(), "{:?}", verdict(&m).errors);
+        let lacks = |f: &dyn Fn(&mut Value), want: &str| {
+            let mut x = multi_card_record();
+            f(&mut x);
+            let v = verdict(&x);
+            assert!(
+                has(&v, &format!("topology node `lab-bf3-2` lacks {want}")),
+                "{want}: {:?}",
+                v.errors
+            );
+        };
+        lacks(
+            &|x| {
+                x["topology"][1].as_object_mut().unwrap().remove("target");
+            },
+            "target",
+        );
+        lacks(
+            &|x| x["topology"][1]["target"]["node_id"] = Value::Null,
+            "target.node_id",
+        );
+        lacks(
+            &|x| x["topology"][1]["target"]["doca"] = json!(" "),
+            "target.doca",
+        );
+        lacks(
+            &|x| x["topology"][1]["target"]["mode_epoch"] = Value::Null,
+            "target.mode_epoch",
+        );
+        lacks(
+            &|x| x["topology"][1]["topology_tags"] = json!([]),
+            "topology_tags",
+        );
+        lacks(
+            &|x| x["topology"][1]["topology_generation"] = Value::Null,
+            "topology_generation",
+        );
+        lacks(
+            &|x| x["topology"][1]["independence_ref"] = Value::Null,
+            "independence_ref",
+        );
+        lacks(&|x| x["topology"][1]["fabric"] = Value::Null, "fabric");
+        // a production-mode node needs no DevelopmentEpoch
+        let mut p = multi_card_record();
+        p["topology"][1]["target"]["mode"] = json!("production");
+        p["topology"][1]["target"]["mode_epoch"] = Value::Null;
+        assert!(multi_node_topology_errors(&parse(&p).unwrap()).is_empty());
+        // ALLOW: the single-card fixture states none of them and stays valid
+        assert!(multi_node_topology_errors(&parse(&valid()).unwrap()).is_empty());
+    }
+
     #[test]
     fn satisfies_real_and_multi_card_levels() {
         let r = parse(&valid()).unwrap();
@@ -1544,6 +1693,7 @@ mod tests {
             card: "lab-bf3-2".into(),
             role: "storage".into(),
             fabric: None,
+            ..Default::default()
         });
         // CT-TOP-50 (SEAM-11 INV-TOP-48): a two-card record no longer carries the one-card fixture's label
         m.dev_limitations.retain(|d| d != "single-card");
@@ -1636,6 +1786,10 @@ mod tests {
         });
         r.artifacts[0].build_id = Some("ab".into());
         r.topology[0].fabric = Some("p0-p1".into());
+        r.topology[0].target = r.target.clone();
+        r.topology[0].topology_tags = vec!["rack:r1".into()];
+        r.topology[0].topology_generation = Some(1);
+        r.topology[0].independence_ref = Some("evidence/runs/x".into());
         r.fixtures[0].seed = Some("1".into());
         // Both shapes of every IP sample and delta, each window consistent with its readings.
         let c = |n| crate::guard::IpCounters {
