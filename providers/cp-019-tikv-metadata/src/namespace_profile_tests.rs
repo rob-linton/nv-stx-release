@@ -149,6 +149,7 @@ fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
         root_principal: root.to_vec(),
         state,
         state_generation: 4,
+        name: "acme".into(),
     };
     plant_admin(mem, tenant_key(tenant), &record, tenant);
 }
@@ -996,3 +997,7 @@ fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
 // S4.7 slice 5: the root's role-binding create and revoke (purpose 26), on these fixtures
 #[path = "role_binding_admin_tests.rs"]
 mod role_binding_admin;
+
+// S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
+#[path = "namespace_authz_tests.rs"]
+mod namespace_authz;

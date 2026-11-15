@@ -3225,6 +3225,139 @@ fn s43_a_compacted_source_with_three_moved_copies_frees_after_one_grace() {
     }
 }
 
+/// S4.4 slice 1 (SEAM-24 INV-BAK-05, SEAM-05 INV-IO-41): while a reclaim floor exists (a backup's unfinished checkpoint
+/// may still read an old locator), nothing is compacted and no moved copy is taken. A moved copy carries no retirement
+/// time to compare with the floor, so the floor's mere presence keeps it.
+/// - DENY (compaction): segment [`ROW_SEGMENT`] holds two dead records (0x41, 0x42, retiring past the delay and at or
+///   below the floor) and one live relocatable record (0x43): with a floor, no compaction is proposed.
+/// - DENY (moved): segment 9 holds a stale copy of 0x43 (its row names [`ROW_SEGMENT`]): with a floor it is never
+///   proposed, however long past the grace; and a proposal made with no floor, its sighting due, is refused under the
+///   lock once a floor exists (nothing unlinked).
+/// - ALLOW: with no floor, the same segment is proposed for compaction with its live record and bytes, and the stale
+///   copy is proposed one grace after its first sighting and unlinked.
+///
+/// Falsifier: without the plan's floor guard the DENY plans equal the ALLOW plans; without the lock's, the due proposal
+/// is unlinked under the floor.
+#[test]
+fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let (r41, r42, r43) = (record_of(0x41), record_of(0x42), record_of(0x43));
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let now = RETIRED_AT + DELAY;
+    let floor = Some(u64::MAX);
+    // compaction
+    let mostly_dead = FakeStore {
+        segments: vec![segment(ROW_SEGMENT, &[r41, r42, r43], true)],
+        ..FakeStore::default()
+    };
+    let plan = |floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &mostly_dead,
+            &scope,
+            &read,
+            now,
+            DELAY,
+            None,
+            true,
+            floor,
+        ))
+        .unwrap()
+    };
+    let denied = plan(floor);
+    assert!(denied.compact.is_empty(), "DENY: a floor, no compaction");
+    assert!(denied.dead.is_empty(), "a live record keeps the segment");
+    let allowed = plan(None);
+    assert_eq!(allowed.compact.len(), 1, "ALLOW: no floor, compacted");
+    let c = &allowed.compact[0];
+    assert_eq!(c.segment.segment_id, [ROW_SEGMENT; 16]);
+    assert_eq!(
+        c.live.iter().map(|l| l.record_id).collect::<Vec<_>>(),
+        vec![r43]
+    );
+    assert_eq!((c.dead, c.live_bytes), (2, 8192));
+    // moved copies
+    let stale = FakeStore {
+        segments: vec![segment(9, &[r43], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let sweep = |t, floor| {
+        block_on(plan_pass_floored(
+            &md,
+            &stale,
+            &scope,
+            &read,
+            t,
+            DELAY,
+            Some(o),
+            true,
+            floor,
+        ))
+        .unwrap()
+        .dead
+    };
+    for t in [now, now + GRACE, now + 100 * GRACE] {
+        assert!(
+            sweep(t, floor).is_empty(),
+            "DENY: a floor keeps the copy at {t}"
+        );
+    }
+    let t = now + 200 * GRACE;
+    assert!(
+        sweep(t, None).is_empty(),
+        "ALLOW: first sighting with no floor"
+    );
+    let due = sweep(t + GRACE, None);
+    assert_eq!(due.len(), 1, "ALLOW: one grace later, proposed");
+    assert!(
+        !block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            floor
+        ))
+        .unwrap(),
+        "DENY: a floor that appeared after the plan refuses the due proposal under the lock"
+    );
+    assert!(
+        stale.reclaimed.lock().unwrap().is_empty(),
+        "nothing unlinked"
+    );
+    assert!(
+        block_on(apply_sweep_floored(
+            &md,
+            &stale,
+            &scope,
+            &rc,
+            &due[0],
+            t + GRACE,
+            DELAY,
+            Some(o),
+            None
+        ))
+        .unwrap(),
+        "ALLOW: the stale copy's segment is unlinked"
+    );
+    assert_eq!(state(&md, &ctx, r43), ProtectionState::Protected);
+}
+
 /// q79 C8c (nv-stx's SEAM-05 rulings (a)-(c) and the direct-retire rules of 13 November 2026): an Aborted upload holding
 /// a given-up ordered Complete records a paged part attempt no row names (kind 7 meets Held) on its own row; the gate
 /// drops the hold only on a terminal marker and then retires the recorded attempt directly.

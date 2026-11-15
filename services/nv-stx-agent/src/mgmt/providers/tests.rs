@@ -2411,6 +2411,7 @@ fn cp006_session_carries_the_configuration_and_answers_metrics_snapshot() {
         status: status.clone(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (s06, sup) = Supervisor::start(true, fast_for(&b, uid, &CP006).with_export(Some(ctx)));
     assert!(wait_for(
@@ -2762,6 +2763,7 @@ fn cp006_exporting_from_seq_4(
         status: ExportStatus::default(),
         producer_instance: 0x0123_4567_89ab_cdef,
         service_instance_id: "node-under-test".to_owned(),
+        audit: None,
     });
     let (dir, uid) = (b.0.clone(), own_uid(b));
     let set = ProviderSet::new(
@@ -3259,6 +3261,7 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     let digest_read = AtomicBool::new(false);
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
@@ -3282,6 +3285,7 @@ fn cp023_session_wait_held_past_the_bound_is_not_sent_and_a_free_lock_passes() {
     // ALLOW: the lock is free: the wait passes at once
     let t0 = Instant::now();
     let out = route_on(
+        CP023.instance,
         &control,
         bound,
         || {
