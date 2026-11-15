@@ -449,6 +449,10 @@ impl SessionResolveDeps for Deps {
             admission: Some(self.local.admission),
         })
     }
+    // (S4.21) the issue path never evaluates, so no namespace is known here: fails closed
+    fn namespace_known(&self, _scope: &nv_stx_types::NamespaceScope) -> bool {
+        false
+    }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
