@@ -273,6 +273,55 @@ fn enable_by_root_enters_development_at_epoch_plus_one_and_survives_a_restart() 
     );
 }
 
+/// S2.12, per SEAM-19 §3.22: once the service sets the writer, the supervision state file holds the current state, and
+/// every durable transition rewrites it (enable to `Development` at e + 1, disable to `ProductionIneligible` at e + 2);
+/// a refused transition leaves it as it was. The file stays after the process is gone (it is in the state directory).
+#[test]
+fn the_supervision_state_file_follows_every_durable_transition() {
+    let d = tmp("supervision-state");
+    let dir = d.0.join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let read = || -> (String, String, String) {
+        let v: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join(crate::supervision_state::FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        (
+            v["mode"].as_str().unwrap_or_default().to_owned(),
+            v["development_epoch"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            v["management_key_fingerprint"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let s = |m: &str, e: &str| (m.to_owned(), e.to_owned(), "nvfp1:TEST".to_owned());
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.publish_supervision_state(
+            crate::supervision_state::Publisher::new(
+                dir.clone(),
+                "nd_00000000000000000000000001".to_owned(),
+                "nvfp1:TEST".to_owned(),
+            ),
+            "ready",
+        );
+        assert_eq!(read(), s("production", "1"));
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        assert_eq!(read(), s("development", "2"));
+        // a refused transition (enable from Development) writes nothing
+        assert!(c.dev.enable(ROOT, &request(Some("area"))).is_err());
+        assert_eq!(read(), s("development", "2"));
+        c.dev.disable(ROOT, "done").unwrap();
+        assert_eq!(read(), s("production_ineligible", "3"));
+    }
+    // the process's state is gone; the file is not
+    assert_eq!(read(), s("production_ineligible", "3"));
+}
+
 /// DENY (SEAM-19 INV-DEP-16): a card not declared dedicated refuses the enable with `dedicated_card` named, writes
 /// only the `dev.mode.refused` record, and changes neither the state nor the floors; a missing data area names
 /// `no_attached_customer_data`; both failures together are named together.
@@ -536,6 +585,17 @@ fn a_full_audit_share_is_never_a_success_or_a_state_change() {
 fn a_failed_write_is_never_development() {
     let d = tmp("io");
     let c = dev_card(&d.0, true);
+    // S2.12: with the supervision state writer set, the file is withdrawn before the batch and stays withdrawn when
+    // the batch's outcome is unknown (it may be durable), so recovery never reads the state being left
+    let dir = d.0.join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let p = crate::supervision_state::Publisher::new(
+        dir.clone(),
+        "nd_00000000000000000000000001".to_owned(),
+        "nvfp1:TEST".to_owned(),
+    );
+    c.dev.publish_supervision_state(p.clone(), "ready");
+    assert!(p.path().exists());
     c.journal.lock().unwrap().fail_next = true;
     assert_eq!(
         c.dev.enable(ROOT, &request(Some("area"))),
@@ -544,6 +604,7 @@ fn a_failed_write_is_never_development() {
     assert_eq!(c.dev.state(), state(NodeMode::Production, 1));
     assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
     assert_eq!(c.mode_frames(), 0);
+    assert!(!p.path().exists(), "withdrawn, not left naming production");
 }
 
 /// The policy each state gives the package verifier: `Development { epoch }` only in `Development`.
@@ -962,4 +1023,257 @@ fn a_root_that_cannot_be_created_is_a_fault_and_disable_fails_closed() {
     fs::remove_file(dev_identity(&d.0)).unwrap();
     let c = dev_card(&d.0, true);
     assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+}
+
+// ---- S5.5 (WP-D4-05) 1b: `development requalify` (SEAM-19 §3.21; CT-DEP-18, CT-ID-20, the local half)
+
+/// A requalification's live facts, as a test sets them.
+struct FakeFacts {
+    packages: PackageFacts,
+    decision: Option<crate::attest::DeviceDecision>,
+}
+
+impl RequalificationFacts for FakeFacts {
+    fn packages(&self) -> PackageFacts {
+        self.packages
+    }
+    fn device_decision(&self) -> Option<Arc<crate::attest::DeviceDecision>> {
+        self.decision.clone().map(Arc::new)
+    }
+}
+
+/// Every package fact restored.
+const RESTORED: PackageFacts = PackageFacts {
+    development_artifacts: Some(0),
+    core_verified: Some(true),
+    providers_verified: Some(true),
+};
+
+/// A verified production device decision at `key_epoch`, issued well after the test card's wall origin (so after its
+/// disable began).
+fn decision(key_epoch: u64) -> crate::attest::DeviceDecision {
+    crate::attest::DeviceDecision {
+        bytes: b"device-decision".to_vec(),
+        admission_id: [0x5a; 16],
+        generation: 1,
+        issued_at_ms: 1_793_491_200_000 + 3_600_000,
+        not_after_ms: 1_793_491_200_000 + 7_200_000,
+        signer: [0x11; 16],
+        key_epoch,
+        production: true,
+    }
+}
+
+/// A card disabled after one development cycle (`ProductionIneligible` at epoch 3), with `facts` set.
+fn disabled_card(tag: &str, facts: FakeFacts) -> (TmpDir, DevCard) {
+    let d = tmp(tag);
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    c.dev.set_requalification_facts(Arc::new(facts));
+    (d, c)
+}
+
+fn refused_with(reasons: &[&'static str]) -> Result<ModeState, Refused> {
+    Err(Refused::Entry {
+        reasons: reasons.to_vec(),
+        mode: NodeMode::ProductionIneligible,
+    })
+}
+
+/// DENY (CT-DEP-18, the node of today): every other requirement restored, a verified production admission at the
+/// card's key epoch, and the requalification is still refused, naming `credentials_not_rotated` alone: no MK recovery
+/// rotation exists in this build (slice 2), so a real node stays `credentials_rotated: pending`. Nothing is written,
+/// the refusal is audited with action 105, and the status view shows the checklist naming exactly that.
+#[test]
+fn a_requalification_without_an_mk_rotation_is_refused_and_says_so() {
+    let (_d, c) = disabled_card(
+        "requalify-unrotated",
+        FakeFacts {
+            packages: RESTORED,
+            decision: Some(decision(1)),
+        },
+    );
+    let state_frames = |c: &DevCard| {
+        c.frames()
+            .iter()
+            .filter(|f| f.record_type != AUDIT_RECORD)
+            .count()
+    };
+    let before = state_frames(&c);
+    assert_eq!(
+        c.dev.requalify(ROOT, "signed core back"),
+        refused_with(&["credentials_not_rotated"])
+    );
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    let refused = audit_events(&c, DEV_MODE_REFUSED);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].action, audit::ACTION_REQUALIFY);
+    assert_eq!(state_frames(&c), before, "no state record written");
+    assert_eq!(c.mode_frames(), 3);
+    let v = c.dev.view().unwrap();
+    assert!(!v.production_eligible);
+    let r = v
+        .requalification
+        .clone()
+        .expect("the checklist while production_ineligible");
+    assert!(!r.complete);
+    assert_eq!(r.missing, vec!["credentials_not_rotated"]);
+    let failed: Vec<&str> = r
+        .checks
+        .iter()
+        .filter(|k| k.passed != Some(true))
+        .map(|k| k.check)
+        .collect();
+    assert_eq!(failed, vec!["credentials_rotated"]);
+    let states: Vec<(&str, &str)> = v
+        .reentry_requirements
+        .iter()
+        .map(|q| (q.requirement, q.state))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("verified_core_restored", "met"),
+            ("unsigned_artifacts_removed", "met"),
+            ("credentials_rotated", "pending"),
+            ("fresh_admission", "met"),
+        ]
+    );
+    let json = serde_json::to_value(&v).unwrap();
+    assert_eq!(
+        json["requalification"]["missing"][0],
+        "credentials_not_rotated"
+    );
+}
+
+/// DENY (CT-ID-20: a flag cleared by hand never completes it): with no live facts at all every requirement but the
+/// sanitized state (the development root is gone after the disable) is named, in key order.
+#[test]
+fn a_requalification_without_live_facts_names_every_requirement() {
+    let d = tmp("requalify-no-facts");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    assert_eq!(
+        c.dev.requalify(ROOT, "r"),
+        refused_with(&[
+            "dev_artifacts_present",
+            "core_not_restored",
+            "providers_or_config_not_restored",
+            "credentials_not_rotated",
+            "no_fresh_admission",
+        ])
+    );
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+}
+
+/// DENY: each live fact that is not restored is named alone (the key epoch aside, which no build can rotate yet), and
+/// an admission that is not the verifier's production decision at the card's key epoch, or was issued before the
+/// disable began, is not fresh.
+#[test]
+fn each_unrestored_fact_and_each_unfit_admission_is_named() {
+    let unknown = |f: fn(&mut PackageFacts)| {
+        let mut p = RESTORED;
+        f(&mut p);
+        p
+    };
+    const ROT: &str = "credentials_not_rotated";
+    let cases: [(
+        PackageFacts,
+        Option<crate::attest::DeviceDecision>,
+        [&str; 2],
+    ); 8] = [
+        (
+            unknown(|p| p.development_artifacts = Some(1)),
+            Some(decision(1)),
+            ["dev_artifacts_present", ROT],
+        ),
+        (
+            unknown(|p| p.development_artifacts = None),
+            Some(decision(1)),
+            ["dev_artifacts_present", ROT],
+        ),
+        (
+            unknown(|p| p.core_verified = Some(false)),
+            Some(decision(1)),
+            ["core_not_restored", ROT],
+        ),
+        (
+            unknown(|p| p.core_verified = None),
+            Some(decision(1)),
+            ["core_not_restored", ROT],
+        ),
+        (
+            unknown(|p| p.providers_verified = Some(false)),
+            Some(decision(1)),
+            ["providers_or_config_not_restored", ROT],
+        ),
+        (RESTORED, None, [ROT, "no_fresh_admission"]),
+        (
+            RESTORED,
+            Some(crate::attest::DeviceDecision {
+                production: false,
+                ..decision(1)
+            }),
+            [ROT, "no_fresh_admission"],
+        ),
+        (RESTORED, Some(decision(2)), [ROT, "no_fresh_admission"]),
+    ];
+    for (i, (packages, decision, want)) in cases.into_iter().enumerate() {
+        let (_d, c) = disabled_card(
+            &format!("requalify-case-{i}"),
+            FakeFacts { packages, decision },
+        );
+        assert_eq!(c.dev.requalify(ROOT, "r"), refused_with(&want), "case {i}");
+    }
+    // an admission issued before the disable began (a pre-disable decision held over)
+    let (_d, c) = disabled_card(
+        "requalify-stale-admission",
+        FakeFacts {
+            packages: RESTORED,
+            decision: Some(crate::attest::DeviceDecision {
+                issued_at_ms: 1_793_491_200_000 - 1,
+                ..decision(1)
+            }),
+        },
+    );
+    assert_eq!(
+        c.dev.requalify(ROOT, "r"),
+        refused_with(&["credentials_not_rotated", "admission_not_fresh"])
+    );
+}
+
+/// DENY: requalify leaves only `ProductionIneligible`: a node never entered, in `Development`, is refused with
+/// `transition_not_allowed` and audited with action 105; the never-entered view has no checklist and stays eligible.
+#[test]
+fn requalify_leaves_only_production_ineligible() {
+    let d = tmp("requalify-sources");
+    let c = dev_card(&d.0, true);
+    c.dev.set_requalification_facts(Arc::new(FakeFacts {
+        packages: RESTORED,
+        decision: Some(decision(1)),
+    }));
+    assert_eq!(
+        c.dev.requalify(ROOT, "r"),
+        Err(Refused::Entry {
+            reasons: vec![TRANSITION_NOT_ALLOWED],
+            mode: NodeMode::Production
+        })
+    );
+    let v = c.dev.view().unwrap();
+    assert!(v.production_eligible && v.requalification.is_none());
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    assert_eq!(
+        c.dev.requalify(ROOT, "r"),
+        Err(Refused::Entry {
+            reasons: vec![TRANSITION_NOT_ALLOWED],
+            mode: NodeMode::Development
+        })
+    );
+    assert!(c.dev.view().unwrap().requalification.is_none());
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    let refused = audit_events(&c, DEV_MODE_REFUSED);
+    assert_eq!(refused.len(), 2);
+    assert!(refused.iter().all(|e| e.action == audit::ACTION_REQUALIFY));
 }

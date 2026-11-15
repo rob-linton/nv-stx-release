@@ -8,10 +8,12 @@
 //!   through CP-023 only) or `AUZ_DEPENDENCY_UNAVAILABLE` without one. Neither arm falls back to the other.
 //! - **Product realm (S1.17 task 4; SEAM-14 INV-AUZ-03, INV-AUZ-04).** A `Cluster` login is checked only by the
 //!   product realm. When that realm is missing or unavailable, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing
-//!   is written to the host journal, and the node accounts are never consulted. This host cannot issue a cluster
-//!   session, so a verified product login also gets 503 and never a `NodeMgmt` session. Every other request on a
-//!   `Cluster` listener passes the cluster session check before routing ([`super::cluster_session`], S1.18), or gets
-//!   the same 503 on a host with no verifier attached.
+//!   is written to the host journal, and the node accounts are never consulted. With the product realm's
+//!   [`super::cluster_login::ProductLogin`] attached (S1.18 issuer), the login verifies on the agent and storage
+//!   issues a `ClusterMgmt` access session over the SCC: `201` with the token once ([`LocalLogin::cluster_sign_in`]).
+//!   A product login with no issuer that verifies still gets 503, and never a `NodeMgmt` session. Every other request
+//!   on a `Cluster` listener passes the cluster session check before routing ([`super::cluster_session`], S1.18), or
+//!   gets the same 503 on a host with no verifier attached.
 //! - **Login.** The throttle, one hash permit, then the verify (SEAM-14 §3.5.1). Every failure is one `AUZ_LOGIN_FAILED`
 //!   after one computation. A success issues an unrestricted `NodeMgmt` session (S4-14) whose factor is `password`.
 //! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
@@ -32,7 +34,7 @@
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::AuthError;
@@ -58,6 +60,7 @@ use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::cluster_login::{ClusterRefusal, ClusterSignIn};
 use super::console;
 use super::listener::{MAX_HEAD_BYTES, request_line};
 use super::local::{
@@ -65,7 +68,7 @@ use super::local::{
     response, response_with,
 };
 use super::package;
-use super::session_audit::{LoginRefusal, SessionEvent};
+use super::session_audit::{LoginListener, LoginRefusal, SessionEvent};
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
@@ -73,8 +76,8 @@ use crate::bootstrap_store::JournalBootstrapStore;
 pub(crate) enum Authority {
     /// `agent.mgmt` (SEAM-12 0x0001): the node realm.
     Node,
-    /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, which has no
-    /// login or session issuer on this host yet; its bearers are checked by [`super::cluster_session`].
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, whose login is
+    /// [`super::cluster_login`] (S1.18) and whose bearers are checked by [`super::cluster_session`].
     Cluster,
 }
 
@@ -90,6 +93,18 @@ pub(crate) trait LocalLogin: Send + Sync {
         secret: &SecretBytes,
         source: &[u8],
     ) -> Result<LocalVerified, AuthError>;
+
+    /// The cluster realm's whole sign-in on `agent.mgmt.cluster` (S1.18): the verify, then storage's session issue.
+    /// `None` (the default): this login has no cluster session issuer, so a verified cluster login is still refused
+    /// 503 and never gets a node session.
+    fn cluster_sign_in(
+        &self,
+        _login: &LoginName,
+        _secret: &SecretBytes,
+        _source: &[u8],
+    ) -> Option<Result<ClusterSignIn, ClusterRefusal>> {
+        None
+    }
 }
 
 /// The node realm's local login: the authenticator over the host-journal store and its attempt throttle.
@@ -173,6 +188,42 @@ impl LocalLogin for NodeLogin {
     }
 }
 
+/// The product realm's login of `agent.mgmt.cluster`, attached at most once and late (S1.18 wiring): the agent's
+/// start-time realm confirm (`super::realm_confirm`) fills it after storage confirms the realm, while the listeners
+/// already serve. Unset, [`authenticator_for`] answers exactly as with no product realm (503, no hash, no SCC call). The
+/// one `OnceLock` is the only synchronisation: a login reads it once, so a login that raced the attach sees either no
+/// login or the whole one, and an attached login is never replaced.
+#[derive(Clone, Default)]
+pub(crate) struct ProductLoginSlot(Arc<OnceLock<Arc<dyn LocalLogin>>>);
+
+impl ProductLoginSlot {
+    /// A slot holding `login` already (`None`: unset), as the tests and [`super::local::ClaimHost::with_product_login`]
+    /// attach one.
+    #[cfg(test)]
+    pub(crate) fn attached(login: Option<Arc<dyn LocalLogin>>) -> Self {
+        let slot = Self::default();
+        if let Some(l) = login {
+            let _ = slot.0.set(l);
+        }
+        slot
+    }
+
+    /// The attached login (`None`: not yet).
+    pub(crate) fn get(&self) -> Option<&dyn LocalLogin> {
+        self.0.get().map(AsRef::as_ref)
+    }
+
+    /// Attaches `login` if the slot is unset; `false` (and `login` dropped) if a login is attached already.
+    pub(crate) fn attach(&self, login: Arc<dyn LocalLogin>) -> bool {
+        self.0.set(login).is_ok()
+    }
+
+    /// Whether a login is attached.
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 /// The local authenticator of `authority`'s realm (agreed with S1.17 task 4).
 ///
 /// # Errors
@@ -187,7 +238,7 @@ pub(crate) fn authenticator_for(
         // SEAM-14 INV-AUZ-04: a missing product realm fails the tenant login closed, never falling back to node accounts
         Authority::Cluster => host
             .product_login
-            .as_deref()
+            .get()
             .ok_or(AuthError::DependencyUnavailable),
     }
 }
@@ -442,7 +493,12 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     // after the answer, so a refused login's answer and timing never wait on the journal (SEAM-18 §3.7)
     if let Some(r) = refused_login {
         let h = Arc::clone(host);
-        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, &src)).await;
+        // S1.18: the record's authority is the accepting listener's, never the request's
+        let listener = match authority {
+            Authority::Node => LoginListener::Node,
+            Authority::Cluster => LoginListener::Cluster,
+        };
+        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, listener, &src)).await;
     }
     None
 }
@@ -631,6 +687,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::observability::update_route(s, head, &session, host, request).await;
     }
+    // S1.6 part 3: the config apply checks node.admin, Idempotency-Key and If-Match before it reads a body that may
+    // exceed 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::config::APPLY_PATH
+    {
+        return config_apply_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -724,6 +791,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.get" => system_config(&session, host).await,
         // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
         "system.config.export" => system_config_export(&rq.body, &session, host),
+        // served above, before the body is read (S1.6 part 3)
+        "system.config.apply" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -1743,8 +1812,9 @@ async fn cluster<S: AsyncRead + Unpin>(
     let rid = *request;
     // the blocking pool logs to this request's subscriber, not only the global one
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let (v2, p2) = (Arc::clone(&verifier), presented.clone());
     let verified = tokio::task::spawn_blocking(move || {
-        tracing::dispatcher::with_default(&dispatch, || verifier.verify(presented.as_deref(), &rid))
+        tracing::dispatcher::with_default(&dispatch, || v2.verify(p2.as_deref(), &rid))
     })
     .await
     .unwrap_or(Err(auz::AUZ_DEPENDENCY_UNAVAILABLE));
@@ -1757,7 +1827,7 @@ async fn cluster<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
-    cluster_route(s, head, host, &session, request).await
+    cluster_route(s, head, host, &session, request, (verifier, presented)).await
 }
 
 /// The one value of header `name`: `Ok(None)` when absent, `Err` when sent more than once.
@@ -1779,6 +1849,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
+    // the verifier and the bearer presented, for the racks route's one re-resolve after a STALE evaluate (S4.21)
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
 ) -> Answer {
     let (if_match, idempotency_key) = (
         one_header(&head.headers, "if-match"),
@@ -1807,12 +1879,21 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     if !row.roles.is_empty() {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
-    // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
-    if !matches!(
+    // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
+    if matches!(
         row.class,
         route::RouteClass::ProductDispatch {
-            role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
+            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
         }
+    ) {
+        return racks_route(host, row, params, path, session, request, reverify).await;
+    }
+    // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
+    // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
+    if !matches!(
+        row.class,
+        route::RouteClass::ProductDispatch { role }
+            if super::cluster_dispatch::instance_of(role).is_some()
     ) {
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
@@ -1872,6 +1953,74 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
 }
 
+/// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
+/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
+async fn racks_route(
+    host: &Arc<ClaimHost>,
+    row: &'static nv_stx_mgmt_api::route::RouteSpec,
+    params: Vec<(&'static str, &str)>,
+    path: &str,
+    session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
+    request: &nv_stx_types::id::RequestId,
+    reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+) -> Answer {
+    use super::cluster_dispatch::{Refused, Routed};
+    let Some(dispatcher) = host.racks_dispatch.clone() else {
+        return Answer::Refused(Refusal::problem(
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+        ));
+    };
+    let (session, request, path) = (*session, *request, path.to_owned());
+    let params: Vec<(&'static str, String)> =
+        params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
+    let subscriber = tracing::dispatcher::get_default(Clone::clone);
+    let routed = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&subscriber, || {
+            let params: Vec<(&'static str, &str)> =
+                params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let input = super::cluster_dispatch::RouteInput {
+                row,
+                path: &path,
+                params: &params,
+                if_match: Ok(None),
+                idempotency_key: Ok(None),
+                body: &[],
+            };
+            let (verifier, presented) = reverify;
+            dispatcher.run(
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
+        })
+    })
+    .await;
+    match routed {
+        Ok(Ok(Routed::Ok(status, body, _))) => Answer::Json(status, body),
+        Ok(Ok(Routed::Problem(status, body))) => {
+            Answer::Text(status, "application/problem+json", body)
+        }
+        // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
+        Ok(Err(Refused::Code(code)))
+            if [
+                auz::AUZ_TOKEN_INVALID,
+                auz::AUZ_TOKEN_EXPIRED,
+                auz::AUZ_SESSION_REVOKED,
+                auz::AUZ_PRINCIPAL_INACTIVE,
+            ]
+            .contains(&code) =>
+        {
+            Answer::Unauthenticated(code)
+        }
+        Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
+        Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => Answer::Refused(Refusal::problem(
+            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+        )),
+    }
+}
+
 /// The verified session of the request's one `Authorization: Bearer` header (also re-run by an event stream before
 /// each write, G1-R8).
 pub(super) fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSession, ErrorCode> {
@@ -1893,6 +2042,14 @@ pub(super) fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSess
             host.now_ms(),
         )
         .map_err(session_refusal)
+}
+
+/// What a login's blocking half decided.
+enum Signed {
+    /// The node realm's verify, or a cluster login with no issuer.
+    Node(Result<(LocalVerified, LoginName), AuthError>),
+    /// The cluster realm's sign-in (S1.18), with the login it named.
+    Cluster(Result<ClusterSignIn, ClusterRefusal>, LoginName),
 }
 
 async fn login(
@@ -1921,13 +2078,44 @@ async fn login(
     };
     let secret = SecretBytes::submitted(req.password.expose().as_bytes());
     let h = Arc::clone(host);
-    let verified = tokio::task::spawn_blocking(move || {
-        let l = authenticator_for(&h, authority)?;
-        l.login(&name, &secret, &source).map(|v| (v, name))
+    // the blocking pool logs to this request's subscriber, not only the global one
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let outcome = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || {
+            let l = match authenticator_for(&h, authority) {
+                Ok(l) => l,
+                Err(e) => return Signed::Node(Err(e)),
+            };
+            // S1.18: the cluster listener's login is the product realm's whole sign-in, issued by storage
+            if authority == Authority::Cluster
+                && let Some(r) = l.cluster_sign_in(&name, &secret, &source)
+            {
+                return Signed::Cluster(r, name);
+            }
+            Signed::Node(l.login(&name, &secret, &source).map(|v| (v, name)))
+        })
     })
     .await
-    .unwrap_or(Err(AuthError::DependencyUnavailable));
-    // SEAM-14 INV-AUZ-04: a product-realm principal never gets a node session; the cluster issuer is not on this host
+    .unwrap_or(Signed::Node(Err(AuthError::DependencyUnavailable)));
+    let verified = match outcome {
+        Signed::Cluster(Ok(signed), name) => {
+            return signed.response(&name).map_or_else(
+                || {
+                    tracing::warn!(
+                        "cluster login: the issued session could not be shown; its token is not returned"
+                    );
+                    Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+                },
+                |b| Answer::Json(201, b),
+            );
+        }
+        Signed::Cluster(Err(ClusterRefusal::Throttled(s)), _) => return Answer::Throttled(s),
+        Signed::Cluster(Err(ClusterRefusal::Code(code)), _) => {
+            return Answer::Refused(Refusal::problem(code));
+        }
+        Signed::Node(v) => v,
+    };
+    // SEAM-14 INV-AUZ-04: a product-realm principal never gets a node session, also from a login with no issuer
     if matches!(authority, Authority::Cluster) && verified.is_ok() {
         tracing::warn!("product-realm login verified, but this host has no cluster session issuer");
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
@@ -2053,9 +2241,9 @@ async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
 }
 
 /// `GET /v1/system/config` (S5c, view v1; SEAM-17 §3.22): the node's configuration state for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
-/// the package verifier's own admission mode, and the footprint the footprint route's body.
+/// `node.admin` session: the applied desired document's `generation` and `desired` (`"0"` and `null` while none has
+/// been applied; S1.6 part 3), development as readiness's projection, the verification policy the package verifier's
+/// own admission mode, and the footprint the footprint route's body.
 async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
@@ -2066,15 +2254,60 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         host.footprint.as_ref(),
         host.devmode.as_deref(),
         host.packages.as_deref(),
+        host.desired.as_deref(),
     )
     .await
 }
 
+/// `POST /v1/system/config/apply` (`system.config.apply`, S1.6 part 3; SEAM-17 §3.22 interim), in this order:
+/// node.admin (the session is verified by the caller: 401 before this), Idempotency-Key, no query, at most one
+/// If-Match (two are 412), the body within [`nv_stx_mgmt_api::config::MAX_APPLY_BYTES`] (413), then
+/// [`super::desired_config::DesiredConfigHost::apply`]. Every refusal journals nothing.
+async fn config_apply_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => return Answer::Refused(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, nv_stx_mgmt_api::config::MAX_APPLY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.desired.as_deref() {
+        Some(store) => store.apply(
+            session.principal_id,
+            &key,
+            if_match.as_deref(),
+            &body,
+            request,
+        ),
+        // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
 /// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1): the redacted desired document for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `document` is `null`. It takes no body (empty or `{}`) and changes nothing.
+/// `node.admin` session: the applied document's `generation` and `document` (`"0"` and `null` while none has been
+/// applied; S1.6 part 3). It takes no body (empty or `{}`) and changes nothing.
 fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    use nv_stx_mgmt_api::config::{NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigExport};
+    use nv_stx_mgmt_api::config::NodeConfigExport;
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
@@ -2086,13 +2319,18 @@ fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> A
     if !empty {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
     }
-    // SEAM-17 INV-MGT-13: never a secret value; v1 has no document, so nothing to redact yet
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(store) = host.desired.as_deref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // SEAM-17 INV-MGT-13: never a secret value; the interim document holds none (apply refuses a secret-looking key
+    // or value), so it is exported as applied
+    let (generation, document) = store.view();
     json_200(&NodeConfigExport {
         node_id: host.node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        document: NoDesiredDocument::NONE,
+        generation,
+        document,
     })
 }
 
@@ -2103,11 +2341,14 @@ pub(crate) async fn config_view(
     footprint: Option<&Arc<crate::footprint::FootprintHost>>,
     devmode: Option<&crate::devmode::DevMode>,
     packages: Option<&package::PackageHost>,
+    desired: Option<&super::desired_config::DesiredConfigHost>,
 ) -> Answer {
-    use nv_stx_mgmt_api::config::{
-        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
-    };
+    use nv_stx_mgmt_api::config::{EpochText, NodeConfigView, VerificationPolicyView};
     use nv_stx_package::verify::AdmissionMode;
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(desired) = desired else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
     // SEAM-17 INV-MGT-34: no footprint host, or a report that cannot be built, is never an empty report (INV-MGT-44)
     let Some(f) = footprint else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
@@ -2134,12 +2375,12 @@ pub(crate) async fn config_view(
             }
         }
     };
+    let (generation, desired) = desired.view();
     json_200(&NodeConfigView {
         node_id: node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        desired: NoDesiredDocument::NONE,
+        generation,
+        desired,
         development: development_of(devmode),
         verification_policy,
         footprint,

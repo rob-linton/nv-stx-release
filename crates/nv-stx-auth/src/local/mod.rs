@@ -92,7 +92,8 @@ pub fn canonical_login(s: &str) -> Result<LoginName, AuthError> {
 
 impl fmt::Debug for LoginName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "LoginName({})", self.0)
+        // SEAM-14 INV-AUZ-41: (nv-stx7's S1.18 ruling) a login name never reaches a log or a diagnostic, only its length
+        write!(f, "LoginName(len={})", self.0.len())
     }
 }
 
@@ -627,5 +628,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// S1.18 (owed to nv-stx7): a login name's `Debug` is its length only. DENY: no byte of the name in the output
+    /// (alone or inside a containing value's `Debug`). ALLOW: the length is there, so a diagnostic still tells names
+    /// of different lengths apart.
+    #[test]
+    fn s118_login_name_debug_is_its_length_only() {
+        let n = LoginName::new("zq-tenant-root.7").unwrap();
+        let printed = format!("{n:?}");
+        assert_eq!(printed, "LoginName(len=16)");
+        let nested = format!("{:?}", (Some(&n), [&n]));
+        assert!(!nested.contains("zq-tenant-root"), "{nested}");
+        assert!(!nested.contains("tenant"), "{nested}");
+        assert_eq!(
+            format!("{:?}", LoginName::new("a").unwrap()),
+            "LoginName(len=1)"
+        );
     }
 }

@@ -313,6 +313,8 @@ const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 pub(crate) struct ChannelConfig {
     pub(crate) node: nv_stx_types::id::NodeId,
     pub(crate) footprint: Option<Arc<crate::footprint::FootprintHost>>,
+    /// S1.6 part 3: the applied desired configuration, the agent.mgmt route's own store (`None`: 503, never "0").
+    pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
 }
 
 /// The trust PUT's operation name (route registry `system.trust.update`), the idempotency binding's operation.
@@ -2534,6 +2536,57 @@ impl PackageHost {
     pub(crate) fn set_management_ready(&self) {
         self.upgrade_mem().ready = true;
         self.reconcile_upgrades(false);
+    }
+
+    /// The package facts a requalification reads (S5.5, SEAM-19 §3.21 `Requalification` keys 5.1-5.3): how many
+    /// staged artifacts are not signature-verified (development-verified trees still on the card), whether the running
+    /// core's staged record says `verified`, and whether every active installation's artifact does. Takes the journal's
+    /// lock alone, then `inner`. Every fact that cannot be read is `None`, and a core or artifact with no staged record
+    /// is not verified: the caller fails closed, never reports an invented fact.
+    pub(crate) fn requalification_facts(&self) -> crate::devmode::PackageFacts {
+        use nv_stx_config::installation_record::InstallationState;
+        use nv_stx_mgmt_api::upgrade::Loaded;
+        let installed: Option<Vec<[u8; 32]>> = self.journal.lock().ok().and_then(|j| {
+            let fold = nv_stx_config::provider_run::fold(j.frames().iter().map(|f| {
+                (
+                    f.seq,
+                    f.record_type,
+                    f.payload_version,
+                    f.payload.as_slice(),
+                )
+            }))
+            .ok()?;
+            Some(
+                nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
+                    .iter()
+                    .filter_map(|i| fold.deciding(i))
+                    .filter(|(_, r)| r.state == InstallationState::Active)
+                    .map(|(_, r)| r.artifact)
+                    .collect(),
+            )
+        });
+        let loaded = self.upgrade_sources.loaded();
+        let inner = self.lock();
+        let verified = |d: &[u8; 32]| {
+            inner
+                .staged
+                .get(d)
+                .is_some_and(|s| s.signature_status == SignatureCode::Verified)
+        };
+        crate::devmode::PackageFacts {
+            development_artifacts: Some(
+                inner
+                    .staged
+                    .values()
+                    .filter(|s| s.signature_status != SignatureCode::Verified)
+                    .count(),
+            ),
+            core_verified: match loaded {
+                Loaded::Known(d) => Some(verified(&d)),
+                Loaded::Unknown => None,
+            },
+            providers_verified: installed.map(|v| v.iter().all(verified)),
+        }
     }
 
     /// S2.3 G1 (WP-D1-03 task 3): after readiness, repeat the after-start pass while an upgrade is still `installing`,

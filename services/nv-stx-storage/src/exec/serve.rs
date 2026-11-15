@@ -107,6 +107,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
+#[cfg(feature = "dev-gate")]
+mod repository_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -764,6 +768,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stamp: crate::stamp::StampClock,
     /// D36 (c): the HELLO's `max_early_windows` each session of this host holds ([`Knobs::early_cap`]).
     early_cap: u32,
+    /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
+    /// `holders[]` row; `None`: one is minted at the start), `membership.lease_ttl_ms` and `membership.lease_renew_ms`.
+    #[cfg(feature = "bed-config-source")]
+    member_lease: (Option<[u8; 16]>, u32, u32),
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -867,6 +875,37 @@ impl ExecHost<ProductSource> {
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
     !has_pool && holders > 1
+}
+
+/// S6.29 q121 (#2545 finding): `limits` with the start's configured keys applied, what
+/// [`ExecHost::with_config_limits`] stores for both starts:
+/// - the PUT size gate, `data_direct_min_object_bytes` (a `data-path` key, so a product's; the parser bounded it and
+///   gave the per-arch `EngineLimits::DEFAULT` when absent); 0 is off, every PUT on the pool's `data_write_direct`;
+/// - B4's inline threshold, `namespace_profiles.inline_max_bytes`, in a `bed-config-source` build only: every other
+///   build refuses `namespace_profiles` as an unknown key (exit 78), so a product keeps the engine's `inline_max`.
+///
+/// One INFO line at every start names both effective values, the defaults included, so a run's limits are read back
+/// from its log (the rwx4 scripts grep its message and `direct_min_object_bytes`).
+pub(crate) fn limits_at_start(
+    mut limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    cfg: &crate::config::StorageConfig,
+) -> nv_stx_object_io::pipeline::engine::EngineLimits {
+    // B4: the parser refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`
+    #[cfg(feature = "bed-config-source")]
+    if let Some(n) = cfg.inline_max {
+        tracing::warn!(
+            inline_max = n,
+            "exec: the B4 inline threshold is set (PILOT profile switch)"
+        );
+        limits.inline_max = n;
+    }
+    limits.direct_min_object_bytes = cfg.direct_min_object_bytes;
+    tracing::info!(
+        direct_min_object_bytes = limits.direct_min_object_bytes,
+        inline_max = limits.inline_max,
+        "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off); the effective engine limits"
+    );
+    limits
 }
 
 impl<S: ExecSource> ExecHost<S> {
@@ -1002,6 +1041,12 @@ impl<S: ExecSource> ExecHost<S> {
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
+            #[cfg(feature = "bed-config-source")]
+            member_lease: (
+                None,
+                super::writer_lease::DEFAULT_TTL_MS,
+                super::writer_lease::DEFAULT_RENEW_MS,
+            ),
             #[cfg(test)]
             test_now: None,
         }
@@ -1154,7 +1199,7 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
@@ -1227,6 +1272,20 @@ impl<S: ExecSource> ExecHost<S> {
             b.set_given_up(Arc::clone(&self.given_up));
         }
         self.bench = bench;
+        self
+    }
+
+    /// S6.23 C1: the writer lease's settings: this process's `instance` (the bed's `holders[]` row names it; `None`
+    /// mints one at the start) and the config's `membership.lease_ttl_ms` / `membership.lease_renew_ms` (checked at
+    /// load, `nv_stx_metadata::records::member_lease::check_timing`).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_member_lease(
+        mut self,
+        instance: Option<[u8; 16]>,
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Self {
+        self.member_lease = (instance, ttl_ms, renew_ms);
         self
     }
 
@@ -1344,7 +1403,7 @@ impl<S: ExecSource> ExecHost<S> {
             && let Some((holders, namespaces)) = window
             && super::bench_ack::starts_window(b, holders)
         {
-            self.start_window(b, namespaces);
+            self.start_window(b, holders, namespaces);
         }
         if let Some(b) = self.bench.as_ref() {
             b.mark_replayed();
@@ -1363,11 +1422,16 @@ impl<S: ExecSource> ExecHost<S> {
     fn start_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
+        holders: usize,
         namespaces: Vec<NamespaceScope>,
     ) {
         use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
-        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
-        else {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
+        // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
+        // every PUT until the replay gate opens, after this): with more than one storage node no one-sync write is
+        // admitted or acked until this process holds it
+        self.start_lease(bench, holders, node.as_ref().ok().copied());
+        let Ok(node) = node else {
             return;
         };
         let port = Arc::new(MdWindow {
@@ -1386,6 +1450,59 @@ impl<S: ExecSource> ExecHost<S> {
         if spawn_ticks(windows, pending, namespaces).is_err() {
             tracing::error!(
                 "q90: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
+            );
+        }
+    }
+
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, required with more than one storage
+    /// node (`holders`), renewed by its own thread over the bed metadata. With no node identity, an instance ID that
+    /// cannot be minted or a thread that cannot start, the lease stays installed and never held: every one-sync write
+    /// of this process takes two-sync (fail closed), with one ERROR line.
+    #[cfg(feature = "bed-config-source")]
+    fn start_lease(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        holders: usize,
+        node: Option<nv_stx_types::id::NodeId>,
+    ) {
+        use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        let required = holders > 1;
+        let (instance, ttl_ms, renew_ms) = self.member_lease;
+        let instance = instance.or_else(|| {
+            use nv_stx_types::id::IdEntropy as _;
+            let mut i = [0u8; 16];
+            super::entropy::OsEntropy::new().fill(&mut i).ok()?;
+            // a non-zero ID (the record's rule), as the acceptor's own
+            i[0] |= 1;
+            Some(i)
+        });
+        let (Some(node), Some(instance)) = (node, instance) else {
+            // fail closed: a required lease that is never acquired
+            let anyone = nv_stx_types::id::NodeId::from_bytes([1; 16]);
+            if let Ok(n) = anyone {
+                bench.set_lease(Arc::new(WriterLease::new(
+                    required, n, [1; 16], ttl_ms, renew_ms,
+                )));
+            }
+            tracing::error!(
+                required,
+                "S6.23 C1: no node identity or instance ID for the writer lease; this process's one-sync PUTs take \
+                 two-sync"
+            );
+            return;
+        };
+        let lease = Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms));
+        bench.set_lease(Arc::clone(&lease));
+        if !required {
+            return;
+        }
+        let port = Arc::new(MdLease {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        if spawn_renewals(lease, port).is_err() {
+            tracing::error!(
+                "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
             );
         }
     }
@@ -1661,28 +1778,11 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
-    /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
-    pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
-        if let Some(n) = inline_max {
-            tracing::warn!(
-                inline_max = n,
-                "exec: the B4 inline threshold is set (PILOT profile switch)"
-            );
-            self.limits.inline_max = n;
-        }
-        self
-    }
-
-    /// S6.29 q121: the PUT size gate (`data_direct_min_object_bytes`, already bounded by the parser); 0 is off, every
-    /// PUT on the pool's `data_write_direct`. Logged at every start, the per-arch default included, so a run's gate is
-    /// read back from its log.
-    pub(crate) fn with_direct_min_object_bytes(mut self, n: u64) -> Self {
-        tracing::info!(
-            direct_min_object_bytes = n,
-            "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off)"
-        );
-        self.limits.direct_min_object_bytes = n;
+    /// S6.29 q121 (#2545 finding): the engine limits the start's configuration sets ([`limits_at_start`]). Both starts,
+    /// the bed's ([`ExecHost::new`]) and the product's ([`ExecHost::product`]), build their host through this one call,
+    /// so the two cannot drift apart again (the product start applied neither key before).
+    pub(crate) fn with_config_limits(mut self, cfg: &crate::config::StorageConfig) -> Self {
+        self.limits = limits_at_start(self.limits, cfg);
         self
     }
 
@@ -1918,7 +2018,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 && let Some((holders, namespaces)) = self.source.window_source()
                 && super::bench_ack::starts_window(b, holders)
             {
-                self.start_window(b, namespaces);
+                self.start_window(b, holders, namespaces);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
@@ -2369,6 +2469,27 @@ pub(crate) fn kept_bucket_gate(
 ) -> Result<(), NvStxError> {
     if given_up.holds_bucket(bucket) {
         return Err(NvStxError::builder(md::MD_BUCKET_NOT_EMPTY).build());
+    }
+    Ok(())
+}
+
+/// S6.25 slice 1 (review M1, re-graded HIGH: an acked write lost): a PutBucketVersioning of `bucket` on this node while
+/// it holds an answered PUT this process keeps unpublished for a later start (the [`kept_bucket_gate`] set). Its
+/// ticket is released, so [`super::bench_ack::versioning_drain`] cannot wait for it; if the change committed, a later
+/// PUT of its key could publish first and that start's replay would call the kept write Superseded and drop it, an
+/// acknowledged version S3 versioning keeps as noncurrent. Refused uncommitted until a start publishes it (or a DELETE of
+/// its key withdraws it).
+///
+/// # Errors
+/// `MD_CONFLICT` (retry with backoff, effect none): the bucket holds an acknowledged write not yet published.
+pub(crate) fn kept_versioning_gate(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if given_up.holds_bucket(bucket) {
+        return Err(NvStxError::builder(md::MD_CONFLICT)
+            .effect(Effect::None)
+            .build());
     }
     Ok(())
 }
@@ -4421,10 +4542,19 @@ impl<S: ExecSource> SessionExec<S> {
             });
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
+        // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
+        // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
+        #[cfg(feature = "bed-config-source")]
+        let own = self.host.bench.as_ref().and_then(|_| {
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
+        });
+        #[cfg(not(feature = "bed-config-source"))]
+        let own: Option<nv_stx_types::id::NodeId> = None;
         match self.host.rt.block_on(delete_bucket_fenced(
             self.host.meta.authority(),
             &req,
             others.as_deref().unwrap_or(&[]),
+            own,
         )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
@@ -4857,7 +4987,8 @@ impl<S: ExecSource> SessionExec<S> {
     /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
     /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
     /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
-    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    /// stores the state the provider admitted against the record read for update. `default` and `generic` install the
+    /// reference provider (S4.6, 15 November 2026).
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
@@ -4876,6 +5007,31 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
+        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+            self.host.bench.as_deref(),
+            self.host
+                .replayed
+                .load(std::sync::atomic::Ordering::Acquire),
+            bucket,
+            md_scope.deadline(),
+        )) {
+            let status = engine_status(&e);
+            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+            return failure(status, &e);
+        }
+        // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
+        // answered PUT this process keeps unpublished for a later start
+        if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
+            let status = engine_status(&e);
+            tracing::warn!(
+                status = status.name(),
+                code = %e.code(),
+                "exec: bucket versioning refused: the bucket holds an answered PUT this node keeps unpublished for a later start"
+            );
+            return failure(status, &e);
+        }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
@@ -5007,12 +5163,20 @@ impl<S: ExecSource> SessionExec<S> {
             withdraw_chunks: &withdraw_chunks,
             versioning,
             marker_generation,
+            // S4.6 (SEAM-06 §3.14.2): the GOVERNANCE bypass only from the verified token, which the lb kernel minted
+            // with RETENTION_BYPASS for a version DELETE whose second SEAM-14 decision allowed it (K2 refuses it on a
+            // key DELETE); the provider still refuses a hold and COMPLIANCE
+            bypass_governance: a
+                .capability
+                .body()
+                .ops
+                .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let done = delete_commit(
             self.host.meta.authority(),
             &self.host.rt,
-            self.host.failpoints.at(&key),
+            self.host.failpoints.at(&a.ctx, bucket, &key),
             &self.host.reclaim,
             &self.host.sealer,
             cap,
@@ -6088,6 +6252,7 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
+                let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(
@@ -6101,6 +6266,19 @@ impl<S: ExecSource> SessionExec<S> {
                     if let Err(e) = published {
                         return Some(complete_answer(Err(e)));
                     }
+                    // published before the answer: a two-sync answer, which needs no lease
+                    return Some(complete_answer(Ok(outcome)));
+                }
+                // S6.23 C1 (check 2 of 2): the writer lease, immediately before the one-sync ack. Lapsed since the
+                // admission: the job was still handed to its publication above (the place stays held), and the answer
+                // is outcome unknown, never a definite failure and never Ok
+                if !ack.lease_held() {
+                    ack.note_ack_lapse();
+                    // SEAM-05 INV-IO-01: no one-sync ack without a held lease; SEAM-20 INV-ERR-13: unknown, reconciled
+                    // by the Complete's commit ID
+                    return Some(complete_answer(Err(super::route_put::lease_lapsed(
+                        commit_id,
+                    ))));
                 }
                 Some(complete_answer(Ok(outcome)))
             }
@@ -6998,6 +7176,106 @@ mod tests {
         assert!(
             stdout.contains(KNOBS_SEEN),
             "harness: the child did not see the environment: {stdout}"
+        );
+    }
+
+    /// S6.29 q121 (#2545 finding): the limits both starts store ([`limits_at_start`], through
+    /// [`ExecHost::with_config_limits`]) from a configuration the real parser read. In a default-features build this is
+    /// the product's function. DEFAULT: with neither key set the host keeps `EngineLimits::DEFAULT` whole, the size
+    /// gate at the per-arch default (128 MiB on x86_64, 0 elsewhere, #2259). ALLOW: a configured
+    /// `data_direct_min_object_bytes` (64 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
+    /// effective gate, every other limit unchanged. Bed builds: a configured `namespace_profiles.inline_max_bytes` is the
+    /// effective `inline_max`. Every other build (DENY): `namespace_profiles` is an unknown key, refused at start, so a
+    /// product keeps the engine's `inline_max`.
+    #[test]
+    fn s629_the_start_limits_apply_the_configured_put_size_gate() {
+        use nv_stx_object_io::pipeline::engine::EngineLimits;
+        let base = EngineLimits::DEFAULT;
+        let d = limits_at_start(
+            base,
+            &crate::config::tests::valid_config("s629-lim-default"),
+        );
+        assert_eq!(
+            d,
+            EngineLimits::DEFAULT,
+            "neither key set: the engine default"
+        );
+        let per_arch: u64 = if cfg!(target_arch = "x86_64") {
+            128 << 20
+        } else {
+            0
+        };
+        assert_eq!(d.direct_min_object_bytes, per_arch);
+        for n in [64u64 << 20, 0, 4 << 20, 5 << 30] {
+            let cfg = crate::config::tests::config_with("s629-lim-set", |v| {
+                v[crate::config::DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = serde_json::json!(n);
+            })
+            .expect("the size gate loads");
+            let l = limits_at_start(base, &cfg);
+            assert_eq!(
+                l,
+                EngineLimits {
+                    direct_min_object_bytes: n,
+                    ..EngineLimits::DEFAULT
+                },
+                "{n}"
+            );
+        }
+        let inline = crate::config::tests::config_with("s629-lim-inline", |v| {
+            v["namespace_profiles"] = serde_json::json!({ "inline_max_bytes": 4096 });
+        });
+        #[cfg(feature = "bed-config-source")]
+        {
+            assert_ne!(EngineLimits::DEFAULT.inline_max, 4096);
+            let l = limits_at_start(base, &inline.expect("a bed build loads inline_max_bytes"));
+            assert_eq!(
+                l,
+                EngineLimits {
+                    inline_max: 4096,
+                    ..EngineLimits::DEFAULT
+                }
+            );
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        assert_eq!(
+            inline
+                .expect_err("a product build refuses namespace_profiles")
+                .rule(),
+            "DEP_CONFIG_UNKNOWN_KEY"
+        );
+    }
+
+    /// S6.29 q121 (#2545 finding): both starts build the exec host through [`ExecHost::with_config_limits`], the product
+    /// start included (it applied no configured limit before). A product `ExecHost` needs a live CP-019 authority (a PD
+    /// connection), so the product chain is read from `src/serve.rs` here: each constructor's chain, comments removed,
+    /// up to its first `;`, must call `.with_config_limits(cfg)`; [`s629_the_start_limits_apply_the_configured_put_size_gate`]
+    /// proves what that call stores.
+    #[test]
+    fn s629_both_starts_build_the_exec_host_with_the_config_limits() {
+        let start: String = include_str!("../serve.rs")
+            .lines()
+            .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for ctor in [
+            "crate::exec::serve::ExecHost::new(",
+            "crate::exec::serve::ExecHost::product(",
+        ] {
+            let at = start
+                .find(ctor)
+                .unwrap_or_else(|| panic!("the start builds the exec host with {ctor}"));
+            let chain = &start[at..at + start[at..].find(';').unwrap()];
+            assert!(
+                chain.contains(".with_config_limits(cfg)"),
+                "{ctor}: the start must build the host with with_config_limits(cfg): {chain}"
+            );
+        }
+        assert_eq!(
+            start.matches(".with_config_limits(").count(),
+            2,
+            "one call per start"
         );
     }
 

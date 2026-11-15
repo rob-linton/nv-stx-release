@@ -295,10 +295,10 @@
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "properties": {
           "access_token": { "type": "string", "description": "`nvx1a_...`, returned once" },
-          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once" },
+          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)" },
           "session": { "$ref": "#/components/schemas/SessionView" }
         }
       },
@@ -329,25 +329,56 @@
       "NodeConfigExport": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present and null in v1 (no document applied; the typed document arrives with apply). Never carries a secret value: certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
+        "description": "POST /v1/system/config/export (SEAM-17 §3.22 redacted document; export v1): nv-stx-mgmt-api `config::NodeConfigExport`. generation is the exported desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; document is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3). Never carries a secret value: apply refuses a secret-looking key or value, and a later section's certificates stay references and secret fields are replaced by their references (INV-MGT-13)",
         "required": ["node_id", "authority_scope", "generation", "document"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-          "document": { "type": "null" }
+          "document": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }] }
+        }
+      },
+      "NodeDesiredDocument": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): nv-stx-mgmt-api `config::DesiredDocumentView`, checked by nv-stx-config `desired_config::check_document`. The services section only; every other §3.22 section (network, roles, topology_tags, observability, certificates, resource_policy, console_channel, upgrade_policy) is refused as planned. values are inside the effective-config canonical subset (integers only, printable ASCII strings), every dotted key path a SEAM-19 §3.10 key, no key naming a share, secret, password, token or private value and no PEM block; the role's own schema checks them at its start. At most 61440 canonical bytes",
+        "required": ["services"],
+        "properties": {
+          "services": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["service", "values"],
+              "properties": {
+                "service": { "type": "string", "enum": ["kms", "storage", "lb"] },
+                "values": { "type": "object" }
+              }
+            }
+          }
+        }
+      },
+      "NodeConfigApplied": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/apply's answer (S1.6 part 3): nv-stx-mgmt-api `config::ConfigApplied`. generation is the applied document's ConfigGeneration (from \"1\") as a canonical decimal string; services the roles the document names, in document order",
+        "required": ["generation", "services"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "services": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["kms", "storage", "lb"] } }
         }
       },
       "NodeConfigView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present and null in v1 (no document applied; the typed document arrives with apply); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
+        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present: null while none has been applied, else the applied NodeDesiredDocument (S1.6 part 3; an unreadable journal is 503, never \"0\"); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
         "required": ["node_id", "authority_scope", "generation", "desired", "development", "verification_policy", "footprint"],
         "properties": {
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
           "authority_scope": { "type": "string", "enum": ["node"] },
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-          "desired": { "type": "null" },
+          "desired": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/NodeDesiredDocument" }] },
           "development": {
             "type": "object",
             "additionalProperties": false,
@@ -1712,6 +1743,14 @@
           "channel_enabled": { "type": "boolean", "description": "Default true" }
         }
       },
+      "RenewConsoleCredentialRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The console renew (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4): a re-authorization of the binding at its console",
+        "properties": {
+          "recovery": { "type": "boolean", "description": "True exactly when the credential names another MK than the card's (after an MK recovery rotation, SEAM-13 §3.5); absent means false" }
+        }
+      },
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,
@@ -1915,6 +1954,16 @@
                     },
                     "next_retry": { "type": ["string", "null"], "format": "date-time", "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise" }
                   }
+                },
+                "r2": {
+                  "type": "object",
+                  "description": "S4.22 S4, GET only, on an R2 audit sink: its R2 cursor for the host journal's audit stream (J1), the last batch the sink acknowledged Durable for that batch's exact batch_digest, journalled as the 0x80B1 AuditExportCursor record. Absent on other sinks and in PUT's answer. Display data; audit_copy stays unavailable (acceptance is not qualification)",
+                  "required": ["batch_seq", "batch_digest", "last_success"],
+                  "properties": {
+                    "batch_seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "the last durable batch_seq; \"0\" while none" },
+                    "batch_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "its batch_digest, lowercase hex; null while none" },
+                    "last_success": { "type": ["string", "null"], "format": "date-time", "description": "when the host journalled that ack; null while none" }
+                  }
                 }
               }
             }
@@ -2101,6 +2150,203 @@
             }
           },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "LimitsPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits (WP-D3-19 task 2, API-B05; SEAM-21 §3.5 typed set/unset per dimension): set replaces a dimension's whole terms, unset returns it to the registry default; a dimension appears at most once and at least one is named. Ceiling and burst are SEAM-21 tri-state forms, decimals are strings. Only server-whitelisted terms are writable: usage, effective values and generations are server-owned",
+        "properties": {
+          "set": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "ceiling", "guaranteed", "burst"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "ceiling": {
+                  "type": "object",
+                  "required": ["mode"],
+                  "properties": {
+                    "mode": { "type": "string", "enum": ["disabled", "unlimited_within_parent", "max"] },
+                    "value": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                },
+                "guaranteed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "burst": { "type": "object", "required": ["mode"], "properties": { "mode": { "type": "string" } } }
+              }
+            }
+          },
+          "unset": { "type": "array", "maxItems": 64, "items": { "type": "string" } }
+        }
+      },
+      "LimitsView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's or namespace's configured limits (WP-D3-19 task 2, API-B05; the SEAM-21 §3.20 subset): the configured document's generation (0: none) and ETag, then each settable dimension of the scope with its unit, whether this release enforces it, and its configured terms (source the scope) or the registry default (source default). Nothing admits against a tenant or namespace document until the tenant envelope and namespace grant exist (SEAM-21 OD-ADM-10), so enforced_generation is \"0\" and apply_state \"pending\"; effective values, usage and inherited ceilings come with that later slice",
+        "required": ["scope", "configured_generation", "enforced_generation", "apply_state", "etag", "dimensions"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["tenant", "namespace"] },
+          "configured_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" },
+          "dimensions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "unit", "enforced", "source", "terms"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "enforced": { "type": "boolean" },
+                "source": { "type": "string", "enum": ["tenant", "namespace", "default"] },
+                "terms": { "type": "object" }
+              }
+            }
+          }
+        }
+      },
+      "LimitsWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed tenant or namespace limits change (WP-D3-19 task 2, API-B05): the new configured generation and its ETag; enforced_generation \"0\" and apply_state \"pending\" (SEAM-21 OD-ADM-10). A replay under the same Idempotency-Key answers the same bytes; GET reads the document",
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag"],
+        "properties": {
+          "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" }
+        }
+      },
+      "UsageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "required": ["scope", "dimensions"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["namespace", "tenant"] },
+          "dimensions": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "unit", "usage"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "usage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["committed", "reserved", "coverage", "uncounted_buckets"],
+                  "properties": {
+                    "committed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "reserved": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "coverage": { "type": "string", "enum": ["complete", "partial"] },
+                    "uncounted_buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "unreadable_namespaces": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "RacksSnapshot": {
+        "type": "object",
+        "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
+        "required": ["schema", "scope", "baseline_epoch", "cursor", "generated_at", "clock", "retained", "view", "topology", "dictionary", "assignment", "placement", "publishers"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nvstx.racks.snapshot.v1"] },
+          "scope": {
+            "type": "object",
+            "required": ["tenant_id", "namespace_id"],
+            "properties": {
+              "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+              "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "baseline_epoch": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "cursor": { "type": ["string", "null"] },
+          "generated_at": { "type": ["string", "null"] },
+          "clock": { "type": "object", "required": ["state"], "properties": { "state": { "type": "string" } } },
+          "retained": { "type": ["object", "null"] },
+          "view": { "type": ["object", "null"] },
+          "topology": { "type": "object" },
+          "dictionary": { "type": "object" },
+          "assignment": { "type": "object" },
+          "placement": { "type": "object" },
+          "publishers": { "type": "object" }
+        }
+      },
+      "BackupPolicyCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
+        "required": ["destination", "interval_s", "verify_every_s"],
+        "properties": {
+          "destination": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "bucket", "prefix"],
+            "properties": {
+              "kind": { "type": "string", "enum": ["development_loopback"] },
+              "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
+              "prefix": { "type": "string", "maxLength": 512, "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$" }
+            }
+          },
+          "interval_s": { "type": "integer", "minimum": 300, "maximum": 604800 },
+          "verify_every_s": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+        }
+      },
+      "BackupPolicyCreated": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The created backup policy's ID (S4.18 B4, API-B21); the ETag carries its revision 1",
+        "required": ["policy_id"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "BackupPolicyVerify": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (S4.18 B3a, interim): the checkpoint sequence as a decimal string (a u64; anything else is 400) and the operator's trust anchor, the base64 DER SubjectPublicKeyInfo of an ECDSA P-256 public key (public, 124 characters; never private key material). Unknown members are refused",
+        "required": ["seq", "trust_anchor"],
+        "properties": {
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "trust_anchor": { "type": "string", "minLength": 124, "maxLength": 124, "pattern": "^[A-Za-z0-9+/]{122}==$" }
+        }
+      },
+      "BackupPolicyVerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One checkpoint's verify result (S4.18 B3a): verified is true only when every object read verified under the trust anchor; refused names each object that did not, by its repository-relative key and reason. The result holds against the caller-supplied trust anchor only (verified_against); the route does not vouch for the anchor, and names it only by trust_anchor_sha256, the SHA-256 of its SubjectPublicKeyInfo DER (never the key)",
+        "required": ["policy_id", "seq", "verified", "objects", "refused", "trust_anchor_sha256", "verified_against"],
+        "properties": {
+          "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" },
+          "seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "verified": { "type": "boolean" },
+          "trust_anchor_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "verified_against": { "type": "string", "enum": ["caller_supplied_trust_anchor"] },
+          "objects": { "type": "integer", "minimum": 0, "maximum": 3 },
+          "refused": {
+            "type": "array",
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key", "reason"],
+              "properties": {
+                "key": { "type": "string", "maxLength": 512 },
+                "reason": { "type": "string", "maxLength": 64 }
+              }
+            }
+          }
         }
       }
     },

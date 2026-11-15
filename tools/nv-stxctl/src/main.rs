@@ -28,6 +28,7 @@
 
 // S2.19 slice 2: the envelope, the error object and the exit table
 mod agent;
+mod backup;
 mod commands;
 mod console;
 mod core;
@@ -81,6 +82,8 @@ enum Family {
     Recovery,
     /// WP-D0-05 S1.5 PR-2: `node claim|claim-info`, `console unregister`.
     Local,
+    /// S4.18 (SEAM-24 §3.10.2): `backup verify-object`, offline over one object file.
+    Backup,
     /// WP-D2-05 task 2: `grant create|revoke`.
     Grant,
     /// S4.7: `s3 identity-mappings …`.
@@ -109,6 +112,8 @@ fn family(argv: &[&str]) -> Family {
         Family::Recovery
     } else if local::is_local(argv) {
         Family::Local
+    } else if backup::is_backup_verify(argv) {
+        Family::Backup
     } else if s3::is_grant(argv) {
         Family::Grant
     } else if s3::identity::is_identity_mappings(argv) {
@@ -151,6 +156,7 @@ fn dispatch(f: Family, argv: &[&str], mut out: &mut dyn Write, mut err: &mut dyn
                 remote::EXIT_USAGE
             }
         },
+        Family::Backup => backup::cli(argv, &mut out, &mut err),
         Family::Grant => s3::cli(argv, &mut out, &mut err),
         Family::Identity => s3::identity::cli(argv, &mut out, &mut err),
         Family::Folder => s3::folder::cli(argv, &mut out, &mut err),
