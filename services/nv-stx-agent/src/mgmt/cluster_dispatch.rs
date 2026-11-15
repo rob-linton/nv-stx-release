@@ -20,9 +20,9 @@
 //!   byte to storage's Metadata role under origin `(0x0101, "cp-023", the session's admitted release digest)`.
 //!   Storage's answer goes back as the `RESPONSE`; a relay that sent nothing answers `ERR_DEPENDENCY_UNAVAILABLE`, one
 //!   whose outcome is unknown `ERR_OUTCOME_UNKNOWN`.
-//! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag. An audited row's (`audit_code` set:
+//! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag. A keyed row's (idempotency required:
 //!   the registry's mutating rows) must carry an `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is
-//!   `ERR_OUTCOME_UNKNOWN`. An unaudited read needs none, and one whose answer never came is
+//!   `ERR_OUTCOME_UNKNOWN`. A read (a GET, audited or not) needs none, and one whose answer never came is
 //!   `ERR_DEPENDENCY_UNAVAILABLE` (it wrote nothing; there is no key to reconcile by). Any other status is the handler's problem
 //!   document as it is. A dispatch that never left is 503 `EXT_PROVIDER_UNAVAILABLE`; one whose effect is unknown is
 //!   `ERR_OUTCOME_UNKNOWN`, reconciled by the key fingerprint.
@@ -201,8 +201,10 @@ impl ClusterDispatch {
         request: &RequestId,
     ) -> Result<Routed, Refused> {
         let outer = outer_request(session, input, request)?;
-        // SEAM-17 INV-MGT-12: the registry's audited rows are its mutations; each needs its key and its audit row
-        let mutating = input.row.audit_code.is_some();
+        // SEAM-17 INV-MGT-12: the registry's keyed rows are its mutations (a ProductDispatch POST, PUT, PATCH or DELETE
+        // needs idempotency required, a GET not_applicable: the generator's method rule, the XO's ruling of 15 November
+        // 2026); each needs its key and its audit row. An audited GET (a read audit) is a read: no key, no audit_ref
+        let mutating = input.row.idempotency == IdempotencyRule::Required;
         let fingerprint = outer
             .idempotency
             .as_ref()
@@ -226,7 +228,7 @@ impl ClusterDispatch {
                 tracing::warn!("cluster dispatch: the handler's nested request does not decode");
                 return NestedAnswer::Violation("a nested request that does not decode");
             };
-            // (WP-D3-19 task 2) an unaudited read carries no field 9, so its nested request carries none either; every
+            // (WP-D3-19 task 2) a read (a GET, audited or not) carries no field 9, so its nested request carries none; every
             // other comparison is unchanged
             if f.principal.is_empty()
                 || (mutating && f.idempotency.is_empty())

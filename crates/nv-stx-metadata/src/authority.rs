@@ -1114,6 +1114,7 @@ impl MetadataScope {
             self_marked: None,
             profile_actor: None,
             binding_subject: Some(subject),
+            limits_namespace: None,
         }
     }
 
