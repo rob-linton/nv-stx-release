@@ -893,13 +893,7 @@ impl<S: ExecSource> ExecHost<S> {
         // with CP-011 linked)
         #[cfg(feature = "provider-cp-011")]
         {
-            self.descriptor_auth = if let KeyProviderHandle::Present(p) = &keys {
-                let auth: Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth> =
-                    Arc::new(crate::stripe_auth::KmsDescriptorAuth::new(Arc::clone(p)));
-                Some(auth)
-            } else {
-                None
-            };
+            self.descriptor_auth = crate::stripe_auth::for_keys(&keys);
         }
         self.keys = keys;
         self
