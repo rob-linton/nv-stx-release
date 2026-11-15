@@ -498,6 +498,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // S1.6 part 3: the preset each role's effective configuration names (node.toml `[resources] preset`)
+    let preset_id = resources.preset.to_string();
     // Per SEAM-20 §3.16 (XO ruling, 10 November 2026), the management idempotency records expire on the boot clock of
     // this node; the boot ID is read once, here, at start
     let retention = mgmt::idempotency::Retention::new(
@@ -520,6 +522,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         p.set_channel_config(mgmt::package::ChannelConfig {
             node: node.node_id,
             footprint: footprint.clone(),
+            desired: claim_host.desired.clone(),
         });
         // the core-upgrade records an earlier process left, reconciled by the loaded digest at start (SEAM-19 §3.18.2)
         p.reconcile_upgrades(true);
@@ -614,6 +617,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
+    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
+    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/storage/supervisor.sock"),
+        )));
+    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -929,6 +941,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
+    // S1.6 part 3 (SEAM-19 §3.5, §3.10): before a role's launch the agent writes the role's effective configuration
+    // from the applied desired document into <state>/services/<role> (/var/lib/nv-stx/services on a card, beside the
+    // agent's own /var/lib/nv-stx/agent); the directories are packaging's
+    let role_config = mgmt::desired_config::RoleConfig {
+        desired: claim_host.desired.clone(),
+        services_root: root
+            .parent()
+            .map_or_else(|| root.join("services"), |p| p.join("services")),
+        preset: preset_id,
+    };
     let kms_launcher = kms_scc.as_ref().map(|scc| {
         let mode = devmode.clone();
         mgmt::kms_launch::KmsLauncher {
@@ -939,6 +961,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+            config: Some(role_config.clone()),
         }
     });
     // Storage launch token (SEAM-19 §3.6 interim, nv-stx3's option (B)): on a storage card (the storage unit's account
@@ -961,6 +984,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+            config: Some(role_config.clone()),
         }
     });
     if storage_launcher.is_none() {
@@ -1055,15 +1079,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // bootstrap statement (mgmt::realm_confirm, retried until it does; 503 until then), for the trust bundle's cluster
     let product_login = mgmt::realm_confirm::start(
         !cluster_listeners.is_empty(),
-        crate::attest::agent_cluster(
-            &identity,
-            {
-                use nv_stx_identity::floors::FloorStore as _;
-                let f = node.floors.load().ok();
-                f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
-            },
-            &node.node_id,
-        ),
+        crate::attest::agent_cluster(&identity, {
+            use nv_stx_identity::floors::FloorStore as _;
+            let f = node.floors.load().ok();
+            f.map(|f| f.trust_bundle_generation.map_or(0, |g| g.get()))
+        }),
         std::sync::Arc::clone(&storage_scc)
             as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
         *claim_host.password_policy(),

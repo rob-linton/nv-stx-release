@@ -247,6 +247,20 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
                 (r[1].clone(), r[2].clone(), r[3].clone(), r[4].clone())
             })
             .collect();
+    // S1.6 part 3: the role's effective-configuration directory (§3.5, §3.10) is the agent's to write and, setgid, the
+    // role's group's to read; it is never one of the role's write paths
+    let config = (
+        "/var/lib/nv-stx/services/lb".to_owned(),
+        "2750".to_owned(),
+        "nvstx-agent".to_owned(),
+        "nvstx-lb".to_owned(),
+    );
+    assert_eq!(dirs.iter().filter(|d| **d == config).count(), 1, "{dirs:?}");
+    assert!(
+        !paths.contains(&config.0),
+        "the role never writes its config"
+    );
+    let dirs: Vec<_> = dirs.into_iter().filter(|d| *d != config).collect();
     let want = [
         // S1.23 P11: the catalog floor file's directory (`[metadata] catalog_floor`)
         ("/var/lib/nv-stx/lb", "0700", "nvstx-lb", "nvstx-lb"),
@@ -273,9 +287,9 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
             .to_vec()
     );
     assert_eq!(paths, want.map(|(p, ..)| p.to_owned()).to_vec());
-    // the SEAM-12 Binder chowns each socket to the group it is asked for, which a non-member may do only when the
-    // socket is born with that group (S1.18 B2 on storage): every /run directory whose group is neither the owner's own
-    // nor one its sysusers fragment joins it to is setgid (as ct_dep_storage_role_unit)
+    // the SEAM-12 Binder chowns the supervisor socket to the agent group, which a non-member may do only when the
+    // socket is born with that group (storage's and kms's 0750 supervisor directories gave SocketGroupDenied): every
+    // /run directory whose group is neither the owner's own nor one its sysusers fragment joins it to is setgid
     let joined: Vec<(String, String)> = fragment_rows(&read("sysusers.d/nv-stx-lb.conf"))
         .into_iter()
         .filter(|r| r[0] == "m")
@@ -309,4 +323,33 @@ fn ct_dep_lb_role_unit_paths_match_tmpfiles() {
         !live.contains("/run/nv-stx/storage"),
         "the storage socket directory is storage's"
     );
+}
+
+/// An in-place upgrade without a reboot does not re-run tmpfiles, so the previous release's 0750 supervisor directory
+/// would stay. The unit's one root step sets the tmpfiles line's mode before each start; nvstx-lb cannot, since
+/// chmod(2) clears S_ISGID for a caller outside the file's group. No `-`: a failure stops the start. DENY: no other
+/// `Exec*=` line runs with full privileges.
+#[test]
+fn ct_dep_lb_role_unit_sets_its_supervisor_dir_mode_as_root_before_each_start() {
+    let unit = unit_lines(&read("systemd/nv-stx-lb.service"));
+    let dir = "/run/nv-stx/supervisor/lb";
+    let mode = fragment_rows(&read("tmpfiles.d/nv-stx-lb.conf"))
+        .into_iter()
+        .find(|r| r[1] == dir)
+        .map(|r| r[2].clone())
+        .expect("a tmpfiles line for the supervisor directory");
+    assert_eq!(mode, "2750", "the supervisor directory is setgid");
+    assert_eq!(
+        service_value(&unit, "ExecStartPre"),
+        format!("+/usr/bin/chmod {mode} {dir}")
+    );
+    for (s, k, v) in &unit {
+        if k.starts_with("Exec") && k != "ExecStartPre" {
+            assert!(
+                !v.trim_start_matches(['-', '@', ':'])
+                    .starts_with(['+', '!']),
+                "[{s}] {k}={v} runs privileged"
+            );
+        }
+    }
 }

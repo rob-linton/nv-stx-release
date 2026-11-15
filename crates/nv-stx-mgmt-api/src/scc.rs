@@ -4,7 +4,9 @@
 //!   are hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-scc/v1/`, which
 //!   `tools/fixture-ref/mgmt_scc.py` lays without a protobuf library (`tests/ct_mgt_64_scc_messages.rs`).
 //! - **Messages.** `Hello`/`HelloAck` (session start and launch proof) and `KmsAdmin`/`KmsAdminResult` (the SEAM-22
-//!   §3.19 administration relay, carried opaquely). The other §3.21.1 messages take later `ScMessage.body` tags.
+//!   §3.19 administration relay, carried opaquely), `ProductDispatch`/`ProductDispatchResult`, and the storage
+//!   failpoint messages `FaultArm`/`FaultDisarm`/`FaultResult` (`faults`; the first two only with the `dev-failpoints`
+//!   feature). The other §3.21.1 messages take later `ScMessage.body` tags.
 //! - **Packets.** Exactly one [`ScMessage`] per `SOCK_SEQPACKET` packet, at most [`MAX_PACKET_BYTES`], no `nvrpc/1`
 //!   framing. [`decode_packet`] refuses a longer packet before it decodes any byte and refuses an envelope with no
 //!   known body; [`encode_packet`] refuses to produce a longer one.
@@ -29,6 +31,14 @@ use prost::Message as _;
 
 mod host_dispatch;
 pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
+mod faults;
+pub use faults::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
+#[cfg(feature = "dev-failpoints")]
+pub use faults::{
+    FAULT_EXPIRES_MS_MAX, FAULT_ID_LEN, FAULT_MAX_HITS_MAX, FaultArm, FaultDisarm, FaultRelayError,
+    FaultRequest, FaultSelector, MAX_FAULT_KEY_PREFIX_BYTES, MAX_STORAGE_FAULTS, check_fault_arm,
+    fault_id, relay_fault,
+};
 mod ns_metrics;
 pub use ns_metrics::{
     MAX_REPORT_PARTS, MAX_REPORT_SAMPLES, NamespaceFamily, NamespaceMetricsQuery,
@@ -65,14 +75,34 @@ pub const CAP_NS_METRICS_V1: &str = "ns-metrics.v1";
 /// One SCC packet (`nvstx.mgmt.scc.v1.ScMessage`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScMessage {
-    /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
-    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 12, 13")]
+    /// The one message; `None` for an empty envelope or one whose only tag this version does not know. Without the
+    /// `dev-failpoints` feature tags 7 (`FaultArm`) and 8 (`FaultDisarm`) are such tags: the build has no decoder for
+    /// them (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2).
+    #[cfg_attr(
+        feature = "dev-failpoints",
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13")
+    )]
+    #[cfg_attr(
+        not(feature = "dev-failpoints"),
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 12, 13")
+    )]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 7-11 and 14 up are reserved for the other §3.21.1 messages (7-11 are taken on branches).
+/// `ScMessage.body`. Tags 10, 11 and 14 up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
+    /// Agent → nv-stx-storage: arm one storage failpoint (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    #[prost(message, tag = "7")]
+    FaultArm(FaultArm),
+    /// Agent → nv-stx-storage: disarm one storage failpoint or all of them (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    #[prost(message, tag = "8")]
+    FaultDisarm(FaultDisarm),
+    /// nv-stx-storage → agent: the answer to a fault message, or the typed refusal of a body the role does not know.
+    #[prost(message, tag = "9")]
+    FaultResult(FaultResult),
     /// Agent → role.
     #[prost(message, tag = "1")]
     Hello(Hello),
@@ -491,6 +521,7 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
 pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
+    dev_faults_v1: bool,
     ns_metrics_v1: bool,
     handlers: HandlerSet,
 }
@@ -562,6 +593,7 @@ pub fn check_hello_ack(
     Ok(CheckedHelloAck {
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+        dev_faults_v1: ack.capabilities.iter().any(|c| c == CAP_DEV_FAULTS_V1),
         ns_metrics_v1: ack.capabilities.iter().any(|c| c == CAP_NS_METRICS_V1),
         handlers: HandlerSet::offered(&ack.capabilities),
     })
