@@ -135,6 +135,8 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         .transpose()?;
     let mut second = vec![descriptor_key.clone()];
     second.extend(subject_key.clone());
+    // (S4.7 task 3) the owner read's first row (the head, or a token's version) rides this batch: no round trip of its own
+    second.extend(owner_first_key(scope, bucket, &object));
     snap.prime(second, MIXED_VALUE_MAX).await?;
     // SEAM-14 INV-AUZ-27: the descriptor at exactly the generation the folder names, else stale or torn: fail closed
     let d = read_record::<SecurityDescriptorBody, _>(snap, descriptor_key)
@@ -199,6 +201,26 @@ async fn object_owner_mapping<P: PolicySnapshot>(
             );
             None
         }
+    }
+}
+
+/// The first row [`owner_rows`] reads for `object`: a token's version, else the head. `None` when the key does not
+/// encode, which `owner_rows` then answers itself.
+fn owner_first_key(
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    object: &OwnerAsk<'_>,
+) -> Option<Vec<u8>> {
+    let key = ObjectKey::from_wire_bytes(object.key).ok()?;
+    match object.version {
+        Some(PublicVersionId::Versioned(t)) => ObjectVersionKey {
+            bucket,
+            key,
+            generation: t.generation(),
+        }
+        .encode_in(scope)
+        .ok(),
+        None | Some(PublicVersionId::Null) => ObjectHeadKey { bucket, key }.encode_in(scope).ok(),
     }
 }
 
