@@ -17,9 +17,9 @@ use nv_stx_mgmt_api::dispatch::{
     AuthorityKind, AuthorityScope, DispatchRefusal, DispatchRequest, DispatchResponse,
     IdempotencyBinding, MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS,
     MAX_PATH_PARAM_VALUE_BYTES, MAX_PATH_PARAMS, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
-    MAX_RESPONSE_ENCODED_BYTES, Param, PrincipalContext, PrincipalKind, ScopeKind, ScopeRef,
-    check_request, decode_request, decode_response, is_operation_name, params_refusal_field,
-    params_refusal_response, problem_response,
+    MAX_RESPONSE_ENCODED_BYTES, Param, ParamsBreach, ParamsField, PrincipalContext, PrincipalKind,
+    ScopeKind, ScopeRef, check_params, check_request, decode_request, decode_response,
+    is_operation_name, params_breach, problem_response,
 };
 use prost::Message as _;
 
@@ -452,14 +452,13 @@ fn ct_mgt_80_a_binding_is_a_path_param_never_a_scope() {
     assert_eq!(back.path_param("binding_id"), None);
 }
 
-/// nv-stx3's SEAM-17 ruling of 16 November 2026: fields 6 `path_params` and 7 `query` share one `Param` message and one
-/// refusal, `DispatchRefusal::Params`, answered as `MGT_FIELD_INVALID` naming the field and never a value. Field 6
-/// keeps its own bounds (8 entries, unique `[a-z][a-z0-9_]{0,63}` names, 1-128 printable ASCII bytes without `/`);
-/// field 7 takes S5.8's (16 entries, 1-64-byte names, values of at most 1024 bytes, no charset, repeats allowed).
-/// DENY: each bound broken, in either field, is `Params`, from the check and from the decoder, and its answer is 422
-/// `MGT_FIELD_INVALID` whose one `field_errors` entry names that field and whose body never holds the value. The
-/// tighter field-6 rules do not leak into field 7, nor field 7's looser ones into field 6. ALLOW: each field at its
-/// limits passes, and `params_refusal_response` answers nothing for a request that passes or is refused otherwise.
+/// nv-stx3's SEAM-17 rulings of 16 November 2026: fields 6 `path_params` and 7 `query` share one `Param` message and
+/// one refusal, `DispatchRefusal::Params`. Field 6 keeps its own bounds (8 entries, unique `[a-z][a-z0-9_]{0,63}`
+/// names, 1-128 printable ASCII bytes without `/`); field 7 takes S5.8's (16 entries, 1-64-byte names, values of at
+/// most 1024 bytes, no charset, repeats allowed). DENY: each bound broken, in either field, is `Params`, from the check
+/// and from the decoder; `params_breach` names the field and the bound (never the value), and `check_params` the field.
+/// The tighter field-6 rules do not leak into field 7, nor field 7's looser ones into field 6. ALLOW: each field at its
+/// limits passes all three checks.
 #[test]
 fn ct_mgt_80_params_one_refusal_for_both_fields() {
     assert_eq!(
@@ -473,7 +472,6 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
         (8, 128, 16, 64, 1024)
     );
     let secret = "SECRETVALUE";
-    let id: [u8; 16] = rid().try_into().unwrap();
     let with_path = |p: Vec<Param>| DispatchRequest {
         path_params: p,
         ..update()
@@ -482,58 +480,74 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
         query: q,
         ..update()
     };
-    let deny: Vec<(&str, DispatchRequest)> = vec![
+    let (path, query) = (ParamsField::PathParams, ParamsField::Query);
+    let deny: Vec<(ParamsField, &str, DispatchRequest)> = vec![
         (
-            "path_params",
+            path,
+            "count",
             with_path((0..9).map(|i| param(&format!("p{i}"), secret)).collect()),
         ),
-        ("path_params", with_path(vec![param("", secret)])),
-        ("path_params", with_path(vec![param("1a", secret)])),
-        ("path_params", with_path(vec![param("Binding_id", secret)])),
-        ("path_params", with_path(vec![param("a-b", secret)])),
+        (path, "name", with_path(vec![param("", secret)])),
+        (path, "name", with_path(vec![param("1a", secret)])),
+        (path, "name", with_path(vec![param("Binding_id", secret)])),
+        (path, "name", with_path(vec![param("a-b", secret)])),
         (
-            "path_params",
+            path,
+            "name",
             with_path(vec![param(&"a".repeat(65), secret)]),
         ),
-        ("path_params", with_path(vec![param("a", "")])),
+        (path, "value_length", with_path(vec![param("a", "")])),
         (
-            "path_params",
+            path,
+            "value_charset",
             with_path(vec![param("a", &format!("{secret}/x"))]),
         ),
         (
-            "path_params",
+            path,
+            "value_charset",
             with_path(vec![param("a", &format!("{secret} x"))]),
         ),
         (
-            "path_params",
+            path,
+            "value_length",
             with_path(vec![param("a", &format!("{secret}{}", "~".repeat(118)))]),
         ),
         (
-            "path_params",
+            path,
+            "duplicate_name",
             with_path(vec![param("a", secret), param("a", secret)]),
         ),
         // field 7's looser bounds never reach field 6
         (
-            "path_params",
+            path,
+            "count",
             with_path((0..16).map(|i| param(&format!("p{i}"), "v")).collect()),
         ),
         (
-            "path_params",
+            path,
+            "value_length",
             with_path(vec![param("a", &"~".repeat(1024))]),
         ),
         (
-            "query",
+            query,
+            "count",
             with_query((0..17).map(|i| param(&format!("q{i}"), secret)).collect()),
         ),
-        ("query", with_query(vec![param("", secret)])),
-        ("query", with_query(vec![param(&"a".repeat(65), secret)])),
+        (query, "name", with_query(vec![param("", secret)])),
         (
-            "query",
+            query,
+            "name",
+            with_query(vec![param(&"a".repeat(65), secret)]),
+        ),
+        (
+            query,
+            "value_length",
             with_query(vec![param("q", &format!("{secret}{}", "x".repeat(1014)))]),
         ),
         // both broken: the field named is field 6, checked first
         (
-            "path_params",
+            path,
+            "value_length",
             DispatchRequest {
                 path_params: vec![param("a", "")],
                 query: vec![param("", secret)],
@@ -541,27 +555,25 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
             },
         ),
     ];
-    for (field, r) in &deny {
+    for (field, bound, r) in &deny {
         assert_eq!(check_request(r), Err(DispatchRefusal::Params), "{r:?}");
         let raw = r.encode_to_vec();
         assert_eq!(decode_request(&raw), Err(DispatchRefusal::Params), "{r:?}");
-        assert_eq!(params_refusal_field(r), Some(*field), "{r:?}");
-        let a = params_refusal_response(&raw, &id).expect("rendered");
-        // answered only to the request's own ID
-        assert_eq!(params_refusal_response(&raw, &[0x42; 16]), None);
-        assert_eq!(a.status, 422);
-        assert_eq!(decode_response(&a.encode_to_vec()), Ok(a.clone()));
-        let body = String::from_utf8(a.body.clone()).unwrap();
-        assert!(!body.contains(secret), "{body}");
-        let p: serde_json::Value = serde_json::from_slice(&a.body).unwrap();
-        assert_eq!(p["detail_code"], "MGT_FIELD_INVALID");
-        assert_eq!(p["code"], "validation_failed");
-        assert_eq!(p["field_errors"].as_array().map(Vec::len), Some(1), "{p}");
-        assert_eq!(p["field_errors"][0]["field_id"], *field);
-        assert_eq!(p["field_errors"][0]["pointer"], format!("/{field}"));
-        assert_eq!(p["field_errors"][0]["code"], "MGT_FIELD_INVALID");
-        assert!(p["request_id"].as_str().unwrap().starts_with("rq_"));
+        let b = params_breach(&r.path_params, &r.query).unwrap_err();
+        assert_eq!(
+            b,
+            ParamsBreach {
+                field: *field,
+                bound
+            },
+            "{r:?}"
+        );
+        assert_eq!(check_params(&r.path_params, &r.query), Err(*field));
+        // the breach holds only the field and a fixed bound name, never the value
+        assert!(!format!("{b:?}").contains(secret));
     }
+    assert_eq!(path.path(), "path_params");
+    assert_eq!(query.path(), "query");
     let allow = [
         with_path((0..8).map(|i| param(&format!("p{i}"), "v")).collect()),
         with_path(vec![param(&"a".repeat(64), &"~".repeat(128))]),
@@ -577,24 +589,97 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
     ];
     for r in &allow {
         assert_eq!(check_request(r), Ok(()), "{r:?}");
-        assert_eq!(params_refusal_field(r), None, "{r:?}");
+        assert_eq!(params_breach(&r.path_params, &r.query), Ok(()), "{r:?}");
+        assert_eq!(check_params(&r.path_params, &r.query), Ok(()), "{r:?}");
         assert_eq!(decode_request(&r.encode_to_vec()).as_ref(), Ok(r));
-        assert_eq!(params_refusal_response(&r.encode_to_vec(), &id), None);
     }
-    // a request refused for another rule first (here request_id) gets no Params answer, bad parameters or not
+    // a request broken by an earlier rule (here request_id) is refused for that rule, bad parameters or not
     let other = DispatchRequest {
         request_id: vec![0; 16],
         ..with_query(vec![param("", secret)])
     };
     assert_eq!(check_request(&other), Err(DispatchRefusal::RequestId));
-    assert_eq!(
-        params_refusal_response(&other.encode_to_vec(), &[0; 16]),
-        None
-    );
-    assert_eq!(params_refusal_response(b"\xff", &id), None);
     // Debug never prints a query value
     let d = format!("{:?}", with_query(vec![param("q", secret)]));
     assert!(!d.contains(secret) && d.contains("<1 parameters>"), "{d}");
+}
+
+/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling, the inner hops' warn): `params_breach` names the field and the bound each
+/// case breaks, one of exactly `count`, `name`, `duplicate_name`, `value_length` and `value_charset`, and agrees with
+/// `check_params` on the field. PRESERVE: a request at every bound breaches nothing; `path_params` is judged before
+/// `query`.
+#[test]
+fn s58_params_breach_names_the_bound() {
+    use nv_stx_mgmt_api::dispatch::{
+        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
+        MAX_PATH_PARAMS, Param, ParamsBreach, ParamsField, check_params, params_breach,
+    };
+    let p = |n: &str, v: &str| Param {
+        name: n.into(),
+        value: v.into(),
+    };
+    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), "v"))
+        .collect();
+    let path_cases: Vec<(Vec<Param>, &str)> = vec![
+        (nine, "count"),
+        (vec![p("Ingress", "v")], "name"),
+        (vec![p("1a", "v")], "name"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"a".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (vec![p("a", "v"), p("a", "w")], "duplicate_name"),
+        (vec![p("a", "")], "value_length"),
+        (
+            vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+        (vec![p("a", "ig_x/y")], "value_charset"),
+        (vec![p("a", "ig\tx")], "value_charset"),
+        (vec![p("a", "ig\u{7f}")], "value_charset"),
+    ];
+    for (path_params, bound) in path_cases {
+        let want = ParamsBreach {
+            field: ParamsField::PathParams,
+            bound,
+        };
+        assert_eq!(params_breach(&path_params, &[]), Err(want), "{bound}");
+        assert_eq!(
+            check_params(&path_params, &[]),
+            Err(ParamsField::PathParams)
+        );
+        // path_params is judged first, whatever query holds
+        assert_eq!(
+            params_breach(&path_params, &[p("", "")]),
+            Err(want),
+            "{bound}"
+        );
+    }
+    let query_cases: Vec<(Vec<Param>, &str)> = vec![
+        (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (
+            vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+    ];
+    for (query, bound) in query_cases {
+        assert_eq!(
+            params_breach(&[], &query),
+            Err(ParamsBreach {
+                field: ParamsField::Query,
+                bound
+            }),
+            "{bound}"
+        );
+        assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
+    }
+    // PRESERVE: at every bound, nothing is breached
+    let path_at: Vec<Param> = (0..MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
+        .collect();
+    let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
+    assert_eq!(params_breach(&path_at, &query_at), Ok(()));
 }
 
 #[test]

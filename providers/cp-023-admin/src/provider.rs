@@ -173,17 +173,21 @@ pub fn route(
     }
     let request = match dispatch::decode_request(body) {
         Ok(r) => r,
-        // (nv-stx3's SEAM-17 ruling of 16 November 2026) a path or query parameter out of its bounds is answered
-        // MGT_FIELD_INVALID naming the field, never a value
-        Err(dispatch::DispatchRefusal::Params) => {
-            return dispatch::inner_hop_fields(body)
-                .ok()
-                .and_then(|f| <[u8; 16]>::try_from(f.request_id).ok())
-                .and_then(|id| dispatch::params_refusal_response(body, &id))
-                .map(|a| prost::Message::encode_to_vec(&a))
-                .ok_or("ERR_MALFORMED_MESSAGE");
+        Err(e) => {
+            // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect: the
+            // field and the bound's name, never a value, and the malformed answer (no 422 here)
+            if matches!(e, dispatch::DispatchRefusal::Params)
+                && let Ok(raw) = <DispatchRequest as prost::Message>::decode(body)
+                && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)
+            {
+                tracing::warn!(
+                    field = b.field.path(),
+                    bound = b.bound,
+                    "dispatch Param bounds breached (an agent defect); refused as malformed"
+                );
+            }
+            return Err("ERR_MALFORMED_MESSAGE");
         }
-        Err(_) => return Err("ERR_MALFORMED_MESSAGE"),
     };
     let answer = match request.operation.as_str() {
         // SEAM-14 INV-AUZ-62: the production pre-check; the owner decision is CP-019's (security_profile module docs)

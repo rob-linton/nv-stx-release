@@ -302,14 +302,23 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(refusal = %e, origin_code = code, provider, "SCC dispatch body refused");
-                // (nv-stx3's SEAM-17 ruling of 16 November 2026) a path or query parameter out of its bounds is
-                // MGT_FIELD_INVALID naming the field, never a value
-                if e == DispatchRefusal::Params
-                    && let Some(r) = dispatch::params_refusal_response(&a.encoded, &a.request_id)
+                // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect:
+                // the field and the bound's name, never a value, and the malformed answer (no 422 here)
+                if matches!(e, DispatchRefusal::Params)
+                    && let Ok(raw) =
+                        <DispatchRequest as prost::Message>::decode(a.encoded.as_slice())
+                    && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)
                 {
-                    return Next::Answer(split_dispatch_result(&a.request_id, &r.encode_to_vec()));
+                    tracing::warn!(
+                        field = b.field.path(),
+                        bound = b.bound,
+                        origin_code = code,
+                        provider,
+                        "dispatch Param bounds breached (an agent defect); refused as malformed"
+                    );
+                    return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
                 }
+                tracing::warn!(refusal = %e, origin_code = code, provider, "SCC dispatch body refused");
                 let c = match e {
                     DispatchRefusal::Oversize { .. } | DispatchRefusal::BodyTooLarge => {
                         err::ERR_LIMIT_EXCEEDED

@@ -439,39 +439,68 @@ fn deny_a_malformed_body() {
     assert_eq!(h.count(), 0);
 }
 
-/// nv-stx3's SEAM-17 ruling of 16 November 2026. DENY: a dispatch whose `path_params` or `query` breaks its bounds is
-/// 422 `MGT_FIELD_INVALID` naming that field and never the value, before any handler; one that also names another
-/// request ID than its parts' stays `ERR_MALFORMED_MESSAGE`. PRESERVE: the same request within bounds reaches the
-/// handler.
+/// nv-stx3's SEAM-17 ruling of 16 November 2026 (at this inner hop a Param breach is an agent defect). DENY: a dispatch
+/// whose `path_params` or `query` breaks its bounds is refused `ERR_MALFORMED_MESSAGE` like any malformed body, never a
+/// 422, before any handler, with one WARN naming the field and the bound and never the value. PRESERVE: the same
+/// request within bounds reaches the handler.
 #[test]
-fn deny_parameters_out_of_bounds_as_field_invalid_naming_the_field() {
+fn deny_parameters_out_of_bounds_as_malformed() {
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl crate::log::LineSink for Buf {
+        fn write_line(&self, line: &[u8]) {
+            if let Ok(mut b) = self.0.lock() {
+                b.extend_from_slice(line);
+            }
+        }
+    }
+    // harness (the lb's R-FLAKE-1): a second dispatcher registered, so the scoped one is asked about each callsite
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
     let (l, h) = (launch(), Recorder::default());
     let mut s = opened(&l, &h);
     let secret = "SECRETVALUE";
-    for (field, path_params, query) in [
+    for (field, bound, path_params, query) in [
         (
             "path_params",
+            "value_charset",
             vec![path_param("a", &format!("{secret}/x"))],
             vec![],
         ),
-        ("query", vec![], vec![path_param("q", &secret.repeat(94))]),
+        (
+            "query",
+            "value_length",
+            vec![],
+            vec![path_param("q", &secret.repeat(94))],
+        ),
     ] {
         let id = fresh();
         let mut req = request(OP_PROFILE_UPDATE, id);
         req.path_params = path_params;
         req.query = query;
-        let r = send(&mut s, id, HandlerRole::Metadata, &cp023(), &req);
-        assert_eq!(r.status, 422);
-        assert_eq!(detail_code(&r), "MGT_FIELD_INVALID");
-        let body = String::from_utf8_lossy(&r.body).into_owned();
-        assert!(!body.contains(secret), "{body}");
-        let p: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-        assert_eq!(p["field_errors"][0]["field_id"], field);
+        let buf = Buf::default();
+        let sub = crate::log::subscriber(buf.clone(), tracing_subscriber::EnvFilter::new("warn"));
+        let r = tracing::subscriber::with_default(sub, || {
+            tracing::callsite::rebuild_interest_cache();
+            send(&mut s, id, HandlerRole::Metadata, &cp023(), &req)
+        });
+        assert_ne!(r.status, 422);
+        assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+        assert!(!String::from_utf8_lossy(&r.body).contains(secret));
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains(secret), "{text}");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|r: &serde_json::Value| !r["f"]["bound"].is_null())
+            .collect();
+        assert_eq!(lines.len(), 1, "one breach warn: {text}");
+        assert_eq!(lines[0]["sev"], "WARN", "{text}");
+        assert_eq!(lines[0]["f"]["field"], field, "{text}");
+        assert_eq!(lines[0]["f"]["bound"], bound, "{text}");
     }
-    let mut other = request(OP_PROFILE_UPDATE, [0x42; 16]);
-    other.query = vec![path_param("", "v")];
-    let r = send(&mut s, fresh(), HandlerRole::Metadata, &cp023(), &other);
-    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
     assert_eq!(h.count(), 0);
     let id = fresh();
     let mut ok = request(OP_PROFILE_UPDATE, id);

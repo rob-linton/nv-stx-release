@@ -19,8 +19,9 @@
 // - `path_params` (6): at most 8 entries, each name once; `name` 1-64 bytes of [a-z0-9_] starting with a letter,
 //   `value` 1-128 bytes of printable ASCII (0x21-0x7E) other than '/'.
 // - `query` (7): at most 16 entries; `name` 1-64 bytes, `value` at most 1024 bytes.
-// - A `path_params` or `query` violation is answered MGT_FIELD_INVALID naming the field (`path_params` or `query`),
-//   never a value (nv-stx3's SEAM-17 ruling, 16 November 2026).
+// - A handler refuses a `path_params` or `query` violation as ERR_MALFORMED_MESSAGE (an agent defect), warning the
+//   field and the bound, never a value; only the agent's pre-send check answers MGT_FIELD_INVALID naming the field
+//   (nv-stx3's SEAM-17 rulings, 16 November 2026).
 // - `if_match` is set only when the request carried If-Match (proto3 `optional`: absent and 0 differ).
 // - `body` is the request's JSON bytes, at most the route's request bound (default 1 MiB).
 // - `deadline_unix_ms` is not 0.
