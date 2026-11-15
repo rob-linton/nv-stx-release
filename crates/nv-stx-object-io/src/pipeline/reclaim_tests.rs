@@ -2980,6 +2980,85 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
     );
 }
 
+/// S4.12 B1 (plan review M-2, cargo feature `ec-provisional`): a multipart object whose parts mix copied and coded parts
+/// frees every coded part's parity, part by part. Version 0x51 is a 2-part ASSEMBLY: part 0's records are plain (the
+/// lowest record IDs of the object, so the M3 rule, which let the lowest ID decide for the whole version, found no
+/// stripe), part 1's first record is the data member of a stripe with one parity record. ALLOW: retiring 0x51 flips its
+/// four part records and that parity record (5 rows), and drops the stripe's StripeDescriptor `0x25` row once every
+/// member is `Retiring`; running it again flips and drops nothing and fails nothing (the missing descriptor of a retired
+/// stripe is not a fault). PRESERVE: the current version 0x52's own stripe keeps its parity `Protected` and its `0x25`
+/// row.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn b1_a_retired_assemblys_coded_part_frees_its_parity_behind_a_plain_part_and_drops_its_descriptor()
+{
+    use nv_stx_metadata::authority::StripeDescriptorKey;
+    use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x51);
+    let (records, _, _) = make_paged(&md, &ctx, 0x51, 2, 509);
+    assert_eq!(put(&md, &ctx, 0x52).superseded, Some(generation(0x51)));
+    let (coded, parity) = (part_record(1, 0), RecordId::from_bytes([0xD5; 16]).unwrap());
+    assert!(
+        records.iter().all(|r| *r >= part_record(0, 0)) && part_record(0, 0) < coded,
+        "harness: the plain part's records are the object's lowest"
+    );
+    stamp_stripe(&md, &ctx, coded, [0xEC; 16], coded, parity);
+    let live_parity = RecordId::from_bytes([0xD6; 16]).unwrap();
+    stamp_stripe(
+        &md,
+        &ctx,
+        record_of(0x52),
+        [0xED; 16],
+        record_of(0x52),
+        live_parity,
+    );
+    let descriptor = |b: u8| {
+        read::<StripeDescriptorBody>(
+            &md,
+            &ctx,
+            &StripeDescriptorKey {
+                stripe: nv_stx_types::id::EcGroupId::from_bytes([b; 16]).unwrap(),
+            },
+        )
+    };
+    let scope = maintenance(&ctx);
+    let retire_51 = || {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(0x51, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        retire_51(),
+        5,
+        "four part records and the coded part's parity"
+    );
+    for r in records.iter().chain([&parity]) {
+        assert_eq!(state(&md, &ctx, *r), ProtectionState::Retiring, "{r:?}");
+    }
+    assert!(
+        descriptor(0xEC).is_none(),
+        "the retired stripe's 0x25 row is dropped"
+    );
+    assert_eq!(retire_51(), 0, "idempotent: nothing left to flip");
+    assert_eq!(
+        state(&md, &ctx, live_parity),
+        ProtectionState::Protected,
+        "the current version's parity"
+    );
+    assert!(
+        descriptor(0xED).is_some(),
+        "the current version's 0x25 row stays"
+    );
+}
+
 /// S4.3 slice 2, the moved rule: the current version's record also sits in segment 9, but its `Protected` row names
 /// segment [`ROW_SEGMENT`] (a compaction switched it there), so the copy in segment 9 is stale. KEPT: before the grace
 /// from its first moved sighting, and always without the orphan arm (no clock). TAKEN: at the grace, proposed and
