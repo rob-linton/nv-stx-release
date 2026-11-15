@@ -1867,25 +1867,61 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     // SEAM-17 INV-MGT-05: only a compiled registry row is served; SEAM-20 INV-ERR-06: none is the concealed not_found,
     // for a verified caller only
     let Some((row, params)) = route::resolve(&rq.method, path) else {
+        // S1.18 rerun 7 triage: a verified caller's request that matched no compiled row (the path itself is never
+        // logged: it is the caller's text; only its method and length)
+        tracing::warn!(
+            f.listener = "agent.mgmt.cluster",
+            f.route = "unmatched",
+            f.method = rq.method.as_str(),
+            f.path_len = path.len(),
+            f.status = 404,
+            "cluster route: no registry row matched; concealed 404 (a true unknown route, no evaluate asked)"
+        );
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
     };
+    let racks = matches!(
+        row.class,
+        route::RouteClass::ProductDispatch {
+            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
+        }
+    );
+    // S1.18 rerun 7 triage: the racks rows' resolution (the route template, never the path), gated to them only
+    if racks {
+        tracing::warn!(
+            f.listener = "agent.mgmt.cluster",
+            f.route = row.path_template,
+            f.operation = row.operation.0,
+            f.authority_cluster = row.authorities.cluster,
+            f.roles = row.roles.len(),
+            "cluster route: racks row matched"
+        );
+    }
     // SEAM-17 INV-MGT-03: a row not served at cluster authority is misdirected, before any handler
     if !row.authorities.cluster {
+        if racks {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.status = 421,
+                "cluster route: racks row misdirected"
+            );
+        }
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
     // the roles column names node roles only, which never bind a cluster session. Both refuse it (SEAM-17 rulings,
     // nv-stx, 13 and 14 November 2026): the route-registry generator rejects any row with cluster authority and roles,
     // and this AUZ_DENIED stays as defence in depth
     if !row.roles.is_empty() {
+        if racks {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.status = 403,
+                "cluster route: racks row names node roles; AUZ_DENIED"
+            );
+        }
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
-    if matches!(
-        row.class,
-        route::RouteClass::ProductDispatch {
-            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
-        }
-    ) {
+    if racks {
         return racks_route(host, row, params, path, session, request, reverify).await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
@@ -1966,6 +2002,11 @@ async fn racks_route(
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
     let Some(dispatcher) = host.racks_dispatch.clone() else {
+        tracing::warn!(
+            f.route = row.path_template,
+            f.status = 503,
+            "racks route: no racks dispatcher on this host (CP-020 or storage's SCC not wired); 503 EXT_PROVIDER_UNAVAILABLE"
+        );
         return Answer::Refused(Refusal::problem(
             nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
         ));
@@ -2015,9 +2056,15 @@ async fn racks_route(
         }
         Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
         Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
-        Ok(Err(Refused::Unknown(_))) | Err(_) => Answer::Refused(Refusal::problem(
-            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
-        )),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => {
+            tracing::warn!(
+                f.status = 503,
+                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+            );
+            Answer::Refused(Refusal::problem(
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ))
+        }
     }
 }
 
