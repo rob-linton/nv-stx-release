@@ -7,8 +7,9 @@
 //!   CT-MGT-80 row is owed to the daily docs PR).
 //! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-5, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
-//!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
+//!   2026). S4.18 B4 step 7 adds request 13 `development_epoch` (the agent's own mode, 0 = production). The others
+//!   (request 6 path_params, 7 query, 12 trace; response 4 location, 5 operation_id, 7 warnings) are defined by the
+//!   slice that first fills each, at that number; prost skips them.
 //! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
 //!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
 //!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
@@ -52,6 +53,20 @@ pub const METHOD_ROUTE: u16 = 1;
 /// The family's one host method, `0x0101` `metadata.dispatch` (SEAM-16 §3.19.5), as an `nvpv/1` method number; the
 /// SCC origin carries the same code ([`crate::scc::HOST_METHOD_METADATA_DISPATCH`]).
 pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;
+/// (S4.18 B3a; XO GO and the SEAM-17/SEAM-16 owners, 14 November 2026) The family's second host method, `0x0102`
+/// `repository.get`: CP-005 reads one object of its namespace's development-loopback repository through the agent and
+/// storage. The agent lists it only on CP-005's session and only inside an open [`OPERATION_BACKUPS_VERIFY`]
+/// dispatch; the SCC origin carries the same code ([`crate::scc::HOST_METHOD_REPOSITORY_GET`]).
+pub const METHOD_REPOSITORY_GET: u16 = 0x0102;
+/// The route operation inside whose dispatch [`METHOD_REPOSITORY_GET`] is served (SEAM-17 §3.20 [PROPOSED] name).
+pub const OPERATION_BACKUPS_VERIFY: &str = "namespaces.backups.verify";
+/// The operation of a [`METHOD_REPOSITORY_GET`] request's `DispatchRequest`.
+pub const OPERATION_REPOSITORY_GET: &str = "backup.repository.get";
+/// The longest repository-relative key a [`METHOD_REPOSITORY_GET`] request may name, in bytes.
+pub const REPOSITORY_GET_MAX_KEY_BYTES: usize = 512;
+/// The largest reply [`METHOD_REPOSITORY_GET`] carries whole: the `nvpv/1` default `max_body`, 256 KiB (no
+/// `BODY_FOLLOWS` on main); a larger object is `ERR_LIMIT_EXCEEDED` before any body byte, never truncated.
+pub const REPOSITORY_GET_MAX_REPLY_BYTES: usize = 256 << 10;
 
 /// One dispatched management request, host → handler (`nvstx.mgmt.dispatch.v1.DispatchRequest`).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -89,6 +104,13 @@ pub struct DispatchRequest {
     /// monotonic clock (the agent's 4 s).
     #[prost(uint64, tag = "11")]
     pub deadline_unix_ms: u64,
+    /// (S4.18 B4 step 7, the plan's development-mode answer) SEAM-02 `DevelopmentEpoch` of the node whose agent
+    /// accepted the route, when that node is in development mode; 0 = production (or not stated). Filled by the agent
+    /// only, from its own persisted mode state, never from the request. A handler may refuse a development-only input
+    /// (CP-005's `development_loopback` destination) when it is 0; it is never authority on its own: storage still
+    /// judges development from its own configuration. An inner hop leaves it 0 (storage never reads it).
+    #[prost(uint64, tag = "13")]
+    pub development_epoch: u64,
     /// (KMS 2e (ii-a2), nv-stx's SEAM-17/SEAM-02 ruling of 14 November 2026) The `state_generation` of the caller's
     /// Principal `0x04` row at which its cluster session was issued and verified; 0 = absent. The agent fills it only
     /// from a verified cluster session; an inner hop carries the open dispatch's value unchanged.
@@ -107,6 +129,7 @@ impl fmt::Debug for DispatchRequest {
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
             .field("deadline_unix_ms", &self.deadline_unix_ms)
+            .field("development_epoch", &self.development_epoch)
             .field(
                 "principal_state_generation",
                 &self.principal_state_generation,
@@ -621,6 +644,57 @@ pub fn inner_hop_fields(encoded: &[u8]) -> Result<InnerHopFields<'_>, DispatchRe
                 }
             }
             1 | 5 if slot.is_none() => {
+                let n = if wire == 1 { 8 } else { 4 };
+                at = at
+                    .checked_add(n)
+                    .filter(|e| *e <= encoded.len())
+                    .ok_or_else(bad)?;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    Ok(out)
+}
+
+/// (S4.18 B3a; the B3a inner-hop ruling) The raw contents of every field 5 `target_chain` entry of an encoded
+/// `DispatchRequest`, in wire order, without decoding them: the agent compares a nested `repository.get` request's
+/// list with the open dispatch's byte for byte, so a provider can never move a read to another tenant or namespace.
+/// A field 5 that is not length-delimited, more than [`MAX_TARGET_CHAIN`] entries, a group or any truncation is
+/// [`DispatchRefusal::Malformed`].
+///
+/// # Errors
+/// [`DispatchRefusal::Oversize`] over [`MAX_REQUEST_ENCODED_BYTES`]; [`DispatchRefusal::Malformed`].
+pub fn target_chain_fields(encoded: &[u8]) -> Result<Vec<&[u8]>, DispatchRefusal> {
+    if encoded.len() > MAX_REQUEST_ENCODED_BYTES {
+        return Err(DispatchRefusal::Oversize {
+            len: encoded.len(),
+            max: MAX_REQUEST_ENCODED_BYTES,
+        });
+    }
+    let bad = || DispatchRefusal::Malformed;
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < encoded.len() {
+        let key = raw_varint(encoded, &mut at).ok_or_else(bad)?;
+        let (field, wire) = (key >> 3, key & 7);
+        match wire {
+            0 if field != 5 => {
+                raw_varint(encoded, &mut at).ok_or_else(bad)?;
+            }
+            2 => {
+                let len = usize::try_from(raw_varint(encoded, &mut at).ok_or_else(bad)?)
+                    .map_err(|_| bad())?;
+                let end = at.checked_add(len).ok_or_else(bad)?;
+                let v = encoded.get(at..end).ok_or_else(bad)?;
+                at = end;
+                if field == 5 {
+                    if out.len() == MAX_TARGET_CHAIN {
+                        return Err(bad());
+                    }
+                    out.push(v);
+                }
+            }
+            1 | 5 if field != 5 => {
                 let n = if wire == 1 { 8 } else { 4 };
                 at = at
                     .checked_add(n)

@@ -1037,6 +1037,7 @@ pub(crate) async fn product_prestart(
                         descriptor: staged_descriptor,
                         releases: Some(releases),
                     },
+                    crate::scc_metadata::backup_policy::backup_development(cfg),
                     // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
                     start
                         .bootstrap
@@ -1415,6 +1416,13 @@ async fn start_and_serve(
                 size: cfg.size_index,
             })
             .with_audit_reserve_budget(cfg.one_sync_audit_reserve_events)
+            // S6.23 C1: the writer lease, as the instance the bed's holders[] row names (`bed_instance`, required
+            // above), with `[membership]`'s timing
+            .with_member_lease(
+                bed_instance.map(|i| *i.id.as_bytes()),
+                cfg.membership_lease_ttl_ms,
+                cfg.membership_lease_renew_ms,
+            )
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,

@@ -1252,7 +1252,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 27] = [
+const EVERY_PURPOSE: [ScopePurpose; 28] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1275,6 +1275,7 @@ const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::ClusterSessionIssue,
     ScopePurpose::InstallationAdmin,
     ScopePurpose::RoleBindingAdmin,
+    ScopePurpose::BackupPolicyAdmin,
     ScopePurpose::BindingAdmin,
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
@@ -1305,6 +1306,7 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::ClusterSessionIssue
         | ScopePurpose::InstallationAdmin
         | ScopePurpose::RoleBindingAdmin
+        | ScopePurpose::BackupPolicyAdmin
         | ScopePurpose::BindingAdmin
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
@@ -1340,8 +1342,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // 20 since the S1.18 issuer: ClusterAccountLookup and ClusterSessionIssue refuse both operations too; 21 since
     // S4.21: NamespaceAuthzRead refuses both too; 23 since S1.18 (C): AdminAudit and AdminAuditSeal refuse both too;
     // 25 since S2.7 task 3: BindingAdmin and (slice 1) InstallationAdmin refuse both as well; 26 with WP-D3-19 task 2's
-    // LimitsAdmin, which refuses both too
-    assert_eq!(same, 26);
+    // LimitsAdmin, which refuses both too; 27 since S4.18 B4: BackupPolicyAdmin refuses both as well
+    assert_eq!(same, 27);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1556,6 +1558,106 @@ fn kms2e_ii_a2_profile_scope_reaches_its_own_idempotency_record_and_outbox_parti
     // still: no marker, no unchecked operation
     scope_violation(g.marker(&standalone()), "commit marker");
     scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+}
+
+/// S4.18 B4 (SEAM-03 owner nv-stx5): a BackupPolicyAdmin scope inserts its own namespace's BackupPolicy 0xB0 kind 0x01
+/// and Destination 0x0E rows and reads them by key; its actor's 0x0B rows like NamespaceProfileAdmin. DENY: an
+/// overwrite or delete of either, a range read of either, another 0xB0 kind (coverage 0x0C), the profile family 0xC0,
+/// another namespace's rows, another actor's 0x0B, any marker and the unchecked operations.
+#[test]
+fn s418_backup_policy_admin_inserts_only_its_own_policy_and_destination() {
+    use crate::authority::{
+        BackupCoverageKey, BackupPolicyKey, DestinationKey, IdempotencyRecordKey,
+        NamespaceSecurityProfileKey,
+    };
+    use crate::records::backup::BackupCoverage;
+    use crate::records::backup_policy::BackupPolicy;
+    use crate::records::destination::Destination;
+    use crate::records::idempotency::IdempotencyRecord;
+    use crate::records::namespace_security_profile::NamespaceSecurityProfile;
+    use nv_stx_types::id::{BackupPolicyId, CommitId, PrincipalId};
+    let actor = PrincipalId::from_bytes([0x5A; 16]).unwrap();
+    let commit = CommitId::from_bytes([0x77; 16]).unwrap();
+    let mk = |n: u8| {
+        MetadataScope::for_test_backup_policy_as(tenant(), ns(n), commit, deadline(), actor)
+    };
+    let s = mk(2);
+    assert_eq!(s.purpose(), ScopePurpose::BackupPolicyAdmin);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let pol = |sc: &MetadataScope| {
+        BackupPolicyKey {
+            policy: BackupPolicyId::from_bytes([0xB1; 16]).unwrap(),
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let dst = |sc: &MetadataScope| {
+        DestinationKey {
+            dest_id: [0xD5; 16],
+        }
+        .encode(sc)
+        .unwrap()
+    };
+    let (p, d) = (BackupPolicy::default(), Destination::default());
+    // ALLOW: point reads and inserts expecting absent
+    g.get::<BackupPolicy>(&pol(&s)).unwrap();
+    g.get::<Destination>(&dst(&s)).unwrap();
+    g.put::<BackupPolicy>(&pol(&s), &p, Some(None)).unwrap();
+    g.put::<Destination>(&dst(&s), &d, Some(None)).unwrap();
+    let idem = |a: u8| {
+        IdempotencyRecordKey {
+            actor_id: [a; 16],
+            idem_key: "a1b2c3d401020304".into(),
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    g.get::<IdempotencyRecord>(&idem(0x5A)).unwrap();
+    // DENY: overwrites (plain or compare-and-set), deletes, range reads
+    scope_violation(
+        g.put::<BackupPolicy>(&pol(&s), &p, None),
+        "policy overwrite",
+    );
+    scope_violation(
+        g.put::<Destination>(&dst(&s), &d, Some(Some(3))),
+        "destination compare-and-set",
+    );
+    scope_violation(g.delete::<BackupPolicy>(&pol(&s)), "policy delete");
+    scope_violation(g.delete::<Destination>(&dst(&s)), "destination delete");
+    scope_violation(g.scan_of::<BackupPolicy>(), "0xB0 range read");
+    scope_violation(g.scan(0x0E), "0x0E range read");
+    // DENY: another 0xB0 kind (the kernel's coverage row) and the profile family
+    let cov = BackupCoverageKey { namespace: ns(2) }.encode(&s).unwrap();
+    scope_violation(g.get::<BackupCoverage>(&cov), "coverage 0x0C read");
+    scope_violation(
+        g.put::<BackupCoverage>(&cov, &BackupCoverage::default(), Some(None)),
+        "coverage 0x0C insert",
+    );
+    let prof = NamespaceSecurityProfileKey { profile_version: 2 }
+        .encode(&s)
+        .unwrap();
+    scope_violation(g.get::<NamespaceSecurityProfile>(&prof), "0xC0 read");
+    scope_violation(
+        g.put::<NamespaceSecurityProfile>(&prof, &NamespaceSecurityProfile::default(), Some(None)),
+        "0xC0 insert",
+    );
+    // DENY: another namespace's rows, another actor's 0x0B
+    let other = mk(3);
+    scope_violation(
+        g.get::<BackupPolicy>(&pol(&other)),
+        "another namespace's policy",
+    );
+    scope_violation(
+        g.put::<Destination>(&dst(&other), &d, Some(None)),
+        "another namespace's destination",
+    );
+    scope_violation(
+        g.get::<IdempotencyRecord>(&idem(0x5B)),
+        "another actor's 0x0B",
+    );
+    scope_violation(g.marker(&standalone()), "commit marker");
+    scope_violation(g.unchecked(), "lock ahead / guard / fenced read");
+    scope_violation(refuse_grant_scope(&s), "resolve / read snapshot");
 }
 
 /// KMS 2e (ii-a2), nv-stx5's ruling B (and the Principal 0x04 read ruling C needs): a NamespaceProfileAdmin scope makes
