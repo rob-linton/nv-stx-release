@@ -1843,11 +1843,26 @@ pub enum ReleaseOutcome {
     },
     /// The record, the victim's entry, its lease row or a window row changed since the observation: nothing written.
     Changed,
+    /// S6.23 M6a (XO MAJOR, nv-stx3 option 2): on a record not `created_on_empty`, the victim has a window row and no
+    /// lease row (a process from before the protocol may be writing it): never released, nothing written.
+    NotAllowed,
+}
+
+/// BED ONLY (S6.23 M6a, the per-victim release rule decided inside the release's transaction over the values it read
+/// locked): a member may be released when the record was `created_on_empty`, or it has a MemberLease `0x21` row (a
+/// process of the protocol held a lease, so it sees the fence), or it has no NodeWindow `0x1B` row in any bed
+/// namespace (nothing of it to settle). A member with window rows and no lease row may be a pre-protocol writer, which
+/// never sees a release: never released.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: bool) -> bool {
+    created_on_empty || lease_row || !window_rows
 }
 
 /// BED ONLY (S6.23 M6a): the pure half of [`TikvAuthority::bed_release_member`] over the values read locked: the record
 /// (`(key, value)`), the victim's lease row and its window rows (`(scope, key, value)` per namespace). Refuses
-/// ([`ReleaseOutcome::Changed`]) unless the record is at `expected` and every revision equals `seen`'s, then writes the
+/// ([`ReleaseOutcome::Changed`]) unless the record is at `expected` and every revision equals `seen`'s, and
+/// ([`ReleaseOutcome::NotAllowed`]) unless [`release_allowed`] admits the victim over these values, then writes the
 /// record as [`released_record`] at the lease row's generation (0 without one) under [`check_release`], the lease row
 /// fenced at its generation, and each window row [`NodeWindow::settled_by_release`] at TSO `s`, each at its next revision.
 ///
@@ -1893,6 +1908,14 @@ pub(crate) fn release_apply(
     // SEAM-03 INV-MD-16: written only over exactly what the observer saw unchanged for T
     if rev != expected || now != seen {
         return changed;
+    }
+    // S6.23 M6a: the per-victim rule over what this transaction read locked, never the observer's word
+    if !release_allowed(
+        old.created_on_empty,
+        row.is_some(),
+        rows.iter().any(Option::is_some),
+    ) {
+        return Ok((ReleaseOutcome::NotAllowed, Vec::new()));
     }
     let fenced_at = row.as_ref().map_or(0, |(r, _)| r.generation);
     let Some(new) = released_record(&old, victim, fenced_at) else {
@@ -2020,6 +2043,51 @@ pub struct TikvAuthority {
     /// S6.28 step 2: whether ObjectHead rows are stored in their object group (metadata layout 4), set from the
     /// recorded layout by [`TikvAuthority::check_metadata_layout`] before anything is served; layout 3 until then.
     heads_grouped: std::sync::atomic::AtomicBool,
+    /// S6.23 M6a: this process's membership fence on its write commits (a bed storage node's, set once before its start
+    /// replay, [`TikvAuthority::bed_install_member_fence`]); unset everywhere else.
+    #[cfg(feature = "bed-config-source")]
+    member_fence: OnceLock<MemberFence>,
+}
+
+/// BED ONLY (S6.23 M6a, review HIGH-2: a released process never commits a publication over a later DELETE): the node
+/// whose MemberLease `0x21` row fences this process's write commits, the freshness bound `fresh_ms` (the lease's
+/// self-fence bound L) and the commit TSO of this process's last own lease write (0: none known, as in a start replay,
+/// which runs before the lease).
+///
+/// The check (`TikvTxn::commit_many`, after every lock of the transaction is held and before its prewrite): a fresh TSO
+/// `X`, then, unless [`fence_needs_read`] says `X` is within `fresh_ms` of that lease write, the own row read at `X`;
+/// a fenced row ([`MemberLease::fenced_at_generation`] non-zero: a release committed before `X`) refuses the commit
+/// `MD_INSTANCE_FENCED` with nothing written. Why `X` and not the start timestamp: publication is pessimistic, and a
+/// lock that loses to a newer write is taken again at a fresh `for_update_ts` and reads the newest value
+/// (`TikvTxn::lock_batch`), so a transaction begun before a release can still lock and read the head a later DELETE
+/// left. Every lock of this transaction (the ObjectHead's included) is held at a `for_update_ts` below `X`; a release
+/// committing after `X` is followed by any DELETE of the key, whose own locking read of the head waits on this lock,
+/// so that DELETE orders after this commit (or rolls this transaction back once its lock TTL ran out).
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug)]
+pub(crate) struct MemberFence {
+    node: [u8; 16],
+    fresh_ms: u64,
+    renewed_ts: AtomicU64,
+    logged: std::sync::atomic::AtomicBool,
+}
+
+/// BED ONLY (S6.23 M6a): whether a commit whose fence TSO is `x_ts` must read its own lease row: no own lease write is
+/// known (`renewed_ts` 0), or `x_ts` is `fresh_ms` or more (TSO physical milliseconds) past it. Within `fresh_ms` no
+/// release can have committed: the observer must see the row unchanged for T (`membership.release_after_ms`, above the
+/// self-fence bound plus a margin) from at or after that write's commit before its release transaction starts.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn fence_needs_read(x_ts: u64, renewed_ts: u64, fresh_ms: u64) -> bool {
+    renewed_ts == 0 || (x_ts >> 18).saturating_sub(renewed_ts >> 18) >= fresh_ms
+}
+
+/// BED ONLY (S6.23 M6a): whether an own MemberLease row read by the fence says a release fenced this node (absent: no
+/// process of the protocol ever held it, so no one-sync ack of it exists to protect).
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn member_row_fenced(row: Option<&MemberLease>) -> bool {
+    row.is_some_and(|r| r.fenced_at_generation != 0)
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -2417,7 +2485,13 @@ impl TikvAuthority {
         // a concurrent writer of the row surfaces here as MD_CONFLICT; an undetermined commit is the store's
         // unavailable class: the holder then extends nothing and its next renewal re-reads the row by generation
         match txn.commit().await {
-            Ok(_) => Ok(answer),
+            Ok(ts) => {
+                // S6.23 M6a: the anchor of this process's membership fence (a release needs this row unchanged for T)
+                if let (MemberLeaseCas::Written { .. }, Some(ts)) = (&answer, ts) {
+                    self.note_own_lease_write(&node, ts.version());
+                }
+                Ok(answer)
+            }
             Err(e) => {
                 let _ = txn.rollback().await;
                 Err(map_client_error(&e, None))
@@ -2692,6 +2766,65 @@ impl TikvAuthority {
         .await
     }
 
+    /// BED ONLY (S6.23 M6a, review HIGH-2): from now on every write commit of this authority is fenced by `node`'s
+    /// MemberLease row ([`MemberFence`]), fresh for `fresh_ms` (the lease's self-fence bound L) after each of this
+    /// process's own lease writes. Storage installs it once, before its start replay publishes anything; a second call
+    /// changes nothing.
+    #[cfg(feature = "bed-config-source")]
+    pub fn bed_install_member_fence(&self, node: nv_stx_types::id::NodeId, fresh_ms: u64) {
+        let _ = self.member_fence.set(MemberFence {
+            node: *node.as_bytes(),
+            fresh_ms,
+            renewed_ts: AtomicU64::new(0),
+            logged: std::sync::atomic::AtomicBool::new(false),
+        });
+    }
+
+    /// The fence of a write commit ([`MemberFence`]): called with every lock of the transaction held, before its
+    /// prewrite. No fence installed: nothing.
+    ///
+    /// # Errors
+    /// `MD_INSTANCE_FENCED` when the own lease row is fenced (nothing is written; the caller keeps its record for M6b);
+    /// a row that does not decode; the metadata store's (fail closed: the commit is not made).
+    #[cfg(feature = "bed-config-source")]
+    async fn check_member_fence(&self) -> Result<(), MdError> {
+        let Some(f) = self.member_fence.get() else {
+            return Ok(());
+        };
+        // X: a TSO taken now, after every lock of the transaction (each lock's for_update_ts is below it)
+        let (x, mut snap) = self.snapshot_at(None).await?;
+        if !fence_needs_read(x, f.renewed_ts.load(Ordering::Acquire), f.fresh_ms) {
+            return Ok(());
+        }
+        let key = member_lease_key(&f.node)?;
+        let row = match PolicySnapshot::get(&mut snap, key.clone()).await? {
+            None => None,
+            Some(v) => Some(decode_member_lease(&key, &v)?.0),
+        };
+        if !member_row_fenced(row.as_ref()) {
+            return Ok(());
+        }
+        if !f.logged.swap(true, Ordering::AcqRel) {
+            tracing::error!(
+                code = %md::MD_INSTANCE_FENCED,
+                fenced_at_generation = row.as_ref().map_or(0, |r| r.fenced_at_generation),
+                "S6.23 M6a: this node was released (its MemberLease row is fenced); its write commits are refused \
+                 with nothing written, its unpublished records kept for M6b (logged once)"
+            );
+        }
+        Err(NvStxError::builder(md::MD_INSTANCE_FENCED).build())
+    }
+
+    /// Notes the commit TSO of this process's own lease write of `node` (a fence's freshness anchor; the newest wins).
+    #[cfg(feature = "bed-config-source")]
+    fn note_own_lease_write(&self, node: &nv_stx_types::id::NodeId, commit_ts: u64) {
+        if let Some(f) = self.member_fence.get()
+            && f.node == *node.as_bytes()
+        {
+            f.renewed_ts.fetch_max(commit_ts, Ordering::AcqRel);
+        }
+    }
+
     /// Storage's crash replay's lock sweep (the bench (A) crash replay, XO 9 November 2026; every build since S1.23
     /// P3b-2): every lock of `scope`'s key range of a
     /// transaction started at or before `upto` (a fresh TSO when `None`) is handed to the client's reader resolution
@@ -2800,6 +2933,8 @@ impl TikvAuthority {
             gc: None,
             time_writer: None,
             heads_grouped: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "bed-config-source")]
+            member_fence: OnceLock::new(),
         }
     }
 
@@ -4378,6 +4513,13 @@ impl GuardedTxn for TikvTxn<'_> {
             return Err(self.abort(e).await);
         }
         self.phases.apply_us = us_since(t);
+        // S6.23 M6a (review HIGH-2): a released process commits no write; checked with every lock held, before prewrite
+        #[cfg(feature = "bed-config-source")]
+        if muts > 0
+            && let Err(e) = self.owner.check_member_fence().await
+        {
+            return Err(self.abort(e).await);
+        }
         // XO condition 3 (D36 pg): from here the commit may land whatever this future sees, so the attempted keys are
         // marked even if it is dropped before `settle` (`PendingRevoke`'s drop)
         let owner = self.owner;

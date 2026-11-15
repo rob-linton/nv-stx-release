@@ -27,7 +27,10 @@
 //! S6.23 M6a: a joined node's lease pass also runs the real release observer (`membership::release_pass`, T = twice the
 //! lease TTL, the sim's own hook) over CP-019's release rule; a released node's restart rejoins when its replay left
 //! nothing unpublished. Scripted scenarios (`model::Scenario`) give one seeded node a fate: never boots, crashes for
-//! good, crashes and returns, or is cut off with its process running and healed after its release.
+//! good, crashes and returns, or is cut off with its process running and healed after its release. The store applies
+//! CP-019's per-victim release rule and its membership fence on every publication (review HIGH-2: no read within L of
+//! the process's own last lease write on TiKV time, else its own lease row; fenced refuses), and the record is created
+//! `created_on_empty` or not (`Cfg::created_on_empty`, the real-bed case).
 //!
 //! Nightly: `NV_STX_SIM_SEEDS=10000 NV_STX_SIM_FROM=1000000 cargo test -p nv-stx-storage --features
 //! bed-config-source,bed-file-identity -- --ignored s623_p1_sim_nightly` (through remote-cargo).
@@ -111,6 +114,8 @@ fn cfg(seed: u64, faults: bool) -> Cfg {
         mutate_seen: false,
         m4_gate: true,
         scenario: Scenario::Random,
+        created_on_empty: true,
+        no_member_fence: false,
     }
 }
 
@@ -187,10 +192,17 @@ const SCENARIO_SEEDS: u64 = 100;
 /// holds S1, S2, S3 (accepting exactly the acks a release covered), M8 (with the release transition), A1, R1 and L1;
 /// the summed counts.
 fn scenario_holds(scenario: Scenario) -> Counts {
+    scenario_holds_on(scenario, true)
+}
+
+/// [`scenario_holds`] on a record created `created_on_empty` or not (S6.23 M6a: a normal bed's source names its
+/// namespaces, so its record is not, and only the per-victim rule releases).
+fn scenario_holds_on(scenario: Scenario, created_on_empty: bool) -> Counts {
     let mut c = Counts::default();
     for r in par(0, SCENARIO_SEEDS, |x| {
         run(Cfg {
             scenario,
+            created_on_empty,
             ..cfg(seed(x), false)
         })
     }) {
@@ -218,8 +230,9 @@ fn s623_m6a_sim_a_member_that_crashes_forever_is_released() {
     assert!(c.releases > 0 && c.covered_acks > 0, "{c:?}");
 }
 
-/// S6.23 M6a (c): a released member comes back: its replay publishes its acks (late), it re-acquires its fenced lease
-/// row at a new generation and rejoins (Fenced -> Joining), Active at the end (L1).
+/// S6.23 M6a (c): a released member comes back. Its replay publishes nothing its release covered (the membership fence,
+/// review HIGH-2, R2): with nothing left unpublished it re-acquires its fenced lease row at a new generation and rejoins
+/// (Fenced -> Joining), Active at the end (L1); with a write held it keeps C1's stop (M6b).
 #[test]
 fn s623_m6a_sim_a_released_member_that_returns_rejoins() {
     let c = scenario_holds(Scenario::Returns);
@@ -235,6 +248,55 @@ fn s623_m6a_sim_a_released_member_that_returns_rejoins() {
 fn s623_m6a_sim_a_partitioned_member_is_released_and_never_acks_after() {
     let c = scenario_holds(Scenario::Partitioned);
     assert!(c.running_releases > 0, "{c:?}");
+}
+
+/// S6.23 M6a, the real-bed case (the record NOT `created_on_empty`: the bed source names its namespaces): every scripted
+/// fate still holds every rule, and the per-victim rule releases there (a never-booted seed: no lease row, no window
+/// row; a member whose lease row was seen), a running process included.
+#[test]
+fn s623_m6a_sim_named_namespace_beds_release_by_the_per_victim_rule() {
+    let mut c = Counts::default();
+    for s in [
+        Scenario::NeverBoots,
+        Scenario::CrashForever,
+        Scenario::Returns,
+        Scenario::Partitioned,
+    ] {
+        c.add(&scenario_holds_on(s, false));
+    }
+    assert!(
+        c.releases > 0 && c.never_booted_releases > 0 && c.running_releases > 0,
+        "{c:?}"
+    );
+}
+
+/// S6.23 M6a (review HIGH-2): a released process's own replay and its healed pipeline are refused by the membership
+/// fence (R2 holds in the scenario runs above), and the checker bites: with the fence off (sim store switch), a covered
+/// write is published after its release (R2) on some seed of the returning or partitioned scenarios.
+#[test]
+fn s623_m6a_sim_the_member_fence_refuses_and_the_checker_bites_without_it() {
+    let mut c = scenario_holds(Scenario::Returns);
+    c.add(&scenario_holds(Scenario::Partitioned));
+    assert!(c.fence_refusals > 0, "{c:?}");
+    let hit = [Scenario::Returns, Scenario::Partitioned]
+        .into_iter()
+        .find_map(|scenario| {
+            par(0, SCENARIO_SEEDS, |x| {
+                run(Cfg {
+                    scenario,
+                    no_member_fence: true,
+                    ..cfg(seed(x), false)
+                })
+                .err()
+            })
+            .into_iter()
+            .flatten()
+            .find(|e| e.contains(": R2 violated"))
+        });
+    assert!(
+        hit.is_some(),
+        "no seed published a covered write with the fence off"
+    );
 }
 
 /// The first of the fixed seeds whose run under `broken` fails with a message containing one of `rules`, scanned in

@@ -1408,13 +1408,15 @@ impl<S: ExecSource> ExecHost<S> {
         // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
         // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
         // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
-        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished
+        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished (a record the membership
+        // fence refused included: a rejoin unfences the row, and a later start would publish it)
         let left = self.left_unpublished.take();
+        let fenced = self.left_unpublished.fenced();
         self.start_lease(
             bench,
             node.as_ref().ok().copied(),
             &namespaces,
-            left.is_empty(),
+            left.is_empty() && !fenced,
         );
         let Ok(node) = node else {
             return;
@@ -1983,6 +1985,21 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // followed by a start with it off still publishes every answered PUT; the switch only chooses how new PUTs
         // are written
         {
+            // S6.23 M6a (review HIGH-2): a node of the membership fences its write commits on its own MemberLease row
+            // BEFORE its replay publishes anything: a released node's replay (and, later, its live publication) commits
+            // nothing over a DELETE committed after its release; its records are kept and their buckets held (M6b)
+            #[cfg(feature = "bed-config-source")]
+            if let Some(b) = self.bench.as_ref()
+                && let Some((holders, _)) = self.source.window_source()
+                && super::bench_ack::starts_window(b, holders)
+                && let Ok(node) =
+                    nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
+            {
+                let fresh_ms = super::membership::self_fence_bound_ms(self.member_lease.1);
+                self.meta
+                    .authority()
+                    .bed_install_member_fence(node, fresh_ms);
+            }
             // both run on their own thread: this one is inside the runtime, where `block_on` panics. A failed attempt is
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
             let (scopes, upto) = super::bench_ack::replay_until_done(

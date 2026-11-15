@@ -280,6 +280,9 @@ pub(crate) trait ReplayPort {
     /// refused, a writer lock refused its publication, or it was quarantined), so this node's window rows keep the
     /// bucket listed until a start publishes it ([`LeftUnpublished`]). A port without a window keeps nothing.
     fn left_unpublished(&self, _bucket: BucketId) {}
+    /// S6.23 M6a (review HIGH-2): the membership fence refused an answered PUT's replayed publication (this node was
+    /// released): kept for M6b, its bucket not listed, and the start does not rejoin ([`LeftUnpublished::note_fenced`]).
+    fn left_fenced(&self) {}
     /// S6.23 (review M4): `job`, an answered PUT a writer lock refused at this start's replay (left for a later start),
     /// noted for its key's DELETE on this node to withdraw ([`GivenUp::note_kept`]). A port without a registry keeps
     /// nothing.
@@ -620,8 +623,16 @@ pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
 /// quarantined record, which a later start may publish). A cluster node's window rows keep each one listed for the life
 /// of the process (`NodeWindows::hold_replayed`), so another node never serves a read of the bucket around such a
 /// write, nor commits a DELETE, lock change or DeleteBucket there that the later start's publication would undo. Filled by the attempt that succeeded: each attempt starts empty.
+///
+/// S6.23 M6a (review HIGH-2): the second field says the replay kept a record CP-019's membership fence refused (this
+/// node was released). Its bucket is NOT listed: the fence keeps it from ever publishing (until M6b reconciles it), so
+/// the hold would protect nothing and only undo the release (another node's reads and DELETEs proceed, as the release
+/// allowed); but the process does not rejoin, as a rejoin unfences the lease row and a later start would publish it.
 #[derive(Default)]
-pub(crate) struct LeftUnpublished(std::sync::Mutex<std::collections::BTreeSet<BucketId>>);
+pub(crate) struct LeftUnpublished(
+    std::sync::Mutex<std::collections::BTreeSet<BucketId>>,
+    std::sync::atomic::AtomicBool,
+);
 
 impl LeftUnpublished {
     fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<BucketId>> {
@@ -635,9 +646,21 @@ impl LeftUnpublished {
         self.set().insert(bucket);
     }
 
-    /// Forgets every bucket (a new start attempt).
+    /// S6.23 M6a: notes a record the membership fence refused (kept, its bucket not listed).
+    pub(crate) fn note_fenced(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// S6.23 M6a: whether a record the membership fence refused was kept (the start must not rejoin).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn fenced(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Forgets every bucket and the fence mark (a new start attempt).
     pub(crate) fn clear(&self) {
         self.set().clear();
+        self.1.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// The buckets noted, leaving none.
@@ -1641,6 +1664,23 @@ fn replay_one(
                         // SEAM-05 INV-IO-21: S6.23, a writer lock refused it over an absent marker: nothing was
                         // written and the marker stays absent, so it is left for a later start (counted refused: its
                         // segments stay off the replay floor and held from the sweep), never counted as published
+                        // S6.23 M6a (review HIGH-2): CP-019's membership fence refused it (this node was released):
+                        // nothing written, its record kept (counted refused: its segments stay off the replay floor),
+                        // its bucket NOT held (the fence keeps it unpublished; the release let the others go on), and
+                        // this start does not rejoin (M6b reconciles it)
+                        Err(e) if super::bench_ack::member_fenced(&e) => {
+                            tracing::error!(
+                                namespace = %live.scope.namespace,
+                                bucket = ?job.put.bucket,
+                                commit_id = %hex16(job.commit_id.as_bytes()),
+                                code = %e.code(),
+                                "BENCH REPLAY: this node was released; an answered PUT's replayed publication is \
+                                 refused (marker absent, record kept off the replay floor for M6b, no rejoin)"
+                            );
+                            out.refused = out.refused.saturating_add(1);
+                            port.left_fenced();
+                            return Ok(());
+                        }
                         Err(e) if super::bench_ack::writer_lock_refusal(&e) => {
                             tracing::error!(
                                 namespace = %live.scope.namespace,
@@ -1768,6 +1808,9 @@ impl ReplayPort for MdReplay<'_> {
     }
     fn left_unpublished(&self, bucket: BucketId) {
         self.left.note(bucket);
+    }
+    fn left_fenced(&self) {
+        self.left.note_fenced();
     }
     fn kept(&self, job: &Job) {
         self.given_up.note_kept(job);

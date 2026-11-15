@@ -157,6 +157,14 @@ impl MembershipPort for Record {
         if rev != expected || now.revisions() != seen.revisions() {
             return Ok(ReleaseOutcome::Changed);
         }
+        // the per-victim rule over the rows read here, never the observer's word
+        if !nv_stx_cp_019_tikv_metadata::authority::release_allowed(
+            old.created_on_empty,
+            now.lease.is_some(),
+            now.windows.iter().any(Option::is_some),
+        ) {
+            return Ok(ReleaseOutcome::NotAllowed);
+        }
         let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
         let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
             return Ok(ReleaseOutcome::Changed);
@@ -844,23 +852,103 @@ fn s623_m6a_a_heartbeating_member_is_never_released_and_a_silent_one_is() {
     assert_eq!(lease.releases().1.unwrap().pending_buckets, 2);
 }
 
-/// S6.23 M6a, the branch point both ways (nv-stx3 B1): a fresh bed's record releases; a migrated cluster's never does
-/// (a pre-M process cannot see the settle), with or without a lease row seen, and a store-level run of 3 T keeps the
-/// migrated cluster's silent seed Declared-seeded.
+/// S6.23 M6a, the decided per-victim rule (XO MAJOR, nv-stx3 option 2) on a record NOT `created_on_empty` (the bed
+/// source names its namespaces, as every normal bed's does): the observer's filter, and the store's release decides it
+/// again over what it reads.
 #[test]
-fn s623_m6a_the_migrated_cluster_rule_both_ways() {
+fn s623_m6a_the_per_victim_rule_both_ways() {
     use super::membership::release_allowed;
-    assert!(release_allowed(true, false) && release_allowed(true, true));
-    assert!(!release_allowed(false, false) && !release_allowed(false, true));
+    assert!(release_allowed(true, false, true));
+    assert!(release_allowed(false, true, true) && release_allowed(false, false, false));
+    assert!(!release_allowed(false, false, true));
+}
+
+/// S6.23 M6a XO test (1): a named-namespace bed (record `created_on_empty` false) whose seeded member never booted (no
+/// lease row, no window row) releases it after T (DENY: not at T - 1 ms), and the peer goes Active and serves.
+#[test]
+fn s623_m6a_a_named_namespace_bed_releases_a_never_booted_seed_and_goes_active() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let w = gated_window(&ack, &lease);
+    let j = join(&store, &[X, Y], false);
+    pass_at(&store, &lease, &j, 1_000);
+    assert!(!store.get().0.created_on_empty);
+    pass_at(&store, &lease, &j, 1_000 + t_ms() - 1);
+    assert_eq!(
+        state_of(&store, Y),
+        MemberState::DeclaredSeeded,
+        "DENY: not before T"
+    );
+    pass_at(&store, &lease, &j, 1_000 + t_ms());
+    assert_eq!(state_of(&store, Y), MemberState::Fenced);
+    assert_eq!(lease.releases().0, 1);
+    pass_at(&store, &lease, &j, 2_000 + t_ms());
+    assert!(lease.active(), "Active with no operator step");
+    assert!(w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+}
+
+/// S6.23 M6a XO test (2) DENY: on a named-namespace bed a member with a window row from before and no lease row (a
+/// possible pre-protocol writer) is never released, however long it stays silent (4 T), and the peer stays Joining;
+/// the store's own rule refuses it too when asked directly (`NotAllowed`, nothing written).
+#[test]
+fn s623_m6a_a_member_with_window_rows_and_no_lease_is_never_released() {
     let clock = Arc::new(Clock::default());
     let store = Arc::new(Record::default());
     let (_ack, lease) = bed_lease(X, &clock);
     let j = join(&store, &[X, Y], false);
-    for k in 0..4 {
+    let row = NodeWindow {
+        node: Y.to_vec(),
+        s: 10,
+        mark: 5,
+        buckets: vec![vec![1; 16]],
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    store.windows.lock().unwrap().insert(Y, (row, 1));
+    for k in 0..5 {
         pass_at(&store, &lease, &j, k * t_ms());
     }
     assert_eq!(state_of(&store, Y), MemberState::DeclaredSeeded);
     assert_eq!(lease.releases().0, 0);
+    assert!(!lease.active());
+    let (_, rev) = store.get();
+    let seen = store.activity(&[id(Y)]).unwrap().1.remove(0);
+    assert_eq!(
+        store.release(id(X), id(Y), rev, &seen).unwrap(),
+        ReleaseOutcome::NotAllowed
+    );
+    assert_eq!(store.get().1, rev, "nothing written");
+}
+
+/// S6.23 M6a XO test (3) ALLOW: on a named-namespace bed an M-aware member (its lease row seen, its window row present)
+/// that goes silent for T is released: its lease row fenced, its window row settled.
+#[test]
+fn s623_m6a_an_m_aware_member_on_a_named_namespace_bed_is_released() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], false);
+    pass_at(&store, &lease, &j, 0);
+    join_once(&j, id(Y), 2, &*clock).unwrap();
+    store.renew(Y);
+    let row = NodeWindow {
+        node: Y.to_vec(),
+        s: 10,
+        mark: 5,
+        buckets: vec![vec![1; 16]],
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    store.windows.lock().unwrap().insert(Y, (row, 1));
+    pass_at(&store, &lease, &j, 1);
+    pass_at(&store, &lease, &j, 1 + t_ms());
+    assert_eq!(state_of(&store, Y), MemberState::Fenced);
+    assert_eq!(store.leases.lock().unwrap()[&Y].fenced_at_generation, 1);
+    assert!(store.windows.lock().unwrap()[&Y].0.buckets.is_empty());
+    assert_eq!(lease.releases().1.unwrap().pending_buckets, 1);
 }
 
 /// S6.23 M6a (R2, B2): T's config rule: the floor, and above the self-fence bound L = TTL - 1 s plus 10 s.

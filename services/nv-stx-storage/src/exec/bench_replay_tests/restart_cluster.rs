@@ -172,6 +172,10 @@ impl ReplayPort for Proc<'_> {
         self.left.note(bucket);
     }
 
+    fn left_fenced(&self) {
+        self.left.note_fenced();
+    }
+
     // as `MdReplay` notes them (the replay's quarantine and context-refusal branches, then its writer-lock refusal)
     fn given_up(
         &self,
@@ -636,6 +640,92 @@ fn s623_a_live_writer_lock_refusal_stays_off_the_floor_and_the_restart_replays_i
         Some((gen_id(1), commit_of(1))),
         "the acked k1 reads back"
     );
+}
+
+/// S6.23 M6a review HIGH-2 (a), the restart of a released node: X answered k1 one-sync and crashed unpublished; X was
+/// released (its holds settled), and a DELETE of k1 on Y answered over nothing (k1 has no head, no marker). X restarts:
+/// CP-019's membership fence refuses its replayed publication (`MD_INSTANCE_FENCED`, as the double answers it, nothing
+/// written), at this start and the next. DENY (no resurrection): k1 never reads back, its marker stays absent. Its record
+/// is kept (refused, never counted published: its segment stays off the replay floor) and marked fenced, so the start
+/// does not rejoin (M6b reconciles it); its bucket is not held again (the fence keeps k1 unpublished, and Y goes on as
+/// the release allowed).
+#[test]
+fn s623_m6a_a_released_nodes_restart_never_republishes_and_keeps_its_record() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = x_crashes_with_bucket_listed(scope);
+    let reader = job_of(meta(BUCKET, b"k1", 1, 100));
+    for at in [10, 20] {
+        let released = Proc {
+            lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+            ..Proc::new(&mem)
+        };
+        let r = replay(&released, &live(), vec![meta(BUCKET, b"k1", 1, 100)], at);
+        assert_eq!((r.published, r.refused), (0, 1), "start at {at}");
+        assert!(!floor_may_advance(&r), "the record is kept off the floor");
+        assert_eq!(
+            ReplayPort::marker(&released, &reader).unwrap(),
+            MarkerState::Absent
+        );
+        assert_eq!(read_back(&mem, &reader, b"k1"), None, "k1 stays deleted");
+        assert!(released.left.fenced(), "kept for M6b: no rejoin");
+        let w = start_window(&map, &released, scope);
+        assert_eq!(
+            map.row(&scope).unwrap().0.buckets.len(),
+            0,
+            "not held again"
+        );
+        assert!(y_passes(&map, &scope));
+        drop(w);
+    }
+    assert!(
+        mem.rows_of::<ObjectVersion>().is_empty(),
+        "no version written"
+    );
+}
+
+/// S6.23 M6a review HIGH-2 (b), the live pipeline of a released process (cut off past its release, then healed): its
+/// queued one-sync publication of k1, started after the release, is refused by CP-019's membership fence (as the double
+/// answers it): the settle never retries it (it would never succeed) and never withdraws it, nothing is written, the
+/// answer stays `Ok` (the client has it) and the namespace stays off the replay floor (the record kept for M6b); BUCKET
+/// is not held once the place is released (the fence keeps k1 unpublished, and Y goes on as the release allowed).
+#[test]
+fn s623_m6a_a_released_processes_live_publication_is_refused_and_kept() {
+    let mem = Mem::default();
+    let scope = live().scope;
+    let map = Arc::new(MapPort::with(|_| {}));
+    let ack = object_meta_gate(None, true).expect("one-sync");
+    let w = Arc::new(NodeWindows::new(
+        NodeId::from_bytes(X).unwrap(),
+        Arc::clone(&map) as _,
+    ));
+    w.ready();
+    ack.set_window(Arc::clone(&w));
+    let ticket = ack.admit(tid(BUCKET), b"k1").unwrap();
+    assert!(w.ensure_listed(&scope, tid(BUCKET), &*ack));
+    let job = job_of(meta(BUCKET, b"k1", 1, 100));
+    let released = Proc {
+        lock: Some(nv_stx_errors::md::MD_INSTANCE_FENCED),
+        ..Proc::new(&mem)
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let t = Instant::now();
+    publish_answered(&released, rt.handle(), &job, &ack).expect("Ok: the client has its answer");
+    assert!(t.elapsed() < Duration::from_secs(5), "never retried");
+    ack.finish(&ticket);
+    assert_eq!(ack.answered_publications_lock_refused(), 1);
+    assert_eq!(read_back(&mem, &job, b"k1"), None, "nothing written");
+    assert!(ack.floor_holds(scope.tenant.as_bytes(), scope.namespace.as_bytes()));
+    w.tick(&*ack, Instant::now() + Duration::from_secs(3600));
+    assert_eq!(
+        map.row(&scope).unwrap().0.buckets.len(),
+        0,
+        "BUCKET not held"
+    );
+    assert!(y_passes(&map, &scope));
 }
 
 /// S6.23 M1 (universal participation), 1 -> 2: node X runs on a ONE-holder bed config (it is the whole cluster) and acks

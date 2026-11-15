@@ -246,6 +246,10 @@ pub(super) enum Cov {
     UnknownRefused,
     /// S6.23 M6a: a released node's process re-acquired its fenced lease row at a new generation.
     Rejoined,
+    /// S6.23 M6a (review HIGH-2): CP-019's membership fence refused a released process's publication.
+    FenceRefused,
+    /// S6.23 M6a: a start's replay kept a place the membership fence refused (not listed; the start does not rejoin).
+    FencedLeft,
 }
 
 /// The store: one namespace's NodeWindow rows, the member lease rows, the membership record, the published objects
@@ -267,6 +271,10 @@ struct Place {
     /// The order TSO; 0 until stamped.
     t: u64,
     vid: u64,
+    /// S6.23 M6a (review HIGH-2): the membership fence refused its publication in this process: kept on the pool (its
+    /// record, for M6b), never retried by this process and never listed (product: `BenchAck::keep_fenced`, the
+    /// replay's `left_fenced`).
+    fenced: bool,
 }
 
 /// A node's local pool: the places of its writes not yet published. It survives a crash unless the media is lost.
@@ -283,7 +291,7 @@ impl PendingPlaces for Pool {
     fn pending_in(&self, buckets: &BTreeSet<BucketId>) -> (BTreeSet<BucketId>, Option<u64>) {
         let mut busy = BTreeSet::new();
         let mut floor: Option<u64> = None;
-        for p in self.lock().iter() {
+        for p in self.lock().iter().filter(|p| !p.fenced) {
             let b = bid(bucket_of(p.key));
             if buckets.contains(&b) {
                 busy.insert(b);
@@ -345,6 +353,11 @@ pub(super) struct Cfg {
     pub(super) m4_gate: bool,
     /// S6.23 M6a: a scripted fate for node [`VICTIM`] (faults off, short lease, renewals paced), or none.
     pub(super) scenario: Scenario,
+    /// S6.23 M6a: the record is created `created_on_empty` (a bed source naming no namespace); false: a normal bed,
+    /// where only the per-victim rule releases.
+    pub(super) created_on_empty: bool,
+    /// Bite switch (sim store only): CP-019's membership fence is off, so a released process's publications commit.
+    pub(super) no_member_fence: bool,
 }
 
 /// S6.23 M6a: the node a scenario scripts.
@@ -407,9 +420,19 @@ struct Port {
     i: usize,
     /// This process's lease acquire replaced another generation's row.
     took_over: AtomicBool,
+    /// S6.23 M6a: TiKV time (ms) of this process's last own lease write (0: none), CP-019's fence anchor.
+    renewed_ms: AtomicU64,
 }
 
 impl Port {
+    /// S6.23 M6a: notes a committed own lease write's TiKV time (CP-019 `note_own_lease_write`).
+    fn noted(&self, w: &World, a: &LeaseCas) {
+        if matches!(a, LeaseCas::Written { .. }) {
+            self.renewed_ms
+                .store(w.now_us.load(Ordering::Acquire) / 1000, Ordering::Release);
+        }
+    }
+
     /// One port call: the yield point first (another lane may run, a fault may land on this node), then the call
     /// unless the node is cut off, then possibly a crash with the call committed.
     fn call<T>(&self, f: impl FnOnce(&World) -> Result<T, NvStxError>) -> Result<T, NvStxError> {
@@ -587,6 +610,7 @@ impl LeasePort for Port {
                 let a = lease_answer(&mut db, node, step);
                 drop(db);
                 w.lease_written(self.i, &a);
+                self.noted(w, &a);
                 if matches!(
                     a,
                     LeaseCas::Written {
@@ -623,6 +647,7 @@ impl LeasePort for Port {
                 let a = lease_answer(&mut db, node, step);
                 drop(db);
                 w.lease_written(self.i, &a);
+                self.noted(w, &a);
                 Ok(a)
             },
         )
@@ -659,6 +684,7 @@ impl LeasePort for Port {
                 let a = lease_answer(&mut db, node, step);
                 drop(db);
                 w.lease_written(self.i, &a);
+                self.noted(w, &a);
                 w.cov(self.i, Cov::Rejoined);
                 self.took_over.store(true, Ordering::Release);
                 Ok(a)
@@ -756,6 +782,14 @@ impl MembershipPort for Port {
                 let now = activity_of(&db, &victim);
                 if rev != expected || now.revisions() != seen.revisions() {
                     return Ok(ReleaseOutcome::Changed);
+                }
+                // the per-victim rule over the rows read in the step, never the observer's word
+                if !nv_stx_cp_019_tikv_metadata::authority::release_allowed(
+                    old.created_on_empty,
+                    now.lease.is_some(),
+                    now.windows.iter().any(Option::is_some),
+                ) {
+                    return Ok(ReleaseOutcome::NotAllowed);
                 }
                 let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
                 let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
@@ -1172,6 +1206,7 @@ impl World {
             w: self.me.clone(),
             i,
             took_over: AtomicBool::new(false),
+            renewed_ms: AtomicU64::new(0),
         });
         let clock: Arc<dyn WindowClock> = Arc::new(Clock {
             w: self.me.clone(),
@@ -1199,7 +1234,7 @@ impl World {
         let join = Join {
             port: port.clone(),
             holders: self.holders.clone(),
-            empty: true,
+            empty: self.cfg.created_on_empty,
             // the sim's own T (harness hook, never product config): twice the TTL, above the TTL stretched by the
             // slowest clock (900 per mille), the B2 rule at the sim's drift
             release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),
@@ -1211,17 +1246,22 @@ impl World {
         s.seen.store(0, Ordering::Release);
         s.listing.store(false, Ordering::Release);
         s.pool.lock().retain(|p| p.t != 0);
+        // a new process tries every kept place again
+        for p in s.pool.lock().iter_mut() {
+            p.fenced = false;
+        }
         while self.publish_one(i) {}
-        // a place the replay could not publish keeps its bucket listed for a later start (`hold_replayed`)
-        let held: BTreeSet<BucketId> = s
-            .pool
-            .lock()
-            .iter()
-            .map(|p| bid(bucket_of(p.key)))
-            .collect();
+        // a place the replay could not publish keeps its bucket listed for a later start (`hold_replayed`); S6.23 M6a: a
+        // place the membership fence refused is kept but not listed, and the start does not rejoin
+        let (fenced, held): (Vec<Place>, Vec<Place>) =
+            s.pool.lock().iter().cloned().partition(|p| p.fenced);
+        let held: BTreeSet<BucketId> = held.iter().map(|p| bid(bucket_of(p.key))).collect();
+        if !fenced.is_empty() {
+            self.cov(i, Cov::FencedLeft);
+        }
         if !held.is_empty() {
             self.cov(i, Cov::HoldReplayed);
-        } else {
+        } else if fenced.is_empty() {
             // S6.23 M6a: a replay that left nothing unpublished may rejoin over a fenced row
             lease.allow_rejoin();
         }
@@ -1253,13 +1293,22 @@ impl World {
             .pool
             .lock()
             .iter()
-            .filter(|p| p.t != 0)
+            .filter(|p| p.t != 0 && !p.fenced)
             .min_by_key(|p| p.t)
             .cloned()
         else {
             return false;
         };
         if !self.publish(i, p.key, p.t, p.vid) {
+            // S6.23 M6a: the membership fence's refusal keeps the place, never retried by this process (no yield since
+            // the publication's step, so the fence reads what it read)
+            let renewed_ms = self.renewed_ms(i);
+            if self.fenced_now(i, renewed_ms, &self.db()) {
+                if let Some(q) = s.pool.lock().iter_mut().find(|q| q.vid == p.vid) {
+                    q.fenced = true;
+                }
+                return true;
+            }
             return false;
         }
         s.pool.lock().retain(|q| q.vid != p.vid);
@@ -1274,9 +1323,18 @@ impl World {
         if self.cut(i) {
             return false;
         }
+        // S6.23 M6a (review HIGH-2): CP-019's membership fence on the commit, on TiKV time (the global time): no read
+        // within L of this process's own last lease write, else its own lease row; fenced (released) refuses. A start's
+        // replay runs before its lease (no anchor): it always reads
+        let renewed_ms = self.renewed_ms(i);
         {
             let mut db = self.db();
             if db.deleting[usize::from(bucket_of(key))] {
+                return false;
+            }
+            if self.fenced_now(i, renewed_ms, &db) {
+                drop(db);
+                self.cov(i, Cov::FenceRefused);
                 return false;
             }
             if db.objects.get(&key).is_none_or(|(old, _)| *old < t) {
@@ -1290,6 +1348,26 @@ impl World {
             vid,
         });
         true
+    }
+
+    /// S6.23 M6a: the TiKV time (ms) of node `i`'s running process's own last lease write (0: none, or no process: a
+    /// start's replay runs before its lease).
+    fn renewed_ms(&self, i: usize) -> u64 {
+        self.proc_of(i)
+            .map_or(0, |p| p.port.renewed_ms.load(Ordering::Acquire))
+    }
+
+    /// S6.23 M6a (review HIGH-2): CP-019's membership fence over `db` for node `i` whose process's anchor is
+    /// `renewed_ms`: fresh (within L of it, TiKV time) admits with no read; else its own lease row fenced refuses.
+    fn fenced_now(&self, i: usize, renewed_ms: u64, db: &Tikv) -> bool {
+        let fresh_ms = super::super::membership::self_fence_bound_ms(self.lease_ms.0);
+        let now_ms = self.now_us.load(Ordering::Acquire) / 1000;
+        !self.cfg.no_member_fence
+            && (renewed_ms == 0 || now_ms.saturating_sub(renewed_ms) >= fresh_ms)
+            && db
+                .leases
+                .get(self.nodes[i].id.as_bytes())
+                .is_some_and(|(r, _)| r.fenced_at_generation != 0)
     }
 
     fn tso_of(&self, p: &Proc) -> Option<u64> {
@@ -1332,6 +1410,7 @@ impl World {
             floor,
             t: 0,
             vid,
+            fenced: false,
         });
         s.list_s.store(0, Ordering::Release);
         s.hs_l.store(0, Ordering::Release);

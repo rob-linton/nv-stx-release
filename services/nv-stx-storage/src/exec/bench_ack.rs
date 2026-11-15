@@ -1559,6 +1559,16 @@ impl BenchAck {
     /// node its bucket stays listed in this node's window rows for the life of the process
     /// (`NodeWindows::hold_refused`), as a start's replay keeps what it left unpublished. Called before the job's ticket
     /// is released, so a floor pass that saw the ticket settle sees this too (both under the state lock).
+    /// S6.23 M6a (review HIGH-2): `job`'s publication was refused by CP-019's membership fence (this node was released):
+    /// its namespace's segments stay off the replay floor (its record kept for M6b), but its bucket is not held in the
+    /// window rows (the fence keeps it unpublished; the release let the other nodes go on) and no DELETE withdraws it.
+    fn keep_fenced(&self, job: &Job) {
+        let scope = job.ctx.scope();
+        self.lock()
+            .floor_held
+            .insert((*scope.tenant.as_bytes(), *scope.namespace.as_bytes()));
+    }
+
     fn hold_lock_refused(&self, job: &Job) {
         let scope = job.ctx.scope();
         self.lock()
@@ -2689,6 +2699,14 @@ pub(crate) fn writer_lock_refusal(e: &NvStxError) -> bool {
         || c == lk::LK_UNSUPPORTED_RECORD
 }
 
+/// S6.23 M6a (review HIGH-2): whether `e` is CP-019's membership fence (`MD_INSTANCE_FENCED`): this process's node was
+/// released, so no write of it commits (nothing was written). Never retried here: its record is kept off the replay
+/// floor and a later start replays it (refused again until M6b reconciles it); its bucket is not held (the fence keeps
+/// it unpublished, and the release let the other nodes go on).
+pub(crate) fn member_fenced(e: &NvStxError) -> bool {
+    e.code() == nv_stx_errors::md::MD_INSTANCE_FENCED
+}
+
 /// [`publish_settled_with`], answering whether the job committed or was superseded.
 fn settle_with(
     publisher: &dyn BgPublish,
@@ -2821,6 +2839,8 @@ fn settle_with(
                 Err(e) => last = e,
             }
         }
+        // S6.23 M6a (review HIGH-2): this node was released (any arm: publication, part, Complete); nothing was written
+        let fenced = member_fenced(&last);
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
         match publisher.marker_until_on(rt, &job.ctx, &job.put, job.commit_id, deadline) {
             Ok(MarkerState::Committed) => {
@@ -2832,6 +2852,20 @@ fn settle_with(
             }
             Ok(MarkerState::Absent) => {}
             Err(e) => last = e,
+        }
+        if fenced {
+            use nv_stx_errors::md;
+            // never retried, never withdrawn: the record stays on this node's pool, off the replay floor (a later start's
+            // replay is refused the same way until M6b reconciles it)
+            tracing::error!(
+                commit_id = ?job.commit_id,
+                bucket = ?job.put.bucket,
+                generation = ?job.put.generation,
+                code = %md::MD_INSTANCE_FENCED,
+                "S6.23 M6a: this node was released; an answered PUT's publication is refused (nothing written, marker \
+                 absent, its record kept for M6b)"
+            );
+            return Ok(Settled::LockRefused(md::MD_INSTANCE_FENCED));
         }
         if started.elapsed() >= budget {
             if !transient(&last) {
@@ -2886,6 +2920,13 @@ pub(crate) fn publish_answered(
             // retry, no re-queue), and `Ok` for the same reason as a superseded one (the client has its answer; an
             // `Err` would stop the process). S6.23: the marker stays absent and its namespace's segments stay off the
             // replay floor, so the next start's replay retries it; its bucket stays held in the window rows
+            // S6.23 M6a (review HIGH-2): the membership fence's refusal keeps the record, never the bucket
+            Settled::LockRefused(code) if code == nv_stx_errors::md::MD_INSTANCE_FENCED => {
+                ack.keep_fenced(job);
+                ack.answered_publications_lock_refused
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             Settled::LockRefused(_) => {
                 ack.hold_lock_refused(job);
                 ack.answered_publications_lock_refused

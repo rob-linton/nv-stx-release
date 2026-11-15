@@ -16,7 +16,8 @@
 //! - S6.23 M6a, the release: M8 allows exactly one other entry turned Fenced from a state that may hold an ack, by a
 //!   Joining or Active writer, with the cluster epoch + 1. The victim's acks unpublished at the release are COVERED
 //!   (its PROVISIONAL loss report): S1, S2 and S3 accept exactly those. R1 (B2): no one-sync ack by a released node's
-//!   process after its release (until it starts again).
+//!   process after its release (until it starts again). R2 (review HIGH-2, no resurrection): no covered write is ever
+//!   published after its release (by the released process, its restart's replay, or a healed process's pipeline).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +94,16 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                     del: *del,
                 });
             }
-            Ev::Publish { vid, .. } => {
+            Ev::Publish { node, vid, .. } => {
+                // S6.23 M6a (review HIGH-2): a write its node's release covered is never published after it (M6b
+                // reconciles it): a late publication could undo a DELETE committed after the release
+                if covered.contains(vid) {
+                    return bad(
+                        "R2",
+                        at,
+                        format!("node {node} published vid {vid}, which its release covered"),
+                    );
+                }
                 published.insert(*vid);
                 for s in unpub.values_mut() {
                     s.remove(vid);
@@ -291,9 +301,10 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             Ev::Crash { node, .. } | Ev::Stop { node } => {
                 lease_read.remove(node);
             }
+            // S6.23 M6a: a start that kept a place the membership fence refused keeps C1's stop as one that held one
             Ev::Cov {
                 node,
-                what: Cov::HoldReplayed,
+                what: Cov::HoldReplayed | Cov::FencedLeft,
             } => {
                 held.insert(*node);
             }
@@ -386,6 +397,10 @@ pub(super) struct Counts {
     pub(super) covered_acks: u64,
     pub(super) rejoins: u64,
     pub(super) rejoined_entries: u64,
+    /// S6.23 M6a (review HIGH-2): publications of a released process refused by the membership fence.
+    pub(super) fence_refusals: u64,
+    /// S6.23 M6a: starts whose replay kept a place the membership fence refused (no rejoin).
+    pub(super) fenced_left: u64,
 }
 
 impl Counts {
@@ -424,6 +439,8 @@ impl Counts {
         f(&mut self.covered_acks, o.covered_acks);
         f(&mut self.rejoins, o.rejoins);
         f(&mut self.rejoined_entries, o.rejoined_entries);
+        f(&mut self.fence_refusals, o.fence_refusals);
+        f(&mut self.fenced_left, o.fenced_left);
     }
 }
 
@@ -533,6 +550,8 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::AmbiguousActive => c.ambiguous_actives += 1,
                 Cov::UnknownRefused => c.unknown_refusals += 1,
                 Cov::Rejoined => c.rejoins += 1,
+                Cov::FenceRefused => c.fence_refusals += 1,
+                Cov::FencedLeft => c.fenced_left += 1,
             },
             Ev::Heal { .. } | Ev::LeaseWrite { .. } | Ev::LeaseRead { .. } => {}
         }

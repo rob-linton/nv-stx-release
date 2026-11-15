@@ -1843,6 +1843,173 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
     }
 }
 
+/// S6.23 M6a, the per-victim release rule (XO MAJOR, nv-stx3 option 2) as `release_apply` decides it over the values its
+/// transaction read: on a record NOT `created_on_empty` (a bed source that names its namespaces, every normal bed):
+/// (1) ALLOW: a never-booted victim (no lease row, no window row) is released; (2) DENY: a victim with a window row and
+/// no lease row (a possible pre-protocol writer) is never released, nothing written; (3) ALLOW: a victim with a lease
+/// row (an M-aware process) is released, its window row settled. On a `created_on_empty` record the window row alone
+/// does not refuse.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member};
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    let rec = |empty: bool, y: Member| ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: empty,
+        members: vec![
+            Member {
+                node: X.to_vec(),
+                state: MemberState::Active as i32,
+                instance_generation: 1,
+                protocol: 1,
+                fenced_at_generation: 0,
+            },
+            y,
+        ],
+    };
+    let joining_y = Member {
+        node: Y.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: 5,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let lkey = member_lease_key(&Y).unwrap();
+    let lval = encode_member_lease(
+        &lkey,
+        &MemberLease {
+            node: Y.to_vec(),
+            instance: vec![0xA1; 16],
+            generation: 5,
+            renew_seq: 2,
+            ttl_ms: 20_000,
+            renew_ms: 5_000,
+            fenced_at_generation: 0,
+        },
+        11,
+    )
+    .unwrap();
+    let ns = NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x31; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x32; 16]).unwrap(),
+    };
+    let wkey = {
+        use nv_stx_metadata::authority::NamespaceKey as _;
+        NodeWindowKey {
+            node: nv_stx_types::id::NodeId::from_bytes(Y).unwrap(),
+        }
+        .encode_in(&ns)
+        .unwrap()
+    };
+    let row = NodeWindow {
+        node: Y.to_vec(),
+        s: 50,
+        mark: 40,
+        buckets: vec![vec![1; 16]],
+        epoch: 2,
+        seen: 30,
+        features: 0,
+    };
+    let wval = node_window_value(&ns, &wkey, &row, 9).unwrap();
+    let apply = |empty: bool, y: Member, lease: bool, window: bool| {
+        let rval = encode_cluster_membership(&rkey, &rec(empty, y), 7).unwrap();
+        let windows = vec![(ns, wkey.clone(), window.then(|| wval.clone()))];
+        release_apply(
+            (&rkey, Some(&rval)),
+            (&lkey, lease.then_some(lval.as_slice())),
+            &windows,
+            &X,
+            &Y,
+            7,
+            (lease.then_some(11), vec![window.then_some(9)]),
+            100,
+        )
+        .unwrap()
+    };
+    // (1) ALLOW: never booted (Declared-seeded, no lease row, no window row) on a named-namespace bed
+    let (out, writes) = apply(false, Member::seeded(Y), false, false);
+    assert_eq!(
+        out,
+        ReleaseOutcome::Released {
+            cluster_epoch: 4,
+            pending_buckets: 0
+        }
+    );
+    assert_eq!(
+        writes.len(),
+        1,
+        "only the record: no lease row, no window row"
+    );
+    // (2) DENY: a window row and no lease row (a possible pre-protocol writer): never released, nothing written
+    for y in [Member::seeded(Y), joining_y.clone()] {
+        assert_eq!(
+            apply(false, y, false, true),
+            (ReleaseOutcome::NotAllowed, Vec::new())
+        );
+    }
+    // (3) ALLOW: an M-aware victim (its lease row read) with a window row
+    let (out, writes) = apply(false, joining_y.clone(), true, true);
+    assert_eq!(
+        out,
+        ReleaseOutcome::Released {
+            cluster_epoch: 4,
+            pending_buckets: 1
+        }
+    );
+    assert_eq!(writes.len(), 3);
+    // a created_on_empty record: the window row alone does not refuse
+    assert!(matches!(
+        apply(true, Member::seeded(Y), false, true).0,
+        ReleaseOutcome::Released { .. }
+    ));
+    // the rule itself
+    assert!(release_allowed(true, false, true));
+    assert!(release_allowed(false, true, true));
+    assert!(release_allowed(false, false, false));
+    assert!(!release_allowed(false, false, true));
+}
+
+/// S6.23 M6a (review HIGH-2), the membership fence's pure halves. Freshness is judged on TiKV time only: the fence TSO
+/// `X` (taken with every lock held) against the commit TSO of this process's own last lease write; within `fresh_ms`
+/// no read, at or past it (or with no lease write known, as in a start replay) the own row is read. A row fenced at any
+/// generation refuses; an absent row (no process of the protocol ever held it) or an unfenced one admits.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_member_fence_reads_unless_fresh_on_tikv_time() {
+    let ts = |ms: u64| ms << 18;
+    // no own lease write known (a start replay, before the lease): always read
+    assert!(fence_needs_read(ts(1_000_000), 0, 19_000));
+    // fresh: X within L of the renewal's commit, the logical part ignored
+    assert!(!fence_needs_read(
+        ts(1_018_999) | 7,
+        ts(1_000_000) | 3,
+        19_000
+    ));
+    // DENY the skip: X at or past L after it (a pause between the transaction's begin and its locks lands here)
+    assert!(fence_needs_read(ts(1_019_000), ts(1_000_000), 19_000));
+    assert!(fence_needs_read(ts(1_600_000), ts(1_000_000), 19_000));
+    let mut row = MemberLease {
+        node: vec![0x59; 16],
+        instance: vec![0xA1; 16],
+        generation: 5,
+        renew_seq: 2,
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        fenced_at_generation: 0,
+    };
+    // ALLOW: no row, an unfenced row
+    assert!(!member_row_fenced(None));
+    assert!(!member_row_fenced(Some(&row)));
+    // DENY: the release's fence
+    row.fenced_at_generation = 5;
+    assert!(member_row_fenced(Some(&row)));
+}
+
 /// S6.23 J1a, the pure half of `bed_put_node_window`'s listing check: only the buckets a write ADDS to the row are read
 /// for update (a rewrite of the same listing, or a drop, reads none), and only an `Active` bucket record admits one.
 /// DENY: absent, `Deleting`. ALLOW: `Active`. The commit-time conflict with DeleteBucket is TiKV's (Lock write on the

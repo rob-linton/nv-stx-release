@@ -34,7 +34,9 @@
 //!   (`membership.release_after_ms`, default 10 min, at least 60 s and above the lease's self-fence bound L plus a
 //!   margin, [`check_release_after`]) is released in ONE CP-019 transaction that re-reads all of it: Fenced at its lease
 //!   generation, the cluster epoch + 1, its lease row fenced, its window rows settled and departed. Only where
-//!   [`release_allowed`] says so (fresh beds). The release is reported PROVISIONAL with N ([`LossReport`]).
+//!   [`release_allowed`] says so (per victim: a fresh bed, a lease row seen, or no window row; CP-019 decides it again
+//!   inside the release transaction). The release is reported PROVISIONAL with N ([`LossReport`]). From its release a
+//!   process commits no write: CP-019's membership fence refuses it (`MD_INSTANCE_FENCED`), its records kept for M6b.
 //! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
 //!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
 //!   Joining at a new generation); one with pending acks keeps C1's stop-for-good (M6b).
@@ -552,21 +554,21 @@ pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'
     Ok(())
 }
 
-/// THE BRANCH POINT (S6.23 M6a; SEAM-11 co-owner nv-stx3 may change it, so it is this one function): whether a member
-/// unchanged for T may be released on a cluster whose record has `created_on_empty`, `lease_seen` telling whether this
-/// observer ever saw a MemberLease row of it.
+/// THE BRANCH POINT (S6.23 M6a; decided rule, XO MAJOR + SEAM-11 co-owner nv-stx3 option 2, 15 November 2026): whether
+/// a member unchanged for T may be released, as this observer saw it: `created_on_empty` (the record's), `lease_seen`
+/// (a MemberLease `0x21` row of it was seen at some observation), `window_rows` (its NodeWindow `0x1B` rows in the bed
+/// namespaces exist at this observation). The observer's filter only: CP-019's release transaction decides the same
+/// rule again over what it reads locked (`nv_stx_cp_019_tikv_metadata::authority::release_allowed`).
 ///
-/// - `created_on_empty` (a fresh bed): yes.
-/// - A migrated cluster: NO (design rev 2 §3 M7, fresh beds only; nv-stx3's B1). A pre-M process cannot see a release:
-///   on origin/main its window writer answers a CAS conflict by re-reading its row and writing its still-pending
-///   buckets back over the settled one (`node_window.rs` `write`'s conflict arm sets `loaded = false`; `load` adopts
-///   the stored revision and owes every bucket it had listed; `tick` writes the owed busy buckets back), and it keeps
-///   acking (main has no writer lease). The XO-lean alternative, one line: `created_on_empty || !lease_seen` (a member
-///   with no 0x21 row ever seen, its 0x1B rows already unchanged for T).
+/// - `created_on_empty`, or a lease row (a process of the protocol, which sees the fence), or no window row (a
+///   never-booted seed: nothing to settle): yes.
+/// - Window rows and no lease row: NO, ever. It may be a pre-protocol process (nv-stx3's B1: on origin/main its window
+///   writer answers a CAS conflict by re-reading its row and writing its still-pending buckets back over the settled
+///   one, and it keeps acking with no writer lease). Residual (the M7 rollout class): a pre-protocol binary that first
+///   boots on a released node at or after its release.
 #[must_use]
-pub(crate) fn release_allowed(created_on_empty: bool, lease_seen: bool) -> bool {
-    let _ = lease_seen;
-    created_on_empty
+pub(crate) fn release_allowed(created_on_empty: bool, lease_seen: bool, window_rows: bool) -> bool {
+    created_on_empty || lease_seen || !window_rows
 }
 
 /// A member's entry (state, instance generation), and its lease and window row revisions.
@@ -621,7 +623,11 @@ impl ReleaseWatch {
                 e.first_ms = now_ms;
             }
             if now_ms.saturating_sub(e.first_ms) >= t_ms
-                && release_allowed(rec.created_on_empty, e.lease_seen)
+                && release_allowed(
+                    rec.created_on_empty,
+                    e.lease_seen,
+                    act.windows.iter().any(Option::is_some),
+                )
             {
                 due.push(k);
             }
@@ -709,6 +715,10 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
         Ok(ReleaseOutcome::Changed) => tracing::debug!(
             ?victim,
             "S6.23 M6a: the member changed since the observation; not released"
+        ),
+        Ok(ReleaseOutcome::NotAllowed) => tracing::debug!(
+            ?victim,
+            "S6.23 M6a: the member has window rows and no lease row (a possible pre-protocol writer); never released"
         ),
         Err(e) => tracing::warn!(
             code = %e.code(),
