@@ -1506,6 +1506,18 @@ mod tests {
             let mut f = Findings::default();
             audit_profile(pkg, false, true, &d, &mut f);
             assert!(f.errors.is_empty(), "{pkg} bluefield: {:?}", f.errors);
+            // S4.12b C3 (XO, 15 November 2026): every shipped storage build seals, so both of its feature sets link
+            // CP-011 (its software engine: the generic graph stays free of NVIDIA code, audited above)
+            if pkg == "nv-stx-storage" {
+                for (set, graph) in [("generic", &g), ("default", &d)] {
+                    assert!(
+                        graph
+                            .iter()
+                            .any(|x| x.name == "nv-stx-cp-011-crypto-at-rest"),
+                        "{pkg} {set} lacks CP-011"
+                    );
+                }
+            }
         }
     }
 
