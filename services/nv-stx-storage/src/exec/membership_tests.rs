@@ -1022,8 +1022,13 @@ fn s623_m6a_release_after_floor_and_self_fence_bound() {
     assert!(check_release_after(67_999, 58_999).is_err());
 }
 
-/// A lease row its release fenced: the acquire answers Fenced; the rejoin takes generation 6.
-struct FencedRow;
+/// A lease row its release fenced: the acquire answers Fenced; the rejoin takes generation 6 and records the FINAL
+/// count it was given (S6.23 M6b-2), or, with `no_final`, answers CP-019's refusal when no PROVISIONAL exists.
+#[derive(Default)]
+struct FencedRow {
+    no_final: bool,
+    finals: Mutex<Vec<u64>>,
+}
 
 impl LeasePort for FencedRow {
     fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
@@ -1042,7 +1047,18 @@ impl LeasePort for FencedRow {
             took_over: false,
         })
     }
-    fn rejoin(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+    fn rejoin(
+        &self,
+        _: NodeId,
+        _: [u8; 16],
+        _: u32,
+        _: u32,
+        dropped: u64,
+    ) -> Result<LeaseCas, NvStxError> {
+        if self.no_final {
+            return Err(NvStxError::builder(nv_stx_errors::err::ERR_FAILED_PREREQUISITE).build());
+        }
+        self.finals.lock().unwrap().push(dropped);
         Ok(LeaseCas::Written {
             generation: 6,
             revision: 8,
@@ -1051,11 +1067,14 @@ impl LeasePort for FencedRow {
     }
 }
 
-/// S6.23 M6a, the return of a released node (step 5): with pending acks (no `allow_rejoin`) it stops for good as C1
-/// (DENY: never joined, never acks, its entry stays Fenced); with none, it re-acquires at a new generation and CASes
-/// its own entry Fenced -> Joining at it (M4 then runs as for any joiner).
+/// S6.23 M6a/M6b-2, the return of a released node (step 5): a start that left a record fenced (a failed withdrawal, no
+/// `allow_rejoin`) stops for good as C1 (DENY: never joined, never acks, its entry stays Fenced, no FINAL asked). With
+/// its pending acks withdrawn (`allow_rejoin(3)`), it re-acquires at a new generation with exactly one FINAL carrying
+/// `dropped` 3 and CASes its own entry Fenced -> Joining at it (M4 then runs as for any joiner). DENY (nv-stx3's
+/// ruling): when CP-019 has no PROVISIONAL to finish (`ERR_FAILED_PREREQUISITE`), nothing is written and the process
+/// stops for good, its entry still Fenced.
 #[test]
-fn s623_m6a_a_released_node_rejoins_only_with_no_pending_ack() {
+fn s623_m6b2_a_released_node_rejoins_with_one_final_or_stops() {
     let clock = Arc::new(Clock::default());
     let store = Arc::new(Record::default());
     let j = join(&store, &[X, Y], true);
@@ -1063,26 +1082,41 @@ fn s623_m6a_a_released_node_rejoins_only_with_no_pending_ack() {
     join_once(&j, id(X), 5, &*clock).unwrap();
     let (rec, rev) = store.get();
     *store.rec.lock().unwrap() = Some((released_record(&rec, &X, 5).unwrap(), rev + 1));
+    let fenced = FencedRow::default();
     let (ack, held) = bed_lease(X, &clock);
-    assert_eq!(renew_and_join(&held, &FencedRow, Some(&j)), Renewal::Fenced);
+    assert_eq!(renew_and_join(&held, &fenced, Some(&j)), Renewal::Fenced);
     assert!(!held.joined() && ack.admit(bucket(1), b"k").is_none());
     assert_eq!(state_of(&store, X), MemberState::Fenced);
-    let lease = Arc::new(
-        WriterLease::with_clock(
-            true,
-            id(X),
-            [0xA2; 16],
-            DEFAULT_TTL_MS,
-            DEFAULT_RENEW_MS,
-            Arc::clone(&clock) as Arc<dyn WindowClock>,
+    assert!(fenced.finals.lock().unwrap().is_empty(), "no FINAL asked");
+    let lease = || {
+        Arc::new(
+            WriterLease::with_clock(
+                true,
+                id(X),
+                [0xA2; 16],
+                DEFAULT_TTL_MS,
+                DEFAULT_RENEW_MS,
+                Arc::clone(&clock) as Arc<dyn WindowClock>,
+            )
+            .require_join(),
         )
-        .require_join(),
-    );
-    lease.allow_rejoin();
-    assert_eq!(
-        renew_and_join(&lease, &FencedRow, Some(&j)),
-        Renewal::Renewed
-    );
+    };
+    // DENY: no PROVISIONAL to finish: stops for good
+    let lost = lease();
+    lost.allow_rejoin(3);
+    let refusing = FencedRow {
+        no_final: true,
+        ..FencedRow::default()
+    };
+    assert_eq!(renew_and_join(&lost, &refusing, Some(&j)), Renewal::Fenced);
+    assert_eq!(renew_and_join(&lost, &refusing, Some(&j)), Renewal::Lost);
+    assert!(!lost.joined() && !lost.held_for_ack());
+    assert_eq!(state_of(&store, X), MemberState::Fenced);
+    // ALLOW: one FINAL with the replay's count, then the join
+    let lease = lease();
+    lease.allow_rejoin(3);
+    assert_eq!(renew_and_join(&lease, &fenced, Some(&j)), Renewal::Renewed);
+    assert_eq!(*fenced.finals.lock().unwrap(), vec![3], "exactly one FINAL");
     assert!(lease.joined());
     let x = store.get().0.member(&X).unwrap().clone();
     assert_eq!(

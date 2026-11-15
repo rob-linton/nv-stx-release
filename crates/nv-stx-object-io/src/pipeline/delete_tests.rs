@@ -744,6 +744,68 @@ fn d23_withdraw_only_writes_one_record_per_withdrawn_commit_and_none_for_settled
     }
 }
 
+/// S6.23 M6b-2 (option R-a; the SEAM-18 owner's rule of 16 November 2026). ALLOW: a returning released node's
+/// reconcile withdraws as the blind DELETE does (one marker each, one record each, in the batch's transaction). DENY:
+/// its records never read as a user DELETE: the actor is the node's system principal, never the borrowed context's
+/// principal; the action is 112 `membership.reconcile`, never the context's operation; no request or trace ID; no
+/// `withdrawn_by`.
+#[test]
+fn m6b2_a_reconcile_withdraws_with_the_nodes_system_actor_and_action_112() {
+    use nv_stx_telemetry::audit::proto::{actor::Actor, audit_details::Details};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let w = [given_up(0xE5, GEN_B), given_up(0xE6, 0x34)];
+    let ids = ids_for(&w);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let done = block_on(withdraw_reconciled(
+        &md,
+        &WithdrawRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            withdraw: &w,
+            withdraw_ids: &ids,
+            withdraw_chunks: &[],
+            now_ns: 1_762_000_000_000_000_000,
+        },
+        "nv-stx-storage",
+        112,
+    ))
+    .unwrap();
+    assert_eq!(done.withdrawn, vec![w[0].0, w[1].0]);
+    assert!(marker_row(&md, &ctx, w[0].0).is_some() && marker_row(&md, &ctx, w[1].0).is_some());
+    let got = withdrawn_events(&md, &ctx);
+    assert_eq!(got.len(), 2, "one record per withdrawn commit");
+    for (_, ev, a) in &got {
+        assert_eq!(
+            ev.commit_id,
+            w[0].0.as_bytes().to_vec(),
+            "the batch's own marker"
+        );
+        assert!(ev.trace_id.is_empty(), "no trace ID on the outbox row");
+        match a.actor.as_ref().and_then(|x| x.actor.as_ref()) {
+            Some(Actor::System(s)) => assert_eq!(s.service, "nv-stx-storage"),
+            other => panic!("not the node's system actor: {other:?}"),
+        }
+        assert_eq!(
+            a.action, 112,
+            "membership.reconcile, never the context's operation"
+        );
+        assert_ne!(a.action, u32::from(ctx.operation().0));
+        assert!(
+            a.request_id.is_empty() && a.trace_id.is_empty(),
+            "no request"
+        );
+        let Some(Details::IoObjectWithdrawn(d)) =
+            a.details.as_ref().and_then(|d| d.details.as_ref())
+        else {
+            panic!("not io.object.withdrawn");
+        };
+        assert!(d.withdrawn_by.is_empty(), "withdrawn_by stays absent");
+    }
+}
+
 /// S6.23 D2-2. DENY: audit IDs that do not pair with the withdrawals refuse the call before any transaction, so nothing
 /// is withdrawn without its record (both paths).
 #[test]

@@ -12,7 +12,8 @@
 //!   Declared-seeded with no live lease at the check's read never lets it be Active.
 //! - L1 (no-fault runs only): every started node's own entry is Active in the last record (every seeded node started
 //!   in the drain), and no last read is a 503. S6.23 M6a: except a node released after its last start (that process
-//!   stopped for good, C1), or whose last start after a release held a replayed bucket (M6b: it keeps C1's stop).
+//!   stopped for good, C1). S6.23 M6b-2: a released node's later start withdraws its covered writes and rejoins, so it
+//!   is no exception.
 //! - S6.23 M6a, the release: M8 allows exactly one other entry turned Fenced from a state that may hold an ack, by a
 //!   Joining or Active writer, with the cluster epoch + 1. The victim's acks unpublished at the release are COVERED
 //!   (its PROVISIONAL loss report): S1, S2 and S3 accept exactly those. R1 (B2): no one-sync ack by a released node's
@@ -21,7 +22,13 @@
 //! - P1 (S6.23 M6b-1, the XO's ruling q135): the store's infrastructure audit stream, logged once after the run, holds
 //!   exactly one PROVISIONAL record per committed release, at the seq the release answered, naming its member,
 //!   releasing member, epoch and N; seqs run 1..=n with no gap, and no record exists without a committed release (a
-//!   refused or `Changed` release writes none).
+//!   refused or `Changed` release writes none). S6.23 M6b-2: a FINAL record exists exactly for each committed FINAL,
+//!   at its seq.
+//! - S6.23 M6b-2 (option R-a): W1 a node withdraws only its own acked writes its release covered, never one published,
+//!   and none is published after (R2). F1 at most one FINAL per (node, release epoch), for its last release, and only
+//!   once every write that release covered is withdrawn or on lost media. F2 its `dropped` counts at least every
+//!   withdrawal of the start that rejoined, and at most the node's withdrawals not on lost media (an older withdrawal
+//!   still above the replay floor may count again: the documented residual).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,11 +75,16 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     let mut epoch = 1u64;
     let mut last_start: BTreeMap<usize, usize> = BTreeMap::new();
     let mut last_release: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut held: BTreeSet<usize> = BTreeSet::new();
-    let mut start_held: BTreeSet<usize> = BTreeSet::new();
     // P1: per committed release, (audit_seq -> member, releasing member, epoch, N, log index); whether the stream came
     let mut provisional: BTreeMap<u64, (usize, usize, u64, usize, usize)> = BTreeMap::new();
     let mut stream_seen = false;
+    // S6.23 M6b-2: per node its last release (epoch, covered vids); withdrawn vids (each node's, and its current
+    // start's); committed FINALs (audit_seq -> node, epoch, dropped, log index) and their (node, epoch) pairs
+    let mut release_of: BTreeMap<usize, (u64, BTreeSet<u64>)> = BTreeMap::new();
+    let mut withdrawn: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
+    let mut withdrawn_this_start: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut finals: BTreeMap<u64, (usize, u64, u64, usize)> = BTreeMap::new();
+    let mut final_pairs: BTreeSet<(usize, u64)> = BTreeSet::new();
     for (at, e) in log.iter().enumerate() {
         match e {
             Ev::Ack {
@@ -105,7 +117,7 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             Ev::Publish { node, vid, .. } => {
                 // S6.23 M6a (review HIGH-2): a write its node's release covered is never published after it (M6b
                 // reconciles it): a late publication could undo a DELETE committed after the release
-                if covered.contains(vid) {
+                if covered.contains(vid) || withdrawn.values().any(|w| w.contains(vid)) {
                     return bad(
                         "R2",
                         at,
@@ -122,7 +134,74 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 media_lost: true,
             } => {
                 lost.extend(unpub.remove(node).unwrap_or_default());
+                // S6.23 M6b-2: its covered writes not withdrawn are lost with the media, and so are its withdrawn
+                // records (no later start reads them again)
+                if let Some((_, c)) = release_of.get(node) {
+                    let w = withdrawn.get(node);
+                    lost.extend(c.iter().filter(|v| w.is_none_or(|w| !w.contains(v))));
+                }
+                if let Some(w) = withdrawn.remove(node) {
+                    lost.extend(w);
+                }
                 lease_read.remove(node);
+            }
+            Ev::Withdraw { node, vid } => {
+                // W1: only its own acked write that its release covered, never a published one
+                let own = acks.iter().any(|a| a.node == *node && a.vid == *vid);
+                if !own || !covered.contains(vid) || published.contains(vid) {
+                    return bad(
+                        "W1",
+                        at,
+                        format!(
+                            "node {node} withdrew vid {vid}: not its own covered, unpublished ack"
+                        ),
+                    );
+                }
+                withdrawn.entry(*node).or_default().insert(*vid);
+                *withdrawn_this_start.entry(*node).or_default() += 1;
+            }
+            Ev::Final {
+                node,
+                epoch: e,
+                dropped,
+                audit_seq,
+            } => {
+                // F1: once per (node, epoch), for its last release, after every covered write is withdrawn or lost
+                let Some((last, c)) = release_of.get(node) else {
+                    return bad(
+                        "F1",
+                        at,
+                        format!("node {node} wrote a FINAL with no release"),
+                    );
+                };
+                let w = withdrawn.get(node);
+                let open = c
+                    .iter()
+                    .find(|v| !lost.contains(v) && w.is_none_or(|w| !w.contains(v)));
+                if *last != *e || !final_pairs.insert((*node, *e)) || open.is_some() {
+                    return bad(
+                        "F1",
+                        at,
+                        format!(
+                            "node {node}'s FINAL for epoch {e} (last release {last}, covered write {open:?} still \
+                             open, or a second FINAL)"
+                        ),
+                    );
+                }
+                // F2: at least this start's withdrawals, at most the node's not on lost media
+                let this_start = withdrawn_this_start.get(node).copied().unwrap_or(0);
+                let all = w.map_or(0, |w| w.len() as u64);
+                if *dropped < this_start || *dropped > all {
+                    return bad(
+                        "F2",
+                        at,
+                        format!(
+                            "node {node}'s FINAL counts {dropped} dropped: its start withdrew {this_start}, it holds \
+                             {all} withdrawn"
+                        ),
+                    );
+                }
+                finals.insert(*audit_seq, (*node, *e, *dropped, at));
             }
             Ev::Read {
                 node,
@@ -131,9 +210,8 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 got,
                 last,
             } => {
-                // S6.23 M6a: a process stopped for good by a release (or its M6b start) is not live
-                let stopped = released.contains(node)
-                    || (last_release.contains_key(node) && start_held.contains(node));
+                // S6.23 M6a: a process stopped for good by a release is not live
+                let stopped = released.contains(node);
                 if liveness && *last && *got == Got::Unavailable && !stopped {
                     return bad(
                         "L1",
@@ -207,11 +285,7 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 lease_read.remove(node);
                 released.remove(node);
                 last_start.insert(*node, at);
-                if held.remove(node) {
-                    start_held.insert(*node);
-                } else {
-                    start_held.remove(node);
-                }
+                withdrawn_this_start.remove(node);
             }
             Ev::Release {
                 writer,
@@ -256,7 +330,9 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 }
                 epoch = *e;
                 members = Some(new);
-                covered.extend(unpub.remove(victim).unwrap_or_default());
+                let c = unpub.remove(victim).unwrap_or_default();
+                covered.extend(c.iter().copied());
+                release_of.insert(*victim, (*e, c));
                 released.insert(*victim);
                 last_release.insert(*victim, at);
             }
@@ -320,25 +396,31 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             Ev::Crash { node, .. } | Ev::Stop { node } => {
                 lease_read.remove(node);
             }
-            // S6.23 M6a: a start that kept a place the membership fence refused keeps C1's stop as one that held one
-            Ev::Cov {
-                node,
-                what: Cov::HoldReplayed | Cov::FencedLeft,
-            } => {
-                held.insert(*node);
-            }
             Ev::AuditStream { rows } => {
                 stream_seen = true;
                 let provisional_code = TopMembershipStatus::Provisional as i32;
-                for (i, (seq, m, by, ep, n, st)) in rows.iter().enumerate() {
+                let final_code = TopMembershipStatus::Final as i32;
+                for (i, (seq, m, by, ep, n, st, d)) in rows.iter().enumerate() {
                     if *seq != i as u64 + 1 {
-                        return bad(
-                            "P1",
-                            at,
-                            format!("audit stream seq {seq} at position {i}: a gap"),
-                        );
+                        return bad("P1", at, format!("audit seq {seq} at position {i}: a gap"));
                     }
-                    if *st != provisional_code {
+                    // S6.23 M6b-2: a FINAL record is exactly a committed FINAL, at its seq
+                    if *st == final_code {
+                        match finals.get(seq) {
+                            Some(&(f, e, dr, _)) if (f, e, dr) == (*m, *ep, *d) => continue,
+                            other => {
+                                return bad(
+                                    "P1",
+                                    at,
+                                    format!(
+                                        "audit seq {seq} is a FINAL ({m}, {ep}, {d}) with no such committed FINAL \
+                                         ({other:?})"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if *st != provisional_code || *d != 0 {
                         return bad(
                             "P1",
                             at,
@@ -377,11 +459,21 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                         ),
                     );
                 }
+                if let Some((seq, f)) = finals.iter().find(|(s, _)| **s > rows.len() as u64) {
+                    return bad(
+                        "P1",
+                        f.3,
+                        format!(
+                            "the FINAL at log {} has seq {seq}, which the stream lacks",
+                            f.3
+                        ),
+                    );
+                }
             }
             Ev::Partition { .. } | Ev::Heal { .. } | Ev::Cov { .. } => {}
         }
     }
-    if !stream_seen && !provisional.is_empty() {
+    if !stream_seen && !(provisional.is_empty() && finals.is_empty()) {
         return bad(
             "P1",
             log.len(),
@@ -398,13 +490,11 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     }
     if liveness {
         for n in &started {
-            // S6.23 M6a: a process released after its start stopped for good; one that started after its release
-            // holding a replayed bucket keeps C1's stop (M6b)
+            // S6.23 M6a: a process released after its start stopped for good (M6b-2: a later start rejoins)
             let released_after = last_release
                 .get(n)
                 .is_some_and(|r| last_start.get(n).is_none_or(|s| r > s));
-            let m6b = last_release.contains_key(n) && start_held.contains(n);
-            if released_after || m6b {
+            if released_after {
                 continue;
             }
             if !members
@@ -478,6 +568,11 @@ pub(super) struct Counts {
     pub(super) fence_refusals: u64,
     /// S6.23 M6a: starts whose replay kept a place the membership fence refused (no rejoin).
     pub(super) fenced_left: u64,
+    /// S6.23 M6b-2: covered writes a returning node's start withdrew, and FINAL records committed (with a non-zero
+    /// `dropped`).
+    pub(super) withdrawals: u64,
+    pub(super) finals: u64,
+    pub(super) finals_dropping: u64,
 }
 
 impl Counts {
@@ -518,6 +613,9 @@ impl Counts {
         f(&mut self.rejoined_entries, o.rejoined_entries);
         f(&mut self.fence_refusals, o.fence_refusals);
         f(&mut self.fenced_left, o.fenced_left);
+        f(&mut self.withdrawals, o.withdrawals);
+        f(&mut self.finals, o.finals);
+        f(&mut self.finals_dropping, o.finals_dropping);
     }
 }
 
@@ -630,6 +728,11 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::FenceRefused => c.fence_refusals += 1,
                 Cov::FencedLeft => c.fenced_left += 1,
             },
+            Ev::Withdraw { .. } => c.withdrawals += 1,
+            Ev::Final { dropped, .. } => {
+                c.finals += 1;
+                c.finals_dropping += u64::from(*dropped > 0);
+            }
             Ev::Heal { .. }
             | Ev::LeaseWrite { .. }
             | Ev::LeaseRead { .. }

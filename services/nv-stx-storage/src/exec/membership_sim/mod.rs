@@ -32,6 +32,10 @@
 //! the process's own last lease write on TiKV time, else its own lease row; fenced refuses), and the record is created
 //! `created_on_empty` or not (`Cfg::created_on_empty`, the real-bed case).
 //!
+//! S6.23 M6b-2 (option R-a): a released node's restart withdraws every place the fence refused (unless it is cut off),
+//! and its rejoin commits the FINAL record over its release's PROVISIONAL in the same step (`dropped` = the places
+//! withdrawn and still above the replay floor); the checker's W1, F1 and F2 judge them.
+//!
 //! Nightly: `NV_STX_SIM_SEEDS=10000 NV_STX_SIM_FROM=1000000 cargo test -p nv-stx-storage --features
 //! bed-config-source,bed-file-identity -- --ignored s623_p1_sim_nightly` (through remote-cargo).
 
@@ -232,12 +236,18 @@ fn s623_m6a_sim_a_member_that_crashes_forever_is_released() {
 
 /// S6.23 M6a (c): a released member comes back. Its replay publishes nothing its release covered (the membership fence,
 /// review HIGH-2, R2): with nothing left unpublished it re-acquires its fenced lease row at a new generation and rejoins
-/// (Fenced -> Joining), Active at the end (L1); with a write held it keeps C1's stop (M6b).
+/// (Fenced -> Joining), Active at the end (L1). S6.23 M6b-2: a covered write is withdrawn first (W1) and the rejoin
+/// writes one FINAL counting it (F1, F2).
 #[test]
 fn s623_m6a_sim_a_released_member_that_returns_rejoins() {
     let c = scenario_holds(Scenario::Returns);
     assert!(
         c.releases > 0 && c.rejoins > 0 && c.rejoined_entries > 0,
+        "{c:?}"
+    );
+    // S6.23 M6b-2: a return with covered writes withdraws them and writes one FINAL counting them (W1, F1, F2 held)
+    assert!(
+        c.withdrawals > 0 && c.finals > 0 && c.finals_dropping > 0,
         "{c:?}"
     );
 }
@@ -356,13 +366,42 @@ fn s623_p1_sim_checker_bites_on_seen_from_the_write_tso() {
 fn s623_m6b1_p1_refuses_a_record_without_its_release() {
     use nv_stx_telemetry::audit::proto::TopMembershipStatus;
     let row = |seq: u64| model::Ev::AuditStream {
-        rows: vec![(seq, 1, 0, 2, 0, TopMembershipStatus::Provisional as i32)],
+        rows: vec![(seq, 1, 0, 2, 0, TopMembershipStatus::Provisional as i32, 0)],
     };
     for log in [vec![row(1)], vec![row(2)]] {
         let v = check(&log, false).expect_err("P1");
         assert_eq!(v.rule, "P1", "{}", v.what);
     }
     assert!(check(&[model::Ev::AuditStream { rows: Vec::new() }], false).is_ok());
+}
+
+/// S6.23 M6b-2: the checker's W1, F1 and P1-for-FINAL are live. DENY: a withdrawal of a write no release covered (W1);
+/// a FINAL by a node never released (F1); a FINAL record in the stream with no committed FINAL (P1).
+#[test]
+fn s623_m6b2_w1_f1_refuse_a_withdrawal_or_final_without_a_release() {
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    let cases = [
+        (vec![model::Ev::Withdraw { node: 1, vid: 7 }], "W1"),
+        (
+            vec![model::Ev::Final {
+                node: 1,
+                epoch: 2,
+                dropped: 0,
+                audit_seq: 1,
+            }],
+            "F1",
+        ),
+        (
+            vec![model::Ev::AuditStream {
+                rows: vec![(1, 1, 0, 2, 0, TopMembershipStatus::Final as i32, 0)],
+            }],
+            "P1",
+        ),
+    ];
+    for (log, rule) in cases {
+        let v = check(&log, false).expect_err(rule);
+        assert_eq!(v.rule, rule, "{}", v.what);
+    }
 }
 
 /// Nightly: `NV_STX_SIM_SEEDS` seeds (default 10000) from `NV_STX_SIM_FROM` (default 1000000), faults on, then a fifth

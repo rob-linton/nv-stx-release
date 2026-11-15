@@ -131,6 +131,10 @@ pub(super) enum Got {
     NoBucket,
 }
 
+/// One infrastructure audit record as the run logs it: (seq, member, releasing member, cluster epoch, N, status,
+/// dropped).
+pub(super) type AuditRow = (u64, usize, usize, u64, usize, i32, u64);
+
 /// The history log: what clients and operators could observe, in serial order.
 #[allow(dead_code)] // some fields are read only through Debug, in a failing seed's trace
 #[derive(Clone, Debug)]
@@ -200,9 +204,23 @@ pub(super) enum Ev {
         audit_seq: u64,
     },
     /// S6.23 M6b-1, written once after the run: the store's infrastructure audit stream as it holds it, (seq, member,
-    /// releasing member, cluster epoch, N, status) per record in seq order.
+    /// releasing member, cluster epoch, N, status, dropped) per record in seq order.
     AuditStream {
-        rows: Vec<(u64, usize, usize, u64, usize, i32)>,
+        rows: Vec<AuditRow>,
+    },
+    /// S6.23 M6b-2: `node`'s start withdrew its acked write `vid` (option R-a: the membership fence refused it), its
+    /// `Abandoned` marker committed.
+    Withdraw {
+        node: usize,
+        vid: u64,
+    },
+    /// S6.23 M6b-2: `node`'s rejoin committed the FINAL record of its release at `epoch`, counting `dropped`, at seq
+    /// `audit_seq`.
+    Final {
+        node: usize,
+        epoch: u64,
+        dropped: u64,
+        audit_seq: u64,
     },
     /// S6.23 M4: `node`'s MemberLease row write committed at global time `at_us` (its answer may be lost), TTL
     /// `ttl_ms`.
@@ -272,8 +290,8 @@ struct Tikv {
     objects: BTreeMap<u8, (u64, u64)>,
     deleting: [bool; NB as usize],
     /// S6.23 M6b-1: the infrastructure audit stream (CP-019 appends a release's record in its transaction): (member,
-    /// releasing member, cluster epoch, N, status), seq = index + 1.
-    audit: Vec<(usize, usize, u64, usize, i32)>,
+    /// releasing member, cluster epoch, N, status, dropped), seq = index + 1.
+    audit: Vec<(usize, usize, u64, usize, i32, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +364,9 @@ struct Slot {
     ticked_us: AtomicU64,
     /// S6.23 M6a: this node's clock (µs) at its last background renewal (paced in scenarios).
     renewed_us: AtomicU64,
+    /// S6.23 M6b-2: acks a start withdrew whose records stay above the replay floor (it does not advance at a start
+    /// that withdrew): the next start counts them again as found withdrawn. Survives a crash unless the media is lost.
+    withdrawn: Mutex<Vec<u64>>,
 }
 
 /// How a run is set up.
@@ -664,13 +685,15 @@ impl LeasePort for Port {
             },
         )
     }
-    // CP-019 `bed_rejoin_member_lease`: only while the node's entry is Fenced
+    // CP-019 `bed_rejoin_member_with_final`: only while the node's entry is Fenced; the lease row and the FINAL record
+    // over the node's last PROVISIONAL (once per epoch, else refused whole) in one atomic step
     fn rejoin(
         &self,
         node: NodeId,
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
+        dropped: u64,
     ) -> Result<LeaseCas, NvStxError> {
         self.write_call(
             Cov::AmbiguousLease,
@@ -693,8 +716,45 @@ impl LeasePort for Port {
                     renew_ms,
                 )
                 .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+                // S6.23 M6b-2: the FINAL over the node's last PROVISIONAL, refused whole without one or once written
+                let me = slot_of(node.as_bytes());
+                let mut release = None;
+                let mut finals = BTreeSet::new();
+                for &(m, by, e, n, st, _) in &db.audit {
+                    if m != me {
+                        continue;
+                    }
+                    if st == TopMembershipStatus::Final as i32 {
+                        finals.insert(e);
+                    } else {
+                        release = Some((by, e, n));
+                    }
+                }
+                let final_of = match (&step, release) {
+                    (LeaseStep::Write { .. }, None) => {
+                        return Err(md_err(nv_stx_errors::err::ERR_FAILED_PREREQUISITE));
+                    }
+                    (LeaseStep::Write { .. }, Some((_, e, _))) if finals.contains(&e) => {
+                        return Err(md_err(nv_stx_errors::err::ERR_FAILED_PREREQUISITE));
+                    }
+                    (LeaseStep::Write { .. }, Some(r)) => Some(r),
+                    _ => None,
+                };
                 let a = lease_answer(&mut db, node, step);
+                let fin = final_of.map(|(by, e, n)| {
+                    db.audit
+                        .push((me, by, e, n, TopMembershipStatus::Final as i32, dropped));
+                    (e, db.audit.len() as u64)
+                });
                 drop(db);
+                if let Some((epoch, audit_seq)) = fin {
+                    w.push(Ev::Final {
+                        node: me,
+                        epoch,
+                        dropped,
+                        audit_seq,
+                    });
+                }
                 w.lease_written(self.i, &a);
                 self.noted(w, &a);
                 w.cov(self.i, Cov::Rejoined);
@@ -830,6 +890,7 @@ impl MembershipPort for Port {
                     new.cluster_epoch,
                     pending,
                     TopMembershipStatus::Provisional as i32,
+                    0,
                 ));
                 let audit_seq = db.audit.len() as u64;
                 drop(db);
@@ -900,6 +961,7 @@ impl World {
                 refreshed_us: AtomicU64::new(0),
                 ticked_us: AtomicU64::new(0),
                 renewed_us: AtomicU64::new(0),
+                withdrawn: Mutex::new(Vec::new()),
             })
             .collect();
         // the bed's holders: the first nodes, and a late node seeded or not (it then adds its own entry)
@@ -1275,19 +1337,50 @@ impl World {
             p.fenced = false;
         }
         while self.publish_one(i) {}
+        // S6.23 M6b-2 (option R-a): a place the membership fence refused is withdrawn (its Abandoned marker, which the
+        // fence admits), never published late; one cut off from the store stays fenced (the withdrawal failed)
+        let mut withdrew = 0u64;
+        if !self.cut(i) {
+            let fenced: Vec<u64> = s
+                .pool
+                .lock()
+                .iter()
+                .filter(|p| p.fenced)
+                .map(|p| p.vid)
+                .collect();
+            for vid in fenced {
+                s.pool.lock().retain(|q| q.vid != vid);
+                s.withdrawn
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(vid);
+                self.push(Ev::Withdraw { node: i, vid });
+                withdrew += 1;
+            }
+        }
         // a place the replay could not publish keeps its bucket listed for a later start (`hold_replayed`); S6.23 M6a: a
-        // place the membership fence refused is kept but not listed, and the start does not rejoin
+        // place still fenced is kept but not listed, and the start does not rejoin
         let (fenced, held): (Vec<Place>, Vec<Place>) =
             s.pool.lock().iter().cloned().partition(|p| p.fenced);
         let held: BTreeSet<BucketId> = held.iter().map(|p| bid(bucket_of(p.key))).collect();
         if !fenced.is_empty() {
             self.cov(i, Cov::FencedLeft);
         }
+        // S6.23 M6b-2: what the replay dropped (withdrawn now, or still above the floor from an earlier start)
+        let dropped = {
+            let mut w = s.withdrawn.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = w.len() as u64;
+            // the replay floor advances at a start that withdrew nothing and left nothing unpublished
+            if withdrew == 0 && held.is_empty() && fenced.is_empty() {
+                w.clear();
+            }
+            n
+        };
         if !held.is_empty() {
             self.cov(i, Cov::HoldReplayed);
         } else if fenced.is_empty() {
-            // S6.23 M6a: a replay that left nothing unpublished may rejoin over a fenced row
-            lease.allow_rejoin();
+            // S6.23 M6a: a replay that left nothing unpublished may rejoin over a fenced row (M6b-2: with its FINAL)
+            lease.allow_rejoin(dropped);
         }
         win.hold_replayed(held);
         win.ready();
@@ -1592,6 +1685,10 @@ impl World {
         }
         if media_lost {
             s.pool.lock().clear();
+            s.withdrawn
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
         }
         self.push(Ev::Crash {
             node: i,
@@ -1727,7 +1824,7 @@ impl World {
             .audit
             .iter()
             .enumerate()
-            .map(|(i, &(m, by, e, n, st))| (i as u64 + 1, m, by, e, n, st))
+            .map(|(i, &(m, by, e, n, st, d))| (i as u64 + 1, m, by, e, n, st, d))
             .collect();
         self.push(Ev::AuditStream { rows });
     }

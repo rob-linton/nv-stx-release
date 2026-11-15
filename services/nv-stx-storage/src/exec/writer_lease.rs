@@ -37,7 +37,10 @@
 //! - **Release and return** (S6.23 M6a, `super::membership::release_pass`): each renewed pass of a joined process also
 //!   observes the other members and releases one silent for T; a process whose row its release fenced re-acquires it
 //!   at a new generation ([`LeasePort::rejoin`]) only when [`WriterLease::allow_rejoin`] was set (its start replay left
-//!   no pending ack), else it stops for good as before (M6b).
+//!   no pending ack), else it stops for good as before. S6.23 M6b-2 (option R-a): the replay withdraws the acks the
+//!   fence refused, so only a failed withdrawal leaves one; the rejoin commits the release's FINAL
+//!   `top.membership.changed` record (`dropped` = what the replay dropped) in its own transaction, and a rejoin with no
+//!   FINAL to write (no PROVISIONAL of its release, or a FINAL already) writes nothing and keeps the stop for good.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -112,12 +115,16 @@ pub(crate) trait LeasePort: Send + Sync {
     ///
     /// # Errors
     /// As [`Self::acquire`].
+    /// S6.23 M6b-2: atomically with the FINAL `top.membership.changed` record of its release, `dropped` its start's
+    /// reconciled acks (CP-019 `bed_rejoin_member_with_final`); `ERR_FAILED_PREREQUISITE` when no PROVISIONAL record
+    /// of its release exists or a FINAL already does (nothing written: the process stops for good).
     fn rejoin(
         &self,
         _node: NodeId,
         _instance: [u8; 16],
         _ttl_ms: u32,
         _renew_ms: u32,
+        _dropped: u64,
     ) -> Result<LeaseCas, NvStxError> {
         Ok(LeaseCas::Fenced)
     }
@@ -188,6 +195,8 @@ pub(crate) struct WriterLease {
     releases: AtomicU64,
     /// S6.23 M6a: this process's start replay left no pending ack, so a fenced row may be re-acquired (the rejoin).
     rejoin: AtomicBool,
+    /// S6.23 M6b-2: the acks its start replay dropped (withdrawn, option R-a): the FINAL record's `dropped`.
+    rejoin_dropped: AtomicU64,
     /// S6.23 M6a: the last loss report this process emitted (tests).
     #[cfg(test)]
     last_release: Mutex<Option<super::membership::LossReport>>,
@@ -259,6 +268,7 @@ impl WriterLease {
             release_watch: super::membership::ReleaseWatch::default(),
             releases: AtomicU64::new(0),
             rejoin: AtomicBool::new(false),
+            rejoin_dropped: AtomicU64::new(0),
             #[cfg(test)]
             last_release: Mutex::new(None),
         }
@@ -432,7 +442,9 @@ impl WriterLease {
 
     /// S6.23 M6a: this process's start replay left no pending ack: if its row was fenced by a release, its acquire
     /// rejoins at a new generation instead of stopping for good (set before its first acquire).
-    pub(crate) fn allow_rejoin(&self) {
+    /// S6.23 M6b-2: `dropped` is what that replay withdrew (or found withdrawn), the FINAL record's count.
+    pub(crate) fn allow_rejoin(&self, dropped: u64) {
+        self.rejoin_dropped.store(dropped, Ordering::Release);
         self.rejoin.store(true, Ordering::Release);
     }
 
@@ -509,11 +521,20 @@ impl WriterLease {
             match port.acquire(self.node, self.instance, ttl_ms, renew_ms) {
                 // S6.23 M6a, the return of a released node with no pending ack: a new generation over the fence
                 Ok(LeaseCas::Fenced) if self.rejoin.load(Ordering::Acquire) => {
+                    let dropped = self.rejoin_dropped.load(Ordering::Acquire);
                     tracing::info!(
+                        dropped,
                         "S6.23 M6a: this node was released and its start replay left no pending ack: it rejoins at a \
-                         new lease generation"
+                         new lease generation, with its FINAL record (M6b-2)"
                     );
-                    port.rejoin(self.node, self.instance, ttl_ms, renew_ms)
+                    match port.rejoin(self.node, self.instance, ttl_ms, renew_ms, dropped) {
+                        // S6.23 M6b-2 (nv-stx3's ruling): no FINAL to write (its release record is lost, or its FINAL
+                        // exists): nothing was written, and the process keeps M6a's stop for good
+                        Err(e) if e.code() == nv_stx_errors::err::ERR_FAILED_PREREQUISITE => {
+                            Ok(LeaseCas::Fenced)
+                        }
+                        a => a,
+                    }
                 }
                 a => a,
             }
@@ -781,13 +802,31 @@ impl LeasePort for MdLease {
         instance: [u8; 16],
         ttl_ms: u32,
         renew_ms: u32,
+        dropped: u64,
     ) -> Result<LeaseCas, NvStxError> {
-        self.rt
-            .block_on(
-                self.meta
-                    .authority()
-                    .bed_rejoin_member_lease(node, instance, ttl_ms, renew_ms),
-            )
-            .map(cas_of)
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::AuditEventKind;
+        // SEAM-02 INV-DM-24: the FINAL record's ID, kernel-issued and random; an entropy failure rejoins nothing
+        let event_id = ids::mint::<Storage, AuditEventKind>(&mut super::entropy::OsEntropy::new())
+            .map_err(|_| NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())?;
+        let ids = nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds {
+            event_id,
+            occurred_ns: super::audit_s1::wall_ns().max(1),
+        };
+        let (cas, seq) = self.rt.block_on(
+            self.meta
+                .authority()
+                .bed_rejoin_member_with_final(node, instance, ttl_ms, renew_ms, dropped, &ids),
+        )?;
+        if let Some(seq) = seq {
+            tracing::warn!(
+                audit_seq = seq,
+                dropped,
+                late_published = 0,
+                "S6.23 M6b-2: this released node rejoined; its FINAL top.membership.changed record is durable on the \
+                 infrastructure audit stream (its acks pending at the release dropped, none published late)"
+            );
+        }
+        Ok(cas_of(cas))
     }
 }

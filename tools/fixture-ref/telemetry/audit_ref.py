@@ -635,18 +635,17 @@ def validate_member(name, m):
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
     elif name == "top_membership_changed":
-        # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; a
-        # PROVISIONAL record names its release in full (epoch, TSO, the releasing member, never the member itself) and
-        # carries no FINAL count; a FINAL record may lack the release's fields, but a releasing member it names is
-        # another node. pending_buckets is a count (uint32), never a list
+        # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; both name
+        # the release in full (epoch, TSO, the releasing member, never the member itself: M6b-2 writes a FINAL only
+        # over its release's PROVISIONAL); a PROVISIONAL record carries no FINAL count. pending_buckets is a count
+        # (uint32), never a list
         member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
         need(id16(member), "details.member")
         need(st in (1, 2), "details.status")
-        need(by == b"" or (id16(by) and by != member), "details.released_by")
+        need(id16(by) and by != member, "details.released_by")
+        need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+        need(m.get("release_tso", 0) >= 1, "details.release_tso")
         if st == 1:
-            need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
-            need(m.get("release_tso", 0) >= 1, "details.release_tso")
-            need(by != b"", "details.released_by")
             need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0, "details.final_counts")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
@@ -925,6 +924,9 @@ K_WITHDRAWN = 0x00020004
 # S6.23 M6b-1: top.membership.changed (SEAM-11 details; nv-stx3's rulings, 16 November 2026), written by CP-019 in the
 # release transaction on the infrastructure T2 stream; MGT action 111 `membership.release` (the XO's register)
 K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
+# S6.23 M6b-2: MGT action 112 `membership.reconcile` (the XO's register): a returning released node's FINAL record and
+# the io.object.withdrawn records of its start's reconcile (its own system actor, never a DELETE's action)
+MEMBERSHIP_RECONCILE = 112
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1222,6 +1224,12 @@ def goldens():
     ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
     ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
     g["kind-io-object-withdrawn-blind"] = ev
+    # S6.23 M6b-2: the same withdrawal made by a returning released node's start (its fenced replay, option R-a): the
+    # node's own system actor and action 112 membership.reconcile, never a DELETE's; no withdrawn_by, no request
+    ev = _copy(ev)
+    ev.update(event_id=eid(63), occurred_unix_ns=T0 + 63, actor={"system": {"service": "nv-stx-storage"}},
+              action=MEMBERSHIP_RECONCILE, request_id=b"", trace_id=b"")
+    g["kind-io-object-withdrawn-reconcile"] = ev
     # S6.23 M6b-1: top.membership.changed PROVISIONAL, a release committed by member NODE over member PEER: the
     # infrastructure T2 stream (system scope, partition 0), storage's system actor, the member as the target, no request
     ev = base(71, K_MEMBERSHIP_CHANGED)
@@ -1234,9 +1242,11 @@ def goldens():
                                                   "pending_buckets": 2, "release_tso": 463_877_204_291_158_017,
                                                   "released_by": NODE}})
     g["kind-top-membership-changed"] = ev
-    # the FINAL shape (written by M6b-2 at the member's return): its counts set
+    # the FINAL (S6.23 M6b-2), written by the member itself at its return, atomically with its rejoin: its release's
+    # PROVISIONAL fields repeated, its counts set, action 112 membership.reconcile
     ev = _copy(ev)
-    ev.update(event_id=eid(72), occurred_unix_ns=T0 + 72)
+    ev.update(event_id=eid(72), occurred_unix_ns=T0 + 72, action=MEMBERSHIP_RECONCILE,
+              source={"live": {"node_id": PEER, "service": "storage", "boot_epoch": 0}})
     ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
     g["top-membership-changed-final"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
@@ -2442,6 +2452,14 @@ def refusals(g):
            lambda e: mcd(e).update(released_by=PEER))
     mutate("refuse-membership-member-short", mc, "Invalid(details.member)",
            lambda e: mcd(e).update(member=bytes([1] * 15)))
+    # S6.23 M6b-2 (nv-stx3's ruling): a FINAL names its release in full too (epoch, TSO, releasing member)
+    mf, mfd = "top-membership-changed-final", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-final-epoch-zero", mf, "Invalid(details.cluster_epoch)",
+           lambda e: mfd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-final-tso-zero", mf, "Invalid(details.release_tso)",
+           lambda e: mfd(e).update(release_tso=0))
+    mutate("refuse-membership-final-no-released-by", mf, "Invalid(details.released_by)",
+           lambda e: mfd(e).pop("released_by"))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

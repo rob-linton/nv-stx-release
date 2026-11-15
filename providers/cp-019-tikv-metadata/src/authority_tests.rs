@@ -2563,3 +2563,377 @@ fn s35_lineage_capability_exactly_when_field_24_on_write_and_read() {
     // the broker implements md.lineage: it is a known capability, so a derived version is never refused as unknown
     assert!(KNOWN_CAPS.contains(&LINEAGE_CAP));
 }
+
+/// One write of a fenced transaction's set as the tests build it: key, put body (`None`: delete), expected absent.
+#[cfg(feature = "bed-config-source")]
+type FencedSet = Vec<(Vec<u8>, Option<Vec<u8>>, bool)>;
+
+/// S6.23 M6b-2: the write-set pieces of a withdraw-only batch, encoded by the same codecs CP-019's `queue` uses.
+#[cfg(feature = "bed-config-source")]
+mod fenced_set {
+    use super::*;
+    use nv_stx_metadata::authority::OutboxPartitionHeadKey;
+    use nv_stx_metadata::outbox::EventClass;
+    use nv_stx_metadata::records::outbox::{OutboxPartitionHead, event_type};
+    use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
+    use nv_stx_types::id::OutboxEventId;
+
+    pub(super) fn commit(n: u8) -> CommitId {
+        CommitId::from_bytes([n; 16]).unwrap()
+    }
+    fn body<R: Record>(r: &R) -> Vec<u8> {
+        let mut b = Vec::new();
+        r.encode_body(&mut b).unwrap();
+        b
+    }
+    fn object() -> (BucketId, ObjectKey) {
+        (
+            BucketId::from_bytes([0x0B; 16]).unwrap(),
+            ObjectKey::from_wire_bytes(b"k").unwrap(),
+        )
+    }
+    /// The marker of `c` with `outcome`, under `s`.
+    pub(super) fn marker(s: &MetadataScope, c: u8, outcome: MarkerOutcome) -> (Vec<u8>, Vec<u8>) {
+        let (b, k) = object();
+        let m = MarkerPut::object_of(
+            b,
+            k,
+            commit(c),
+            PublicationMarker {
+                outcome: outcome as i32,
+                generation: generation(c).as_bytes().to_vec(),
+                ..Default::default()
+            },
+        );
+        (m.key().encode(s).unwrap(), body(m.body()))
+    }
+    /// The outbox event at `order` of `class` naming commit `c`.
+    pub(super) fn event(
+        s: &MetadataScope,
+        order: u64,
+        class: EventClass,
+        c: u8,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let id = OutboxEventId::from_bytes([0xE0 | u8::try_from(order).unwrap(); 16]).unwrap();
+        let ev = OutboxEvent {
+            id: id.as_bytes().to_vec(),
+            r#type: event_type(class),
+            time_ns: 1,
+            partition: 0,
+            commit_order: order,
+            commit_id: commit(c).as_bytes().to_vec(),
+            policy_generation: 4,
+            trace_id: Vec::new(),
+            data: vec![1],
+            bytes_through: Some(order * 10),
+        };
+        let key = OutboxEventKey {
+            partition: 0,
+            commit_order: order,
+            event: id,
+        };
+        (key.encode(s).unwrap(), body(&ev))
+    }
+    pub(super) fn head(s: &MetadataScope) -> (Vec<u8>, Vec<u8>) {
+        let h = OutboxPartitionHead {
+            next_order: 4,
+            last_event_id: vec![0xE3; 16],
+            bytes_emitted: Some(30),
+        };
+        (
+            OutboxPartitionHeadKey { partition: 0 }.encode(s).unwrap(),
+            body(&h),
+        )
+    }
+    pub(super) fn object_head(s: &MetadataScope) -> (Vec<u8>, Vec<u8>) {
+        let (bucket, key) = object();
+        (
+            ObjectHeadKey { bucket, key }.encode(s).unwrap(),
+            body(&marker_head(1)),
+        )
+    }
+}
+
+/// S6.23 M6b-2 (the SEAM-05 owner's ruling of 16 November 2026): what a released process may still commit through its
+/// membership fence, decided from the decoded write set. ALLOW: a withdraw-only batch (two `Abandoned` markers expected
+/// absent, their `audit.required` records and a `gc.handoff` naming the batch's marker, the partition head). DENY, each
+/// alone: an outbox-only batch (no marker); a marker without expected-absent; an event naming a commit no marker of the
+/// set settles; a publication (a `Committed` marker with its head); a mixed set (a withdrawal plus a head write); a
+/// `Committed` marker; a delete of any key; a write in another namespace (no widening); an event of another class.
+/// The ALLOW over a real `withdraw_given_up_only` batch is storage's
+/// `s623_m6b2_a_real_withdraw_only_batch_passes_the_fence_exemption`.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6b2_the_fence_admits_only_a_withdraw_only_write_set() {
+    use crate::fence_exemption::{FencedWrite, withdraw_only};
+    use fenced_set::{event, head, marker, object_head};
+    use nv_stx_metadata::outbox::EventClass::{AuditRequired, GcHandoff, ObjectCommitted};
+    use nv_stx_metadata::records::publication::MarkerOutcome::{Abandoned, Committed};
+    let s = scope(0x31, 0x32);
+    let other = scope(0x33, 0x32);
+    let put = |(k, v): (Vec<u8>, Vec<u8>), absent: bool| (k, Some(v), absent);
+    let check = |set: &FencedSet| {
+        withdraw_only(
+            set.iter().map(|(k, v, a)| FencedWrite {
+                key: k,
+                put: v.as_deref(),
+                absent: *a,
+            }),
+            ([0x31; 16], [0x32; 16]),
+        )
+    };
+    let batch: FencedSet = vec![
+        put(marker(&s, 0xC1, Abandoned), true),
+        put(marker(&s, 0xC2, Abandoned), true),
+        put(event(&s, 1, AuditRequired, 0xC1), true),
+        put(event(&s, 2, AuditRequired, 0xC1), true),
+        put(event(&s, 3, GcHandoff, 0xC1), true),
+        put(head(&s), false),
+    ];
+    assert_eq!(check(&batch), Ok(2));
+    let with = |f: &dyn Fn(&mut FencedSet)| {
+        let mut b = batch.clone();
+        f(&mut b);
+        check(&b)
+    };
+    let deny: [(&str, Result<usize, &str>); 9] = [
+        (
+            "outbox-only",
+            with(&|b| {
+                b.retain(|(k, _, _)| {
+                    *k != marker(&s, 0xC1, Abandoned).0 && *k != marker(&s, 0xC2, Abandoned).0
+                })
+            }),
+        ),
+        ("marker not expected absent", with(&|b| b[1].2 = false)),
+        (
+            "event naming a commit not in the set",
+            with(&|b| b[3] = put(event(&s, 2, AuditRequired, 0xC9), true)),
+        ),
+        (
+            "publication",
+            check(&vec![
+                put(marker(&s, 0xC1, Committed), true),
+                put(object_head(&s), false),
+                put(event(&s, 1, AuditRequired, 0xC1), true),
+                put(head(&s), false),
+            ]),
+        ),
+        ("mixed set", with(&|b| b.push(put(object_head(&s), false)))),
+        (
+            "Committed marker",
+            with(&|b| b[0] = put(marker(&s, 0xC1, Committed), true)),
+        ),
+        ("delete", with(&|b| b[1].1 = None)),
+        (
+            "another namespace",
+            with(&|b| b[1] = put(marker(&other, 0xC2, Abandoned), true)),
+        ),
+        (
+            "another class",
+            with(&|b| b[4] = put(event(&s, 3, ObjectCommitted, 0xC1), true)),
+        ),
+    ];
+    let want = [
+        "no Abandoned marker (an outbox-only batch)",
+        "a marker not expected absent",
+        "an outbox event naming a commit no marker of the set settles",
+        "a marker that is not Abandoned (a publication)",
+        "a write of another family",
+        "a marker that is not Abandoned (a publication)",
+        "a delete",
+        "a write outside the transaction's namespace scope",
+        "an outbox event of another class",
+    ];
+    for ((case, got), want) in deny.into_iter().zip(want) {
+        assert_eq!(got, Err(want), "{case}");
+    }
+}
+
+/// S6.23 M6b-2 fixtures: the record with Y Fenced (released by X at epoch 4) or Joining, Y's fenced lease row, and the
+/// encoded `top.membership.changed` rows.
+#[cfg(feature = "bed-config-source")]
+mod rejoin_fixture {
+    use super::*;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, released_record,
+    };
+    pub(super) const X: [u8; 16] = [0x58; 16];
+    pub(super) const Y: [u8; 16] = [0x59; 16];
+
+    pub(super) fn ids(n: u8) -> crate::membership_audit::ReleaseAuditIds {
+        crate::membership_audit::ReleaseAuditIds {
+            event_id: nv_stx_types::id::AuditEventId::from_bytes([n; 16]).unwrap(),
+            occurred_ns: 1_793_000_000_000_000_000,
+        }
+    }
+    /// The record (encoded at revision 9) with Y Fenced when `fenced`, else Joining.
+    pub(super) fn record(fenced: bool) -> Vec<u8> {
+        let joining = |n: [u8; 16], g: u64| Member {
+            node: n.to_vec(),
+            state: MemberState::Joining as i32,
+            instance_generation: g,
+            protocol: 1,
+            fenced_at_generation: 0,
+        };
+        let rec = ClusterMembership {
+            cluster_epoch: 3,
+            protocol_floor: 1,
+            created_on_empty: true,
+            members: vec![joining(X, 1), joining(Y, 4)],
+        };
+        let rec = if fenced {
+            released_record(&rec, &Y, 4).unwrap()
+        } else {
+            rec
+        };
+        encode_cluster_membership(&cluster_membership_key().unwrap(), &rec, 9).unwrap()
+    }
+    /// Y's lease row at generation 4, fenced by its release (revision 6).
+    pub(super) fn lease() -> Vec<u8> {
+        let row = MemberLease {
+            node: Y.to_vec(),
+            instance: vec![0xA1; 16],
+            generation: 4,
+            renew_seq: 3,
+            ttl_ms: 20_000,
+            renew_ms: 5_000,
+            fenced_at_generation: 4,
+        };
+        encode_member_lease(&member_lease_key(&Y).unwrap(), &row, 6).unwrap()
+    }
+    /// The PROVISIONAL record of `victim`'s release by `by` at `epoch`.
+    pub(super) fn provisional(by: &[u8; 16], victim: &[u8; 16], epoch: u64, n: u8) -> Vec<u8> {
+        crate::membership_audit::release_event(
+            &crate::membership_audit::ReleaseFacts {
+                writer: by,
+                victim,
+                cluster_epoch: epoch,
+                pending_buckets: 2,
+                release_tso: 100 + epoch,
+            },
+            &ids(n),
+        )
+        .unwrap()
+    }
+}
+
+/// S6.23 M6b-2 (nv-stx3's SEAM-18 rulings of 16 November 2026): `rejoin_final_apply`, the pure half of
+/// `bed_rejoin_member_with_final`. ALLOW: Y, Fenced by X's release at epoch 4 whose PROVISIONAL is seq 1, rejoins at
+/// generation 5 and writes exactly one FINAL at seq 2 (the head to 3) in the same write set: the release's epoch, TSO,
+/// N and releaser repeated, `dropped` its reconciled count, `late_published` 0 (option R-a), action 112, written by Y
+/// itself; over a later release (a FINAL for epoch 4 and a new PROVISIONAL at epoch 6) the FINAL is epoch 6's. DENY: a
+/// second FINAL for the same (member, epoch) is refused and writes nothing; no PROVISIONAL for Y (none at all, or
+/// another member's only) refuses the rejoin whole `ERR_FAILED_PREREQUISITE`; an entry that is not Fenced answers
+/// `Fenced` and writes nothing.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6b2_a_rejoin_writes_one_final_over_its_provisional_or_nothing() {
+    use nv_stx_metadata::records::admin_audit::AdminAuditHead;
+    use nv_stx_metadata::records::infra_audit::{
+        decode_infra_audit_event, encode_infra_audit_head, infra_audit_event_key,
+        infra_audit_head_key,
+    };
+    use nv_stx_telemetry::audit::proto::{
+        TopMembershipStatus, audit_details::Details, audit_source::Source,
+    };
+    use rejoin_fixture::{X, Y, ids, lease, provisional, record};
+    let rkey = cluster_membership_key().unwrap();
+    let lkey = member_lease_key(&Y).unwrap();
+    let hkey = infra_audit_head_key(0).unwrap();
+    let ids9 = ids(0xB9);
+    let rejoin = Rejoin {
+        node: &Y,
+        instance: &[0xA2; 16],
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        dropped: 3,
+        ids: &ids9,
+    };
+    let run = |fenced: bool, rows: &[(u64, Vec<u8>)]| {
+        let next = rows.len() as u64 + 1;
+        let head = (next > 1).then(|| {
+            encode_infra_audit_head(&hkey, &AdminAuditHead { next_seq: next }, next - 1).unwrap()
+        });
+        let (rval, lval) = (record(fenced), lease());
+        rejoin_final_apply(
+            (&rkey, Some(&rval)),
+            (&lkey, Some(&lval)),
+            rows,
+            (&hkey, head.as_deref(), false),
+            &rejoin,
+        )
+    };
+    let final_of = |writes: &[(Vec<u8>, Vec<u8>)], seq: u64| {
+        let ekey = infra_audit_event_key(0, seq).unwrap();
+        let (_, v) = writes
+            .iter()
+            .find(|(k, _)| *k == ekey)
+            .expect("the FINAL row");
+        let bytes = decode_infra_audit_event(&ekey, v).unwrap().0.into_bytes();
+        let d = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+        let ev = d.event().clone();
+        let Some(Details::TopMembershipChanged(m)) =
+            ev.details.as_ref().and_then(|x| x.details.clone())
+        else {
+            panic!("not top.membership.changed");
+        };
+        (ev, m, bytes)
+    };
+    // ALLOW: one FINAL at seq 2 with the lease write
+    let rows = vec![(1, provisional(&X, &Y, 4, 0xB1))];
+    let (cas, seq, writes) = run(true, &rows).unwrap();
+    assert!(
+        matches!(cas, MemberLeaseCas::Written { ref row, .. } if row.generation == 5 && row.fenced_at_generation == 0)
+    );
+    assert_eq!(seq, Some(2));
+    assert_eq!(writes.len(), 3, "the lease row, one FINAL and the head");
+    assert!(writes.iter().any(|(k, _)| *k == lkey));
+    let (ev, m, bytes) = final_of(&writes, 2);
+    assert_eq!(
+        (
+            m.member.as_slice(),
+            m.status,
+            m.cluster_epoch,
+            m.release_tso,
+            m.pending_buckets
+        ),
+        (Y.as_slice(), TopMembershipStatus::Final as i32, 4, 104, 2)
+    );
+    assert_eq!(
+        (m.dropped, m.late_published, m.released_by.as_slice()),
+        (3, 0, X.as_slice())
+    );
+    assert_eq!(
+        ev.action,
+        crate::membership_audit::ACTION_MEMBERSHIP_RECONCILE
+    );
+    assert!(
+        matches!(ev.source.and_then(|s| s.source), Some(Source::Live(l)) if l.node_id == Y.to_vec())
+    );
+    // ALLOW: a later release of Y gets its own FINAL (once per pair, not once per member)
+    let later = vec![
+        rows[0].clone(),
+        (2, bytes.clone()),
+        (3, provisional(&X, &Y, 6, 0xB3)),
+    ];
+    let (_, seq, writes) = run(true, &later).unwrap();
+    assert_eq!(seq, Some(4));
+    assert_eq!(final_of(&writes, 4).1.cluster_epoch, 6);
+    // DENY: a second FINAL for (Y, 4) is refused and writes nothing
+    let twice = vec![rows[0].clone(), (2, bytes)];
+    assert_eq!(
+        run(true, &twice).map_err(|e| e.code()).err(),
+        Some(err::ERR_FAILED_PREREQUISITE)
+    );
+    // DENY: no PROVISIONAL for Y (none, or only X's) refuses the rejoin whole
+    for rows in [vec![], vec![(1, provisional(&Y, &X, 4, 0xB4))]] {
+        assert_eq!(
+            run(true, &rows).map_err(|e| e.code()).err(),
+            Some(err::ERR_FAILED_PREREQUISITE)
+        );
+    }
+    // DENY: an entry that is not Fenced writes nothing
+    let (cas, seq, writes) = run(false, &rows).unwrap();
+    assert_eq!((cas, seq, writes.len()), (MemberLeaseCas::Fenced, None, 0));
+}

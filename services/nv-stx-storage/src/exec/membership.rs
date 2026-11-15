@@ -42,7 +42,12 @@
 //!   process commits no write: CP-019's membership fence refuses it (`MD_INSTANCE_FENCED`), its records kept for M6b.
 //! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
 //!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
-//!   Joining at a new generation); one with pending acks keeps C1's stop-for-good (M6b).
+//!   Joining at a new generation). S6.23 M6b-2 (option R-a, never a late publish): its replay first withdraws every ack
+//!   the fence refused (object-io `withdraw_reconciled`: each `Abandoned` marker with its `io.object.withdrawn` record,
+//!   the node's system actor and action 112 `membership.reconcile`; CP-019 admits exactly that write set through the
+//!   fence), and the lease's rejoin commits the release's FINAL `top.membership.changed` record with it (CP-019
+//!   `bed_rejoin_member_with_final`: once per member and epoch, `dropped` = the acks withdrawn, `late_published` 0).
+//!   A failed withdrawal, or no PROVISIONAL record to finish, keeps C1's stop-for-good.
 //!
 //! No lb in this slice.
 

@@ -2000,6 +2000,88 @@ pub(crate) fn release_apply(
     ))
 }
 
+/// BED ONLY (S6.23 M6b-2): what [`rejoin_final_apply`] reads: the member's return, its counts and its record's IDs.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rejoin<'a> {
+    pub(crate) node: &'a [u8; 16],
+    pub(crate) instance: &'a [u8; 16],
+    pub(crate) ttl_ms: u32,
+    pub(crate) renew_ms: u32,
+    /// The acks its start reconciled (withdrawn, counted dropped).
+    pub(crate) dropped: u64,
+    pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
+}
+
+/// BED ONLY (S6.23 M6b-2): the pure half of [`TikvAuthority::bed_rejoin_member_with_final`] over the values read
+/// locked: the record (`(key, value)`), the member's lease row, the infrastructure stream's rows at the locked head
+/// `audit.head` (seq order) and whether the row at its `next_seq` exists. Unless the member's own entry is Fenced,
+/// answers [`MemberLeaseCas::Fenced`] with nothing written; then the lease row is decided by
+/// [`nv_stx_metadata::records::member_lease::rejoin_step`] (a `Conflict` or `Fenced` answer writes nothing); then the
+/// FINAL record over the member's last PROVISIONAL ([`crate::membership_audit::last_release`],
+/// [`crate::membership_audit::final_event`]) is appended with the lease write, or the rejoin is refused whole.
+/// Answers the lease outcome, the FINAL's seq and the writes.
+///
+/// # Errors
+/// - `ERR_FAILED_PREREQUISITE` (nv-stx3's SEAM-18 ruling): no PROVISIONAL for the member (its release record is lost:
+///   it must be seen), or a FINAL for that (member, cluster epoch) already written (once per pair); one ERROR line
+///   naming the member, nothing written.
+/// - `TEL_AUDIT_RESERVE_FULL` at the stream's mutation-floor; `MD_VALUE_MALFORMED` for a stored value that does not
+///   decode; the codec's.
+#[cfg(feature = "bed-config-source")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn rejoin_final_apply(
+    record: (&[u8], Option<&[u8]>),
+    lease: (&[u8], Option<&[u8]>),
+    rows: &[(u64, Vec<u8>)],
+    audit: (&[u8], Option<&[u8]>, bool),
+    r: &Rejoin<'_>,
+) -> Result<(MemberLeaseCas, Option<u64>, Vec<(Vec<u8>, Vec<u8>)>), MdError> {
+    let fenced = record
+        .1
+        .map(|v| decode_cluster_membership(record.0, v))
+        .transpose()?
+        .is_some_and(|(m, _)| {
+            m.member(r.node)
+                .is_some_and(|e| e.member_state() == MemberState::Fenced)
+        });
+    if !fenced {
+        return Ok((MemberLeaseCas::Fenced, None, Vec::new()));
+    }
+    let (cas, value) = member_lease_apply(lease.0, lease.1, |stored| {
+        nv_stx_metadata::records::member_lease::rejoin_step(
+            stored, r.node, r.instance, r.ttl_ms, r.renew_ms,
+        )
+    })?;
+    let Some(value) = value else {
+        return Ok((cas, None, Vec::new()));
+    };
+    let refuse = |why: &'static str| {
+        tracing::error!(
+            member = %r.node.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            code = %err::ERR_FAILED_PREREQUISITE,
+            why,
+            "S6.23 M6b-2: this released node's return has no FINAL top.membership.changed record to write; the rejoin \
+             is refused whole (nothing written) and the node keeps its stop-for-good"
+        );
+        Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build())
+    };
+    // SEAM-18 INV-TEL-02 (nv-stx3's ruling): FINAL only over its release's PROVISIONAL, once per (member, epoch)
+    let (last, done) = crate::membership_audit::last_release(r.node, rows)?;
+    let Some(release) = last else {
+        return refuse("no PROVISIONAL record of its release");
+    };
+    if done {
+        return refuse("a FINAL record for its release exists already");
+    }
+    let event = crate::membership_audit::final_event(r.node, &release, r.dropped, r.ids)?;
+    let (appended, audit_writes) =
+        crate::membership_audit::infra_append(audit.0, audit.1, audit.2, event)?;
+    let mut writes = vec![(lease.0.to_vec(), value)];
+    writes.extend(audit_writes);
+    Ok((cas, Some(appended.seq), writes))
+}
+
 /// BED ONLY (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
 /// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), and
 /// the caller's IDs.
@@ -2918,6 +3000,127 @@ impl TikvAuthority {
         .await
     }
 
+    /// BED ONLY (S6.23 M6b-2): the return of a released node with its FINAL `top.membership.changed` record, in ONE
+    /// pessimistic transaction: the ClusterMembership record, `node`'s MemberLease row, the infrastructure AuditHead
+    /// `0x13` and the AuditEvent row at its `next_seq` are read locked; the stream's rows are read at the
+    /// transaction's latest `for_update_ts` (the head is locked and every appender locks it first, so they are exactly
+    /// seq 1 below the locked head's `next_seq`, else `MD_CONFLICT`); then [`rejoin_final_apply`]. The lease row and
+    /// the FINAL commit together or not at all. Answers the lease outcome and the FINAL's seq (`None` when nothing was
+    /// written: the entry not Fenced, or the lease answer `Conflict` or `Fenced`).
+    ///
+    /// # Errors
+    /// As [`rejoin_final_apply`] (`ERR_FAILED_PREREQUISITE`: no PROVISIONAL, or a FINAL already written); `MD_CONFLICT`
+    /// for a racing writer; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bed_rejoin_member_with_final(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+        dropped: u64,
+        ids: &crate::membership_audit::ReleaseAuditIds,
+    ) -> Result<(MemberLeaseCas, Option<u64>), MdError> {
+        use nv_stx_metadata::records::infra_audit::{
+            INFRA_AUDIT_PARTITION, infra_audit_event_key, infra_audit_head_key,
+        };
+        let n = *node.as_bytes();
+        let rkey = cluster_membership_key()?;
+        let lkey = member_lease_key(&n)?;
+        let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION)?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let start = txn.start_timestamp().version();
+        if let Some(a) = &active {
+            a.started(start);
+        }
+        let mut read = Vec::with_capacity(3);
+        for k in [&rkey, &lkey, &hkey] {
+            match txn.get_for_update(k.clone()).await {
+                Ok(v) => read.push(v),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            }
+        }
+        let mut read = read.into_iter();
+        let (r, l, head) = (
+            read.next().flatten(),
+            read.next().flatten(),
+            read.next().flatten(),
+        );
+        let locked = async {
+            let (next_seq, _) = crate::membership_audit::infra_head(&hkey, head.as_deref())?;
+            let at_next = infra_audit_event_key(INFRA_AUDIT_PARTITION, next_seq)?;
+            let row_at_next = txn
+                .get_for_update(at_next)
+                .await
+                .map_err(|e| map_client_error(&e, None))?
+                .is_some();
+            // the rows at the latest for_update_ts: at or above every lock taken, so above the head's last append
+            let x = txn
+                .for_update_timestamp()
+                .map_or(start, |t| t.version())
+                .max(start);
+            let (_, mut snap) = self.snapshot_at(Some(x)).await?;
+            let rows = crate::bed_audit::read_infra(&mut snap, INFRA_AUDIT_PARTITION).await?;
+            if u64::try_from(rows.len()).map_err(|_| malformed())? + 1 != next_seq {
+                return Err(conflict());
+            }
+            rejoin_final_apply(
+                (&rkey, r.as_deref()),
+                (&lkey, l.as_deref()),
+                &rows,
+                (&hkey, head.as_deref(), row_at_next),
+                &Rejoin {
+                    node: &n,
+                    instance: &instance,
+                    ttl_ms,
+                    renew_ms,
+                    dropped,
+                    ids,
+                },
+            )
+        }
+        .await;
+        let (cas, seq, writes) = match locked {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        if writes.is_empty() {
+            let _ = txn.rollback().await;
+            return Ok((cas, None));
+        }
+        for (k, v) in writes {
+            if let Err(e) = txn.put(k, v).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        }
+        match txn.commit().await {
+            Ok(ts) => {
+                // S6.23 M6a: the anchor of this process's membership fence (its row unfenced at a new generation)
+                if let Some(ts) = ts {
+                    self.note_own_lease_write(&node, ts.version());
+                }
+                Ok((cas, seq))
+            }
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
     /// BED ONLY (S6.23 M6a, review HIGH-2): from now on every write commit of this authority is fenced by `node`'s
     /// MemberLease row ([`MemberFence`]), fresh for `fresh_ms` (the lease's self-fence bound L) after each of this
     /// process's own lease writes. Storage installs it once, before its start replay publishes anything; a second call
@@ -3660,6 +3863,51 @@ fn not_found() -> MdError {
 }
 
 impl TikvTxn<'_> {
+    /// BED ONLY (S6.23 M6b-2, the SEAM-05 owner's four conditions): whether a commit the membership fence refused (`e`,
+    /// `MD_INSTANCE_FENCED`) is still admitted because its whole write set is a withdraw-only batch, decided from the
+    /// decoded writes alone ([`crate::fence_exemption::withdraw_only`]) in this transaction's own ObjectIo namespace
+    /// scope, with no guard key and no lease row. Logged at WARN when admitted.
+    #[cfg(feature = "bed-config-source")]
+    fn fenced_withdrawal(&self, e: &MdError) -> bool {
+        use crate::fence_exemption::{FencedWrite, withdraw_only};
+        use nv_stx_metadata::authority::ScopePurpose;
+        if e.code() != md::MD_INSTANCE_FENCED
+            || self.scope.purpose() != ScopePurpose::ObjectIo
+            || !self.absent.is_empty()
+            || !self.lease_rows.is_empty()
+        {
+            return false;
+        }
+        let (Some(t), Some(n)) = (self.scope.tenant_id(), self.scope.namespace_id()) else {
+            return false;
+        };
+        let writes = self.buf.muts.iter().map(|m| FencedWrite {
+            key: &m.key,
+            put: match &m.op {
+                Op::Put { body, .. } => Some(body.as_slice()),
+                Op::Delete => None,
+            },
+            absent: matches!(m.expect, Expect::Absent),
+        });
+        match withdraw_only(writes, (*t.as_bytes(), *n.as_bytes())) {
+            Ok(markers) => {
+                tracing::warn!(
+                    markers,
+                    "S6.23 M6b-2: this released node's commit is a withdraw-only batch of its own pending acks; \
+                     admitted through its membership fence"
+                );
+                true
+            }
+            Err(why) => {
+                tracing::debug!(
+                    why,
+                    "S6.23 M6b-2: a fenced commit is not a withdraw-only batch"
+                );
+                false
+            }
+        }
+    }
+
     async fn read<R: Record>(
         &mut self,
         k: &R::Key,
@@ -4752,6 +5000,7 @@ impl GuardedTxn for TikvTxn<'_> {
                     self.txn.x_age(),
                 )
                 .await
+            && !self.fenced_withdrawal(&e)
         {
             return Err(self.abort(e).await);
         }

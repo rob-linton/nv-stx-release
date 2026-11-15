@@ -944,9 +944,9 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
 }
 
 /// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL or FINAL
-/// (0 and any other value refused); a PROVISIONAL record names the release in full (epoch, TSO, the releasing member,
-/// never the member itself) and carries no FINAL count. A FINAL record may lack the release's fields (its member's
-/// return found no PROVISIONAL, M6b-2); a releasing member it names is still another node.
+/// (0 and any other value refused). Both name the release in full: its cluster epoch, its TSO and the releasing member,
+/// never the member itself (M6b-2: a FINAL is written only over its release's PROVISIONAL, whose fields it repeats). A
+/// PROVISIONAL record carries no FINAL count.
 fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
     ensure(id16(&m.member), "details.member")?;
     let status = proto::TopMembershipStatus::try_from(m.status);
@@ -957,12 +957,13 @@ fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCod
         ),
         "details.status",
     )?;
-    let by_ok = m.released_by.is_empty() || (id16(&m.released_by) && m.released_by != m.member);
-    ensure(by_ok, "details.released_by")?;
+    ensure(
+        id16(&m.released_by) && m.released_by != m.member,
+        "details.released_by",
+    )?;
+    ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+    ensure(m.release_tso >= 1, "details.release_tso")?;
     if status == Ok(proto::TopMembershipStatus::Provisional) {
-        ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
-        ensure(m.release_tso >= 1, "details.release_tso")?;
-        ensure(!m.released_by.is_empty(), "details.released_by")?;
         // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
         ensure(
             m.late_published == 0 && m.dropped == 0,

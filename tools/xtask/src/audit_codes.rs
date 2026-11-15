@@ -112,7 +112,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S6.23 M6b-1 (the XO's register, 16 November 2026): a storage member released by another member, the action of
     // its top.membership.changed record (CP-019, the release transaction). 106-110 are held by other lanes.
     (111, "membership.release"),
-    // 112 is reserved for membership.reconcile (S6.23 M6b-2).
+    // S6.23 M6b-2 (the XO's register, 16 November 2026): a released member's return, the action of its FINAL
+    // top.membership.changed record and of the io.object.withdrawn records of its start's reconcile.
+    (112, "membership.reconcile"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

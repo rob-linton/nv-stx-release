@@ -50,8 +50,8 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{CommitOutcome, MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{
-    DeleteOutcome, DeleteRequest, WithdrawRequest, WithdrawalIds, delete_current,
-    withdraw_given_up_only, written_marker,
+    DeleteOutcome, DeleteRequest, WithdrawActor, WithdrawRequest, WithdrawalIds, delete_current,
+    withdraw_given_up_only, withdraw_reconciled, written_marker,
 };
 use nv_stx_object_io::pipeline::drive_io::{DriveId, DynDriveIo};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
@@ -1440,14 +1440,16 @@ impl<S: ExecSource> ExecHost<S> {
         // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
         // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
         // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished (a record the membership
-        // fence refused included: a rejoin unfences the row, and a later start would publish it)
+        // fence refused included: a rejoin unfences the row, and a later start would publish it). S6.23 M6b-2: its
+        // replay withdrew those (option R-a), so a record is left fenced only by a failed withdrawal; the rejoin writes
+        // the FINAL record with what the replay dropped
         let left = self.left_unpublished.take();
         let fenced = self.left_unpublished.fenced();
         self.start_lease(
             bench,
             node.as_ref().ok().copied(),
             &namespaces,
-            left.is_empty() && !fenced,
+            (left.is_empty() && !fenced).then(|| self.left_unpublished.dropped()),
         );
         let Ok(node) = node else {
             return;
@@ -1481,7 +1483,8 @@ impl<S: ExecSource> ExecHost<S> {
     /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
     /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
     /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
-    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired.
+    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired
+    /// (S6.23 M6b-2: with the FINAL record, whose `dropped` is the count it carries).
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
     #[cfg(feature = "bed-config-source")]
@@ -1490,7 +1493,7 @@ impl<S: ExecSource> ExecHost<S> {
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
         namespaces: &[NamespaceScope],
-        rejoin: bool,
+        rejoin: Option<u64>,
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
@@ -1520,8 +1523,8 @@ impl<S: ExecSource> ExecHost<S> {
             return;
         };
         let lease = WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join();
-        if rejoin {
-            lease.allow_rejoin();
+        if let Some(dropped) = rejoin {
+            lease.allow_rejoin(dropped);
         }
         let lease = Arc::new(lease);
         bench.set_lease(Arc::clone(&lease));
@@ -1709,6 +1712,9 @@ impl<S: ExecSource> ExecHost<S> {
                 quarantine,
                 &scan_quarantined,
             )?;
+            // S6.23 M6b-2: what this start dropped (withdrawn now, or found withdrawn), the FINAL record's count
+            self.left_unpublished
+                .note_dropped(n.reconciled_dropped.saturating_add(n.withdrawn));
             // E5: every meta of the segments read is settled now, and nothing appends to them again: the next start
             // skips them. A refused meta was not published, so its namespace's segments stay off the floor (review M2)
             if super::bench_replay::floor_may_advance(&n) {
@@ -2577,7 +2583,7 @@ fn answered_chunks(
 /// ID (SEAM-02 INV-DM-24).
 /// q79 C8c: with each withdrawn given-up Complete's upload (`uploads`, parallel to the list), the ID of the `gc.handoff`
 /// that wakes the upload's reclaim gate in the withdrawal's transaction (SEAM-02 0x0022).
-fn mint_withdrawal_ids(
+pub(crate) fn mint_withdrawal_ids(
     uploads: &[Option<nv_stx_types::id::UploadId>],
 ) -> Option<Vec<WithdrawalIds>> {
     uploads
@@ -5980,15 +5986,38 @@ pub(crate) fn withdraw_commit<Md: nv_stx_metadata::authority::MetadataAuthority>
     sealer: &AuditSealer,
     req: &WithdrawRequest<'_>,
 ) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    withdraw_commit_as(meta, rt, sealer, req, WithdrawActor::Delete)
+}
+
+/// [`withdraw_commit`] by `actor`: S6.23 M6b-2, a returning released node's start reconcile of its own pending acks
+/// (`WithdrawActor::Reconcile`, object-io's `withdraw_reconciled`), with the same settling re-run and T1 reserve step.
+///
+/// # Errors
+/// As [`withdraw_commit`].
+pub(crate) fn withdraw_commit_as<Md: nv_stx_metadata::authority::MetadataAuthority>(
+    meta: &Md,
+    rt: &Handle,
+    sealer: &AuditSealer,
+    req: &WithdrawRequest<'_>,
+    actor: WithdrawActor,
+) -> Result<nv_stx_object_io::pipeline::delete::Withdrawn, NvStxError> {
+    let run = || async {
+        match actor {
+            WithdrawActor::Delete => withdraw_given_up_only(meta, req).await,
+            WithdrawActor::Reconcile { service, action } => {
+                withdraw_reconciled(meta, req, service, action).await
+            }
+        }
+    };
     let done = rt.block_on(async {
-        match withdraw_given_up_only(meta, req).await {
+        match run().await {
             // SEAM-05 INV-IO-21: an undetermined withdrawal is settled by running it again, never by a blind replay:
             // its marker read skips what landed, and a late landing writes the same Abandoned bytes
             Err(e) if e.effect() == Effect::Unknown => {
                 tracing::info!(
                     "exec: blind DELETE withdrawal undetermined; settling by re-reading its markers"
                 );
-                withdraw_given_up_only(meta, req).await
+                run().await
             }
             done => done,
         }

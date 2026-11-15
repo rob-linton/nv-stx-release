@@ -48,6 +48,10 @@ pub mod cluster_session;
 /// S4.2 task 8b: `count_bucket_versions`, the metering baseline count under a namespace snapshot lease (SEAM-03 §3.7,
 /// OD-MD-26).
 pub mod count_versions;
+/// BED ONLY (S6.23 M6b-2): the withdraw-only write set a released process may still commit through its membership
+/// fence (the SEAM-05 owner's four conditions): only with `bed-config-source`.
+#[cfg(feature = "bed-config-source")]
+pub mod fence_exemption;
 /// P9 9b-1: the first-tenant bootstrap's system-scope ClusterBootstrap `0x2B` latch.
 pub mod first_tenant;
 /// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
