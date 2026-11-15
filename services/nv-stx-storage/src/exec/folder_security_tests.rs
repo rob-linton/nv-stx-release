@@ -547,7 +547,9 @@ mod after_admission {
             deadline: Deadline,
         ) -> Result<(), NvStxError> {
             self.drains.lock().unwrap().push(commit_ts);
-            while self.started < commit_ts && self.open.load(std::sync::atomic::Ordering::SeqCst) {
+            // as CP-019's: 0 (no timestamp to place the change) waits for every writer
+            let below = if commit_ts == 0 { u64::MAX } else { commit_ts };
+            while self.started < below && self.open.load(std::sync::atomic::Ordering::SeqCst) {
                 if deadline.remaining(Instant::now()).is_none() {
                     return Err(NvStxError::builder(md::MD_DEADLINE)
                         .effect(nv_stx_errors::Effect::Committed)
@@ -572,8 +574,11 @@ mod after_admission {
     /// - DENY: a folder put that committed is not answered while a guarded DELETE that started before its commit is
     ///   open: it answers only after the DELETE ended (the drain ran with the put's commit timestamp), and a DELETE
     ///   still open at the deadline is `MD_DEADLINE`, never a success. A folder delete waits the same way.
-    /// - ALLOW: a put of the bytes already stored committed nothing, so it drains nothing and answers at once; the
-    ///   recording stand-in's put and delete each drain at their own commit timestamp.
+    /// - DENY (pilot review M1): a put of the bytes already stored, a client's retry after an `MD_DEADLINE`, committed
+    ///   nothing yet still waits for every open writer (drain at 0) before it answers, so the retry never acknowledges
+    ///   the change while the old-descriptor DELETE is open.
+    /// - ALLOW: once that DELETE ends, the retry answers; the recording stand-in's put and delete each drain at their own
+    ///   commit timestamp.
     #[test]
     fn s47_folder_delete_a_folder_put_waits_for_an_open_guarded_delete() {
         let md = scope_for(op::PUT_FOLDER_SECURITY);
@@ -609,12 +614,29 @@ mod after_admission {
         let stuck = open_delete(Some(PUT_TS));
         let e = serve(&md, &put_target(), &stuck).expect_err("not drained");
         assert_eq!(e.code(), md::MD_DEADLINE);
-        // ALLOW: the bytes already stored: nothing committed, nothing drained, answered with the DELETE still open
+        // DENY (M1): the bytes already stored (the retry after that MD_DEADLINE): nothing committed, yet it drains every
+        // open writer (0) and is not answered while the DELETE is open; a DELETE that never ends is MD_DEADLINE again
+        let stuck_retry = open_delete(None);
+        let e = serve(&md, &put_target(), &stuck_retry).expect_err("retry not drained");
+        assert_eq!(e.code(), md::MD_DEADLINE);
+        assert_eq!(*stuck_retry.drains.lock().unwrap(), vec![0]);
+        // ALLOW: the same retry answers once the DELETE ended
         let unchanged = open_delete(None);
+        // a fresh admitted context: the stuck cases above spent the first one's deadline
+        let md = scope_for(op::PUT_FOLDER_SECURITY);
         let started = Instant::now();
-        serve(&md, &put_target(), &unchanged).expect("put");
-        assert!(started.elapsed() < Duration::from_millis(150));
-        assert!(unchanged.drains.lock().unwrap().is_empty());
+        let answered = std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                unchanged
+                    .open
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            serve(&md, &put_target(), &unchanged)
+        });
+        answered.expect("retry answered once the DELETE ended");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert_eq!(*unchanged.drains.lock().unwrap(), vec![0]);
         // the recording stand-in: each committed change drains at its own commit timestamp
         let store = Recording::new(None, true);
         serve(&md, &put_target(), &store).expect("put");

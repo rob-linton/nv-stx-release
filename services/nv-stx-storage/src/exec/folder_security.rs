@@ -194,10 +194,11 @@ pub(crate) fn serve(
                 commit_id,
             })?;
             // SEAM-05 OD-IO-05: G2 option 2, as a bucket-policy change: the change is answered only after every guarded
-            // transaction this broker started before its commit has ended (none, for the bytes already stored)
-            if let Some(commit_ts) = commit_ts {
-                store.drain_writers_before(commit_ts, md_scope.deadline())?;
-            }
+            // transaction this broker started before its commit has ended. Bytes already stored commit nothing, yet they
+            // may be a client's retry after this drain missed its deadline (MD_DEADLINE, effect committed): with no
+            // timestamp to place it, wait for every writer open now (0: fail closed), so the retry never acknowledges a
+            // change while a writer decided under the old descriptor may still commit (pilot review M1)
+            store.drain_writers_before(commit_ts.unwrap_or(0), md_scope.deadline())?;
             tracing::info!("exec: PutFolderSecurity committed");
             done_of(&stored, false, commit_id.as_bytes().to_vec())
         }
