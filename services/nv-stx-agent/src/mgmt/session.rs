@@ -1873,7 +1873,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
         }
     ) {
-        return racks_route(host, row, params, path, session, request, reverify).await;
+        // S4.21 tasks 3-4: the sessions row reads its bounded body after the ALLOW; the snapshot reads none
+        let body = rq.body.clone();
+        return racks_route(host, row, params, path, session, request, reverify, body).await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
     if !matches!(
@@ -1941,7 +1943,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
+/// session only (the query is never read; the body only by the sessions row, after the ALLOW), storage's evaluate
+/// first, CP-020 on its ALLOW.
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the sessions row's body
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -1950,6 +1954,7 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    body: Vec<u8>,
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
     let Some(dispatcher) = host.racks_dispatch.clone() else {
@@ -1971,7 +1976,7 @@ async fn racks_route(
                 params: &params,
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
-                body: &[],
+                body: &body,
             };
             let (verifier, presented) = reverify;
             dispatcher.run(

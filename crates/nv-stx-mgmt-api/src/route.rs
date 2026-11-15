@@ -293,9 +293,19 @@ mod tests {
     fn generated_rows_are_consistent() {
         assert_eq!(REGISTRY_VERSION, 1);
         assert!(!ROUTES.is_empty());
+        // the generator's SHARED_ACTIONS (tools/xtask route_registry): the racks fast-session ticket takes the
+        // snapshot's read action
+        let shared = [(
+            "namespaces.observability.racks.sessions.create",
+            "namespaces.observability.racks.read",
+        )];
         for r in ROUTES {
             let ActionSelector::Fixed(a) = r.action;
-            assert_eq!(a.0, format!("mgmt:{}", r.operation.0), "{r:?}");
+            let op = shared
+                .iter()
+                .find(|(o, _)| *o == r.operation.0)
+                .map_or(r.operation.0, |(_, s)| *s);
+            assert_eq!(a.0, format!("mgmt:{op}"), "{r:?}");
             assert!(r.authorities.node || r.authorities.cluster, "{r:?}");
             assert_eq!(r.channel_group.is_some(), r.channel_delegable, "{r:?}");
             // every row resolves to itself when its parameters are filled in

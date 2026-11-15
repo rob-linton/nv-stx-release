@@ -1032,8 +1032,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
     // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape. 4 since
-    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape
-    assert_eq!(dispatch.len(), 4, "the ProductDispatch rows: {dispatch:?}");
+    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape. 5 since
+    // S4.21 tasks 3-4: POST N/observability/racks/sessions, the same shape
+    assert_eq!(dispatch.len(), 5, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

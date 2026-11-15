@@ -2139,6 +2139,33 @@
           "placement": { "type": "object" },
           "publishers": { "type": "object" }
         }
+      },
+      "RacksSessionCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/observability/racks/sessions (S4.21; SEAM-18 §3.22): client_kind native only in this slice (browser is 501 until an origin allowlist exists); publisher_id, when given, must be the publisher's (32 lowercase hex, the snapshot's assignment); shards must be absent or empty until an assignment authority exists",
+        "required": ["client_kind"],
+        "properties": {
+          "client_kind": { "type": "string", "enum": ["native", "browser"] },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "shards": { "type": "array", "maxItems": 16, "items": { "type": "string" } }
+        }
+      },
+      "RacksSessionTicket": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A racks-session.v1 fast-session ticket (S4.21; SEAM-18 §3.22): ticket is rst1.<hex payload>.<hex Ed25519 signature> (S5: never logged, never in a URL); expires and not_before are decimal nanoseconds on the publisher's monotonic clock (lifetime 300 s); url is the WebTransport endpoint; endpoint_digest the SHA-256 of its current certificate, which a native client pins; publisher_id the publisher's; fast_source live or none (no live producer: no datagrams, the 1 Hz view continues)",
+        "required": ["ticket", "expires", "not_before", "lifetime_s", "url", "endpoint_digest", "publisher_id", "fast_source"],
+        "properties": {
+          "ticket": { "type": "string" },
+          "expires": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "not_before": { "type": "string", "pattern": "^[0-9]{1,20}$" },
+          "lifetime_s": { "type": "integer" },
+          "url": { "type": "string" },
+          "endpoint_digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "publisher_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+          "fast_source": { "type": "string", "enum": ["live", "none"] }
+        }
       }
     },
     "responses": {

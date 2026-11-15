@@ -1316,6 +1316,42 @@
         "required": ["type", "title", "status", "code"],
         "type": "object"
       },
+      "RacksSessionCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/observability/racks/sessions (S4.21; SEAM-18 §3.22): client_kind native only in this slice (browser is 501 until an origin allowlist exists); publisher_id, when given, must be the publisher's (32 lowercase hex, the snapshot's assignment); shards must be absent or empty until an assignment authority exists",
+        "properties": {
+          "client_kind": { "enum": ["native", "browser"], "type": "string" },
+          "publisher_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "shards": { "items": { "type": "string" }, "maxItems": 16, "type": "array" }
+        },
+        "required": ["client_kind"],
+        "type": "object"
+      },
+      "RacksSessionTicket": {
+        "additionalProperties": false,
+        "description": "A racks-session.v1 fast-session ticket (S4.21; SEAM-18 §3.22): ticket is rst1.<hex payload>.<hex Ed25519 signature> (S5: never logged, never in a URL); expires and not_before are decimal nanoseconds on the publisher's monotonic clock (lifetime 300 s); url is the WebTransport endpoint; endpoint_digest the SHA-256 of its current certificate, which a native client pins; publisher_id the publisher's; fast_source live or none (no live producer: no datagrams, the 1 Hz view continues)",
+        "properties": {
+          "endpoint_digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "expires": { "pattern": "^[0-9]{1,20}$", "type": "string" },
+          "fast_source": { "enum": ["live", "none"], "type": "string" },
+          "lifetime_s": { "type": "integer" },
+          "not_before": { "pattern": "^[0-9]{1,20}$", "type": "string" },
+          "publisher_id": { "pattern": "^[0-9a-f]{32}$", "type": "string" },
+          "ticket": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": [
+          "ticket",
+          "expires",
+          "not_before",
+          "lifetime_s",
+          "url",
+          "endpoint_digest",
+          "publisher_id",
+          "fast_source"
+        ],
+        "type": "object"
+      },
       "RacksSnapshot": {
         "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
         "properties": {
@@ -3241,6 +3277,55 @@
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/namespaces/{namespace_id}/observability/racks/sessions": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.observability.racks.sessions.create",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/RacksSessionCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RacksSessionTicket" } }
+            },
+            "description": "The ticket (an S5 value: present it only in the hello on the first bidirectional stream, never in a URL), its expiry on the publisher's clock, the WebTransport URL and the endpoint certificate's SHA-256 to pin"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A signed 30 Hz fast-session ticket for this namespace (S4.21 tasks 3-4; SEAM-18 §3.22 racks-session.v1; OD-TEL-19 interim path). Cluster authority only (421 on agent.mgmt). Authorized exactly as the snapshot: the snapshot's action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] through storage's internal.auz.evaluate, concealed 404 otherwise. The agent then sends its per-start issuer key to CP-020 and signs the ticket it answers for (INTERIM: an in-memory Ed25519 key per agent start; CP-020's self-signed endpoint certificate, rotated 2 days before expiry; SEAM-13 issuer keys and endpoint PKI later). Native clients only: client_kind browser is 501 ERR_FEATURE_PLANNED until an origin allowlist exists; shards are 501 until an assignment authority exists; an unknown member or another publisher_id is 422 MGT_FIELD_INVALID. Issues a short-lived credential and changes no state, so it carries no audit code or Idempotency-Key. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down, ERR_FEATURE_DISABLED when CP-020 serves no fast listener",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 1024,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
     },
     "/v1/namespaces/{namespace_id}/observability/racks/snapshot": {
       "get": {

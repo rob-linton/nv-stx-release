@@ -241,6 +241,8 @@ pub type SharedState = Arc<Mutex<ProviderState>>;
 #[derive(Debug)]
 pub struct ProviderState {
     baseline: Baseline,
+    /// S4.21: the fast channel, when the process serves one (feature `quic` and a configured address).
+    fast: Option<Arc<crate::fast::FastHub>>,
 }
 
 impl ProviderState {
@@ -256,13 +258,32 @@ impl ProviderState {
         aws_lc_rs::rand::fill(&mut epoch).map_err(|_| StartError)?;
         let baseline = Baseline::new(&key, u64::from_be_bytes(epoch), cfg);
         key.fill(0);
-        Ok(Self { baseline })
+        Ok(Self {
+            baseline,
+            fast: None,
+        })
     }
 
     /// State over a given baseline (tests pin the key and epoch).
     #[must_use]
     pub fn with_baseline(baseline: Baseline) -> Self {
-        Self { baseline }
+        Self {
+            baseline,
+            fast: None,
+        }
+    }
+
+    /// The same state serving the fast channel `hub` (S4.21).
+    #[must_use]
+    pub fn with_fast(mut self, hub: Arc<crate::fast::FastHub>) -> Self {
+        self.fast = Some(hub);
+        self
+    }
+
+    /// The fast channel, if served.
+    #[must_use]
+    pub fn fast(&self) -> Option<&Arc<crate::fast::FastHub>> {
+        self.fast.as_ref()
     }
 
     /// The baseline, read-only.
@@ -352,7 +373,22 @@ impl ProviderState {
             })),
             "topology": unavailable("no_inventory_feed"),
             "dictionary": unavailable("no_dictionary"),
-            "assignment": unavailable("no_assignment_authority"),
+            // S4.21 (XO ruling 2): with a fast listener, its endpoint and current certificate digest are advertised
+            // here; shards stay unavailable until an assignment authority exists
+            "assignment": match &self.fast {
+                None => unavailable("no_assignment_authority"),
+                Some(hub) => json!({
+                    "state": "unavailable",
+                    "reason": "no_assignment_authority",
+                    "endpoints": [{
+                        "publisher_id": crate::fast::hex(&hub.publisher_id()),
+                        "url": hub.url(),
+                        "endpoint_digest": crate::fast::hex(&hub.endpoint_digest()),
+                        "period_us": crate::fast::PERIOD_US,
+                        "fast_source": if hub.source().is_live() { "live" } else { "none" },
+                    }],
+                }),
+            },
             "view": latest.map(|v| v.to_json()),
             "placement": unavailable("no_placement_feed"),
             "publishers": unavailable("single_publisher_prototype"),
@@ -618,6 +654,16 @@ pub fn serve_mgmt_one_with(stream: &mut UnixStream, cfg: &ProviderConfig, state:
             |family, method, body| mgmt_handle(state, family, method, body, Instant::now()),
         ),
     );
+    // S4.21 (XO ruling 1): the issuer key lives as long as the management session that installed it, so an agent
+    // restart invalidates every ticket issued before it
+    if let Some(hub) = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fast
+        .clone()
+    {
+        hub.clear_issuer();
+    }
 }
 
 /// The one routed operation CP-020 serves (S4.21): `GET /v1/namespaces/{namespace_id}/observability/racks/snapshot`.
@@ -648,6 +694,9 @@ pub fn mgmt_handle(
     let Ok(request) = nv_stx_mgmt_api::dispatch::decode_request(body) else {
         return Err(INVALID_STATUS);
     };
+    if request.operation == crate::fast::SESSIONS_OPERATION {
+        return sessions_handle(state, &request);
+    }
     if request.operation != RACKS_SNAPSHOT_OPERATION {
         return Err(NO_METHOD_STATUS);
     }
@@ -664,6 +713,43 @@ pub fn mgmt_handle(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.racks_snapshot(&scope, now)
+    };
+    let body = serde_json::to_vec(&doc).map_err(|_| "ERR_INTERNAL")?;
+    Ok(prost::Message::encode_to_vec(
+        &nv_stx_mgmt_api::dispatch::DispatchResponse {
+            status: 200,
+            body,
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        },
+    ))
+}
+
+/// S4.21 tasks 3-4: the routed fast-session request (`POST N/observability/racks/sessions`). The agent authorized it
+/// and sends `{"issuer_key": <hex>}`, its per-start public key; the key is installed (XO ruling 1) and the answer is
+/// what the agent signs into the ticket ([`crate::fast::FastHub::describe`]). No fast endpoint is
+/// `ERR_FEATURE_DISABLED`; a chain that is not `[tenant, namespace]` or a body that does not parse [`INVALID_STATUS`].
+fn sessions_handle(
+    state: &SharedState,
+    request: &nv_stx_mgmt_api::dispatch::DispatchRequest,
+) -> HandlerResult {
+    if chain_scope(&request.target_chain).is_none() {
+        tracing::warn!(
+            provider = "cp-020",
+            "racks sessions: a target chain that is not [tenant, namespace]; refused"
+        );
+        return Err(INVALID_STATUS);
+    }
+    let hub = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .fast
+        .clone();
+    let Some(hub) = hub else {
+        return Err("ERR_FEATURE_DISABLED");
+    };
+    let Some(doc) = crate::fast::sessions_answer(&hub, &request.body) else {
+        return Err(INVALID_STATUS);
     };
     let body = serde_json::to_vec(&doc).map_err(|_| "ERR_INTERNAL")?;
     Ok(prost::Message::encode_to_vec(
