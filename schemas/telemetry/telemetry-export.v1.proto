@@ -9,7 +9,13 @@
 //   REQUEST 0x14 method 1 metrics_snapshot (CP-006 -> host) ........... SnapshotRequest
 //   RESPONSE 0x15 to it (host -> CP-006) .............................. MetricsSnapshot
 //
-// Methods 2 audit_batches and 3 audit_ack (nv-stx6's C3/C4) are S4's and have no body here yet.
+//   REQUEST 0x14 method 2 audit_batches (CP-006 -> host, S4.22 S4) ... AuditBatchesRequest
+//   RESPONSE 0x15 to it (host -> CP-006) .............................. AuditBatchesResponse
+//   REQUEST 0x14 method 3 audit_ack (CP-006 -> host, S4.22 S4) ........ AuditAckRequest
+//   RESPONSE 0x15 to it (host -> CP-006) .............................. AuditAckResponse
+//
+// The Rust messages of methods 2 and 3 are in crates/nv-stx-telemetry/src/export/r2.rs. The batches are AuditBatch v1
+// (audit-batch.v1.proto), the exact bytes the host sealed, never re-encoded.
 syntax = "proto3";
 
 package nvstx.telemetry.export.v1;
@@ -26,7 +32,52 @@ message SinkEntry {
 
 // The CONFIG_APPLY body.
 message ExportConfig {
-  repeated SinkEntry sinks = 1;
+  repeated SinkEntry sinks = 1;         // sinks that carry no audit
+  repeated SinkEntry audit_sinks = 2;   // S4.22 S4: the R2 sinks of the set's AuditSinkGrants, and nothing else
+}
+
+// S4.22 S4: R2 audit delivery (SEAM-18 §3.8 "Audit acknowledgment contract"; owner ruling Q6).
+// The last batch a sink acknowledged durably; batch_seq 0 = none (and batch_digest empty).
+message AuditPosition {
+  uint64 batch_seq = 1;
+  bytes batch_digest = 2;              // 32 B
+}
+
+// The audit_batches REQUEST body. cursor is advisory: the host serves after its own journalled cursor.
+message AuditBatchesRequest {
+  string sink = 1;
+  AuditPosition cursor = 2;
+  uint32 max_count = 3;                // 1..=16
+}
+
+// The audit_batches RESPONSE body: the host's cursor, then the exact stored AuditBatch bytes after it, in order.
+message AuditBatchesResponse {
+  AuditPosition cursor = 1;
+  repeated bytes batches = 2;
+}
+
+enum AckOutcome {
+  ACK_OUTCOME_UNSPECIFIED = 0;
+  ACK_OUTCOME_DURABLE = 1;             // 200 echoing the exact batch_digest with a receipt (ruling Q6)
+  ACK_OUTCOME_RECEIVED = 2;            // any other 2xx
+  ACK_OUTCOME_REJECTED = 3;            // 4xx
+}
+
+// The audit_ack REQUEST body: one batch's outcome at its R2 sink.
+message AuditAckRequest {
+  string sink = 1;
+  uint64 batch_seq = 2;
+  bytes batch_digest = 3;              // Durable: the digest the sink echoed; otherwise the sent batch's
+  AckOutcome outcome = 4;
+  bytes receipt = 5;                   // Durable: <= 512 B
+  string retained_until = 6;           // Durable: RFC 3339, if the sink gave one
+}
+
+// The audit_ack RESPONSE body. The cursor moves only on Durable for the exact digest of the batch the host sent.
+message AuditAckResponse {
+  bool advanced = 1;
+  AuditPosition cursor = 2;
+  string hold = 3;                     // why not: not_durable | rejected | wrong_digest | replayed | not_next
 }
 
 // One sink's export status since its generation was applied.

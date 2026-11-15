@@ -299,18 +299,24 @@ impl std::fmt::Debug for Exporter {
 }
 
 /// An endpoint in the forms a grant and a request need.
-struct Parsed {
-    destination: Destination,
-    target: Target,
-    identity: String,
-    authority: String,
-    path: String,
+pub(crate) struct Parsed {
+    pub(crate) destination: Destination,
+    pub(crate) target: Target,
+    pub(crate) identity: String,
+    pub(crate) authority: String,
+    pub(crate) path: String,
 }
 
 /// Splits an `https://<host>[:<port>][/<path>]` endpoint (already checked by `SinkSet::configure`): an IP literal is a
 /// literal `Addr` grant, a name a `Host` grant; the request target is the path with `v1/metrics` appended after one
 /// `/` (profile v1 §2, the base-endpoint rule).
 fn parse_endpoint(endpoint: &str) -> Option<Parsed> {
+    parse_endpoint_with(endpoint, "v1/metrics")
+}
+
+/// [`parse_endpoint`] with `suffix` appended after one `/` (S4.22 S4: an R2 sink is posted at its endpoint's own path,
+/// `suffix` empty, so the target is the path, or `/`).
+pub(crate) fn parse_endpoint_with(endpoint: &str, suffix: &str) -> Option<Parsed> {
     let rest = endpoint.strip_prefix("https://")?;
     let (authority, base) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
@@ -331,7 +337,11 @@ fn parse_endpoint(endpoint: &str) -> Option<Parsed> {
         return None;
     }
     let base = base.trim_end_matches('/');
-    let path = format!("{base}/v1/metrics");
+    let path = match (base.is_empty(), suffix.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (false, true) => base.to_owned(),
+        _ => format!("{base}/{suffix}"),
+    };
     let (destination, target, identity) = match host.parse::<IpAddr>() {
         Ok(ip) => {
             let a = SocketAddr::new(ip, port);
@@ -592,6 +602,68 @@ fn classify(r: &http::Response, grant: &EgressGrant) -> Attempt {
     }
 }
 
+/// Why one exchange under a grant got no response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostFailure {
+    /// The grant refused the dial, or the request cannot be made (the reason, for the log): never retried.
+    Refused(&'static str),
+    /// A connection, TLS or timeout failure: retried.
+    Unreachable,
+}
+
+/// One `POST` of `body` (`content_type`) to `path` at `authority` under `grant`: dial through `egress::connect`, TLS
+/// 1.3 against the grant's server identity, then the exchange (S4.22 S2b-2; shared with R2 audit delivery, S4).
+pub(crate) fn post_under_grant(
+    grant: &EgressGrant,
+    target: &Target,
+    authority: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    env: &ExportEnv,
+) -> Result<http::Response, PostFailure> {
+    let now_ms = (env.wall_ns)() / 1_000_000;
+    // SEAM-12 INV-NET-28: the only dial is egress::connect under the sink's grant, every resolved address judged first
+    let tcp = match egress::connect(
+        grant,
+        target,
+        env.policy.as_ref(),
+        env.resolver.as_ref(),
+        now_ms,
+    ) {
+        Ok((tcp, _permit)) => tcp,
+        Err(NetError::EgressDenied { reason }) => {
+            // the grant's identity and the reason only: never the endpoint or an address (class S3)
+            tracing::warn!(
+                grant = %grant.log_id(),
+                reason = reason.as_str(),
+                code = "NET_EGRESS_DENIED",
+                "cp-006 export: dial refused"
+            );
+            return Err(PostFailure::Refused("egress_denied"));
+        }
+        Err(_) => return Err(PostFailure::Unreachable),
+    };
+    if tcp.set_read_timeout(Some(env.io_timeout)).is_err()
+        || tcp.set_write_timeout(Some(env.io_timeout)).is_err()
+    {
+        return Err(PostFailure::Unreachable);
+    }
+    let Some(tls) = env.tls.clone() else {
+        return Err(PostFailure::Refused("no_trust_anchor"));
+    };
+    let Ok(server_name) = grant.server_identity.server_name_for(&grant.destination) else {
+        return Err(PostFailure::Refused("server_identity"));
+    };
+    let Ok(conn) = rustls::ClientConnection::new(tls, server_name) else {
+        return Err(PostFailure::Refused("tls"));
+    };
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    // connection, TLS and timeout failures are retried like 429/503 (profile v1 §3)
+    http::post(&mut stream, authority, path, content_type, body)
+        .map_err(|_| PostFailure::Unreachable)
+}
+
 /// One `POST` of `body` to `job`'s sink: dial under the grant, TLS, then the exchange.
 fn attempt(state: &Mutex<Exporter>, job: &Job, env: &ExportEnv, body: &[u8]) -> Attempt {
     // SEAM-12 INV-NET-28: a grant a newer generation replaced or revoked is never dialled under again, even by a
@@ -606,62 +678,23 @@ fn attempt(state: &Mutex<Exporter>, job: &Job, env: &ExportEnv, body: &[u8]) -> 
         );
         return Attempt::Failed("egress_denied");
     }
-    let now_ms = (env.wall_ns)() / 1_000_000;
-    // SEAM-12 INV-NET-28: the only dial is egress::connect under the sink's grant, every resolved address judged first
-    let tcp = match egress::connect(
+    match post_under_grant(
         &job.grant,
         &job.target,
-        env.policy.as_ref(),
-        env.resolver.as_ref(),
-        now_ms,
-    ) {
-        Ok((tcp, _permit)) => tcp,
-        Err(NetError::EgressDenied { reason }) => {
-            // the grant's identity and the reason only: never the endpoint or an address (class S3)
-            tracing::warn!(
-                grant = %job.grant.log_id(),
-                reason = reason.as_str(),
-                code = "NET_EGRESS_DENIED",
-                "otlp export: dial refused"
-            );
-            return Attempt::Failed("egress_denied");
-        }
-        Err(_) => return Attempt::Retry(None),
-    };
-    if tcp.set_read_timeout(Some(env.io_timeout)).is_err()
-        || tcp.set_write_timeout(Some(env.io_timeout)).is_err()
-    {
-        return Attempt::Retry(None);
-    }
-    let Some(tls) = env.tls.clone() else {
-        return Attempt::Failed("no_trust_anchor");
-    };
-    let Ok(server_name) = job
-        .grant
-        .server_identity
-        .server_name_for(&job.grant.destination)
-    else {
-        return Attempt::Failed("server_identity");
-    };
-    let Ok(conn) = rustls::ClientConnection::new(tls, server_name) else {
-        return Attempt::Failed("tls");
-    };
-    let mut stream = rustls::StreamOwned::new(conn, tcp);
-    match http::post(
-        &mut stream,
         &job.authority,
         &job.path,
         otlp::CONTENT_TYPE,
         body,
+        env,
     ) {
         Ok(r) => classify(&r, &job.grant),
-        // connection, TLS and timeout failures are retried like 429/503 (profile v1 §3)
-        Err(_) => Attempt::Retry(None),
+        Err(PostFailure::Refused(why)) => Attempt::Failed(why),
+        Err(PostFailure::Unreachable) => Attempt::Retry(None),
     }
 }
 
 /// A cheap jitter source for the backoff (not a secret): xorshift over the wall clock.
-fn jitter(seed: u64, d: Duration) -> Duration {
+pub(crate) fn jitter(seed: u64, d: Duration) -> Duration {
     let mut x = seed | 1;
     x ^= x << 13;
     x ^= x >> 7;
@@ -822,8 +855,12 @@ pub fn round(state: &Mutex<Exporter>, requester: &Requester, env: &ExportEnv) ->
 
 /// The export thread until `stop` is set: it wakes every [`TICK`], runs a round every `interval` and, between rounds,
 /// sends whatever backlog has a retry due ([`drain`]).
+///
+/// S4.22 S4: every tick also runs one R2 audit delivery round over `audit`'s sinks whose retry is due
+/// ([`crate::audit::deliver_audit`]); audit never passes through the metrics spool.
 pub fn run(
     state: &Mutex<Exporter>,
+    audit: &Mutex<crate::audit::AuditDelivery>,
     requester: &Requester,
     env: &ExportEnv,
     interval: Duration,
@@ -832,6 +869,8 @@ pub fn run(
     let mut last_round: Option<Duration> = None;
     while !stop.load(Ordering::SeqCst) {
         (env.sleep)(TICK);
+        // SEAM-18 INV-TEL-36: audit delivery runs on this thread, off every request path
+        crate::audit::deliver_audit(audit, requester, env);
         let now = (env.mono)();
         if last_round.is_some_and(|t| now.saturating_sub(t) < interval) {
             drain(state, env);

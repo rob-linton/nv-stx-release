@@ -105,7 +105,7 @@ impl std::fmt::Debug for AuditBatch {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceRange {
     /// Exactly one member.
-    #[prost(oneof = "source_range::Range", tags = "1")]
+    #[prost(oneof = "source_range::Range", tags = "1, 3")]
     pub range: Option<source_range::Range>,
 }
 
@@ -117,7 +117,23 @@ pub mod source_range {
         /// T1: an outbox partition's commit orders.
         #[prost(message, tag = "1")]
         Outbox(super::OutboxRange),
+        /// J1 (S4.22 S4): the host journal's sequence numbers. Tag 3: tag 2 is T2's `head` (nv-stx6, #2394, S1.18 (C)).
+        #[prost(message, tag = "3")]
+        Journal(super::JournalRange),
     }
+}
+
+/// J1 (S4.22 S4; SEAM-18 §3.8, the oneof's compatible addition): the host-journal sequence numbers
+/// `first_seq..=last_seq` the batch scanned. Every `0x0100` audit record in the range is one of the batch's events, in
+/// order, and the ranges of consecutive batches leave no sequence number unscanned.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JournalRange {
+    /// 1: `>= 1`.
+    #[prost(uint64, tag = "1")]
+    pub first_seq: u64,
+    /// 2: `>= first_seq`.
+    #[prost(uint64, tag = "2")]
+    pub last_seq: u64,
 }
 
 /// T1: `(partition, first_order..=last_order)`.
@@ -408,6 +424,19 @@ fn validate(b: &AuditBatch) -> Result<(), BatchError> {
                 "source_range.outbox",
             )?;
         }
+        source_range::Range::Journal(j) => {
+            // a journal range belongs to the host-journal stream J1, which has no partition
+            ensure(kind == StreamKind::J1, "source_range")?;
+            ensure(stream.partition.is_empty(), "source_range.journal")?;
+            ensure(j.first_seq >= 1, "source_range.journal.first_seq")?;
+            ensure(j.last_seq >= j.first_seq, "source_range.journal.last_seq")?;
+            // every event came from a distinct journal record in the range
+            ensure(
+                j.last_seq.saturating_sub(j.first_seq)
+                    >= u64::from(b.event_count).saturating_sub(1),
+                "source_range.journal",
+            )?;
+        }
     }
     let by = b
         .sealed_by
@@ -622,21 +651,25 @@ pub fn verify_chain(
         if b.batch_digest != digest {
             return Err(VerifyFailure::BatchDigest { batch_seq: seq });
         }
-        let Some(source_range::Range::Outbox(o)) =
-            b.source_range.as_ref().and_then(|r| r.range.as_ref())
-        else {
-            return Err(VerifyFailure::Structure {
-                batch_seq: seq,
-                error: BatchError::Missing("source_range"),
-            });
+        // T1 ranges over outbox commit orders, J1 over journal sequence numbers: the same contiguity and completeness
+        let (first_order, last_order) = match b.source_range.as_ref().and_then(|r| r.range.as_ref())
+        {
+            Some(source_range::Range::Outbox(o)) => (o.first_order, o.last_order),
+            Some(source_range::Range::Journal(j)) => (j.first_seq, j.last_seq),
+            None => {
+                return Err(VerifyFailure::Structure {
+                    batch_seq: seq,
+                    error: BatchError::Missing("source_range"),
+                });
+            }
         };
-        if o.first_order != next.next_order {
+        if first_order != next.next_order {
             return Err(VerifyFailure::SourceRange { batch_seq: seq });
         }
         if let Some(src) = source {
             let want: Vec<&[u8]> = src
                 .iter()
-                .filter(|e| (o.first_order..=o.last_order).contains(&e.commit_order))
+                .filter(|e| (first_order..=last_order).contains(&e.commit_order))
                 .map(|e| e.data)
                 .collect();
             let got: Vec<&[u8]> = b.events.iter().map(Vec::as_slice).collect();
@@ -659,7 +692,7 @@ pub fn verify_chain(
             batch_seq: seq.saturating_add(1),
             prev_batch_digest: digest,
             audit_seq: b.last_audit_seq.saturating_add(1),
-            next_order: o.last_order.saturating_add(1),
+            next_order: last_order.saturating_add(1),
         };
         out.next = next;
     }
