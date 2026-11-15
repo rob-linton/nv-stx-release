@@ -100,6 +100,7 @@ const REVOKED: Genesis = Genesis {
     revoke_v1: true,
     software: false,
     pool: false,
+    manifest_auth: false,
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).

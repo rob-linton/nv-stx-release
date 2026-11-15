@@ -1099,6 +1099,8 @@ fn facts(
         clearance: ctx.clearance,
         data_backup_dependencies: ctx.backup_key_dependencies,
         retained_kms_backups: ctx.retained_kms_backups,
+        // no source counts stored v2 stripe descriptors yet: a manifest-auth version is refused at guard 3
+        tagged_descriptor_refs: None,
         leases_possibly_live_until: leases,
         requester,
         approvers: approvers.iter().copied().collect(),
