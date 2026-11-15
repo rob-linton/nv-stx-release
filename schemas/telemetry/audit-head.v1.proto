@@ -1,0 +1,23 @@
+// x-nv-stx-seam: SEAM-18
+// x-nv-stx-seam-version: 1.0
+//
+// nvstx.audit.v1 T2 administrative audit head records (SEAM-18 §3.7 T2 path; S1.18 (C) slice 1, code first under the
+// pilot: the SEAM-18 and SEAM-03 text follows in the daily docs PR). The two value bodies of the SEAM-03 Administrative
+// families the T2 append writes in the mutator's own transaction:
+// - AuditEvent `0x20` (`partition:u16, seq:u64`), `schema_id` 0x1202 v1: the exact SEAM-18 `AuditEvent` bytes
+//   (`telemetry/audit-event.v1.proto`), stored verbatim. There is no wrapper message: MD never decodes or re-encodes
+//   them (INV-MD-59), and the sealer copies them into `AuditBatch.events` unchanged.
+// - AuditHead `0x21` (`partition:u16`), `schema_id` 0x1203 v1: the message below.
+// The sealed batches are AuditBatch `0x22` (`partition:u16, batch_seq:u64`), the `telemetry/audit-batch.v1.proto` body
+// (`schema_id` 0x1201 v1) with a `HeadRange` source range, stored verbatim.
+//
+// Rules: proto3, fields in number order, defaults omitted; only canonical bytes decode. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.audit.v1;
+
+// One T2 stream's head per (Administrative scope, partition): the seq the next appended event takes. Absent means 1.
+// Every append reads it for update and writes `next_seq + 1` in the same transaction, so the sequence is gap-free.
+message AuditHead {
+  uint64 next_seq = 1;                          // >= 1
+}

@@ -196,7 +196,7 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
         ("/var/lib/nv-stx/keys/kms", "0700", "nvstx-kms", "nvstx-kms"),
         (
             "/run/nv-stx/supervisor/kms",
-            "0750",
+            "2750",
             "nvstx-kms",
             "nvstx-agent",
         ),
@@ -207,6 +207,25 @@ fn ct_dep_kms_role_unit_paths_match_tmpfiles_and_hold_no_dev_profile_path() {
             .to_vec()
     );
     assert_eq!(paths, want.map(|(p, ..)| p.to_owned()).to_vec());
+    // the SEAM-12 Binder chowns the supervisor socket to the agent group, which a non-member may do only when the
+    // socket is born with that group (a 0750 supervisor/kms gave SocketGroupDenied): every /run directory whose group
+    // is neither the owner's own nor one its sysusers fragment joins it to is setgid
+    let joined: Vec<(String, String)> = fragment_rows(&read("sysusers.d/nv-stx-kms.conf"))
+        .into_iter()
+        .filter(|r| r[0] == "m")
+        .map(|r| (r[1].clone(), r[2].clone()))
+        .collect();
+    for (path, mode, user, group) in &dirs {
+        let foreign = group != user && !joined.iter().any(|(u, g)| u == user && g == group);
+        if path.starts_with("/run/") && foreign {
+            let bits = u32::from_str_radix(mode, 8).expect("an octal mode");
+            assert_ne!(
+                bits & 0o2000,
+                0,
+                "{path}: {user} is no member of {group}, so the directory must be setgid (got {mode})"
+            );
+        }
+    }
     // every ReadWritePaths entry without "-" must exist at start, so tmpfiles creates it
     for p in &paths {
         assert!(
