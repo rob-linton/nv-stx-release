@@ -2217,7 +2217,7 @@ impl XfsStore {
             tlvs: rec.tlvs,
             staging_lease: rec.staging_lease,
         }];
-        // SEAM-04 INV-PF-11, INV-PF-08: a fresh compaction-output copy through buffers, answered after its fdatasync
+        // SEAM-04 INV-PF-11: a fresh compaction-output copy, answered after its fdatasync (written from buffers, INV-PF-08)
         let mut receipts = self.write_blocking(
             scope,
             WriteBatch {
