@@ -435,7 +435,7 @@ impl Console {
         let l = NodeLifetimes::DEFAULT;
         Some(LoginResponse {
             access_token: Secret::new(issued.access.text()),
-            refresh_token: Secret::new(refresh.text()),
+            refresh_token: Some(Secret::new(refresh.text())),
             session: self.session_view(
                 sid,
                 &v.principal_id,
