@@ -661,11 +661,12 @@ mod chunk_link {
         }
     }
 
-    /// A chunk-1 link value naming its `prev` and one earlier record, from the codec.
+    /// A chunk-1 link value (v2, the form written since q79 slice 3) naming its `prev` and one earlier record, from the
+    /// codec.
     #[cfg(feature = "object-meta")]
     fn link_value() -> Vec<u8> {
         use nv_stx_format::locator::RecordLocatorV1;
-        use nv_stx_format::object_meta::{ChunkLink, MetaEarlierRecord};
+        use nv_stx_format::object_meta::{ChunkLink, EntryCheck, MetaEarlierRecord};
         let e = |tag: u8| MetaEarlierRecord {
             record_id: [tag; 16],
             locator: RecordLocatorV1 {
@@ -677,7 +678,10 @@ mod chunk_link {
                 segment_id: [3; 16],
                 prefix_crc: 7,
             },
-            sha256: [tag; 32],
+            check: EntryCheck::Crc {
+                logical_length: 4000,
+                payload_crc32c: u32::from(tag),
+            },
         };
         ChunkLink {
             chunk_index: 1,
@@ -690,16 +694,16 @@ mod chunk_link {
         .unwrap()
     }
 
-    /// The same shape built by hand (magic, version 1, one entry, chunk 1, IDs, two entries' worth of bytes): a reader
-    /// without the feature refuses the TLV before it looks at the value.
+    /// The same shape built by hand (magic, version 2, one entry, chunk 1, IDs, two 108-byte entries' worth of bytes): a
+    /// reader without the feature refuses the TLV before it looks at the value.
     #[cfg(not(feature = "object-meta"))]
     fn link_value() -> Vec<u8> {
         let mut v = b"NVXCLINK".to_vec();
-        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
         v.extend_from_slice(&1u16.to_le_bytes());
         v.extend_from_slice(&1u32.to_le_bytes());
         v.extend_from_slice(&[0x31; 32]);
-        v.extend_from_slice(&[0x44; 256]);
+        v.extend_from_slice(&[0x44; 216]);
         v
     }
 
@@ -826,12 +830,14 @@ mod chunk_link {
                 .err()
                 .map(|e| e.code())
         };
+        // q79 slice 3: v8 is v6 with CRC entries (chained), v7 is v5's (not chained)
         for (why, h) in [
             (
                 "a link record",
                 with(Some(link_tlv(link_value(), both)), true),
             ),
             ("a v6 carrier", with(Some(meta(6)), true)),
+            ("a v8 carrier", with(Some(meta(8)), true)),
         ] {
             let (b, _) = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap();
             let back = decode_record_prefix(&b, &V1Codes, DecodeOptions::default()).unwrap();
@@ -839,6 +845,7 @@ mod chunk_link {
         }
         for (why, h) in [
             ("a v5 carrier", with(Some(meta(5)), false)),
+            ("a v7 carrier", with(Some(meta(7)), false)),
             ("a plain record", with(None, false)),
         ] {
             assert_eq!(code(&h), None, "{why} without the bit");
@@ -849,7 +856,9 @@ mod chunk_link {
                 with(Some(link_tlv(link_value(), both)), false),
             ),
             ("a v6 carrier without the bit", with(Some(meta(6)), false)),
+            ("a v8 carrier without the bit", with(Some(meta(8)), false)),
             ("the bit on a v5 carrier", with(Some(meta(5)), true)),
+            ("the bit on a v7 carrier", with(Some(meta(7)), true)),
             ("the bit on a plain record", with(None, true)),
         ] {
             assert_eq!(code(&h), Some("PF_FORMAT_UNSUPPORTED"), "{why}");

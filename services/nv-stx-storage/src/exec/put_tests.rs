@@ -202,7 +202,9 @@ impl EncodedStore for MemStore {
                 logical_length: r.logical_length,
                 stored_length: r.logical_length,
                 prefix_crc32c: 1,
-                payload_crc32c: 2,
+                // the whole stored payload's CRC-32C, as CP-014's lane issues it (q79 slice 3: the OBJECT_META v7/v8
+                // entries carry it)
+                payload_crc32c: nv_stx_format::crc32c::crc32c(r.payload),
                 representation: r.representation,
                 flush_profile: FlushProfile::XfsBufferedFdatasync,
                 qualification: Qualification::DevelopmentOnly,
@@ -3577,18 +3579,17 @@ mod bed_rerun {
             }
 
             /// q79 slice 3 (SEAM-05 ruling (a) of lane nv-stx on #2169), with `object_meta_one_sync_multi_record` on:
-            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META v5
-            /// that lists them in order (record ID, locator, and each one's own SHA-256: FIPS 180-2 / `hashlib`
-            /// literals of "a" and "b"), before the answer; it is published in the background.
+            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META
+            /// that lists them in order (record ID, locator, and since q79 slice 3 option (a) each one's logical length
+            /// and whole-payload CRC-32C: version 7, the CRC-32C/ISCSI of "a" and "b" from a Python bit-loop oracle),
+            /// before the answer; it is published in the background.
             #[cfg(feature = "data-path")]
             #[test]
             fn q79_a_multi_record_put_is_answered_one_sync_with_its_last_record_carrying_v5() {
-                use nv_stx_format::object_meta::ObjectMetaV1;
-                const SHA_A: &str =
-                    "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
-                const SHA_B: &str =
-                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
-                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                use nv_stx_format::object_meta::{EntryCheck, ObjectMetaV1};
+                /// Python: the reflected CRC-32C (poly 0x82F63B78, init and xorout 0xFFFFFFFF) of b"a" and b"b".
+                const CRC_A: u32 = 0xC1D0_4330;
+                const CRC_B: u32 = 0xD280_B0C4;
                 let rt = runtime();
                 let held = Arc::new(Held::default());
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
@@ -3618,15 +3619,29 @@ mod bed_rerun {
                 assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
                 assert_eq!(metas.len(), 1);
                 assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                // q79 slice 3: the writer emits v7 (CRC entries), never v5
+                assert_eq!(metas[0].1.get(8..10), Some(&[7u8, 0][..]), "a v7 value");
                 let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
-                assert!(!m.carrier_is_object && m.records.is_empty(), "a v5 carrier");
+                assert!(!m.carrier_is_object && m.records.is_empty(), "a v7 carrier");
                 let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
                 assert_eq!(
                     ids,
                     vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
                 );
-                let digests: Vec<String> = m.earlier.iter().map(|e| hex(&e.sha256)).collect();
-                assert_eq!(digests, vec![SHA_A.to_owned(), SHA_B.to_owned()]);
+                let checks: Vec<EntryCheck> = m.earlier.iter().map(|e| e.check).collect();
+                assert_eq!(
+                    checks,
+                    vec![
+                        EntryCheck::Crc {
+                            logical_length: 1,
+                            payload_crc32c: CRC_A
+                        },
+                        EntryCheck::Crc {
+                            logical_length: 1,
+                            payload_crc32c: CRC_B
+                        },
+                    ]
+                );
                 assert_eq!((m.logical_length, &m.etag), (3, &answered.etag));
                 held.release();
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
@@ -4774,7 +4789,10 @@ mod bed_rerun {
                             prev: MetaEarlierRecord {
                                 record_id: *stand_ins[0].0.as_bytes(),
                                 locator: prev,
-                                sha256: [1; 32],
+                                check: nv_stx_format::object_meta::EntryCheck::Crc {
+                                    logical_length: 1,
+                                    payload_crc32c: 1,
+                                },
                             },
                         });
                     }
