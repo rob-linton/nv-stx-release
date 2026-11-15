@@ -102,9 +102,9 @@ pub const INSTANCES: [Instance; 3] = [
         name: "cp-020",
         select: Selector::Cp("CP-020"),
         kind: ProductServiceKind::General,
-        sysusers: Some(include_bytes!(
-            "../../../packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf"
-        )),
+        // none: an installed older helper refuses a fragment for cp-020, and the release must install under any
+        // helper; the new helper creates nvstx-cp020 itself at cp-020's Start
+        sysusers: None,
     },
     Instance {
         name: "authn-reference",

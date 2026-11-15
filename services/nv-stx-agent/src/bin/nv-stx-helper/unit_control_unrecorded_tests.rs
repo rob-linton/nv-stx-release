@@ -1578,16 +1578,21 @@ fn cp020_bed(hosted: &str) -> Bed {
     b
 }
 
-/// [`Rec`], plus whether the management socket's unit file existed at each call.
+/// [`Rec`], plus whether the management socket's unit file existed at each call; with `accounts` set,
+/// `systemd-sysusers --inline` is applied to the bed's account files as the real one would.
 struct MgmtRec {
     rec: Rec,
     unit: PathBuf,
     unit_at_call: Vec<bool>,
+    accounts: Option<PathBuf>,
 }
 
 impl Systemctl for MgmtRec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.unit_at_call.push(self.unit.exists());
+        if let (Call::SysusersInline(line), Some(root)) = (call, &self.accounts) {
+            super::tests::apply_sysusers_line(root, line);
+        }
         self.rec.run(call)
     }
 }
@@ -1600,7 +1605,13 @@ fn mgmt_rec(b: &Bed) -> MgmtRec {
         },
         unit: mgmt_unit(b),
         unit_at_call: Vec::new(),
+        accounts: Some(b.dir.clone()),
     }
+}
+
+/// CP-020's account line, the first call of its every Start.
+fn account_line() -> Call {
+    Call::SysusersInline(CP020.helper_account.unwrap())
 }
 
 /// `uid` of `name` in the bed's `/etc/passwd`, read with the helper's own parser.
@@ -1674,12 +1685,14 @@ fn cp020_start_writes_its_units_and_starts_the_mgmt_socket_before_nvpv() {
     assert_eq!(
         r.rec.calls,
         [
+            account_line(),
             Call::DaemonReload,
             Call::StartMgmtSocket(mgmt()),
             Call::StartSocket(CP020)
         ]
     );
-    assert_eq!(r.unit_at_call, [true, true, true]);
+    // the account first, before anything is written; the unit file before the reload
+    assert_eq!(r.unit_at_call, [false, true, true, true]);
     assert_eq!(
         Call::StartMgmtSocket(mgmt()).argv(),
         [
@@ -1747,6 +1760,7 @@ fn cp020_start_writes_its_units_and_starts_the_mgmt_socket_before_nvpv() {
     assert_eq!(
         r.rec.calls,
         [
+            account_line(),
             Call::DaemonReload,
             Call::StartMgmtSocket(mgmt()),
             Call::StartSocket(CP020)
@@ -1780,12 +1794,82 @@ fn cp020_start_writes_its_units_and_starts_the_mgmt_socket_before_nvpv() {
     assert_eq!(
         r.rec.calls,
         [
+            account_line(),
             Call::DaemonReload,
             Call::StartMgmtSocket(mgmt()),
             Call::StartSocket(CP020),
             Call::TryRestartService(CP020)
         ]
     );
+}
+
+/// The helper owns `nvstx-cp020` (XO q134: cp-020's release carries no fragment, so an older helper installs it).
+/// ALLOW: with no `nvstx-cp020` in `/etc/passwd` (the state an older helper leaves) a Start applies the compiled line
+/// first (`systemd-sysusers --inline`, exactly that argv) and executes, the account then present with no
+/// supplementary group. DENY: when the line leaves no usable account (the stand-in applies nothing), or an existing
+/// `nvstx-cp020` has uid 0, the Start is refused after that one call: no unit file, no drop-in, no socket start.
+#[test]
+fn cp020_start_creates_its_account_first_and_refuses_an_unusable_one() {
+    let b = cp020_bed("[\"cp-020\"]");
+    accounts(
+        &b.dir,
+        &format!("{CP023_PW}\n{LB_PW}\n"),
+        &format!("{CP023_GR}\n{LB_GR}\n"),
+    );
+    assert!(interim_provider_service_account("cp-020").is_some());
+    put(&b, &request(CP020.socket, "start", &admitted(), 3));
+    let mut r = mgmt_rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut Epoch(3)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(r.rec.calls[0], account_line());
+    assert_eq!(
+        account_line().argv(),
+        [
+            "/usr/bin/systemd-sysusers",
+            "--inline",
+            "u nvstx-cp020 - \"nv-stx provider cp-020\" - -"
+        ]
+    );
+    passwd_uid(&b, "nvstx-cp020");
+    let group = std::fs::read_to_string(b.dir.join("etc/group")).unwrap();
+    assert!(
+        !group
+            .lines()
+            .any(|l| !l.starts_with("nvstx-cp020:") && l.contains("nvstx-cp020")),
+        "nvstx-cp020 joined a group: {group}"
+    );
+    assert!(mgmt_unit(&b).exists());
+    // DENY: the line created nothing usable
+    let cases = [
+        (None, "service_user_missing"),
+        (
+            Some("nvstx-cp020:x:0:987:x:/nonexistent:/usr/sbin/nologin"),
+            "service_user_uid_zero",
+        ),
+    ];
+    for (pw, cause) in cases {
+        let b = cp020_bed("[\"cp-020\"]");
+        accounts(
+            &b.dir,
+            &format!("{CP023_PW}\n{LB_PW}\n{}\n", pw.unwrap_or("")),
+            &format!("{CP023_GR}\n{LB_GR}\n{CP020_GR}\n"),
+        );
+        put(&b, &request(CP020.socket, "start", &admitted(), 3));
+        let mut r = MgmtRec {
+            accounts: None,
+            ..mgmt_rec(&b)
+        };
+        let e = drain_queue(&b.host, &mut r, &mut Epoch(3)).unwrap_err();
+        assert!(e.detail.contains(cause), "{cause}: {}", e.detail);
+        assert_eq!(r.rec.calls, [account_line()], "{cause}");
+        no_mgmt_unit(&b);
+        for u in [CP020.service, CP020.socket] {
+            assert!(!dropin(&b, u).exists(), "{cause}: {u}");
+        }
+        assert_eq!(result(&b)["outcome"], "refused");
+    }
 }
 
 /// DENY: cp-020 not in `[providers] hosted` (and no installation record) is refused; nv-stx-lb's account missing, or

@@ -76,12 +76,14 @@ base release declares none of them.
 |---|---|---|
 | `cp-023/sysusers.d/nv-stx-provider.conf` | `data/sysusers.d/nv-stx-provider.conf` in the cp-023 `.nvx` | §3.4: `nvstx-cp023`, member of `nvstx-mdadmin` |
 | `authn-reference/sysusers.d/nv-stx-provider.conf` | the same path in the authn-reference `.nvx` | §3.4: `nvstx-authnreference`, no other group |
-| `cp-020/sysusers.d/nv-stx-provider.conf` | the same path in the cp-020 `.nvx` | §3.4: `nvstx-cp020`, no other group |
 
-`cargo xtask package-provider` packs the file (0444) for those three instances. `nv-stx-helper`'s InstallRelease checks
-it against the account the verified manifest's entrypoint names (`core_layout::parse_release_sysusers`: one `u` line, no
+`cargo xtask package-provider` packs the file (0444) for those two instances. `nv-stx-helper`'s InstallRelease checks it
+against the account the verified manifest's entrypoint names (`core_layout::parse_release_sysusers`: one `u` line, no
 pinned id, no home, `m` lines only into the groups §3.4 allows that account, no `g` line). It then runs
-`systemd-sysusers` on the installed file.
+`systemd-sysusers` on the installed file. cp-020's release carries none, and a helper refuses one: an older helper has
+no cp-020 account and refuses a cp-020 fragment, so the release must not need one. The helper creates `nvstx-cp020`
+itself at every cp-020 Start instead (`systemd-sysusers --inline` with its compiled line, no group; idempotent), then
+checks the account as it checks any provider's.
 
 cp-020 is hosted by nv-stx-lb on `nv-stx-provider@cp-020.socket` (the core template, socket group `nvstx-lb`) and serves
 nv-stx-agent on a second socket, `nv-stx-provider-mgmt@cp-020.socket`. That unit is not in any package: the core `.deb`

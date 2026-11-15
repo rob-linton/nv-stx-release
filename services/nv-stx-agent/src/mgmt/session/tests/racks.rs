@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use nv_stx_auth::authz_evaluate::{self, Answer as Decision};
 use nv_stx_config::bootstrap::{Providers, interim_provider_entrypoint, interim_provider_unit};
+use nv_stx_config::helper::HostedInstance;
 use nv_stx_cp_020_rack_telemetry::baseline::{Baseline, BaselineConfig};
 use nv_stx_cp_020_rack_telemetry::provider as cp020;
 use nv_stx_types::id::{NamespaceId, TenantId};
@@ -20,7 +21,8 @@ use crate::mgmt::cluster_dispatch::{RouteFailure, RouteHandler};
 use crate::mgmt::cluster_session::OP_SESSION_RESOLVE;
 use crate::mgmt::local::PRODUCTION_RUNTIME_DIR;
 use crate::mgmt::providers::{
-    Backoff, CP020 as CP020_SPEC, ProviderSet, ProviderState, RackTelemetryRoute, SupervisorConfig,
+    Backoff, CP020 as CP020_SPEC, ProviderSet, ProviderState, RackTelemetryRoute, Starter,
+    SupervisorConfig,
 };
 use crate::mgmt::racks_dispatch::RacksDispatch;
 
@@ -401,8 +403,13 @@ fn bed_mgmt_path(root: &Path, rendered: &Path) -> PathBuf {
 /// A provider set over the bed hosting `hosted` (node.toml's interim list), with a short backoff, as the service main
 /// builds it for `RackTelemetryRoute`.
 fn hosting_set(root: &Path, uid: u32, hosted: &[&str]) -> Arc<ProviderSet> {
+    Arc::new(bed_set(root, uid, hosted))
+}
+
+/// [`hosting_set`]'s set, before it is shared.
+fn bed_set(root: &Path, uid: u32, hosted: &[&str]) -> ProviderSet {
     let dir = root.to_path_buf();
-    let set = ProviderSet::new(
+    ProviderSet::new(
         Providers {
             hosted: hosted.iter().map(|s| (*s).to_owned()).collect(),
         },
@@ -413,8 +420,7 @@ fn hosting_set(root: &Path, uid: u32, hosted: &[&str]) -> Arc<ProviderSet> {
             },
             ..SupervisorConfig::bed(&dir, uid, spec)
         }),
-    );
-    Arc::new(set)
+    )
 }
 
 /// An empty host journal (no `0x8032` record: node.toml's `hosted` decides), for the set's reconcile.
@@ -572,4 +578,218 @@ fn s421_install_to_racks_503_when_cp020_is_not_enabled() {
             None => assert!(!path.exists(), "no CP-020 socket in this case"),
         }
     }
+}
+
+// Convergence in either install order (XO q134): the cp-020 release carries no account and no unit, so it installs
+// under an older helper too; the new helper's Start creates the account and writes the management unit. These tests
+// are the agent's half: the helper is a separate binary, so its Start is a stand-in that, when it executes, binds the
+// real CP-020 management server at the rendered path (what the socket start and the activated service yield). The
+// helper's half, a Start from the state an older helper leaves (no `nvstx-cp020`, no management unit), is
+// `nv-stx-helper`'s `cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids` and
+// `cp020_start_creates_its_account_first_and_refuses_an_unusable_one`.
+
+/// The Starts a helper stand-in was asked for, in order.
+type Starts = Arc<Mutex<Vec<(HostedInstance, u64)>>>;
+
+/// The host journal at `d` with cp-020's installation as the create route journals it once the helper's
+/// `ActivateGeneration` executed: one `0x8032` record, `active`, desired `enabled`, the release `CP020_DIGEST`.
+/// Returns the journal and that record's seq (the one the agent binds cp-020's Start to).
+fn cp020_installed_journal(d: &Path) -> (Arc<Mutex<dyn Journal>>, u64) {
+    use nv_stx_config::installation_record::{
+        self as irec, DesiredState, InstallationRecord, InstallationState,
+    };
+    let rec = InstallationRecord {
+        installation_id: nv_stx_types::id::InstallationId::from_bytes([0x20; 16]).unwrap(),
+        instance: CP020_SPEC.instance.parse().unwrap(),
+        artifact: CP020_DIGEST,
+        generation: 1,
+        state: InstallationState::Active,
+        dep_code: None,
+        floor: None,
+        desired: DesiredState::Enabled,
+        removal: None,
+        reason: None,
+    };
+    let mut s = Store::open_settled(d, *node(61).as_bytes()).unwrap();
+    s.append_batch(&[(
+        irec::RECORD_TYPE,
+        rec.payload_version(),
+        irec::encode(&rec).unwrap(),
+    )])
+    .unwrap();
+    let seq = s.frames().last().unwrap().seq;
+    (Arc::new(Mutex::new(s)), seq)
+}
+
+/// The new helper's `UnitControl Start` of cp-020, seen from the agent: executed, and the real CP-020 management
+/// server listens at `path` from then on (bound once; a repeated Start changes nothing, as the helper's does not).
+fn new_helper(
+    starts: &Starts,
+    server: &Arc<Mutex<Option<Cp020Server>>>,
+    path: &Path,
+    agent_uid: u32,
+) -> Starter {
+    let (s, srv, path) = (Arc::clone(starts), Arc::clone(server), path.to_path_buf());
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        s.lock().unwrap().push((instance, seq));
+        let mut srv = srv.lock().unwrap();
+        if srv.is_none() {
+            *srv = Some(Cp020Server::bind(&path, agent_uid));
+        }
+        true
+    })
+}
+
+/// An older helper's answer to a cp-020 Start: refused (its compiled table has no cp-020 row), nothing written, nothing
+/// listening.
+fn old_helper(starts: &Starts) -> Starter {
+    let s = Arc::clone(starts);
+    Arc::new(move |instance: HostedInstance, seq: u64| {
+        s.lock().unwrap().push((instance, seq));
+        false
+    })
+}
+
+/// An agent start over `root` and `journal`, wired as the service main wires it: the provider set reconciled from the
+/// journal, then its restart ticker with `starter` (node.toml hosts nothing: the journal decides cp-020). The tick and
+/// interval are the test's (production: `RESTART_TICK` 5 s, `RESTART_INTERVAL` 60 s).
+fn agent_start(
+    root: &Path,
+    uid: u32,
+    journal: &Arc<Mutex<dyn Journal>>,
+    starter: Starter,
+) -> Arc<ProviderSet> {
+    let set = Arc::new(
+        bed_set(root, uid, &[])
+            .with_restart_timing(Duration::from_millis(300), Duration::from_millis(20)),
+    );
+    set.reconcile(&**journal);
+    set.start_restarts(Arc::clone(journal), starter);
+    set
+}
+
+fn wait_starts(starts: &Starts, n: usize, within: Duration) -> usize {
+    let end = std::time::Instant::now() + within;
+    while starts.lock().unwrap().len() < n && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    starts.lock().unwrap().len()
+}
+
+/// The racks snapshot through the production handler over `set`: (status, body, evaluates the storage SCC answered).
+fn racks_via(j: &Path, set: &Arc<ProviderSet>) -> (u16, String, usize) {
+    let tok = access();
+    let (h, seen) = racks_host_with(j, &tok, Arc::new(RackTelemetryRoute(Arc::clone(set))));
+    let bearer = format!("Bearer {}", tok.text());
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &get(&racks(NS_A), &bearer));
+    (status, body, evaluated(&seen).len())
+}
+
+/// Core first, then the plugin: the new core (new helper) is in place when cp-020 is installed. The create route
+/// journals the `active` record and sends the Start bound to it (`installations::run` → `start_unit`, the request this
+/// test sends once through the same `Starter` the agent built); the new helper executes it, and the racks snapshot is
+/// 200 `nvstx.racks.snapshot.v1` after storage's ALLOW. Every Start the agent sends is bound to the `active` record.
+#[test]
+fn s421_core_then_plugin_converges_to_racks_200() {
+    let d = tmp("cvg-cp");
+    let root = d.0.join("c");
+    let uid = install_bed(&root);
+    let path = bed_mgmt_path(&root, &rendered_mgmt_path());
+    let (journal, active) = cp020_installed_journal(&d.0.join("pj"));
+    let starts: Starts = Arc::default();
+    let server: Arc<Mutex<Option<Cp020Server>>> = Arc::default();
+    let starter = new_helper(&starts, &server, &path, uid);
+    let set = agent_start(&root, uid, &journal, Arc::clone(&starter));
+    let cp020: HostedInstance = CP020_SPEC.instance.parse().unwrap();
+    // the create route's own Start after `active` (installations.rs start_unit)
+    assert!(starter(cp020, active));
+    assert!(
+        wait_state(&set, ProviderState::Running, Duration::from_secs(10)),
+        "cp-020 never ran: {:?}",
+        set.state(CP020_SPEC.instance)
+    );
+    let (status, body, evaluates) = racks_via(&d.0.join("j"), &set);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["schema"], cp020::SNAPSHOT_SCHEMA);
+    assert_eq!(cp020::SNAPSHOT_SCHEMA, "nvstx.racks.snapshot.v1");
+    assert_eq!(evaluates, 1);
+    set.stop_all();
+    assert!(
+        starts.lock().unwrap().iter().all(|s| *s == (cp020, active)),
+        "{:?}",
+        starts.lock().unwrap()
+    );
+    assert!(server.lock().unwrap().take().unwrap().stop() >= 1);
+}
+
+/// Plugin first, then core, with no manual step. Phase 1, the old core: cp-020's release is installed and its `active`
+/// record journalled (the release carries no fragment, so an older helper's InstallRelease takes it), but the older
+/// helper refuses the Start: no account, no management unit, nothing at the rendered path. The agent re-issues the
+/// Start (refused each time) and racks is 503 `EXT_PROVIDER_UNAVAILABLE`. Phase 2, the core upgrade: the helper's
+/// CoreUpdate restarts the agent (core_update.rs), so a new agent opens the same journal and starts as the service
+/// main does (reconcile, restart ticker); the test calls no Start. The ticker finds cp-020's socket missing and
+/// re-issues its Start bound to the `active` record through the new helper, which executes it; racks is then 200.
+#[test]
+fn s421_plugin_then_core_converges_to_racks_200_with_no_manual_step() {
+    let d = tmp("cvg-pc");
+    let root = d.0.join("c");
+    let uid = install_bed(&root);
+    let path = bed_mgmt_path(&root, &rendered_mgmt_path());
+    let pj = d.0.join("pj");
+    let (journal, active) = cp020_installed_journal(&pj);
+    let cp020: HostedInstance = CP020_SPEC.instance.parse().unwrap();
+    // phase 1: the old core
+    let refused: Starts = Arc::default();
+    let set = agent_start(&root, uid, &journal, old_helper(&refused));
+    assert!(wait_starts(&refused, 1, Duration::from_secs(5)) >= 1);
+    assert!(
+        wait_state(&set, ProviderState::Unavailable, Duration::from_secs(5)),
+        "{:?}",
+        set.state(CP020_SPEC.instance)
+    );
+    assert!(!path.exists() && !path.parent().unwrap().exists());
+    let (status, body, evaluates) = racks_via(&d.0.join("j1"), &set);
+    assert_eq!(
+        (status, detail(&body).as_str(), evaluates),
+        (503, "EXT_PROVIDER_UNAVAILABLE", 1),
+        "{body}"
+    );
+    // the core upgrade restarts the agent: the old one ends, the new one opens the same journal
+    set.stop_all();
+    drop(set);
+    drop(journal);
+    assert!(
+        refused
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| *s == (cp020, active))
+    );
+    let journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&pj, *node(61).as_bytes()).unwrap(),
+    ));
+    let starts: Starts = Arc::default();
+    let server: Arc<Mutex<Option<Cp020Server>>> = Arc::default();
+    let set = agent_start(
+        &root,
+        uid,
+        &journal,
+        new_helper(&starts, &server, &path, uid),
+    );
+    assert!(
+        wait_state(&set, ProviderState::Running, Duration::from_secs(10)),
+        "cp-020 never ran after the core upgrade: {:?} (starts {:?})",
+        set.state(CP020_SPEC.instance),
+        starts.lock().unwrap()
+    );
+    let (status, body, evaluates) = racks_via(&d.0.join("j2"), &set);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json(&body)["schema"], cp020::SNAPSHOT_SCHEMA);
+    assert_eq!(evaluates, 1);
+    set.stop_all();
+    // the re-issued Start, bound to the active record, came from the agent's own ticker
+    let starts = starts.lock().unwrap().clone();
+    assert!(!starts.is_empty());
+    assert!(starts.iter().all(|s| *s == (cp020, active)), "{starts:?}");
+    assert!(server.lock().unwrap().take().unwrap().stop() >= 1);
 }

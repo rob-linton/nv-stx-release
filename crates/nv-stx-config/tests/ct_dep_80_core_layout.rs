@@ -21,7 +21,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nv_stx_config::bootstrap::{interim_provider_account_groups, interim_provider_service_account};
+use nv_stx_config::bootstrap::{
+    INTERIM_CP020_ACCOUNT_LINE, INTERIM_PROVIDER_UNITS, interim_provider_account_groups,
+    interim_provider_service_account,
+};
 use nv_stx_config::core_layout::{
     AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, CORE_ACCOUNT_NAMES, DirSpec,
     FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_release_sysusers,
@@ -643,23 +646,24 @@ fn ct_dep_80_sysusers_spec_lists_the_agent_memberships() {
     }
 }
 
-/// cp-020's release fragment against the ceiling the helper derives from the compiled tables (SEAM-19 §3.4 accounts
-/// table: `nvstx-cp020`, no supplementary group, written out here). ALLOW: the shipped
-/// `packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf` is `nvstx-cp020` in no group. DENY: the same account
-/// joining any group, including the one `nvstx-cp023` may join, and another account's `u` line, are refused.
+/// cp-020's account line, which the helper applies at cp-020's Start (its release ships no fragment, XO q134), against
+/// the ceiling the helper derives from the compiled tables (SEAM-19 §3.4 accounts table: `nvstx-cp020`, no
+/// supplementary group, written out here). ALLOW: the compiled line is `nvstx-cp020` in no group, and it is cp-020's
+/// row's `helper_account` and no other row's. DENY: the same account joining any group, including the one
+/// `nvstx-cp023` may join, and another account's `u` line, are refused.
 #[test]
-fn ct_dep_80_cp020_release_fragment_is_its_account_in_no_group() {
-    let path = format!(
-        "{}/../../packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let shipped = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("harness: {path} is unreadable (NO DATA): {e}"));
+fn ct_dep_80_cp020_helper_account_line_is_its_account_in_no_group() {
+    let owners: Vec<(&str, &str)> = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter_map(|r| r.helper_account.map(|l| (r.instance, l)))
+        .collect();
+    assert_eq!(owners, [("cp-020", INTERIM_CP020_ACCOUNT_LINE)]);
+    let line = format!("{INTERIM_CP020_ACCOUNT_LINE}\n");
     let (user, group) = interim_provider_service_account("cp-020").unwrap();
     assert_eq!((user, group), ("nvstx-cp020", "nvstx-cp020"));
     let allowed = interim_provider_account_groups("cp-020").unwrap();
     assert!(allowed.is_empty(), "{allowed:?}");
-    let a = parse_release_sysusers(&shipped, user, allowed).unwrap();
+    let a = parse_release_sysusers(line.as_bytes(), user, allowed).unwrap();
     assert_eq!(a.name, "nvstx-cp020");
     assert_eq!(a.gecos.as_deref(), Some("nv-stx provider cp-020"));
     assert!(a.groups.is_empty(), "{:?}", a.groups);

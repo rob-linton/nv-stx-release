@@ -49,7 +49,10 @@
 //!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them). A row
 //!    with a management socket (`InterimProviderUnit::mgmt`, today only cp-020: a handler of `nv-stx.mgmt-handler.v1`
 //!    whose `nvpv/1` host is nv-stx-lb; the compiled row is the declaration, since the admitted manifest carries no
-//!    family list the helper could read) also gets, on `Start`, the unit file `nv-stx-provider-mgmt@<i>.socket` beside
+//!    family list the helper could read) also gets, on `Start`, first its account (`nvstx-cp020`, whose release carries
+//!    no fragment so that an older helper installs it: `systemd-sysusers --inline` of the row's compiled line, then
+//!    the same usable-account check as any provider's, so `Start` does not require it beforehand), then the unit file
+//!    `nv-stx-provider-mgmt@<i>.socket` beside
 //!    the drop-ins (rewritten only when its bytes differ; the core `.deb` never ships it, so an older helper accepts
 //!    every core `.deb`), `NVSTX_PROVIDER_HOST_UID` = its data host's uid and `NVSTX_PROVIDER_AGENT_UID` = the agent's,
 //!    both resolved from the installed accounts ([`host_uid`]), and `systemctl start` of that socket before the
@@ -252,6 +255,9 @@ pub(crate) enum Call {
     StopRole(&'static RoleUnit),
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
+    /// `systemd-sysusers --inline <line>`: a compiled row's own account line
+    /// ([`InterimProviderUnit::helper_account`]), never request text.
+    SysusersInline(&'static str),
 }
 
 impl Call {
@@ -277,6 +283,7 @@ impl Call {
                     nv_stx_package::digest::hex(&d.0)
                 ),
             ],
+            Self::SysusersInline(line) => v(&[SYSTEMD_SYSUSERS, "--inline", line]),
         }
     }
 }
@@ -752,6 +759,26 @@ pub(crate) fn service_account(
     Ok((user, group))
 }
 
+/// The service account a provider Start authorizes with: [`service_account`] (present and usable now), except for a
+/// row whose account the helper creates itself ([`InterimProviderUnit::helper_account`], cp-020), which may still be
+/// absent: its names come from the same compiled table, and [`execute`] applies the row's line and then requires the
+/// account usable by [`service_account`] before it writes or starts anything else.
+fn start_account(
+    h: &Host,
+    row: &InterimProviderUnit,
+) -> Result<(&'static str, &'static str), Refusal> {
+    if row.helper_account.is_none() {
+        return service_account(&h.root, h.root_uid, row.instance);
+    }
+    // SEAM-19 INV-DEP-34: the account comes from a compiled table, never from %i or the request
+    interim_provider_service_account(row.instance).ok_or_else(|| {
+        Refusal::refused(format!(
+            "provider instance {} has no service account in the compiled table",
+            row.instance
+        ))
+    })
+}
+
 /// The uid a provider's service drop-in names as `NVSTX_PROVIDER_HOST_UID`, resolved from the installed accounts when
 /// the helper renders, never compiled: the agent's for a row without a management socket; for a row with one
 /// ([`InterimProviderUnit::mgmt`], a handler of `nv-stx.mgmt-handler.v1` hosted by a data service) its data host's,
@@ -1004,7 +1031,7 @@ pub(crate) fn authorize(
             persisted.get()
         )));
     }
-    let (user, group) = service_account(&h.root, h.root_uid, i)?;
+    let (user, group) = start_account(h, row)?;
     let owners = Owners {
         root_uid: h.root_uid,
         root_gid: h.root_gid,
@@ -1080,7 +1107,7 @@ fn authorize_unrecorded(
             persisted.get()
         )));
     }
-    let (user, group) = service_account(&h.root, h.root_uid, row.instance)?;
+    let (user, group) = start_account(h, row)?;
     Ok(Plan::Start {
         unit: row,
         release,
@@ -1617,6 +1644,13 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             user,
             group,
         } => {
+            // a row whose release cannot carry its account (cp-020) gets it from the helper first: the compiled line,
+            // idempotent; then it must be usable exactly as a release's account is, before anything is written
+            if let Some(line) = unit.helper_account {
+                let call = Call::SysusersInline(line);
+                ran(sys.run(call), call)?;
+                service_account(&h.root, h.root_uid, unit.instance)?;
+            }
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
             let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group);
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running

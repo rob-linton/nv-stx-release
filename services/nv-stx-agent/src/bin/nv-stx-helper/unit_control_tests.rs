@@ -250,11 +250,56 @@ struct Rec {
     drained_when_called: Vec<bool>,
     service_dropin_at_start: Vec<Option<String>>,
     status: i32,
+    /// When set, `systemd-sysusers --inline` is applied to this root's account files ([`apply_sysusers_line`]).
+    accounts_root: Option<PathBuf>,
+}
+
+/// What `systemd-sysusers --inline <line>` does to `root`'s `/etc/passwd` and `/etc/group` for a `u` line: creates the
+/// account and its same-named group (uid and gid 984) unless the account exists; files stay 0644.
+pub(super) fn apply_sysusers_line(root: &Path, line: &str) {
+    let mut f = line.split_whitespace();
+    assert_eq!(
+        f.next(),
+        Some("u"),
+        "the stand-in applies u lines only: {line}"
+    );
+    let name = f.next().unwrap();
+    let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap();
+    if passwd.lines().any(|l| l.starts_with(&format!("{name}:"))) {
+        return;
+    }
+    let group = std::fs::read_to_string(root.join("etc/group")).unwrap();
+    let nl = |s: &str| {
+        if s.is_empty() || s.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        }
+    };
+    std::fs::write(
+        root.join("etc/passwd"),
+        format!(
+            "{passwd}{}{name}:x:984:984::/:/usr/sbin/nologin\n",
+            nl(&passwd)
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("etc/group"),
+        format!("{group}{}{name}:x:984:\n", nl(&group)),
+    )
+    .unwrap();
+    for p in ["etc/passwd", "etc/group"] {
+        mode(&root.join(p), 0o644);
+    }
 }
 
 impl Systemctl for Rec {
     fn run(&mut self, call: Call) -> Result<ChildStatus, Refusal> {
         self.calls.push(call);
+        if let (Call::SysusersInline(line), Some(root)) = (call, &self.accounts_root) {
+            apply_sysusers_line(root, line);
+        }
         if matches!(call, Call::StartSocket(_)) {
             self.service_dropin_at_start
                 .push(std::fs::read_to_string(&self.service_dropin).ok());
@@ -543,10 +588,13 @@ fn s22_5db1_allow_start_on_the_latest_active_record_with_exec_start_from_the_rel
     assert_eq!(read_journal_epoch(&b.host).unwrap().get(), EPOCH);
 }
 
-/// ALLOW, journal-decided cp-020 (its activating then active `0x8032` records, its release's provider entrypoint, the
-/// accounts nvstx-cp020 and nvstx-lb): the management socket's unit file and the drop-ins are written, the management
-/// socket is started before the nvpv/1 socket, and the service drop-in names nv-stx-lb's uid (read from `/etc/passwd`)
-/// as the host and the agent's as the agent. node.toml is not read.
+/// ALLOW, journal-decided cp-020 in the state an older helper leaves after installing it (plugin first, then core):
+/// its activating then active `0x8032` records and its release's provider entrypoint are present, but no management
+/// unit file and no `nvstx-cp020` account (its release carries no fragment), only nvstx-lb's. This helper's Start
+/// applies the account line first (`systemd-sysusers --inline`, the stand-in creating it), writes the management
+/// socket's unit file and the drop-ins, starts the management socket before the nvpv/1 socket, and the service
+/// drop-in names nv-stx-lb's uid (read from `/etc/passwd`) as the host and the agent's as the agent. node.toml is not
+/// read.
 #[test]
 fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
     const EP20: &str = "nv-stx-cp-020-rack-telemetry";
@@ -556,11 +604,15 @@ fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
     );
     accounts(
         &b.dir,
-        &format!(
-            "{CP023_PW}\nnvstx-cp020:x:987:987:x:/nonexistent:/usr/sbin/nologin\n\
-             nvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"
-        ),
-        &format!("{CP023_GR}\nnvstx-cp020:x:987:\nnvstx-lb:x:986:\n"),
+        &format!("{CP023_PW}\nnvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"),
+        &format!("{CP023_GR}\nnvstx-lb:x:986:\n"),
+    );
+    let mgmt_unit = b
+        .dir
+        .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket");
+    assert!(
+        !mgmt_unit.exists(),
+        "the older helper wrote no management unit"
     );
     let exe = b.state.join(format!("releases/{}/bin/{EP20}", b.name));
     std::fs::write(&exe, b"exe").unwrap();
@@ -596,17 +648,35 @@ fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
     );
     let mut r = Rec {
         service_dropin: dropin(&b, row.service),
+        accounts_root: Some(b.dir.clone()),
         ..rec(&b)
     };
     assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    let line = row.helper_account.unwrap();
     assert_eq!(
         r.calls,
         [
+            Call::SysusersInline(line),
             Call::DaemonReload,
             Call::StartMgmtSocket(m),
             Call::StartSocket(row)
         ]
     );
+    assert_eq!(
+        Call::SysusersInline(line).argv(),
+        [
+            "/usr/bin/systemd-sysusers",
+            "--inline",
+            "u nvstx-cp020 - \"nv-stx provider cp-020\" - -"
+        ]
+    );
+    assert!(
+        std::fs::read_to_string(b.dir.join("etc/passwd"))
+            .unwrap()
+            .contains("\nnvstx-cp020:x:984:984:"),
+        "the account was created"
+    );
+    assert!(mgmt_unit.exists());
     let agent = b.host.agent.clone().unwrap().uid;
     assert_ne!(agent, 986);
     let want = format!(

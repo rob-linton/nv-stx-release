@@ -14,7 +14,7 @@ use crate::accounts::{parse_group, parse_passwd, service_account};
 use nv_stx_config::bootstrap::{
     INTERIM_PROVIDER_UNITS, interim_provider_entrypoint, interim_provider_service_account,
 };
-use nv_stx_config::core_layout::{FragmentRule, parse_sysusers};
+use nv_stx_config::core_layout::{FragmentRule, parse_release_sysusers, parse_sysusers};
 
 /// The fragment's path in a release, spelled out.
 const FRAGMENT: &str = "data/sysusers.d/nv-stx-provider.conf";
@@ -139,7 +139,17 @@ fn account_check(s: &Sysusers, user: &'static str, group: &'static str) -> Resul
 #[test]
 fn ct_dep_40_every_account_the_helper_requires_comes_with_its_releases_shipped_fragment() {
     assert!(!INTERIM_PROVIDER_UNITS.is_empty());
-    for row in &INTERIM_PROVIDER_UNITS {
+    // a row whose account the helper creates at Start (cp-020) ships no fragment: its own test below
+    let helper_owned: Vec<&str> = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter(|r| r.helper_account.is_some())
+        .map(|r| r.instance)
+        .collect();
+    assert_eq!(helper_owned, ["cp-020"]);
+    for row in INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter(|r| r.helper_account.is_none())
+    {
         let (user, group) = interim_provider_service_account(row.instance).unwrap_or_else(|| {
             panic!(
                 "{}: UnitControl refuses a row with no account",
@@ -225,43 +235,58 @@ fn ct_dep_40_a_release_fragment_beyond_its_own_account_is_refused() {
     assert_eq!(s.calls, [Call::Sysusers(d)]);
 }
 
-/// cp-020's account (§3.4 accounts table: `nvstx-cp020`, no supplementary group). DENY: its release's fragment joining
-/// any group (one another account may join, one no account joins), declaring another account, or pinning an id is
-/// refused and `systemd-sysusers` never runs; PRESERVE: the shipped fragment, on the same bed, runs it once and creates
-/// `nvstx-cp020` in no supplementary group.
+/// cp-020's account (§3.4 accounts table: `nvstx-cp020`, no supplementary group) has one source, the helper at
+/// cp-020's Start (XO q134: an older helper refuses a cp-020 fragment, so the release ships none). DENY: a cp-020
+/// release carrying any fragment, even exactly the helper's own line, is refused and `systemd-sysusers` never runs;
+/// no fragment is shipped under `packaging/providers/cp-020/`. PRESERVE: the release without one installs and runs
+/// nothing, and the helper's line, applied, creates `nvstx-cp020` in no supplementary group.
 #[test]
 fn ct_dep_40_cp020s_release_creates_only_nvstx_cp020_in_no_group() {
-    let cases: [(&str, &str); 4] = [
-        (
-            "u nvstx-cp020 - - - -\nm nvstx-cp020 nvstx-mdadmin\n",
-            "unknown_account",
-        ),
-        (
-            "u nvstx-cp020 - - - -\nm nvstx-cp020 nvstx-telemetry\n",
-            "unknown_account",
-        ),
-        ("u nvstx-cp023 - - - -\n", "unknown_account"),
-        ("u nvstx-cp020 988 - - -\n", "id_pinned"),
+    let line = INTERIM_PROVIDER_UNITS
+        .iter()
+        .find(|r| r.instance == "cp-020")
+        .and_then(|r| r.helper_account)
+        .unwrap();
+    let own = format!("{line}\n");
+    let cases: [&str; 4] = [
+        own.as_str(),
+        "u nvstx-cp020 - - - -\nm nvstx-cp020 nvstx-mdadmin\n",
+        "u nvstx-cp023 - - - -\n",
+        "u nvstx-cp020 988 - - -\n",
     ];
     let b = bed();
     let mut s = Sysusers::new(&b);
-    for (n, (text, rule)) in (1u32..).zip(cases) {
+    for (n, text) in (1u32..).zip(cases) {
         let d = stage_with(&b, "cp-020", Some(text.as_bytes()));
         let r = run_sys(&b, &op(n), &install(&d), &mut s);
-        refused(&b, &op(n), r, "DEP_HELPER_REFUSED", rule);
+        refused(
+            &b,
+            &op(n),
+            r,
+            "DEP_HELPER_REFUSED",
+            "cp-020's account is created by the helper at its Start",
+        );
         assert!(s.calls.is_empty(), "{text:?}: systemd-sysusers ran");
     }
-    let d = stage_with(&b, "cp-020", Some(&shipped("cp-020")));
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf");
+    assert!(!p.exists(), "{}: cp-020 ships no fragment", p.display());
+    // PRESERVE
+    let d = stage_with(&b, "cp-020", None);
     executed(&b, &op(21), run_sys(&b, &op(21), &install(&d), &mut s));
-    assert_eq!(s.calls, [Call::Sysusers(d)]);
-    assert_eq!(account_check(&s, "nvstx-cp020", "nvstx-cp020"), Ok(()));
-    for g in ["nvstx-mdadmin", "nvstx-admin", "nvstx-recovery"] {
-        assert!(
-            !s.members(g)
-                .is_some_and(|m| m.iter().any(|x| x == "nvstx-cp020")),
-            "nvstx-cp020 in {g}"
-        );
-    }
+    assert!(s.calls.is_empty());
+    assert_eq!(
+        account_check(&s, "nvstx-cp020", "nvstx-cp020"),
+        Err("service_user_missing".to_owned())
+    );
+    // the line the helper applies at Start, held to the seam table's groups (none) by the release fragment's own check
+    let (_, groups) = SEAM_ACCOUNTS
+        .iter()
+        .find(|(a, _)| *a == "nvstx-cp020")
+        .unwrap();
+    let a = parse_release_sysusers(own.as_bytes(), "nvstx-cp020", groups).unwrap();
+    assert_eq!(a.name, "nvstx-cp020");
+    assert!(a.groups.is_empty(), "{:?}", a.groups);
 }
 
 /// DENY (ii), manifest half: a fragment in a release whose instance has no account the helper starts (cp-006), or in a

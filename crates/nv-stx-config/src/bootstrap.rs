@@ -203,7 +203,17 @@ pub struct InterimProviderUnit {
     /// The instance's management socket, for a handler of `nv-stx.mgmt-handler.v1` whose `nvpv/1` host is nv-stx-lb
     /// or nv-stx-storage (today only cp-020); `None` for an instance the agent hosts itself.
     pub mgmt: Option<InterimMgmtSocket>,
+    /// The `sysusers.d` line of the instance's §3.2 account when the helper creates it itself at the instance's Start
+    /// (`systemd-sysusers --inline`, idempotent), because its release carries no fragment: an installed older helper
+    /// refuses a fragment for an instance it has no account for, and the release must install under any helper (XO
+    /// q134). `None`: the account comes with the release (§3.4). Held to [`INTERIM_PROVIDER_ACCOUNT_GROUPS`] by
+    /// `core_layout::parse_release_sysusers` in a test.
+    pub helper_account: Option<&'static str>,
 }
+
+/// CP-020's account line, which `nv-stx-helper` applies at cp-020's Start: `nvstx-cp020`, no pinned id, no home, the
+/// default shell, and no supplementary group (SEAM-19 §3.4 accounts table).
+pub const INTERIM_CP020_ACCOUNT_LINE: &str = "u nvstx-cp020 - \"nv-stx provider cp-020\" - -";
 
 /// The data services that may host a provider with a management socket (SEAM-19 §3.5: the
 /// `nv-stx-provider-mgmt@.socket` exists only when the provider's host is nv-stx-lb or nv-stx-storage). An
@@ -263,6 +273,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
         socket_group: INTERIM_CP023_SOCKET_GROUP,
         environment: &[],
         mgmt: None,
+        helper_account: None,
     },
     InterimProviderUnit {
         instance: INTERIM_AUTHN_REF_INSTANCE,
@@ -276,6 +287,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
             ("NVSTX_AUTHN_REF_KEYS", INTERIM_AUTHN_REF_KEYS),
         ],
         mgmt: None,
+        helper_account: None,
     },
     // CP-020: nv-stx-lb hosts its nvpv/1 socket (group nvstx-lb, §3.9), nv-stx-agent its management socket
     InterimProviderUnit {
@@ -291,6 +303,7 @@ pub const INTERIM_PROVIDER_UNITS: [InterimProviderUnit; 3] = [
             socket_user: "nvstx-cp020",
             data_host: "nvstx-lb",
         }),
+        helper_account: Some(INTERIM_CP020_ACCOUNT_LINE),
     },
 ];
 
