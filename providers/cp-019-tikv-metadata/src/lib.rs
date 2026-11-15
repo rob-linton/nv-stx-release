@@ -51,6 +51,8 @@ pub mod first_tenant;
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
+/// S5.8 slice 1: one infrastructure IngressGroup `0x0B` row by exact point get, under the `IngressGroups` grant scope.
+pub mod ingress_groups;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
@@ -77,6 +79,8 @@ pub mod role_binding_admin;
 pub mod scope_limits;
 /// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
 pub mod scope_usage;
+/// S5.8 slice 1 (SEAM-14 part I): a `[System]` evaluate's subject `0x04` and System `0x06` rows, one snapshot, read-only.
+pub mod system_authz;
 /// The LB adapter's skeleton fixture: `cfg(test)` or the sealed `test-doubles` feature only (SEAM-01 INV-WS-40).
 #[cfg(any(test, feature = "test-doubles"))]
 pub mod test_doubles;
