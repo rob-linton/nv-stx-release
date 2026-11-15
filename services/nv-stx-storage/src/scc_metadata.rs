@@ -94,6 +94,20 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             backup_policy::CP_005,
             backup_policy::OP_BACKUP_POLICY_CREATE,
         ),
+        // (S4.18 B3a; nv-stx's verify-ids ruling (A)) the policy's IDs, read-only and owner-checked, relayed by CP-005
+        // only (the agent relays it only inside an open verify)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            policy_get::CP_005,
+            dispatch::OPERATION_BACKUP_POLICY_GET,
+        ),
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
+        #[cfg(feature = "dev-gate")]
+        (
+            nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
+            repository_get::CP_005,
+            dispatch::OPERATION_REPOSITORY_GET,
+        ),
         // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
         // change; a tenant's change is not served (no transactional tenant audit stream yet)
         (
@@ -663,6 +677,12 @@ pub(crate) struct ProductHandler {
     /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
     /// ([`backup_policy::backup_development`]); never a request field.
     backup_development: bool,
+    /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
+    #[cfg(feature = "dev-gate")]
+    repository: Option<Arc<dyn repository_get::RepositoryRead>>,
+    /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
+    #[cfg(feature = "dev-gate")]
+    authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -1090,8 +1110,25 @@ impl ProductHandler {
             boot_epoch,
             time,
             backup_development: false,
+            #[cfg(feature = "dev-gate")]
+            repository: None,
+            #[cfg(feature = "dev-gate")]
+            authz: None,
             statement_digest: None,
         }
+    }
+
+    /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
+    #[cfg(feature = "dev-gate")]
+    #[must_use]
+    pub(crate) fn with_repository_reader(
+        mut self,
+        reader: Arc<dyn repository_get::RepositoryRead>,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    ) -> Self {
+        self.repository = Some(reader);
+        self.authz = authz;
+        self
     }
 
     /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
@@ -1393,6 +1430,9 @@ impl MetadataHandler for ProductHandler {
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
             backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
+            dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
+            #[cfg(feature = "dev-gate")]
+            dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
             limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
                 self.limits_get(&id, request)
             }
@@ -1447,13 +1487,14 @@ pub(crate) fn start(
     time: crate::time_sampler::TimeHandle,
     backup_development: bool,
     statement_digest: Option<[u8; 32]>,
+    configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(
+    spawn(configure(
         ProductHandler::new(
             authority.clone(),
             catalog.clone(),
@@ -1465,7 +1506,7 @@ pub(crate) fn start(
         )
         .with_backup_development(backup_development)
         .with_statement_digest(statement_digest),
-    );
+    ));
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1505,6 +1546,9 @@ fn spawn(handler: ProductHandler) {
 }
 
 pub(crate) mod backup_policy;
+pub(crate) mod policy_get;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod repository_get;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
