@@ -11,8 +11,10 @@
 //!   `HELLO` offers `nv-stx.telemetry.v1`. nv-stx-agent is refused there (CT-EXT-80).
 //! - [`MGMT_FD_NAME`] `mgmt` (`nv-stx-provider-mgmt@cp-020.socket`, `provider-mgmt/cp-020/mgmt.sock`, SEAM-12 0x0063):
 //!   the management session with the local nv-stx-agent, the only peer accepted there ([`ENV_AGENT_UID`]). Its
-//!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]). Every management `DISPATCH` is answered
-//!   [`NO_METHOD_STATUS`]: the racks routes are a later slice (SEAM-17 §3.20).
+//!   `HELLO` offers only `nv-stx.mgmt-handler.v1` ([`MGMT_FAMILY`]). S4.21: a routed `DISPATCH` for
+//!   [`RACKS_SNAPSHOT_OPERATION`] answers the scope's `nvstx.racks.snapshot.v1` ([`mgmt_handle`]), the scope taken from
+//!   the agent's target chain only, after storage's `internal.auz.evaluate` allowed it; every other management
+//!   `DISPATCH` is [`NO_METHOD_STATUS`] (the stream and sessions routes are later slices, SEAM-17 §3.20).
 //!
 //! The two uids must differ, so no one account can hold both sessions; the `mgmt` listener is required, like `nvpv`,
 //! because CP-020 declares `nv-stx.mgmt-handler.v1` (a missing one is exit 69).
@@ -287,6 +289,76 @@ impl ProviderState {
         }
     }
 
+    /// The `nvstx.racks.snapshot.v1` document of `scope` at `now` (S4.21; SEAM-18 §3.21 [PROPOSED] shape), from
+    /// [`Baseline::resume`] with no cursor, paged to its end: `cursor` resumes after the newest closed interval, `view`
+    /// is the newest retained entry (`null` while the ring holds none), `retained` the ring's actual range (`null` while
+    /// empty). What CP-020 does not hold is said, never filled: `generated_at` is `null` and `clock` `unavailable` (it
+    /// has no qualified wall clock), and `topology`, `dictionary`, `assignment`, `placement` and `publishers` are
+    /// `{"state":"unavailable","reason":...}`, never an empty list that would claim completeness.
+    pub fn racks_snapshot(&mut self, scope: &Scope, now: Instant) -> Value {
+        self.baseline.close_due(now);
+        // SEAM-18 INV-TEL-27: the scope is the caller's; the cursor read back is this scope's own
+        let mut latest = None;
+        let mut retained = None;
+        let mut cursor = None;
+        let mut from: Option<String> = None;
+        // a ring holds at most RING_INTERVALS entries and every page at least one, so this ends; the bound is a guard
+        for _ in 0..=crate::baseline::RING_INTERVALS {
+            match self.baseline.resume(scope, from.as_deref()) {
+                Resume::Resumed {
+                    retained: r,
+                    entries,
+                    next_cursor,
+                    more,
+                } => {
+                    retained = r;
+                    if let Some(v) = entries.last() {
+                        latest = Some(Arc::clone(v));
+                    }
+                    cursor = Some(next_cursor.clone());
+                    if !more {
+                        break;
+                    }
+                    from = Some(next_cursor);
+                }
+                // a cursor this loop was just given never resets; if one did, the snapshot names no position
+                Resume::Reset(reason) => {
+                    tracing::warn!(
+                        provider = "cp-020",
+                        reason = reason.as_str(),
+                        "racks snapshot: own cursor reset"
+                    );
+                    cursor = None;
+                    break;
+                }
+            }
+        }
+        let unavailable = |reason: &str| json!({"state": "unavailable", "reason": reason});
+        json!({
+            "schema": SNAPSHOT_SCHEMA,
+            "scope": {
+                "tenant_id": TenantId::from_bytes(scope.tenant).map(|t| t.to_text()).ok(),
+                "namespace_id": NamespaceId::from_bytes(scope.namespace).map(|n| n.to_text()).ok(),
+            },
+            "baseline_epoch": format!("{:016x}", self.baseline.epoch()),
+            "cursor": cursor,
+            "generated_at": Value::Null,
+            "clock": {"state": "unavailable"},
+            "retained": retained.map(|(f, t): (u64, u64)| json!({
+                // 1 Hz intervals: one second each (SEAM-18 §3.21 shape, a number)
+                "seconds": t.saturating_sub(f).saturating_add(1),
+                "from_seq": f.to_string(),
+                "to_seq": t.to_string(),
+            })),
+            "topology": unavailable("no_inventory_feed"),
+            "dictionary": unavailable("no_dictionary"),
+            "assignment": unavailable("no_assignment_authority"),
+            "view": latest.map(|v| v.to_json()),
+            "placement": unavailable("no_placement_feed"),
+            "publishers": unavailable("single_publisher_prototype"),
+        })
+    }
+
     fn checkpoint(&mut self, body: &[u8], now: Instant) -> HandlerResult {
         match self.baseline.ingest(body, now) {
             Ok(_) => Ok(Vec::new()),
@@ -497,9 +569,133 @@ pub fn serve_one(stream: &mut UnixStream, cfg: &ProviderConfig, state: &mut Prov
     );
 }
 
+/// Serves `nvpv/1` sessions on `listener` over the shared `state`, as [`serve_listener`] does over an owned one: each
+/// `DISPATCH` takes the lock for itself only, so the management session ([`serve_mgmt_listener_with`]) reads the same
+/// baseline between them. Returns the number of sessions it ran.
+pub fn serve_listener_shared(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    state: &SharedState,
+    stop: &AtomicBool,
+) -> u64 {
+    accept_loop(listener, stop, FD_NAME, |stream| {
+        // SEAM-16 INV-EXT-80: on nvpv only the hosting data service is served; the agent's uid is refused here
+        let handler = |family: u16, method: u16, body: &[u8]| {
+            state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .handle(family, method, body, Instant::now())
+        };
+        log_end(
+            FD_NAME,
+            nvpv::serve(stream, &cfg.hello(), Some(cfg.host_uid), handler),
+        );
+    })
+}
+
+/// Serves management sessions on the `mgmt` listener over the shared `state`, each through [`serve_mgmt_one_with`],
+/// until `stop` is set. Returns the number of sessions it ran.
+pub fn serve_mgmt_listener_with(
+    listener: &UnixListener,
+    cfg: &ProviderConfig,
+    state: &SharedState,
+    stop: &AtomicBool,
+) -> u64 {
+    accept_loop(listener, stop, MGMT_FD_NAME, |stream| {
+        serve_mgmt_one_with(stream, cfg, state);
+    })
+}
+
+/// Serves one management session on `stream` with the routed racks snapshot over `state` ([`mgmt_handle`]).
+pub fn serve_mgmt_one_with(stream: &mut UnixStream, cfg: &ProviderConfig, state: &SharedState) {
+    // SEAM-16 INV-EXT-80: on mgmt.sock only nv-stx-agent is served (SEAM-12 0x0063), and only the mgmt family offered
+    log_end(
+        MGMT_FD_NAME,
+        nvpv::serve(
+            stream,
+            &cfg.mgmt_hello(),
+            Some(cfg.agent_uid),
+            |family, method, body| mgmt_handle(state, family, method, body, Instant::now()),
+        ),
+    );
+}
+
+/// The one routed operation CP-020 serves (S4.21): `GET /v1/namespaces/{namespace_id}/observability/racks/snapshot`.
+pub const RACKS_SNAPSHOT_OPERATION: &str = "namespaces.observability.racks.read";
+
+/// The snapshot document's `schema` (SEAM-18 §3.21 `racks-snapshot.v1`, [PROPOSED] shape).
+pub const SNAPSHOT_SCHEMA: &str = "nvstx.racks.snapshot.v1";
+
+/// Answers one management `DISPATCH` (family index 0, `nv-stx.mgmt-handler.v1`, the only family offered there):
+/// method `METHOD_ROUTE` whose body is a checked `DispatchRequest` for [`RACKS_SNAPSHOT_OPERATION`] answers the encoded
+/// 200 `DispatchResponse` of [`ProviderState::racks_snapshot`]; a route body that does not decode, or a target chain
+/// that is not exactly `[tenant, namespace]`, is [`INVALID_STATUS`]; any other method or operation
+/// [`NO_METHOD_STATUS`]. The scope is the target chain's, which the agent builds from the matched path after storage's
+/// `internal.auz.evaluate` allowed it (S4.21): never the request's body.
+///
+/// # Errors
+/// [`NO_METHOD_STATUS`], [`INVALID_STATUS`], or `ERR_INTERNAL` when the answer does not encode.
+pub fn mgmt_handle(
+    state: &SharedState,
+    family: u16,
+    method: u16,
+    body: &[u8],
+    now: Instant,
+) -> HandlerResult {
+    if family != 0 || method != nv_stx_mgmt_api::dispatch::METHOD_ROUTE {
+        return Err(NO_METHOD_STATUS);
+    }
+    let Ok(request) = nv_stx_mgmt_api::dispatch::decode_request(body) else {
+        return Err(INVALID_STATUS);
+    };
+    if request.operation != RACKS_SNAPSHOT_OPERATION {
+        return Err(NO_METHOD_STATUS);
+    }
+    // SEAM-18 INV-TEL-09: the scope is the host's target chain only; a body naming another scope is never read
+    let Some(scope) = chain_scope(&request.target_chain) else {
+        tracing::warn!(
+            provider = "cp-020",
+            "racks snapshot: a target chain that is not [tenant, namespace]; refused"
+        );
+        return Err(INVALID_STATUS);
+    };
+    let doc = {
+        let mut st = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.racks_snapshot(&scope, now)
+    };
+    let body = serde_json::to_vec(&doc).map_err(|_| "ERR_INTERNAL")?;
+    Ok(prost::Message::encode_to_vec(
+        &nv_stx_mgmt_api::dispatch::DispatchResponse {
+            status: 200,
+            body,
+            etag_revision: None,
+            audit_ref: Vec::new(),
+        },
+    ))
+}
+
+/// The scope of a target chain that is exactly `[Tenant, Namespace]` with non-zero IDs.
+fn chain_scope(chain: &[nv_stx_mgmt_api::dispatch::ScopeRef]) -> Option<Scope> {
+    use nv_stx_mgmt_api::dispatch::ScopeKind;
+    let [t, n] = chain else {
+        return None;
+    };
+    if t.kind != ScopeKind::Tenant as i32 || n.kind != ScopeKind::Namespace as i32 {
+        return None;
+    }
+    let scope = Scope {
+        tenant: <[u8; 16]>::try_from(t.id.as_slice()).ok()?,
+        namespace: <[u8; 16]>::try_from(n.id.as_slice()).ok()?,
+    };
+    scope.is_namespace_scope().then_some(scope)
+}
+
 /// Serves one management session on an accepted `stream` of the `mgmt` listener: [`ProviderConfig::mgmt_hello`]
 /// (only `nv-stx.mgmt-handler.v1`), nv-stx-agent's uid, and [`NO_METHOD_STATUS`] for every `DISPATCH`. It never
-/// touches the baseline.
+/// touches a baseline: the handshake and account oracle of the agent's supervisor tests. The process serves
+/// [`serve_mgmt_one_with`].
 pub fn serve_mgmt_one(stream: &mut UnixStream, cfg: &ProviderConfig) {
     // SEAM-16 INV-EXT-80: on mgmt.sock only nv-stx-agent is served (SEAM-12 0x0063), and only the mgmt family offered
     log_end(

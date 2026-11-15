@@ -64,8 +64,8 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
-    let mut state = match ProviderState::start(BaselineConfig::default()) {
-        Ok(s) => s,
+    let state: provider::SharedState = match ProviderState::start(BaselineConfig::default()) {
+        Ok(s) => Arc::new(std::sync::Mutex::new(s)),
         Err(e) => {
             report(format_args!("{e}"));
             return ExitCode::from(EX_INTERNAL);
@@ -73,13 +73,14 @@ fn main() -> ExitCode {
     };
     // nothing sets the flag: the unit stops the process with a signal
     let stop = Arc::new(AtomicBool::new(false));
-    let (mgmt_cfg, mgmt_stop) = (cfg.clone(), Arc::clone(&stop));
+    let (mgmt_cfg, mgmt_stop, mgmt_state) = (cfg.clone(), Arc::clone(&stop), Arc::clone(&state));
+    // S4.21: both sessions share the one baseline: nvpv feeds it, the management session's racks snapshot reads it
     let ended = provider::supervise_loops(
         move || {
-            provider::serve_listener(&listener, &cfg, &mut state, &stop);
+            provider::serve_listener_shared(&listener, &cfg, &state, &stop);
         },
         move || {
-            provider::serve_mgmt_listener(&mgmt_listener, &mgmt_cfg, &mgmt_stop);
+            provider::serve_mgmt_listener_with(&mgmt_listener, &mgmt_cfg, &mgmt_state, &mgmt_stop);
         },
     );
     match ended {
