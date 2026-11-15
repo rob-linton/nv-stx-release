@@ -2220,5 +2220,41 @@ mod tests {
             sh.ends_with("echo nv-stx-d0-01-baseline-done snapdiff=$r; exit $r"),
             "{sh}"
         );
+        // every step's output reaches the record: the runner fetches only result.json, samples.jsonl and the
+        // workload's stdout/stderr from out/, then removes the scratch directory (`runner::execute`), so the
+        // workload prints each file it wrote on stdout from an EXIT trap (early exits too); the list is explicit, so
+        // card-guard's own files in out/ are never echoed
+        let dump_at = sh
+            .find("D(){ for f in ")
+            .expect("the workload dumps its outputs");
+        let dump = &sh[dump_at..sh[dump_at..].find("; do ").unwrap() + dump_at];
+        assert!(
+            sh.contains("trap D EXIT; ") && sh.find("trap D EXIT").unwrap() < at[0],
+            "the dump is not armed before the first step"
+        );
+        for f in [
+            "$O/health-pre.json",
+            "$O/facts/host-facts.json",
+            "$O/classify/*.txt",
+            "$O/before.json",
+            "$O/after.json",
+            "$O/snapdiff.json",
+            "$O/health-post.json",
+        ] {
+            assert!(dump.contains(f), "the dump misses {f}");
+        }
+        for (i, _) in sh.match_indices("> $O/") {
+            let target: String = sh[i + 2..]
+                .chars()
+                .take_while(|c| !c.is_whitespace() && *c != ';')
+                .collect();
+            let covered = dump.contains(&target)
+                || (target.starts_with("$O/classify/") && target.ends_with(".txt"));
+            assert!(covered, "{target} is written but never reaches stdout");
+        }
+        assert!(
+            !dump.contains("workload.stdout") && !dump.contains("$O/*"),
+            "the dump must name its files"
+        );
     }
 }
