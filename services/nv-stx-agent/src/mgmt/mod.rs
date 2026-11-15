@@ -29,6 +29,8 @@ pub(crate) mod console_seal;
 pub(crate) mod core_audit;
 // WP-D1-04 task 3: HELLO key 20.2 from the data-stack role units
 pub(crate) mod data_stack;
+// S1.6 part 3: POST /v1/system/config/apply, the 0x8081 NodeDesiredConfig record and the role configuration files
+pub(crate) mod desired_config;
 // GET /v1/events: the audit records as server-sent events (SEAM-17 owner rulings G1-R6..R9)
 pub(crate) mod events;
 pub(crate) mod idempotency;
