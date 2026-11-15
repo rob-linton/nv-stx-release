@@ -98,7 +98,8 @@ pub const CODES: &[(u32, &str)] = &[
     (96, "namespaces.role_bindings.revoke"),
     // S1.6 part 3 (nv-stx3, SEAM-17 owner): POST /v1/system/config/apply
     (97, "system.config.apply"),
-    // 98/99 are held by the backup PR: absent here on purpose
+    (98, "namespaces.backup_policies.create"),
+    // 99 is held by the backup PR: absent here on purpose
     // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
     (100, "tenants.limits.update"),
     (101, "namespaces.limits.update"),

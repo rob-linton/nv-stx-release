@@ -1341,6 +1341,22 @@ pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxEr
         .build()
 }
 
+/// S6.23 C1 (the writer lease, check 2 of 2): the answer to a one-sync write whose writer lease lapsed between its
+/// admission and its ack. Its records are durable and were handed to their background publication (the place stays
+/// held), so the write may still become visible: `IO_COMMIT_AMBIGUOUS`, effect unknown, retry `reconcile`, reconciled by
+/// its `commit_id`. Never a definite failure and never Ok.
+pub(crate) fn lease_lapsed(commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, RetryClass, io};
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is answered unknown, with its reconcile identity
+    NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+        .retry(RetryClass::Reconcile)
+        .effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync candidate's early place, taken at admit so its permit view can be read
 /// while the body streams. Taken only when the audit reserve is below its floor (or not kept), exactly as
 /// [`bench_permit`] takes one; any other verdict, an ineligible stream or a refused place leaves the decision to
@@ -1350,7 +1366,9 @@ fn early_place<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     bench: &super::bench_ack::BenchPut,
 ) -> Option<super::bench_ack::Slot> {
-    if !put.early_candidate() {
+    // S6.23 C1: without a held writer lease no early place is tried; the permit's admission ([`bench_permit`]) refuses
+    // and counts the PUT once
+    if !put.early_candidate() || !bench.ack.lease_held() {
         return None;
     }
     let (scope, bucket) = put.read_scope();
@@ -1505,6 +1523,36 @@ where
                         }));
                     }
                     return BenchStep::Done(Ok(*c));
+                }
+                // S6.23 C1 (check 2 of 2): the writer lease, immediately before the one-sync ack. Lapsed since the
+                // admission: the job still goes to its publication (the place stays held; dropping the slot would
+                // release it and lose a durable write), and the answer is outcome unknown
+                if !bench.ack.lease_held() {
+                    bench.ack.note_ack_lapse();
+                    let commit_id = job.commit_id;
+                    if let Err(unsent) = slot.send(job) {
+                        tracing::error!(
+                            "BENCH CEILING: the background publication thread is gone; publishing inline"
+                        );
+                        let publisher = &*bench.publisher;
+                        let rt = a.rt;
+                        let published =
+                            super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                                .unwrap_or_else(|| {
+                                    Err(NvStxError::builder(err::ERR_INTERNAL).build())
+                                });
+                        // published before the answer: a two-sync answer, which needs no lease
+                        if published.is_ok() {
+                            return BenchStep::Done(Ok(*c));
+                        }
+                    }
+                    // SEAM-05 INV-IO-01: no one-sync ack without a held lease; SEAM-20 INV-ERR-13: never a definite
+                    // failure for a write that may still publish
+                    let e = lease_lapsed(commit_id);
+                    return BenchStep::Done(Err(PutFailure {
+                        status: super::put::engine_status(&e),
+                        error: e,
+                    }));
                 }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]

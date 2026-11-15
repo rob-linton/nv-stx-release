@@ -2193,6 +2193,32 @@
       }
     },
     {
+      "operation": "namespaces.backup_policies.create",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.create" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 4096 },
+      "idempotency": "required",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 98,
+      "request_schema": "BackupPolicyCreate",
+      "response_schema": "BackupPolicyCreated",
+      "openapi": {
+        "summary": "Create a namespace's backup policy and its destination (S4.18 B4; SEAM-24 §3.5, §3.9; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the cluster session check runs before routing (OD-MGT-27) and the agent relays the row to CP-005's management session. CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy in one owner-checked transaction with their audit rows. Only destination kind development_loopback is accepted, and only when storage's own development gate is on (501 BAK_DESTINATION_NOT_QUALIFIED otherwise). Idempotency-Key is required; a replay answers the first result",
+        "success": { "status": 201, "description": "The policy was created; its ID, with ETag revision 1" },
+        "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
       "operation": "tenants.limits.get",
       "method": "GET",
       "path_template": "/v1/tenants/{tenant_id}/limits",
