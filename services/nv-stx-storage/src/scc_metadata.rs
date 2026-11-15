@@ -19,8 +19,10 @@
 //!   64 KiB, more than 32 open. A part whose own `request_id` is malformed cannot be answered and is dropped (logged).
 //! - **Before any handler** (the SEAM-17 owners' ruling, 13 November 2026), in this order: the origin is present and well
 //!   formed (`check_origin`); the role is `metadata` or `authorization` (anything else a protocol violation); the request
-//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is the one
-//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`; every other is
+//!   decodes and passes every field rule; its `request_id` is the SCC part's; an `authorization` operation is one
+//!   storage serves, `internal.auz.session_resolve` (S1.18 step 4, `crate::scc_session`) or the issuer's
+//!   `internal.auz.account_lookup`, `internal.auz.session_issue` and `internal.auz.realm_confirm` (`crate::scc_issue`)
+//!   (every other is
 //!   `ERR_UNSUPPORTED`, never a silent no-op); and the role's allowlist ([`allowed`] for `metadata`,
 //!   `scc_session::allowed` for `authorization`), keyed by origin and deny by default, names its operation. Each refusal
 //!   is logged with the origin (code, provider, digest) and the operation, never the body.
@@ -308,7 +310,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             );
             return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
         }
-        // (S1.18 step 4) the Authorization role serves `internal.auz.session_resolve` alone; any other operation of the
+        // (S1.18 step 4; S4.21) the Authorization role serves `internal.auz.session_resolve` and `internal.auz.evaluate`
+        // alone; any other operation of the
         // role is unsupported, never a silent no-op, whatever its origin
         if handler_role == HandlerRole::Authorization
             && !crate::scc_session::served(&request.operation)
@@ -582,6 +585,10 @@ pub(crate) struct ProductHandler {
     /// The staged release's admitted descriptor (`[dev_gate] descriptor`, slice 2), or `None`: the release is
     /// configless, its installations pin the all-zero schema digest and its bindings carry no settings.
     staged_descriptor: Option<Arc<descriptor::StagedDescriptor>>,
+    /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
+    /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
+    /// statement, and every realm confirm is refused.
+    statement_digest: Option<[u8; 32]>,
 }
 
 /// The live view one grant is minted under: this instance's admission as verified for this request (`None`: refused),
@@ -1006,7 +1013,15 @@ impl ProductHandler {
             time,
             staged_release: None,
             staged_descriptor: None,
+            statement_digest: None,
         }
+    }
+
+    /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
+    #[must_use]
+    pub(crate) fn with_statement_digest(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.statement_digest = digest;
+        self
     }
 
     /// This handler with `descriptor` as the staged release's admitted descriptor (S2.7 task 3 slice 2).
@@ -1253,8 +1268,39 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
+        // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
+        // SEAM-03 INV-MD-61 OD-MD-36: namespace-to-tenant comes from the stand-in until NamespaceOwnership has a body
+        // and a writer (nv-stx5's ruling, 15 Nov 2026); no stand-in or a namespace newer than the catalog is concealed,
+        // never an allow and never generation 0
+        self.stand_ins.namespace_authority(scope).is_some()
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
+    }
+}
+
+// (S1.18 issuer) the two IDs one session issue mints, from the OS entropy source
+impl crate::scc_issue::IssueDeps for ProductHandler {
+    fn mint_issue_ids(
+        &self,
+    ) -> Option<(nv_stx_types::id::CredentialId, nv_stx_types::id::CommitId)> {
+        use crate::exec::entropy::OsEntropy;
+        use nv_stx_kernel::ids::{self, Storage};
+        // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
+        // SEAM-02 INV-DM-32: (nv-stx's ruling Q4, 13 November 2026) the S1.18 session issue is a second call site of the
+        // `STORAGE_PILOT_ISSUED` CredentialId kind: the cluster session's ID, minted in the issue's scope
+        let session = ids::mint::<Storage, nv_stx_types::id::CredentialKind>(&mut OsEntropy::new());
+        let commit = ids::mint::<Storage, nv_stx_types::id::CommitKind>(&mut OsEntropy::new());
+        session.ok().zip(commit.ok())
+    }
+}
+
+// (S1.18 wiring) the realm confirm's one input beyond the verifier's: the product start's verified statement
+impl crate::scc_issue::RealmConfirmDeps for ProductHandler {
+    fn statement_digest(&self) -> Option<[u8; 32]> {
+        self.statement_digest
     }
 }
 
@@ -1292,6 +1338,21 @@ impl MetadataHandler for ProductHandler {
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
             }
+            // (S1.18 issuer) admitted the same way, host origin only (`scc_session::allowed`)
+            crate::scc_session::OP_ACCOUNT_LOOKUP => {
+                crate::scc_issue::answer_lookup(self, origin, &id, request)
+            }
+            crate::scc_session::OP_SESSION_ISSUE => {
+                crate::scc_issue::answer_issue(self, origin, &id, request)
+            }
+            // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
+            crate::scc_session::OP_REALM_CONFIRM => {
+                crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
+            }
+            // (S4.21) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
+            crate::scc_session::OP_EVALUATE => {
+                crate::scc_session::evaluate::answer(self, origin, &id, request)
+            }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
                 dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap_or(DispatchResponse {
@@ -1316,6 +1377,7 @@ pub(crate) fn start(
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
     staged: Staged,
+    statement_digest: Option<[u8; 32]>,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
@@ -1333,7 +1395,8 @@ pub(crate) fn start(
             time,
         )
         .with_staged_release(staged.release)
-        .with_staged_descriptor(staged.descriptor),
+        .with_staged_descriptor(staged.descriptor)
+        .with_statement_digest(statement_digest),
     );
 }
 

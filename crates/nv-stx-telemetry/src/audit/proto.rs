@@ -1001,6 +1001,9 @@ pub struct MgtLoginRefused {
     /// Refusals of the same kind from the same source folded into the source's previous window.
     #[prost(uint32, tag = "3")]
     pub suppressed: u32,
+    /// (S1.18) The accepting listener's authority, `node` or `cluster`; absent in records written before it.
+    #[prost(string, optional, tag = "4")]
+    pub authority: Option<String>,
 }
 
 /// `ReserveTier` (§3.9).

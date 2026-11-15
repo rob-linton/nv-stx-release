@@ -1134,6 +1134,13 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 !m.source_key.is_empty() && m.source_key.len() <= 16,
                 "details.source_key",
+            )?;
+            // (S1.18) the listener's authority, when present, is one of the two the login routes are served at
+            ensure(
+                m.authority
+                    .as_deref()
+                    .is_none_or(|a| matches!(a, "node" | "cluster")),
+                "details.authority",
             )
         }
         Details::ConBindingRequested(c) => {

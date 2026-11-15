@@ -298,3 +298,79 @@ fn od_auz_30_the_implicit_tenant_root_key_admin_until_s3() {
         DENIED
     );
 }
+
+/// nv-stx7's condition 3 on PR/auz-evaluate: `internal.auz.evaluate` decides at assurance 1. DENY: a synthetic action at
+/// `min_assurance` 2, held by a namespace-scope role bound on the target namespace, is never permitted (a step-up is
+/// not an allow). ALLOW: the same row at `min_assurance` 1, same role and binding, is; and the registered racks read
+/// through `namespace.admin` is.
+#[test]
+fn s421_evaluate_refuses_an_action_above_assurance_1() {
+    const SYNTHETIC: &str = "mgmt:namespaces.synthetic.step_up";
+    const ROLE: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 0x01];
+    let row = |min_assurance| ActionRow {
+        id: SYNTHETIC,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance,
+        separation_of_duties: false,
+        data_access: false,
+    };
+    let roles = [BuiltinRole {
+        id: ROLE,
+        name: "namespace.synthetic",
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        actions: &[SYNTHETIC],
+        never_combined_with: &[],
+    }];
+    let mut t = target();
+    t.action = SYNTHETIC.parse().unwrap();
+    let mut b = held(ns_scope());
+    b.role = RoleId::from_bytes(ROLE).unwrap();
+    let m = member();
+    assert_eq!(EVALUATE_ASSURANCE, 1);
+    // DENY: min_assurance 2 against the evaluate's fixed assurance 1
+    assert!(!evaluate_permits_over(
+        &[row(2)],
+        &roles,
+        m.id,
+        m.home,
+        &t,
+        std::slice::from_ref(&b),
+        NOW
+    ));
+    // the evaluator's own answer is the step-up the evaluate path never counts
+    let mut at_floor = m;
+    at_floor.assurance = EVALUATE_ASSURANCE;
+    assert_eq!(
+        evaluate(
+            false,
+            &[row(2)],
+            &roles,
+            &at_floor,
+            &t,
+            std::slice::from_ref(&b),
+            NOW
+        ),
+        Permission::StepUp(2)
+    );
+    // ALLOW: the same action at min_assurance 1
+    assert!(evaluate_permits_over(
+        &[row(1)],
+        &roles,
+        m.id,
+        m.home,
+        &t,
+        std::slice::from_ref(&b),
+        NOW
+    ));
+    // ALLOW: the registered catalogue's racks read, held by namespace.admin on the namespace
+    let mut racks = target();
+    racks.action = crate::catalogue::ACTION_NAMESPACE_RACKS_READ
+        .parse()
+        .unwrap();
+    let mut admin = held(ns_scope());
+    admin.role = RoleId::from_bytes(crate::catalogue::ROLE_NAMESPACE_ADMIN).unwrap();
+    assert!(evaluate_permits(m.id, m.home, &racks, &[admin], NOW));
+}

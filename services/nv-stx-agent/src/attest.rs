@@ -205,6 +205,45 @@ impl Dial for VoterDial {
     }
 }
 
+/// The cluster `b` places `node` in: the bundle's, or on a development trust domain the node's development cluster.
+/// The one rule for the device decisions' cluster ([`DecisionTrust::from_bundle`]) and the cluster login's
+/// (`mgmt::realm_confirm`, S1.18 wiring).
+///
+/// # Errors
+/// The reason, when the node's development cluster cannot be derived.
+pub(crate) fn cluster_of(b: &VerifiedTrustBundle, node: &NodeId) -> Result<[u8; 16], &'static str> {
+    // a development card is its own cluster (SEAM-13 OD-ID-17 Q4): the development verifier names the card's, never
+    // the feed's
+    if is_dev_trust_domain(b.trust_domain()) {
+        Ok(*dev_cluster(node)
+            .map_err(|_| "the node's development cluster")?
+            .as_bytes())
+    } else {
+        Ok(b.cluster_id())
+    }
+}
+
+/// (S1.18 wiring) The agent's cluster from `[identity.store]`'s verified trust bundle at or above `floor` (the held
+/// `trust_bundle_generation`), by [`cluster_of`]: never from a request or a configuration literal.
+///
+/// # Errors
+/// The reason: no usable `[identity.store]`, no floor, a bundle that does not verify, or a zero cluster.
+pub(crate) fn agent_cluster(
+    identity: &Identity,
+    floor: Option<u64>,
+    node: &NodeId,
+) -> Result<nv_stx_types::id::ClusterId, String> {
+    let IdentityInput::Set(store) = &identity.store else {
+        return Err("identity.store is absent or refused".to_owned());
+    };
+    let floor = floor.ok_or("the trust_bundle_generation floor cannot be read")?;
+    let (_, bundle) =
+        source::load_trust(store, floor).map_err(|c| format!("{}: {}", c.key, c.reason))?;
+    let raw = cluster_of(&bundle, node)?;
+    nv_stx_types::id::ClusterId::from_bytes(raw)
+        .map_err(|_| "the trust bundle names no cluster".to_owned())
+}
+
 /// What a device decision must satisfy to be held: the bundle's trust domain, the decision's cluster and the
 /// bundle's current `admission-sign` member keys (SEAM-13 §3.10 rule 2).
 #[derive(Clone)]
@@ -240,15 +279,7 @@ impl DecisionTrust {
         if members.is_empty() {
             return Err("the bundle names no admission-sign member");
         }
-        // a development card is its own cluster (SEAM-13 OD-ID-17 Q4): the development verifier names the card's,
-        // never the feed's
-        let cluster_id = if is_dev_trust_domain(b.trust_domain()) {
-            *dev_cluster(node)
-                .map_err(|_| "the node's development cluster")?
-                .as_bytes()
-        } else {
-            b.cluster_id()
-        };
+        let cluster_id = cluster_of(b, node)?;
         Ok(Self::new(b.trust_domain(), cluster_id, members))
     }
 

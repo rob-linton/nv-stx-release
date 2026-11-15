@@ -151,6 +151,15 @@ fn deadline() -> Deadline {
     Deadline::after(Instant::now(), Duration::from_secs(30))
 }
 fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
+    // (S4.21) the namespace authorization read always names its one subject, as its product constructor does
+    if purpose == ScopePurpose::NamespaceAuthzRead {
+        return MetadataScope::for_test_namespace_authz_read(
+            tenant(),
+            ns(n),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -978,7 +987,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 23] = [
+const EVERY_PURPOSE: [ScopePurpose; 26] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -997,11 +1006,14 @@ const EVERY_PURPOSE: [ScopePurpose; 23] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
-    ScopePurpose::BindingAdmin,
-    ScopePurpose::AdminAudit,
-    ScopePurpose::AdminAuditSeal,
+    ScopePurpose::ClusterAccountLookup,
+    ScopePurpose::ClusterSessionIssue,
     ScopePurpose::InstallationAdmin,
     ScopePurpose::RoleBindingAdmin,
+    ScopePurpose::BindingAdmin,
+    ScopePurpose::NamespaceAuthzRead,
+    ScopePurpose::AdminAudit,
+    ScopePurpose::AdminAuditSeal,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1023,11 +1035,14 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::ClusterSessionRead
-        | ScopePurpose::BindingAdmin
-        | ScopePurpose::AdminAudit
-        | ScopePurpose::AdminAuditSeal
+        | ScopePurpose::ClusterAccountLookup
+        | ScopePurpose::ClusterSessionIssue
         | ScopePurpose::InstallationAdmin
-        | ScopePurpose::RoleBindingAdmin => true,
+        | ScopePurpose::RoleBindingAdmin
+        | ScopePurpose::BindingAdmin
+        | ScopePurpose::NamespaceAuthzRead
+        | ScopePurpose::AdminAudit
+        | ScopePurpose::AdminAuditSeal => true,
     }
 }
 
@@ -1054,10 +1069,11 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     }
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
-    // answer alike for it too (nv-stx5's rider 5); 19 since S1.18 (C): AdminAudit and AdminAuditSeal refuse both too;
-    // 20 since S2.7 task 3: BindingAdmin refuses both as well; 21 since S2.7 task 3 slice 1: InstallationAdmin too; 22
-    // since S4.7 slice 5: RoleBindingAdmin too
-    assert_eq!(same, 22);
+    // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well
+    // 20 since the S1.18 issuer: ClusterAccountLookup and ClusterSessionIssue refuse both operations too; 21 since
+    // S4.21: NamespaceAuthzRead refuses both too; 23 since S1.18 (C): AdminAudit and AdminAuditSeal refuse both too;
+    // 25 since S2.7 task 3: BindingAdmin and (slice 1) InstallationAdmin refuse both as well
+    assert_eq!(same, 25);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1389,6 +1405,10 @@ mod cluster_session;
 #[path = "tests_binding_admin.rs"]
 mod binding_admin;
 
+// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
+#[path = "tests_cluster_issue.rs"]
+mod cluster_issue;
+
 // (S1.18 (C) slice 1) the AdminAudit and AdminAuditSeal tables, their exact-key and bounded-range rules
 #[path = "tests_admin_audit.rs"]
 mod admin_audit;
@@ -1396,3 +1416,7 @@ mod admin_audit;
 // (S2.7 task 3 slice 1) the InstallationAdmin table, its tenant, actor, insert-only and deadline rules
 #[path = "tests_installation_admin.rs"]
 mod installation_admin;
+
+// (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
+#[path = "tests_namespace_authz.rs"]
+mod namespace_authz;

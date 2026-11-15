@@ -39,6 +39,9 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S1.18 cluster session issuer: the account lookup (`0x03` → `0x05` → `0x04` + `0x25`, one snapshot) and the session
+/// issue (`0x25` and `0x04` for update, then the `0x28` and `0x29` inserts, one transaction).
+pub mod cluster_issue;
 /// S1.18 cluster session verifier, step 3: the read-only `0x29` → `0x28` → `0x04` lookup of one access-token hash and
 /// its conversion to nv-stx-auth's cluster types.
 pub mod cluster_session;
@@ -59,6 +62,8 @@ pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
 pub mod layout;
 pub mod lb_adapter;
+/// S4.21 `internal.auz.evaluate`: one subject's bindings, NsPolicy stripe 0 and `0x04` row in one namespace, read-only.
+pub mod namespace_authz;
 /// KMS slice 2e (ii-a1): a namespace's next NamespaceSecurityProfile `0xC0` version, under the kernel-minted grant scope.
 pub mod namespace_profile;
 /// S2.7 task 3 slice 1: a bucket's new PluginBinding `0x80`, under the kernel-minted BindingAdmin grant scope.

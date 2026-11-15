@@ -546,10 +546,16 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         precheck_part(staged, req.leaves.len())?.bucket
     };
-    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
-    if staged.inline.is_some() {
+    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body. S4.12 B1:
+    // a coded part is one stripe of at most 16 records, so it never stages leaf pages (a larger part is copied, B2)
+    if staged.inline.is_some() || (staged.ec.is_some() && !req.leaves.is_empty()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
+    // S4.12 B1: a coded part's StripeDescriptor `0x25` row commits with its part row and its members' directory rows
+    // (the parity entries and owners `staged_manifest` stamps), so a committed part is always rebuildable; checked
+    // against the part by `precheck` above (which, without `ec-provisional`, refuses any stripe)
+    #[cfg(feature = "ec-provisional")]
+    let descriptor = super::publication::stripe_descriptor_row(staged)?;
     if !is_part_number(u32::from(req.part_number)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -729,6 +735,11 @@ async fn commit_part_with<Md: MetadataAuthority>(
         }
         // D37 K2: each entry's RecordOwner intent commits with it, expected absent
         for (k, v) in &owners {
+            txn.put_if_revision(k, v, None)?;
+        }
+        // S4.12 B1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
+        #[cfg(feature = "ec-provisional")]
+        if let Some((k, v)) = &descriptor {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;

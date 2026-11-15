@@ -624,7 +624,7 @@ fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> 
         Store::open_settled(d, *node(last).as_bytes()).unwrap(),
     ));
     let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
-    h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
+    h.product_login = super::ProductLoginSlot::attached(product.map(|p| p as Arc<dyn LocalLogin>));
     Arc::new(h)
 }
 
@@ -1031,9 +1031,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // document, and routed at both authorities with a status the document lists: on agent.mgmt (node authority, which
     // it lacks) 421 MGT_AUTHORITY_MISMATCH (INV-MGT-03), on agent.mgmt.cluster the realm's 503
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
-    // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape; 4 and 5 =
+    // before authentication). 3 since S4.7 slice 5: the role-binding create and revoke rows, the same shape. 4 since
+    // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape; 5 and 6 =
     // S2.7 task 3 slice 1's binding and tenant installation creates, CP-023's at cluster authority only
-    assert_eq!(dispatch.len(), 5, "the ProductDispatch rows: {dispatch:?}");
+    assert_eq!(dispatch.len(), 6, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -5751,7 +5752,8 @@ fn system_metrics_needs_node_admin_and_serves_only_system_scope() {
             .unwrap()
             .0
             .with_metrics(Some(agent_metrics(SMAPS_BOTH)));
-        hp.product_login = Some(product.clone() as Arc<dyn LocalLogin>);
+        hp.product_login =
+            super::ProductLoginSlot::attached(Some(product.clone() as Arc<dyn LocalLogin>));
         Arc::new(hp)
     };
     claim(&hp, "admin");
