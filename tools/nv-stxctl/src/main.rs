@@ -18,8 +18,11 @@
 //! S4.7 (WP-D3-07) adds `s3 folder-security put|get|delete` ([`s3::folder`]): the namespace owner's folder security
 //! descriptors over S3 likewise.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
+//! S2.19 slice 1a adds `schema` ([`commands`]): every command, its arguments, transport and operations as one JSON
+//! document, printed from the one command table; it needs no endpoint, profile or credentials.
 #![forbid(unsafe_code)]
 
+mod commands;
 mod console;
 mod core;
 mod core_update;
@@ -44,6 +47,10 @@ fn main() -> ExitCode {
     let argv: Option<Vec<&str>> = args.iter().map(|a| a.to_str()).collect();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
+    // S2.19 slice 1a: `schema`, before any grammar: no endpoint, profile, credentials or network
+    if let Some(argv) = argv.as_deref().filter(|a| commands::is_schema(a)) {
+        return ExitCode::from(commands::cli(argv, &mut stdout, &mut stderr));
+    }
     // S7-R5: local verbs ignore profiles, so naming one there is a usage error, not a silent no-op
     if argv.as_deref().is_some_and(profile::profile_on_local) {
         let _ = writeln!(

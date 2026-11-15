@@ -1405,5 +1405,26 @@ mod trust;
 /// pair with the next argument.
 pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
 
+/// The console sub-commands' usage texts (`<prefix> serves `<verb> …`, …`), which `crate::commands`'s tests hold to
+/// the command table (S2.19 slice 1a).
+#[cfg(test)]
+pub(crate) const SUB_USAGES: [&str; 15] = [
+    admins::USAGE,
+    dev_artifacts::USAGE,
+    dev_builds::USAGE,
+    dev_bundles::USAGE,
+    dev_core_bootstraps::USAGE,
+    dev_faults::USAGE,
+    dev_os_actions::USAGE,
+    dev_runs::USAGE,
+    dev_sessions::USAGE,
+    devices_desired::USAGE,
+    grant_writes::USAGE,
+    groups::USAGE,
+    jobs::USAGE,
+    profiles::USAGE,
+    sources::USAGE,
+];
+
 #[cfg(test)]
 mod tests;
