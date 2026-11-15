@@ -392,6 +392,10 @@ pub(crate) struct DevMode {
     /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`. Shared
     /// (S2.13) with the host journal's `mgt.journal.*` failpoints in a `dev-failpoints` build.
     faults: Arc<FaultRegistry>,
+    /// S2.13 PR-3 (`dev-failpoints` only): the SCC end to nv-stx-storage that storage failpoints are relayed over, set
+    /// once at start; every transition (and the attach itself) sends storage a disarm of all its entries.
+    #[cfg(feature = "dev-failpoints")]
+    storage: std::sync::OnceLock<Arc<dyn crate::mgmt::console::faults::StorageFaults>>,
     /// The requalification's live facts (S5.5), set once at start; unset, a requalification fails closed.
     facts: OnceLock<Arc<dyn RequalificationFacts>>,
     /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
@@ -468,6 +472,8 @@ impl DevMode {
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
             faults: Arc::default(),
+            #[cfg(feature = "dev-failpoints")]
+            storage: std::sync::OnceLock::new(),
             facts: OnceLock::new(),
             publisher: OnceLock::new(),
         };
@@ -795,6 +801,136 @@ impl DevMode {
                 "development mode: armed failpoints disarmed at the transition"
             );
         }
+        // S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 2): storage's entries go with the card's at every transition; a
+        // disable already sent its disarm-all before the commit, so this one normally removes nothing (and records
+        // nothing)
+        #[cfg(feature = "dev-failpoints")]
+        self.clear_storage_faults(
+            (to.mode == NodeMode::Development)
+                .then(|| std::num::NonZeroU64::new(to.epoch.get()))
+                .flatten(),
+            "dev.faults.disarm_all.transition",
+            if to.mode == NodeMode::Development {
+                ACTION_ENABLE
+            } else {
+                ACTION_DISABLE
+            },
+        );
+    }
+
+    /// The SCC end to nv-stx-storage, once attached (S2.13 PR-3).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn storage_faults(
+        &self,
+    ) -> Option<&Arc<dyn crate::mgmt::console::faults::StorageFaults>> {
+        self.storage.get()
+    }
+
+    /// Attaches the SCC end to nv-stx-storage (once, at start) and disarms every entry storage still holds from an
+    /// earlier agent process, which this one cannot name (S2.13 PR-3; the SEAM-17/18/19 owner's ruling of 13 November
+    /// 2026, item 1).
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn attach_storage_faults(
+        &self,
+        storage: Arc<dyn crate::mgmt::console::faults::StorageFaults>,
+    ) {
+        if self.storage.set(storage).is_ok() {
+            let cell = self.write();
+            let epoch = (cell.mode == NodeMode::Development)
+                .then(|| std::num::NonZeroU64::new(cell.epoch.get()))
+                .flatten();
+            self.clear_storage_faults(
+                epoch,
+                "dev.faults.disarm_all_at_start",
+                crate::mgmt::console_audit::ACTION_DEV_FAULTS_DISARM_ALL_AT_START,
+            );
+        }
+    }
+
+    /// Sends storage a disarm of all its entries (`FaultDisarm` with `all`), when a storage end is attached, under
+    /// `development_epoch` (`None` outside `Development`). Best effort, and it never gates the caller: a storage build
+    /// without `dev.faults.v1` is sent nothing, and a failure is logged (storage's entries then end at their own expiry,
+    /// at most an hour). Allowed in every mode, as it only removes state; when storage removed at least one entry the
+    /// card writes one `mgt.dev.fault` disarm-all record of the count, and none for a no-op (the owner's ruling, item 1).
+    #[cfg(feature = "dev-failpoints")]
+    fn clear_storage_faults(
+        &self,
+        development_epoch: Option<std::num::NonZeroU64>,
+        operation: &'static str,
+        event_action: u32,
+    ) {
+        let Some(s) = self.storage.get() else {
+            return;
+        };
+        let all = nv_stx_mgmt_api::scc::FaultDisarm {
+            id: Vec::new(),
+            all: true,
+            request_id: Vec::new(),
+        };
+        match s.relay(nv_stx_mgmt_api::scc::FaultRequest::Disarm(all), &mut || {
+            true
+        }) {
+            Ok(r) if r.state == nv_stx_mgmt_api::scc::FaultState::Refused as i32 => {
+                tracing::warn!(
+                    f.operation = operation,
+                    f.code = r.error_code.as_str(),
+                    "development mode: nv-stx-storage refused the disarm-all (its entries end at their expiry)"
+                );
+            }
+            Ok(r) => {
+                tracing::info!(
+                    f.operation = operation,
+                    f.cleared = r.cleared,
+                    "development mode: nv-stx-storage's failpoints disarmed"
+                );
+                if r.cleared > 0 {
+                    let rec = crate::mgmt::console_audit::StorageFaultRelay::disarm_all(
+                        r.cleared,
+                        development_epoch,
+                        operation,
+                        event_action,
+                    );
+                    // the arms are already gone in storage; a missing record is logged by the door, never retried
+                    let _ = self.audit_storage_fault(&rec);
+                }
+            }
+            Err(nv_stx_mgmt_api::scc::FaultRelayError::NotOffered) => {}
+            Err(e) => tracing::warn!(
+                f.operation = operation,
+                error = %e,
+                "development mode: nv-stx-storage's failpoints were not disarmed (they end at their expiry)"
+            ),
+        }
+    }
+
+    /// Writes the card's J1 `mgt.dev.fault` record of a storage-fault relay through the audit-only door (S2.13 PR-3;
+    /// the SEAM-17/18/19 owner's rulings): whether it was written. For an arm or disarm, no record means no send.
+    /// Blocking: one `fdatasync`.
+    #[cfg(feature = "dev-failpoints")]
+    pub(crate) fn audit_storage_fault(
+        &self,
+        f: &crate::mgmt::console_audit::StorageFaultRelay,
+    ) -> bool {
+        let ev = match crate::mgmt::console_audit::storage_fault_decoded(
+            self.node,
+            self.now_ns(),
+            f,
+        ) {
+            Ok(ev) => ev,
+            Err(e) => {
+                tracing::warn!(error = %e, "dev.faults: no audit record for the storage relay; nothing sent");
+                return false;
+            }
+        };
+        let written = match self.journal.lock() {
+            Ok(mut j) => j.append_audit_event(&ev).map(|_| ()),
+            Err(_) => Err(crate::journal::store::PersistError::Locked),
+        };
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "dev.faults: the storage relay's audit record was not written; nothing sent");
+            return false;
+        }
+        true
     }
 
     pub(crate) fn now_ns(&self) -> i64 {
@@ -1125,6 +1261,14 @@ impl DevMode {
         else {
             return Err(Refused::Code(err::ERR_INTERNAL));
         };
+        // S2.13 PR-3 (the SEAM-17/18/19 owner's ruling of 13 November 2026, item 1): storage's failpoints are disarmed
+        // while the node is still in Development, before the transition is committed; best effort, never a refusal
+        #[cfg(feature = "dev-failpoints")]
+        self.clear_storage_faults(
+            std::num::NonZeroU64::new(before.epoch.get()),
+            "dev.faults.disarm_all.disable",
+            ACTION_DISABLE,
+        );
         // SEAM-19 INV-DEP-18: Disabling with epoch + 1 is persisted first, before any step of the sequence
         let rec = DevelopmentModeRecord {
             mode: NodeMode::Disabling,
