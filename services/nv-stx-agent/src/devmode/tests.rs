@@ -273,6 +273,55 @@ fn enable_by_root_enters_development_at_epoch_plus_one_and_survives_a_restart() 
     );
 }
 
+/// S2.12, per SEAM-19 §3.22: once the service sets the writer, the supervision state file holds the current state, and
+/// every durable transition rewrites it (enable to `Development` at e + 1, disable to `ProductionIneligible` at e + 2);
+/// a refused transition leaves it as it was. The file stays after the process is gone (it is in the state directory).
+#[test]
+fn the_supervision_state_file_follows_every_durable_transition() {
+    let d = tmp("supervision-state");
+    let dir = d.0.join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let read = || -> (String, String, String) {
+        let v: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join(crate::supervision_state::FILE_NAME)).unwrap(),
+        )
+        .unwrap();
+        (
+            v["mode"].as_str().unwrap_or_default().to_owned(),
+            v["development_epoch"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            v["management_key_fingerprint"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    };
+    let s = |m: &str, e: &str| (m.to_owned(), e.to_owned(), "nvfp1:TEST".to_owned());
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.publish_supervision_state(
+            crate::supervision_state::Publisher::new(
+                dir.clone(),
+                "nd_00000000000000000000000001".to_owned(),
+                "nvfp1:TEST".to_owned(),
+            ),
+            "ready",
+        );
+        assert_eq!(read(), s("production", "1"));
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        assert_eq!(read(), s("development", "2"));
+        // a refused transition (enable from Development) writes nothing
+        assert!(c.dev.enable(ROOT, &request(Some("area"))).is_err());
+        assert_eq!(read(), s("development", "2"));
+        c.dev.disable(ROOT, "done").unwrap();
+        assert_eq!(read(), s("production_ineligible", "3"));
+    }
+    // the process's state is gone; the file is not
+    assert_eq!(read(), s("production_ineligible", "3"));
+}
+
 /// DENY (SEAM-19 INV-DEP-16): a card not declared dedicated refuses the enable with `dedicated_card` named, writes
 /// only the `dev.mode.refused` record, and changes neither the state nor the floors; a missing data area names
 /// `no_attached_customer_data`; both failures together are named together.
