@@ -3822,6 +3822,7 @@ async fn b1_commit(
         commit_id: commit,
         manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
         receipts: p.ready.receipts(),
+        key_refs: &[],
         inline: None,
         etag: b1_etag(tag),
         committed_at_ns: i64::from(tag),
