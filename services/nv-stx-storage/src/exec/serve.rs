@@ -6328,8 +6328,9 @@ pub(super) fn complete_gated_with<R>(
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
 ) -> Result<R, NvStxError> {
     let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    // S4.7 folder ACL slice B (pilot review H1): the request keeps its `expected_head`, so a gated Complete is held to
+    // its folder decision's pin exactly as an ungated one (SEAM-05 G3 `HeadIs` in C7)
     let req = &CompleteRequest {
-        expected_head: None,
         gate: Some(&proposal),
         ..*req
     };

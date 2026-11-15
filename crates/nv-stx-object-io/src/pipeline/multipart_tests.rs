@@ -3228,6 +3228,56 @@ fn c8c_a_withdrawn_given_up_complete_is_never_held_again() {
     assert_eq!(upload_row(&md2, &ctx).holds.len(), 1);
 }
 
+/// S4.7 folder ACL slice B (pilot review H1): `complete_upload_gated`, the orchestration storage runs with a bound
+/// object.pre-publish gate, keeps the request's pin. DENY: a gated Complete pinned to a version the head does not select
+/// is `IO_SELECTION_MOVED`, nothing committed, the upload still `Initiated`. ALLOW: a gated Complete pinned to "no
+/// version" with still no head publishes in one commit.
+#[test]
+fn s47_folder_put_a_gated_complete_keeps_its_pin() {
+    use crate::pipeline::engine::ExpectedHead;
+    let ctx = context();
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    let k = key(KEY);
+    let listed = [
+        ListedPart {
+            part_number: 1,
+            etag: E1,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+        ListedPart {
+            part_number: 2,
+            etag: E2,
+            checksum_alg: 0,
+            checksum: &[],
+        },
+    ];
+    let before = rows(&md);
+    let commits = md.0.lock().unwrap().commits;
+    let mut req = gated_req(&ctx, &k, &listed, 0xC5, None, None);
+    req.expected_head = Some(ExpectedHead::Version(
+        InternalGenerationId::from_bytes([0x77; 16]).unwrap(),
+    ));
+    let e = block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((PutMetadata::default(), None))
+    }))
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_SELECTION_MOVED);
+    assert_eq!(rows(&md), before, "nothing committed");
+    assert_eq!(md.0.lock().unwrap().commits, commits, "no commit tried");
+    assert_eq!(state(&md, &ctx), UploadState::Initiated);
+    // ALLOW
+    req.expected_head = Some(ExpectedHead::NoVersion);
+    let out = block_on(complete_upload_gated(&md, &req, |_| {
+        Ok((PutMetadata::default(), None))
+    }))
+    .unwrap();
+    assert_eq!(out.generation, complete_gen());
+    assert_eq!(md.0.lock().unwrap().commits, commits + 1, "one commit");
+    assert_eq!(state(&md, &ctx), UploadState::Completed);
+}
+
 /// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget.expected_head`; SEAM-05 G3 `HeadIs` in Complete's C7, on the head
 /// read for update):
 /// - DENY: a Complete pinned to a version the head does not select (there is no head) is `IO_SELECTION_MOVED` in the

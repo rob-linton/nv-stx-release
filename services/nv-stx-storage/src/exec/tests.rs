@@ -4645,7 +4645,28 @@ mod put_admit_gate {
             b
         };
         let parts_digest = [0x9A; 32];
+        // S4.7 folder ACL slice B (pilot review H1): DENY that the gated wiring drops a pin: a pinned request reaches
+        // the commit with exactly its pin (the unpinned one below stays unpinned)
+        {
+            use nv_stx_object_io::pipeline::engine::ExpectedHead;
+            let pinned = CompleteRequest {
+                expected_head: Some(ExpectedHead::NoVersion),
+                ..req
+            };
+            let seen = crate::exec::serve::complete_gated_with(&g, &pinned, |r, _| {
+                Ok(matches!(r.expected_head, Some(ExpectedHead::NoVersion)))
+            });
+            assert_eq!(
+                seen.map_err(|e| e.code()),
+                Ok(true),
+                "a gated Complete keeps its pin"
+            );
+        }
         let out = crate::exec::serve::complete_gated_with(&g, &req, |r, gate| {
+            assert!(
+                r.expected_head.is_none(),
+                "an unpinned Complete stays unpinned"
+            );
             let pg = r
                 .gate
                 .expect("a gated Complete carries its proposal gate into the commit");

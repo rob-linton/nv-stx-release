@@ -1682,8 +1682,8 @@ where
     let (metadata, release) = gate(&candidate)?;
     complete_upload(
         md,
+        // S4.7 folder ACL slice B (pilot review H1): `expected_head` is the caller's, kept, never dropped here
         &CompleteRequest {
-            expected_head: None,
             metadata: Some(&metadata),
             gated: Some(&candidate),
             // SEAM-05 INV-IO-26: E5 records the decision that released this candidate
