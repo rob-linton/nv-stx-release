@@ -5,8 +5,10 @@
 //!
 //! - **Socket**: `/run/nv-stx/supervisor/storage/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`, bound through the SEAM-12
 //!   `Binder` (registry row 0x0005, role `storage`) with group `nvstx-agent`; the release's `tmpfiles.d` creates
-//!   `supervisor/storage/` (0750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
-//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory.
+//!   `supervisor/storage/` (2750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
+//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory. The setgid bit makes the socket
+//!   born with group `nvstx-agent`, so the `Binder`'s chown to it needs no membership: `nvstx-storage` is no member of
+//!   `nvstx-agent`, and a 0750 directory made that chown `EPERM` (`SocketGroupDenied`, S1.18 B2).
 //! - **Peer**: after `accept`, the `SO_PEERCRED` uid must be the `nvstx-agent` account's (`/etc/passwd`, read once at
 //!   start), judged before any byte is read; a refused connection is closed unread. The origin a dispatch carries is
 //!   trusted only because this peer is the agent.

@@ -1,0 +1,280 @@
+//! (S1.18 (C) slice 1; SEAM-18 §3.7 T2; SEAM-03 owner nv-stx5's yes of 14 November 2026, code first under the pilot)
+//! The keys, records and range bounds of the Administrative audit families:
+//!
+//! | Family | Name | Tuple | Body |
+//! |---|---|---|---|
+//! | `0x20` | AuditEvent | `partition:u16, seq:u64` | [`AdminAuditEvent`], SEAM-18 `AuditEvent` bytes verbatim (0x1202) |
+//! | `0x21` | AuditHead | `partition:u16` | [`AdminAuditHead`] (0x1203) |
+//! | `0x22` | AuditBatch | `partition:u16, batch_seq:u64` | [`AdminAuditBatch`], SEAM-18 `AuditBatch` verbatim (0x1201) |
+//!
+//! Every key is built under the scope's own Administrative header (`01 20 00` for the system, `01 20 01 ‖ tenant` for a
+//! tenant) and only by an `AdminAudit` or `AdminAuditSeal` scope (INV-MD-02); a scanned key is parsed only after its
+//! header is proven to be the scope's ([`AdminAuditEventKey::decode_under`]). Ranges are bounded to one partition of one
+//! family under that header (INV-MD-07).
+
+use nv_stx_errors::{NvStxError, md};
+
+use crate::authority::{
+    MdError, MetadataScope, Record, RecordKey, ScopePurpose, check_schema_version,
+};
+use crate::error::MdCodecError;
+use crate::key::{AdminScope, DomainClass, KeyBuf, KeyRange, KeyReader, read_header, strinc};
+use crate::records::admin_audit::{
+    ADMIN_AUDIT_EVENT_SCHEMA_ID, ADMIN_AUDIT_SCHEMA_VERSION, AdminAuditBatch, AdminAuditEvent,
+    AdminAuditHead,
+};
+use crate::records::audit_batch::{
+    AUDIT_BATCH_SCHEMA_ID, AUDIT_BATCH_SCHEMA_VERSION, AuditBatchBody,
+};
+use crate::records::publication::{self as bodies, Body};
+
+/// The Administrative AuditEvent family tag (§3.4.6).
+pub const FAMILY_ADMIN_AUDIT_EVENT: u8 = 0x20;
+/// The Administrative AuditHead family tag (§3.4.6).
+pub const FAMILY_ADMIN_AUDIT_HEAD: u8 = 0x21;
+/// The Administrative AuditBatch family tag (§3.4.6).
+pub const FAMILY_ADMIN_AUDIT_BATCH: u8 = 0x22;
+/// The T2 partition: one administrative stream per Administrative scope (the T2 design note).
+pub const T2_PARTITION: u16 = 0;
+
+fn violation() -> MdError {
+    NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
+}
+
+/// Whether `purpose` is one of the two Administrative audit purposes.
+#[must_use]
+pub fn is_admin_audit(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::AdminAudit | ScopePurpose::AdminAuditSeal
+    )
+}
+
+/// The Administrative scope of an Administrative audit scope: its tenant's, or the system's when it names no tenant.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for any other purpose, a non-Administrative scope or one that names a namespace.
+// SEAM-03 INV-MD-02: only the two audit purposes, Administrative and namespace-free, build these keys; the tenant comes
+// from the scope, never from the key's caller
+pub fn admin_scope_of(scope: &MetadataScope) -> Result<AdminScope, MdError> {
+    if !is_admin_audit(scope.purpose())
+        || scope.domain() != DomainClass::Administrative
+        || scope.namespace_id().is_some()
+    {
+        return Err(violation());
+    }
+    Ok(match scope.tenant_id() {
+        Some(t) => AdminScope::Tenant(*t.as_bytes()),
+        None => AdminScope::System,
+    })
+}
+
+/// The key bytes up to and including the family byte, under `scope`'s own Administrative header.
+fn family_prefix(scope: &MetadataScope, family: u8) -> Result<KeyBuf, MdError> {
+    Ok(KeyBuf::administrative(admin_scope_of(scope)?, family)?)
+}
+
+/// The tuple reader of `key` after proving it is an Administrative key of `family` under `scope`'s own header.
+fn tail_under<'a>(
+    scope: &MetadataScope,
+    family: u8,
+    key: &'a [u8],
+) -> Result<KeyReader<'a>, MdError> {
+    let own = admin_scope_of(scope)?;
+    let (h, r) = read_header(key)?;
+    // SEAM-03 INV-MD-02: a scanned key is parsed only after its header is proven to be the scope's
+    if h.domain != DomainClass::Administrative
+        || h.family != family
+        || h.record_family != family
+        || h.admin_scope != Some(own)
+    {
+        return Err(
+            MdCodecError::KeyMalformed("scanned key outside the scope's family header").into(),
+        );
+    }
+    Ok(r)
+}
+
+/// AuditEvent `0x20` key: `(partition:u16, seq:u64)`, `seq >= 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminAuditEventKey {
+    pub partition: u16,
+    pub seq: u64,
+}
+
+impl RecordKey for AdminAuditEventKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        if self.seq == 0 {
+            return Err(MdCodecError::KeyMalformed("admin audit seq is 0").into());
+        }
+        let mut k = family_prefix(scope, FAMILY_ADMIN_AUDIT_EVENT)?;
+        k.u16(self.partition).u64(self.seq);
+        Ok(k.finish()?)
+    }
+}
+
+impl AdminAuditEventKey {
+    /// Parses an AuditEvent `0x20` key read back under `scope` (a range read's row).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's `0x20` header, of another shape or with a zero seq;
+    /// `MD_SCOPE_VIOLATION` for a scope that is not an Administrative audit scope.
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_ADMIN_AUDIT_EVENT, key)?;
+        let k = Self {
+            partition: r.u16()?,
+            seq: r.u64()?,
+        };
+        r.finish()?;
+        if k.seq == 0 {
+            return Err(MdCodecError::KeyMalformed("admin audit seq is 0").into());
+        }
+        Ok(k)
+    }
+}
+
+/// AuditHead `0x21` key: `(partition:u16)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminAuditHeadKey {
+    pub partition: u16,
+}
+
+impl RecordKey for AdminAuditHeadKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        let mut k = family_prefix(scope, FAMILY_ADMIN_AUDIT_HEAD)?;
+        k.u16(self.partition);
+        Ok(k.finish()?)
+    }
+}
+
+/// AuditBatch `0x22` key: `(partition:u16, batch_seq:u64)`, `batch_seq >= 1` (SEAM-18 §3.8 numbers batches from 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdminAuditBatchKey {
+    pub partition: u16,
+    pub batch_seq: u64,
+}
+
+impl RecordKey for AdminAuditBatchKey {
+    fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
+        if self.batch_seq == 0 {
+            return Err(MdCodecError::KeyMalformed("admin audit batch_seq is 0").into());
+        }
+        let mut k = family_prefix(scope, FAMILY_ADMIN_AUDIT_BATCH)?;
+        k.u16(self.partition).u64(self.batch_seq);
+        Ok(k.finish()?)
+    }
+}
+
+impl AdminAuditBatchKey {
+    /// Parses an AuditBatch `0x22` key read back under `scope`.
+    ///
+    /// # Errors
+    /// As [`AdminAuditEventKey::decode_under`].
+    pub fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, FAMILY_ADMIN_AUDIT_BATCH, key)?;
+        let k = Self {
+            partition: r.u16()?,
+            batch_seq: r.u64()?,
+        };
+        r.finish()?;
+        if k.batch_seq == 0 {
+            return Err(MdCodecError::KeyMalformed("admin audit batch_seq is 0").into());
+        }
+        Ok(k)
+    }
+}
+
+/// The scan range of [`crate::authority::GuardedTxn::last_admin_audit_batch`]: every AuditBatch `0x22` key of
+/// `partition`, `[H ‖ 0x22 ‖ u16, strinc(H ‖ 0x22 ‖ u16))` under the scope's own Administrative header; its last key is
+/// the highest `batch_seq`.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` outside an Administrative audit scope.
+// SEAM-03 INV-MD-07: both bounds inside one partition of the scope's own 0x22 range, never open-ended
+pub fn admin_audit_batch_range(scope: &MetadataScope, partition: u16) -> Result<KeyRange, MdError> {
+    let mut p = family_prefix(scope, FAMILY_ADMIN_AUDIT_BATCH)?;
+    p.u16(partition);
+    let start = p.finish()?;
+    let end = strinc(&start)?;
+    Ok(KeyRange { start, end })
+}
+
+/// The scan range of [`crate::authority::GuardedTxn::admin_audit_events_after`]: AuditEvent `0x20` keys of
+/// `partition` with `seq > after`, `[H ‖ 0x20 ‖ u16 ‖ u64(after + 1), strinc(H ‖ 0x20 ‖ u16))`.
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` for `after` = `u64::MAX`; `MD_SCOPE_VIOLATION` outside an Administrative audit scope.
+// SEAM-03 INV-MD-07: both bounds inside one partition of the scope's own 0x20 range, never open-ended
+pub fn admin_audit_event_range(
+    scope: &MetadataScope,
+    partition: u16,
+    after: u64,
+) -> Result<KeyRange, MdError> {
+    let first = after
+        .checked_add(1)
+        .ok_or(MdCodecError::KeyMalformed("admin audit seq exhausted"))?;
+    let mut p = family_prefix(scope, FAMILY_ADMIN_AUDIT_EVENT)?;
+    p.u16(partition);
+    let end = strinc(p.as_bytes())?;
+    p.u64(first);
+    Ok(KeyRange {
+        start: p.finish()?,
+        end,
+    })
+}
+
+impl Record for AdminAuditEvent {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_ADMIN_AUDIT_EVENT;
+    const SCHEMA_ID: u16 = ADMIN_AUDIT_EVENT_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = ADMIN_AUDIT_SCHEMA_VERSION;
+    type Key = AdminAuditEventKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-59: SEAM-18's event bytes verbatim; MD never decodes or re-encodes them
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, ADMIN_AUDIT_SCHEMA_VERSION)?;
+        Ok(AdminAuditEvent::new(body.to_vec())?)
+    }
+}
+
+impl Record for AdminAuditHead {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_ADMIN_AUDIT_HEAD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = ADMIN_AUDIT_SCHEMA_VERSION;
+    type Key = AdminAuditHeadKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, ADMIN_AUDIT_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+}
+
+// nv-stx5's binding ruling: a Record newtype over the one AuditBatch body, under its one schema ID (an alias, never a
+// second literal or a second `Body`)
+impl Record for AdminAuditBatch {
+    const DOMAIN: DomainClass = DomainClass::Administrative;
+    const FAMILY: u8 = FAMILY_ADMIN_AUDIT_BATCH;
+    const SCHEMA_ID: u16 = AUDIT_BATCH_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = AUDIT_BATCH_SCHEMA_VERSION;
+    type Key = AdminAuditBatchKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-59: SEAM-18's batch bytes verbatim; MD never decodes or re-encodes them
+        out.extend_from_slice(self.as_bytes());
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, AUDIT_BATCH_SCHEMA_VERSION)?;
+        Ok(AdminAuditBatch(AuditBatchBody::new(body.to_vec())?))
+    }
+}
+
+#[cfg(test)]
+#[path = "admin_audit_tests.rs"]
+mod tests;
