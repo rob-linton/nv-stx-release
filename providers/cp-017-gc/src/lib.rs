@@ -8,7 +8,12 @@
 //!
 //! The queue lives in memory. A version handed over before a crash is not retired after it (the residual: a later
 //! full mark, DEV-3), and a full queue drops what it cannot hold, counted, never blocking a PUT or a DELETE.
+//!
+//! S4.4 slice 1 (WP-D3-04 task 3): [`compaction`], the planner that picks which mostly-dead segments are compacted and
+//! when (dead ratio, a per-pass segment budget, a byte rate). It proposes only.
 #![forbid(unsafe_code)]
+
+pub mod compaction;
 
 use std::collections::VecDeque;
 

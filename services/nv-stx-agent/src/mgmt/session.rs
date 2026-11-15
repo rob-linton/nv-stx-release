@@ -1007,6 +1007,13 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
             body.data.advise(a);
         }
     }
+    // S4.17, the q122 follow-up: nv-stx-lb's and nv-stx-storage's own feed advisories, read from their `STATUS=` line
+    // at the data-stack sample; alerts only, never a reason, and never the `ready` verdict above
+    if let Some(d) = &host.data_stack {
+        for a in d.advisories() {
+            body.data.advise(a);
+        }
+    }
     // SEAM-12 INV-NET-32: (CT-NET-37) a wall clock behind the card's own management credential is untrusted; the
     // management listeners are not ready, and the reason is `clock_untrusted` (SEAM-19 §3.11 `ReasonCode` 5), carried
     // like the reasons above (`data.ready` stays the data stack's verdict, the one HELLO key 20.2 reports)
