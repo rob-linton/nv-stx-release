@@ -105,11 +105,12 @@ impl std::fmt::Debug for AuditBatch {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceRange {
     /// Exactly one member.
-    #[prost(oneof = "source_range::Range", tags = "1, 2")]
+    #[prost(oneof = "source_range::Range", tags = "1, 2, 3")]
     pub range: Option<source_range::Range>,
 }
 
-/// The [`SourceRange`] oneof. A member belongs to one stream kind: `Outbox` only to T1, `Head` only to T2.
+/// The [`SourceRange`] oneof. A member belongs to one stream kind: `Outbox` only to T1, `Head` only to T2, `Journal`
+/// only to J1.
 pub mod source_range {
     /// One stream's range.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -120,6 +121,9 @@ pub mod source_range {
         /// T2 (S1.18 (C)): the administrative audit head's sequence numbers.
         #[prost(message, tag = "2")]
         Head(super::HeadRange),
+        /// J1 (S4.22 S4): the host journal's sequence numbers.
+        #[prost(message, tag = "3")]
+        Journal(super::JournalRange),
     }
 }
 
@@ -135,6 +139,19 @@ pub struct HeadRange {
     pub first_seq: u64,
     /// 3: equal to `last_audit_seq`.
     #[prost(uint64, tag = "3")]
+    pub last_seq: u64,
+}
+
+/// J1 (S4.22 S4; SEAM-18 §3.8, the oneof's compatible addition): the host-journal sequence numbers
+/// `first_seq..=last_seq` the batch scanned. Every `0x0100` audit record in the range is one of the batch's events, in
+/// order, and the ranges of consecutive batches leave no sequence number unscanned.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct JournalRange {
+    /// 1: `>= 1`.
+    #[prost(uint64, tag = "1")]
+    pub first_seq: u64,
+    /// 2: `>= first_seq`.
+    #[prost(uint64, tag = "2")]
     pub last_seq: u64,
 }
 
@@ -440,6 +457,19 @@ fn validate(b: &AuditBatch) -> Result<(), BatchError> {
             )?;
             ensure(h.last_seq == b.last_audit_seq, "source_range.head.last_seq")?;
         }
+        source_range::Range::Journal(j) => {
+            // a journal range belongs to the host-journal stream J1, which has no partition
+            ensure(kind == StreamKind::J1, "source_range")?;
+            ensure(stream.partition.is_empty(), "source_range.journal")?;
+            ensure(j.first_seq >= 1, "source_range.journal.first_seq")?;
+            ensure(j.last_seq >= j.first_seq, "source_range.journal.last_seq")?;
+            // every event came from a distinct journal record in the range
+            ensure(
+                j.last_seq.saturating_sub(j.first_seq)
+                    >= u64::from(b.event_count).saturating_sub(1),
+                "source_range.journal",
+            )?;
+        }
     }
     let by = b
         .sealed_by
@@ -656,10 +686,12 @@ pub fn verify_chain(
         if b.batch_digest != digest {
             return Err(VerifyFailure::BatchDigest { batch_seq: seq });
         }
-        // T1's outbox orders or T2's head sequence numbers: the positions scanned, contiguous from batch to batch
+        // T1's outbox orders, T2's head sequence numbers or J1's journal sequence numbers: the positions scanned,
+        // contiguous from batch to batch, with the same completeness check
         let (first, last) = match b.source_range.as_ref().and_then(|r| r.range.as_ref()) {
             Some(source_range::Range::Outbox(o)) => (o.first_order, o.last_order),
             Some(source_range::Range::Head(h)) => (h.first_seq, h.last_seq),
+            Some(source_range::Range::Journal(j)) => (j.first_seq, j.last_seq),
             None => {
                 return Err(VerifyFailure::Structure {
                     batch_seq: seq,
