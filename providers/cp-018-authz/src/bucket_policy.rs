@@ -368,7 +368,11 @@ impl AuthorizationEvaluator for ProductPolicyEvaluator {
             && matches!(req.target, AuthzTarget::Bucket(_))
         {
             if consults {
-                decision.effect = if snap.bucket_owner.as_ref() != Some(&req.principal) {
+                // S4.7 slice 3: a namespace.admin binding of the member stands with ownership for the bucket limits
+                // (`role_allows` holds only for those actions); the document still grants nothing here
+                decision.effect = if snap.bucket_owner.as_ref() != Some(&req.principal)
+                    && !nv_stx_auth::decision::role_allows(req, snap)
+                {
                     DecisionEffect::Deny(DenyReason::NotOwner)
                 } else if complete(&decision) {
                     DecisionEffect::Allow

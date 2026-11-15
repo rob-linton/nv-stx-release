@@ -8,13 +8,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, md};
-use nv_stx_metadata::records::node_window::{NODE_WINDOW_UPLOAD_BARRIER, NodeWindow};
+use nv_stx_metadata::records::node_window::{
+    NODE_WINDOW_DEPARTED, NODE_WINDOW_UPLOAD_BARRIER, NodeWindow,
+};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
 use super::node_window::{
-    LEAVE_BOUND, Left, NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD, WindowClock,
-    WindowPort, floor_now, own_rows_clear, saw_tso, window_mark,
+    LEASE, LEAVE_BOUND, Left, MARGIN, NodeWindows, PendingPlaces, ROW_HEARTBEAT, ROW_PERIOD,
+    WindowClock, WindowPort, floor_now, own_rows_clear, saw_tso, window_mark,
 };
 
 fn ns(n: u8) -> NamespaceScope {
@@ -359,17 +361,20 @@ fn s623_a_bucket_the_restart_replay_left_unpublished_stays_listed_with_its_mark_
     assert_eq!(row.mark, HELD_FLOOR);
     assert!(row.holds(&[7; 16], row.s - 1), "every reader of 7 waits");
     assert!(!row.holds(&[8; 16], row.s - 1));
-    // a new listing keeps the held mark
+    // S6.23 (review M1): another bucket's new write is not listed under the held mark (it takes two-sync), and the
+    // row is not rewritten for it
     places.take(bucket(5), 300);
-    assert!(w.ensure_listed(&ns(1), bucket(5), &places));
-    let (row, _) = port.row(&ns(1)).unwrap();
-    assert_eq!((listed(&row), row.mark), (vec![5, 7], HELD_FLOOR));
-    // the heartbeat after 5 published: 5 dropped, 7 and the mark kept
+    assert!(!w.ensure_listed(&ns(1), bucket(5), &places));
     places.finish(bucket(5), 300);
+    assert_eq!(port.row(&ns(1)).unwrap().1, 10, "no row write");
+    // the heartbeat: 7 and the mark kept
     w.finished();
     w.tick(&places, Instant::now() + ROW_HEARTBEAT);
     let (row, _) = port.row(&ns(1)).unwrap();
     assert_eq!((listed(&row), row.mark), (vec![7], HELD_FLOOR));
+    // the held bucket's own writes are still listed (one-sync)
+    places.take(bucket(7), 310);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
     // PRESERVE: nothing held
     let port = crashed();
     let w = NodeWindows::new(node(), std::sync::Arc::clone(&port) as _);
@@ -379,6 +384,66 @@ fn s623_a_bucket_the_restart_replay_left_unpublished_stays_listed_with_its_mark_
     let (row, _) = port.row(&ns(1)).unwrap();
     assert!(row.buckets.is_empty());
     assert!(row.mark > stale.mark);
+}
+
+/// S6.23 (review M1, availability): a held bucket keeps its row's one mark at `HELD_FLOOR`, which holds every bucket the
+/// row lists, so before this slice another bucket of the namespace under steady ingest (always a pending write) stayed
+/// listed and every other node refused it until a restart. Now, once the row holds bucket 7 (a live writer-lock
+/// refusal), a new write of bucket 5 is not listed (it takes two-sync, its place released); 5's earlier write
+/// publishes, the next rewrite drops 5, and node Y serves 5 again while it still refuses 7. The held bucket's own writes
+/// stay one-sync, and another namespace is untouched.
+#[test]
+fn s623_m1_another_bucket_of_a_held_namespace_settles_while_the_held_one_stays_held() {
+    use super::node_window::HELD_FLOOR;
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let w = windows(&port);
+    let places = Places::default();
+    places.take(bucket(7), 200);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
+    places.take(bucket(5), 210);
+    assert!(w.ensure_listed(&ns(1), bucket(5), &places));
+    places.take(bucket(9), 220);
+    assert!(w.ensure_listed(&ns(2), bucket(9), &places));
+    // a writer lock refuses 7's publication: held, then its place released
+    w.hold_refused(bucket(7));
+    places.finish(bucket(7), 200);
+    w.finished();
+    w.tick(&places, Instant::now() + ROW_HEARTBEAT);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!((listed(&row), row.mark), (vec![5, 7], HELD_FLOOR));
+    // steady ingest on 5: a new write while 5's earlier one is still pending
+    places.take(bucket(5), 300);
+    let listed_5 = w.ensure_listed(&ns(1), bucket(5), &places);
+    if !listed_5 {
+        // two-sync: `BenchPut::start` releases the place
+        places.finish(bucket(5), 300);
+    }
+    // 5's earlier write publishes; the next rewrite
+    places.finish(bucket(5), 210);
+    w.finished();
+    w.tick(&places, Instant::now() + 2 * ROW_HEARTBEAT);
+    let (row, _) = port.row(&ns(1)).unwrap();
+    let y = NodeWindows::new(
+        NodeId::from_bytes([0x6B; 16]).unwrap(),
+        std::sync::Arc::clone(&port) as _,
+    );
+    y.ready();
+    assert!(
+        y.hold_for(&ns(1), bucket(5), Duration::ZERO, &|_| {}),
+        "Y serves bucket 5 again (row lists {:?}, mark {})",
+        listed(&row),
+        row.mark
+    );
+    assert!(!y.hold_for(&ns(1), bucket(7), Duration::ZERO, &|_| {}));
+    assert!(!listed_5, "5's new write took two-sync");
+    assert_eq!((listed(&row), row.mark), (vec![7], HELD_FLOOR));
+    assert!(w.two_sync_count() >= 1);
+    // the held bucket's own writes stay one-sync
+    places.take(bucket(7), 320);
+    assert!(w.ensure_listed(&ns(1), bucket(7), &places));
+    // another namespace is untouched
+    places.take(bucket(8), 330);
+    assert!(w.ensure_listed(&ns(2), bucket(8), &places));
 }
 
 /// DENY: another process wrote this node's row (a second claimant of the node id): the CAS refuses the write, nothing is
@@ -972,9 +1037,94 @@ fn s623_a_place_pending_at_the_bound_keeps_its_bucket_listed() {
     assert_eq!(port2.writes(), 0);
 }
 
+/// Another node's row as it left it: no bucket, `seen` 40 and never moving, `features` as given.
+fn peer_row(features: u32) -> NodeWindow {
+    NodeWindow {
+        node: vec![0x6B; 16],
+        s: 50,
+        mark: 50,
+        buckets: Vec::new(),
+        epoch: 1,
+        seen: 40,
+        features,
+    }
+}
+
+/// S6.23 departed rows ALLOW: a node that left cleanly wrote its row departed, so this node's listing handshake does not
+/// wait for that row's `seen`. DENY (unchanged): the same row without the bit, its `seen` stale, still holds the
+/// handshake for `LEASE + MARGIN`, as for any node that may still serve reads from its cache.
+#[test]
+fn s623_a_departed_row_skips_the_listing_handshake_and_a_stale_one_still_waits() {
+    for (features, waits) in [
+        (NODE_WINDOW_DEPARTED | NODE_WINDOW_UPLOAD_BARRIER, false),
+        (NODE_WINDOW_UPLOAD_BARRIER, true),
+    ] {
+        let port = std::sync::Arc::new(MapPort::with(|i| {
+            i.others.insert(ns(1), vec![peer_row(features)]);
+        }));
+        let clock = std::sync::Arc::new(StepClock::default());
+        let w = leaver(&port, &clock);
+        let places = Places::default();
+        places.take(bucket(1), 95);
+        assert!(w.ensure_listed(&ns(1), bucket(1), &places));
+        let waited = clock.now();
+        if waits {
+            assert!(waited >= LEASE + MARGIN, "{waited:?}");
+        } else {
+            assert_eq!(waited, Duration::ZERO);
+        }
+    }
+}
+
+/// S6.23 departed rows: a leave writes every row of this process departed, an empty one too, then neither refreshes
+/// nor serves a cache read. The next process for the node does not lease from a snapshot that holds only its departed
+/// row (DENY); its refresh rewrites the row without the bit, and the next refresh leases (ALLOW).
+#[test]
+fn s623_a_leave_writes_every_row_departed_and_the_next_process_clears_it_before_leasing() {
+    let port = std::sync::Arc::new(MapPort::with(|_| {}));
+    let clock = std::sync::Arc::new(StepClock::default());
+    let x = leaver(&port, &clock);
+    let places = Places::default();
+    // F2: the first refresh writes the row, the second (whose snapshot holds it) leases
+    x.refresh(&ns(1), &places);
+    x.refresh(&ns(1), &places);
+    assert!(x.fast_pass(&ns(1), bucket(9)));
+    places.take(bucket(2), 105);
+    assert!(x.ensure_listed(&ns(2), bucket(2), &places));
+    places.finish(bucket(2), 105);
+    let left = x.leave(&places, LEAVE_BOUND);
+    assert_eq!((left.cleared, left.kept, left.open), (2, 0, 0));
+    for n in [ns(1), ns(2)] {
+        let (row, _) = port.row(&n).unwrap();
+        assert!(row.buckets.is_empty());
+        assert_ne!(row.features & NODE_WINDOW_DEPARTED, 0, "{n:?}");
+    }
+    // the leaving process serves no cache read and publishes no `seen`
+    let writes = port.writes();
+    assert!(!x.fast_pass(&ns(1), bucket(9)));
+    x.refresh(&ns(1), &places);
+    assert_eq!(port.writes(), writes);
+
+    // the next process for the node
+    let y = leaver(&port, &clock);
+    y.refresh(&ns(1), &places);
+    assert!(
+        !y.fast_pass(&ns(1), bucket(9)),
+        "DENY: no lease from a snapshot holding only the departed row"
+    );
+    let (row, _) = port.row(&ns(1)).unwrap();
+    assert_eq!(row.features & NODE_WINDOW_DEPARTED, 0);
+    assert!(row.epoch > 1);
+    y.refresh(&ns(1), &places);
+    assert!(
+        y.fast_pass(&ns(1), bucket(9)),
+        "ALLOW: leased once its own row is back"
+    );
+}
+
 /// S6.23 planned leave DENY (#2429 holds): a writer lock refused the live publication of bucket 1's answered PUT
 /// (`hold_refused`, then its place is released). The leave keeps the held bucket listed with its mark at `HELD_FLOOR`,
-/// so the row is never written empty and B keeps refusing bucket 1 until a later start publishes it; it does not wait
+/// so the row is never written empty or departed and B keeps refusing bucket 1 until a later start publishes it; it does not wait
 /// for the bound (a held bucket never drains in this process). The drained bucket 2 of the same row is dropped and B
 /// serves it.
 #[test]
@@ -1004,6 +1154,11 @@ fn s623_a_leave_keeps_a_held_bucket_listed_and_never_writes_its_row_empty() {
     let (row, _) = port.row(&ns(1)).unwrap();
     assert_eq!(listed(&row), vec![1], "the held bucket stays listed");
     assert_eq!(row.mark, HELD_FLOOR);
+    assert_eq!(
+        row.features & NODE_WINDOW_DEPARTED,
+        0,
+        "a row holding a held bucket is never written departed"
+    );
     let b = reader(&port, 0x6B);
     assert!(!b.hold_for(&ns(1), bucket(1), Duration::ZERO, &|_| {}));
     assert!(b.hold_for(&ns(1), bucket(2), Duration::ZERO, &|_| {}));

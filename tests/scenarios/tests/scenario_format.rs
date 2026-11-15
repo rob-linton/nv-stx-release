@@ -2,7 +2,9 @@
 //! what v1 does not define. Each DENY edits the shipped text, so the PRESERVE (it parses) is the same fixture.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use nv_stx_scenarios::scenario::{BodyExpect, Op, Probe, Scenario, object_index, object_index_for};
+use nv_stx_scenarios::scenario::{
+    BodyExpect, Method, Op, Probe, Scenario, fill, object_index, object_index_for,
+};
 use std::path::Path;
 
 const SHIPPED: &str = concat!(
@@ -490,4 +492,234 @@ fn object_bytes_differ_per_actor_and_stay_unchanged_without_actors() {
         b"a\0scenarios/s3/two-namespace-isolation/object-1",
     );
     assert_eq!(a, u64::from_le_bytes(d.as_ref()[..8].try_into().unwrap()));
+}
+
+// `mgmt` steps (S2.9 part A). Each DENY edits this fixture, so the PRESERVE (it parses) is the same text.
+
+const MGMT: &str = r#"schema  = "nv-stx.scenario.v1"
+code    = "mgt"
+name    = "plugin-installation"
+seed    = 1
+purpose = "a plugin installation is created and read back"
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[step]]
+id              = "install"
+op              = "mgmt"
+method          = "POST"
+path            = "/v1/tenants/{tenant}/plugin-installations"
+body            = { plugin = "{plugin}", settings = { level = 3, tags = ["a-{plugin}"] } }
+idempotency_key = "install-{plugin}"
+expect          = { status = 201, json = { "/plugin" = "{plugin}" } }
+save            = { installation = "/id" }
+
+[[step]]
+op       = "mgmt"
+method   = "PATCH"
+path     = "/v1/tenants/{tenant}/plugin-installations/{installation}"
+if_match = '"1"'
+body     = { settings = {} }
+expect   = { status = 422, code = "validation_failed", pointer = "/settings" }
+
+[[step]]
+op  = "head"
+key = "scenarios/mgt/object-1"
+expect = { status = 404 }
+"#;
+
+/// The mgmt fixture with `from` replaced once by `to`; the edit must land.
+fn mgmt_edited(from: &str, to: &str) -> String {
+    assert!(
+        MGMT.contains(from),
+        "fixture drift: `{from}` is not in the mgmt fixture"
+    );
+    MGMT.replacen(from, to, 1)
+}
+
+#[test]
+fn a_mgmt_step_parses() {
+    let sc = Scenario::parse(MGMT).unwrap();
+    let s = &sc.steps[0];
+    assert_eq!(
+        (s.op, s.method, s.path.as_deref(), s.key.as_deref()),
+        (
+            Op::Mgmt,
+            Some(Method::Post),
+            Some("/v1/tenants/{tenant}/plugin-installations"),
+            None
+        )
+    );
+    assert_eq!(
+        s.body,
+        Some(
+            serde_json::json!({ "plugin": "{plugin}", "settings": { "level": 3, "tags": ["a-{plugin}"] } })
+        )
+    );
+    assert_eq!(s.idempotency_key.as_deref(), Some("install-{plugin}"));
+    assert_eq!(s.save.get("installation").map(String::as_str), Some("/id"));
+    assert_eq!(s.expected_status(), 201);
+    assert_eq!(s.assertion_id(1), "install");
+    let x = sc.steps[1].expect.as_ref().unwrap();
+    assert_eq!(
+        (x.code.as_deref(), x.pointer.as_deref()),
+        (Some("validation_failed"), Some("/settings"))
+    );
+    assert_eq!(sc.steps[1].if_match.as_deref(), Some("\"1\""));
+    assert_eq!(sc.steps[1].assertion_id(2), "step-2-mgmt");
+    // an S3 step beside them is unchanged
+    assert_eq!(
+        (sc.steps[2].op, sc.steps[2].key.as_deref()),
+        (Op::Head, Some("scenarios/mgt/object-1"))
+    );
+    // placeholders fill from the values given, and an unfilled one is named, never a value
+    let vars = |n: &str| (n == "tenant").then(|| "t1".to_owned());
+    assert_eq!(
+        fill("/v1/tenants/{tenant}/x", vars).unwrap(),
+        "/v1/tenants/t1/x"
+    );
+    assert_eq!(
+        fill("/v1/{plugin}", vars).unwrap_err(),
+        "placeholder `{plugin}` has no value"
+    );
+}
+
+#[test]
+fn mgmt_step_rules_are_enforced() {
+    // PRESERVE: the unedited fixture parses
+    Scenario::parse(MGMT).unwrap();
+    refused(
+        &mgmt_edited(
+            "op              = \"mgmt\"",
+            "op              = \"mgmt\"\nkey = \"k\"",
+        ),
+        "step 1: `key` is for S3 steps, not mgmt",
+    );
+    refused(
+        &mgmt_edited("method          = \"POST\"\n", ""),
+        "step 1: a mgmt step needs `method`",
+    );
+    refused(
+        &mgmt_edited(
+            "path            = \"/v1/tenants/{tenant}/plugin-installations\"\n",
+            "",
+        ),
+        "step 1: a mgmt step needs `path`",
+    );
+    refused(
+        &mgmt_edited("method          = \"POST\"", "method          = \"TRACE\""),
+        "unknown variant `TRACE`",
+    );
+    refused(
+        &mgmt_edited("method          = \"POST\"", "method          = \"post\""),
+        "unknown variant `post`",
+    );
+    for not_v1 in ["/v2/tenants", "v1/tenants", "/dev/v1/x", "/v1/a b"] {
+        refused(
+            &mgmt_edited(
+                "\"/v1/tenants/{tenant}/plugin-installations\"",
+                &format!("\"{not_v1}\""),
+            ),
+            "is not a `/v1/` route of visible ASCII",
+        );
+    }
+    refused(
+        &mgmt_edited(
+            "expect          = { status = 201, json",
+            "expect          = { json",
+        ),
+        "step 1: a mgmt step needs an explicit expect.status",
+    );
+    refused(
+        &mgmt_edited(
+            "expect          = { status = 201, json = { \"/plugin\" = \"{plugin}\" } }\n",
+            "",
+        ),
+        "step 1: a mgmt step needs an explicit expect.status",
+    );
+    for (from, to, why) in [
+        (
+            "/v1/tenants/{tenant}/plugin-installations\"",
+            "/v1/tenants/{Tenant-Id}/plugin-installations\"",
+            "step 1: path: placeholder `{Tenant-Id}` is not 1-64 of [a-z0-9_]",
+        ),
+        (
+            "/v1/tenants/{tenant}/plugin-installations\"",
+            "/v1/tenants/{tenant/plugin-installations\"",
+            "step 1: path: a `{` opens no closed placeholder",
+        ),
+        (
+            "\"install-{plugin}\"",
+            "\"install-}\"",
+            "step 1: idempotency_key: a `}` closes no placeholder",
+        ),
+        (
+            "tags = [\"a-{plugin}\"]",
+            "tags = [\"a-{}\"]",
+            "step 1: body: placeholder `{}`",
+        ),
+        (
+            "\"/plugin\" = \"{plugin}\"",
+            "\"/plugin\" = \"{plug in}\"",
+            "step 1: expect.json: placeholder `{plug in}`",
+        ),
+        (
+            "installation = \"/id\"",
+            "Installation = \"/id\"",
+            "step 1: save `Installation` is not a placeholder name",
+        ),
+    ] {
+        refused(&mgmt_edited(from, to), why);
+    }
+    // a JSON Pointer has a leading `/`
+    refused(
+        &mgmt_edited("pointer = \"/settings\"", "pointer = \"settings\""),
+        "step 2: expect.pointer `settings` is not a JSON Pointer",
+    );
+    refused(
+        &mgmt_edited("installation = \"/id\"", "installation = \"id\""),
+        "step 1: save installation: `id` is not a JSON Pointer",
+    );
+    refused(
+        &mgmt_edited("\"/plugin\" = \"{plugin}\"", "\"plugin\" = \"{plugin}\""),
+        "step 1: expect.json `plugin` is not a JSON Pointer",
+    );
+    // the S3 fields are refused on mgmt, and the mgmt fields on an S3 step
+    refused(
+        &mgmt_edited(
+            "op              = \"mgmt\"",
+            "op              = \"mgmt\"\nsize = 1",
+        ),
+        "`size` is for put only, not mgmt",
+    );
+    refused(
+        &mgmt_edited(
+            "key = \"scenarios/mgt/object-1\"",
+            "key = \"scenarios/mgt/object-1\"\nmethod = \"GET\"",
+        ),
+        "step 3: `method` is for mgmt steps only, not head",
+    );
+    refused(
+        &mgmt_edited(
+            "expect = { status = 404 }",
+            "expect = { status = 404, code = \"not_found\" }",
+        ),
+        "step 3: `expect.code` is for mgmt steps only, not head",
+    );
+    refused(
+        &mgmt_edited("key = \"scenarios/mgt/object-1\"\n", ""),
+        "step 3: a head needs `key`",
+    );
+    refused(
+        &mgmt_edited(
+            "body            = { plugin = \"{plugin}\", settings = { level = 3, tags = [\"a-{plugin}\"] } }",
+            "body            = [1, 2]",
+        ),
+        "step 1: `body` is not a table",
+    );
+    refused(
+        &mgmt_edited("code = \"validation_failed\"", "code = \"bad-code\""),
+        "step 2: expect.code `bad-code` is not an error code",
+    );
 }

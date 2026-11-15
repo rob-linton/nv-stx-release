@@ -42,6 +42,8 @@ pub(crate) mod kms_launch;
 pub(crate) mod kms_relay;
 pub(crate) mod listener;
 pub(crate) mod local;
+// Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)
+pub(crate) mod storage_launch;
 // GET /v1/system/nodes/{node_id}/inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5)
 pub(crate) mod inventory;
 // GET /v1/system/logs: the agent's own nvstx.log.v1 file (SEAM-17 owner rulings G1-R3..R5)
@@ -52,6 +54,8 @@ pub(crate) mod metrics_read;
 pub(crate) mod observability;
 // S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
 pub(crate) mod observability_store;
+// S4.22 S4: R2 audit delivery, the host's side: J1 batches for CP-006 and the 0x80B1 R2 cursor
+pub(crate) mod audit_export;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
