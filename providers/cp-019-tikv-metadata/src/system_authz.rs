@@ -160,7 +160,7 @@ pub async fn read_system_authz<A: MetadataAuthority>(
     }
     let mut bindings = Vec::with_capacity(rows.len());
     for (key, v) in rows {
-        // SEAM-03 INV-MD-05, INV-MD-38: a System row names the System scope and its own binding_id (the store's
+        // SEAM-03 INV-MD-05: a System row names the System scope and its own binding_id (INV-MD-38; the store's
         // decoder checks both; a row failing either fails the read, it is never skipped)
         if admin_scope_of(&v.record)? != AdminScope::System
             || v.record.binding_id.as_slice() != key.binding.as_bytes().as_slice()
