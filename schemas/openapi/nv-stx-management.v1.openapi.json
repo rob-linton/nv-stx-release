@@ -180,6 +180,37 @@
         ],
         "type": "object"
       },
+      "BackupPolicyCreate": {
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/backup-policies (S4.18 B4, API-B21; SEAM-24 §3.5 BackupPolicy, §3.9 DestinationProfile): one backup policy and its destination. Only destination kind development_loopback is accepted, and only on a node whose storage runs in development mode (BAK_DESTINATION_NOT_QUALIFIED otherwise). interval_s is the checkpoint interval (300..604800 s) and verify_every_s the verification period (at least 1)",
+        "properties": {
+          "destination": {
+            "additionalProperties": false,
+            "properties": {
+              "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+              "kind": { "enum": ["development_loopback"], "type": "string" },
+              "prefix": {
+                "maxLength": 512,
+                "pattern": "^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$",
+                "type": "string"
+              }
+            },
+            "required": ["kind", "bucket", "prefix"],
+            "type": "object"
+          },
+          "interval_s": { "maximum": 604800, "minimum": 300, "type": "integer" },
+          "verify_every_s": { "maximum": 4294967295, "minimum": 1, "type": "integer" }
+        },
+        "required": ["destination", "interval_s", "verify_every_s"],
+        "type": "object"
+      },
+      "BackupPolicyCreated": {
+        "additionalProperties": false,
+        "description": "The created backup policy's ID (S4.18 B4, API-B21); the ETag carries its revision 1",
+        "properties": { "policy_id": { "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" } },
+        "required": ["policy_id"],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -3261,6 +3292,64 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/backup-policies": {
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "post": {
+        "operationId": "namespaces.backup_policies.create",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyCreate" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyCreated" } }
+            },
+            "description": "The policy was created; its ID, with ETag revision 1"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Create a namespace's backup policy and its destination (S4.18 B4; SEAM-24 §3.5, §3.9; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the cluster session check runs before routing (OD-MGT-27) and the agent relays the row to CP-005's management session. CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy in one owner-checked transaction with their audit rows. Only destination kind development_loopback is accepted, and only when storage's own development gate is on (501 BAK_DESTINATION_NOT_QUALIFIED otherwise). Idempotency-Key is required; a replay answers the first result",
+        "x-nv-stx-action": "mgmt:namespaces.backup_policies.create",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B21",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 4096,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
       }
     },
     "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes": {

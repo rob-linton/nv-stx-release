@@ -162,6 +162,19 @@ impl DestinationProfile {
         }
     }
 
+    /// (S4.18 B4) The reference profile's transfer, retention and repository rules on the card's own S3 endpoint
+    /// (§3.9.1 `DevelopmentLoopback`: development mode only, the same failure domain, never reported independent).
+    pub fn development_loopback_v1(
+        egress_grant: EgressGrantId,
+        bucket: BucketName,
+        prefix: &str,
+    ) -> Self {
+        Self {
+            kind: DestinationKind::DevelopmentLoopback,
+            ..Self::nvstx_reference_v1(egress_grant, bucket, prefix)
+        }
+    }
+
     /// Check the profile before a policy uses it (the backup-policy create route's destination-profile validation,
     /// SEAM-24 §3.18). `development` is the card's local development mode (SEAM-19), never a request field.
     ///
