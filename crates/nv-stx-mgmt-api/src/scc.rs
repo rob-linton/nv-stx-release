@@ -15,6 +15,10 @@
 //!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
 //! - **Host dispatch.** [`product_dispatch`] is the agent's own `ProductDispatch` of one `DispatchRequest` to a linked
 //!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
+//! - **Namespace metrics** (S4.22 task 2 slice 1b, rulings R9/R10): tags 12/13, `NamespaceMetricsQuery` /
+//!   `NamespaceMetricsReport`, the agent's on-demand pull of the lb's per-namespace S3 request metrics, only from an lb
+//!   that offered [`CAP_NS_METRICS_V1`] ([`may_query_ns_metrics`]); [`pack_reports`] (lb) and [`NsMetricsAssembler`]
+//!   (agent), module `ns_metrics`.
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -25,6 +29,12 @@ use prost::Message as _;
 
 mod host_dispatch;
 pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
+mod ns_metrics;
+pub use ns_metrics::{
+    MAX_REPORT_PARTS, MAX_REPORT_SAMPLES, NamespaceFamily, NamespaceMetricsQuery,
+    NamespaceMetricsReport, NsMetricsAssembler, NsMetricsError, NsMetricsRefusal,
+    NsMetricsSnapshot, PACK_TARGET_BYTES, Packed, pack_reports,
+};
 mod product;
 pub use product::{
     Assembled, CAP_MGMT_HANDLER_PREFIX, DispatchAssembler, HandlerRole, HandlerSet,
@@ -48,16 +58,19 @@ pub const MAX_CAPABILITY_BYTES: usize = 64;
 pub const ARTIFACT_DIGEST_LEN: usize = 32;
 /// The capability a KMS role offers in `HelloAck.capabilities` when it accepts `KmsAdmin` over its SCC.
 pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
+/// The capability an lb role offers in `HelloAck.capabilities` when it answers `NamespaceMetricsQuery` (S4.22 slice
+/// 1b, ruling R9); the agent queries only an lb that offered it ([`may_query_ns_metrics`]).
+pub const CAP_NS_METRICS_V1: &str = "ns-metrics.v1";
 
 /// One SCC packet (`nvstx.mgmt.scc.v1.ScMessage`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScMessage {
     /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
-    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 12, 13")]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 7 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 7-11 and 14 up are reserved for the other §3.21.1 messages (7-11 are taken on branches).
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
     /// Agent → role.
@@ -78,6 +91,12 @@ pub enum ScBody {
     /// Role → agent: one fragment of an encoded `DispatchResponse` (§3.2.1).
     #[prost(message, tag = "6")]
     ProductDispatchResult(ProductDispatchResult),
+    /// Agent → nv-stx-lb: one part of a namespace metrics pull (S4.22 slice 1b, ruling R9).
+    #[prost(message, tag = "12")]
+    NamespaceMetricsQuery(NamespaceMetricsQuery),
+    /// nv-stx-lb → agent: one part of the lb's namespace metrics snapshot (S4.22 slice 1b, ruling R9).
+    #[prost(message, tag = "13")]
+    NamespaceMetricsReport(NamespaceMetricsReport),
 }
 
 /// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the
@@ -472,6 +491,7 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
 pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
+    ns_metrics_v1: bool,
     handlers: HandlerSet,
 }
 
@@ -542,8 +562,16 @@ pub fn check_hello_ack(
     Ok(CheckedHelloAck {
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+        ns_metrics_v1: ack.capabilities.iter().any(|c| c == CAP_NS_METRICS_V1),
         handlers: HandlerSet::offered(&ack.capabilities),
     })
+}
+
+/// Whether the agent may send `NamespaceMetricsQuery` to the role behind `ack` (S4.22 slice 1b, ruling R9): only an lb
+/// role that offered exactly [`CAP_NS_METRICS_V1`]. Like [`may_relay_kms_admin`] it takes only a [`CheckedHelloAck`].
+#[must_use]
+pub fn may_query_ns_metrics(ack: &CheckedHelloAck) -> bool {
+    ack.role == Role::Lb && ack.ns_metrics_v1
 }
 
 /// Whether the agent may send `ProductDispatch` for `handler` to the role behind `ack` (SEAM-17 §3.2.1): only to the

@@ -12,6 +12,9 @@
 //!   never produced; exactly 64 KiB passes. An empty envelope is refused.
 //! - **KMS relay.** Only a kms role offering exactly `kms-admin.v1`.
 //! - **Redaction.** `Debug` of `HelloAck`, `KmsAdmin` and `KmsAdminResult` prints no token or payload byte.
+//! - **Namespace metrics** (S4.22 slice 1b, ruling R9). Golden query and report packets; `ns_report` cases taken by
+//!   `NsMetricsAssembler` as a one-part fetch, an unknown metric name, label key or value tag and a non-canonical
+//!   namespace refused; a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,12 +29,19 @@ use std::path::PathBuf;
 
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
-    CAP_KMS_ADMIN_V1, DispatchOrigin, HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck,
-    HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, ProductDispatch,
-    ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal, check_hello,
-    check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
-    may_relay_kms_admin,
+    CAP_KMS_ADMIN_V1, CAP_NS_METRICS_V1, DispatchOrigin, HOST_METHOD_METADATA_DISPATCH,
+    HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES,
+    NamespaceFamily, NamespaceMetricsQuery, NamespaceMetricsReport, NsMetricsAssembler,
+    NsMetricsRefusal, Origin, OriginFrom, ProductDispatch, ProductDispatchResult, ProviderOrigin,
+    Role, ScBody, ScMessage, SccRefusal, check_hello, check_hello_ack, check_origin, decode_packet,
+    encode_packet, may_product_dispatch, may_query_ns_metrics, may_relay_kms_admin,
 };
+use nv_stx_telemetry::export::channel::{
+    BodyError, FamilyValue, HistogramValue, LabelPair, SampleValue, sample_value,
+};
+use nv_stx_telemetry::export::prometheus::{ExportScope, Family, Sample, Value};
+use nv_stx_telemetry::metric::metrics;
+use nv_stx_types::id::NamespaceId;
 use prost::Message as _;
 
 struct Case {
@@ -139,8 +149,89 @@ fn expected_body(name: &str) -> ScBody {
             last: true,
             fragment: vec![0x08, 0xc8, 0x01],
         }),
+        "ns-metrics-query" => ScBody::NamespaceMetricsQuery(NamespaceMetricsQuery {
+            request_id: rid(),
+            part: 0,
+            snapshot_id: 0,
+        }),
+        "ns-metrics-query-part-2" => ScBody::NamespaceMetricsQuery(NamespaceMetricsQuery {
+            request_id: rid(),
+            part: 2,
+            snapshot_id: 7,
+        }),
+        "ns-metrics-report" => ScBody::NamespaceMetricsReport(report(false)),
+        "ns-metrics-report-last" => ScBody::NamespaceMetricsReport(NamespaceMetricsReport {
+            part: 1,
+            series_dropped: 5,
+            families: Vec::new(),
+            ..report(true)
+        }),
         other => panic!("no expected value for ok case {other}"),
     }
+}
+
+/// Namespace 1's canonical text, from the SEAM-02 type (the reference writes the literal).
+fn ns_a() -> NamespaceId {
+    NamespaceId::from_bytes(1u128.to_be_bytes()).unwrap()
+}
+
+/// The reference's histogram buckets: one count at bound 3, two at bound 12, of `latency_v1`'s 19.
+fn buckets() -> Vec<u64> {
+    let mut b = vec![0; 19];
+    b[3] = 1;
+    b[12] = 2;
+    b
+}
+
+/// The reference's report: snapshot 7, part 0, one family of namespace 1 with one `GetObject`/`ok` histogram sample.
+fn report(last: bool) -> NamespaceMetricsReport {
+    NamespaceMetricsReport {
+        request_id: rid(),
+        snapshot_id: 7,
+        part: 0,
+        last,
+        total_families: 1,
+        epoch: 0x0123_4567_89ab_cdef,
+        series_dropped: 0,
+        families: vec![NamespaceFamily {
+            namespace: ns_a().to_text(),
+            family: Some(FamilyValue {
+                name: "nvstx_s3_request_duration_seconds".into(),
+                samples: vec![SampleValue {
+                    labels: vec![
+                        LabelPair {
+                            key: "op".into(),
+                            value: "GetObject".into(),
+                        },
+                        LabelPair {
+                            key: "outcome".into(),
+                            value: "ok".into(),
+                        },
+                    ],
+                    value: Some(sample_value::Value::Histogram(HistogramValue {
+                        buckets: buckets(),
+                        sum: 0.375,
+                    })),
+                }],
+            }),
+        }],
+    }
+}
+
+/// The refusal each `ns_report`/`reject` case must produce.
+fn expected_ns_refusal(name: &str) -> NsMetricsRefusal {
+    match name {
+        "ns-report-unknown-name" => NsMetricsRefusal::Family(BodyError::UnknownFamily),
+        "ns-report-undeclared-key" => NsMetricsRefusal::Family(BodyError::UndeclaredLabel),
+        "ns-report-unknown-value-tag" => NsMetricsRefusal::Family(BodyError::WrongValue),
+        "ns-report-not-canonical-ns" => NsMetricsRefusal::Namespace,
+        other => panic!("no expected refusal for ns_report case {other}"),
+    }
+}
+
+/// A fixture's request ID as the assembler's.
+fn rid16() -> [u8; 16] {
+    rid().try_into().unwrap()
 }
 
 /// The reference's request ID: bytes 0x41..=0x50 (an obviously fake fixed pattern).
@@ -208,10 +299,12 @@ fn ct_mgt_64_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
-    assert_eq!(count("packet", true), 11);
+    assert_eq!(count("packet", true), 15);
     assert_eq!(count("packet", false), 4);
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
+    assert_eq!(count("ns_report", true), 1);
+    assert_eq!(count("ns_report", false), 4);
     let expected = expected_token();
     for c in &all {
         match (c.op.as_str(), c.ok) {
@@ -253,6 +346,38 @@ fn ct_mgt_64_golden_fixtures() {
                     );
                 }
             },
+            ("ns_report", ok) => {
+                let ScBody::NamespaceMetricsReport(r) = decode_packet(&c.bytes).unwrap() else {
+                    panic!("{}: not a NamespaceMetricsReport", c.name)
+                };
+                let got = NsMetricsAssembler::new(rid16()).push(r);
+                if ok {
+                    let s = got
+                        .unwrap_or_else(|e| panic!("{}: {e}", c.name))
+                        .expect("a last part");
+                    let scope = ExportScope::Namespace(ns_a().to_text());
+                    let want = vec![Family {
+                        desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+                        samples: vec![Sample {
+                            scope,
+                            labels: vec![("op", "GetObject".into()), ("outcome", "ok".into())],
+                            value: Value::Histogram {
+                                buckets: buckets(),
+                                sum: 0.375,
+                            },
+                        }],
+                    }];
+                    assert_eq!(
+                        (s.snapshot_id, s.epoch, s.namespaces.len()),
+                        (7, 0x0123_4567_89ab_cdef, 1),
+                        "{}",
+                        c.name
+                    );
+                    assert_eq!(s.namespaces[&ns_a()], want, "{}", c.name);
+                } else {
+                    assert_eq!(got, Err(expected_ns_refusal(&c.name)), "{}", c.name);
+                }
+            }
             (op, _) => panic!("{}: unknown op {op}", c.name),
         }
     }
@@ -614,4 +739,65 @@ fn ct_mgt_64_product_dispatch_only_to_an_offering_role() {
     .expect("ack accepted");
     assert!(!may_product_dispatch(&lb, HandlerRole::Metadata));
     assert!(may_product_dispatch(&lb, HandlerRole::S3Adapter));
+}
+
+/// A report grown through its `request_id` (the decoder does not judge its length; the assembler does).
+fn ns_metrics_report(v: Vec<u8>) -> ScBody {
+    ScBody::NamespaceMetricsReport(NamespaceMetricsReport {
+        request_id: v,
+        last: true,
+        ..NamespaceMetricsReport::default()
+    })
+}
+
+/// A namespace metrics report over 64 KiB is refused before decoding and never produced; exactly 64 KiB passes.
+#[test]
+fn ct_mgt_64_ns_metrics_report_oversize_refused_before_decode() {
+    let (body, raw) = sized(MAX_PACKET_BYTES + 1, ns_metrics_report);
+    assert_eq!(
+        decode_packet(&raw),
+        Err(SccRefusal::Oversize {
+            len: MAX_PACKET_BYTES + 1
+        })
+    );
+    assert_eq!(
+        encode_packet(body),
+        Err(SccRefusal::Oversize {
+            len: MAX_PACKET_BYTES + 1
+        })
+    );
+    let (body, raw) = sized(MAX_PACKET_BYTES, ns_metrics_report);
+    assert_eq!(decode_packet(&raw).unwrap(), body);
+    assert_eq!(encode_packet(body).unwrap(), raw);
+}
+
+/// ALLOW: an lb that offered exactly `ns-metrics.v1`. DENY: no offer, near misses, and another role offering it.
+#[test]
+fn ct_mgt_64_ns_metrics_only_from_an_offering_lb() {
+    let checked = |role: Role, caps: &[&str]| {
+        check_hello_ack(&expected_token(), role, &ack(role, caps)).expect("ack accepted")
+    };
+    assert_eq!(CAP_NS_METRICS_V1, "ns-metrics.v1");
+    assert!(may_query_ns_metrics(&checked(
+        Role::Lb,
+        &["mgmt-handler.v1:s3_adapter", CAP_NS_METRICS_V1]
+    )));
+    assert!(!may_query_ns_metrics(&checked(Role::Lb, &[])));
+    for other in [
+        "ns-metrics.v2",
+        "NS-METRICS.V1",
+        "ns-metrics",
+        "ns-metrics.v1x",
+    ] {
+        assert!(
+            !may_query_ns_metrics(&checked(Role::Lb, &[other])),
+            "{other}"
+        );
+    }
+    for role in [Role::Storage, Role::Kms] {
+        assert!(
+            !may_query_ns_metrics(&checked(role, &[CAP_NS_METRICS_V1])),
+            "{role:?}"
+        );
+    }
 }

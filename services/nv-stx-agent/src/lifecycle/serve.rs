@@ -920,6 +920,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
+    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
+    // (slice 1b-2 adds the launcher)
+    let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
+        runtime_dir.join("supervisor/lb/supervisor.sock"),
+    ));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock)
@@ -1068,6 +1074,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 mgmt::search::UnixBrokerClient::under(&runtime_dir),
             )))
             .with_kms_relay(kms_relay)
+            // S4.22 slice 1b: the lb's namespace metrics over its SCC, kept apart from the system-scope source above
+            .with_ns_metrics(Some(std::sync::Arc::new(
+                mgmt::ns_metrics::NamespaceMetricStore::new(lb_scc),
+            )))
             // S1.18: agent.mgmt.cluster's cluster session check, asking storage's Authorization role over the SCC,
             // whose answer carries storage's qualified time (XO ruling TT-A1). Fail closed: until the storage launch
             // above holds a launch the helper ran, every cluster request answers 503 (mgmt::cluster_session module docs)

@@ -15,11 +15,15 @@ Each block names its check (`op`):
   re-encode byte for byte; `reject` cases must be refused by the decoder.
 - `hello_ack`: a packet that decodes to a `HelloAck`, then `check_hello_ack` with the expected token TOKEN below and
   the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
+- `ns_report`: a packet that decodes to a `NamespaceMetricsReport`, taken as part 0 of a fetch under request ID RID by
+  `nv_stx_mgmt_api::scc::NsMetricsAssembler`. `ok` cases give the snapshot the Rust test builds; `reject` cases are
+  refused (an unknown metric name, label key or value, or a namespace that is not canonical).
 
 The 64 KiB per-packet bound is exercised in the Rust tests (an oversize case would make this file 64 KiB larger).
 All token and digest bytes are obviously fake fixed patterns, never secrets.
 """
 import os
+import struct
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -113,6 +117,51 @@ def product_dispatch_result(part=0, last=True, fragment=b"\x08\xc8\x01", rid=RID
     return f_msg(6, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, 1 if last else 0) + f_bytes(4, fragment))
 
 
+# S4.22 slice 1b (ruling R9): the namespace metrics pull, tags 12/13. A family is SEAM-18's telemetry-channel shape
+# (schemas/telemetry/telemetry-export.v1.proto: FamilyValue { name = 1, samples = 2 }, SampleValue { labels = 1,
+# histogram = 7 }, LabelPair { key = 1, value = 2 }, HistogramValue { buckets = 1 (packed), sum = 2 (double) }).
+NS_A = b"ns_" + b"0" * 25 + b"1"       # NamespaceId 1 in its canonical text: "ns_" and 26 base32 digits (SEAM-02)
+DURATION = b"nvstx_s3_request_duration_seconds"
+BUCKETS = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]   # latency_v1: 19 bounds, the last +Inf
+EPOCH = 0x0123456789ABCDEF
+
+
+def f_packed(field, values):
+    """A proto3 repeated scalar: packed (one length-delimited field of varints), omitted when empty."""
+    body = b"".join(varint(v) for v in values)
+    return b"" if not body else key(field, 2) + varint(len(body)) + body
+
+
+def f_double(field, x):
+    """A proto3 `double`: fixed64 little endian, omitted when 0.0."""
+    return b"" if x == 0.0 else key(field, 1) + struct.pack("<d", x)
+
+
+def hist_sample(labels=((b"op", b"GetObject"), (b"outcome", b"ok")), buckets=BUCKETS, total=0.375, value=None):
+    lab = b"".join(f_msg(1, f_bytes(1, k) + f_bytes(2, v)) for k, v in labels)
+    v = f_msg(7, f_packed(1, buckets) + f_double(2, total)) if value is None else value
+    return lab + v
+
+
+def family_value(name=DURATION, samples=None):
+    s = [hist_sample()] if samples is None else samples
+    return f_bytes(1, name) + b"".join(f_msg(2, x) for x in s)
+
+
+def ns_family(ns=NS_A, fam=None):
+    return f_bytes(1, ns) + f_msg(2, family_value() if fam is None else fam)
+
+
+def ns_query(part=0, snapshot=0, rid=RID):
+    return f_msg(12, f_bytes(1, rid) + f_varint(2, part) + f_varint(3, snapshot))
+
+
+def ns_report(snapshot=7, part=0, last=False, total=1, epoch=EPOCH, dropped=0, families=None, rid=RID):
+    fams = [ns_family()] if families is None else families
+    return f_msg(13, f_bytes(1, rid) + f_varint(2, snapshot) + f_varint(3, part) + f_varint(4, 1 if last else 0)
+                 + f_varint(5, total) + f_varint(6, epoch) + f_varint(7, dropped) + b"".join(f_msg(8, f) for f in fams))
+
+
 CASES = [
     # name, op, expect, why, bytes
     ("hello-v1-0", "packet", "ok", "Hello protocol 1.0 (minor 0 omitted)", hello()),
@@ -133,6 +182,14 @@ CASES = [
      product_dispatch(origin=b"-")),
     ("product-dispatch-result", "packet", "ok", "ProductDispatchResult part 1, last, a status-200 fragment",
      product_dispatch_result(part=1)),
+    ("ns-metrics-query", "packet", "ok", "NamespaceMetricsQuery part 0, snapshot 0 (both omitted)", ns_query()),
+    ("ns-metrics-query-part-2", "packet", "ok", "NamespaceMetricsQuery part 2 of snapshot 7",
+     ns_query(part=2, snapshot=7)),
+    ("ns-metrics-report", "packet", "ok",
+     "NamespaceMetricsReport snapshot 7 part 0, not last, one histogram family of namespace 1, epoch 0x0123456789abcdef",
+     ns_report()),
+    ("ns-metrics-report-last", "packet", "ok", "NamespaceMetricsReport part 1, last, no family, 5 points dropped",
+     ns_report(part=1, last=True, dropped=5, families=[])),
     ("packet-empty", "packet", "reject", "zero bytes: no body", b""),
     ("packet-unknown-tag", "packet", "reject", "only tag 7, unknown to this version: no body", f_msg(7, b"\x08\x01")),
     ("packet-truncated", "packet", "reject", "Hello's length prefix 5 with 2 bytes left",
@@ -163,6 +220,18 @@ CASES = [
     ("ack-33-caps", "hello_ack", "reject", "33 capabilities", hello_ack(caps=tuple(b"c%d" % i for i in range(33)))),
     ("ack-not-utf8-release", "hello_ack", "reject", "release_version not UTF-8 (string field)",
      hello_ack(release=b"\xff\xfe")),
+    ("ns-report-one-part", "ns_report", "ok", "a last part 0: namespace 1's one histogram family, count 3",
+     ns_report(last=True)),
+    ("ns-report-unknown-name", "ns_report", "reject", "a family named nvstx_not_registered",
+     ns_report(last=True, families=[ns_family(fam=family_value(name=b"nvstx_not_registered"))])),
+    ("ns-report-undeclared-key", "ns_report", "reject", "a sample label key bucket the row does not declare",
+     ns_report(last=True, families=[ns_family(fam=family_value(samples=[
+         hist_sample(labels=((b"op", b"GetObject"), (b"bucket", b"b")))]))])),
+    ("ns-report-unknown-value-tag", "ns_report", "reject", "a sample whose only value is field 9, unknown: no value",
+     ns_report(last=True, families=[ns_family(fam=family_value(samples=[
+         hist_sample(value=key(9, 0) + varint(1))]))])),
+    ("ns-report-not-canonical-ns", "ns_report", "reject", "the namespace in upper case, not its canonical text",
+     ns_report(last=True, families=[ns_family(ns=NS_A.upper())])),
 ]
 
 
