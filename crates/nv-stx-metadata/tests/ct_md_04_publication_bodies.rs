@@ -892,6 +892,12 @@ fn schema_ids_match_the_generated_registry() {
             nv_stx_metadata::records::role_binding::NAMESPACE_ROLE_BINDING_SCHEMA_ID,
             "NamespaceRoleBinding",
         ),
+        // the DestinationGrant body (the document's row since #1803/#1832; the registry regenerated with it)
+        ns(
+            0x44,
+            nv_stx_metadata::records::destination_grant::DESTINATION_GRANT_SCHEMA_ID,
+            "DestinationGrant",
+        ),
         ns(0x45, 0x030B, "S3CredentialById"),
         // WP-D0-11 (e): the outbox bodies (outbox.v1.proto)
         ns(0x70, 0x030F, "OutboxEvent"),
@@ -902,6 +908,13 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x80, 0x0318, "PluginBinding"),
         ns(0x80, 0x0319, "BindingSetHead"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
+        // the Job and JobQueueIndex bodies (job.v1.proto; the document's rows since #1803/#1832)
+        ns(0x82, nv_stx_metadata::records::job::JOB_SCHEMA_ID, "Job"),
+        ns(
+            0x83,
+            nv_stx_metadata::records::job::JOB_QUEUE_ENTRY_SCHEMA_ID,
+            "JobQueueEntry",
+        ),
         // #1655 slice 5, 0x0323 since #1766: the JobIdempotencyIndex entry body (job.v1.proto)
         ns(
             0x86,

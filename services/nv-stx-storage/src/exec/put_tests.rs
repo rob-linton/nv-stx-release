@@ -7083,16 +7083,22 @@ mod bed_rerun {
                 }
             }
 
-            /// EC-PLAIN-CASE (b) NotWholeObject, through the REAL `route_put_with` (`exec::ec::limits`): an UploadPart
-            /// of 1000 bytes (the body `s412_m1` codes 4+2 as a PutObject) at the record path, on six real CP-014 pools
+            /// S4.12 B1 harness (EC-PLAIN-CASE (b)'s setup, which asserted the interim m + 1 copies of every part): an
+            /// UploadPart of 1000 bytes (the admission vectors' token range is [0, 1024)) under `ec_layout = "4+2"`
+            /// through the REAL `route_put_with` (`exec::ec::limits`) at `limits`, on six real CP-014 pools (`tag`)
             /// with the PUT arm's own wiring (`route_wiring`, EC wiring and stripe plan built, as serve.rs builds them
             /// for PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher`
             /// over the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`, which
-            /// references the part's manifest and its records' entries). ALLOW and GET-LOSS (Rob q125): the part is
-            /// staged as 3 full copies on pools 0, 1 and 2, every entry with 3 placements, and the completed object
-            /// reads back with any 2 of them lost. Before q125 it was 1 copy and failed with its pool lost.
-            #[test]
-            fn ec_plain_case_b_route_upload_part() {
+            /// references the part's manifest unchanged). Returns the pools, the metadata rows and the part's body.
+            fn b1_route_part_and_complete(
+                tag: &str,
+                limits: EngineLimits,
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -7109,8 +7115,7 @@ mod bed_rerun {
 
                 use crate::exec::audit_sealer::run_tests::{Mem, ctx};
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    route_wiring,
+                    bed as six_pools, ec_plain_body, route_wiring,
                 };
                 use crate::exec::tests::bed_view;
 
@@ -7181,7 +7186,7 @@ mod bed_rerun {
                     },
                 ))
                 .expect("harness: the upload is Initiated");
-                let bed = six_pools("ecp-b-part");
+                let bed = six_pools(tag);
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
                 let mut fx = Fx::from(spec());
@@ -7236,7 +7241,7 @@ mod bed_rerun {
                             keys: &KeyProviderHandle::Absent,
                             meters: &meters,
                             live: None,
-                            limits: RECORD_PATH,
+                            limits,
                             quota_ceilings: &QuotaCeilingCache::default(),
                             bench: None,
                             stamp: crate::stamp::tests::ANY,
@@ -7294,8 +7299,142 @@ mod bed_rerun {
                     completed.expect("Complete commits").logical_length,
                     LEN as u64
                 );
+                (bed, mem, body, rt)
+            }
+
+            /// S4.12 B1 test (1), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at the record path,
+            /// `inline_max = 0`, 4 MiB records). ALLOW: an UploadPart of 1000 bytes under `ec_layout = "4+2"` (at most
+            /// one stripe, k x the record size) takes the coded plan, not copies: acknowledged `PartStaged` with its
+            /// stripe committed by the part commit (one StripeDescriptor `0x25` row, scheme 0x8001, k 4, m 2, covering
+            /// the part's 1000 bytes), four 250-byte data records on four distinct pools and two parity records on the
+            /// other two, one record and one placement each, member `i` on pool `i` (CP-014's scan finds one record
+            /// on each of the six pools; the oracle is the scan and the decoded descriptor, not the rows alone). After
+            /// CompleteMultipartUpload (which references the part manifest unchanged), the object reads back exact
+            /// with every pool open and with EVERY pair of the six pools lost. DENY: with three pools lost (beyond m)
+            /// the GET is refused `IO_INTEGRITY_FAILURE` and no byte is released. Before B1 this part was 3 copies.
+            #[test]
+            fn s412_b1_a_coded_part_is_4_plus_2_and_reads_back_after_complete_with_any_two_pools_lost()
+             {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-coded", RECORD_PATH);
+                let len = body.len() as u64;
+                let descriptors = mem.rows_of::<StripeDescriptorBody>();
+                assert_eq!(descriptors.len(), 1, "one StripeDescriptor (0x25) row");
+                let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+                assert_eq!(
+                    (d.coding_scheme, d.k, d.m),
+                    (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2)
+                );
+                assert_eq!(d.stripe_data_length, len, "the stripe is the whole part");
+                assert_eq!(d.fragment_length, 250);
+                assert_eq!(d.members.len(), 6);
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    6,
+                    "4 data and 2 parity records, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    assert_eq!(s.stripe_id, d.stripe_id.to_vec(), "member {i}: the stripe");
+                    assert_eq!(
+                        e.record_id,
+                        d.members[i].record_id.to_vec(),
+                        "the descriptor names member {i}'s record"
+                    );
+                    assert_eq!(e.placements.len(), 1, "member {i}: one placement");
+                    // member i on pool i: data 0..4 on four distinct pools, parity on pools 4 and 5
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: one record on each of the six pools, the descriptor's member there
+                let scanned = rt.block_on(on_pools(&bed));
+                for (i, held) in scanned.iter().enumerate() {
+                    assert_eq!(held.len(), 1, "pool {i} holds one record");
+                    assert_eq!(
+                        held[0].as_bytes(),
+                        &d.members[i].record_id,
+                        "pool {i} holds member {i}"
+                    );
+                }
                 let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 1, "(b) an UploadPart, completed");
+                assert!(
+                    m.coded && m.descriptors == 1 && m.data == 4 && m.parity == 2,
+                    "coded 4+2, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..6 {
+                    for b in a + 1..6 {
+                        let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [3, 4, 5], [0, 2, 5]] {
+                    let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
+            /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
+            /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
+            /// bytes, larger than one stripe (`ec_limits` answers `MultiStripe`), is never coded and never one copy:
+            /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
+            /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
+            #[test]
+            fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
+                use nv_stx_object_io::pipeline::ec::{EcPlain, ec_limits};
+
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, ec_plain_measure,
+                };
+
+                let limits = EngineLimits {
+                    record_size: 128,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    ec_limits(1000, 4, &limits).map(|_| ()),
+                    Err(EcPlain::MultiStripe),
+                    "harness: the part is over one stripe"
+                );
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                assert_three_copies(&m, 8, "a part over one stripe, completed");
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
@@ -8490,6 +8629,7 @@ mod bed_rerun {
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
+                            bypass_governance: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -8610,6 +8750,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -8807,6 +8948,7 @@ mod bed_rerun {
                         removed_event_id: Some(tid(0x68)),
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9043,6 +9185,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],

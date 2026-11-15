@@ -127,8 +127,14 @@ fn statement() -> TenantBootstrap {
         nonce: [0x9E; 16],
         issued_at_ms: NOW_MS - 60_000,
         not_after_ms: NOW_MS + 600_000,
+        root_login: "acme-admin".to_owned(),
+        root_password_phc: PHC.to_owned(),
     }
 }
+
+/// A test-only Argon2id PHC verifier (the default policy's parameters). The codec bounds its length only; the policy
+/// check is storage's.
+const PHC: &str = "$argon2id$v=19$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 /// A statement built by hand, past `sign_bootstrap`'s checks: `extra` adds payload entries, `content_type` replaces the
 /// header's.
@@ -157,6 +163,8 @@ fn payload(s: &TenantBootstrap, extra: &[(u64, DValue)]) -> DValue {
         (DValue::Uint(8), DValue::Bytes(s.nonce.to_vec())),
         (DValue::Uint(9), DValue::Uint(s.issued_at_ms)),
         (DValue::Uint(10), DValue::Uint(s.not_after_ms)),
+        (DValue::Uint(11), t(&s.root_login)),
+        (DValue::Uint(12), t(&s.root_password_phc)),
     ];
     m.extend(extra.iter().map(|(n, v)| (DValue::Uint(*n), v.clone())));
     DValue::Map(m)
@@ -385,7 +393,7 @@ fn deny_a_decision_content_type_an_unknown_key_or_a_changed_byte() {
 
     let extra = raw(
         &statement(),
-        &[(11, DValue::Uint(1))],
+        &[(13, DValue::Uint(1))],
         CONTENT_TYPE,
         &w.boot,
     );
@@ -425,4 +433,72 @@ fn bootstrap_realm_id_is_the_pinned_domain_separated_hash() {
     assert_eq!(b.as_bytes(), &hex("a529d97a9b68ede821c735e0a4d4b073"));
     assert_ne!(a, b);
     assert_ne!(a.as_bytes(), &[0x11; 16]);
+}
+
+/// (P9 root login) DENY: keys 11 `root_login` and 12 `root_password_phc` are required, text, and bounded (a missing key,
+/// a wrong type, an empty or over-long value refuses the whole statement), and `Debug` never prints either. ALLOW: the
+/// statement with both round-trips (see [`allow_a_statement_from_the_bootstrap_member`]).
+#[test]
+fn deny_a_statement_without_a_root_login_or_verifier() {
+    let w = World::new();
+    let b = w.bundle();
+    let without = |drop: u64| {
+        let DValue::Map(m) = payload(&statement(), &[]) else {
+            unreachable!()
+        };
+        let m = m
+            .into_iter()
+            .filter(|(k, _)| *k != DValue::Uint(drop))
+            .collect();
+        let mut h = Sign1Header::new(CoseAlg::Es256);
+        h.content_type = Some(CONTENT_TYPE.to_owned());
+        sign1(&h, &DValue::Map(m), b"", signer(&w.boot)).unwrap()
+    };
+    for drop in [11, 12] {
+        assert_eq!(
+            verify_bootstrap(&without(drop), &b, NOW_MS).unwrap_err(),
+            BootstrapError::Malformed("required key missing"),
+            "key {drop} missing"
+        );
+    }
+    let mut empty = statement();
+    empty.root_password_phc = String::new();
+    assert!(matches!(
+        sign_bootstrap(&empty, signer(&w.boot)).unwrap_err(),
+        BootstrapError::Malformed(_)
+    ));
+    let mut long = statement();
+    long.root_password_phc = "$".repeat(nv_stx_identity::bootstrap::MAX_PHC_LEN + 1);
+    assert!(matches!(
+        sign_bootstrap(&long, signer(&w.boot)).unwrap_err(),
+        BootstrapError::Malformed(_)
+    ));
+    let mut no_login = statement();
+    no_login.root_login = String::new();
+    assert!(matches!(
+        sign_bootstrap(&no_login, signer(&w.boot)).unwrap_err(),
+        BootstrapError::Malformed(_)
+    ));
+    // a verifier given as bytes, not text
+    let DValue::Map(mut m) = payload(&statement(), &[]) else {
+        unreachable!()
+    };
+    for e in &mut m {
+        if e.0 == DValue::Uint(12) {
+            e.1 = DValue::Bytes(PHC.as_bytes().to_vec());
+        }
+    }
+    let mut h = Sign1Header::new(CoseAlg::Es256);
+    h.content_type = Some(CONTENT_TYPE.to_owned());
+    let bytes = sign1(&h, &DValue::Map(m), b"", signer(&w.boot)).unwrap();
+    assert_eq!(
+        verify_bootstrap(&bytes, &b, NOW_MS).unwrap_err(),
+        BootstrapError::Malformed("expected text")
+    );
+    // never printed
+    let shown = format!("{:?}", statement());
+    assert!(
+        !shown.contains("argon2id") && !shown.contains("acme-admin"),
+        "{shown}"
+    );
 }
