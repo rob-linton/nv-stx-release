@@ -2591,6 +2591,125 @@ fn bucket_limits_are_the_owners_and_never_reach_another_namespace() {
     }
 }
 
+/// (S4.7 slice 3) A NamespaceRoleBinding `0x43` body for `subject` holding `role` at `scope` (tenant, namespace).
+fn binding(
+    subject: nv_stx_metadata::records::role_binding::binding_subject::Subject,
+    role: [u8; 16],
+    scope: ([u8; 16], [u8; 16]),
+) -> nv_stx_metadata::records::role_binding::NamespaceRoleBinding {
+    use nv_stx_metadata::records::role_binding::{
+        BindingScope, BindingScopeKind, NamespaceRoleBinding, RoleBindingState,
+    };
+    NamespaceRoleBinding {
+        binding_id: vec![0xB1; 16],
+        subject: Some(subject),
+        role_id: role.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::Namespace as i32,
+            tenant_id: scope.0.to_vec(),
+            namespace_id: scope.1.to_vec(),
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: OWNER.to_vec(),
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: None,
+    }
+}
+
+/// S4.7 slice 3 (SEAM-14 §3.9, §3.11.1; the XO's integrate-first slice): `namespace.admin` reaches the bucket limits on
+/// the live route. The member's own Active binding arrives in read #2's answer (SEAM-03 `PolicyStateAnswer` field 11)
+/// and the owner-only evaluator allows the limits actions through `rbac::effective_permission`.
+/// ALLOW: a member who does not own the bucket, holding `namespace.admin` on the endpoint's namespace, is authorized for
+/// GetBucketLimits and PutBucketLimits.
+/// DENY (the same member, the same requests, 403 `AUZ_DENIED` at authorization): no binding (the owner-only test
+/// above); `namespace.key-admin` instead; `namespace.admin` with a time bound (no trusted time reaches the decision) or
+/// a `not_after_ns`; on another namespace; held by another principal; held by a group the member may belong to.
+#[test]
+fn namespace_admin_reaches_the_bucket_limits_and_nothing_else_does() {
+    use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
+    use nv_stx_metadata::records::role_binding::{
+        BindingCondition, binding_condition::Condition, binding_subject::Subject,
+    };
+    let other = || Subject::PrincipalId(OTHER.to_vec());
+    let lim0 = Some("\"lim-0\"");
+    let reqs = || {
+        vec![
+            (
+                limits_req("GET", "own", OTHER_KEY, OTHER_SECRET, None, 0),
+                Vec::new(),
+            ),
+            (
+                limits_req(
+                    "PUT",
+                    "own",
+                    OTHER_KEY,
+                    OTHER_SECRET,
+                    lim0,
+                    LIMITS_UNSET.len(),
+                ),
+                LIMITS_UNSET.to_vec(),
+            ),
+        ]
+    };
+    // ALLOW
+    let mut w = world();
+    w.role_bindings = vec![(A, binding(other(), ROLE_NAMESPACE_ADMIN, (T, A)))];
+    let (a, _, _) = answers_with_bodies("p-ns-admin-limits", w, reqs());
+    assert_eq!(a[0].op, Some(S3OperationId::GetBucketLimits));
+    assert_authorized(&a[0], "namespace.admin's GetBucketLimits");
+    assert_eq!(a[1].op, Some(S3OperationId::PutBucketLimits));
+    assert_authorized(&a[1], "namespace.admin's PutBucketLimits");
+    // DENY
+    let mut timed = binding(other(), ROLE_NAMESPACE_ADMIN, (T, A));
+    timed.conditions = vec![BindingCondition {
+        condition: Some(Condition::NotAfterMs(4_102_444_800_000)),
+    }];
+    let mut expiring = binding(other(), ROLE_NAMESPACE_ADMIN, (T, A));
+    expiring.not_after_ns = Some(4_102_444_800_000_000_000);
+    let cases = [
+        (
+            "namespace.key-admin",
+            binding(other(), ROLE_NAMESPACE_KEY_ADMIN, (T, A)),
+        ),
+        ("a time-bound namespace.admin", timed),
+        ("an expiring namespace.admin", expiring),
+        (
+            "namespace.admin on another namespace",
+            binding(other(), ROLE_NAMESPACE_ADMIN, (T, B)),
+        ),
+        (
+            "another principal's namespace.admin",
+            binding(
+                Subject::PrincipalId(vec![0x53; 16]),
+                ROLE_NAMESPACE_ADMIN,
+                (T, A),
+            ),
+        ),
+        (
+            "a group's namespace.admin",
+            binding(
+                Subject::GroupId(vec![0x61; 16]),
+                ROLE_NAMESPACE_ADMIN,
+                (T, A),
+            ),
+        ),
+    ];
+    for (what, b) in cases {
+        let mut w = world();
+        w.role_bindings = vec![(A, b)];
+        let (a, _, _) = answers_with_bodies("p-ns-admin-limits-deny", w, reqs());
+        for x in &a {
+            assert_refused(x, 403, "AccessDenied", what);
+            assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+            assert_eq!(x.stage, Stage::Authz, "{what}");
+        }
+    }
+}
+
 /// [`grant_script`] for the bucket-limits operations (SEAM-21 slice 1), answering a `Bucket` `Dispatch` the way storage
 /// does (`exec/serve.rs` `get_bucket_limits` / `put_bucket_limits`) over a bucket whose limits document is at
 /// generation 3: a `GET_LIMITS` is `BucketDone` with [`LIMITS_VIEW`] and no commit; a `PUT_LIMITS` naming another

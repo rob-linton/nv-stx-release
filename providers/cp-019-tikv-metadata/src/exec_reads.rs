@@ -990,6 +990,9 @@ async fn owner_snapshot<P: PolicySnapshot, G: GuardStandIns>(
     .map_err(|_| super::error(nv_stx_errors::err::ERR_INTERNAL))?;
     Ok(Some((
         AuthzSnapshot {
+            // S4.7 slice 3 (#2293): role bindings grant only the bucket limits so far, never a source's owner read
+            // (S3.5); `None` leaves the role path closed, as the search snapshot does
+            role_grants: None,
             scope: *scope,
             bucket: Some(id),
             policy_generation,

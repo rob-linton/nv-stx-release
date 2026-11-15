@@ -202,7 +202,8 @@ impl JobHandle {
     }
 
     /// Records `progress` (at most [`CHECKPOINT_MAX`] bytes, refused before sending otherwise) as the job's checkpoint
-    /// (method 0x0008), replacing the last one. Errors as for [`Self::heartbeat`].
+    /// (method 0x0008), replacing the last one. Errors as for [`Self::heartbeat`]. The host writes at most one checkpoint
+    /// per job attempt per second; a sooner one is refused (`EXT_DEPENDENCY_UNAVAILABLE`) and not recorded.
     pub fn checkpoint(&self, progress: &[u8]) -> Result<(), HostError> {
         rt::checkpoint(&self.0, progress).map_err(HostError::from_rt)
     }
