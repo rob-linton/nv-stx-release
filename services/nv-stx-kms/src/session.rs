@@ -63,8 +63,8 @@ use nv_stx_kms_core::policy::{
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
 use nv_stx_kms_core::state::records::KeyMaterialRef;
-use nv_stx_kms_core::state::store::{NamespaceRoots, StoreView};
-use nv_stx_kms_core::state::{EntryContext, Store, ViewContext};
+use nv_stx_kms_core::state::store::{NamespaceRoots, StoreView, WithFirstUseBep};
+use nv_stx_kms_core::state::{EntryContext, Store, StoreError, ViewContext};
 use nv_stx_kms_proto::envelope::WrappedDek;
 use nv_stx_kms_proto::frame::{
     self, DEFAULT_MAX_BODY, FrameError, FrameHeader, HEADER_LEN, encode_frame,
@@ -800,6 +800,10 @@ impl Session<'_> {
     /// decides the batch once with no key operation (a refused requester causes none), then generates and wraps the
     /// DEKs under that exact version through CP-022 and decides the proposal carrying their `wrapped_digest`; a grant
     /// exists once its pool lease record commits, and only then do the DEKs leave, in a `SECRET_BODY` frame.
+    ///
+    /// First use (WP-M0-20 task 4c slice 2c): for a BEP the store does not hold, the batch may create it, pinned to
+    /// the registered default of a security domain of this session's namespace (`StoreView::first_use_bep`); the BEP
+    /// commits with the pool lease record and never changes after. `UnwrapDeks` never creates one.
     fn issue_dek_batch(
         &self,
         a: &Admitted,
@@ -823,7 +827,19 @@ impl Session<'_> {
         let index = applied.checked_add(1).ok_or("entry index overflow")?;
         let ctx = self.auth.view_ctx(index, at);
         let store = self.auth.store()?;
-        let view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
+        let store_view = store.view(ctx).map_err(|e| format!("store view: {e}"))?;
+        // WP-M0-20 task 4c slice 2c (XO rulings of 13 Nov 2026, option (B)): a BEP the store does not hold is created at
+        // this first lease only for a security domain registered (op 0x0201) to this session's own namespace and only
+        // at its registered default suite; otherwise nothing is pending and the batch is refused as before. The
+        // decision sees the pending BEP; it is written only with the pool lease record the grant commits, after
+        // `record_pool_lease` checks every rule again in that transaction.
+        let session_scope = a
+            .scope
+            .as_ref()
+            .and_then(|s| s.namespace_scope().ok().flatten());
+        let first_use =
+            session_scope.and_then(|s| store_view.first_use_bep(&s, &domain, bep, suite_code));
+        let view = WithFirstUseBep::new(&store_view, first_use.as_ref());
         // the leader fixes the exact version before wrapping (a batch proposal is never CurrentForWrite); with no
         // current version, a key ID that cannot exist reads as missing at row 6, so the earlier rows still refuse
         // first, in table order
@@ -864,7 +880,7 @@ impl Session<'_> {
         match decide_lease(&view, &proposal([0u8; 32])?) {
             LeaseDecision::Granted { .. } => {}
             LeaseDecision::Denied(status, detail) => {
-                if let Some(fault) = view.fault() {
+                if let Some(fault) = store_view.fault() {
                     tracing::error!(code = fault.code().unwrap_or("-"), error = %fault, "a store read failed");
                 }
                 tracing::info!(status = status.name(), row = ?detail.row, "IssueDekBatch refused");
@@ -873,10 +889,11 @@ impl Session<'_> {
             other => return Err(format!("a DekBatch decided as {other:?}")),
         }
         let version = version.ok_or("a batch granted without a current version")?;
+        // the stored BEP, or the pending first-use one the decision granted on (the registered default's suite)
         let profile = view
             .bep(&scope, bep)
             .ok_or("a batch granted without its BEP")?;
-        let record = view
+        let record = store_view
             .version_record(&scope, version.key.key_id(), version.key.version())
             .map_err(|e| format!("version record: {e}"))?
             .ok_or("a batch granted without its version record")?;
@@ -897,7 +914,7 @@ impl Session<'_> {
         let deks = match pool::issue(&self.auth.roots, &record, wrap_ctx, count) {
             Ok(d) => d,
             Err(status) => {
-                drop(view);
+                drop(store_view);
                 tracing::warn!(
                     status = status.name(),
                     "IssueDekBatch refused: custody could not issue the batch"
@@ -941,22 +958,36 @@ impl Session<'_> {
                 let version_state = view
                     .version(&scope, *record.key.key_id(), record.key.version())
                     .map(|v| v.state);
-                if let Some(fault) = view.fault() {
+                if let Some(fault) = store_view.fault() {
                     return Err(format!("store read: {fault}"));
                 }
-                drop(view);
+                drop(store_view);
                 let mut grant = lease_grant(version_state, &record, renew_after_ms)?;
-                if let Err(e) = store.record_lease(&ctx.entry, &record) {
-                    drop(applied);
-                    let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
-                    tracing::error!(
-                        code = e.code().unwrap_or("-"),
-                        error = %e,
-                        status = status.name(),
-                        "IssueDekBatch refused: the pool lease record did not commit"
-                    );
-                    // the DEKs are dropped (their locked slots are wiped) and never sent
-                    return Ok(refusal(status, None));
+                // SEAM-02 INV-DM-13: a first-use BEP commits with the pool lease or not at all, and never changes after
+                match store.record_pool_lease(&ctx.entry, &record, first_use.as_ref()) {
+                    Ok(true) => tracing::info!(
+                        entry = index,
+                        "IssueDekBatch created the bucket's BEP projection at its first lease"
+                    ),
+                    Ok(false) => {}
+                    Err(e) => {
+                        drop(applied);
+                        let status = match &e {
+                            // a first-use rule no longer held inside the transaction: refused as an unknown BEP
+                            StoreError::Conflict(_) if first_use.is_some() => {
+                                KeyStatus::NamespaceMismatch
+                            }
+                            e => e.key_status().unwrap_or(KeyStatus::KeyUnavailable),
+                        };
+                        tracing::error!(
+                            code = e.code().unwrap_or("-"),
+                            error = %e,
+                            status = status.name(),
+                            "IssueDekBatch refused: the pool lease record did not commit"
+                        );
+                        // the DEKs are dropped (their locked slots are wiped) and never sent
+                        return Ok(refusal(status, None));
+                    }
                 }
                 *applied = index;
                 drop(applied);

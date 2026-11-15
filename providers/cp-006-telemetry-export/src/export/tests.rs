@@ -998,3 +998,361 @@ fn trust_anchors_come_from_a_pem_file() {
     assert!(anchors_from_env(|k| (k == ENV_TRUST_ANCHORS).then(|| missing.clone())).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- S4.22 S4: R2 audit delivery (`crate::audit`) against the same in-process TLS doubles ----
+
+mod r2_delivery {
+    use super::*;
+    use crate::audit::{AuditDelivery, AuditHost, Delivered, deliver_audit};
+    use nv_stx_telemetry::audit::batch::ChainStart;
+    use nv_stx_telemetry::export::r2::{
+        AckOutcome, AuditAckRequest, AuditAckResponse, AuditBatchesRequest, AuditBatchesResponse,
+        AuditPosition, seal_j1,
+    };
+
+    /// A stand-in digest for sealing test batches (the codec checks shape, not the hash; nothing here verifies it).
+    fn fake_sha(b: &[u8]) -> [u8; 32] {
+        let mut o = [0u8; 32];
+        for (i, x) in b.iter().enumerate() {
+            o[i % 32] ^= x.wrapping_add(u8::try_from(i % 251).unwrap());
+        }
+        o
+    }
+
+    /// `n` sealed J1 batches of one event each, chained from the genesis.
+    fn batches(n: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut at = ChainStart::GENESIS;
+        for s in 1..=n {
+            let sealed = seal_j1(
+                at,
+                &[(s * 2, vec![u8::try_from(s).unwrap(); 40])],
+                [9; 16],
+                1,
+                1,
+                fake_sha,
+            )
+            .unwrap();
+            at = nv_stx_telemetry::export::r2::after(&sealed[0].0).unwrap();
+            out.push(sealed[0].1.clone());
+        }
+        out
+    }
+
+    fn digest_of(bytes: &[u8]) -> Vec<u8> {
+        decode_batch_bytes(bytes).1
+    }
+
+    fn decode_batch_bytes(bytes: &[u8]) -> (u64, Vec<u8>) {
+        let b = nv_stx_telemetry::audit::batch::decode_batch(bytes).unwrap();
+        (b.batch_seq, b.batch_digest)
+    }
+
+    /// A host double: serves `stored` after its cursor and moves the cursor on a `Durable` for the exact digest of
+    /// the next batch (the host rule itself is the agent's, tested there); every ack is recorded.
+    struct Host {
+        stored: Vec<Vec<u8>>,
+        cursor: Mutex<u64>,
+        acks: Mutex<Vec<AuditAckRequest>>,
+    }
+
+    impl Host {
+        fn new(stored: Vec<Vec<u8>>) -> Self {
+            Self {
+                stored,
+                cursor: Mutex::new(0),
+                acks: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AuditHost for Host {
+        fn batches(&self, req: &AuditBatchesRequest) -> Result<AuditBatchesResponse, String> {
+            let c = *self.cursor.lock().unwrap();
+            Ok(AuditBatchesResponse {
+                cursor: Some(AuditPosition {
+                    batch_seq: c,
+                    batch_digest: Vec::new(),
+                }),
+                batches: self
+                    .stored
+                    .iter()
+                    .skip(usize::try_from(c).unwrap())
+                    .take(usize::try_from(req.max_count).unwrap())
+                    .cloned()
+                    .collect(),
+            })
+        }
+
+        fn ack(&self, req: &AuditAckRequest) -> Result<AuditAckResponse, String> {
+            self.acks.lock().unwrap().push(req.clone());
+            let mut c = self.cursor.lock().unwrap();
+            let next = self.stored.get(usize::try_from(*c).unwrap());
+            let advanced = req.outcome == AckOutcome::Durable as i32
+                && req.batch_seq == *c + 1
+                && next.is_some_and(|b| digest_of(b) == req.batch_digest);
+            if advanced {
+                *c += 1;
+            }
+            Ok(AuditAckResponse {
+                advanced,
+                cursor: Some(AuditPosition {
+                    batch_seq: *c,
+                    batch_digest: Vec::new(),
+                }),
+                hold: if advanced {
+                    String::new()
+                } else {
+                    "held".into()
+                },
+            })
+        }
+    }
+
+    /// The `CONFIG_APPLY` body of an `otlp` metrics sink and a `siem` R2 sink at `r2_endpoint`.
+    fn r2_config(r2_endpoint: &str) -> Vec<u8> {
+        let specs = [
+            SinkSpec {
+                name: "otel",
+                kind: "otlp",
+                endpoint: "https://127.0.0.1:9/m",
+                planes: &["metrics"],
+                audit_ack: "none",
+            },
+            SinkSpec {
+                name: "siem",
+                kind: "siem",
+                endpoint: r2_endpoint,
+                planes: &["audit"],
+                audit_ack: "durable",
+            },
+        ];
+        channel::encode_config(&SinkSet::configure(ScopeKind::System, &specs).unwrap())
+    }
+
+    fn delivery(port: u16) -> Mutex<AuditDelivery> {
+        let mut d = AuditDelivery::default();
+        assert_eq!(
+            d.apply(4, &r2_config(&format!("https://127.0.0.1:{port}/r2"))),
+            1
+        );
+        Mutex::new(d)
+    }
+
+    fn receipt(digest: &[u8], receipt: &str) -> Vec<u8> {
+        let hex: String = digest.iter().map(|x| format!("{x:02x}")).collect();
+        let body = format!(
+            r#"{{"batch_digest":"{hex}","receipt":"{receipt}","retained_until":"2027-11-15T00:00:00Z"}}"#
+        );
+        answer("200 OK", "", Some("application/json"), body.as_bytes())
+    }
+
+    /// ALLOW: a `200` echoing the exact digest with a receipt is `Durable`: the sink got the stored bytes exactly
+    /// (`POST` to the endpoint's own path), the host got a `Durable` ack with the receipt, and the next batch followed.
+    /// The metrics exporter's spool is untouched (audit never enters it).
+    #[test]
+    fn deliver_audit_durable_advances_and_sends_the_exact_bytes() {
+        let pki = pki();
+        let stored = batches(2);
+        let c = collector(
+            &pki,
+            vec![
+                receipt(&digest_of(&stored[0]), "r-1"),
+                receipt(&digest_of(&stored[1]), "r-2"),
+            ],
+        );
+        let t = test_env(
+            Arc::new(LoopbackOnly::default()),
+            Arc::new(Stub(vec![])),
+            &pki.ca,
+        );
+        let d = delivery(c.port);
+        let mut metrics = Exporter::default();
+        metrics.apply(4, &r2_config(&format!("https://127.0.0.1:{}/r2", c.port)));
+        let host = Host::new(stored.clone());
+        let rounds = deliver_audit(&d, &host, &t.env);
+        c.thread.join().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!((rounds[0].advanced, rounds[0].stopped.clone()), (2, None));
+        let seen = c.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].head.starts_with("POST /r2 HTTP/1.1\r\n"),
+            "{}",
+            seen[0].head
+        );
+        assert_eq!(seen[0].body, stored[0], "the stored bytes, byte for byte");
+        assert_eq!(seen[1].body, stored[1]);
+        let acks = host.acks.lock().unwrap().clone();
+        assert_eq!(acks.len(), 2);
+        assert_eq!(acks[0].outcome, AckOutcome::Durable as i32);
+        assert_eq!(acks[0].batch_digest, digest_of(&stored[0]));
+        assert_eq!(acks[0].receipt, b"r-1");
+        assert_eq!(acks[0].retained_until, "2027-11-15T00:00:00Z");
+        assert_eq!(*host.cursor.lock().unwrap(), 2);
+        // SEAM-18 INV-TEL-06: the metrics spool holds nothing of audit
+        assert!(metrics.status().iter().all(|s| s.backlog_bytes == 0));
+        assert_eq!(
+            metrics.status().len(),
+            1,
+            "the R2 sink is not a metrics sink"
+        );
+    }
+
+    /// One outcome that is not `Durable`: the host is told, its cursor stays, the next batch is not sent and the sink
+    /// backs off.
+    fn held(script: impl Fn(&[u8]) -> Vec<u8>, want: &Delivered, ack: Option<AckOutcome>) {
+        let pki = pki();
+        let stored = batches(2);
+        let c = collector(&pki, vec![script(&digest_of(&stored[0]))]);
+        let t = test_env(
+            Arc::new(LoopbackOnly::default()),
+            Arc::new(Stub(vec![])),
+            &pki.ca,
+        );
+        let d = delivery(c.port);
+        let host = Host::new(stored);
+        let rounds = deliver_audit(&d, &host, &t.env);
+        c.thread.join().unwrap();
+        assert_eq!(rounds[0].advanced, 0);
+        assert_eq!(rounds[0].stopped.as_ref(), Some(want));
+        assert_eq!(
+            c.seen.lock().unwrap().len(),
+            1,
+            "the next batch is not sent"
+        );
+        let acks = host.acks.lock().unwrap().clone();
+        assert_eq!(
+            acks.iter().map(|a| a.outcome).collect::<Vec<_>>(),
+            ack.map(|a| a as i32).into_iter().collect::<Vec<_>>()
+        );
+        assert_eq!(*host.cursor.lock().unwrap(), 0);
+        // backing off: the next round is not due yet, so nothing is asked or sent
+        let again = deliver_audit(&d, &host, &t.env);
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    /// DENY: a `202` is `Received`, reported, never durable.
+    #[test]
+    fn deliver_audit_received_never_advances() {
+        held(
+            |_| answer("202 Accepted", "", None, b""),
+            &Delivered::Received,
+            Some(AckOutcome::Received),
+        );
+    }
+
+    /// DENY: a `400` is `Rejected`, reported.
+    #[test]
+    fn deliver_audit_rejected_never_advances() {
+        held(
+            |_| answer("400 Bad Request", "", None, b""),
+            &Delivered::Rejected,
+            Some(AckOutcome::Rejected),
+        );
+    }
+
+    /// DENY: a `200` echoing another digest is not `Durable` (ruling Q6: any other 2xx is `Received`).
+    #[test]
+    fn deliver_audit_wrong_digest_is_received_not_durable() {
+        held(
+            |_| receipt(&[0x5A; 32], "r-x"),
+            &Delivered::Received,
+            Some(AckOutcome::Received),
+        );
+    }
+
+    /// DENY: a `503` is retried after the backoff and never acknowledged at all.
+    #[test]
+    fn deliver_audit_unavailable_is_retried_without_an_ack() {
+        held(
+            |_| answer("503 Service Unavailable", "Retry-After: 2\r\n", None, b""),
+            &Delivered::Retry(Some(Duration::from_secs(2))),
+            None,
+        );
+    }
+
+    /// The Q6 receipt rules: a receipt over 512 bytes, a malformed body, a missing member or an uppercase digest is
+    /// never `Durable`.
+    #[test]
+    fn a_receipt_is_durable_only_in_its_exact_form() {
+        let d = [0xAB; 32];
+        let hex: String = d.iter().map(|x| format!("{x:02x}")).collect();
+        let resp = |body: String| http::Response {
+            status: 200,
+            content_type: Some("application/json".into()),
+            retry_after_s: None,
+            body: body.into_bytes(),
+        };
+        let good = format!(
+            r#" {{ "batch_digest" : "{hex}", "receipt":"r1", "retained_until":"2027-11-15T00:00:00Z" }} "#
+        );
+        assert_eq!(
+            crate::audit::classify(&resp(good), &d),
+            Delivered::Durable {
+                receipt: b"r1".to_vec(),
+                retained_until: "2027-11-15T00:00:00Z".into()
+            }
+        );
+        for bad in [
+            format!(
+                r#"{{"batch_digest":"{hex}","receipt":"{}","retained_until":"2027-11-15T00:00:00Z"}}"#,
+                "x".repeat(513)
+            ),
+            format!(
+                r#"{{"batch_digest":"{hex}","receipt":"r","retained_until":"2027-11-15T00:00:00Z""#
+            ),
+            format!(r#"{{"batch_digest":"{hex}","receipt":"r"}}"#),
+            format!(
+                r#"{{"batch_digest":"{}","receipt":"r","retained_until":"2027-11-15T00:00:00Z"}}"#,
+                hex.to_uppercase()
+            ),
+            format!(
+                r#"{{"batch_digest":"{hex}","receipt":"r","retained_until":"2027-11-15T00:00:00Z","receipt":"s"}}"#
+            ),
+            format!(
+                r#"{{"batch_digest":"{hex}","receipt":1,"retained_until":"2027-11-15T00:00:00Z"}}"#
+            ),
+        ] {
+            assert_eq!(
+                crate::audit::classify(&resp(bad.clone()), &d),
+                Delivered::Received,
+                "{bad}"
+            );
+        }
+    }
+
+    /// Configuration: only a `siem` sink with an `AuditSinkGrant` is delivered to; a stale generation changes nothing;
+    /// a refused newer body drops every R2 sink (fail closed).
+    #[test]
+    fn r2_sinks_come_only_from_audit_grants() {
+        let mut d = AuditDelivery::default();
+        assert_eq!(
+            d.apply(1, &config_body("https://127.0.0.1:9")),
+            0,
+            "an otlp sink is no R2 sink"
+        );
+        let worm = channel::encode_config(
+            &SinkSet::configure(
+                ScopeKind::System,
+                &[SinkSpec {
+                    name: "worm",
+                    kind: "worm_s3",
+                    endpoint: "https://127.0.0.1:9/w",
+                    planes: &["audit"],
+                    audit_ack: "durable",
+                }],
+            )
+            .unwrap(),
+        );
+        assert_eq!(d.apply(2, &worm), 0, "worm_s3 is not delivered to in DEV-3");
+        assert_eq!(d.apply(3, &r2_config("https://127.0.0.1:9/r2")), 1);
+        assert_eq!(d.sink_names(), ["siem"]);
+        assert_eq!(d.apply(2, &config_body("https://127.0.0.1:9")), 1, "stale");
+        assert_eq!(
+            d.apply(5, &[0xff, 0xff]),
+            0,
+            "a refused newer body drops every sink"
+        );
+    }
+}

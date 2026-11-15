@@ -11,8 +11,14 @@
 //! write transaction carries one scope (§3.3); the session's home scope is a value field, checked against the Principal
 //! row read under that scope ([`check_session_chain`]), never trusted alone. Each body's [`Body::check`] refuses a
 //! malformed value (fail closed): a cluster session never names another authority, never carries a restriction this
-//! slice does not enforce, never more than 8 prior refresh hashes, never an unknown state. Nothing here writes; the
-//! issuer is a later slice.
+//! slice does not enforce, never more than 8 prior refresh hashes, never an unknown state, never a malformed commit
+//! identity. Nothing here writes; CP-019's `cluster_issue` is the writer.
+//!
+//! The Session row is the issue's reconcile row (nv-stx5's ruling (b) of 14 November 2026): field 24 `commit_id` records
+//! the issue scope's CommitId, written in the same transaction as its `0x29` index. A row from before that field has
+//! no commit identity and never matches a reconcile ([`ClusterSessionRecord::records_commit`]).
+
+use nv_stx_types::id::CommitId;
 
 use super::publication::{Body, bad, id, opt_id};
 use crate::error::MdCodecError;
@@ -129,6 +135,21 @@ pub struct ClusterSessionRecord {
     /// At most 64.
     #[prost(message, repeated, tag = "23")]
     pub mapped_groups: Vec<MappedGroup>,
+    /// Empty (a row from before the field: no commit identity), or the 16 B non-zero CommitId of the issue that wrote
+    /// the row (append-only, `schema_version` unchanged; nv-stx5's ruling (b) of 14 November 2026).
+    #[prost(bytes = "vec", tag = "24")]
+    pub commit_id: Vec<u8>,
+}
+
+impl ClusterSessionRecord {
+    /// Whether this row records `commit` as the CommitId of the issue that wrote it. A row with no commit identity (from
+    /// before field 24) never matches.
+    #[must_use]
+    pub fn records_commit(&self, commit: &CommitId) -> bool {
+        // SEAM-03 INV-MD-16: (nv-stx5's ruling (b)) the 0x28 row is the issue's reconcile row; an empty field is no
+        // identity, never a wildcard
+        !self.commit_id.is_empty() && self.commit_id.as_slice() == commit.as_bytes()
+    }
 }
 
 /// CredentialHashIndex `0x29` body.
@@ -253,6 +274,8 @@ impl Body for ClusterSessionRecord {
                 return Err(bad("session mapped group expiry is 0"));
             }
         }
+        // SEAM-03 INV-MD-16: (nv-stx5's ruling (b)) a commit identity, when named, is a 16-byte non-zero CommitId
+        opt_id(&self.commit_id, "session commit_id is malformed")?;
         Ok(())
     }
 }

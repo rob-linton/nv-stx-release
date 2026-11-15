@@ -950,7 +950,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 19] = [
+const EVERY_PURPOSE: [ScopePurpose; 21] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -969,6 +969,8 @@ const EVERY_PURPOSE: [ScopePurpose; 19] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::ClusterAccountLookup,
+    ScopePurpose::ClusterSessionIssue,
     ScopePurpose::RoleBindingAdmin,
 ];
 const fn listed(p: ScopePurpose) -> bool {
@@ -991,6 +993,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::ClusterSessionRead
+        | ScopePurpose::ClusterAccountLookup
+        | ScopePurpose::ClusterSessionIssue
         | ScopePurpose::RoleBindingAdmin => true,
     }
 }
@@ -1019,7 +1023,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
     // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well
-    assert_eq!(same, 18);
+    // 20 since the S1.18 issuer: ClusterAccountLookup and ClusterSessionIssue refuse both operations too
+    assert_eq!(same, 20);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1346,3 +1351,7 @@ mod role_binding;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
+#[path = "tests_cluster_issue.rs"]
+mod cluster_issue;
