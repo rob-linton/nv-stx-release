@@ -822,8 +822,22 @@ async fn version_records<T: GuardedTxn>(
     let Some(records) = manifest_records(txn, obj, root).await? else {
         return Ok(None);
     };
+    Ok(Some(with_parity(txn, obj, records).await?))
+}
+
+/// `records` (sorted), with, under the cargo feature `ec-provisional`, the parity members of the stripes they complete
+/// (`stripe_parity`), sorted and deduplicated: a version's records ([`version_records`]) or, S4.12b A2 (review M-2), an
+/// unpublished chunked PUT's staged ones ([`retire_staged_chunks`], [`retire_answered_chunks`]). A chunked PUT's stripe
+/// commits its descriptor and parity rows in the chunk of its last data record, after every earlier chunk, so a stripe
+/// with a descriptor has all its data members staged and its parity retires with them; a stripe whose closing chunk
+/// never committed has no descriptor (its parity has no row: an orphan for the sweep).
+async fn with_parity<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    records: Vec<RecordId>,
+) -> Result<Vec<RecordId>, NvStxError> {
     #[cfg(feature = "ec-provisional")]
-    let records = {
+    {
         let mut records = records;
         let parity = stripe_parity(txn, obj, &records).await?;
         if !parity.is_empty() {
@@ -831,9 +845,13 @@ async fn version_records<T: GuardedTxn>(
             records.sort_unstable();
             records.dedup();
         }
-        records
-    };
-    Ok(Some(records))
+        Ok(records)
+    }
+    #[cfg(not(feature = "ec-provisional"))]
+    {
+        let _ = (txn, obj);
+        Ok(records)
+    }
 }
 
 /// S4.12 M3: why a stripe a version's record names keeps its parity (logged at warn; never an error, nothing flipped).
@@ -2425,16 +2443,16 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
                     staged_page_records(&mut txn, scope, Recheck::Staged(c).obj(), *m).await?,
                 );
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, Recheck::Staged(c).obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => return Ok(Some(0)),
         }
     };
@@ -3398,16 +3416,16 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
             for m in &c.chunks {
                 out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, check.obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => {
                 ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::debug!(

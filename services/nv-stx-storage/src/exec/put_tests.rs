@@ -6867,18 +6867,19 @@ mod bed_rerun {
                 assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
             }
 
-            /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
-            /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
-            /// size. S4.12b A1: `MultiStripe` now means more stripes than one manifest page holds (the stream lane, A2's
-            /// slice), so the 1000-byte body is cut with `record_size = 50`: 5 stripes of 4, 20 records, over the page's
-            /// 16 (at the 4 MiB default: a body over 64 MiB). ALLOW and GET-LOSS (Rob q125): acknowledged as 20
-            /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
-            /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
+            /// EC-PLAIN-CASE (a), a body over one page, through the REAL `route_put_with` (`exec::ec::limits` ->
+            /// `ec_limits`) on six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a
+            /// scaled record size: the 1000-byte body is cut with `record_size = 50` into 5 stripes of 4, 20 records,
+            /// over the page's 16 (at the 4 MiB default: a body over 64 MiB), so the PUT takes the stream lane and is
+            /// published in 2 chunks. S4.12b A2 (expectation changed by design: before A2 this was `MultiStripe`,
+            /// acknowledged as 3 full copies of each record on pools 0, 1 and 2): ALLOW and GET-LOSS, coded as 5 stripes,
+            /// 5 StripeDescriptor rows, 20 data and 10 parity records with one placement each, five records per pool by
+            /// CP-014's scan, one copy of its bytes on disk, read back whole and with its first data record's pool
+            /// lost.
             #[test]
             fn ec_plain_case_a_route_multistripe() {
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    route_wiring,
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(4)
@@ -6891,9 +6892,10 @@ mod bed_rerun {
                     ..RECORD_PATH
                 };
                 assert_eq!(
-                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits).map(|_| ()),
-                    Err(nv_stx_object_io::pipeline::ec::EcPlain::MultiStripe),
-                    "harness: more stripes than one page"
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits)
+                        .map(|l| l.record_size),
+                    Ok(50),
+                    "harness: 20 records, more than one page"
                 );
                 let bed = six_pools("ecp-a-route");
                 let mut plan_built = false;
@@ -6910,7 +6912,20 @@ mod bed_rerun {
                 assert!(plan_built, "harness: the arm built the stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 20, "(a) MultiStripe through the route");
+                assert!(m.coded && m.descriptors == 5, "five stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (20, 10), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![5; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
             }
 
             /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
