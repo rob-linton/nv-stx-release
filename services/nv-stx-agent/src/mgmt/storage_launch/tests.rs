@@ -137,6 +137,26 @@ fn copies_dir(rt: &Path) -> PathBuf {
     rt.join("state/launch")
 }
 
+/// The card's copies, as `lifecycle::serve` builds them: below the state directory (0700), owned by this process.
+fn copies(rt: &Path) -> Arc<LaunchCopies> {
+    std::fs::create_dir_all(rt.join("state")).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::new(LaunchCopies::below(
+        &rt.join("state"),
+        Some(nv_stx_net::proc_ids::current().unwrap()),
+    ))
+}
+
+/// The copy a launch left for `role`, read here independently of the code under test: its bytes, after checking it
+/// is a 0600 file in a 0700 directory.
+fn read_copy(rt: &Path, role: &str) -> Vec<u8> {
+    let dir = copies_dir(rt);
+    let file = dir.join(format!("{role}.token"));
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o600);
+    std::fs::read(file).unwrap()
+}
+
 /// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
 /// of the code under test: the directory 0700, the file 0600, 32 token bytes then the 32 release digest bytes.
 fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
@@ -179,6 +199,8 @@ fn card(admitted: Result<ArtifactDigest, String>) -> Card {
         journal,
         helper: helper.clone(),
         release: Arc::new(StubRelease(admitted)),
+        units: units.clone(),
+        copies: copies(&rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
     };
@@ -491,6 +513,8 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         assert!(!c.scc.holds_launch());
         assert!(matches!(c.resolve(), Err(SccFailure::NotSent)));
         assert!(!dialled(&l));
+        // a launch that did not run, or whose outcome is unknown, leaves no copy to adopt
+        assert!(!copies_dir(&c.rt.0).join("storage.token").exists());
     }
     // a journal with no committed record: nothing queued
     let c = card(Ok(A));
@@ -500,6 +524,8 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         scc: Arc::clone(&c.scc),
         helper: c.helper.clone(),
         release: Arc::new(StubRelease(Ok(A))),
+        units: c.units.clone(),
+        copies: copies(&c.rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
     };
@@ -568,7 +594,8 @@ fn adopt_storage_agent_restart_adopts_the_running_storage_without_a_restart() {
     let t = InstanceToken::generate().unwrap();
     write_copy(&c.rt.0, "storage", t.wire_bytes(), A, 0o600);
     let s = serve(listen(&c.rt.0), t.wire_bytes().to_vec(), 2);
-    let (_, logs) = captured(|| c.launcher.start());
+    let (out, logs) = captured(|| c.launcher.start());
+    assert_eq!(out, AtStart::Launch(Launched::Adopted));
     let ops = unit_ops(&c.requests());
     assert!(
         ops.is_empty(),
@@ -580,6 +607,11 @@ fn adopt_storage_agent_restart_adopts_the_running_storage_without_a_restart() {
         "the adopted launch's token is not held"
     );
     assert!(!logs.contains(&t.env_value()), "the token reached a log");
+    assert!(logs.contains("adopted"), "{logs}");
+    // the copy stands for the next agent start
+    let mut want = t.wire_bytes().to_vec();
+    want.extend_from_slice(&A.0);
+    assert_eq!(read_copy(&c.rt.0, "storage"), want);
     // the held token is the copy's: the storage answering T is used
     assert_eq!(c.resolve().unwrap().status, 200);
     drop(c);
@@ -602,6 +634,10 @@ fn adopt_storage_first_launch_without_a_copy_launches_with_a_fresh_token() {
         assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{active:?}");
         let t = launch_token(&reqs[0]);
         assert!(c.scc.holds_launch());
+        // the launch left the agent's copy of its token and release
+        let mut want = wire(&t);
+        want.extend_from_slice(&A.0);
+        assert_eq!(read_copy(&c.rt.0, "storage"), want, "{active:?}");
         let s = serve(listen(&c.rt.0), wire(&t), 1);
         assert_eq!(c.resolve().unwrap().status, 200);
         drop(c);
@@ -642,12 +678,16 @@ fn adopt_storage_deny_mismatched_copy_restarts_with_a_fresh_token() {
             t2.env_value(),
             "{case}: the running storage's token was reused"
         );
+        // the copy now names the fresh launch
+        let mut want = wire(&fresh);
+        want.extend_from_slice(&A.0);
+        assert_eq!(read_copy(&c.rt.0, "storage"), want, "{case}");
         let l = match s {
             Some(s) => {
                 // the refused storage got Hello only
                 let (l, conns) = s.join().unwrap();
-                assert!(conns.len() <= 1, "{case}: {conns:?}");
-                conns.iter().for_each(hello_only);
+                assert_eq!(conns.len(), 1, "{case}: {conns:?}");
+                hello_only(&conns[0]);
                 l
             }
             None => listen(&c.rt.0),
@@ -657,5 +697,50 @@ fn adopt_storage_deny_mismatched_copy_restarts_with_a_fresh_token() {
         assert_eq!(c.resolve().unwrap().status, 200, "{case}");
         drop(c);
         s.join().unwrap();
+    }
+}
+
+/// DENY (the SEAM-19 co-owner's addendum (1)): a copy that is missing, unreadable, not mode 0600 or not the agent's
+/// counts as a mismatch even though the running storage answers its token T and the unit is active: storage is
+/// restarted with a fresh token and never adopted, and the storage still answering T is refused (Hello only).
+#[test]
+fn adopt_storage_deny_untrusted_copy_restarts_with_a_fresh_token() {
+    let t = InstanceToken::generate().unwrap();
+    let me = nv_stx_net::proc_ids::current().unwrap();
+    let other = nv_stx_net::proc_ids::ProcessIds {
+        euid: me.euid.wrapping_add(1),
+        overflow: me.overflow,
+    };
+    // (case, the copy's file mode, None: no copy at all, the uid the agent trusts)
+    for (case, mode, uid) in [
+        ("missing", None, me),
+        ("mode 0640", Some(0o640), me),
+        ("mode 0644", Some(0o644), me),
+        ("mode 0400", Some(0o400), me),
+        ("unreadable (mode 0000)", Some(0o000), me),
+        ("owned by another uid than the agent's", Some(0o600), other),
+    ] {
+        let mut c = card(Ok(A));
+        *c.units.0.lock().unwrap() = Some(true);
+        if let Some(mode) = mode {
+            write_copy(&c.rt.0, "storage", t.wire_bytes(), A, mode);
+        }
+        c.launcher.copies = Arc::new(LaunchCopies::below(&c.rt.0.join("state"), Some(uid)));
+        let s = serve(listen(&c.rt.0), t.wire_bytes().to_vec(), 1);
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Launch(Launched::Held),
+            "{case}"
+        );
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{case}");
+        let fresh = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        // the storage answering the copy's token is not used
+        assert!(matches!(c.resolve(), Err(SccFailure::NotSent)), "{case}");
+        drop(c);
+        let (_, conns) = s.join().unwrap();
+        assert_eq!(conns.len(), 1, "{case}: {conns:?}");
+        hello_only(&conns[0]);
     }
 }

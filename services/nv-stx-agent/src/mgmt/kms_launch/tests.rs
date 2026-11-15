@@ -225,6 +225,7 @@ fn card(records: &[RoleActivation], observed: Observed, active: Option<bool>) ->
         helper: helper.clone(),
         disk: disk.clone(),
         units: units.clone(),
+        copies: copies(&rt.0),
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
     };
@@ -349,6 +350,35 @@ fn relay_against(c: &Card, token: Vec<u8>) -> (Result<Vec<u8>, RelayError>, Vec<
 /// `launch/` on a card).
 fn copies_dir(rt: &Path) -> PathBuf {
     rt.join("state/launch")
+}
+
+/// The card's copies, as `lifecycle::serve` builds them: below the state directory (0700), owned by this process.
+fn copies(rt: &Path) -> Arc<LaunchCopies> {
+    std::fs::create_dir_all(rt.join("state")).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    Arc::new(LaunchCopies::below(
+        &rt.join("state"),
+        Some(nv_stx_net::proc_ids::current().unwrap()),
+    ))
+}
+
+/// The copy a launch left for kms, read here independently of the code under test: its bytes, after checking it is a
+/// 0600 file in a 0700 directory; `None` when there is none.
+fn read_copy(rt: &Path) -> Option<Vec<u8>> {
+    let dir = copies_dir(rt);
+    let file = dir.join("kms.token");
+    if !file.exists() {
+        return None;
+    }
+    assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
+    assert_eq!(std::fs::metadata(&file).unwrap().mode() & 0o7777, 0o600);
+    Some(std::fs::read(file).unwrap())
+}
+
+fn copy_of(hex: &str, release: ArtifactDigest) -> Option<Vec<u8>> {
+    let mut v = wire(hex);
+    v.extend_from_slice(&release.0);
+    Some(v)
 }
 
 /// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
@@ -567,6 +597,7 @@ fn b_deny_helper_refusal_holds_no_launch_and_the_relay_is_unavailable() {
     );
     assert_eq!(c.launcher.launch(2, A), Launched::Held);
     assert!(c.scc.holds_launch());
+    assert!(read_copy(&c.rt.0).is_some());
     c.answer(vec![Answered::Refused(
         Some("DEP_HELPER_REFUSED".into()),
         "journal_seq 2 is not role kms's current active RoleActivation record".into(),
@@ -574,9 +605,14 @@ fn b_deny_helper_refusal_holds_no_launch_and_the_relay_is_unavailable() {
     assert!(matches!(c.launcher.launch(2, A), Launched::NotHeld(_)));
     assert!(!c.scc.holds_launch());
     assert_eq!(c.scc.relay(b"x"), Err(RelayError::Unavailable));
+    // a launch that did not run leaves no copy to adopt
+    assert_eq!(read_copy(&c.rt.0), None);
+    assert_eq!(c.launcher.launch(2, A), Launched::Held);
     c.answer(vec![Answered::NoResult("no result within the wait".into())]);
     assert!(matches!(c.launcher.launch(2, A), Launched::NotHeld(_)));
     assert!(!c.scc.holds_launch());
+    // nor does one whose outcome is unknown
+    assert_eq!(read_copy(&c.rt.0), None);
 }
 
 /// Item 4, the option taken (stop first). DENY: when the stop of nv-stx-kms does not execute, nothing is journalled and
@@ -985,15 +1021,19 @@ fn adopt_kms_agent_restart_adopts_the_running_role_without_a_restart() {
         "an agent restart queued {ops:?} for the running nv-stx-kms (SEAM-19 §3.11 step 8: must not restart \
          running roles)"
     );
-    assert!(
-        matches!(out, AtStart::Reconciled(Reconcile::Nothing, Some(_))),
-        "{out:?}"
+    assert_eq!(
+        out,
+        AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Adopted))
     );
     assert!(
         c.scc.holds_launch(),
         "the adopted launch's token is not held"
     );
     assert!(!logs.contains(&t.env_value()), "the token reached a log");
+    assert!(logs.contains("adopted"), "{logs}");
+    // nothing was journalled, and the copy stands for the next agent start
+    assert_eq!(activations(&c.journal).len(), 1);
+    assert_eq!(read_copy(&c.rt.0), copy_of(&t.env_value(), A));
     // the adoption's proof was one Hello, and nothing else reached the role
     let got = s.join().unwrap();
     assert_eq!(got.len(), 1, "{got:?}");
@@ -1022,6 +1062,8 @@ fn adopt_kms_first_launch_without_a_copy_launches_with_a_fresh_token() {
         assert_eq!(launch_ops(&reqs), [want], "{active:?}");
         let (_, hex) = launch_token(&reqs[0]);
         assert!(c.scc.holds_launch());
+        // the launch left the agent's copy of its token and release
+        assert_eq!(read_copy(&c.rt.0), copy_of(&hex, A), "{active:?}");
         let (r, _) = relay_against(&c, wire(&hex));
         assert_eq!(r.unwrap(), b"kms-result");
     }
@@ -1068,17 +1110,13 @@ fn adopt_kms_deny_mismatched_copy_relaunches_with_a_fresh_token() {
             t2.env_value(),
             "{case}: the running role's token was reused"
         );
+        // the copy now names the fresh launch
+        assert_eq!(read_copy(&c.rt.0), copy_of(&fresh, A), "{case}");
         if let Some(s) = s {
-            // a role the agent reached and refused got Hello only (bounded: a stand-in never dialled is left behind)
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !s.is_finished() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if s.is_finished() {
-                let got = s.join().unwrap();
-                assert_eq!(got.len(), 1, "{case}: {got:?}");
-                assert!(matches!(got[0], ScBody::Hello(_)), "{case}");
-            }
+            // the role the agent asked for its token and refused got Hello only
+            let got = s.join().unwrap();
+            assert_eq!(got.len(), 1, "{case}: {got:?}");
+            assert!(matches!(got[0], ScBody::Hello(_)), "{case}");
         }
         // the role answering the copy's token is refused; the one answering the fresh token is managed
         let (r, _) = relay_against(&c, t.wire_bytes().to_vec());
@@ -1090,4 +1128,102 @@ fn adopt_kms_deny_mismatched_copy_relaunches_with_a_fresh_token() {
         let (r, _) = relay_against(&c, wire(&fresh));
         assert_eq!(r.unwrap(), b"kms-result", "{case}");
     }
+}
+
+/// DENY (the SEAM-19 co-owner's addendum (1)): a copy that is missing, unreadable, not mode 0600 or not the agent's
+/// counts as a mismatch even though the running role answers its token T and the unit is active: kms is restarted with
+/// a fresh token and never adopted, and the role still answering T is refused (Hello only).
+#[test]
+fn adopt_kms_deny_untrusted_copy_relaunches_with_a_fresh_token() {
+    let t = InstanceToken::generate().unwrap();
+    let me = nv_stx_net::proc_ids::current().unwrap();
+    let other = nv_stx_net::proc_ids::ProcessIds {
+        euid: me.euid.wrapping_add(1),
+        overflow: me.overflow,
+    };
+    for (case, mode, uid) in [
+        ("missing", None, me),
+        ("mode 0640", Some(0o640), me),
+        ("mode 0604", Some(0o604), me),
+        ("mode 0400", Some(0o400), me),
+        ("unreadable (mode 0000)", Some(0o000), me),
+        ("owned by another uid than the agent's", Some(0o600), other),
+    ] {
+        let mut c = card(
+            &[rec(ActivationState::Active, A, 1)],
+            Ok((Some(A), 1)),
+            Some(true),
+        );
+        if let Some(mode) = mode {
+            write_copy(&c.rt.0, "kms", t.wire_bytes(), A, mode);
+        }
+        c.launcher.copies = Arc::new(LaunchCopies::below(&c.rt.0.join("state"), Some(uid)));
+        let s = standin(
+            &c.rt.0,
+            t.wire_bytes().to_vec(),
+            b"kms-result".to_vec(),
+            None,
+        );
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held)),
+            "{case}"
+        );
+        let reqs = c.helper.requests();
+        assert_eq!(launch_ops(&reqs), [UnitOp::Restart], "{case}");
+        let (_, fresh) = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        // the role answering the copy's token is not managed: its one connection is the relay's, refused at Hello
+        assert_eq!(
+            c.scc.relay(b"x"),
+            Err(RelayError::Refused(SccRefusal::TokenMismatch)),
+            "{case}"
+        );
+        let got = s.join().unwrap();
+        assert_eq!(got.len(), 1, "{case}: {got:?}");
+    }
+}
+
+/// The activation's stop removes the copy first, so a stopped role is never adopted; a reconciliation that journals
+/// (an interrupted activation) launches, never adopts, even with a copy and a role answering its token.
+#[test]
+fn adopt_kms_never_after_a_stop_or_a_journalled_reconciliation() {
+    let c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(true),
+    );
+    assert_eq!(c.launcher.launch(2, A), Launched::Held);
+    assert!(read_copy(&c.rt.0).is_some());
+    c.answer(vec![Answered::Refused(None, "stop failed".into())]);
+    assert!(matches!(c.launcher.activate(B), Activated::Refused(_)));
+    assert_eq!(read_copy(&c.rt.0), None, "the copy outlived the stop");
+    // activating{B, 2} completed on disk: active is journalled and B launched, though a copy of A's launch exists and
+    // the role answers it
+    let c = card(
+        &[
+            rec(ActivationState::Active, A, 1),
+            rec(ActivationState::Activating, B, 2),
+        ],
+        Ok((Some(B), 2)),
+        Some(true),
+    );
+    let t = InstanceToken::generate().unwrap();
+    write_copy(&c.rt.0, "kms", t.wire_bytes(), B, 0o600);
+    let s = standin(
+        &c.rt.0,
+        t.wire_bytes().to_vec(),
+        b"kms-result".to_vec(),
+        None,
+    );
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalActive, Some(Launched::Held))
+    );
+    assert_eq!(launch_ops(&c.helper.requests()), [UnitOp::Restart]);
+    assert_eq!(
+        c.scc.relay(b"x"),
+        Err(RelayError::Refused(SccRefusal::TokenMismatch))
+    );
+    assert_eq!(s.join().unwrap().len(), 1);
 }

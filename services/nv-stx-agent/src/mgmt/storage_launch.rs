@@ -7,7 +7,8 @@
 //! - **Where.** Only on a storage card: the storage unit's account (`nvstx-storage`) is installed, the signal the
 //!   helper's `role_eligible` reads too (`lifecycle::serve` decides it). Interim, as for kms: the `0x8080` designation
 //!   replaces it.
-//! - **When.** At the agent's start, after this start's `UnitControl` requests ([`StorageLauncher::start`]).
+//! - **When.** At the agent's start, after this start's `UnitControl` requests ([`StorageLauncher::start`]): storage
+//!   the agent's earlier run launched is adopted, anything else is launched (below).
 //! - **Release.** The release `roles/storage/active` names, by the helper's own reader
 //!   (`crate::release::admitted_role_release`, the link and `bin/nv-stx-storage` checked as the helper checks them);
 //!   it is the request's `expected_release`. No admitted release launches nothing: one warn, and the SCC stays 503.
@@ -15,8 +16,14 @@
 //!   CSPRNG and sends its unit-environment form in a `UnitControl` `restart` of `nv-stx-storage.service` (a restart
 //!   also starts a stopped unit, and never leaves a process launched with an older token beside the new one; the
 //!   helper replaces the token file, nv-stx3's ruling (c)). The token is held ([`SupervisorStorageScc::hold`]) only
-//!   after the helper's result says `executed`; a refusal or no result holds none. A token is never read back from
-//!   disk.
+//!   after the helper's result says `executed`; a refusal or no result holds none.
+//! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14). Each launch writes the
+//!   agent's own copy of its token and release (`super::launch_copy`) before its request is queued, and removes it
+//!   after a launch that did not run or whose outcome is unknown. A token is read back only from that copy, and only
+//!   at the agent's start: when the copy is the agent's and names the admitted release, systemd reports the unit
+//!   active, and the running storage's `HelloAck` returns the copy's token (`SupervisorStorageScc::proves`), storage
+//!   is adopted: its token is held and nothing is queued. Anything else (no copy, an untrusted copy, another release,
+//!   a unit not active, no answer or another token) is a launch with a fresh token as above.
 //! - **`journal_seq`.** The host journal's last committed seq: the storage row binds no record (nothing is journalled
 //!   for storage), as the provider rule for an instance with no record ever.
 //!
@@ -33,7 +40,8 @@ use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::{NodeId, OperationId};
 
 use super::cluster_session::SupervisorStorageScc;
-use super::kms_launch::{EpochSource, HelperPort, Launched};
+use super::kms_launch::{EpochSource, HelperPort, Launched, UnitState};
+use super::launch_copy::{self, LaunchCopies};
 use super::listener::OsEntropy;
 use super::unit_requests::Answered;
 use crate::bootstrap_store::Journal;
@@ -110,6 +118,10 @@ pub(crate) struct StorageLauncher {
     pub(crate) journal: Arc<Mutex<dyn Journal>>,
     pub(crate) helper: Arc<dyn HelperPort>,
     pub(crate) release: Arc<dyn StorageRelease>,
+    /// systemd's view of the storage unit (read only).
+    pub(crate) units: Arc<dyn UnitState>,
+    /// The agent's copies of its launches' tokens (module doc, "Adopted at the agent's start").
+    pub(crate) copies: Arc<LaunchCopies>,
     pub(crate) node: NodeId,
     pub(crate) epoch: EpochSource,
 }
@@ -117,9 +129,10 @@ pub(crate) struct StorageLauncher {
 impl StorageLauncher {
     /// The agent's start (module doc). Blocking: run it off the async runtime.
     pub(crate) fn start(&self) -> AtStart {
-        // a new start never manages a process an earlier launch started: no token until this start's launch ran
+        // a new start manages an earlier launch's process only once it proved it is that launch (adopt)
         self.scc.release();
         match self.release.admitted() {
+            Ok(artifact) if self.adopt(artifact) => AtStart::Launch(Launched::Adopted),
             Ok(artifact) => AtStart::Launch(self.launch(artifact)),
             Err(why) => {
                 tracing::warn!(unit = STORAGE_UNIT, reason = %why,
@@ -139,14 +152,14 @@ impl StorageLauncher {
             j.frames().last().map(|f| f.seq)
         };
         let Some(seq) = head.filter(|s| *s != 0) else {
-            return not_held("the host journal has no committed record".into());
+            return self.not_held("the host journal has no committed record".into());
         };
         let token = match InstanceToken::generate() {
             Ok(t) => t,
-            Err(e) => return not_held(format!("no instance token: {e}")),
+            Err(e) => return self.not_held(format!("no instance token: {e}")),
         };
         let Ok(unit) = STORAGE_UNIT.parse() else {
-            return not_held("the compiled unit name does not parse".into());
+            return self.not_held("the compiled unit name does not parse".into());
         };
         let op = UnitOp::Restart;
         let action = HelperAction::UnitControl {
@@ -157,8 +170,14 @@ impl StorageLauncher {
         };
         let req = match self.request(seq, action) {
             Ok(r) => r,
-            Err(why) => return not_held(why),
+            Err(why) => return self.not_held(why),
         };
+        // the agent's copy, before the request is queued (module doc, "Adopted at the agent's start")
+        if let Err(why) = self.copies.write(launch_copy::STORAGE, &token, artifact) {
+            tracing::warn!(unit = STORAGE_UNIT, reason = %why,
+                "storage launch: the launch token's copy was not written; the next agent start restarts storage");
+            self.copies.remove(launch_copy::STORAGE);
+        }
         match self.helper.submit(&req) {
             Answered::Executed => {
                 // only the launch the helper ran is held, so only its process is used (SEAM-19 §3.7)
@@ -168,16 +187,69 @@ impl StorageLauncher {
                 Launched::Held
             }
             Answered::Refused(code, detail) => {
+                self.copies.remove(launch_copy::STORAGE);
                 tracing::warn!(unit = STORAGE_UNIT, op = op.as_str(), code = ?code, detail = %detail,
                     "storage launch: the helper refused the launch; no instance token is held");
                 Launched::NotHeld(format!("refused: {detail}"))
             }
             Answered::NoResult(why) => {
+                self.copies.remove(launch_copy::STORAGE);
                 tracing::error!(unit = STORAGE_UNIT, op = op.as_str(), reason = %why,
                     "storage launch: no helper result; the launch's outcome is unknown and no instance token is held");
                 Launched::NotHeld(why)
             }
         }
+    }
+
+    /// Adopts the running storage at the agent's start when it proves it is the launch of the agent's copy for the
+    /// admitted release `artifact` (module doc, "Adopted at the agent's start"); `false` means launch it.
+    fn adopt(&self, artifact: ArtifactDigest) -> bool {
+        let (token, release) = match self.copies.read(launch_copy::STORAGE) {
+            Ok(Some(copy)) => copy,
+            Ok(None) => {
+                tracing::info!(
+                    unit = STORAGE_UNIT,
+                    "storage launch: no copy of an earlier launch's token; storage is launched"
+                );
+                return false;
+            }
+            Err(why) => {
+                tracing::warn!(unit = STORAGE_UNIT, reason = %why,
+                    "storage launch: the earlier launch's token copy is not the agent's; storage is restarted with a fresh token");
+                return false;
+            }
+        };
+        if release != artifact {
+            tracing::info!(unit = STORAGE_UNIT, release = %artifact, f.copy_release = %release,
+                "storage launch: the earlier launch ran another release; the admitted release is launched");
+            return false;
+        }
+        if self.units.active(STORAGE_UNIT) != Some(true) {
+            tracing::info!(
+                unit = STORAGE_UNIT,
+                "storage launch: the unit is not reported active; storage is launched"
+            );
+            return false;
+        }
+        match self.scc.proves(&token) {
+            Ok(()) => {
+                self.scc.hold(token);
+                tracing::info!(unit = STORAGE_UNIT, release = %artifact,
+                    "storage launch: the running storage proved the earlier launch's token; adopted, not restarted");
+                true
+            }
+            Err(why) => {
+                tracing::warn!(unit = STORAGE_UNIT, reason = %why,
+                    "storage launch: the running storage did not prove the earlier launch's token; it is restarted with a fresh token");
+                false
+            }
+        }
+    }
+
+    fn not_held(&self, why: String) -> Launched {
+        self.copies.remove(launch_copy::STORAGE);
+        tracing::error!(unit = STORAGE_UNIT, reason = %why, "storage launch: not launched; no instance token is held");
+        Launched::NotHeld(why)
     }
 
     /// A helper request of this node under the current epoch, at `seq`.
@@ -193,11 +265,6 @@ impl StorageLauncher {
             action,
         })
     }
-}
-
-fn not_held(why: String) -> Launched {
-    tracing::error!(unit = STORAGE_UNIT, reason = %why, "storage launch: not launched; no instance token is held");
-    Launched::NotHeld(why)
 }
 
 #[cfg(test)]
