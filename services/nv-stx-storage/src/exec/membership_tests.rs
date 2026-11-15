@@ -355,3 +355,51 @@ fn s623_m1_a_one_holder_node_leases_and_lists_before_its_first_ack() {
     w.tick(&*ack, std::time::Instant::now() + Duration::from_secs(3600));
     assert!(y.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
 }
+
+/// S6.23 M3 (c): every `writer-lease` pass reads the membership record into the advisory count
+/// (`WriterLease::ack_members`): Joining, Active, Draining and Declared-seeded entries count, Declared-api, Drained,
+/// Fenced and Removed do not. DENY: before the first pass, and after a pass whose read fails, there is no count (the
+/// advertise check then fails closed).
+#[test]
+fn s623_m3_the_lease_thread_caches_the_records_ack_capable_members() {
+    use nv_stx_metadata::records::cluster_membership::Member;
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    assert_eq!(lease.ack_members(), None, "no pass yet");
+    let j = join(&store, &[X, Y], false);
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert_eq!(lease.ack_members(), Some(2), "X Joining, Y Declared-seeded");
+    {
+        let mut rec = store.rec.lock().unwrap();
+        let (r, _) = rec.as_mut().unwrap();
+        for (n, state) in [
+            (0x61u8, MemberState::Active),
+            (0x62, MemberState::Draining),
+            (0x63, MemberState::DeclaredApi),
+            (0x64, MemberState::Drained),
+            (0x65, MemberState::Fenced),
+            (0x66, MemberState::Removed),
+        ] {
+            r.members.push(Member {
+                state: state as i32,
+                ..Member::seeded([n; 16])
+            });
+        }
+    }
+    assert_eq!(
+        renew_and_join(&lease, &Grant(1), Some(&j)),
+        Renewal::Renewed
+    );
+    assert_eq!(lease.ack_members(), Some(4), "+ Active and Draining only");
+    *store.fail.lock().unwrap() = Some(md::MD_QUORUM_UNAVAILABLE);
+    renew_and_join(&lease, &Grant(1), Some(&j));
+    assert_eq!(
+        lease.ack_members(),
+        None,
+        "an unreadable record clears the count"
+    );
+}

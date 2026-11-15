@@ -228,6 +228,9 @@ pub(super) struct Counts {
     pub(super) j1a_refusals: u64,
     pub(super) acks_after_takeover: u64,
     pub(super) mid_op_crashes: u64,
+    pub(super) ambiguous_members: u64,
+    pub(super) ambiguous_leases: u64,
+    pub(super) ambiguous_rows: u64,
 }
 
 impl Counts {
@@ -254,6 +257,9 @@ impl Counts {
         f(&mut self.j1a_refusals, o.j1a_refusals);
         f(&mut self.acks_after_takeover, o.acks_after_takeover);
         f(&mut self.mid_op_crashes, o.mid_op_crashes);
+        f(&mut self.ambiguous_members, o.ambiguous_members);
+        f(&mut self.ambiguous_leases, o.ambiguous_leases);
+        f(&mut self.ambiguous_rows, o.ambiguous_rows);
     }
 }
 
@@ -320,6 +326,9 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::J1aRefused => c.j1a_refusals += 1,
                 Cov::AckAfterTakeover => c.acks_after_takeover += 1,
                 Cov::MidOpCrash => c.mid_op_crashes += 1,
+                Cov::AmbiguousMembership => c.ambiguous_members += 1,
+                Cov::AmbiguousLease => c.ambiguous_leases += 1,
+                Cov::AmbiguousRow => c.ambiguous_rows += 1,
             },
             Ev::Heal { .. } => {}
         }

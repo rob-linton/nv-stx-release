@@ -45,6 +45,10 @@ const SHORT_RENEW_MS: u32 = 1_500;
 const SPAWN_PCT: u64 = 30;
 const CUT_PERMILLE: u64 = 2;
 const CRASH_PERMILLE: u64 = 2;
+/// S6.23 M3 (e): at a write port call that committed (membership CAS, lease acquire or renew, NodeWindow row write), the
+/// chance (per mille) that its answer is lost and the caller, still running, gets an error instead
+/// (`MD_AMBIGUOUS_COMMIT`, or a transport error after the commit: TiKV's real failure mode on these paths).
+const AMBIGUOUS_PERMILLE: u64 = 6;
 
 /// Buckets of the one namespace.
 pub(super) const NB: u8 = 3;
@@ -199,6 +203,12 @@ pub(super) enum Cov {
     AckAfterTakeover,
     /// A node crashed in the middle of an operation (before a port call, or after it committed).
     MidOpCrash,
+    /// S6.23 M3 (e): a membership CAS committed and its caller got an error.
+    AmbiguousMembership,
+    /// S6.23 M3 (e): a lease acquire or renewal committed and its caller got an error.
+    AmbiguousLease,
+    /// S6.23 M3 (e): a NodeWindow row write committed and its caller got an error.
+    AmbiguousRow,
 }
 
 /// The store: one namespace's NodeWindow rows, the member lease rows, the membership record, the published objects
@@ -349,6 +359,29 @@ impl Port {
         }
         r
     }
+
+    /// [`Self::call`] for a write: with faults, a call that committed (`committed` of its answer) may answer an error
+    /// to its caller, which keeps running (S6.23 M3 (e), the ambiguous commit), marked `cov`.
+    fn write_call<T>(
+        &self,
+        cov: Cov,
+        committed: impl FnOnce(&T) -> bool,
+        f: impl FnOnce(&World) -> Result<T, NvStxError>,
+    ) -> Result<T, NvStxError> {
+        let r = self.call(f)?;
+        let w = self.w.upgrade().expect("world");
+        if committed(&r) && w.fault_drawn(AMBIGUOUS_PERMILLE) {
+            w.cov(self.i, cov);
+            // SEAM-20 INV-ERR-13: an ambiguous commit carries its reconcile reference (as CP-019 raises it)
+            return Err(if w.below(2) == 0 {
+                let commit = nv_stx_types::id::CommitId::from_bytes([0xAC; 16]).expect("non-zero");
+                nv_stx_metadata::authority::ambiguous_commit(&commit)
+            } else {
+                md_err(md::MD_AUTHORITY_UNAVAILABLE)
+            });
+        }
+        Ok(r)
+    }
 }
 
 impl WindowPort for Port {
@@ -388,46 +421,50 @@ impl WindowPort for Port {
         row: &NodeWindow,
         expected: Option<u64>,
     ) -> Result<u64, NvStxError> {
-        self.call(|w| {
-            let mut db = w.db();
-            let stored = db.windows.get(&row.node).cloned();
-            if stored.as_ref().map(|(_, r)| *r) != expected {
-                return Err(md_err(md::MD_CONFLICT));
-            }
-            // J1a: a write that adds a bucket admits it only while the bucket is Active (atomic in this serial order)
-            let refused = (0..NB).any(|b| {
-                let key = *bid(b).as_bytes();
-                db.deleting[usize::from(b)]
-                    && row.lists(&key)
-                    && !stored.as_ref().is_some_and(|(s, _)| s.lists(&key))
-            });
-            if refused {
-                drop(db);
-                w.cov(self.i, Cov::J1aRefused);
-                return Err(md_err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND));
-            }
-            let mut row = row.clone();
-            let stored_seen = stored.as_ref().map_or(0, |(s, _)| s.seen);
-            // only a refresh raises `seen` (its snapshot C); a listing or a tick keeps the one last published
-            let raced = row.seen > stored_seen && w.q4_race(self.i, row.seen);
-            if w.cfg.mutate_seen {
-                if row.seen > stored_seen {
-                    row.seen = row.s;
+        self.write_call(
+            Cov::AmbiguousRow,
+            |_| true,
+            |w| {
+                let mut db = w.db();
+                let stored = db.windows.get(&row.node).cloned();
+                if stored.as_ref().map(|(_, r)| *r) != expected {
+                    return Err(md_err(md::MD_CONFLICT));
                 }
-                row.seen = row.seen.max(stored_seen);
-            }
-            let rev = expected.unwrap_or(0) + 1;
-            db.windows.insert(row.node.clone(), (row.clone(), rev));
-            drop(db);
-            let s = &w.nodes[self.i];
-            if s.listing.load(Ordering::Acquire) {
-                s.list_s.store(row.s, Ordering::Release);
-            }
-            if raced {
-                w.cov(self.i, Cov::Q4Race);
-            }
-            Ok(rev)
-        })
+                // J1a: a write that adds a bucket admits it only while the bucket is Active (atomic in this serial order)
+                let refused = (0..NB).any(|b| {
+                    let key = *bid(b).as_bytes();
+                    db.deleting[usize::from(b)]
+                        && row.lists(&key)
+                        && !stored.as_ref().is_some_and(|(s, _)| s.lists(&key))
+                });
+                if refused {
+                    drop(db);
+                    w.cov(self.i, Cov::J1aRefused);
+                    return Err(md_err(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND));
+                }
+                let mut row = row.clone();
+                let stored_seen = stored.as_ref().map_or(0, |(s, _)| s.seen);
+                // only a refresh raises `seen` (its snapshot C); a listing or a tick keeps the one last published
+                let raced = row.seen > stored_seen && w.q4_race(self.i, row.seen);
+                if w.cfg.mutate_seen {
+                    if row.seen > stored_seen {
+                        row.seen = row.s;
+                    }
+                    row.seen = row.seen.max(stored_seen);
+                }
+                let rev = expected.unwrap_or(0) + 1;
+                db.windows.insert(row.node.clone(), (row.clone(), rev));
+                drop(db);
+                let s = &w.nodes[self.i];
+                if s.listing.load(Ordering::Acquire) {
+                    s.list_s.store(row.s, Ordering::Release);
+                }
+                if raced {
+                    w.cov(self.i, Cov::Q4Race);
+                }
+                Ok(rev)
+            },
+        )
     }
 }
 
@@ -463,29 +500,33 @@ impl LeasePort for Port {
         ttl_ms: u32,
         renew_ms: u32,
     ) -> Result<LeaseCas, NvStxError> {
-        self.call(|w| {
-            let mut db = w.db();
-            let stored = db.leases.get(node.as_bytes()).cloned();
-            let step = acquire_step(
-                stored.as_ref().map(|(r, v)| (r, *v)),
-                node.as_bytes(),
-                &instance,
-                ttl_ms,
-                renew_ms,
-            )
-            .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
-            let a = lease_answer(&mut db, node, step);
-            if matches!(
-                a,
-                LeaseCas::Written {
-                    took_over: true,
-                    ..
+        self.write_call(
+            Cov::AmbiguousLease,
+            |a| matches!(a, LeaseCas::Written { .. }),
+            |w| {
+                let mut db = w.db();
+                let stored = db.leases.get(node.as_bytes()).cloned();
+                let step = acquire_step(
+                    stored.as_ref().map(|(r, v)| (r, *v)),
+                    node.as_bytes(),
+                    &instance,
+                    ttl_ms,
+                    renew_ms,
+                )
+                .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+                let a = lease_answer(&mut db, node, step);
+                if matches!(
+                    a,
+                    LeaseCas::Written {
+                        took_over: true,
+                        ..
+                    }
+                ) {
+                    self.took_over.store(true, Ordering::Release);
                 }
-            ) {
-                self.took_over.store(true, Ordering::Release);
-            }
-            Ok(a)
-        })
+                Ok(a)
+            },
+        )
     }
     fn renew(
         &self,
@@ -494,18 +535,22 @@ impl LeasePort for Port {
         generation: u64,
         expected: Option<u64>,
     ) -> Result<LeaseCas, NvStxError> {
-        self.call(|w| {
-            let mut db = w.db();
-            let stored = db.leases.get(node.as_bytes()).cloned();
-            let step = renew_step(
-                stored.as_ref().map(|(r, v)| (r, *v)),
-                &instance,
-                generation,
-                expected,
-            )
-            .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
-            Ok(lease_answer(&mut db, node, step))
-        })
+        self.write_call(
+            Cov::AmbiguousLease,
+            |a| matches!(a, LeaseCas::Written { .. }),
+            |w| {
+                let mut db = w.db();
+                let stored = db.leases.get(node.as_bytes()).cloned();
+                let step = renew_step(
+                    stored.as_ref().map(|(r, v)| (r, *v)),
+                    &instance,
+                    generation,
+                    expected,
+                )
+                .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+                Ok(lease_answer(&mut db, node, step))
+            },
+        )
     }
 }
 
@@ -519,30 +564,34 @@ impl MembershipPort for Port {
         expected: Option<u64>,
         new: &ClusterMembership,
     ) -> Result<u64, NvStxError> {
-        self.call(|w| {
-            let rev = {
-                let mut db = w.db();
-                if db.members.as_ref().map(|(_, r)| *r) != expected {
-                    return Err(md_err(md::MD_CONFLICT));
-                }
-                // M8, the rule CP-019's CAS applies: a writer changes only its own entry
-                check_own_change(db.members.as_ref().map(|(m, _)| m), new, writer.as_bytes())
-                    .map_err(|_| md_err(md::MD_SCOPE_VIOLATION))?;
-                let rev = expected.unwrap_or(0) + 1;
-                db.members = Some((new.clone(), rev));
-                rev
-            };
-            let entries = new
-                .members
-                .iter()
-                .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
-                .collect();
-            w.push(Ev::Members {
-                writer: self.i,
-                entries,
-            });
-            Ok(rev)
-        })
+        self.write_call(
+            Cov::AmbiguousMembership,
+            |_| true,
+            |w| {
+                let rev = {
+                    let mut db = w.db();
+                    if db.members.as_ref().map(|(_, r)| *r) != expected {
+                        return Err(md_err(md::MD_CONFLICT));
+                    }
+                    // M8, the rule CP-019's CAS applies: a writer changes only its own entry
+                    check_own_change(db.members.as_ref().map(|(m, _)| m), new, writer.as_bytes())
+                        .map_err(|_| md_err(md::MD_SCOPE_VIOLATION))?;
+                    let rev = expected.unwrap_or(0) + 1;
+                    db.members = Some((new.clone(), rev));
+                    rev
+                };
+                let entries = new
+                    .members
+                    .iter()
+                    .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
+                    .collect();
+                w.push(Ev::Members {
+                    writer: self.i,
+                    entries,
+                });
+                Ok(rev)
+            },
+        )
     }
 }
 

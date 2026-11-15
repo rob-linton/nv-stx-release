@@ -2113,42 +2113,56 @@ pub(crate) fn cross_node_barrier_within(
     }
 }
 
-/// q79 C10 (XO must-fix (1)): whether every one of the bed's `holders` storage nodes advertises CP-017's cross-node
-/// barrier in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). `false`
-/// without a window of this node's own, or on a product start, which keeps none (fail closed: two-sync).
+/// q79 C10 (XO must-fix (1)): whether every member that can hold a one-sync ack advertises CP-017's cross-node barrier
+/// in a fresh NodeWindow row of `scope` ([`super::node_window::NodeWindows::holders_advertise`]). S6.23 M3 (design rev 2
+/// §3 M3, M8 condition 3): the threshold is the ack-capable member count of the ClusterMembership record, from the
+/// snapshot the `writer-lease` thread caches (advisory use only; [`super::writer_lease::WriterLease::ack_members`]),
+/// never `holders[]`. `false` without a window of this node's own, without a lease or a readable record (fail closed:
+/// two-sync), or on a product start, which keeps none.
 pub(crate) fn holders_advertise_barrier(
     ack: &BenchAck,
     scope: &nv_stx_types::NamespaceScope,
-    holders: usize,
 ) -> bool {
     #[cfg(feature = "bed-config-source")]
     {
+        let Some(members) = ack.lease.get().and_then(|l| l.ack_members()) else {
+            return false;
+        };
         ack.window
             .get()
-            .is_some_and(|w| w.holders_advertise(scope, holders))
+            .is_some_and(|w| w.holders_advertise(scope, members))
     }
     #[cfg(not(feature = "bed-config-source"))]
     {
-        let _ = (ack, scope, holders);
+        let _ = (ack, scope);
         false
     }
 }
 
-/// S6.25 slice 2b: the nodes a writer-lock change drains across, `(this node, the bed's other holders)`; `None` with no
-/// other holder (one storage node), where the change is the local fence and the transaction alone (no barrier, no
-/// window row read). `own` is this node's service identity, never its window: a node with no window of its own
-/// (two-sync at its start, or one-sync off) still drains the others, whose answered one-sync PUTs it cannot see
-/// (pilot review HIGH-1).
+/// S6.25 slice 2b, S6.23 M3: the nodes a writer-lock change drains across, `(this node, every other node with a row in
+/// `rows`)`, from the namespace's NodeWindow rows read now, never the bed's static `holders[]`. `own` is this node's
+/// service identity, never its window: a node with no window of its own (two-sync at its start, or one-sync off) still
+/// drains the others, whose answered one-sync PUTs it cannot see (pilot review HIGH-1). A row whose node bytes are not
+/// a node ID is skipped here; the transaction's fresh scan still refuses on its listing.
 pub(crate) fn lock_window(
     own: nv_stx_types::id::NodeId,
-    holders: &[nv_stx_types::id::NodeId],
-) -> Option<(nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>)> {
-    let others: Vec<_> = holders.iter().copied().filter(|n| *n != own).collect();
-    (!others.is_empty()).then_some((own, others))
+    rows: &[nv_stx_metadata::records::node_window::NodeWindow],
+) -> (nv_stx_types::id::NodeId, Vec<nv_stx_types::id::NodeId>) {
+    let others = rows
+        .iter()
+        .filter_map(|r| <[u8; 16]>::try_from(r.node.as_slice()).ok())
+        .filter_map(|b| nv_stx_types::id::NodeId::from_bytes(b).ok())
+        .filter(|n| *n != own)
+        .collect();
+    (own, others)
 }
 
 /// q90 Q3 (XO ruling on review M2): the nodes whose window rows a DeleteBucket fences in its own transaction, the bed's
 /// `holders` but this one; `None` without a window (one node, or two-sync), where nothing is fenced.
+///
+/// S6.23 M3: this static list is NOT the guard against a node outside `holders[]`. CP-019's `delete_bucket_fenced` also
+/// locks the bucket record and scans every NodeWindow row of the namespace fresh (J1b, `bucket_admin::scan_windows`),
+/// which refuses on a joiner's listing; this list only adds locked reads of the rows it names.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn fence_nodes(
     ack: &BenchAck,

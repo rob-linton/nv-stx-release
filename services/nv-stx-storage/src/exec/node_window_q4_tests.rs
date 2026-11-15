@@ -748,3 +748,74 @@ fn s623_m1_a_lone_node_lingers_its_listings_and_publishes_no_seen() {
     assert!(row.seen > seen, "not alone: seen published");
     assert!(row.buckets.is_empty(), "not alone: no linger");
 }
+
+/// S6.23 M3 (b) and (c): a Complete's one-sync gate (`complete_sync::one_sync_membership` over
+/// `bench_ack::holders_advertise_barrier`, as `SessionExec::complete_one_sync` calls it with the barrier installed on
+/// every bed start) follows the ClusterMembership record's ack-capable members, never `holders[]` (none is given here).
+/// ALLOW: a lone node (record: itself Joining) takes one-sync, still after its unrewritten own row has aged past
+/// `LEASE` of TSO time (red without the own-row rule: the lone node's Complete falls back to two-sync); two nodes, both
+/// in the record and both rows fresh, take one-sync. DENY: no record snapshot yet; a Declared-seeded member that never
+/// ran (no row) keeps advertise off; the record unreadable (snapshot cleared); no barrier installed.
+#[test]
+fn s623_m3_a_completes_one_sync_follows_the_membership_record() {
+    use super::complete_sync::one_sync_membership;
+    use super::writer_lease::{DEFAULT_RENEW_MS, DEFAULT_TTL_MS, WriterLease};
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+    let (port, clock) = (SharedPort::new(), Arc::new(Clock::default()));
+    let a = node(&port, &clock, A);
+    let p = Places::default();
+    let ack = super::bench_ack::object_meta_gate(None, true).unwrap();
+    ack.set_window(Arc::clone(&a));
+    let lease = Arc::new(WriterLease::new(
+        true,
+        NodeId::from_bytes([A; 16]).unwrap(),
+        [0xA1; 16],
+        DEFAULT_TTL_MS,
+        DEFAULT_RENEW_MS,
+    ));
+    ack.set_lease(Arc::clone(&lease));
+    let joining = |n: u8| Member {
+        node: vec![n; 16],
+        state: MemberState::Joining as i32,
+        instance_generation: 1,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let record = |members: Vec<Member>| ClusterMembership {
+        cluster_epoch: 1,
+        protocol_floor: 1,
+        created_on_empty: false,
+        members,
+    };
+    let gate = |barrier: bool| {
+        one_sync_membership(
+            true,
+            barrier && super::bench_ack::holders_advertise_barrier(&ack, &ns()),
+        )
+    };
+    a.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    assert!(!gate(true), "DENY: no membership snapshot yet");
+    lease.note_members(Some(&record(vec![joining(A)])));
+    assert!(gate(true), "ALLOW: a lone node is one-sync");
+    assert!(!gate(false), "DENY: no barrier installed");
+    // the lone node's own row is never rewritten while it lists nothing: it ages past LEASE of TSO time
+    port.inner.lock().unwrap().tso += u64::try_from(LEASE.as_millis()).unwrap() << 18;
+    a.refresh(&ns(), &p);
+    assert!(
+        gate(true),
+        "ALLOW: a lone node stays one-sync (no regression)"
+    );
+    // a seeded member that never ran: in the record, no row
+    lease.note_members(Some(&record(vec![joining(A), Member::seeded([B; 16])])));
+    a.refresh(&ns(), &p);
+    assert!(!gate(true), "DENY: a seeded member that never ran");
+    // B runs: its row is fresh and advertises the barrier, and the record has it Joining
+    let b = node(&port, &clock, B);
+    b.refresh(&ns(), &p);
+    a.refresh(&ns(), &p);
+    lease.note_members(Some(&record(vec![joining(A), joining(B)])));
+    assert!(gate(true), "ALLOW: two nodes with the barrier");
+    lease.note_members(None);
+    assert!(!gate(true), "DENY: the record unreadable");
+}

@@ -4327,12 +4327,23 @@ impl<S: ExecSource> SessionExec<S> {
             events,
             window: None,
         };
-        // S6.25 slices 1 and 2b: the local fence, the cross-node barrier and the transaction's window check, in one place
-        // a bed's holders[] (`ExecSource::holder_nodes`); a product source keeps no window and so drains no other node
+        // S6.25 slices 1 and 2b, S6.23 M3: the local fence, the cross-node barrier and the transaction's window check, in
+        // one place, over every node with a NodeWindow row in the namespace, read fresh (never the bed's holders[]); a
+        // product source keeps no window and so drains no other node
         #[cfg(feature = "bed-config-source")]
-        let holders = self.host.source.holder_nodes();
+        let bed = super::writer_lock::BedWindows {
+            meta: self.host.meta.authority(),
+            ns: *admitted.ctx.scope(),
+        };
+        #[cfg(feature = "bed-config-source")]
+        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> =
+            if self.host.source.window_source().is_some() {
+                Some(&bed)
+            } else {
+                None
+            };
         #[cfg(not(feature = "bed-config-source"))]
-        let holders: Vec<nv_stx_types::id::NodeId> = Vec::new();
+        let windows: Option<&dyn nv_stx_object_io::pipeline::writer_lock::FreshWindows> = None;
         // this node is its service identity's node (as `start_window`'s), never its window: review HIGH-1
         let own =
             nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok();
@@ -4340,7 +4351,7 @@ impl<S: ExecSource> SessionExec<S> {
             self.host.meta.authority(),
             &self.host.rt,
             self.host.bench.as_ref(),
-            &holders,
+            windows,
             own,
             admitted.ctx.deadline(),
             req,
@@ -6045,17 +6056,15 @@ impl<S: ExecSource> SessionExec<S> {
                 ))
             }
         };
-        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE): one storage node answers a Complete one-sync, several
-        // only under CP-017's cross-node barrier (C8d), installed here AND advertised by every holder's fresh window row
-        // (XO must-fix (1): a peer on an older build, or one rolled back, has no barrier); none, unknown, or several
-        // without it take two-sync, decided before anything is written
-        let holders = self.host.source.window_source().map(|(holders, _)| holders);
+        // q79 C10 (lifts q120's interim; nv-stx's SEAM-05 GATE), S6.23 M3: a Complete answers one-sync only on a start
+        // that keeps a window, under CP-017's cross-node barrier (C8d), installed here AND advertised by the fresh window
+        // row of every ack-capable member of the membership record (XO must-fix (1): a peer on an older build, or one
+        // rolled back, has no barrier); never by holders[]. Otherwise two-sync, decided before anything is written
+        let window = self.host.source.window_source().is_some();
         if !super::complete_sync::one_sync_membership(
-            holders,
+            window,
             self.host.reclaim.live().has_remote()
-                && holders.is_some_and(|n| {
-                    super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope(), n)
-                }),
+                && super::bench_ack::holders_advertise_barrier(ack, a.ctx.scope()),
         ) {
             ack.fell_back();
             return two_sync();

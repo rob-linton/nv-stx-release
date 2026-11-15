@@ -225,7 +225,8 @@ struct Cache {
     /// the handshake, or a node that has not refreshed yet): no read passes from the cache (XO ruling on review L3).
     unpublished_peer: bool,
     /// q79 C10 (XO must-fix (1)): rows at the last refresh's snapshot that advertise CP-017's cross-node barrier
-    /// ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this node's own included.
+    /// ([`NODE_WINDOW_UPLOAD_BARRIER`]) and were written within [`LEASE`] of it, this node's own included (and always
+    /// counted, S6.23 M3).
     barrier_rows: usize,
     /// q79 C10: some row at that snapshot does not (an older build's, or one whose writer stopped rewriting it, such as
     /// a node rolled back to a build that cannot decode its own row).
@@ -767,10 +768,15 @@ impl NodeWindows {
         let unpublished_peer = read.iter().any(|w| {
             w.node.as_slice() != own && w.seen == 0 && w.features & NODE_WINDOW_DEPARTED == 0
         });
-        // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH)
+        // q79 C10: a row advertises the barrier only while its writer keeps rewriting it (every REFRESH). S6.23 M3:
+        // this process's own row counts as advertising: the barrier is this process's own (the Complete gate checks
+        // `has_remote` itself), and a lone node does not rewrite an unlisting row, so its own row's freshness says
+        // nothing about it
         let fresh_from = c.saturating_sub(lease_in_tso());
-        let advertises =
-            |w: &NodeWindow| w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from;
+        let advertises = |w: &NodeWindow| {
+            w.node.as_slice() == own
+                || (w.features & NODE_WINDOW_UPLOAD_BARRIER != 0 && w.s >= fresh_from)
+        };
         let barrier_rows = read.iter().filter(|w| advertises(w)).count();
         let barrier_gap = barrier_rows < read.len();
         let others: HashSet<[u8; 16]> = read
@@ -863,7 +869,8 @@ impl NodeWindows {
 
     /// q79 C10 (XO must-fix (1)): whether a multi-node one-sync Complete in `ns` is covered: under a live cache lease,
     /// every row at the last refresh's snapshot advertises CP-017's cross-node barrier and was written within [`LEASE`]
-    /// of it, and at least `holders` rows do. Fail closed: no refresh yet, a lapsed lease, a row from an older build or
+    /// of it (this node's own row always counts, S6.23 M3), and at least `holders` rows do (S6.23 M3: `holders` is the
+    /// ack-capable member count of the membership record, never the bed's `holders[]`). Fail closed: no refresh yet, a lapsed lease, a row from an older build or
     /// a stale one, or fewer advertising rows than holders answer `false` (two-sync). No metadata call: the tick
     /// thread's refresh fills the cache.
     pub(crate) fn holders_advertise(&self, ns: &NamespaceScope, holders: usize) -> bool {

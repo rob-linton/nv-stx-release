@@ -22,7 +22,9 @@
 //!
 //! S6.25 slice 2b: with a [`WindowGuard`] (more than one storage node), the same transaction also reads the other
 //! nodes' NodeWindow `0x1B` rows locked and refuses while one lists the bucket, so a lock change never overtakes another
-//! node's answered, unpublished one-sync PUT.
+//! node's answered, unpublished one-sync PUT. S6.23 M3: with a [`FreshWindows`] source it then locks the bucket record
+//! and scans every row of the namespace at one fresh snapshot, so a node the caller's set does not name (a joiner) is
+//! drained too.
 //!
 //! Slice 3 step 2: every state or ownership change also writes its `lock.changed` outbox event and its T1
 //! `lk.writer_lock.*` audit record in the same transaction ([`super::writer_lock_events`]); a heartbeat writes neither.
@@ -115,12 +117,39 @@ pub struct LockRequest<'a> {
 /// sees it (`KeyLock::Refuses`, the normal path). The rule is "lists", not `NodeWindow::holds` at the start timestamp:
 /// CP-019's later locking reads return the newest row (a fresh `for_update_ts`), and a newer row that is settled past
 /// the start timestamp can still list the bucket for a PUT whose view is read before this commit.
+///
+/// S6.23 M3 (design rev 2 §3 M3, J1b's pattern): with `fresh`, the transaction then locks the bucket record
+/// (`get_for_update`) and only after that lock reads every NodeWindow row of the namespace at one fresh snapshot
+/// ([`FreshWindows::rows`]), refusing while a row of any node but `own` lists the bucket. A node outside `others` (a
+/// joiner) lists the bucket only in a transaction that also reads the bucket record for update (S6.23 J1a), so its
+/// listing either committed before this lock was granted (the fresh scan sees it), or its commit waits on this lock and
+/// lands after this change (its PUT's permit view, read later, sees the lock).
 #[derive(Clone, Copy, Debug)]
 pub struct WindowGuard<'a> {
     /// This node: its own row is never read (its answered PUTs are the caller's local fence).
     pub own: NodeId,
-    /// The other storage nodes the bed names as record holders.
+    /// The other storage nodes the caller knows of (S6.23 M3: every other node with a row, read dynamically by the
+    /// caller; never a static list): their rows are read locked.
     pub others: &'a [NodeId],
+    /// S6.23 M3: the namespace's rows at a fresh snapshot, read after the bucket record's lock. `None`: no scan (the
+    /// slice 2b check over `others` alone).
+    pub fresh: Option<&'a dyn FreshWindows>,
+}
+
+/// S6.23 M3: every NodeWindow `0x1B` row of the lock's namespace at ONE FRESH snapshot taken by the call (never the
+/// transaction's start timestamp: the publication transaction is pessimistic, and its locking reads take later
+/// `for_update_ts`, so its start-timestamp view can miss a row committed before its lock; CP-019's `bed_node_windows`
+/// on the bed). Implementations are bounded and never answer a short list in place of a failure (SEAM-03 INV-MD-19).
+pub trait FreshWindows: Send + Sync + core::fmt::Debug {
+    /// The rows.
+    ///
+    /// # Errors
+    /// The store's failure class; the lock change then fails with it, nothing written.
+    fn rows(
+        &self,
+    ) -> core::pin::Pin<
+        Box<dyn core::future::Future<Output = Result<Vec<NodeWindow>, NvStxError>> + Send + '_>,
+    >;
 }
 
 /// Which transition, with what it needs.
@@ -449,7 +478,8 @@ async fn attempt<T: GuardedTxn + Send>(
 }
 
 /// [`WindowGuard`]'s check: the other holders' rows read locked in one batch (absent rows included, so a concurrent first
-/// listing conflicts), and `MD_AUTHORITY_UNAVAILABLE` (retryable, nothing written) when one lists `bucket`.
+/// listing conflicts), and `MD_AUTHORITY_UNAVAILABLE` (retryable, nothing written) when one lists `bucket`; with
+/// [`WindowGuard::fresh`], then the bucket record locked and every row's fresh scan, refused the same way.
 async fn windows_clear<T: GuardedTxn + Send>(
     txn: &mut T,
     bucket: BucketId,
@@ -461,22 +491,43 @@ async fn windows_clear<T: GuardedTxn + Send>(
         .filter(|n| **n != w.own)
         .map(|n| NodeWindowKey { node: *n })
         .collect();
-    if keys.is_empty() {
-        return Ok(());
+    if !keys.is_empty() {
+        // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock change: its listing is read
+        // here under lock, inside the lock transaction, never from the barrier's earlier read
+        let rows = txn.get_many::<NodeWindow>(&keys, true).await?;
+        let listing = rows
+            .iter()
+            .flatten()
+            .filter(|r| r.record.lists(bucket.as_bytes()))
+            .count();
+        if listing > 0 {
+            tracing::info!(
+                listing_nodes = listing,
+                holders = keys.len(),
+                "io.writer_lock: another node's one-sync window lists the bucket; the lock change is refused (retryable)"
+            );
+            return Err(refuse(md::MD_AUTHORITY_UNAVAILABLE));
+        }
     }
-    // SEAM-06 INV-LK-04: an answered PUT on another node is never overtaken by a lock change: its listing is read here
-    // under lock, inside the lock transaction, never from the barrier's earlier read
-    let rows = txn.get_many::<NodeWindow>(&keys, true).await?;
+    let Some(fresh) = w.fresh else {
+        return Ok(());
+    };
+    // SEAM-06 INV-LK-04 (S6.23 M3): the bucket record locked first, so every later listing of the bucket commits after
+    // this change; then every row, a joiner's included, at a snapshot taken after that lock
+    txn.get_for_update::<BucketRecord>(&BucketRecordKey { bucket })
+        .await?;
+    let rows = fresh.rows().await?;
+    let own = w.own.as_bytes().as_slice();
     let listing = rows
         .iter()
-        .flatten()
-        .filter(|r| r.record.lists(bucket.as_bytes()))
+        .filter(|r| r.node.as_slice() != own && r.lists(bucket.as_bytes()))
         .count();
     if listing > 0 {
         tracing::info!(
             listing_nodes = listing,
-            holders = keys.len(),
-            "io.writer_lock: another node's one-sync window lists the bucket; the lock change is refused (retryable)"
+            rows = rows.len(),
+            "io.writer_lock: a node's one-sync window in the fresh scan lists the bucket; the lock change is refused \
+             (retryable)"
         );
         return Err(refuse(md::MD_AUTHORITY_UNAVAILABLE));
     }

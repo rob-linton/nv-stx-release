@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nv_stx_errors::NvStxError;
+use nv_stx_metadata::records::cluster_membership::{ClusterMembership, MemberState};
 use nv_stx_metadata::records::member_lease::{ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS};
 use nv_stx_types::id::NodeId;
 
@@ -151,6 +152,9 @@ pub(crate) struct WriterLease {
     /// S6.23 M2: this process's own ClusterMembership entry is Joining at its lease generation (always `true` when no
     /// join is required, [`Self::require_join`]).
     joined: AtomicBool,
+    /// S6.23 M3: the ack-capable member count of the ClusterMembership record at the `writer-lease` thread's last read
+    /// ([`Self::ack_members`]); 0: no snapshot, or the last read failed or found no record.
+    ack_members: AtomicU64,
 }
 
 impl core::fmt::Debug for WriterLease {
@@ -211,7 +215,40 @@ impl WriterLease {
             lapses: AtomicU64::new(0),
             holder: Mutex::new(Holder::default()),
             joined: AtomicBool::new(true),
+            ack_members: AtomicU64::new(0),
         }
+    }
+
+    /// S6.23 M3 (design rev 2 §3 M3, M8 condition 3): the number of members of the ClusterMembership record that can hold
+    /// a one-sync ack (Joining, Active, Draining, Declared-seeded: a seeded entry may be a process from before the
+    /// protocol), at the `writer-lease` thread's last read. ADVISORY ONLY (`holders_advertise`): a snapshot, never a
+    /// safety decision's input. `None` before the first read, or when the last read failed or found no record (fail
+    /// closed: the caller advertises nothing).
+    pub(crate) fn ack_members(&self) -> Option<usize> {
+        match self.ack_members.load(Ordering::Acquire) {
+            0 => None,
+            n => usize::try_from(n).ok(),
+        }
+    }
+
+    /// S6.23 M3: caches the ack-capable member count of `record` (`None`: unreadable or absent, stored as no snapshot).
+    pub(crate) fn note_members(&self, record: Option<&ClusterMembership>) {
+        let n = record.map_or(0, |r| {
+            r.members
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        m.member_state(),
+                        MemberState::Joining
+                            | MemberState::Active
+                            | MemberState::Draining
+                            | MemberState::DeclaredSeeded
+                    )
+                })
+                .count()
+        });
+        self.ack_members
+            .store(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Release);
     }
 
     /// S6.23 M2: the lease is held for an ack only once this process's own membership entry is Joining
@@ -412,7 +449,8 @@ pub(crate) fn spawn_renewals(
 
 /// One pass of the `writer-lease` thread: [`WriterLease::renew_once`], then, once this process holds a generation and
 /// until it committed, its own membership entry's join (`super::membership::join_once`, bounded retries on a
-/// conflict). A failed join leaves the lease not held for an ack (two-sync) and is retried at the next pass.
+/// conflict). A failed join leaves the lease not held for an ack (two-sync) and is retried at the next pass. S6.23 M3:
+/// with `join`, every pass then reads the membership record for [`WriterLease::ack_members`].
 pub(crate) fn renew_and_join(
     lease: &WriterLease,
     port: &dyn LeasePort,
@@ -436,6 +474,17 @@ pub(crate) fn renew_and_join(
                 "S6.23 M2: this node's own cluster membership entry could not be written; its one-sync PUTs take \
                  two-sync until it is"
             ),
+        }
+    }
+    // S6.23 M3: the membership snapshot for the advisory count (holders_advertise); a failed read clears it (fail
+    // closed: a multi-node Complete takes two-sync until the next pass reads it)
+    if let Some(j) = join {
+        match j.port.read() {
+            Ok(rec) => lease.note_members(rec.as_ref().map(|(r, _)| r)),
+            Err(e) => {
+                lease.note_members(None);
+                tracing::debug!(code = %e.code(), "S6.23 M3: the membership record was not read; no advertise count");
+            }
         }
     }
     r

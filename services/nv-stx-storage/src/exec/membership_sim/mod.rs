@@ -7,6 +7,11 @@
 //! loss), restart with replay, partition and heal of node to TiKV, a late node's join (seeded or absent), planned
 //! leave. Rules: S1, S2, S3, M8 on every run; L1 on the no-fault runs.
 //!
+//! S6.23 M3 (e): with faults, a write port call (membership CAS, lease acquire or renewal, NodeWindow row write) may
+//! commit and answer its still-running caller an error (`MD_AMBIGUOUS_COMMIT` or a transport error), each counted by a
+//! coverage floor. The writer-lock change is not an event here (its J1b-style check would need its own rule); the
+//! real code's DENY/ALLOW tests cover it.
+//!
 //! Slice 2: each node runs on its own lane and every port call is a yield point, where other nodes' operations start
 //! and run and, with faults, this node is cut off or crashes mid-operation (`model`). That generates the q90 Q4 race
 //! (a refresh whose snapshot predates another node's listing publishes `seen` after that node's `L′`), counted by the
@@ -113,7 +118,8 @@ fn all_hold(from: u64, n: u64, faults: bool) -> Counts {
 /// S1, S2, S3 and M8 on the fixed seeds, with every fault drawn (between operations and at port calls), and the
 /// coverage floor: every event kind, reads that meet another node's acked unpublished write (refused and passed), and
 /// what slice 2 adds (cache passes, handshakes run out, the Q4 race, a restart's held bucket, J1a refusals, one-sync
-/// acks after a takeover, crashes inside an operation).
+/// acks after a takeover, crashes inside an operation), and S6.23 M3 (e)'s ambiguous commits (a membership CAS, a lease
+/// acquire or renewal and a NodeWindow row write that committed while their caller, still running, got an error).
 #[test]
 fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
     let c = all_hold(0, SEEDS, true);
@@ -137,6 +143,9 @@ fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
         ("J1a refusals", c.j1a_refusals),
         ("one-sync acks after a takeover", c.acks_after_takeover),
         ("crashes inside an operation", c.mid_op_crashes),
+        ("ambiguous membership CASes", c.ambiguous_members),
+        ("ambiguous lease acquires or renewals", c.ambiguous_leases),
+        ("ambiguous NodeWindow row writes", c.ambiguous_rows),
     ];
     for (what, n) in floors {
         assert!(n > 0, "the fixed seeds never exercised {what}: {c:?}");

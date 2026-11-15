@@ -112,25 +112,38 @@ fn s625_writer_lock_acquire_on_more_than_one_node_keeps_one_sync() {
         )));
         ack
     };
+    // S6.23 M3: the drain set is every other node with a row, read from the rows, never holders[]
+    let row = |n: u8| nv_stx_metadata::records::node_window::NodeWindow {
+        node: vec![n; 16],
+        s: 1,
+        mark: 1,
+        buckets: Vec::new(),
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
     for n in [2u8, 3, 64] {
         assert!(cluster_window(true, usize::from(n)));
         let ack = windowed();
-        let holders: Vec<_> = (1..=n).map(node).collect();
-        let (own, others) =
-            lock_window(node(1), &holders).expect("a lock change drains the others");
+        let rows: Vec<_> = (1..=n).map(row).collect();
+        let (own, others) = lock_window(node(1), &rows);
         assert_eq!(own, node(1));
         assert_eq!(others, (2..=n).map(node).collect::<Vec<_>>());
         assert!(
             ack.admit(bucket(1), b"k").is_some(),
-            "{n} holders: one-sync kept"
+            "{n} rows: one-sync kept"
         );
     }
-    // DENY (review HIGH-1): the drain set is the node's identity against the holders, never its window, so a node
-    // with no window of its own (two-sync at its start, or one-sync off) still drains the others
-    let (own, others) =
-        lock_window(node(1), &[node(1), node(2)]).expect("no window still drains the others");
+    // DENY (review HIGH-1): the drain set is the node's identity against the rows, never its window, so a node with no
+    // window of its own (two-sync at its start, or one-sync off) still drains the others
+    let (own, others) = lock_window(node(1), &[row(1), row(2)]);
     assert_eq!((own, others), (node(1), vec![node(2)]));
-    assert!(lock_window(node(1), &[node(1)]).is_none(), "only this node");
+    // a node outside any holders[] (a joiner) with a row is drained; only this node's row: no other
+    assert_eq!(lock_window(node(1), &[row(9)]).1, vec![node(9)]);
+    assert!(
+        lock_window(node(1), &[row(1)]).1.is_empty(),
+        "only this node"
+    );
 }
 
 /// q90 Q3 (XO ruling under the operator's standing order, 10 November 2026; amends S6.19's multi-node fallback): with
