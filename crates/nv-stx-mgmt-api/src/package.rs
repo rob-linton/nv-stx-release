@@ -353,6 +353,49 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/upgrades` (`system.upgrades.create`, S2.3) with a JSON body (a
+    /// [`crate::upgrade::UpgradePlanRequest`]) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn core_upgrade_plan_head(
+        &self,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::upgrade::UPGRADES_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// `POST /v1/system/upgrades/{upgrade_id}/start` (`system.upgrades.start`, S2.3) under `idempotency_key`, no body.
+    ///
+    /// # Errors
+    /// [`RequestError::UploadId`] for anything but the canonical SEAM-02 `op_…` text (nothing else reaches the request
+    /// line), and the head's errors.
+    pub fn core_upgrade_start(
+        &self,
+        upgrade_id: &str,
+        idempotency_key: &str,
+    ) -> Result<String, RequestError> {
+        nv_stx_types::id::OperationId::parse_text(upgrade_id)
+            .map_err(|_| RequestError::UploadId)?;
+        let key = idempotency(idempotency_key)?;
+        self.head(
+            "POST",
+            &format!("{}/{upgrade_id}/start", crate::upgrade::UPGRADES_PATH),
+            &[("Idempotency-Key", key), ("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/system/accounts` with a JSON body of `len` bytes under `idempotency_key` (S0.7 WP-M0-07
     /// task 7); the body follows it.
     ///

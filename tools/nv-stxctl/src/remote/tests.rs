@@ -795,6 +795,18 @@ fn cli_calls_resolve_to_their_operations() {
             client.service_upgrade_start(OP, key).unwrap(),
         ),
         (
+            "upgrades plan",
+            client.core_upgrade_plan_head(key, 2).unwrap(),
+        ),
+        (
+            "upgrades start",
+            client.core_upgrade_start(OP, key).unwrap(),
+        ),
+        (
+            "upgrades show",
+            get(Command::CoreUpgradeShow(OP.to_owned())),
+        ),
+        (
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
         ),
@@ -1915,6 +1927,179 @@ fn service_upgrades_start_sends_no_body_under_its_key() {
             );
         }
     }
+}
+
+/// `upgrades plan`, `upgrades start` and `upgrades show` (S2.3 G9). DENY: a missing expected value, a non-decimal one,
+/// a zero drain deadline, a malformed digest, the plan's options on another verb and a malformed upgrade ID are usage
+/// errors, nothing sent. ALLOW: the plan sends `POST /v1/system/upgrades` with the session token, the key and a body the
+/// server's strict `UpgradePlanRequest` reads and validates (drain `not_required`, or `required` with the deadline); a
+/// refusal ends with the key line naming the whole replay. The start sends `POST /v1/system/upgrades/{id}/start` with no
+/// body; show is `GET /v1/system/upgrades/{id}`.
+#[test]
+fn upgrades_plan_start_and_show_call_the_core_upgrade_routes() {
+    use nv_stx_mgmt_api::upgrade::{DrainPolicy, UpgradePlanRequest};
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let expect = [
+        "--expected-core-generation",
+        "3",
+        "--expected-config-generation",
+        "0",
+        "--expected-development-epoch",
+        "2",
+    ];
+    let plan = |drain: Option<u32>, key: Option<&str>| Command::CoreUpgradePlan {
+        artifact: INSTALL_DIGEST.to_owned(),
+        expected_core_generation: 3,
+        expected_config_generation: 0,
+        expected_development_epoch: 2,
+        drain_deadline: drain,
+        key: key.map(str::to_owned),
+    };
+    let words = |extra: &[&'static str]| -> Vec<&'static str> {
+        [
+            &["upgrades", "plan", INSTALL_DIGEST][..],
+            &expect[..],
+            extra,
+        ]
+        .concat()
+    };
+    assert_eq!(parse(&words(&[])), Ok(plan(None, None)));
+    assert_eq!(
+        parse(&words(&[
+            "--drain-deadline",
+            "30",
+            "--idempotency-key",
+            "ik_core_upgrade_0001"
+        ])),
+        Ok(plan(Some(30), Some("ik_core_upgrade_0001")))
+    );
+    assert_eq!(
+        parse(&["upgrades", "start", OP]),
+        Ok(Command::CoreUpgradeStart {
+            upgrade_id: OP.to_owned(),
+            key: None
+        })
+    );
+    assert_eq!(
+        parse(&["upgrades", "show", OP]),
+        Ok(Command::CoreUpgradeShow(OP.to_owned()))
+    );
+    assert_eq!(
+        get_target(&Command::CoreUpgradeShow(OP.to_owned())),
+        Some(format!("/v1/system/upgrades/{OP}"))
+    );
+    // DENY: usage errors
+    for bad in [
+        vec!["upgrades", "plan", INSTALL_DIGEST],
+        vec![
+            "upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--expected-core-generation",
+            "3",
+            "--expected-config-generation",
+            "0",
+        ],
+        [&["upgrades", "plan", "sha256:XYZ"][..], &expect[..]].concat(),
+        words(&["--drain-deadline", "0"]),
+        [
+            &[
+                "upgrades",
+                "plan",
+                INSTALL_DIGEST,
+                "--expected-core-generation",
+                "x",
+            ][..],
+            &expect[2..],
+        ]
+        .concat(),
+        vec!["upgrades", "start", OP, "--drain-deadline", "5"],
+        vec![
+            "service-upgrades",
+            "plan",
+            INSTALL_DIGEST,
+            "--expected-core-generation",
+            "3",
+        ],
+        vec!["upgrades", "start", "op_bad"],
+        vec!["upgrades", "show", "op_bad"],
+    ] {
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
+    // ALLOW: the plan's request, read back with the server's own strict type
+    let planned = r#"{"upgrade_id":"op_x","state":"planned"}"#;
+    for (drain, key, tag) in [
+        (None, Some("ik_core_upgrade_0001"), "cu-key"),
+        (Some(30), None, "cu-gen"),
+    ] {
+        let (code, out, err, req) = run_once(tag, plan(drain, key), (201, planned.to_owned()));
+        let text = String::from_utf8(req.clone()).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("POST /v1/system/upgrades HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(lower.contains("authorization: bearer nvx1a_secretvalue"));
+        assert!(lower.contains("content-type: application/json"));
+        assert_eq!(operation_of(&text), "system.upgrades.create");
+        let sent = idempotency_key_of(&req).unwrap();
+        match key {
+            Some(k) => assert_eq!(sent, k),
+            None => assert!(generated_shape(&sent), "{sent}"),
+        }
+        let parsed: UpgradePlanRequest = serde_json::from_str(body).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.artifact_kind, nv_stx_types::ArtifactKind::Core);
+        assert_eq!(parsed.staged_artifact_digest.to_string(), INSTALL_DIGEST);
+        assert_eq!(parsed.expected_core_generation, 3);
+        assert_eq!(parsed.expected_config_generation.get(), 0);
+        assert_eq!(
+            parsed.drain,
+            match drain {
+                Some(deadline_s) => DrainPolicy::Required { deadline_s },
+                None => DrainPolicy::NotRequired {},
+            }
+        );
+        assert_eq!((code, out.as_str()), (0, planned), "{err}");
+        assert!(key_lines(&err).is_empty(), "{err}");
+    }
+    // a refusal names the replay, every expected value included
+    let (code, _out, err, req) = run_once(
+        "cu-refused",
+        plan(Some(30), None),
+        (409, r#"{"code":"revision_conflict"}"#.to_owned()),
+    );
+    let sent = idempotency_key_of(&req).unwrap();
+    assert_ne!(code, 0);
+    assert_eq!(
+        key_lines(&err),
+        [format!(
+            "idempotency key: {sent} (replay: nv-stxctl ... upgrades plan {INSTALL_DIGEST} --expected-core-generation 3 \
+             --expected-config-generation 0 --expected-development-epoch 2 --drain-deadline 30 --idempotency-key {sent})"
+        )
+        .as_str()]
+    );
+    // ALLOW: the start, no body
+    let (code, _out, err, req) = run_once(
+        "cu-start",
+        Command::CoreUpgradeStart {
+            upgrade_id: OP.to_owned(),
+            key: Some("ik_core_upgrade_0002".to_owned()),
+        },
+        (202, r#"{"state":"started"}"#.to_owned()),
+    );
+    let text = String::from_utf8(req.clone()).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.starts_with(&format!("POST /v1/system/upgrades/{OP}/start HTTP/1.1\r\n")),
+        "{head}"
+    );
+    assert!(body.is_empty(), "{body}");
+    assert_eq!(operation_of(&text), "system.upgrades.start");
+    assert_eq!(idempotency_key_of(&req).unwrap(), "ik_core_upgrade_0002");
+    assert_eq!(code, 0, "{err}");
 }
 
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
