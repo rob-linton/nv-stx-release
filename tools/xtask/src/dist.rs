@@ -2211,6 +2211,73 @@ mod tests {
         }
     }
 
+    /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): CP-019's bed seeds, the system principal's login rows among
+    /// them (`bed_system_seed`), compile only under its `bed-config-source`, and no product or generic build dist makes
+    /// reaches that feature. DENY, over the real manifests: for every first-party package, every build `build_matrix`
+    /// accepts (its `--features` and, unless `--no-default-features`, `default`) and its `default` and `generic`
+    /// closures reach neither a `bed-config-source` feature nor CP-019's; and no normal or build dependency edge on
+    /// CP-019 enables it directly. PRESERVE: the detector sees storage's bed feature reach CP-019's, and storage has
+    /// dist builds to check.
+    #[test]
+    fn cp019_bed_seeds_are_in_no_product_or_generic_dist_build() {
+        const CP019: &str = "nv-stx-cp-019-tikv-metadata";
+        const BED: &str = "bed-config-source";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let bed = |e: &str| {
+            e == BED
+                || e.split_once('/')
+                    .is_some_and(|(d, f)| d.trim_end_matches('?') == CP019 && f == BED)
+        };
+        let mut checked = 0usize;
+        for (name, pkg) in &ws.pkgs {
+            let mut roots: Vec<(String, String)> = Vec::new();
+            for set in ["default", "generic"] {
+                if pkg.features.contains_key(set) {
+                    roots.push((set.to_owned(), set.to_owned()));
+                }
+            }
+            for b in build_matrix(pkg) {
+                let mut feats = b.features.clone();
+                if !b.no_default_features {
+                    feats.push("default".to_owned());
+                }
+                for f in feats {
+                    roots.push((format!("{} {}", b.class, b.target), f));
+                }
+            }
+            for (why, root) in roots {
+                let c = crate::layers::feature_closure(pkg, &root);
+                assert!(
+                    !c.iter().any(|e| bed(e)),
+                    "{name} ({why}): `{root}` reaches a bed feature: {c:?}"
+                );
+                checked = checked.saturating_add(1);
+            }
+            for d in &pkg.deps {
+                if d.name == CP019 && d.kind != crate::workspace::DepKind::Dev {
+                    assert!(
+                        !d.features.iter().any(|f| f == BED),
+                        "{name} enables {CP019}/{BED} on its {:?} edge",
+                        d.kind
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "harness: no build was checked");
+        // PRESERVE: storage's bed build does reach CP-019's bed feature, and dist builds storage
+        let storage = ws.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(
+            crate::layers::feature_closure(storage, BED)
+                .iter()
+                .any(|e| bed(e) && e != BED),
+            "harness: the detector does not see storage's bed edge"
+        );
+        assert!(
+            !build_matrix(storage).is_empty(),
+            "harness: dist builds storage"
+        );
+    }
+
     #[test]
     fn ct_ws_07_core_only_closure_and_positive_control() {
         let mut f = Findings::default();

@@ -29,8 +29,8 @@ pub mod bed_audit;
 /// The bed-only metadata source (SEAM-03 OD-MD-29; the XO's Q1 (b) ruling): only with the `bed-config-source` feature.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_source;
-/// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds: only with
-/// `bed-config-source`.
+/// S5.8 slice 1 part J: the bed's IngressGroup `0x0B` and System RoleBinding `0x06` seeds, with the system principal's
+/// login rows (`0x05`, `0x25`): only with `bed-config-source`.
 #[cfg(feature = "bed-config-source")]
 pub mod bed_system_seed;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
@@ -202,6 +202,9 @@ mod bed_source_feature_is_bed_only {
             ("[[example]]", "bed-seed-bucket"),
             ("[[example]]", "bed-seed-binding"),
             ("[[example]]", "bed-seed-time-policy"),
+            // S5.8 slice 1 part J: the system seed tool, its login rows included (nv-stx7's condition 1)
+            ("[[example]]", "bed-seed-system"),
+            ("[[test]]", "bed_seed_system_tool"),
             ("[[test]]", "bed_seed"),
             ("[[test]]", "bed_seed_bucket"),
             ("[[test]]", "bed_seed_binding"),
@@ -224,6 +227,43 @@ mod bed_source_feature_is_bed_only {
             t.iter()
                 .any(|(tb, n, rf)| tb == "[[example]]" && n == "tikv-pd-fit" && rf.is_none()),
             "{t:?}"
+        );
+    }
+
+    /// The `(attribute, declaration)` pair of each `pub mod` in `lib`: the nearest line above the declaration that is
+    /// not a doc comment.
+    fn module_attributes(lib: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut attr = String::new();
+        for line in lib.lines().map(str::trim) {
+            if line.starts_with("pub mod ") {
+                out.push((attr.clone(), line.to_string()));
+            }
+            if !line.starts_with("///") {
+                attr = line.to_string();
+            }
+        }
+        out
+    }
+
+    /// S5.8 slice 1 part J (nv-stx7's SEAM-14 condition 1): the bed modules, the system seed with its login rows
+    /// (`bed_system_seed`) among them, are declared only under `#[cfg(feature = "bed-config-source")]`, so a build
+    /// without the feature compiles none of them. Runs in every build, the product's feature set included.
+    #[test]
+    fn the_bed_modules_compile_only_under_the_bed_feature() {
+        const CFG: &str = "#[cfg(feature = \"bed-config-source\")]";
+        let mods = module_attributes(include_str!("lib.rs"));
+        for m in ["bed_audit", "bed_source", "bed_system_seed"] {
+            let decl = format!("pub mod {m};");
+            let found: Vec<_> = mods.iter().filter(|(_, d)| *d == decl).collect();
+            assert_eq!(found.len(), 1, "{m}: {mods:?}");
+            assert_eq!(found.first().map(|(a, _)| a.as_str()), Some(CFG), "{m}");
+        }
+        // PRESERVE pair: the reader sees a product module as declared without the cfg
+        assert!(
+            mods.iter()
+                .any(|(a, d)| d == "pub mod cluster_issue;" && a != CFG),
+            "{mods:?}"
         );
     }
 }

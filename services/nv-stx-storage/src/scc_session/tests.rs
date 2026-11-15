@@ -64,12 +64,17 @@ struct Store {
     begins: AtomicUsize,
     gets: AtomicUsize,
     unreachable: AtomicBool,
+    /// (S5.8 part J) Serve the session issue's locking reads and its insert-if-absent commit (off: every write refused,
+    /// as before).
+    writable: AtomicBool,
 }
 
 struct StoreTxn<'a> {
     store: &'a Store,
     scope: MetadataScope,
     gate: ScopeGate,
+    /// Queued writes `(key, body, insert-if-absent)`, applied all or nothing at commit (a writable store only).
+    writes: Vec<(Vec<u8>, Vec<u8>, bool)>,
 }
 
 fn refused() -> MdError {
@@ -128,20 +133,33 @@ impl GuardedTxn for StoreTxn<'_> {
     }
     async fn get_for_update<R: Record>(
         &mut self,
-        _k: &R::Key,
+        k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        Err(refused())
+        // (S5.8 part J) a writable store serves the issue's locking reads as plain ones (one test thread)
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        self.get(k).await
     }
     fn put<R: Record>(&mut self, _k: &R::Key, _v: &R) -> Result<(), MdError> {
         Err(refused())
     }
     fn put_if_revision<R: Record>(
         &mut self,
-        _k: &R::Key,
-        _v: &R,
-        _expected: Option<u64>,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
     ) -> Result<(), MdError> {
-        Err(refused())
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        let key = k.encode(&self.scope)?;
+        // TikvTxn's queue: every put passes the purpose's gate, with its expectation
+        self.gate.put(&key, v, Some(expected))?;
+        let mut body = Vec::new();
+        v.encode_body(&mut body)?;
+        self.writes.push((key, body, expected.is_none()));
+        Ok(())
     }
     fn delete<R: Record>(&mut self, _k: &R::Key) -> Result<(), MdError> {
         Err(refused())
@@ -157,7 +175,22 @@ impl GuardedTxn for StoreTxn<'_> {
         Err(refused())
     }
     async fn commit(self, _marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
-        Err(refused())
+        if !self.store.writable.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        let mut rows = self.store.rows.lock().unwrap();
+        // all or nothing: every insert's absence is checked first
+        if self
+            .writes
+            .iter()
+            .any(|(k, _, insert)| *insert && rows.contains_key(k))
+        {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
+        }
+        for (k, b, _) in self.writes {
+            rows.insert(k, b);
+        }
+        Ok(CommitOutcome::Committed { commit_ts: 2 })
     }
     async fn rollback(self) -> Result<(), MdError> {
         Ok(())
@@ -202,6 +235,7 @@ impl MetadataAuthority for Store {
             store: self,
             scope: scope.clone(),
             gate: ScopeGate::new(scope)?,
+            writes: Vec::new(),
         })
     }
     async fn resolve(
@@ -348,13 +382,25 @@ impl SessionResolveDeps for Deps {
     }
 }
 
-// The product handler's routing for this role, over the test deps
+// (S5.8 part J) the session issue's IDs: a fresh session ID per issue and one CommitId
+impl crate::scc_issue::IssueDeps for Deps {
+    fn mint_issue_ids(&self) -> Option<(CredentialId, nv_stx_types::id::CommitId)> {
+        Some((
+            CredentialId::from_bytes(fresh()).ok()?,
+            nv_stx_types::id::CommitId::from_bytes([0x31; 16]).ok()?,
+        ))
+    }
+}
+
+// The product handler's routing for this role, over the test deps (`scc_metadata`'s arms for these operations)
 impl MetadataHandler for Deps {
     fn handle(&self, origin: &Origin, request: &DispatchRequest) -> DispatchResponse {
         let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap();
         match request.operation.as_str() {
             OP_SESSION_RESOLVE => answer(self, origin, &id, request),
             OP_EVALUATE => evaluate::answer(self, origin, &id, request),
+            OP_ACCOUNT_LOOKUP => crate::scc_issue::answer_lookup(self, origin, &id, request),
+            OP_SESSION_ISSUE => crate::scc_issue::answer_issue(self, origin, &id, request),
             _ => dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap(),
         }
     }

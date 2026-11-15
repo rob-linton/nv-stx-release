@@ -5,12 +5,14 @@
 //! bed-seed-system ingress-group --group-file <json> --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 //!     [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>]
 //! bed-seed-system binding --principal <pr_...> --binding <rb_...> --granted-by <pr_...> --pd <host:port> \
-//!     --ca <pem> --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>]
+//!     --ca <pem> --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>] \
+//!     [--login <name> --realm <rm_...> --password-file <0600 file>]
 //! ```
 //!
 //! In order, stopping at the first refusal (the bed seed tools' order, as `bed-seed-time-policy`):
 //! 1. **Arguments.** A subcommand, then flags that each take one value, each at most once. IDs are the canonical
-//!    lowercase text forms (a non-canonical one is refused, never normalized).
+//!    lowercase text forms (a non-canonical one is refused, never normalized). `binding`'s `--login`, `--realm` and
+//!    `--password-file` come all three or not at all; the password is never an argument or an environment value.
 //! 2. **Input.** `ingress-group`: the JSON file (at most 1 MiB) is the group in the shape CP-023's
 //!    `GET S/ingress-groups/{ig}` answers, without `etag`: `group_id`, `revision` (the IngressRevision, a decimal
 //!    string), `endpoints[] {endpoint_id, aliases[] {name, virtual_hosted}}`, `members[] {name, node_id, s3,
@@ -18,14 +20,19 @@
 //!    (equal|capacity), `slow_start_s`, `proxy_protocol` (off|v2), `frontends[] {frontend_id, mode
 //!    (managed|customer_managed), vips[]}`, `drain_bound_s`, and optionally `schema_version` (1). Unknown members are
 //!    refused. The body rules are MD's encoder's, run before any connection (`bed_system_seed::ingress_group_row`).
-//!    `binding`: the binding is built and encoded (`bed_system_seed::system_binding_rows`).
+//!    `binding`: the binding is built and encoded (`bed_system_seed::system_binding_rows`). With `--login`: the
+//!    password file, opened `O_NOFOLLOW | O_NONBLOCK` and judged on the `fstat` of that descriptor (a regular file, no
+//!    group or other bit, owned by this process's uid by SEAM-13's one owner rule), one line with its trailing newline
+//!    dropped, held zeroized; the login name in SEAM-14's grammar and the password by the product's new-password rule
+//!    (`bed_system_seed::SystemLoginSeed`); a fresh credential ID from the OS random source.
 //! 3. **Trust-domain gate**, before any connection: the meta-plane client chain must verify to `--ca`, and its domain
 //!    must be `dev-*` (and `--trust-domain`'s, when given).
 //! 4. **Private key file**, before any connection.
 //! 5. **TiKV.** One transaction (`bed_system_seed::seed_ingress_group` / `seed_system_binding`): written at
 //!    `record_revision` 1 when absent, nothing when the same rows are stored, refused (nothing written) when another
-//!    body is stored under the key.
-//! 6. **Report.** One JSON line (IDs and outcome only).
+//!    body is stored under the key or a rule of the login rows refuses (`bed_system_seed` module docs).
+//! 6. **Report.** One JSON line (IDs, the login name and the outcome only: never the password, its verifier or the
+//!    credential ID).
 //!
 //! Exit codes: 0 written (or unchanged), 1 refused, 2 usage.
 
@@ -36,7 +43,7 @@ use std::time::Duration;
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{DevTrustDomain, read_private_file};
 use nv_stx_cp_019_tikv_metadata::bed_system_seed::{
-    SystemBindingSeed, SystemSeedOutcome, ingress_group_row, seed_ingress_group,
+    SystemBindingSeed, SystemLoginSeed, SystemSeedOutcome, ingress_group_row, seed_ingress_group,
     seed_system_binding, system_binding_rows,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
@@ -47,10 +54,13 @@ use nv_stx_metadata::records::ingress_group::{
     EndpointRoutes, FrontendMode, FrontendSpec, IngressGroup, MemberDesired, MemberNet,
     ProxyProtocol, RouteAlias, WeightMode,
 };
-use nv_stx_types::id::{EndpointId, IngressGroupId, NodeId, PrincipalId, RoleBindingId};
+use nv_stx_types::id::{
+    CredentialId, EndpointId, IngressGroupId, NodeId, PrincipalId, RealmId, RoleBindingId,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use serde_json::{Map, Value};
+use zeroize::Zeroizing;
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -59,10 +69,23 @@ pub(crate) const EXIT_USAGE: i32 = 2;
 const USAGE: &str = "usage: bed-seed-system ingress-group --group-file <json> --pd <host:port> --ca <pem> \
 --cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>]\n       \
 bed-seed-system binding --principal <pr_...> --binding <rb_...> --granted-by <pr_...> --pd <host:port> --ca <pem> \
---cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>]";
+--cert <pem> --key <pem> [--trust-domain <dev-...>] [--meta-link <mtls|loopback-plaintext>] \
+[--login <name> --realm <rm_...> --password-file <0600 file>]";
 const MAX_KEY_FILE: usize = 16 * 1024;
 const MAX_GROUP_FILE: u64 = 1 << 20;
+/// The longest password file: the product's longest password (256 bytes) and one trailing newline.
+const MAX_PASSWORD_FILE: usize = 257;
+/// What one read of the password file takes at most: one byte past [`MAX_PASSWORD_FILE`], to see a longer file.
+const PASSWORD_READ_CAP: u64 = 258;
 const STORE_LIMIT: Duration = Duration::from_secs(30);
+
+/// The system principal's login to seed with its binding.
+#[derive(Debug)]
+pub(crate) struct LoginArgs {
+    pub(crate) login: String,
+    pub(crate) realm: RealmId,
+    pub(crate) password_file: PathBuf,
+}
 
 /// What to seed.
 #[derive(Debug)]
@@ -74,6 +97,7 @@ pub(crate) enum What {
         principal: PrincipalId,
         binding: RoleBindingId,
         granted_by: PrincipalId,
+        login: Option<LoginArgs>,
     },
 }
 
@@ -110,6 +134,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
     let (mut pd, mut ca, mut cert, mut key, mut td, mut link) =
         (None, None, None, None, None, None);
     let (mut file, mut principal, mut binding, mut granted) = (None, None, None, None);
+    let (mut login, mut realm, mut password_file) = (None, None, None);
     while let Some(flag) = it.next() {
         let flag = flag.into_string().map_err(|_| "a flag is not UTF-8")?;
         let value = it
@@ -135,6 +160,9 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             ("binding", "--principal") => once(&mut principal)?,
             ("binding", "--binding") => once(&mut binding)?,
             ("binding", "--granted-by") => once(&mut granted)?,
+            ("binding", "--login") => once(&mut login)?,
+            ("binding", "--realm") => once(&mut realm)?,
+            ("binding", "--password-file") => once(&mut password_file)?,
             _ => return Err(format!("unknown flag {flag} for {sub}")),
         }
     }
@@ -147,6 +175,19 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             principal: canonical!(PrincipalId, &need(principal, "--principal")?, "--principal")?,
             binding: canonical!(RoleBindingId, &need(binding, "--binding")?, "--binding")?,
             granted_by: canonical!(PrincipalId, &need(granted, "--granted-by")?, "--granted-by")?,
+            login: match (login, realm, password_file) {
+                (None, None, None) => None,
+                (Some(login), Some(realm), Some(file)) => Some(LoginArgs {
+                    login,
+                    realm: canonical!(RealmId, &realm, "--realm")?,
+                    password_file: file.into(),
+                }),
+                _ => {
+                    return Err(
+                        "--login, --realm and --password-file come all three or not at all".into(),
+                    );
+                }
+            },
         },
         other => return Err(format!("unknown subcommand {other}")),
     };
@@ -413,11 +454,16 @@ pub(crate) trait SystemWriter {
     /// # Errors
     /// A message naming the class of the failure, never a value.
     fn ingress_group(&self, a: &Args, group: &IngressGroup) -> Result<SystemSeedOutcome, String>;
-    /// Runs `bed_system_seed::seed_system_binding`'s transaction for `seed`.
+    /// Runs `bed_system_seed::seed_system_binding`'s transaction for `seed`, with `login`'s rows when given.
     ///
     /// # Errors
     /// As [`SystemWriter::ingress_group`].
-    fn binding(&self, a: &Args, seed: &SystemBindingSeed) -> Result<SystemSeedOutcome, String>;
+    fn binding(
+        &self,
+        a: &Args,
+        seed: &SystemBindingSeed,
+        login: Option<&SystemLoginSeed>,
+    ) -> Result<SystemSeedOutcome, String>;
 }
 
 /// The real store: TiKV through PD, over the meta-plane link the arguments name.
@@ -473,15 +519,81 @@ impl SystemWriter for TikvWriter {
     fn ingress_group(&self, a: &Args, group: &IngressGroup) -> Result<SystemSeedOutcome, String> {
         Self::on_store(a, async |c| seed_ingress_group(c, group).await)
     }
-    fn binding(&self, a: &Args, seed: &SystemBindingSeed) -> Result<SystemSeedOutcome, String> {
-        Self::on_store(a, async |c| seed_system_binding(c, seed).await)
+    fn binding(
+        &self,
+        a: &Args,
+        seed: &SystemBindingSeed,
+        login: Option<&SystemLoginSeed>,
+    ) -> Result<SystemSeedOutcome, String> {
+        Self::on_store(a, async |c| seed_system_binding(c, seed, login).await)
     }
+}
+
+/// The password in `path`, read without following a symlink and judged on the `fstat` of the descriptor opened: a
+/// regular file, no group or other permission bit, owned by this process's uid (SEAM-13's one owner rule,
+/// `nv_stx_net::proc_ids`). One line: a trailing newline is dropped. The bytes stay zeroized; an error names the path
+/// and the rule only.
+///
+/// # Errors
+/// The rule the file breaks.
+pub(crate) fn read_password_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    let refuse = |rule: &str| format!("{}: the password file {rule}", path.display());
+    if !path.is_absolute() {
+        return Err(refuse("must be an absolute path"));
+    }
+    // SEAM-14 INV-AUZ-42: never through a symlink, and never a wait on a FIFO; every check is on this descriptor's fstat
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::LOOP {
+            refuse("must not be a symlink")
+        } else {
+            refuse("cannot be opened")
+        }
+    })?;
+    let st = rustix::fs::fstat(&fd).map_err(|_| refuse("cannot be read"))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(refuse("must be a regular file"));
+    }
+    if st.st_mode & 0o077 != 0 {
+        return Err(refuse("must be mode 0600 or stricter"));
+    }
+    // SEAM-13 INV-ID-58: the process's ids only from SEAM-13's one reader, and its one owner rule
+    let ids = nv_stx_net::proc_ids::current().map_err(|_| refuse("cannot be judged: no uid"))?;
+    nv_stx_net::proc_ids::owner_rule(st.st_uid, ids)
+        .map_err(|_| refuse("must be owned by this process's uid"))?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD_FILE));
+    std::fs::File::from(fd)
+        .take(PASSWORD_READ_CAP)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refuse("cannot be read"))?;
+    if bytes.len() > MAX_PASSWORD_FILE {
+        return Err(refuse("is longer than 256 bytes and a newline"));
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    Ok(bytes)
+}
+
+/// A fresh CredentialId from the OS random source, for the account's first `0x25`.
+fn fresh_credential() -> Result<CredentialId, String> {
+    use aws_lc_rs::rand::SecureRandom as _;
+    let mut b = [0u8; 16];
+    aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| "no OS randomness for the credential ID".to_owned())?;
+    CredentialId::from_bytes(b).map_err(|_| "the credential ID drawn is not valid".to_owned())
 }
 
 /// The input of `a`, built and checked before any connection.
 enum Input {
     Group(IngressGroup),
-    Binding(SystemBindingSeed),
+    Binding(SystemBindingSeed, Option<SystemLoginSeed>),
 }
 
 fn input(a: &Args) -> Result<Input, String> {
@@ -501,6 +613,7 @@ fn input(a: &Args) -> Result<Input, String> {
             principal,
             binding,
             granted_by,
+            login,
         } => {
             let s = SystemBindingSeed {
                 binding: *binding,
@@ -513,7 +626,17 @@ fn input(a: &Args) -> Result<Input, String> {
                     e.code().name().unwrap_or("an unregistered code")
                 )
             })?;
-            Ok(Input::Binding(s))
+            let login = match login {
+                None => None,
+                Some(l) => {
+                    let password = read_password_file(&l.password_file)?;
+                    Some(
+                        SystemLoginSeed::new(l.realm, &l.login, fresh_credential()?, &password)
+                            .map_err(|e| e.to_string())?,
+                    )
+                }
+            };
+            Ok(Input::Binding(s, login))
         }
     }
 }
@@ -548,21 +671,29 @@ fn seed(a: &Args, writer: &dyn SystemWriter) -> Result<String, String> {
                 "revision": g.revision.to_string(),
             }),
         ),
-        Input::Binding(s) => (
-            writer.binding(a, s)?,
-            serde_json::json!({
+        Input::Binding(s, login) => {
+            let outcome = writer.binding(a, s, login.as_ref())?;
+            let mut report = serde_json::json!({
                 "kind": "system_binding",
                 "binding_id": s.binding.to_text(),
                 "principal": s.principal.to_text(),
                 "role": "system.infrastructure-admin",
-            }),
-        ),
+            });
+            // SEAM-14 INV-AUZ-42: the login name only; never the password, its verifier or the credential ID
+            if let (Some(l), Some(o)) = (login, report.as_object_mut()) {
+                o.insert("login".into(), l.login().as_str().into());
+            }
+            (outcome, report)
+        }
     };
     let written = match outcome {
         SystemSeedOutcome::Written => true,
         SystemSeedOutcome::Unchanged => false,
         SystemSeedOutcome::Differs => {
             return Err("another body is stored under the key; nothing was written".into());
+        }
+        SystemSeedOutcome::Refused(r) => {
+            return Err(format!("{}; nothing was written", r.reason()));
         }
     };
     if let Some(o) = report.as_object_mut() {
