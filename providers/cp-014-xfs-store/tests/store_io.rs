@@ -3951,3 +3951,118 @@ fn ct_pf_19_scrub_reports_exactly_the_corrupt_record_of_a_sealed_segment() {
         assert!(st.verify_segment_blocking(&bad, &seg).is_err());
     }
 }
+
+/// S4.4 slice 3: three records (3 blocks + 100 B each) in one segment of `pool`, sealed.
+#[cfg(feature = "object-meta")]
+fn sealed_three(
+    pool: &Pool,
+) -> (
+    XfsStore,
+    StoreScope,
+    Vec<nv_stx_encoded_store::receipt::DurabilityReceipt>,
+) {
+    let st = store(pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let ps: Vec<Vec<u8>> = (0..3).map(|i| pattern(70 + i, 3 * 4096 + 100)).collect();
+    let recs: Vec<RecordWrite<'_>> = (0..3)
+        .map(|i| record(700 + i as u64, OWNER.security_domain_id, &ps[i], &tlvs))
+        .collect();
+    let rs = block_on(st.write_records(&sc, batch(&recs))).unwrap();
+    assert!(
+        rs.iter()
+            .all(|r| r.locator.segment_id == rs[0].locator.segment_id)
+    );
+    assert_eq!(
+        st.seal_lanes_blocking(std::time::Duration::ZERO).unwrap(),
+        1
+    );
+    (st, sc, rs)
+}
+
+/// S4.4 slice 3 (M1): a format finding inside the segment is a corrupt entry, never an `Err`; "not there" stays an
+/// `Err`. Oracles: the test's own flip offset and the header image's CRC rule (checked before any field).
+/// - DENY: one flipped segment-header byte gives exactly one entry: no record ID, offset 0, `PF_CHECKSUM_MISMATCH`.
+/// - PRESERVE: the clean segment verifies whole; a missing segment file is still `Err(PF_OWNERSHIP_MISMATCH)`.
+#[cfg(feature = "object-meta")]
+#[test]
+fn s44_scrub_reports_a_bad_segment_header_and_errs_on_a_missing_file() {
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    let seg = rs[0].locator.segment_id;
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!((v.records_ok, v.corrupt.len(), v.changed), (3, 0, false));
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[200] ^= 0x01;
+    std::fs::write(&path, &bytes).unwrap();
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: None,
+            offset: 0,
+            code: pf::PF_CHECKSUM_MISMATCH,
+        }]
+    );
+    assert_eq!((v.records_ok, v.changed), (0, false));
+    std::fs::remove_file(&path).unwrap();
+    let e = st.verify_segment_blocking(&sc, &seg).unwrap_err();
+    assert_eq!(e.code(), pf::PF_OWNERSHIP_MISMATCH);
+}
+
+/// S4.4 slice 3, `failpoints` builds.
+/// - M1: `pf.scrub.read_eio` armed for the segment with 2 hits fails record 2's payload read: exactly one entry, record
+///   2's ID and offset, `PF_IO`; record 1 verified and the walk stopped there.
+/// - M2: record 3 has a flipped payload byte. CONTROL: it is reported. Then, after the walk and before the re-check,
+///   one header byte is flipped in place (same inode): `changed`, nothing reported; that bad header is then reported
+///   on the next pass; and a new file (new inode, header restored) is renamed over the name: `changed` again.
+#[cfg(all(feature = "object-meta", feature = "failpoints"))]
+#[test]
+fn s44_scrub_reports_eio_and_nothing_for_a_file_replaced_under_the_walk() {
+    use nv_stx_cp_014_xfs_store::failpoints::{self, Failpoint};
+    let pool = pool_with(AllocationState::Active);
+    let (st, sc, rs) = sealed_three(&pool);
+    let seg = rs[0].locator.segment_id;
+    failpoints::arm(seg, Failpoint::ScrubReadEio, 2);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(failpoints::remaining(seg, Failpoint::ScrubReadEio), 0);
+    assert_eq!(
+        v.corrupt,
+        vec![nv_stx_cp_014_xfs_store::lane::CorruptRecord {
+            record_id: Some(*rs[1].record_id.as_bytes()),
+            offset: rs[1].locator.offset,
+            code: pf::PF_IO,
+        }]
+    );
+    assert_eq!((v.records_ok, v.changed), (1, false));
+
+    flip_payload(&pool, &rs[2], 5);
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!(v.corrupt.len(), 1, "CONTROL: {v:?}");
+    assert_eq!(v.corrupt[0].record_id, Some(*rs[2].record_id.as_bytes()));
+    let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
+    // one header byte flipped, in place (same inode) or through a new file renamed over the name (a new inode)
+    let flip_header = |p: std::path::PathBuf, new_inode: bool| {
+        move || {
+            let mut bytes = std::fs::read(&p).unwrap();
+            bytes[200] ^= 0x01;
+            let to = if new_inode {
+                p.with_extension("new")
+            } else {
+                p.clone()
+            };
+            std::fs::write(&to, &bytes).unwrap();
+            std::fs::rename(&to, &p).unwrap();
+        }
+    };
+    failpoints::before_scrub_recheck(seg, flip_header(path.clone(), false));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.changed && v.corrupt.is_empty(), "same inode: {v:?}");
+    // the header now fails on the same inode with the same bytes: reported
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert_eq!((v.corrupt.len(), v.corrupt[0].offset), (1, 0), "{v:?}");
+    failpoints::before_scrub_recheck(seg, flip_header(path, true));
+    let v = st.verify_segment_blocking(&sc, &seg).unwrap();
+    assert!(v.changed && v.corrupt.is_empty(), "new inode: {v:?}");
+}

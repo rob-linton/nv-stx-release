@@ -4,7 +4,8 @@
 //! prefix CRC, block table, `payload_crc32c` and trailer, and the seal index digest; SEAM-04 §3.19 step 3). Each
 //! corrupt record is reported (one ERROR line with the code, pool, allocation, segment, record ID and offset, never a
 //! payload byte, and `nvstx_pf_scrub_corrupt_records_total`) and its segment is held: CP-017 never compacts or
-//! reclaims it, so its bad copy is never relocated or freed. No repair: one copy, so repair waits for cross-node copies.
+//! reclaims it, so its bad copy is never relocated or freed. A media error (a failed read, a header that fails its
+//! codec) counts and holds the same way (S4.4 slice 3); a segment that changed under the walk is neither. No repair: one copy, so repair waits for cross-node copies.
 //! The hold lives in memory; the next start's scrub finds the record again. The verification runs on this thread,
 //! never on an async worker.
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,6 +126,12 @@ impl Scrubber {
                 records_ok = v.records_ok,
                 "scrub: segment verified"
             );
+            if v.changed {
+                // recycled or reclaimed under the walk: the damage it met may be the new life's bytes, so no count and
+                // no hold; the planner picks the segment again later
+                tracing::debug!(segment = %hex(segment), "scrub: the segment changed under the walk; not reported");
+                continue;
+            }
             if v.corrupt.is_empty() {
                 continue;
             }
