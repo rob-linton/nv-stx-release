@@ -29,7 +29,7 @@ pub mod admin_audit;
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
 pub mod plugin_binding;
-// TenantInstallation 0x07 body v1, administrative tenant scope (S2.7 task 3; pilot schema 0x0337).
+// TenantInstallation 0x07 body v1, administrative tenant scope (S2.7 task 3; pilot schema 0x033C).
 pub mod tenant_installation;
 #[cfg(test)]
 mod tenant_installation_tests;

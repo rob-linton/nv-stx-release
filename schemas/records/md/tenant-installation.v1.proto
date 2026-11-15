@@ -4,7 +4,8 @@
 // SEAM-03 §3.4.6 / SEAM-16 §3.8: the TenantInstallation `0x07` body v1 (S2.7 task 3, the minimal binding path; XO
 // ruling (a) of 14 November 2026; SEAM-16 text by lane nv-stx6, the SEAM-16 owner; S3.6 owner nv-stx3's and SEAM-03
 // owner nv-stx5's rulings of 14 November 2026). Administrative domain, AdminScope Tenant (the tenant is the key header's,
-// never a body field, INV-MD-05), keyed `(install_id:id128)`. `schema_id` 0x0337, `schema_version` 1. Field numbers are
+// never a body field, INV-MD-05), keyed `(install_id:id128)`. `schema_id` 0x033C (pilot allocation, nv-stx5, 15 November 2026, renumbered from 0x0337 after the
+// LocalCredentialBody collision), `schema_version` 1. Field numbers are
 // never reused; a reserved field present in a stored body is refused, never dropped (R4, canonical form).
 syntax = "proto3";
 

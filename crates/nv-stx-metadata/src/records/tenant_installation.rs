@@ -1,5 +1,5 @@
 //! TenantInstallation `0x07` body v1 (S2.7 task 3; `schemas/records/md/tenant-installation.v1.proto`, `schema_id`
-//! 0x0337; SEAM-16 §3.8; S3.6 owner nv-stx3's and SEAM-03 owner nv-stx5's rulings of 14 November 2026), the hand-written
+//! 0x033C; SEAM-16 §3.8; S3.6 owner nv-stx3's and SEAM-03 owner nv-stx5's rulings of 14 November 2026), the hand-written
 //! prost mirror. Administrative domain under the tenant's AdminScope, keyed `(install_id)`; the tenant is the key
 //! header's, never a body field (INV-MD-05).
 //!
@@ -15,8 +15,9 @@ use super::plugin_binding::{DesiredState, EffectiveState, HOOK_MODES, MAX_SUBSCR
 use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
-/// `schema_id` of the TenantInstallation body (pilot allocation, nv-stx5, 14 November 2026).
-pub const TENANT_INSTALLATION_SCHEMA_ID: u16 = 0x0337;
+/// `schema_id` of the TenantInstallation body (pilot allocation, nv-stx5, 15 November 2026, renumbered from 0x0337
+/// after the LocalCredentialBody collision).
+pub const TENANT_INSTALLATION_SCHEMA_ID: u16 = 0x033C;
 /// `schema_version` of the body.
 pub const TENANT_INSTALLATION_SCHEMA_VERSION: u16 = 1;
 
