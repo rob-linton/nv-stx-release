@@ -21,6 +21,14 @@ pub const ACTION_PUT_BUCKET_LIMITS: &str = "nvstx:PutBucketLimits";
 pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
     "mgmt:namespaces.security_profile.update";
 
+/// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
+/// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
+/// `namespace.key-admin`, never a system role), and today only a `namespace.admin` binding on the namespace grants it:
+/// the evaluator knows the built-in roles only (no custom-role record exists yet), so a binding to any other role ID
+/// grants nothing. A tenant reader holding it through a custom role bound on the namespace is OWED until custom-role
+/// records exist.
+pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
+
 /// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -99,6 +107,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_NAMESPACE_RACKS_READ,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -152,7 +169,12 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
         name: "namespace.admin",
         scope_kind: ScopeKind::Namespace,
         system_only: false,
-        actions: &[ACTION_GET_BUCKET_LIMITS, ACTION_PUT_BUCKET_LIMITS],
+        // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026)
+        actions: &[
+            ACTION_GET_BUCKET_LIMITS,
+            ACTION_PUT_BUCKET_LIMITS,
+            ACTION_NAMESPACE_RACKS_READ,
+        ],
         never_combined_with: &["namespace.key-admin"],
     },
 ];

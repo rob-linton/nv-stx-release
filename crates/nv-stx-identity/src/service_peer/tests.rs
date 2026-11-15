@@ -387,10 +387,14 @@ fn an_expired_or_not_yet_valid_leaf_is_refused() {
         svc_uri(TD, node(0x5A), ServiceRole::PluginWorker, Some(CP020)),
         adm_uri(TD, ADM),
     ];
-    for (nb, na) in [(NOW_S - 2 * DAY, NOW_S - DAY), (NOW_S + 600, NOW_S + DAY)] {
+    // expired: ID_CERT_EXPIRED; not yet valid (this clock behind): ID_TIME_UNTRUSTED (XO ruling, 14 November 2026)
+    for (nb, na, want) in [
+        (NOW_S - 2 * DAY, NOW_S - DAY, IdCode::CertExpired),
+        (NOW_S + 600, NOW_S + DAY, IdCode::TimeUntrusted),
+    ] {
         let leaf = b.ca.issue(&uris, nb, na, 0x23);
         let d = decision(TD, leaf.spki(), &b.member, b.now_ms);
-        assert_eq!(b.check(&leaf, &d), Err(IdCode::CertExpired));
+        assert_eq!(b.check(&leaf, &d), Err(want));
     }
 }
 

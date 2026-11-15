@@ -1118,6 +1118,16 @@ fn ct_s3_49_multipart_steps_normalize() {
     assert_eq!(rendered(&e).0, 501);
     let e = norm("DELETE", UP, &[("Content-Length", "3")]).unwrap_err();
     assert_eq!(rendered(&e).0, 501);
+    // S4.6 (SEAM-07 INV-S3-22, §3.17): the GOVERNANCE bypass header acts only on a DELETE naming a version. PRESERVE:
+    // accepted there. DENY: on a key DELETE and on an Abort it can do nothing, so `501`, never ignored
+    const BYPASS: (&str, &str) = ("x-amz-bypass-governance-retention", "true");
+    let op = norm("DELETE", "versionId=null", &[BYPASS]).unwrap();
+    assert_eq!(op.args, OperationArgs::DeleteObject);
+    assert_eq!(op.version, PublicVersionSelector::Null);
+    for query in ["", UP] {
+        let e = norm("DELETE", query, &[BYPASS]).unwrap_err();
+        assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "{query:?}");
+    }
 }
 
 /// CreateMultipartUpload's `x-amz-checksum-algorithm` (a stock aws-cli 2.31.35 `aws s3 cp` over 8 MiB sends

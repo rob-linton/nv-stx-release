@@ -185,9 +185,10 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
 #[cfg(not(feature = "bed-config-source"))]
 pub(crate) const CHILD_OPS: usize = 13;
 /// A bed build: 13, plus the four [`ViewSplit`] lines of the Dispatch's view and the four of a GET's resolve (a gated
-/// PUT then records 16, a GET at most 13).
+/// PUT then records 16, a GET at most 13), plus the four drive lines of a PUT's writes (D36 #110 follow-up:
+/// `drive.admit`, `drive.queue`, `drive.run`, `drive.inline`, from `crate::drives`).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const CHILD_OPS: usize = 21;
+pub(crate) const CHILD_OPS: usize = 25;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +411,18 @@ impl Child {
         self.duration_ns = self.duration_ns.saturating_add(took);
         self.failed = self.failed.saturating_add(u32::from(!ok));
     }
+}
+
+/// Records one call of class `op` that took `took` on another thread (a drive worker's queue wait or run, D36 #110
+/// follow-up), in this thread's open Dispatch like [`Timer::end`]; it started `took` before now. Measurement only.
+pub(crate) fn record_elapsed(op: &'static str, took: std::time::Duration, ok: bool) {
+    let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    let mut c = Child::new(op);
+    c.start_unix_ns = now_unix_ns().saturating_sub(took);
+    c.duration_ns = took;
+    c.calls = 1;
+    c.failed = u32::from(!ok);
+    merge(c);
 }
 
 /// Merges a fold into this thread's open Dispatch, if any: into its class's line, or a new line while fewer than
