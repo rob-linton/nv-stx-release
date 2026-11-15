@@ -355,6 +355,32 @@
       }
     },
     {
+      "operation": "system.config.validate",
+      "method": "POST",
+      "path_template": "/v1/system/config/validate",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.validate" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "NodeDesiredDocument",
+      "response_schema": "NodeConfigValidation",
+      "openapi": {
+        "summary": "Validate a candidate desired configuration document for this node, with no side effects (SEAM-17 §3.22; S1.6 task 5): nothing is journalled, audited or written, and If-Match and Idempotency-Key are not read. The candidate is the body POST /v1/system/config/apply takes, checked by apply's own document check. Guard order: an unrestricted node.admin session (401, 403), no query (422), the body at most 61440 bytes (413), the applied document (503 when its 0x8081 history is unreadable), then the document: an invalid one is exactly apply's answer for it (a §3.22 section other than services is 501 ERR_FEATURE_PLANNED naming it; an ill-formed or secret-looking field is 422 MGT_FIELD_INVALID naming its fixed path, never its value; canonical bytes over 61440 are ERR_LIMIT_EXCEEDED). A valid one answers the current desired generation (\"0\" before the first apply) and its redacted diff against the applied document: each changed field's dotted path (services.<role>.values[.<key>...]) and whether it is added, removed or changed, sorted by path, at most 256 entries (truncated true past that), never a value",
+        "success": { "status": 200, "description": "The candidate is valid: the current generation and its redacted diff against the applied document" },
+        "problems": [401, 403, 413, 422, 500, 501, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",

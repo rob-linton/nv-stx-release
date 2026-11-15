@@ -937,6 +937,7 @@ fn cli_calls_resolve_to_their_operations() {
             nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
         ),
         ("config apply", client.config_apply_head(0, key, 2).unwrap()),
+        ("config validate", client.config_validate_head(2).unwrap()),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -3437,6 +3438,121 @@ fn the_config_apply_verb() {
             key: None,
         },
     );
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// S1.6 task 5: `config validate --file <desired.json>`.
+/// - Parse ALLOW: --file. DENY: no --file, a stray word, --if-match, --idempotency-key or --retry on this verb.
+/// - Run ALLOW: one `POST /v1/system/config/validate` carrying the file's exact bytes, the JSON Content-Type and the
+///   session token, and no If-Match or Idempotency-Key header; a 200 prints the body unchanged and exits 0.
+/// - Run DENY: a 422 `MGT_FIELD_INVALID` exits 2 (`validation_failed`, SEAM-20 §3.26) and a 403 exits 4
+///   (`permission_denied`), as `config apply` and `system observability validate` exit; an unreadable file and one over
+///   61440 bytes are refused (exit 2) before anything is sent.
+#[test]
+fn the_config_validate_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let words = ["config", "validate"];
+    assert_eq!(
+        parse(&[&words[..], &["--file", "/d.json"]].concat()),
+        Ok(Command::ConfigValidate {
+            file: PathBuf::from("/d.json")
+        })
+    );
+    assert!(USAGE.contains("config validate --file <desired.json>"));
+    assert_eq!(
+        get_target(&Command::ConfigValidate {
+            file: PathBuf::from("/d.json")
+        }),
+        None,
+        "not a GET"
+    );
+    for bad in [
+        &words[..],
+        &[&words[..], &["--file", "/d.json", "x"]].concat(),
+        &[&words[..], &["--file", "/d.json", "--if-match", "0"]].concat(),
+        &[
+            &words[..],
+            &["--file", "/d.json", "--idempotency-key", "abcdefghijklmnop"],
+        ]
+        .concat(),
+        &[&words[..], &["--file", "/d.json", "--retry"]].concat(),
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("cfgvalidate");
+    std::fs::create_dir_all(&d).unwrap();
+    // bytes a re-encoding would change: spacing, member order and no trailing newline
+    let doc = br#"{ "services":[{"values":{"listen_port":7480},"service":"lb"}] }"#.to_vec();
+    let file = d.join("desired.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, output: Output, f: &Path| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::ConfigValidate {
+            file: f.to_path_buf(),
+        };
+        r.output = output;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, req)
+    };
+
+    // ALLOW
+    let answer = r#"{"valid":true,"generation":"0","changes":[{"path":"services.lb.values.listen_port","change":"added"}],"truncated":false}"#;
+    let (code, out, req) = run_once(200, answer, Output::Json, &file);
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let req = req.expect("the request was sent");
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&req[..at + 4]).unwrap();
+    assert!(
+        head.starts_with("POST /v1/system/config/validate HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for line in [
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", doc.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert!(!head.contains("Idempotency-Key"), "{head}");
+    assert!(!head.contains("If-Match"), "{head}");
+    assert_eq!(&req[at + 4..], &doc[..], "the file's exact bytes");
+
+    // DENY: the server's refusals exit by their problem
+    let invalid = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\"status\":422,\
+\"code\":\"validation_failed\",\"detail_code\":\"MGT_FIELD_INVALID\",\"detail\":\"Invalid.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, out, req) = run_once(422, invalid, Output::Table, &file);
+    assert_eq!(code, 2, "validation_failed exits 2");
+    assert!(req.is_some());
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("MGT_FIELD_INVALID")
+    );
+    let denied = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\"status\":403,\
+\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Denied.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, _, _) = run_once(403, denied, Output::Table, &file);
+    assert_eq!(code, 4, "permission_denied exits 4");
+
+    // DENY (usage): an unreadable file and an oversized one are refused before anything is sent
+    let (code, out, req) = run_once(200, answer, Output::Table, &d.join("absent.json"));
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::config::MAX_APPLY_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, req) = run_once(200, answer, Output::Table, &big);
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
     let _ = std::fs::remove_dir_all(d);
 }

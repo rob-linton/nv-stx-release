@@ -698,6 +698,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return config_apply_route(s, head, &session, host, request).await;
     }
+    // S1.6 task 5: the config validate checks node.admin before it reads a body that may exceed 16 KiB; a target with
+    // a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::config::VALIDATE_PATH
+    {
+        return config_validate_route(s, head, &session, host).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -793,6 +804,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.export" => system_config_export(&rq.body, &session, host),
         // served above, before the body is read (S1.6 part 3)
         "system.config.apply" => concealed(),
+        // served above, before the body is read (S1.6 task 5)
+        "system.config.validate" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -2299,6 +2312,35 @@ async fn config_apply_route<S: AsyncRead + Unpin>(
             request,
         ),
         // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `POST /v1/system/config/validate` (`system.config.validate`, S1.6 task 5; SEAM-17 §3.22), in this order: node.admin
+/// (the session is verified by the caller: 401 before this), no query, the body within apply's bound
+/// ([`nv_stx_mgmt_api::config::MAX_APPLY_BYTES`], 413), then
+/// [`super::desired_config::DesiredConfigHost::validate`]. `If-Match` and `Idempotency-Key` are never read, and
+/// nothing is journalled, audited or kept.
+async fn config_validate_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let body = match read_body(s, &head, nv_stx_mgmt_api::config::MAX_APPLY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.desired.as_deref() {
+        Some(store) => store.validate(&body),
+        // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history): no diff against a document that cannot be read
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
 }

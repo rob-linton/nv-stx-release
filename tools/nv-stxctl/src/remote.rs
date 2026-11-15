@@ -55,6 +55,10 @@
 //!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
 //!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
 //!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
+//! - `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact bytes
+//!   (at most 61440; node administrators only; no side effects, so no `If-Match` and no `Idempotency-Key`); the answer
+//!   (the current generation and the redacted diff against the applied document) prints as any JSON body, and a
+//!   refused document exits by its problem;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
@@ -229,6 +233,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      config export\n          \
      config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
+     config validate --file <desired.json>   (no side effects)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
@@ -339,6 +344,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
     ("config apply", "system.config.apply"),
+    ("config validate", "system.config.validate"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -588,6 +594,12 @@ pub(crate) enum Command {
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+    },
+    /// `config validate --file <desired.json>` (S1.6 task 5): `POST /v1/system/config/validate` of the file's exact
+    /// bytes; no `If-Match`, no `Idempotency-Key`.
+    ConfigValidate {
+        /// The candidate desired-config document.
+        file: PathBuf,
     },
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
@@ -1356,6 +1368,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Search(_)
         | Command::ConfigExport
         | Command::ConfigApply { .. }
+        | Command::ConfigValidate { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -1825,7 +1838,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let update = (file, if_match, key);
     // WP-D3-22 task 3: `system observability validate` takes --file; S1.7 PR-2's `plugins install` and the S0.7
     // account verbs take the key
-    let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
+    // S1.6 task 5: `config validate` takes --file only, too
+    let validate = matches!(
+        words.as_slice(),
+        ["system", "observability", "validate"] | ["config", "validate"]
+    );
     // S4.22 S1: `system observability apply` takes all three
     // S1.6 part 3: `config apply` takes all three too
     let apply = matches!(
@@ -1851,7 +1868,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
-             those and `system observability validate`, and --idempotency-key to `trust update`, `system \
+             those, `system observability validate` and `config validate`, and --idempotency-key to `trust update`, `system \
              observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
              `console register`, `upgrades plan|start`, `accounts create` and \
              `accounts disable`"
@@ -1928,6 +1945,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
                 if_match,
                 key: valid_key(key)?,
+            }
+        }
+        // S1.6 task 5: the candidate is sent as the file's exact bytes, with no If-Match and no Idempotency-Key
+        (["config", "validate"], None) => {
+            let Some(file) = file else {
+                return Err("config validate needs --file <desired.json>".to_owned());
+            };
+            Command::ConfigValidate {
+                file: PathBuf::from(file),
             }
         }
         (["trust", "update"], None) => {
@@ -2321,7 +2347,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `events watch [--last-event-id <n>] [--max-seconds <s>]`, `system metrics`, \
                  `system observability validate --file <sinks.json>`, \
                  `system observability apply --file <sinks.json> [--if-match <generation>]`, \
-                 `system observability show`, `system observability alerts`, `config show`, `config export`, `me show`, \
+                 `system observability show`, `system observability alerts`, `config show`, `config export`, \
+                 `config validate --file <desired.json>`, `me show`, \
                  `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, \
                  `index list --tenant <id> --namespace <id> --bucket-id <id>`, \
@@ -3365,6 +3392,27 @@ pub(crate) fn run_paced(
                 client.config_apply_head(*if_match, &key, payload.len()),
                 true,
             )
+        }
+        // S1.6 task 5: the candidate's exact bytes within apply's bound; no secret travels (the node refuses one), so no
+        // mode check
+        Command::ConfigValidate { file } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::config::MAX_APPLY_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            (client.config_validate_head(payload.len()), false)
         }
         // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
         Command::AccountCreate {

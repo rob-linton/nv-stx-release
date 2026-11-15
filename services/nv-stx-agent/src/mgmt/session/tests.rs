@@ -995,7 +995,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
-    assert_eq!(ops.len(), 65, "the routes this host serves: {ops:?}");
+    // 66 = S1.6 task 5's POST /v1/system/config/validate (65 + 1)
+    assert_eq!(ops.len(), 66, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");

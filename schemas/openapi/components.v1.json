@@ -369,6 +369,30 @@
           "services": { "type": "array", "maxItems": 3, "items": { "type": "string", "enum": ["kms", "storage", "lb"] } }
         }
       },
+      "NodeConfigValidation": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/system/config/validate's answer for a valid candidate (S1.6 task 5): nv-stx-mgmt-api `config::ConfigValidation`. valid is always true (an invalid candidate is a problem); generation is the applied document's ConfigGeneration as a canonical decimal string, \"0\" before the first apply; changes is the candidate's redacted diff against the applied document, sorted by path: each field's dotted path (services.<role>.values[.<key>...]) and its change kind, never a value (INV-MGT-13); at most 256 entries, and truncated is true when the diff had more",
+        "required": ["valid", "generation", "changes", "truncated"],
+        "properties": {
+          "valid": { "const": true },
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "changes": {
+            "type": "array",
+            "maxItems": 256,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "change"],
+              "properties": {
+                "path": { "type": "string" },
+                "change": { "type": "string", "enum": ["added", "removed", "changed"] }
+              }
+            }
+          },
+          "truncated": { "type": "boolean" }
+        }
+      },
       "NodeConfigView": {
         "type": "object",
         "additionalProperties": false,
