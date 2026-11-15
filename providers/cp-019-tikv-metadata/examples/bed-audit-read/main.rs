@@ -174,7 +174,11 @@ fn report(p: u16, s: &T1Stream) -> (serde_json::Value, bool) {
     let sealed_to = batches
         .last()
         .and_then(|b| b.source_range.as_ref().and_then(|r| r.range.as_ref()))
-        .map(|source_range::Range::Outbox(o)| o.last_order)
+        .and_then(|r| match r {
+            source_range::Range::Outbox(o) => Some(o.last_order),
+            // S4.22 S4: a J1 journal range never belongs to a T1 partition's chain
+            source_range::Range::Journal(_) => None,
+        })
         .unwrap_or(0);
     let pending = src.iter().filter(|e| e.commit_order > sealed_to).count();
     let mut out = json!({"partition": p, "batches": batches.len(), "outbox_events": s.events.len(),

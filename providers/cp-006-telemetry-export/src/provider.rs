@@ -35,12 +35,13 @@ pub const FAMILY: (&str, u32, u32) = ("nv-stx.telemetry-export.v1", 1, 0);
 pub const METHOD_METRICS_SNAPSHOT: u16 = nv_stx_telemetry::export::channel::METHOD_METRICS_SNAPSHOT;
 
 /// `audit_batches` (ruling Q1; nv-stx6's C4): unary, an `AuditPosition` cursor and a maximum count in, the exact
-/// stored batch bytes out. S4; answered [`NO_METHOD_STATUS`] until then.
-pub const METHOD_AUDIT_BATCHES: u16 = 2;
+/// stored batch bytes out. S4.22 S4: the export thread calls it with `REQUEST` ([`crate::audit`]); a `DISPATCH` of it
+/// is [`NO_METHOD_STATUS`].
+pub const METHOD_AUDIT_BATCHES: u16 = nv_stx_telemetry::export::r2::METHOD_AUDIT_BATCHES;
 
-/// `audit_ack` (nv-stx6's C3): the R2 sink's durable acknowledgment of one batch. S4; answered [`NO_METHOD_STATUS`]
-/// until then.
-pub const METHOD_AUDIT_ACK: u16 = 3;
+/// `audit_ack` (nv-stx6's C3): one batch's outcome at its R2 sink. S4.22 S4: the export thread calls it with
+/// `REQUEST`; a `DISPATCH` of it is [`NO_METHOD_STATUS`].
+pub const METHOD_AUDIT_ACK: u16 = nv_stx_telemetry::export::r2::METHOD_AUDIT_ACK;
 
 /// The admitted release digest, 64 lowercase hex characters, which the agent writes through the unit. The provider
 /// echoes it in `HELLO` and never computes it itself.
@@ -181,6 +182,8 @@ pub fn handle(_family: u16, _method: u16, _body: &[u8]) -> HandlerResult {
 pub struct Runtime {
     /// The exporter state.
     pub exporter: Arc<Mutex<Exporter>>,
+    /// S4.22 S4: the R2 audit delivery state (its sinks from the same `CONFIG_APPLY`).
+    pub audit: crate::audit::Shared,
     /// The host-method handle of the session being served.
     pub requester: Requester,
 }
@@ -204,6 +207,19 @@ impl Session for ExportSession<'_> {
             );
             return;
         }
+        // S4.22 S4: the R2 sinks of the same generation, built only from AuditSinkGrants
+        let r2 = self
+            .rt
+            .audit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .apply(generation, body);
+        tracing::info!(
+            provider = "cp-006",
+            generation,
+            r2_sinks = r2,
+            "audit delivery configured"
+        );
         let outcome = self
             .rt
             .exporter

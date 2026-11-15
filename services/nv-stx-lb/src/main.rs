@@ -1171,9 +1171,9 @@ fn notify_status(n: &nv_stx_runtime::notify::Notifier, status: &str) {
 }
 
 /// The running lb's `STATUS=` line: "serving" or (q81) degraded, then (WP-D3-17 L2b) the revocation feed's advisories
-/// (never readiness reasons: the SEAM-19 key owner's condition (a)). Display only, as on nv-stx-storage, until S4.17's
-/// q122 follow-up (owner nv-stx7, XO ruling of 14 November 2026) carries them into the agent's `data.advisories`, so a
-/// stale feed on this lb shows in `GET /v1/readiness`; the feed watch's WARN carries the same alert in the log.
+/// (never readiness reasons: the SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back
+/// from this unit's `StatusText` into `GET /v1/readiness` `data.advisories`
+/// (`AdvisoryCode::status_part`/`from_status`); the feed watch's WARN carries the same alert in the log.
 struct StatusLine<'a> {
     note: &'a nv_stx_runtime::notify::Notifier,
     degraded: std::cell::Cell<bool>,
@@ -1226,8 +1226,11 @@ fn status_text(degraded: bool, advisories: &[nv_stx_config::readiness::AdvisoryC
     if advisories.is_empty() {
         base.to_owned()
     } else {
-        let names: Vec<&str> = advisories.iter().map(|a| a.as_str()).collect();
-        format!("{base}; advisories: {}", names.join(", "))
+        // S4.17: the one form the agent reads back into `GET /v1/readiness` `data.advisories`
+        format!(
+            "{base}; {}",
+            nv_stx_config::readiness::AdvisoryCode::status_part(advisories)
+        )
     }
 }
 
@@ -1655,6 +1658,17 @@ mod status_line {
             status_text(true, &[]),
             "degraded: storage session down, lb.s3 answers 503 while it is re-established"
         );
+        // S4.17: what the agent reads back from this unit's StatusText is the advisories, in either state
+        for (degraded, set) in [
+            (false, vec![FEED_STALE_ADVISORY]),
+            (
+                true,
+                vec![FEED_STALE_ADVISORY, STALENESS_NOT_BELOW_LIFETIME_ADVISORY],
+            ),
+            (false, vec![]),
+        ] {
+            assert_eq!(AdvisoryCode::from_status(&status_text(degraded, &set)), set);
+        }
     }
 }
 

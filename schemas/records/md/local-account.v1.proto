@@ -1,0 +1,46 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.6 administrative product-realm local account bodies (S1.18 cluster-session issuer, codecs slice;
+// nv-stx5's SEAM-03, nv-stx7's SEAM-14 and nv-stx's schema-id rulings of 13 November 2026). SEAM-14 §3.4
+// LocalAccountAuthenticator over a product realm: what P9 9b-3 writes for the tenant root and the S1.18 account lookup
+// reads.
+//
+// Keys (SEAM-03 §3.4.6 rows 0x03, 0x05, 0x25; key-layout.v1.toml):
+//   LoginNameEntry       PrincipalByLoginName 0x05, AdminScope System: `01 20 00 05 ‖ realm_id ‖ esc(login_name)`.
+//                        The login name is canonical before encoding (nv_stx_auth::local::canonical_login, the node
+//                        realm's normaliser), never logged and never in an error.
+//   LocalCredentialBody  LocalCredential 0x25, AdminScope = the principal's home:
+//                        `01 20 01 ‖ tenant ‖ 25 ‖ principal_id ‖ credential_id` (or `01 20 00 25 ‖ …` for System).
+//   ProductRealmBody     ProductRealm 0x03, AdminScope System: `01 20 00 03 ‖ realm_id`.
+// `schema_id` 0x0336, 0x0337, 0x0338, `schema_version` 1. Decoded strictly (R4 canonical); owner-stamped (§3.5) and
+// key-checked on decode: a ProductRealm body under another realm's key, or a LocalCredential body under another
+// principal's or credential's key, is refused (R9), and a foreign or malformed row reads as no account.
+// No verifier sits in any row session_resolve reads (0x04 fields 6-10 stay reserved; nv-stx7's ruling Q1).
+syntax = "proto3";
+
+package nvstx.md.local_account.v1;
+
+message LoginNameEntry {
+  bytes principal_id = 1;            // 16 B PrincipalId, non-zero
+  bytes credential_id = 2;           // 16 B CredentialId, non-zero: the LocalCredential 0x25 row's
+  bytes home_tenant_id = 3;          // the principal's AdministrativeScope: empty = System, else a 16 B TenantId
+}
+
+message LocalCredentialBody {
+  bytes credential_id = 1;           // 16 B CredentialId, non-zero; equal to the key's (R9)
+  bytes principal_id = 2;            // 16 B PrincipalId, non-zero; equal to the key's (R9)
+  bytes realm_id = 3;                // 16 B RealmId, non-zero: the product realm
+  string verifier = 4;               // Argon2id PHC string, 1..=128 bytes; never printed, logged or put in an error
+  uint64 generation = 5;             // CredentialGeneration, non-zero
+  bool must_change = 6;              // the holder must change the password first
+  uint32 state = 7;                  // 1 Active, 2 Disabled, 3 Revoked; 0 or any other value is malformed
+}
+
+message ProductRealmBody {
+  bytes realm_id = 1;                // 16 B RealmId, non-zero; equal to the key's (R9)
+  uint32 state = 2;                  // 1 Active, 2 Disabled; 0 or any other value is malformed
+  // 3..15 = the rest of SEAM-14 realm.v1 (authority, owner, public_login_alias, local_accounts_enabled, providers,
+  // generation), when written.
+  reserved 3 to 15;
+}
