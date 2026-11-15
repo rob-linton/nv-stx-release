@@ -1778,6 +1778,11 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
     let wval = node_window_value(&ns, &wkey, &row, 9).unwrap();
     let windows = vec![(ns, wkey.clone(), Some(wval))];
     let seen = (Some(11), vec![Some(9)]);
+    let hkey = nv_stx_metadata::records::infra_audit::infra_audit_head_key(0).unwrap();
+    let ids = crate::membership_audit::ReleaseAuditIds {
+        event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA7; 16]).unwrap(),
+        occurred_ns: 1,
+    };
     let apply =
         |rval: &[u8], writer: [u8; 16], expected: u64, seen: (Option<u64>, Vec<Option<u64>>)| {
             release_apply(
@@ -1789,6 +1794,11 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
                 expected,
                 seen,
                 100,
+                &ReleaseAudit {
+                    head: (&hkey, None),
+                    row_at_next: false,
+                    ids: &ids,
+                },
             )
         };
     // ALLOW
@@ -1797,10 +1807,12 @@ fn s623_m6a_release_apply_writes_only_over_the_observation() {
         out,
         ReleaseOutcome::Released {
             cluster_epoch: 4,
-            pending_buckets: 2
+            pending_buckets: 2,
+            audit_seq: 1
         }
     );
-    assert_eq!(writes.len(), 3);
+    // the record, the lease row, the window row, then (S6.23 M6b-1) the audit event and the infrastructure head
+    assert_eq!(writes.len(), 5);
     let (new, rev) = decode_cluster_membership(&rkey, &writes[0].1).unwrap();
     let y = new.member(&Y).unwrap();
     assert_eq!(
@@ -1916,6 +1928,11 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         features: 0,
     };
     let wval = node_window_value(&ns, &wkey, &row, 9).unwrap();
+    let hkey = nv_stx_metadata::records::infra_audit::infra_audit_head_key(0).unwrap();
+    let ids = crate::membership_audit::ReleaseAuditIds {
+        event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA7; 16]).unwrap(),
+        occurred_ns: 1,
+    };
     let apply = |empty: bool, y: Member, lease: bool, window: bool| {
         let rval = encode_cluster_membership(&rkey, &rec(empty, y), 7).unwrap();
         let windows = vec![(ns, wkey.clone(), window.then(|| wval.clone()))];
@@ -1928,6 +1945,11 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
             7,
             (lease.then_some(11), vec![window.then_some(9)]),
             100,
+            &ReleaseAudit {
+                head: (&hkey, None),
+                row_at_next: false,
+                ids: &ids,
+            },
         )
         .unwrap()
     };
@@ -1937,13 +1959,14 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         out,
         ReleaseOutcome::Released {
             cluster_epoch: 4,
-            pending_buckets: 0
+            pending_buckets: 0,
+            audit_seq: 1
         }
     );
     assert_eq!(
         writes.len(),
-        1,
-        "only the record: no lease row, no window row"
+        3,
+        "only the record and its audit record (event, head): no lease row, no window row"
     );
     // (2) DENY: a window row and no lease row (a possible pre-protocol writer): never released, nothing written
     for y in [Member::seeded(Y), joining_y.clone()] {
@@ -1958,10 +1981,11 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
         out,
         ReleaseOutcome::Released {
             cluster_epoch: 4,
-            pending_buckets: 1
+            pending_buckets: 1,
+            audit_seq: 1
         }
     );
-    assert_eq!(writes.len(), 3);
+    assert_eq!(writes.len(), 5);
     // a created_on_empty record: the window row alone does not refuse
     assert!(matches!(
         apply(true, Member::seeded(Y), false, true).0,
@@ -1972,6 +1996,202 @@ fn s623_m6a_release_rule_is_per_victim_inside_the_transaction() {
     assert!(release_allowed(false, true, true));
     assert!(release_allowed(false, false, false));
     assert!(!release_allowed(false, false, true));
+}
+
+/// S6.23 M6b-1 (the XO's ruling q135; nv-stx3's SEAM-18 rulings of 16 November 2026): a release and its PROVISIONAL
+/// `top.membership.changed` record are one write set. ALLOW: over a head at `next_seq` 5 the release writes exactly one
+/// infrastructure AuditEvent `0x12`, at seq 5, and the head at 6 (its next revision), and SEAM-18's decoder reads back
+/// (victim, releaser, the new epoch, N, PROVISIONAL, the TSO, no FINAL count); an absent head starts at seq 1; lag 921
+/// (`warn`) is still admitted. DENY: a `Changed` or `NotAllowed` answer writes nothing (no record); a head at the
+/// mutation-floor (lag 922) or the recovery-floor refuses the whole release with `TEL_AUDIT_RESERVE_FULL` (no
+/// membership change without its record); a head that does not decode and a row already at `next_seq` are
+/// `MD_VALUE_MALFORMED`.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6b1_a_release_and_its_provisional_record_are_one_write_set() {
+    use nv_stx_errors::tel;
+    use nv_stx_metadata::records::admin_audit::AdminAuditHead;
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member};
+    use nv_stx_metadata::records::infra_audit::{
+        decode_infra_audit_event, decode_infra_audit_head, encode_infra_audit_head,
+        infra_audit_event_key, infra_audit_head_key,
+    };
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_telemetry::audit::proto::{StreamKind, TopMembershipStatus, audit_details::Details};
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    let joining = |n: [u8; 16], g: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let rec = |empty: bool| ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: empty,
+        members: vec![joining(X, 1), joining(Y, 4)],
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let lkey = member_lease_key(&Y).unwrap();
+    let ns = NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x31; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x32; 16]).unwrap(),
+    };
+    let wkey = {
+        use nv_stx_metadata::authority::NamespaceKey as _;
+        NodeWindowKey {
+            node: nv_stx_types::id::NodeId::from_bytes(Y).unwrap(),
+        }
+        .encode_in(&ns)
+        .unwrap()
+    };
+    let row = NodeWindow {
+        node: Y.to_vec(),
+        s: 50,
+        mark: 40,
+        buckets: vec![vec![1; 16], vec![2; 16]],
+        epoch: 2,
+        seen: 30,
+        features: 0,
+    };
+    let windows = vec![(
+        ns,
+        wkey.clone(),
+        Some(node_window_value(&ns, &wkey, &row, 9).unwrap()),
+    )];
+    let hkey = infra_audit_head_key(0).unwrap();
+    let ids = crate::membership_audit::ReleaseAuditIds {
+        event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA7; 16]).unwrap(),
+        occurred_ns: 1_793_000_000_000_000_000,
+    };
+    let head_at =
+        |n: u64| encode_infra_audit_head(&hkey, &AdminAuditHead { next_seq: n }, n - 1).unwrap();
+    // created_on_empty, no lease row, one window row listing two buckets: released unless `expected` moved
+    let run = |empty: bool, expected: u64, head: Option<&[u8]>, row_at_next: bool| {
+        let rval = encode_cluster_membership(&rkey, &rec(empty), 7).unwrap();
+        release_apply(
+            (&rkey, Some(&rval)),
+            (&lkey, None),
+            &windows,
+            &X,
+            &Y,
+            expected,
+            (None, vec![Some(9)]),
+            100,
+            &ReleaseAudit {
+                head: (&hkey, head),
+                row_at_next,
+                ids: &ids,
+            },
+        )
+    };
+    let family = |w: &[(Vec<u8>, Vec<u8>)], f: u8| -> Vec<(Vec<u8>, Vec<u8>)> {
+        w.iter()
+            .filter(|(k, _)| k.get(2) == Some(&f))
+            .cloned()
+            .collect()
+    };
+    // ALLOW: over head 5, one event at 5 and the head at 6
+    let head5 = head_at(5);
+    let (out, writes) = run(true, 7, Some(&head5), false).unwrap();
+    assert_eq!(
+        out,
+        ReleaseOutcome::Released {
+            cluster_epoch: 4,
+            pending_buckets: 2,
+            audit_seq: 5
+        }
+    );
+    let events = family(&writes, 0x12);
+    assert_eq!(events.len(), 1, "exactly one record per release");
+    let ekey = infra_audit_event_key(0, 5).unwrap();
+    assert_eq!(events[0].0, ekey);
+    let heads = family(&writes, 0x13);
+    assert_eq!(heads.len(), 1);
+    assert_eq!(
+        decode_infra_audit_head(&hkey, &heads[0].1).unwrap(),
+        (AdminAuditHead { next_seq: 6 }, 5)
+    );
+    let (body, _) = decode_infra_audit_event(&ekey, &events[0].1).unwrap();
+    let decoded = nv_stx_telemetry::audit::decode(body.as_bytes()).unwrap();
+    let ev = decoded.event();
+    assert_eq!(
+        (ev.kind_code, ev.action),
+        (nv_stx_telemetry::audit::kinds::TOP_MEMBERSHIP_CHANGED, 111)
+    );
+    let stream = ev.stream.as_ref().unwrap();
+    assert_eq!(
+        (stream.stream_kind, stream.partition.as_slice()),
+        (StreamKind::T2 as i32, &[0u8, 0][..])
+    );
+    let Some(Details::TopMembershipChanged(m)) =
+        ev.details.as_ref().and_then(|d| d.details.as_ref())
+    else {
+        panic!("not top.membership.changed: {:?}", ev.details);
+    };
+    assert_eq!(
+        (
+            m.member.as_slice(),
+            m.released_by.as_slice(),
+            m.cluster_epoch,
+            m.pending_buckets,
+            m.status,
+            m.release_tso,
+            m.late_published,
+            m.dropped
+        ),
+        (
+            &Y[..],
+            &X[..],
+            4,
+            2,
+            TopMembershipStatus::Provisional as i32,
+            100,
+            0,
+            0
+        )
+    );
+    // ALLOW: an absent head starts the stream at seq 1; lag 921 (warn) is admitted
+    let (out, writes) = run(true, 7, None, false).unwrap();
+    assert!(matches!(out, ReleaseOutcome::Released { audit_seq: 1, .. }));
+    assert_eq!(
+        family(&writes, 0x12)[0].0,
+        infra_audit_event_key(0, 1).unwrap()
+    );
+    let warn = head_at(922);
+    assert!(matches!(
+        run(true, 7, Some(&warn), false).unwrap().0,
+        ReleaseOutcome::Released { audit_seq: 922, .. }
+    ));
+    // DENY: Changed (another record revision) and NotAllowed (a window row, no lease row, not created_on_empty)
+    assert_eq!(
+        run(true, 6, Some(&head5), false).unwrap(),
+        (ReleaseOutcome::Changed, Vec::new())
+    );
+    assert_eq!(
+        run(false, 7, Some(&head5), false).unwrap(),
+        (ReleaseOutcome::NotAllowed, Vec::new())
+    );
+    // DENY: the reserve floors refuse the whole release, nothing written
+    for n in [923, 1005] {
+        let full = head_at(n);
+        assert_eq!(
+            run(true, 7, Some(&full), false).map_err(|e| e.code()),
+            Err(tel::TEL_AUDIT_RESERVE_FULL),
+            "next_seq {n}"
+        );
+    }
+    // DENY: a corrupt head, a row already at next_seq
+    assert_eq!(
+        run(true, 7, Some(b"junk".as_slice()), false).map_err(|e| e.code()),
+        Err(md::MD_VALUE_MALFORMED)
+    );
+    assert_eq!(
+        run(true, 7, Some(&head5), true).map_err(|e| e.code()),
+        Err(md::MD_VALUE_MALFORMED)
+    );
 }
 
 /// S6.23 M6a (review HIGH-2), the membership fence's pure halves. Freshness is judged on TiKV time only: the fence

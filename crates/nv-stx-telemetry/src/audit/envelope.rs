@@ -305,6 +305,7 @@ const DETAILS: Shape = Shape {
         (kinds::IO_PUBLICATION_SUPERSEDED, &LEAF),
         (kinds::IO_OBJECT_WITHDRAWN, &LEAF),
         (kinds::LK_WRITER_LOCK_BROKEN, &LEAF),
+        (kinds::TOP_MEMBERSHIP_CHANGED, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATING, &LEAF),
         (kinds::EXT_INSTALLATION_ACTIVATED, &LEAF),
         (kinds::EXT_INSTALLATION_FAILED, &LEAF),
@@ -412,6 +413,7 @@ fn member_number(d: &Details) -> u32 {
         Details::IoPublicationSuperseded(_) => kinds::IO_PUBLICATION_SUPERSEDED,
         Details::IoObjectWithdrawn(_) => kinds::IO_OBJECT_WITHDRAWN,
         Details::LkWriterLockBroken(_) => kinds::LK_WRITER_LOCK_BROKEN,
+        Details::TopMembershipChanged(_) => kinds::TOP_MEMBERSHIP_CHANGED,
         Details::ExtInstallationActivating(_) => kinds::EXT_INSTALLATION_ACTIVATING,
         Details::ExtInstallationActivated(_) => kinds::EXT_INSTALLATION_ACTIVATED,
         Details::ExtInstallationFailed(_) => kinds::EXT_INSTALLATION_FAILED,
@@ -941,6 +943,35 @@ fn installation_revoked_ok(r: &proto::ExtInstallationRevoked) -> Result<(), Audi
     )
 }
 
+/// `top.membership.changed` (S6.23 M6b; nv-stx3's rulings of 16 November 2026): the status is PROVISIONAL or FINAL
+/// (0 and any other value refused); a PROVISIONAL record names the release in full (epoch, TSO, the releasing member,
+/// never the member itself) and carries no FINAL count. A FINAL record may lack the release's fields (its member's
+/// return found no PROVISIONAL, M6b-2); a releasing member it names is still another node.
+fn membership_changed_ok(m: &proto::TopMembershipChanged) -> Result<(), AuditCodecError> {
+    ensure(id16(&m.member), "details.member")?;
+    let status = proto::TopMembershipStatus::try_from(m.status);
+    ensure(
+        matches!(
+            status,
+            Ok(proto::TopMembershipStatus::Provisional | proto::TopMembershipStatus::Final)
+        ),
+        "details.status",
+    )?;
+    let by_ok = m.released_by.is_empty() || (id16(&m.released_by) && m.released_by != m.member);
+    ensure(by_ok, "details.released_by")?;
+    if status == Ok(proto::TopMembershipStatus::Provisional) {
+        ensure(m.cluster_epoch >= 1, "details.cluster_epoch")?;
+        ensure(m.release_tso >= 1, "details.release_tso")?;
+        ensure(!m.released_by.is_empty(), "details.released_by")?;
+        // SEAM-18 INV-TEL-54: a PROVISIONAL record carries no FINAL count
+        ensure(
+            m.late_published == 0 && m.dropped == 0,
+            "details.final_counts",
+        )?;
+    }
+    Ok(())
+}
+
 fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     let c = c.ok_or(AuditCodecError::Missing("details.common"))?;
     ensure(
@@ -1238,6 +1269,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::ConDeviceGroupChanged(c) => ensure((1..=3).contains(&c.change), "details.change"),
+        Details::TopMembershipChanged(m) => membership_changed_ok(m),
         Details::LkWriterLockBroken(b) => {
             ensure(
                 (1..=1024).contains(&b.reason.len())

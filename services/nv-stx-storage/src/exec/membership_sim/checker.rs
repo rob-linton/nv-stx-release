@@ -18,10 +18,15 @@
 //!   (its PROVISIONAL loss report): S1, S2 and S3 accept exactly those. R1 (B2): no one-sync ack by a released node's
 //!   process after its release (until it starts again). R2 (review HIGH-2, no resurrection): no covered write is ever
 //!   published after its release (by the released process, its restart's replay, or a healed process's pipeline).
+//! - P1 (S6.23 M6b-1, the XO's ruling q135): the store's infrastructure audit stream, logged once after the run, holds
+//!   exactly one PROVISIONAL record per committed release, at the seq the release answered, naming its member,
+//!   releasing member, epoch and N; seqs run 1..=n with no gap, and no record exists without a committed release (a
+//!   refused or `Changed` release writes none).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_metadata::records::cluster_membership::MemberState;
+use nv_stx_telemetry::audit::proto::TopMembershipStatus;
 
 use super::model::{Cov, Ev, Got, bucket_of};
 
@@ -65,6 +70,9 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     let mut last_release: BTreeMap<usize, usize> = BTreeMap::new();
     let mut held: BTreeSet<usize> = BTreeSet::new();
     let mut start_held: BTreeSet<usize> = BTreeSet::new();
+    // P1: per committed release, (audit_seq -> member, releasing member, epoch, N, log index); whether the stream came
+    let mut provisional: BTreeMap<u64, (usize, usize, u64, usize, usize)> = BTreeMap::new();
+    let mut stream_seen = false;
     for (at, e) in log.iter().enumerate() {
         match e {
             Ev::Ack {
@@ -210,8 +218,19 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 victim,
                 epoch: e,
                 entries,
-                ..
+                pending,
+                audit_seq,
             } => {
+                if provisional
+                    .insert(*audit_seq, (*victim, *writer, *e, *pending, at))
+                    .is_some()
+                {
+                    return bad(
+                        "P1",
+                        at,
+                        format!("two committed releases answered audit seq {audit_seq}"),
+                    );
+                }
                 let new: BTreeMap<usize, (i32, u64)> =
                     entries.iter().map(|(n, s, g)| (*n, (*s, *g))).collect();
                 let fenced = MemberState::Fenced as i32;
@@ -308,8 +327,66 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             } => {
                 held.insert(*node);
             }
+            Ev::AuditStream { rows } => {
+                stream_seen = true;
+                let provisional_code = TopMembershipStatus::Provisional as i32;
+                for (i, (seq, m, by, ep, n, st)) in rows.iter().enumerate() {
+                    if *seq != i as u64 + 1 {
+                        return bad(
+                            "P1",
+                            at,
+                            format!("audit stream seq {seq} at position {i}: a gap"),
+                        );
+                    }
+                    if *st != provisional_code {
+                        return bad(
+                            "P1",
+                            at,
+                            format!("audit seq {seq} has status {st}, not PROVISIONAL"),
+                        );
+                    }
+                    match provisional.get(seq) {
+                        Some(&(v, w, e, p, _)) if (v, w, e, p) == (*m, *by, *ep, *n) => {}
+                        Some(r) => {
+                            return bad(
+                                "P1",
+                                at,
+                                format!(
+                                    "audit seq {seq} names ({m}, {by}, {ep}, {n}), its release {r:?}"
+                                ),
+                            );
+                        }
+                        None => {
+                            return bad(
+                                "P1",
+                                at,
+                                format!(
+                                    "audit seq {seq} has no committed release (a refused release wrote one)"
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let Some((seq, r)) = provisional.iter().find(|(s, _)| **s > rows.len() as u64) {
+                    return bad(
+                        "P1",
+                        r.4,
+                        format!(
+                            "the release at log {} answered audit seq {seq}, which the stream lacks",
+                            r.4
+                        ),
+                    );
+                }
+            }
             Ev::Partition { .. } | Ev::Heal { .. } | Ev::Cov { .. } => {}
         }
+    }
+    if !stream_seen && !provisional.is_empty() {
+        return bad(
+            "P1",
+            log.len(),
+            "releases committed but the audit stream was never logged".into(),
+        );
     }
     if let Some((node, vid)) = unpub.iter().find_map(|(n, s)| s.first().map(|v| (*n, *v))) {
         let a = acks.iter().find(|a| a.vid == vid).map_or(0, |a| a.at);
@@ -553,7 +630,10 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::FenceRefused => c.fence_refusals += 1,
                 Cov::FencedLeft => c.fenced_left += 1,
             },
-            Ev::Heal { .. } | Ev::LeaseWrite { .. } | Ev::LeaseRead { .. } => {}
+            Ev::Heal { .. }
+            | Ev::LeaseWrite { .. }
+            | Ev::LeaseRead { .. }
+            | Ev::AuditStream { .. } => {}
         }
     }
 }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{ErrorCode, NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, released_record,
@@ -67,7 +68,14 @@ struct Record {
     /// S6.23 M6a: TiKV time (ms) and the members' window rows (one namespace) with their revisions.
     now_ms: Mutex<u64>,
     windows: Mutex<BTreeMap<[u8; 16], (NodeWindow, u64)>>,
+    /// S6.23 M6b-1: the infrastructure audit stream, one (victim, epoch, N, event ID) per committed release, seq =
+    /// index + 1; and whether its head is at the mutation-floor (a release then writes nothing).
+    audit: Mutex<Vec<AuditRow>>,
+    audit_full: Mutex<bool>,
 }
+
+/// One record of the in-memory infrastructure stream: (member, cluster epoch, N, event ID).
+type AuditRow = (NodeId, u64, usize, [u8; 16]);
 
 impl Record {
     fn get(&self) -> (ClusterMembership, u64) {
@@ -150,6 +158,7 @@ impl MembershipPort for Record {
         victim: NodeId,
         expected: u64,
         seen: &MemberActivity,
+        ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
         let now = self.activity(&[victim])?.1.remove(0);
         let mut rec = self.rec.lock().unwrap();
@@ -171,6 +180,10 @@ impl MembershipPort for Record {
         };
         check_release(&old, &new, writer.as_bytes(), victim.as_bytes())
             .map_err(NvStxError::from)?;
+        // S6.23 M6b-1: the stream at its mutation-floor refuses the whole release
+        if *self.audit_full.lock().unwrap() {
+            return Err(NvStxError::builder(nv_stx_errors::tel::TEL_AUDIT_RESERVE_FULL).build());
+        }
         *rec = Some((new.clone(), rev + 1));
         if let Some(r) = self.leases.lock().unwrap().get_mut(victim.as_bytes()) {
             r.fenced_at_generation = r.generation;
@@ -182,9 +195,17 @@ impl MembershipPort for Record {
             *w = w.settled_by_release(w.s + 1);
             *wrev += 1;
         }
+        let mut audit = self.audit.lock().unwrap();
+        audit.push((
+            victim,
+            new.cluster_epoch,
+            pending_buckets,
+            *ids.event_id.as_bytes(),
+        ));
         Ok(ReleaseOutcome::Released {
             cluster_epoch: new.cluster_epoch,
             pending_buckets,
+            audit_seq: u64::try_from(audit.len()).unwrap(),
         })
     }
 }
@@ -788,10 +809,44 @@ fn s623_m6a_a_never_booted_seed_is_released_after_t_and_the_peer_goes_active() {
         (id(Y), 2, 0)
     );
     assert_eq!(super::membership::LossReport::STATUS, "PROVISIONAL");
+    // S6.23 M6b-1: the report names the durable record the release committed: the stream's one row, seq 1
+    let audit = store.audit.lock().unwrap().clone();
+    assert_eq!(report.audit_seq, 1);
+    assert_eq!(audit.len(), 1);
+    assert_eq!((audit[0].0, audit[0].1, audit[0].2), (id(Y), 2, 0));
     pass_at(&store, &lease, &j, 2_000 + t_ms());
     assert!(lease.active(), "Active with no operator step");
     assert!(w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
     assert!(super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)));
+    assert_eq!(store.audit.lock().unwrap().len(), 1, "no second record");
+}
+
+/// S6.23 M6b-1 (nv-stx3's condition): DENY: with the infrastructure audit stream at its mutation-floor the release is
+/// refused `TEL_AUDIT_RESERVE_FULL` and nothing changes (the seed stays Declared-seeded, no loss report, no record, a
+/// fresh event ID minted per attempt); ALLOW: once the stream has room, the next pass releases it with its record.
+#[test]
+fn s623_m6b1_a_release_at_the_audit_floor_changes_nothing() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    *store.audit_full.lock().unwrap() = true;
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], true);
+    pass_at(&store, &lease, &j, 1_000);
+    pass_at(&store, &lease, &j, 1_000 + t_ms());
+    pass_at(&store, &lease, &j, 2_000 + t_ms());
+    assert_eq!(state_of(&store, Y), MemberState::DeclaredSeeded);
+    assert_eq!(
+        lease.releases().0,
+        0,
+        "no loss report for a refused release"
+    );
+    assert!(store.audit.lock().unwrap().is_empty());
+    *store.audit_full.lock().unwrap() = false;
+    pass_at(&store, &lease, &j, 3_000 + t_ms());
+    assert_eq!(state_of(&store, Y), MemberState::Fenced);
+    let (n, report) = lease.releases();
+    assert_eq!((n, report.unwrap().audit_seq), (1, 1));
+    assert_eq!(store.audit.lock().unwrap().len(), 1);
 }
 
 /// S6.23 M6a DENY: a member that keeps heartbeating (its lease row renewed, or only its window row rewritten, or its
@@ -915,11 +970,16 @@ fn s623_m6a_a_member_with_window_rows_and_no_lease_is_never_released() {
     assert!(!lease.active());
     let (_, rev) = store.get();
     let seen = store.activity(&[id(Y)]).unwrap().1.remove(0);
+    let ids = ReleaseAuditIds {
+        event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA7; 16]).unwrap(),
+        occurred_ns: 1,
+    };
     assert_eq!(
-        store.release(id(X), id(Y), rev, &seen).unwrap(),
+        store.release(id(X), id(Y), rev, &seen, &ids).unwrap(),
         ReleaseOutcome::NotAllowed
     );
     assert_eq!(store.get().1, rev, "nothing written");
+    assert!(store.audit.lock().unwrap().is_empty(), "no record");
 }
 
 /// S6.23 M6a XO test (3) ALLOW: on a named-namespace bed an M-aware member (its lease row seen, its window row present)

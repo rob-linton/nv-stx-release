@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
     ClusterMembership, MemberState, check_own_change, check_release, released_record,
@@ -31,6 +32,7 @@ use nv_stx_metadata::records::member_lease::{
     LeaseStep, MemberLease, acquire_step, rejoin_step, renew_step,
 };
 use nv_stx_metadata::records::node_window::NodeWindow;
+use nv_stx_telemetry::audit::proto::TopMembershipStatus;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
@@ -187,13 +189,20 @@ pub(super) enum Ev {
         entries: Vec<(usize, i32, u64)>,
     },
     /// S6.23 M6a: `writer` released `victim` (the record committed with `entries` at cluster epoch `epoch`); its
-    /// PROVISIONAL loss report named `pending` buckets.
+    /// PROVISIONAL loss report named `pending` buckets. S6.23 M6b-1: the release's answer named its durable record's
+    /// seq `audit_seq` on the infrastructure stream.
     Release {
         writer: usize,
         victim: usize,
         epoch: u64,
         pending: usize,
         entries: Vec<(usize, i32, u64)>,
+        audit_seq: u64,
+    },
+    /// S6.23 M6b-1, written once after the run: the store's infrastructure audit stream as it holds it, (seq, member,
+    /// releasing member, cluster epoch, N, status) per record in seq order.
+    AuditStream {
+        rows: Vec<(u64, usize, usize, u64, usize, i32)>,
     },
     /// S6.23 M4: `node`'s MemberLease row write committed at global time `at_us` (its answer may be lost), TTL
     /// `ttl_ms`.
@@ -262,6 +271,9 @@ struct Tikv {
     members: Option<(ClusterMembership, u64)>,
     objects: BTreeMap<u8, (u64, u64)>,
     deleting: [bool; NB as usize],
+    /// S6.23 M6b-1: the infrastructure audit stream (CP-019 appends a release's record in its transaction): (member,
+    /// releasing member, cluster epoch, N, status), seq = index + 1.
+    audit: Vec<(usize, usize, u64, usize, i32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -770,6 +782,7 @@ impl MembershipPort for Port {
         victim: NodeId,
         expected: u64,
         seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
         self.write_call(
             Cov::AmbiguousMembership,
@@ -810,6 +823,15 @@ impl MembershipPort for Port {
                     *r = r.settled_by_release(s);
                     *wrev += 1;
                 }
+                // S6.23 M6b-1: the PROVISIONAL record, in the same atomic step
+                db.audit.push((
+                    slot_of(victim.as_bytes()),
+                    slot_of(writer.as_bytes()),
+                    new.cluster_epoch,
+                    pending,
+                    TopMembershipStatus::Provisional as i32,
+                ));
+                let audit_seq = db.audit.len() as u64;
                 drop(db);
                 w.push(Ev::Release {
                     writer: self.i,
@@ -821,10 +843,12 @@ impl MembershipPort for Port {
                         .iter()
                         .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
                         .collect(),
+                    audit_seq,
                 });
                 Ok(ReleaseOutcome::Released {
                     cluster_epoch: new.cluster_epoch,
                     pending_buckets: pending,
+                    audit_seq,
                 })
             },
         )
@@ -1697,6 +1721,15 @@ impl World {
         if let Some(f) = self.sched().failed.take() {
             panic!("seed {:#x}: {f}", self.cfg.seed);
         }
+        // S6.23 M6b-1: the store's audit stream, for the checker's P1
+        let rows = self
+            .db()
+            .audit
+            .iter()
+            .enumerate()
+            .map(|(i, &(m, by, e, n, st))| (i as u64 + 1, m, by, e, n, st))
+            .collect();
+        self.push(Ev::AuditStream { rows });
     }
 
     fn drive(&self) {

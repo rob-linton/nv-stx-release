@@ -753,6 +753,17 @@ impl Flat {
                     f.b(&format!("{p}internal_generation"), &x.internal_generation);
                     f.b(&format!("{p}withdrawn_by"), &x.withdrawn_by);
                 }
+                Some(Details::TopMembershipChanged(x)) => {
+                    let p = f.m("details.top_membership_changed");
+                    f.b(&format!("{p}member"), &x.member);
+                    f.u(&format!("{p}cluster_epoch"), x.cluster_epoch);
+                    f.e(&format!("{p}status"), x.status);
+                    f.u(&format!("{p}pending_buckets"), u64::from(x.pending_buckets));
+                    f.u(&format!("{p}release_tso"), x.release_tso);
+                    f.u(&format!("{p}late_published"), u64::from(x.late_published));
+                    f.u(&format!("{p}dropped"), u64::from(x.dropped));
+                    f.b(&format!("{p}released_by"), &x.released_by);
+                }
                 Some(Details::IoReplayRecordQuarantined(x)) => {
                     let p = f.m("details.io_replay_record_quarantined");
                     f.b(&format!("{p}segment_id"), &x.segment_id);

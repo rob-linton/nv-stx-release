@@ -1249,3 +1249,18 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.3, §3.6.4 (re-authorization, recovery)"
+
+# S6.23 M6b-1 (nv-stx3's SEAM-18 rulings of 16 November 2026: one kind with a status field): a storage member's entry
+# in the cluster's ClusterMembership record changed by another member. Written by CP-019 on the infrastructure T2
+# stream (families 0x12/0x13, partition 0) inside the release transaction itself, so the release and its record commit
+# together or not at all (bed-only in this slice). status PROVISIONAL at the release (MGT action 111
+# `membership.release`), FINAL at the member's return (M6b-2). Details the member, the releasing member, the cluster
+# epoch, the release TSO and counts only; never a bucket, key or ack.
+[[kind]]
+code           = 0x00060001
+name           = "top.membership.changed"
+stream         = "infrastructure"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TopMembershipChanged"
+owner_seam     = "SEAM-11"
+arch_source    = "MVP §16 L1095 (security-relevant events audited); SEAM-18 §3.6 (top.membership.changed, infrastructure, A1); SEAM-11 membership (S6.23 design rev 2 §3 M6)"

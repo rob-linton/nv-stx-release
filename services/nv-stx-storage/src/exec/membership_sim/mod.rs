@@ -350,6 +350,21 @@ fn s623_p1_sim_checker_bites_on_seen_from_the_write_tso() {
     );
 }
 
+/// S6.23 M6b-1: the checker's P1 is live. DENY: a stream record with no committed release (a refused release that
+/// wrote one) and a stream that starts past seq 1 are P1 violations; ALLOW: an empty stream with no release.
+#[test]
+fn s623_m6b1_p1_refuses_a_record_without_its_release() {
+    use nv_stx_telemetry::audit::proto::TopMembershipStatus;
+    let row = |seq: u64| model::Ev::AuditStream {
+        rows: vec![(seq, 1, 0, 2, 0, TopMembershipStatus::Provisional as i32)],
+    };
+    for log in [vec![row(1)], vec![row(2)]] {
+        let v = check(&log, false).expect_err("P1");
+        assert_eq!(v.rule, "P1", "{}", v.what);
+    }
+    assert!(check(&[model::Ev::AuditStream { rows: Vec::new() }], false).is_ok());
+}
+
 /// Nightly: `NV_STX_SIM_SEEDS` seeds (default 10000) from `NV_STX_SIM_FROM` (default 1000000), faults on, then a fifth
 /// as many without faults.
 #[test]

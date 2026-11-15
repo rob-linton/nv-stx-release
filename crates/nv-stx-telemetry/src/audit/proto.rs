@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 393217, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -582,6 +582,9 @@ pub mod audit_details {
         /// 0x00030005 `lk.writer_lock.broken` (SEAM-06; S4.6 slice 3).
         #[prost(message, tag = "196613")]
         LkWriterLockBroken(super::LkWriterLockBroken),
+        /// 0x00060001 `top.membership.changed` (SEAM-11; S6.23 M6b-1).
+        #[prost(message, tag = "393217")]
+        TopMembershipChanged(super::TopMembershipChanged),
         /// 0x00080004 `ext.installation.activating` (SEAM-16).
         #[prost(message, tag = "524292")]
         ExtInstallationActivating(super::ExtInstallationChange),
@@ -1584,6 +1587,49 @@ pub struct IoObjectWithdrawn {
     /// to that DELETE; otherwise 16 bytes, the DELETE's own `CommitId`, never `commit_id`.
     #[prost(bytes = "vec", tag = "3")]
     pub withdrawn_by: Vec<u8>,
+}
+
+/// `TopMembershipStatus` (S6.23 M6b; nv-stx3's ruling, 16 November 2026): closed and append-only, 0 refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TopMembershipStatus {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// Written at the release: what may be lost is not known yet.
+    Provisional = 1,
+    /// Written at the member's return, once its pending acks are reconciled.
+    Final = 2,
+}
+
+/// `TopMembershipChanged` (S6.23 M6b; SEAM-11 content): a storage member's ClusterMembership entry changed by another
+/// member, on the infrastructure T2 stream, committed with the change. Counts only: never a bucket, key or ack.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TopMembershipChanged {
+    /// 16 bytes, the changed member's `NodeId`; required.
+    #[prost(bytes = "vec", tag = "1")]
+    pub member: Vec<u8>,
+    /// The record's cluster epoch the release committed; at least 1 in a PROVISIONAL record.
+    #[prost(uint64, tag = "2")]
+    pub cluster_epoch: u64,
+    /// [`TopMembershipStatus`], required.
+    #[prost(enumeration = "TopMembershipStatus", tag = "3")]
+    pub status: i32,
+    /// PROVISIONAL: the buckets the member's settled window rows listed (a saturating count, never a list).
+    #[prost(uint32, tag = "4")]
+    pub pending_buckets: u32,
+    /// The release transaction's start TSO; at least 1 in a PROVISIONAL record.
+    #[prost(uint64, tag = "5")]
+    pub release_tso: u64,
+    /// FINAL only: covered acks published after the release; 0 in a PROVISIONAL record.
+    #[prost(uint32, tag = "6")]
+    pub late_published: u32,
+    /// FINAL only: covered acks withdrawn; 0 in a PROVISIONAL record.
+    #[prost(uint32, tag = "7")]
+    pub dropped: u32,
+    /// 16 bytes, the releasing member's `NodeId`, never `member`; required in a PROVISIONAL record (a FINAL record
+    /// whose return found no PROVISIONAL may omit the release's fields, M6b-2).
+    #[prost(bytes = "vec", tag = "8")]
+    pub released_by: Vec<u8>,
 }
 
 /// `IoReplayRecordQuarantined` (SEAM-05, option (A) start replay). No object key or payload.

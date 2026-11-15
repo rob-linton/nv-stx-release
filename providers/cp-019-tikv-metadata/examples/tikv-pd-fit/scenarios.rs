@@ -73,6 +73,10 @@
 //! - S42 (S6.23 J1; bed + test-doubles builds): a window listing committed inside a DeleteBucket transaction (after its
 //!   start, before its reads) makes it refuse or conflict, never commit `Deleting`; drained, it commits; a listing of
 //!   the `Deleting` bucket is refused.
+//! - S44 (S6.23 M6b-1; bed builds): two members race `bed_release_member` of one victim over the same observation:
+//!   exactly one releases, and its PROVISIONAL `top.membership.changed` record is the one infrastructure AuditEvent
+//!   `0x12` the race wrote, at the head's `next_seq` with the head moved by one; the loser (`Changed` or `MD_CONFLICT`)
+//!   writes none.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -3252,6 +3256,12 @@ pub(crate) async fn run(
         "s43_listing_after_delete_bucket_lock",
         Box::pin(s43_listing_after_delete_bucket_lock(auth, raw)).await,
     ));
+    // S44 (S6.23 M6b-1): two observers race one release; exactly one PROVISIONAL record commits with it
+    #[cfg(feature = "bed-config-source")]
+    out.push((
+        "s44_release_audit_race",
+        Box::pin(s44_release_audit_race(auth, raw)).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
@@ -4179,6 +4189,167 @@ async fn s42_listing_vs_delete_bucket(
 /// reader resolves the DeleteBucket's pessimistic lock as dead).
 #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
 const S43_HOLD: Duration = Duration::from_millis(300);
+
+/// One raw read outside the authority, at a fresh timestamp (rolled back).
+#[cfg(feature = "bed-config-source")]
+async fn raw_get(raw: &TransactionClient, k: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    let opts = TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn);
+    let mut t = raw
+        .begin_with_options(opts)
+        .await
+        .map_err(|e| format!("raw begin: {e}"))?;
+    let v = t.get(k).await.map_err(|e| format!("raw get: {e}"));
+    let _ = t.rollback().await;
+    v
+}
+
+/// S44 (S6.23 M6b-1, the XO's ruling q135): members X and Z race the release of Y (`bed_release_member`, both over
+/// the same record revision and the same observation, run concurrently on this task). Exactly one answers `Released`;
+/// the other answers `Changed` (its locked read saw the winner's record) or `MD_CONFLICT`. The infrastructure stream
+/// then holds exactly one new AuditEvent `0x12`, at the head's `next_seq` before the race, naming the winner as
+/// `released_by` and Y as `member` (PROVISIONAL, the record's new epoch), the head moved by exactly one, and no row at
+/// the next seq: the loser wrote no record. The planted record, the event and the head are removed afterwards.
+#[cfg(feature = "bed-config-source")]
+async fn s44_release_audit_race(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
+    use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, MemberState, cluster_membership_key, encode_cluster_membership,
+    };
+    use nv_stx_metadata::records::infra_audit::{
+        decode_infra_audit_event, decode_infra_audit_head, infra_audit_event_key,
+        infra_audit_head_key,
+    };
+    use nv_stx_telemetry::audit::proto::{TopMembershipStatus, audit_details::Details};
+    use nv_stx_types::id::{AuditEventId, NodeId};
+    let (x, y, z) = ([0x58u8; 16], [0x59u8; 16], [0x5Au8; 16]);
+    let joining = |n: [u8; 16], g: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let rkey = cluster_membership_key().map_err(|e| format!("record key: {e:?}"))?;
+    let hkey = infra_audit_head_key(0).map_err(|e| format!("head key: {e:?}"))?;
+    if raw_get(raw, rkey.clone()).await?.is_some() {
+        return Err(
+            "a ClusterMembership record exists before S44: refusing to plant over it".into(),
+        );
+    }
+    let rec = ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(x, 1), joining(y, 4), joining(z, 1)],
+    };
+    let rval =
+        encode_cluster_membership(&rkey, &rec, 7).map_err(|e| format!("record value: {e:?}"))?;
+    raw_write(raw, rkey.clone(), Some(rval)).await?;
+    let result = async {
+        let before = match raw_get(raw, hkey.clone()).await? {
+            None => 1,
+            Some(v) => {
+                decode_infra_audit_head(&hkey, &v)
+                    .map_err(|e| format!("head before: {e:?}"))?
+                    .0
+                    .next_seq
+            }
+        };
+        let node = |b: [u8; 16]| ids(NodeId::from_bytes(b), "node");
+        let (xn, yn, zn) = (node(x)?, node(y)?, node(z)?);
+        let seen = MemberActivity {
+            lease: None,
+            windows: Vec::new(),
+        };
+        let mint = |b: u8| -> Result<ReleaseAuditIds, String> {
+            Ok(ReleaseAuditIds {
+                event_id: ids(AuditEventId::from_bytes([b; 16]), "event id")?,
+                occurred_ns: 1_793_000_000_000_000_000,
+            })
+        };
+        let (ix, iz) = (mint(0xE1)?, mint(0xE2)?);
+        let got = join_all(vec![
+            auth.bed_release_member(xn, yn, 7, &seen, &[], &ix),
+            auth.bed_release_member(zn, yn, 7, &seen, &[], &iz),
+        ])
+        .await;
+        let released: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, Ok(ReleaseOutcome::Released { .. })))
+            .map(|(i, _)| i)
+            .collect();
+        let [winner] = released.as_slice() else {
+            return Err(format!("exactly one release must commit: {got:?}"));
+        };
+        let loser_ok = got.iter().enumerate().all(|(i, r)| {
+            i == *winner
+                || matches!(r, Ok(ReleaseOutcome::Changed))
+                || matches!(r, Err(e) if e.code() == md::MD_CONFLICT)
+        });
+        if !loser_ok {
+            return Err(format!(
+                "the loser must answer Changed or MD_CONFLICT: {got:?}"
+            ));
+        }
+        let Some(Ok(ReleaseOutcome::Released { audit_seq, .. })) = got.get(*winner) else {
+            return Err("no winner".into());
+        };
+        if *audit_seq != before {
+            return Err(format!("audit_seq {audit_seq}, the head was at {before}"));
+        }
+        let head = raw_get(raw, hkey.clone())
+            .await?
+            .ok_or("no infrastructure head after the release")?;
+        let (h, _) = decode_infra_audit_head(&hkey, &head).map_err(|e| format!("head: {e:?}"))?;
+        if h.next_seq != before + 1 {
+            return Err(format!(
+                "head {} after one release from {before}",
+                h.next_seq
+            ));
+        }
+        let next = infra_audit_event_key(0, before + 1).map_err(|e| format!("{e:?}"))?;
+        if raw_get(raw, next).await?.is_some() {
+            return Err("a second event row: the loser wrote a record".into());
+        }
+        let ekey = infra_audit_event_key(0, before).map_err(|e| format!("{e:?}"))?;
+        let ev = raw_get(raw, ekey.clone())
+            .await?
+            .ok_or("no event row at the head's next_seq")?;
+        let (body, _) =
+            decode_infra_audit_event(&ekey, &ev).map_err(|e| format!("event: {e:?}"))?;
+        let d = nv_stx_telemetry::audit::decode(body.as_bytes())
+            .map_err(|e| format!("event decode: {}", e.reason()))?;
+        let Some(Details::TopMembershipChanged(m)) =
+            d.event().details.as_ref().and_then(|d| d.details.as_ref())
+        else {
+            return Err("the event is not top.membership.changed".into());
+        };
+        let by = if *winner == 0 { x } else { z };
+        if m.member != y
+            || m.released_by != by
+            || m.cluster_epoch != 4
+            || m.status != TopMembershipStatus::Provisional as i32
+        {
+            return Err(format!(
+                "the record does not name the winning release: {m:?}"
+            ));
+        }
+        // cleanup: on a stream this scenario started, its event and head go; an older stream keeps them (gap-free)
+        if before == 1 {
+            raw_write(raw, ekey, None).await?;
+            raw_write(raw, hkey.clone(), None).await?;
+        }
+        Ok(())
+    }
+    .await;
+    raw_write(raw, rkey, None).await?;
+    result
+}
 
 /// S43 (S6.23 J1a on real TiKV; XO order closing #2522 review M1): a listing that starts AFTER DeleteBucket locked the
 /// bucket record and its fresh window scan found no listing. In the hook after the scan, a listing of the bucket by

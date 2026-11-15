@@ -634,6 +634,20 @@ def validate_member(name, m):
         # D2-3) made the withdrawal; present, it is the DELETE's own 16-byte CommitId and never the withdrawn commit_id
         by = m.get("withdrawn_by", b"")
         need(by == b"" or (id16(by) and by != m.get("commit_id", b"")), "details.withdrawn_by")
+    elif name == "top_membership_changed":
+        # S6.23 M6b (nv-stx3's rulings of 16 November 2026): status 1 PROVISIONAL or 2 FINAL, nothing else; a
+        # PROVISIONAL record names its release in full (epoch, TSO, the releasing member, never the member itself) and
+        # carries no FINAL count; a FINAL record may lack the release's fields, but a releasing member it names is
+        # another node. pending_buckets is a count (uint32), never a list
+        member, by, st = m.get("member", b""), m.get("released_by", b""), m.get("status", 0)
+        need(id16(member), "details.member")
+        need(st in (1, 2), "details.status")
+        need(by == b"" or (id16(by) and by != member), "details.released_by")
+        if st == 1:
+            need(m.get("cluster_epoch", 0) >= 1, "details.cluster_epoch")
+            need(m.get("release_tso", 0) >= 1, "details.release_tso")
+            need(by != b"", "details.released_by")
+            need(m.get("late_published", 0) == 0 and m.get("dropped", 0) == 0, "details.final_counts")
     elif name == "io_replay_record_quarantined":
         need(id16(m.get("segment_id", b"")), "details.segment_id")
         need(m.get("reason_code", 0) != 0, "details.reason_code")
@@ -908,6 +922,9 @@ SEGMENT = bytes.fromhex("7367000000000000000000000000000c")
 # S6.23 D2-2: io.object.withdrawn; 0x00020004 by the SEAM-18 owner ruling of 11 November 2026 (0x00020002 is
 # io.replay.record_quarantined, #1667; 0x00020003 is claimed by io.publication.superseded)
 K_WITHDRAWN = 0x00020004
+# S6.23 M6b-1: top.membership.changed (SEAM-11 details; nv-stx3's rulings, 16 November 2026), written by CP-019 in the
+# release transaction on the infrastructure T2 stream; MGT action 111 `membership.release` (the XO's register)
+K_MEMBERSHIP_CHANGED, MEMBERSHIP_RELEASE = 0x00060001, 111
 DELETE_OBJECT = 23  # nv_stx_s3::op::S3OperationId::DeleteObject
 DELETE_COMMIT = bytes.fromhex("636d0000000000000000000000000010")
 PUT_OBJECT = 20  # nv_stx_s3::op::S3OperationId::PutObject
@@ -1205,6 +1222,23 @@ def goldens():
     ev.update(event_id=eid(62), occurred_unix_ns=T0 + 62)
     ev["details"]["io_object_withdrawn"].pop("withdrawn_by")
     g["kind-io-object-withdrawn-blind"] = ev
+    # S6.23 M6b-1: top.membership.changed PROVISIONAL, a release committed by member NODE over member PEER: the
+    # infrastructure T2 stream (system scope, partition 0), storage's system actor, the member as the target, no request
+    ev = base(71, K_MEMBERSHIP_CHANGED)
+    ev.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 2, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 0}},
+              actor={"system": {"service": "nv-stx-storage"}},
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "node", "resource_id": PEER},
+              action=MEMBERSHIP_RELEASE, request_id=b"",
+              details={"top_membership_changed": {"member": PEER, "cluster_epoch": 4, "status": 1,
+                                                  "pending_buckets": 2, "release_tso": 463_877_204_291_158_017,
+                                                  "released_by": NODE}})
+    g["kind-top-membership-changed"] = ev
+    # the FINAL shape (written by M6b-2 at the member's return): its counts set
+    ev = _copy(ev)
+    ev.update(event_id=eid(72), occurred_unix_ns=T0 + 72)
+    ev["details"]["top_membership_changed"].update(status=2, late_published=0, dropped=3)
+    g["top-membership-changed-final"] = ev
     # 0.15: rpc.request.rejected from an admitted lb (a system actor naming its verified role), first in its window
     ev = base(20, K_REJECTED)
     ev.update(stream={"scope": dict(NODE_SCOPE), "stream_kind": 3},
@@ -2391,6 +2425,23 @@ def refusals(g):
            lambda e: e["details"]["io_object_withdrawn"].update(withdrawn_by=bytes([1] * 15)))
     mutate("refuse-withdrawn-generation-short", "kind-io-object-withdrawn", "Invalid(details.internal_generation)",
            lambda e: e["details"]["io_object_withdrawn"].update(internal_generation=bytes([1] * 15)))
+    # S6.23 M6b-1 (nv-stx3's rulings): the status enum refuses 0 and any value it does not define; a PROVISIONAL record
+    # carries no FINAL count and names its release in full; the releasing member is never the member
+    mc, mcd = "kind-top-membership-changed", lambda e: e["details"]["top_membership_changed"]
+    mutate("refuse-membership-status-zero", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=0))
+    mutate("refuse-membership-status-3", mc, "Invalid(details.status)", lambda e: mcd(e).update(status=3))
+    mutate("refuse-membership-provisional-dropped", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(dropped=1))
+    mutate("refuse-membership-provisional-late-published", mc, "Invalid(details.final_counts)",
+           lambda e: mcd(e).update(late_published=1))
+    mutate("refuse-membership-provisional-epoch-zero", mc, "Invalid(details.cluster_epoch)",
+           lambda e: mcd(e).update(cluster_epoch=0))
+    mutate("refuse-membership-provisional-no-released-by", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).pop("released_by"))
+    mutate("refuse-membership-released-by-member", mc, "Invalid(details.released_by)",
+           lambda e: mcd(e).update(released_by=PEER))
+    mutate("refuse-membership-member-short", mc, "Invalid(details.member)",
+           lambda e: mcd(e).update(member=bytes([1] * 15)))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64

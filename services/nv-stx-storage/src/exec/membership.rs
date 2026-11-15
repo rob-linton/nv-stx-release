@@ -35,7 +35,10 @@
 //!   margin, [`check_release_after`]) is released in ONE CP-019 transaction that re-reads all of it: Fenced at its lease
 //!   generation, the cluster epoch + 1, its lease row fenced, its window rows settled and departed. Only where
 //!   [`release_allowed`] says so (per victim: a fresh bed, a lease row seen, or no window row; CP-019 decides it again
-//!   inside the release transaction). The release is reported PROVISIONAL with N ([`LossReport`]). From its release a
+//!   inside the release transaction). The release is reported PROVISIONAL with N: a durable SEAM-18
+//!   `top.membership.changed` record committed by CP-019 in the release's own transaction (S6.23 M6b-1; refused with
+//!   the release as `TEL_AUDIT_RESERVE_FULL` at the stream's mutation-floor), and a WARN naming its seq
+//!   ([`LossReport`]). From its release a
 //!   process commits no write: CP-019's membership fence refuses it (`MD_INSTANCE_FENCED`), its records kept for M6b.
 //! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
 //!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
@@ -48,11 +51,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
-use nv_stx_errors::{NvStxError, md};
+use nv_stx_cp_019_tikv_metadata::membership_audit::ReleaseAuditIds;
+use nv_stx_errors::{NvStxError, md, tel};
+use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
 use nv_stx_metadata::records::member_lease::{
     ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
 };
+use nv_stx_types::id::AuditEventKind;
 use nv_stx_types::id::NodeId;
 
 use super::node_window::WindowClock;
@@ -97,16 +103,19 @@ pub(crate) trait MembershipPort: Send + Sync {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
     /// S6.23 M6a: releases `victim` by `writer` over record revision `expected`, only if its activity is still `seen`
-    /// (CP-019 `bed_release_member`).
+    /// (CP-019 `bed_release_member`). S6.23 M6b-1: the release commits its PROVISIONAL `top.membership.changed` record
+    /// (event `ids`) in the same transaction.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` (M8), `MD_CONFLICT`, the store's (the outcome may be unknown).
+    /// `MD_SCOPE_VIOLATION` (M8), `MD_CONFLICT`, `TEL_AUDIT_RESERVE_FULL` (the infrastructure audit stream at its
+    /// mutation-floor: nothing released), the store's (the outcome may be unknown).
     fn release(
         &self,
         _writer: NodeId,
         _victim: NodeId,
         _expected: u64,
         _seen: &MemberActivity,
+        _ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
         Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
     }
@@ -653,26 +662,44 @@ pub(crate) struct LossReport {
     /// N: the buckets its settled window rows listed (0 for a never-booted seed); each may hold acks of the victim not
     /// published at the settle. The rows list buckets, not acks: N bounds where the acks are, not how many.
     pub(crate) pending_buckets: usize,
+    /// S6.23 M6b-1: the seq of the release's durable PROVISIONAL `top.membership.changed` record on the
+    /// infrastructure T2 stream (partition 0), committed in the release's transaction.
+    pub(crate) audit_seq: u64,
 }
 
 impl LossReport {
     /// The report's audit status.
     pub(crate) const STATUS: &'static str = "PROVISIONAL";
 
-    /// Emits it: storage has no audit draft reachable from the lease thread (the audit path is per namespace, through
-    /// a request's or the replay's borrowed context, and no SEAM-18 kind is registered for a membership release), so it
-    /// is one structured WARN with the audit fields, counted by [`WriterLease::releases`].
+    /// Emits it. The durable report is the SEAM-18 record CP-019 committed with the release (S6.23 M6b-1, the XO's
+    /// ruling q135: a WARN and a counter alone are not a report); this structured WARN names that record's seq, and
+    /// [`WriterLease::releases`] counts it. `bed-meta.py audit --infrastructure` lists the records.
     pub(crate) fn emit(&self) {
         tracing::warn!(
-            audit_event = "membership.release",
+            audit_event = "top.membership.changed",
             audit_status = Self::STATUS,
+            audit_seq = self.audit_seq,
             victim = ?self.victim,
             cluster_epoch = self.cluster_epoch,
             pending_buckets = self.pending_buckets,
             "S6.23 M6a: released a member that showed no activity for release_after_ms: up to its acks in \
-             pending_buckets buckets are unpublished at the settle (they stay on its disk; nothing is deleted)"
+             pending_buckets buckets are unpublished at the settle (they stay on its disk; nothing is deleted); the \
+             PROVISIONAL record is infrastructure audit seq audit_seq"
         );
     }
+}
+
+/// S6.23 M6b-1: the IDs of one release's record: a kernel-minted `AuditEventId` and the (advisory) wall clock.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the entropy source fails (no release is tried).
+fn release_ids() -> Result<ReleaseAuditIds, NvStxError> {
+    let event_id = ids::mint::<Storage, AuditEventKind>(&mut super::entropy::OsEntropy::new())
+        .map_err(|_| NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())?;
+    Ok(ReleaseAuditIds {
+        event_id,
+        occurred_ns: super::audit_s1::wall_ns().max(1),
+    })
 }
 
 /// S6.23 M6a (module doc of `super::writer_lease`): one release pass of this joined process over `stored` (the record
@@ -700,18 +727,35 @@ pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMe
         }
     };
     let Some((victim, seen)) = acts else { return };
-    match join.port.release(own, victim, *revision, &seen) {
+    let ids = match release_ids() {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(code = %e.code(), ?victim, "S6.23 M6b: no audit event ID could be minted; not released");
+            return;
+        }
+    };
+    match join.port.release(own, victim, *revision, &seen, &ids) {
         Ok(ReleaseOutcome::Released {
             cluster_epoch,
             pending_buckets,
+            audit_seq,
         }) => {
             lease.release_watch().forget(victim);
             lease.note_release(LossReport {
                 victim,
                 cluster_epoch,
                 pending_buckets,
+                audit_seq,
             });
         }
+        // SEAM-18 INV-TEL-02 (nv-stx3's condition): the infrastructure stream is at its mutation-floor (no sealer yet,
+        // OD-TEL-24), so the release and its record were refused together: surfaced with its code, never silent
+        Err(e) if e.code() == tel::TEL_AUDIT_RESERVE_FULL => tracing::warn!(
+            code = %e.code(),
+            ?victim,
+            "S6.23 M6b: the release was refused TEL_AUDIT_RESERVE_FULL (the infrastructure audit stream is at its \
+             mutation-floor and has no sealer); nothing was released, the next pass tries again"
+        ),
         Ok(ReleaseOutcome::Changed) => tracing::debug!(
             ?victim,
             "S6.23 M6a: the member changed since the observation; not released"
@@ -777,6 +821,7 @@ impl MembershipPort for MdMembership {
         victim: NodeId,
         expected: u64,
         seen: &MemberActivity,
+        ids: &ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, NvStxError> {
         self.rt.block_on(self.meta.authority().bed_release_member(
             writer,
@@ -784,6 +829,7 @@ impl MembershipPort for MdMembership {
             expected,
             seen,
             &self.namespaces,
+            ids,
         ))
     }
 }

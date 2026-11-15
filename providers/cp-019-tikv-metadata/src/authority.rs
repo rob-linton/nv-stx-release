@@ -1859,6 +1859,9 @@ pub enum ReleaseOutcome {
         cluster_epoch: u64,
         /// The buckets its settled rows listed (each may hold acks of the victim that are not published).
         pending_buckets: usize,
+        /// S6.23 M6b-1: the seq of its PROVISIONAL `top.membership.changed` record on the infrastructure T2 stream
+        /// (partition 0), committed in the same transaction.
+        audit_seq: u64,
     },
     /// The record, the victim's entry, its lease row or a window row changed since the observation: nothing written.
     Changed,
@@ -1884,10 +1887,13 @@ pub fn release_allowed(created_on_empty: bool, lease_row: bool, window_rows: boo
 /// ([`ReleaseOutcome::NotAllowed`]) unless [`release_allowed`] admits the victim over these values, then writes the
 /// record as [`released_record`] at the lease row's generation (0 without one) under [`check_release`], the lease row
 /// fenced at its generation, and each window row [`NodeWindow::settled_by_release`] at TSO `s`, each at its next revision.
+/// S6.23 M6b-1: a release also appends its PROVISIONAL `top.membership.changed` record over the infrastructure head
+/// `audit` read locked ([`crate::membership_audit::infra_append`]); a `Changed` or `NotAllowed` answer writes no record.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` (the M8 release rule), `MD_VALUE_MALFORMED` (a stored value that does not decode, never
-/// overwritten), the codec's.
+/// overwritten), `TEL_AUDIT_RESERVE_FULL` (the infrastructure head at SEAM-18 §3.9's mutation-floor: the release writes
+/// nothing), the codec's.
 #[cfg(feature = "bed-config-source")]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn release_apply(
@@ -1899,6 +1905,7 @@ pub(crate) fn release_apply(
     expected: u64,
     seen: (Option<u64>, Vec<Option<u64>>),
     s: u64,
+    audit: &ReleaseAudit<'_>,
 ) -> Result<(ReleaseOutcome, Vec<(Vec<u8>, Vec<u8>)>), MdError> {
     let changed = Ok((ReleaseOutcome::Changed, Vec::new()));
     let Some((old, rev)) = record
@@ -1965,13 +1972,42 @@ pub(crate) fn release_apply(
             ));
         }
     }
+    // SEAM-18 INV-TEL-02 (S6.23 M6b-1): the release's record in the same writes, or no release at all
+    let event = crate::membership_audit::release_event(
+        &crate::membership_audit::ReleaseFacts {
+            writer,
+            victim,
+            cluster_epoch: new.cluster_epoch,
+            pending_buckets,
+            release_tso: s,
+        },
+        audit.ids,
+    )?;
+    let (appended, audit_writes) = crate::membership_audit::infra_append(
+        audit.head.0,
+        audit.head.1,
+        audit.row_at_next,
+        event,
+    )?;
+    writes.extend(audit_writes);
     Ok((
         ReleaseOutcome::Released {
             cluster_epoch: new.cluster_epoch,
             pending_buckets,
+            audit_seq: appended.seq,
         },
         writes,
     ))
+}
+
+/// BED ONLY (S6.23 M6b-1): what [`release_apply`] appends its record over: the infrastructure AuditHead `0x13`
+/// (`(key, value)`, read locked), whether the AuditEvent row at that head's `next_seq` exists (read locked too), and
+/// the caller's IDs.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct ReleaseAudit<'a> {
+    pub(crate) head: (&'a [u8], Option<&'a [u8]>),
+    pub(crate) row_at_next: bool,
+    pub(crate) ids: &'a crate::membership_audit::ReleaseAuditIds,
 }
 
 /// BED ONLY (S6.23 M2/M8): the pure half of [`TikvAuthority::bed_put_cluster_membership`] over the `stored` value bytes
@@ -2721,10 +2757,13 @@ impl TikvAuthority {
     /// observation) and the record is still at `expected`: the victim's entry Fenced at its lease generation with the
     /// cluster epoch + 1 (M8's release rule), its lease row fenced, its window rows settled and departed at this
     /// transaction's start TSO. Nothing is deleted. An unknown commit outcome is the store's error: the caller's next
-    /// pass re-reads.
+    /// pass re-reads. S6.23 M6b-1: the infrastructure AuditHead `0x13` and the AuditEvent row at its `next_seq` are read
+    /// locked too, and a release appends its PROVISIONAL `top.membership.changed` record (event `ids`) in the same
+    /// transaction ([`crate::membership_audit`]).
     ///
     /// # Errors
-    /// As [`release_apply`]; `MD_CONFLICT` for a racing writer; the metadata store's.
+    /// As [`release_apply`] (`TEL_AUDIT_RESERVE_FULL` included: nothing written); `MD_CONFLICT` for a racing writer;
+    /// the metadata store's.
     #[cfg(feature = "bed-config-source")]
     pub async fn bed_release_member(
         &self,
@@ -2733,12 +2772,17 @@ impl TikvAuthority {
         expected: u64,
         seen: &MemberActivity,
         namespaces: &[NamespaceScope],
+        ids: &crate::membership_audit::ReleaseAuditIds,
     ) -> Result<ReleaseOutcome, MdError> {
         use nv_stx_metadata::authority::NamespaceKey;
+        use nv_stx_metadata::records::infra_audit::{
+            INFRA_AUDIT_PARTITION, infra_audit_event_key, infra_audit_head_key,
+        };
         if seen.windows.len() != namespaces.len() {
             return Err(malformed());
         }
         let rkey = cluster_membership_key()?;
+        let hkey = infra_audit_head_key(INFRA_AUDIT_PARTITION)?;
         let lkey = member_lease_key(victim.as_bytes())?;
         let wkeys = namespaces
             .iter()
@@ -2764,6 +2808,35 @@ impl TikvAuthority {
                 }
             }
         }
+        // S6.23 M6b-1: the infrastructure head, then the event row at its next_seq, both locked: concurrent releases
+        // serialise on the head, so the seq is gap-free and never shared
+        let head = match txn.get_for_update(hkey.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        let next_seq = match crate::membership_audit::infra_head(&hkey, head.as_deref()) {
+            Ok((n, _)) => n,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        let row_at_next = match infra_audit_event_key(INFRA_AUDIT_PARTITION, next_seq) {
+            Ok(k) => match txn.get_for_update(k).await {
+                Ok(v) => v.is_some(),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            },
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e.into());
+            }
+        };
         let mut read = read.into_iter();
         let (r, l) = (read.next().flatten(), read.next().flatten());
         let windows: Vec<_> = namespaces
@@ -2781,6 +2854,11 @@ impl TikvAuthority {
             expected,
             seen.revisions(),
             s,
+            &ReleaseAudit {
+                head: (&hkey, head.as_deref()),
+                row_at_next,
+                ids,
+            },
         );
         let (outcome, writes) = match applied {
             Ok(a) => a,
