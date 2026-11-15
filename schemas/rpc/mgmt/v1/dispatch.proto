@@ -50,7 +50,12 @@ message DispatchRequest {
   AuthorityScope authority = 3;
   PrincipalContext principal = 4;
   repeated ScopeRef target_chain = 5;
-  // 6 = path_params, 7 = query: defined by the slice that first fills them; numbers fixed, never reused.
+  // S4.18 B3a (the first slice to fill field 6): the route's path parameters that target_chain does not carry, in
+  // template order (policy_id of POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify). At most 8;
+  // each name snake_case, 1-64 bytes, and at most once; each value 1-128 bytes of printable ASCII other than '/'.
+  // Filled by the agent only, from the matched path.
+  repeated PathParam path_params = 6;
+  // 7 = query: defined by the slice that first fills it; number fixed, never reused.
   optional uint64 if_match = 8;
   IdempotencyBinding idempotency = 9;
   bytes body = 10;
@@ -66,6 +71,12 @@ message DispatchRequest {
   // cluster session; an inner hop carries the open dispatch's value unchanged (the agent compares, 0 = 0 included).
   // CP-019's profile route refuses 0.
   uint64 principal_state_generation = 14;
+}
+
+// One path parameter outside the target chain (S4.18 B3a).
+message PathParam {
+  string name = 1;
+  string value = 2;
 }
 
 // One parsed path scope.
