@@ -118,8 +118,10 @@ fn fragment_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 /// Every assignment of the §3.5 sketch is in the shipped unit with the same value. The unit adds only the release's own
-/// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service) and `UMask=0077` (the lb
-/// unit's line); anything else would be a drift from the seam document.
+/// worker-slot oneshot (Requires=/After=, as the lb release's nv-stx-lbworker-slots.service), `UMask=0077` (the lb
+/// unit's line) and `MemorySwapMax=0` (S4.12b C3, SEAM-15 OD-KEY-23 (a), XO ruling of 15 November 2026: the key-holding
+/// process never swaps, as the workers' R-14 line; the §3.5 sketch gains it in the next SEAM-19 docs PR, contracts
+/// following code); anything else would be a drift from the seam document.
 #[test]
 fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
     let unit = unit_lines(&read(UNIT), false);
@@ -149,6 +151,7 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         .chain([
             ("Unit".to_owned(), "Requires".to_owned()),
             ("Service".to_owned(), "UMask".to_owned()),
+            ("Service".to_owned(), "MemorySwapMax".to_owned()),
         ])
         .collect();
     for (s, k, v) in &unit {
@@ -162,6 +165,7 @@ fn ct_dep_storage_role_unit_is_the_section_3_5_sketch() {
         ["nv-stx-worker-slots.service"]
     );
     assert_eq!(service_value(&unit, "UMask"), "0077");
+    assert_eq!(service_value(&unit, "MemorySwapMax"), "0");
 }
 
 /// q121: the one root step of the storage unit is the helper's `pool-readahead`, with no argument (no path or value
@@ -230,6 +234,8 @@ fn ct_dep_storage_role_unit_holds_no_capability_and_carries_no_budget() {
         ("PrivateTmp", "yes"),
         ("SystemCallArchitectures", "native"),
         ("LimitCORE", "0"),
+        // S4.12b C3 (SEAM-15 OD-KEY-23 (a), INV-KEY-12): the key-holding process never swaps
+        ("MemorySwapMax", "0"),
         ("IPAccounting", "yes"),
     ] {
         assert_eq!(service_value(&unit, key), want, "[Service] {key}");

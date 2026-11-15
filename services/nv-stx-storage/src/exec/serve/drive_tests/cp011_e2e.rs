@@ -988,3 +988,75 @@ fn cp011_e2e_stripe_descriptor_tag_against_a_real_kms() {
     );
     drop(bed);
 }
+
+/// Set in the child process of [`cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys`].
+const OD_KEY_23_CHILD: &str = "NVSTX_OD_KEY_23_CHILD";
+
+/// S4.12b C3, SEAM-15 OD-KEY-23 (a) (XO ruling, 15 November 2026; keys deny + allow) through storage's start step
+/// [`crate::kms::hold`], which `kms::at_start` returns every provider through. Non-dumpable is process-wide, so the
+/// cases run in a fresh process of this test binary that runs this test alone; the parent requires exactly one pass.
+/// PRESERVE: with no key provider (`Absent`, the raw path) the process stays dumpable. DENY: holding the real bed's
+/// provider, the process is not dumpable (`PR_SET_DUMPABLE` = 0: the kernel writes no core and refuses another
+/// user's ptrace or `/proc/<pid>/mem`). ALLOW: the protected process still serves keys, a sealed stripe's descriptor
+/// tagged under a real manifest-auth lease and verified.
+#[test]
+fn cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys() {
+    use nv_stx_object_io::pipeline::stripe_auth::{check_descriptor, encode_descriptor};
+    use rustix::process::{DumpableBehavior, dumpable_behavior};
+    const NAME: &str = "cp011_e2e_od_key_23_a_key_holder_is_not_dumpable_and_still_serves_keys";
+    if std::env::var_os(OD_KEY_23_CHILD).is_none() {
+        let path = module_path!()
+            .split_once("::")
+            .map(|(_, rest)| format!("{rest}::{NAME}"))
+            .unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([path.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(OD_KEY_23_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "the child failed:\n{stdout}\n{stderr}"
+        );
+        // never vacuous: the child ran exactly this one test, and it passed
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed"),
+            "harness: NO DATA, the child did not run exactly this test:\n{stdout}\n{stderr}"
+        );
+        return;
+    }
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::Dumpable,
+        "harness: the child starts dumpable"
+    );
+    // PRESERVE: the raw path changes nothing
+    let absent = crate::kms::hold(KeyProviderHandle::Absent).expect("Absent is held");
+    assert!(matches!(absent, KeyProviderHandle::Absent));
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::Dumpable,
+        "no key provider: the process stays dumpable"
+    );
+    // DENY: a process holding a key provider is not dumpable
+    let (bed, f) = start_bed_with(Some("manifest-auth"), None);
+    let keys = crate::kms::hold(f.keys.clone()).expect("PR_SET_DUMPABLE is accepted");
+    assert!(keys == f.keys, "the same provider comes back");
+    assert_eq!(
+        dumpable_behavior().unwrap(),
+        DumpableBehavior::NotDumpable,
+        "a key holder is not dumpable"
+    );
+    // ALLOW: the protected process still serves keys
+    let auth = auth_of(&f);
+    let d = descriptor_of(&f, *f.security_domain.as_bytes());
+    let bytes = encode_descriptor(&d, true, Some(&auth)).expect("a sealed stripe is still tagged");
+    assert_eq!(
+        check_descriptor(&bytes, true, Some(&auth)).ok(),
+        Some(d),
+        "and verified"
+    );
+    drop(bed);
+}
