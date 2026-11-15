@@ -804,7 +804,7 @@ mod tests {
         for unit in [
             "nv-stx-provider@.socket",
             "nv-stx-provider@root.socket",
-            "nv-stx-provider@cp-005.socket",
+            "nv-stx-provider@cp-099.socket",
             "nv-stx-provider@cp-023.service",
             "nv-stx-provider-mgmt@cp-020.socket",
             "nv-stx-agent.service",

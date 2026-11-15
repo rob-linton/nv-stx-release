@@ -705,6 +705,27 @@ details_schema = "audit-event.v1.proto#MgtNamespaceLimitsUpdated"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# S2.13 PR-3 (the SEAM-17/18/19 owner's ruling of 13 November 2026; nv-stx's SEAM-05 §3.29 condition 4): the card's
+# relay of a storage failpoint to nv-stx-storage over the supervisor channel, on its J1 node stream, A1 (never sampled).
+# An arm (action 1) or disarm (2) is written through the audit-only door BEFORE the send, and no record means no send;
+# a disarm-all (3: development disable, agent start) after storage answers, one record only when it removed at least one
+# arm. Actor the agent, target the development session (a disarm-all: the node). Details: the session and seq, the
+# point, the selector's namespace and bucket and its key prefix LENGTH, an arm's expiry and hit bound, the nvcc/1 request
+# id, a disarm-all's removed count. Never the prefix's bytes, a principal or a payload. Action: the console route's
+# audit code for an arm or disarm (91, 92), 6 `local.development.disable` for the disable's disarm-all, 94
+# `dev.faults.disarm_all_at_start` (non-route, origin LOCAL) for the agent start's. 0x00070011 is nv-stx8's;
+# 0x00070012/13 are the role-binding kinds (#2293), 0x00070014 is nv-stx3's (#2471, `mgt.config.applied`) and
+# 0x00070015 nv-stx5's (#2348), so this is 0x00070016 (owner ruling, XO-verified ledger, 15 November 2026); 0x00070017
+# is the next free code.
+[[kind]]
+code           = 0x00070016
+name           = "mgt.dev.fault"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtDevFault"
+owner_seam     = "SEAM-17"
+arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.18.6"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
@@ -1209,6 +1230,31 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDevSessionFault"
 owner_seam     = "SEAM-23"
 arch_source    = "PDE §4 L88 (named faults on owned resources); PDE §6 L131; SEAM-17 §3.18.6"
+
+# S4.18 B4 (SEAM-24 §3.19 L1122-1123; nv-stx3's SEAM-18 ruling of 14 November 2026): a namespace's backup policy
+# created, committed by CP-019 in the create's own transaction (T1, partition 0) with its Destination; the 0x0B
+# record and the 2xx AuditRef name this row. Details the policy, its generation, required flag, repository and
+# destination IDs and the Idempotency-Key's fingerprint; never a path, secret or credential.
+[[kind]]
+code           = 0x00090001
+name           = "bak.policy.created"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakPolicyCreated"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.policy.created)"
+
+# S4.18 B4 (SEAM-24 §3.19 L1123): the create's Destination grant, in the same transaction as bak.policy.created.
+# Details the destination, its SEAM-12 egress grant ID, its kind and the policy that names it; never grant material,
+# an address, a path or a credential.
+[[kind]]
+code           = 0x00090002
+name           = "bak.destination.granted"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#BakDestinationGranted"
+owner_seam     = "SEAM-24"
+arch_source    = "MVP §16 L1091 (administrator actions audited); SEAM-24 §3.19 (bak.destination.granted)"
 
 # S5.5 slice 2 (the XO's number, 15 November 2026): node-root asked the card to re-authorize an established binding at
 # its console (`POST /v1/system/console-bindings/{binding_id}/credentials/renew`, SEAM-17 audit code 104
