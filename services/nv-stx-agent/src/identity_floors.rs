@@ -59,8 +59,9 @@ use nv_stx_identity::floors::{
 };
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::node::{ActivatedIdentity, MK_KEY_NAME, NodeFingerprint};
-use nv_stx_journal::frame::Frame;
-use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_journal::frame::{FLAG_BATCH_END, Frame};
+use nv_stx_journal::tombstone;
+use nv_stx_types::generation::{DevelopmentEpoch, KeyEpoch};
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
@@ -70,27 +71,39 @@ use crate::journal::store::{PersistError, PersistPhase};
 /// SEAM-19 host-journal record type `0x8050 DevelopmentModeTransition`.
 const DEVELOPMENT_MODE_RECORD: u16 = mode_rec::RECORD_TYPE;
 
-/// Whether a `0x8050` record at `next` may follow one at `prev` (S1.8 task 7, ruling R1): its epoch rises, or it is
-/// the one step `Disabling → ProductionIneligible` at the same epoch (SEAM-19 §3.21: epoch + 1 at every enable and every
-/// disable, not per step, so the disable's last step keeps the `Disabling` record's epoch). Every other equal or lower
-/// epoch is a rollback.
+/// Whether a `0x8050` record at `next` may follow one at `prev` (S1.8 task 7, ruling R1; nv-stx3's v2 ruling of
+/// 15 November 2026). A requalification (`requalify`: a v2 record, key 5) is exactly the step `ProductionIneligible →
+/// Production` at the same epoch (SEAM-19 §3.21: the epoch moves at enable and disable only). Any other record: its
+/// epoch rises, or it is the one step `Disabling → ProductionIneligible` at the same epoch (epoch + 1 at every enable
+/// and every disable, not per step, so the disable's last step keeps the `Disabling` record's epoch); and it never
+/// reaches `Production`, which only a requalification leads back to (CT-DEP-18: no flag-only exit). Every other step
+/// is a rollback.
 pub(crate) fn follows(
     prev: (NodeMode, DevelopmentEpoch),
     next: (NodeMode, DevelopmentEpoch),
+    requalify: bool,
 ) -> bool {
-    next.1 > prev.1
-        || (next.1 == prev.1
-            && prev.0 == NodeMode::Disabling
-            && next.0 == NodeMode::ProductionIneligible)
+    if requalify {
+        return next.1 == prev.1
+            && prev.0 == NodeMode::ProductionIneligible
+            && next.0 == NodeMode::Production;
+    }
+    next.0 != NodeMode::Production
+        && (next.1 > prev.1
+            || (next.1 == prev.1
+                && prev.0 == NodeMode::Disabling
+                && next.0 == NodeMode::ProductionIneligible))
 }
 
 /// The journal's `0x8050` records in seq order, each with its frame's seq (SEAM-19 §3.21, the floor reading of
-/// `0x8050`): every frame decodes through the v1 codec, and each record [`follows`] the one before it, starting from
-/// `NEVER_ENTERED` (every enable and every disable takes epoch + 1; `ProductionIneligible` keeps its `Disabling`'s).
+/// `0x8050`): every frame decodes through the codec at its `payload_version`, and each record [`follows`] the one
+/// before it, starting from `NEVER_ENTERED` (every enable and every disable takes epoch + 1; `ProductionIneligible`
+/// keeps its `Disabling`'s; a requalification keeps its `ProductionIneligible`'s).
 ///
 /// # Errors
-/// [`FloorError::Damaged`]: a frame of an unknown `payload_version`, or one the codec refuses (undecodable, so
-/// management-only, never `Production`); [`FloorError::Rollback`] (`DevelopmentEpoch`): a record that does not follow.
+/// [`FloorError::Damaged`]: a frame of an unknown `payload_version`, one the codec refuses (undecodable, so
+/// management-only, never `Production`), or a requalification on any step but `ProductionIneligible → Production`;
+/// [`FloorError::Rollback`] (`DevelopmentEpoch`): any other record that does not follow.
 pub(crate) fn mode_records(
     frames: &[Frame],
 ) -> Result<Vec<(u64, DevelopmentModeRecord)>, FloorError> {
@@ -108,11 +121,18 @@ pub(crate) fn mode_records(
             _ => FloorError::Damaged("a 0x8050 mode record does not decode"),
         })?;
         // SEAM-13 INV-ID-12: a replayed or reordered transition never lowers the epoch; an equal one only completes a
-        // disable (follows)
+        // disable or requalifies (follows); per nv-stx3's v2 ruling a v2 record off its one step is damage
         let next = (rec.mode, rec.development_epoch);
-        if !follows(last, next) {
-            return Err(FloorError::Rollback {
-                field: FloorField::DevelopmentEpoch,
+        let requalify = rec.requalification.is_some();
+        if !follows(last, next, requalify) {
+            return Err(if requalify {
+                FloorError::Damaged(
+                    "a 0x8050 requalification is not on the step ProductionIneligible -> Production",
+                )
+            } else {
+                FloorError::Rollback {
+                    field: FloorField::DevelopmentEpoch,
+                }
             });
         }
         last = next;
@@ -139,6 +159,8 @@ pub(crate) enum ModeWriteError {
     Floors(FloorError),
     /// The `0x8050` record breaks its codec's rules: nothing was written.
     Record,
+    /// A requalification breaks a batch rule the writer checks (nv-stx3's v2 ruling): nothing was written.
+    Requalification(&'static str),
     /// The journal refused (nothing written) or failed (outcome unknown; the handle latched) the batch: the code a
     /// management caller renders ([`PersistError::code`] at append).
     Journal(ErrorCode),
@@ -245,23 +267,122 @@ fn fold_inner(frames: &[Frame], read_only: bool, keys: &Keys) -> Result<State, F
     let entered = frames
         .iter()
         .any(|f| f.record_type == DEVELOPMENT_MODE_RECORD);
-    match fold_floors(frames, keys)? {
+    match fold_floors_epochs(frames, keys)? {
         // per SEAM-19 §3.21, every 0x8050 batch carries its 0x8013 advance, so a mode record without floors is damage
         None if entered => Err(FloorError::Damaged(
             "a 0x8050 mode record exists without identity floors",
         )),
         None => Ok(State::NotActivated),
-        Some(last) => {
+        Some((last, epochs)) => {
             // SEAM-13 INV-ID-12: the floors agree with the mode record (NEVER_ENTERED when there is none)
             floors::check_mode(&last, mode, epoch)?;
+            check_requalifications(frames, &mode_records(frames)?, &epochs, last.key_epoch)?;
             Ok(State::Ready(last))
         }
     }
 }
 
+/// Whether frame `f` is a `0x8013` floors record still inside its batch (no `batch_end` flag): the floors of the
+/// `0x8050` record that follows it at the next seq (`advance_mode`'s order: floors, mode record, audit).
+fn opens_mode_batch(f: &Frame) -> bool {
+    f.record_type == RECORD_TYPE && f.flags & FLAG_BATCH_END == 0
+}
+
+/// Whether a compaction tombstone of the floors family covers `seq`: a `0x8002` run `{family 0x8013, first..=last}` in
+/// the snapshot the journal opened from (`nv_stx_journal::tombstone`). A missing frame with no such run is lost, not
+/// compacted.
+fn compacted_floors(frames: &[Frame], seq: u64) -> bool {
+    frames.iter().any(|f| {
+        f.record_type == tombstone::RECORD_TYPE
+            && tombstone::decode(&f.payload)
+                .is_ok_and(|t| t.family == RECORD_TYPE && (t.first_seq..=t.last_seq).contains(&seq))
+    })
+}
+
+/// The `key_epoch` of the floors in the batch of the `0x8050` record at `seq` (the `0x8013` at `seq − 1`): `Ok(None)`
+/// when compaction dropped it (a tombstone covers it).
+///
+/// # Errors
+/// [`FloorError::Damaged`]: a frame of another type, or a `0x8013` that ends its own batch, at `seq − 1`, or no frame
+/// there and no tombstone covering it.
+fn batch_key_epoch(
+    frames: &[Frame],
+    epochs: &[(u64, KeyEpoch)],
+    seq: u64,
+) -> Result<Option<KeyEpoch>, FloorError> {
+    let damaged = FloorError::Damaged("a 0x8050 record is not in the batch of its 0x8013 floors");
+    let prev = seq.checked_sub(1).ok_or(damaged.clone())?;
+    match frames.iter().find(|f| f.seq == prev) {
+        Some(f) if opens_mode_batch(f) => epochs
+            .iter()
+            .find(|(s, _)| *s == prev)
+            .map(|(_, e)| Some(*e))
+            .ok_or(damaged),
+        // a snapshot's tombstone frame sits at its run's last (dropped) seq, so it may stand at seq − 1
+        Some(f) if f.record_type != tombstone::RECORD_TYPE => Err(damaged),
+        _ if compacted_floors(frames, prev) => Ok(None),
+        _ => Err(damaged),
+    }
+}
+
+/// The batch rules of every requalification record (nv-stx3's v2 ruling of 15 November 2026, compaction-safe form):
+/// `rotated_key_epoch` is the `key_epoch` of the `0x8013` in its batch, and above the one in the batch of the
+/// `ProductionIneligible` record before it, so the credentials were rotated since the disable. Where compaction dropped
+/// either floors frame (a tombstone covers it), only what survives is checked: `rotated_key_epoch` is at most the last
+/// floors' `key_epoch` (floors never decrease); the writer ([`JournalFloorStore::advance_mode`]) checked the rest.
+///
+/// # Errors
+/// [`FloorError::Damaged`] for any rule broken.
+fn check_requalifications(
+    frames: &[Frame],
+    records: &[(u64, DevelopmentModeRecord)],
+    epochs: &[(u64, KeyEpoch)],
+    last_key_epoch: KeyEpoch,
+) -> Result<(), FloorError> {
+    let mut before: Option<u64> = None;
+    for (seq, rec) in records {
+        if let Some(q) = &rec.requalification {
+            let rotated = q.rotated_key_epoch;
+            if rotated > last_key_epoch {
+                return Err(FloorError::Damaged(
+                    "a requalification's rotated_key_epoch is above the identity floors",
+                ));
+            }
+            if batch_key_epoch(frames, epochs, *seq)?.is_some_and(|e| e != rotated) {
+                return Err(FloorError::Damaged(
+                    "a requalification's rotated_key_epoch is not its batch's key_epoch",
+                ));
+            }
+            // mode_records proved the record before it is the ProductionIneligible one
+            let at_disable = match before {
+                Some(p) => batch_key_epoch(frames, epochs, p)?,
+                None => None,
+            };
+            if at_disable.is_some_and(|e| rotated <= e) {
+                return Err(FloorError::Damaged(
+                    "a requalification's credentials were not rotated since the disable",
+                ));
+            }
+        }
+        before = Some(*seq);
+    }
+    Ok(())
+}
+
 /// The `0x8013` records alone (MAC, current `MK`, `check_step`): `None` for a card never activated. The mode check is
 /// the caller's.
 fn fold_floors(frames: &[Frame], keys: &Keys) -> Result<Option<IdentityFloors>, FloorError> {
+    Ok(fold_floors_epochs(frames, keys)?.map(|(last, _)| last))
+}
+
+/// The last floors and each `0x8013` record's `(seq, key_epoch)`, in seq order.
+type FloorsWithEpochs = (IdentityFloors, Vec<(u64, KeyEpoch)>);
+
+/// [`fold_floors`], with each record's seq and `key_epoch`.
+fn fold_floors_epochs(
+    frames: &[Frame],
+    keys: &Keys,
+) -> Result<Option<FloorsWithEpochs>, FloorError> {
     let records: Vec<&Frame> = frames
         .iter()
         .filter(|f| f.record_type == RECORD_TYPE)
@@ -277,6 +398,7 @@ fn fold_floors(frames: &[Frame], keys: &Keys) -> Result<Option<IdentityFloors>, 
     };
     let key = mac_key(keys)?;
     let mut prev: Option<IdentityFloors> = None;
+    let mut epochs = Vec::with_capacity(records.len());
     for f in records {
         // SEAM-13 INV-ID-12: every record is MAC-checked, names the current MK and never decreases a floor
         let rec = IdentityFloors::decode(&f.payload, f.payload_version, &key)?;
@@ -288,10 +410,11 @@ fn fold_floors(frames: &[Frame], keys: &Keys) -> Result<Option<IdentityFloors>, 
         if let Some(p) = &prev {
             floors::check_step(p, &rec)?;
         }
+        epochs.push((f.seq, rec.key_epoch));
         prev = Some(rec);
     }
     prev.ok_or(FloorError::Damaged("no floors record"))
-        .map(Some)
+        .map(|last| Some((last, epochs)))
 }
 
 /// A journal refusal as this store answers it.
@@ -432,6 +555,29 @@ impl JournalFloorStore {
         }
     }
 
+    /// The `key_epoch` of the floors written in the batch of the last `0x8050` record (the disable's
+    /// `ProductionIneligible` record, for a node awaiting requalification): `Ok(None)` when there is no mode record or
+    /// compaction dropped those floors.
+    ///
+    /// # Errors
+    /// The handle's latched error, or the batch rules' damage (as the fold).
+    pub(crate) fn last_mode_batch_key_epoch(&self) -> Result<Option<KeyEpoch>, FloorError> {
+        let mut inner = self.inner.lock().map_err(|_| FloorError::Unavailable)?;
+        let journal = Arc::clone(&inner.journal);
+        let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
+        sync(&mut inner, &*j)?;
+        if let State::Latched(e) = &inner.state {
+            return Err(e.clone());
+        }
+        let Some((seq, _)) = mode_records(j.frames())?.pop() else {
+            return Ok(None);
+        };
+        let epochs = fold_floors_epochs(j.frames(), &inner.keys)?
+            .map(|(_, e)| e)
+            .unwrap_or_default();
+        batch_key_epoch(j.frames(), &epochs, seq)
+    }
+
     /// Writes one development-mode transition (SEAM-19 §3.21): the floors advanced to `rec`'s `mode` and
     /// `development_epoch` (`0x8013`), the `0x8050` record and `also` (its audit record), as one `LocalOnly` batch
     /// committed by one `fdatasync`, or not at all. `rec` must [`follow`](follows) the persisted record. The journal stays
@@ -468,13 +614,51 @@ impl JournalFloorStore {
             inner.state = State::Latched(e.clone());
             return Err(floors_err(e));
         }
-        // SEAM-13 INV-ID-12: the transition follows the persisted mode record: its epoch rises, or it completes a disable
-        // at the same epoch (the fold checked the history at sync, so this re-read cannot fail on a Ready handle)
-        let persisted = persisted_mode(j.frames()).map_err(floors_err)?;
-        if !follows(persisted, (rec.mode, rec.development_epoch)) {
+        // SEAM-13 INV-ID-12: the transition follows the persisted mode record: its epoch rises, it completes a disable
+        // at the same epoch, or it requalifies (the fold checked the history at sync, so this re-read cannot fail on a
+        // Ready handle)
+        let records = mode_records(j.frames()).map_err(floors_err)?;
+        let persisted = records
+            .last()
+            .map_or(NEVER_ENTERED, |(_, r)| (r.mode, r.development_epoch));
+        if !follows(
+            persisted,
+            (rec.mode, rec.development_epoch),
+            rec.requalification.is_some(),
+        ) {
             return Err(floors_err(FloorError::Rollback {
                 field: FloorField::DevelopmentEpoch,
             }));
+        }
+        if let Some(q) = &rec.requalification {
+            // per nv-stx3's v2 ruling, the writer checks the batch rules exactly: this batch's 0x8013 keeps the
+            // floors' key_epoch, which must be the rotated one and above the one in the disable's batch
+            if q.rotated_key_epoch != current.key_epoch {
+                return Err(ModeWriteError::Requalification(
+                    "rotated_key_epoch is not the identity floors' key_epoch",
+                ));
+            }
+            let epochs = fold_floors_epochs(j.frames(), &inner.keys)
+                .map_err(floors_err)?
+                .map(|(_, e)| e)
+                .unwrap_or_default();
+            let at_disable = match records.last() {
+                Some((seq, _)) => batch_key_epoch(j.frames(), &epochs, *seq).map_err(floors_err)?,
+                None => None,
+            };
+            match at_disable {
+                None => {
+                    return Err(ModeWriteError::Requalification(
+                        "the floors of the disable's batch were compacted: the key epoch at the disable is unknown",
+                    ));
+                }
+                Some(e) if q.rotated_key_epoch <= e => {
+                    return Err(ModeWriteError::Requalification(
+                        "the credentials were not rotated since the disable",
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         let record = mode_rec::encode(rec).map_err(|_| ModeWriteError::Record)?;
         let key = mac_key(&inner.keys).map_err(floors_err)?;
@@ -494,7 +678,7 @@ impl JournalFloorStore {
         )))?;
         let mut batch = Vec::with_capacity(also.len().saturating_add(2));
         batch.push((RECORD_TYPE, PAYLOAD_VERSION, bytes));
-        batch.push((DEVELOPMENT_MODE_RECORD, mode_rec::PAYLOAD_VERSION, record));
+        batch.push((DEVELOPMENT_MODE_RECORD, rec.payload_version(), record));
         batch.extend_from_slice(also);
         // per SEAM-19 §3.21, the floor advance, the mode record and its audit record are one batch, one fdatasync
         match j.append_local_only(&batch) {

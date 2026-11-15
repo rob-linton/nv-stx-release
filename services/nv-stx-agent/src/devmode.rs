@@ -75,7 +75,10 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use nv_stx_config::devmode::NodeMode;
+use nv_stx_config::devmode::{
+    FreshAdmission, NodeMode, Requalification, RequalificationBaseline, RequalificationMissing,
+    reentry_states, requalification_missing,
+};
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
 use nv_stx_identity::cert::IssueTime;
@@ -92,7 +95,7 @@ use crate::mgmt::console::faults::FaultRegistry;
 use crate::supervision_state::Publisher;
 
 pub(crate) use audit::Peer;
-use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
+use audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_REQUALIFY, DevEvent};
 
 /// SEAM-17 §3.18.2's precondition names, in its table order.
 pub(crate) const CHECKS: [&str; 8] = [
@@ -221,6 +224,74 @@ pub(crate) struct Check {
     pub(crate) source: &'static str,
 }
 
+/// The package host's facts a requalification reads ([`crate::mgmt::package::PackageHost::requalification_facts`]):
+/// `None` is unknown, and an unknown fact never passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PackageFacts {
+    /// Staged artifacts whose signature status is not `verified` (development-verified trees still on the card).
+    pub(crate) development_artifacts: Option<usize>,
+    /// The running core's staged record says `verified` (a core with no staged record does not).
+    pub(crate) core_verified: Option<bool>,
+    /// Every active installation's artifact's staged record says `verified`.
+    pub(crate) providers_verified: Option<bool>,
+}
+
+/// Where a requalification's live facts come from, outside the state machine (S5.5, WP-D4-05): the package host and
+/// the attester's verified device decision. Set once at start ([`DevMode::set_requalification_facts`]); while unset
+/// every fact is unknown, so a requalification fails closed.
+pub(crate) trait RequalificationFacts: Send + Sync {
+    /// The package host's facts.
+    fn packages(&self) -> PackageFacts;
+    /// The device decision the attester holds: verified under the trust bundle's member keys (SEAM-13 §3.10 rule 2,
+    /// never self-issued) and unexpired, with the key epoch and mode it was issued at.
+    fn device_decision(&self) -> Option<Arc<crate::attest::DeviceDecision>>;
+}
+
+/// The card's [`RequalificationFacts`]: the package host and the attester, each absent when the card runs without it
+/// (every fact it would give is then unknown).
+pub(crate) struct LiveFacts {
+    /// The package host.
+    pub(crate) packages: Option<Arc<crate::mgmt::package::PackageHost>>,
+    /// The device attestation loop.
+    pub(crate) attester: Option<Arc<crate::attest::Attester>>,
+}
+
+impl RequalificationFacts for LiveFacts {
+    fn packages(&self) -> PackageFacts {
+        self.packages
+            .as_ref()
+            .map(|p| p.requalification_facts())
+            .unwrap_or_default()
+    }
+
+    fn device_decision(&self) -> Option<Arc<crate::attest::DeviceDecision>> {
+        self.attester.as_ref()?.device_decision()
+    }
+}
+
+/// The requalification the node could persist now, and why not when it cannot (S5.5): the record built from live
+/// facts (never from a request field), the gate's verdict over it, and the checks behind each key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequalificationNow {
+    /// The record, its flags and admission from live facts; key 5.5 the floors' key epoch.
+    pub(crate) record: Requalification,
+    /// The unmet requirements ([`requalification_missing`]), in key order; empty when the record may be persisted.
+    pub(crate) missing: Vec<RequalificationMissing>,
+    /// Each requirement with its live answer and source, in key order.
+    pub(crate) checks: Vec<Check>,
+}
+
+/// The status view's requalification checklist (S5.5): present while the node is `ProductionIneligible`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RequalificationView {
+    /// Whether `development requalify` would persist the return to production now.
+    pub(crate) complete: bool,
+    /// The unmet requirements' names ([`RequalificationMissing::as_str`]), in key order.
+    pub(crate) missing: Vec<&'static str>,
+    /// Each requirement with its live answer and source.
+    pub(crate) checks: Vec<Check>,
+}
+
 /// An enable request after its body was checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EnableRequest {
@@ -273,7 +344,7 @@ pub(crate) struct TransitionView {
 pub(crate) struct ReentryRequirement {
     /// Its name.
     pub(crate) requirement: &'static str,
-    /// `pending`: nothing in this build completes one.
+    /// `met` or `pending`.
     pub(crate) state: &'static str,
 }
 
@@ -287,10 +358,12 @@ pub(crate) struct DevelopmentModeView {
     pub(crate) development_epoch: String,
     /// The unfinished transition, if any.
     pub(crate) transition: Option<TransitionView>,
-    /// False from the first enable until requalification (none in this build).
+    /// False from the first enable until requalification completes (SEAM-19 §3.21 gate, `0x8050` v2).
     pub(crate) production_eligible: bool,
     /// What a return to production needs.
     pub(crate) reentry_requirements: Vec<ReentryRequirement>,
+    /// The live requalification checklist while `ProductionIneligible` (S5.5); absent in every other state.
+    pub(crate) requalification: Option<RequalificationView>,
     /// `production_signed` or `development_unsigned_allowed`.
     pub(crate) verification_policy: &'static str,
     /// The last `0x8050` records, oldest first.
@@ -319,6 +392,8 @@ pub(crate) struct DevMode {
     /// `dev.faults.arm` arms only under the read lock in `Development`. Holds nothing without `dev-failpoints`. Shared
     /// (S2.13) with the host journal's `mgt.journal.*` failpoints in a `dev-failpoints` build.
     faults: Arc<FaultRegistry>,
+    /// The requalification's live facts (S5.5), set once at start; unset, a requalification fails closed.
+    facts: OnceLock<Arc<dyn RequalificationFacts>>,
     /// The supervision state file's writer (SEAM-19 §3.22, [`crate::supervision_state`]), set once by the service
     /// before `READY=1`; every durable transition after that rewrites the file under the write lock.
     publisher: OnceLock<Publisher>,
@@ -336,7 +411,7 @@ impl std::fmt::Debug for DevMode {
 fn write_code(e: &ModeWriteError) -> ErrorCode {
     match e {
         ModeWriteError::Journal(c) => *c,
-        ModeWriteError::Record => err::ERR_INTERNAL,
+        ModeWriteError::Record | ModeWriteError::Requalification(_) => err::ERR_INTERNAL,
         ModeWriteError::Floors(f) => match f {
             FloorError::Rollback { .. } | FloorError::Immutable { .. } => id::ID_FLOOR_ROLLBACK,
             FloorError::Unavailable => mgt::MGT_LOCAL_PERSIST_FAILED,
@@ -391,6 +466,7 @@ impl DevMode {
             root: Mutex::new(RootSlot::Absent),
             agent: Mutex::new(None),
             faults: Arc::default(),
+            facts: OnceLock::new(),
             publisher: OnceLock::new(),
         };
         match mode {
@@ -633,6 +709,7 @@ impl DevMode {
             development_epoch: before.epoch,
             actor_uid: peer.uid,
             actor_tty: None,
+            requalification: None,
         };
         self.persist(cell, before, &rec, DevEvent::Ineligible { by_agent }, peer)
     }
@@ -985,6 +1062,7 @@ impl DevMode {
             development_epoch: next,
             actor_uid: peer.uid,
             actor_tty: None,
+            requalification: None,
         };
         let after = self.persist(
             &mut cell,
@@ -1034,6 +1112,7 @@ impl DevMode {
             development_epoch: next,
             actor_uid: peer.uid,
             actor_tty: None,
+            requalification: None,
         };
         self.persist(&mut cell, before, &rec, DevEvent::Disabled, peer)?;
         tracing::info!(
@@ -1056,6 +1135,205 @@ impl DevMode {
         tracing::info!(
             f.development_epoch = next.get(),
             "development mode: production_ineligible (requalification pending)"
+        );
+        Ok(after)
+    }
+
+    /// Sets where a requalification's live facts come from (once, at start, after the attester exists); a second
+    /// call is ignored.
+    pub(crate) fn set_requalification_facts(&self, facts: Arc<dyn RequalificationFacts>) {
+        if self.facts.set(facts).is_err() {
+            tracing::warn!(
+                "development mode: the requalification facts were already set; the second is ignored"
+            );
+        }
+    }
+
+    /// When the disable that led to `ProductionIneligible` began: the time of the `dev.mode.disable` audit record in
+    /// the batch of the last `Disabling` record (agent wall clock, Unix ms). `None` when the journal no longer holds it
+    /// (compaction moves audit records to `audit-`).
+    fn disabled_at_ms(&self) -> Option<u64> {
+        use crate::journal::store::AUDIT_RECORD;
+        use nv_stx_telemetry::audit::kinds::DEV_MODE_DISABLE;
+        let j = self.journal.lock().ok()?;
+        let frames = j.frames();
+        let (seq, _) = mode_records(frames)
+            .ok()?
+            .into_iter()
+            .rfind(|(_, r)| r.mode == NodeMode::Disabling)?;
+        let next = seq.checked_add(1)?;
+        let f = frames
+            .iter()
+            .find(|f| f.seq == next && f.record_type == AUDIT_RECORD)?;
+        let e = nv_stx_telemetry::audit::decode(&f.payload).ok()?;
+        (e.event().kind_code == DEV_MODE_DISABLE)
+            .then(|| u64::try_from(e.event().occurred_unix_ns / 1_000_000).ok())
+            .flatten()
+    }
+
+    /// The requalification the node could persist now (S5.5; SEAM-19 §3.21 `Requalification`; CT-DEP-18, CT-ID-20):
+    /// every key from live facts, never from a request, so a flag cleared by hand can never complete it.
+    /// - 5.1 `dev_artifacts_removed`: no staged artifact that is not signature-verified, and no development root store;
+    /// - 5.2 `verified_core_restored`: the running core's staged record says `verified`;
+    /// - 5.3 `verified_providers_and_config_restored`: every active installation's artifact does (configuration holds
+    ///   no development state: mode is never a configuration key, SEAM-19 INV-DEP-14);
+    /// - 5.4 `state_sanitized_or_reprovisioned`: the development root store is gone (no disposable data area is ever
+    ///   attached in this build);
+    /// - 5.5 `rotated_key_epoch`: the floors' key epoch, which must be above the one in the disable's batch (an MK
+    ///   recovery rotation, SEAM-13 §3.5; not in this build, so a real node stays `credentials_rotated: pending`);
+    /// - 5.6 `fresh_admission`: the attester's verified, unexpired, production device decision at that key epoch,
+    ///   issued after the disable began.
+    ///
+    /// # Errors
+    /// The floors' refusal, rendered as [`write_code`] renders it.
+    pub(crate) fn requalification_now(&self) -> Result<RequalificationNow, ErrorCode> {
+        self.requalification_from(self.live_facts())
+    }
+
+    /// The package host's facts and the attester's device decision, read with no state-machine lock held: the package
+    /// host takes its own `inner` before this state's lock (`install_txn`, `mode_now`), so reading it under the write
+    /// lock would invert that order (pilot review HIGH).
+    fn live_facts(&self) -> (PackageFacts, Option<Arc<crate::attest::DeviceDecision>>) {
+        let facts = self.facts.get();
+        (
+            facts.map(|f| f.packages()).unwrap_or_default(),
+            facts.and_then(|f| f.device_decision()),
+        )
+    }
+
+    /// [`DevMode::requalification_now`] over facts already read ([`DevMode::live_facts`]).
+    fn requalification_from(
+        &self,
+        (packages, decision): (PackageFacts, Option<Arc<crate::attest::DeviceDecision>>),
+    ) -> Result<RequalificationNow, ErrorCode> {
+        let floors_code = |e: FloorError| write_code(&ModeWriteError::Floors(e));
+        let floors = self.floors.load().map_err(floors_code)?;
+        let at_disable = self
+            .floors
+            .last_mode_batch_key_epoch()
+            .map_err(floors_code)?;
+        let disabled_at = self.disabled_at_ms();
+        let no_root = std::fs::symlink_metadata(&self.dev_identity).is_err();
+        let key_epoch = floors.key_epoch;
+        // SEAM-13 INV-ID-19: the admission is the verifier's, for this card at its rotated MK epoch, production
+        let fresh_admission = decision
+            .as_deref()
+            .filter(|d| d.production && d.key_epoch == key_epoch.get())
+            .map(|d| FreshAdmission {
+                admission_id: d.admission_id,
+                issued_at_ms: d.issued_at_ms,
+                decision_sha256: sha256(&d.bytes),
+            });
+        let record = Requalification {
+            dev_artifacts_removed: packages.development_artifacts == Some(0) && no_root,
+            verified_core_restored: packages.core_verified == Some(true),
+            verified_providers_and_config_restored: packages.providers_verified == Some(true),
+            state_sanitized_or_reprovisioned: no_root,
+            rotated_key_epoch: key_epoch,
+            fresh_admission,
+        };
+        // an unknown baseline (compacted) fails closed: no rotation and no admission can be shown to follow the disable
+        let base = RequalificationBaseline {
+            key_epoch_at_disable: at_disable.unwrap_or(key_epoch),
+            disabled_at_ms: disabled_at.unwrap_or(u64::MAX),
+        };
+        if at_disable.is_none() || disabled_at.is_none() {
+            tracing::warn!(
+                f.key_epoch_known = at_disable.is_some(),
+                f.disabled_at_known = disabled_at.is_some(),
+                "development mode: the disable's baseline is not in the journal; requalification stays refused"
+            );
+        }
+        let missing = requalification_missing(Some(&record), &base);
+        let met = |m: &[RequalificationMissing]| Some(!m.iter().any(|x| missing.contains(x)));
+        use RequalificationMissing as M;
+        let checks = vec![
+            Check {
+                check: "dev_artifacts_removed",
+                passed: met(&[M::DevArtifactsPresent]),
+                source: "live: no staged artifact that is not signature-verified; no development root store",
+            },
+            Check {
+                check: "verified_core_restored",
+                passed: met(&[M::CoreNotRestored]),
+                source: "live: the running core's staged record says verified (a core with no staged record does not)",
+            },
+            Check {
+                check: "verified_providers_and_config_restored",
+                passed: met(&[M::ProvidersOrConfigNotRestored]),
+                source: "live: every active installation's artifact is signature-verified; build: configuration holds \
+                         no development state (SEAM-19 INV-DEP-14)",
+            },
+            Check {
+                check: "state_sanitized_or_reprovisioned",
+                passed: met(&[M::StateNotSanitized]),
+                source: "live: no development root store; build: no disposable data area is attached",
+            },
+            Check {
+                check: "credentials_rotated",
+                passed: met(&[M::CredentialsNotRotated]),
+                source: "live: the identity floors' key epoch above the one in the disable's batch (an MK recovery \
+                         rotation, SEAM-13 §3.5, not in this build)",
+            },
+            Check {
+                check: "fresh_admission",
+                passed: met(&[M::NoFreshAdmission, M::AdmissionNotFresh]),
+                source: "live: the attester's verified production device decision at the current key epoch, issued \
+                         after the disable began",
+            },
+        ];
+        Ok(RequalificationNow {
+            record,
+            missing,
+            checks,
+        })
+    }
+
+    /// `development requalify` from `peer` (uid 0; the listener refused every other uid first): the one step
+    /// `ProductionIneligible → Production` (SEAM-19 §3.21), at the same epoch, persisted as the `0x8050` v2 record with
+    /// the completed requalification, its `0x8013` floor advance and its `dev.mode.requalify` audit record in one batch.
+    /// Every requirement is read live under the write lock ([`DevMode::requalification_now`]); a refusal names each
+    /// unmet one and changes nothing.
+    ///
+    /// # Errors
+    /// [`Refused::Entry`]: a state other than `ProductionIneligible` ([`TRANSITION_NOT_ALLOWED`]) or the unmet
+    /// requirements; [`Refused::Code`] for the floors' or the journal's failure.
+    pub(crate) fn requalify(&self, peer: Peer, reason: &str) -> Result<ModeState, Refused> {
+        // the package host and attester first, before this state's write lock (lock order: package `inner`, then this
+        // state); in ProductionIneligible only signed artifacts can stage meanwhile, so the gap admits nothing unsigned
+        let facts = self.live_facts();
+        let mut cell = self.write();
+        let before = *cell;
+        if before.mode != NodeMode::ProductionIneligible {
+            let why = Refused::Entry {
+                reasons: vec![TRANSITION_NOT_ALLOWED],
+                mode: before.mode,
+            };
+            return Err(self.refuse(peer, ACTION_REQUALIFY, before, why));
+        }
+        let now = self.requalification_from(facts).map_err(Refused::Code)?;
+        // CT-DEP-18, CT-ID-20: the full record and a verifier admission, or nothing
+        if !now.missing.is_empty() {
+            let why = Refused::Entry {
+                reasons: now.missing.iter().map(|m| m.as_str()).collect(),
+                mode: before.mode,
+            };
+            return Err(self.refuse(peer, ACTION_REQUALIFY, before, why));
+        }
+        let rec = DevelopmentModeRecord {
+            mode: NodeMode::Production,
+            development_epoch: before.epoch,
+            actor_uid: peer.uid,
+            actor_tty: None,
+            requalification: Some(now.record),
+        };
+        let after = self.persist(&mut cell, before, &rec, DevEvent::Requalified, peer)?;
+        tracing::info!(
+            f.uid = peer.uid,
+            f.development_epoch = before.epoch.get(),
+            f.key_epoch = now.record.rotated_key_epoch.get(),
+            f.reason = reason,
+            "development mode: requalified, production (local root, agent.admin.local)"
         );
         Ok(after)
     }
@@ -1091,19 +1369,34 @@ impl DevMode {
             step: NodeMode::Disabling,
             remaining: DISABLE_STEPS.iter().map(|(s, _)| *s).collect(),
         });
+        // Requalification (SEAM-19 §3.21), through the one pure gate (`nv_stx_config::devmode`). A node back in
+        // Production after entering has a persisted v2 record (the fold admits no other way back: follows), so every
+        // requirement is met; a ProductionIneligible node shows the live checklist; any other state has no record
+        // (CT-DEP-18, CT-ID-20: a flag cleared by hand never reports production-ready).
+        let requalification = match state.mode {
+            NodeMode::ProductionIneligible => Some(self.requalification_now()?),
+            _ => None,
+        };
+        let missing = match (&requalification, state.mode) {
+            (Some(r), _) => r.missing.clone(),
+            (None, NodeMode::Production)
+                if records
+                    .last()
+                    .is_some_and(|(_, r)| r.requalification.is_some()) =>
+            {
+                Vec::new()
+            }
+            (None, _) => vec![RequalificationMissing::NoRecord],
+        };
+        let requalified = entered && state.mode == NodeMode::Production && missing.is_empty();
         let reentry_requirements = if entered {
-            [
-                "verified_core_restored",
-                "unsigned_artifacts_removed",
-                "credentials_rotated",
-                "fresh_admission",
-            ]
-            .into_iter()
-            .map(|requirement| ReentryRequirement {
-                requirement,
-                state: "pending",
-            })
-            .collect()
+            reentry_states(&missing)
+                .into_iter()
+                .map(|(requirement, met)| ReentryRequirement {
+                    requirement,
+                    state: if met { "met" } else { "pending" },
+                })
+                .collect()
         } else {
             Vec::new()
         };
@@ -1111,9 +1404,14 @@ impl DevMode {
             mode: state.mode,
             development_epoch: state.epoch.get().to_string(),
             transition,
-            // per SEAM-17 §3.18.3, false from the first enable until requalification, which this build never completes
-            production_eligible: !entered,
+            // per SEAM-17 §3.18.3, false from the first enable until requalification completes
+            production_eligible: !entered || requalified,
             reentry_requirements,
+            requalification: requalification.map(|r| RequalificationView {
+                complete: r.missing.is_empty(),
+                missing: r.missing.iter().map(|m| m.as_str()).collect(),
+                checks: r.checks,
+            }),
             verification_policy: match state.admission() {
                 AdmissionMode::Development { .. } => "development_unsigned_allowed",
                 AdmissionMode::Production => "production_signed",
@@ -1122,4 +1420,12 @@ impl DevMode {
             preconditions: self.evaluate(None),
         })
     }
+}
+
+/// SHA-256 of `bytes` (key 5.6.3: the exact verifier decision the requalification rests on).
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
 }
