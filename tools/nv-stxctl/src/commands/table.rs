@@ -416,6 +416,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         "The node's redacted desired configuration document.",
     ),
     node(
+        "config.apply",
+        &["config", "apply"],
+        &[R("system.config.apply")],
+        &[
+            Arg::req("--file", "path"),
+            Arg::req("--if-match", "generation"),
+            KEY,
+        ],
+        "Applies the node's desired configuration document (--if-match 0 before the first apply).",
+    ),
+    node(
         "accounts.list",
         &["accounts", "list"],
         &[R("system.accounts.list")],
@@ -730,6 +741,15 @@ pub(crate) const COMMANDS: &[Command] = &[
         "Removes the card's console binding (root on the card).",
     ),
     local(
+        MgmtLocal,
+        "console.renew",
+        &["console", "renew"],
+        &[R("system.console_bindings.credentials_renew")],
+        &[Arg::pos("binding_id"), Arg::switch("--recovery"), SOCKET],
+        "Renews the card's console credential with a fresh device authorization; --recovery after an MK recovery \
+         rotation (root on the card).",
+    ),
+    local(
         AdminLocal,
         "development.enable",
         &["development", "enable"],
@@ -748,6 +768,23 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[L("/local/v1/development/disable")],
         &[Arg::req("--reason", "text"), SOCKET],
         "Leaves development mode (uid 0 on agent.admin.local only).",
+    ),
+    local(
+        AdminLocal,
+        "development.rotate-mk",
+        &["development", "rotate-mk"],
+        &[L("/local/v1/identity/rotate-mk")],
+        &[Arg::req("--reason", "text"), SOCKET],
+        "Rotates a production-ineligible node's MK after a recovery and prints the new fingerprint to approve at the \
+         verifier (uid 0 on agent.admin.local only).",
+    ),
+    local(
+        AdminLocal,
+        "development.requalify",
+        &["development", "requalify"],
+        &[L("/local/v1/development/requalify")],
+        &[Arg::req("--reason", "text"), SOCKET],
+        "Returns the node to production once every requirement is met (uid 0 on agent.admin.local only).",
     ),
     local(
         MgmtLocal,
@@ -1491,6 +1528,27 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A development session's per-card readiness.",
     ),
     console(
+        "console.dev.sessions.capabilities",
+        &["console", "dev", "sessions", "capabilities"],
+        &[D("dev.sessions.cards.capabilities.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's development capabilities, relayed from the card.",
+    ),
+    console(
+        "console.dev.sessions.state",
+        &["console", "dev", "sessions", "state"],
+        &[D("dev.sessions.cards.state.get")],
+        &[DS, Arg::pos("node_id")],
+        "A session card's development state snapshot, relayed from the card.",
+    ),
+    console(
+        "console.dev.sessions.start",
+        &["console", "dev", "sessions", "start"],
+        &[D("dev.sessions.start")],
+        &[DS],
+        "Starts a development session (pins each card's development epoch).",
+    ),
+    console(
         "console.dev.sessions.stop",
         &["console", "dev", "sessions", "stop"],
         &[D("dev.sessions.stop")],
@@ -2120,6 +2178,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.footprint.get", "FootprintReport"),
     ("system.config.get", "NodeConfigView"),
     ("system.config.export", "NodeConfigExport"),
+    ("system.config.apply", "NodeConfigApplied"),
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
@@ -2166,6 +2225,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.disable", "AccountView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
+    (
+        "system.console_bindings.credentials_renew",
+        "RegisterConsoleAccepted",
+    ),
     ("system.plugin_packages.uploads.create", "UploadSession"),
     ("system.plugin_packages.uploads.get", "UploadSession"),
     (
@@ -2195,6 +2258,18 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.role_bindings.create", "RoleBindingView"),
     ("namespaces.role_bindings.revoke", "RoleBindingView"),
+    ("namespaces.backup_policies.create", "BackupPolicyCreated"),
+    (
+        "namespaces.backup_policies.verify",
+        "BackupPolicyVerifyResult",
+    ),
+    ("namespaces.limits.get", "LimitsView"),
+    ("namespaces.limits.update", "LimitsWritten"),
+    ("namespaces.observability.racks.read", "RacksSnapshot"),
+    ("namespaces.usage.get", "UsageView"),
+    ("tenants.limits.get", "LimitsView"),
+    ("tenants.limits.update", "LimitsWritten"),
+    ("tenants.usage.get", "UsageView"),
 ];
 
 /// A value form.

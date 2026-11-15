@@ -1432,6 +1432,67 @@ impl Record for BepRecord {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 0x2211 SecurityDomainRecord (family 0x11): SEAM-22 §3.12 names the family and struct; the value is chosen here
+
+/// The `ReprTag` code of the record encryption suite `none` (SEAM-02 §3.11).
+const SUITE_NONE: u16 = 0x0201;
+
+/// One security domain of a namespace and its registered default suite (struct 0x2211, family 0x11; WP-M0-20 task 4c
+/// slice 2c). Written only by `KmsAdmin` op 0x0201; never changed once written (a different suite is a conflict). A
+/// first-use BEP is created only at this suite, for this security domain, in this namespace.
+///
+/// DM-CBE/1: the security domain (it repeats the key's, and a value under another key is refused), then the suite code
+/// and version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecurityDomainRecord {
+    /// The security domain.
+    pub security_domain: SecurityDomainId,
+    /// The registered default record encryption suite (`ReprTag.code`): never 0x0000 or `none` (0x0201).
+    pub suite_code: u16,
+    /// Its version (`ReprTag.version`).
+    pub suite_version: u16,
+}
+
+impl SecurityDomainRecord {
+    fn check(&self) -> Result<(), RecordError> {
+        // SEAM-02 INV-DM-14: 0x0000 is invalid in every family; SEAM-15 INV-KEY-01: `none` is never a key-using default
+        if matches!(self.suite_code, 0 | SUITE_NONE) {
+            return Err(RecordError::Invalid("suite_code"));
+        }
+        Ok(())
+    }
+}
+
+impl Record for SecurityDomainRecord {
+    const FAMILY: Family = Family::SecurityDomain;
+    const STRUCT_CODE: u16 = 0x2211;
+
+    fn to_record_bytes(&self) -> Result<Vec<u8>, RecordError> {
+        self.check()?;
+        let mut w = writer_for::<Self>();
+        self.security_domain.encode(&mut w);
+        w.u16(self.suite_code);
+        w.u16(self.suite_version);
+        Ok(w.into_bytes())
+    }
+
+    fn from_record_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = reader_for::<Self>(bytes)?;
+        let security_domain = value(&mut r, "security_domain")?;
+        let suite_code = prim(r.u16())?;
+        let suite_version = prim(r.u16())?;
+        finish(&r)?;
+        let rec = SecurityDomainRecord {
+            security_domain,
+            suite_code,
+            suite_version,
+        };
+        rec.check()?;
+        Ok(rec)
+    }
+}
+
 /// An instance assigned to a namespace, from the agent descriptor (SEAM-22 §3.10 row 4; struct 0x2219, family 0x19;
 /// chosen here). The node and instance IDs are the key.
 #[derive(Debug, Clone, PartialEq, Eq)]

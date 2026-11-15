@@ -620,3 +620,7 @@ impl Clock for &LbAdapterFixture {
         Some(self.now_ms)
     }
 }
+
+/// (S4.18 B3a) One development-loopback backup read's records and stand-ins.
+#[path = "test_doubles_backup_read.rs"]
+pub mod backup_read;
