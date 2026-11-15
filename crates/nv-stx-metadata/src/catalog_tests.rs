@@ -363,3 +363,34 @@ fn deny_from_verified_floor_domain_cluster_and_rings() {
         })
     ));
 }
+
+/// (S4.19 slice (c), tenant `/usage`) ALLOW: a tenant's namespaces are its own `namespaces[]` rows, in file order.
+/// DENY (tenancy): another tenant's row in the same document is never listed, and a tenant the document does not list
+/// has none.
+#[test]
+fn s419c_a_tenants_namespaces_are_its_own_rows_only() {
+    let mut v = doc();
+    let mut second = v["namespaces"][0].clone();
+    second["namespace"] = serde_json::json!(NamespaceId::from_bytes([0x23; 16]).unwrap().to_text());
+    let mut foreign = v["namespaces"][0].clone();
+    foreign["tenant"] = serde_json::json!(TenantId::from_bytes([0x12; 16]).unwrap().to_text());
+    foreign["namespace"] =
+        serde_json::json!(NamespaceId::from_bytes([0x24; 16]).unwrap().to_text());
+    v["namespaces"] = serde_json::json!([v["namespaces"][0].clone(), foreign, second]);
+    let cat = parse(&v).unwrap();
+    assert_eq!(
+        cat.tenant_namespaces(&scope().tenant),
+        vec![
+            scope().namespace,
+            NamespaceId::from_bytes([0x23; 16]).unwrap()
+        ]
+    );
+    assert_eq!(
+        cat.tenant_namespaces(&TenantId::from_bytes([0x12; 16]).unwrap()),
+        vec![NamespaceId::from_bytes([0x24; 16]).unwrap()]
+    );
+    assert!(
+        cat.tenant_namespaces(&TenantId::from_bytes([0x13; 16]).unwrap())
+            .is_empty()
+    );
+}
