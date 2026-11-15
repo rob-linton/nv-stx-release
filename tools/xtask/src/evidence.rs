@@ -861,6 +861,30 @@ impl Gate {
     }
 }
 
+/// WP-D4-02 task 4: the arguments of `evidence validate` after `validate`: at most one PATH (default `evidence`) and at
+/// most one `--gate <gate>`, in either order. Anything else (an unknown flag, a second path, a repeated or missing
+/// gate) is refused, so a gate is never silently dropped and the run never fails open.
+pub fn validate_args(args: &[String]) -> Result<(Option<Gate>, String)> {
+    let mut gate = None;
+    let mut path: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--gate" {
+            let g = it.next().and_then(|g| Gate::parse(g)).ok_or_else(|| {
+                anyhow::anyhow!("evidence validate --gate needs a gate: production")
+            })?;
+            if gate.replace(g).is_some() {
+                anyhow::bail!("evidence validate: --gate given twice");
+            }
+        } else if a.starts_with('-') {
+            anyhow::bail!("evidence validate: unknown argument `{a}`");
+        } else if path.replace(a.clone()).is_some() {
+            anyhow::bail!("evidence validate: one PATH only (got a second: `{a}`)");
+        }
+    }
+    Ok((gate, path.unwrap_or_else(|| "evidence".to_owned())))
+}
+
 /// WP-D4-02 task 4: applies `gate` to one JSON value; true when it was a run record (the only kind a gate reads).
 pub fn gate_check(at: &str, v: &serde_json::Value, gate: Gate, f: &mut Findings) -> bool {
     if v.get("schema").and_then(|s| s.as_str()) != Some(RUN_RECORD) {
@@ -1037,6 +1061,43 @@ mod tests {
             .join(name);
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     }
+    /// WP-D4-02 task 4 DENY (XO, 15 Nov): `--gate` written after the path is honoured, never silently dropped, and the
+    /// gated run over a development record fails; every other malformed argument list is refused before anything runs.
+    #[test]
+    fn validate_args_never_drop_the_gate() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let rec = "evidence/runs/dev0-wp-d0-04-t4-03-enable";
+        for order in [
+            a(&[rec, "--gate", "production"]),
+            a(&["--gate", "production", rec]),
+        ] {
+            let (gate, path) = validate_args(&order).unwrap();
+            assert_eq!(
+                (gate, path.as_str()),
+                (Some(Gate::Production), rec),
+                "{order:?}"
+            );
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let (f, _, _) = collect_gate(&root, &path, gate).unwrap();
+            assert!(!f.ok() && f.has("production gate"), "{order:?}: {f:?}");
+        }
+        assert_eq!(
+            validate_args(&a(&[])).unwrap(),
+            (None, "evidence".to_owned())
+        );
+        assert_eq!(validate_args(&a(&[rec])).unwrap(), (None, rec.to_owned()));
+        for bad in [
+            a(&[rec, "--gate"]),
+            a(&[rec, "--gate", "prod"]),
+            a(&[rec, "--gate", "production", "--gate", "production"]),
+            a(&[rec, "--gates", "production"]),
+            a(&[rec, "evidence/runs/other"]),
+            a(&["--gate", "production", rec, "x"]),
+        ] {
+            assert!(validate_args(&bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
     /// WP-D4-02 task 4 ALLOW: a production-mode card record passes the production gate; other record kinds are not
     /// read by it.
     #[test]

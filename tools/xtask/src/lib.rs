@@ -226,19 +226,9 @@ pub fn run(args: &[String]) -> Result<bool> {
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            // WP-D4-02 task 4: `evidence validate [--gate production] [PATH]`
-            if args.get(2).map(String::as_str) == Some("--gate") {
-                let Some(gate) = args.get(3).and_then(|g| evidence::Gate::parse(g)) else {
-                    bail!("evidence validate --gate needs a gate: production")
-                };
-                evidence::run_gate(
-                    &root,
-                    args.get(4).map_or("evidence", String::as_str),
-                    Some(gate),
-                )
-            } else {
-                evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
-            }
+            // WP-D4-02 task 4: `evidence validate [--gate production] [PATH]`, the gate before or after the path
+            let (gate, path) = evidence::validate_args(&args[2..])?;
+            evidence::run_gate(&root, &path, gate)
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {
