@@ -100,6 +100,8 @@ pub const CODES: &[(u32, &str)] = &[
     // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
     (100, "tenants.limits.update"),
     (101, "namespaces.limits.update"),
+    // S4.21 takes 102
+    (102, "namespaces.observability.racks.read"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

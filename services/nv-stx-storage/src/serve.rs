@@ -453,7 +453,8 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        // boxed: first_tenant's realm start grows this future past clippy::large_futures (train-20261114T234830Z)
+        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
+        // start grows it further (train-20261114T234830Z)
         match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {

@@ -3681,3 +3681,184 @@ fn s43_an_idle_lane_seals_and_a_damaged_seal_is_never_clean() {
         nv_stx_cp_014_xfs_store::lane::SealedTail::Unsupported(_)
     ));
 }
+
+/// S4.12b C0 (SEAM-04 §3.12; the SEAM-04 owner's format-advance ruling, 15 November 2026): every CP-014 path that
+/// decodes a record reads a kind-3 parity record with its `EC_FRAGMENT` and `EC_ESCROW` beside a kind-1 one.
+#[cfg(feature = "ec-provisional")]
+mod s412b_c0_kind3 {
+    use super::*;
+    use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, encode_escrow};
+    use nv_stx_format::record::{
+        TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_EC_ESCROW, TLV_EC_FRAGMENT, TLV_IN_AAD, TLV_KEY_CONTEXT,
+        TLV_PROFILE_CONTEXT, TLV_WRAPPED_DEK,
+    };
+    use nv_stx_format::stripe::{
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+    };
+
+    const FRAG: usize = 16_384;
+
+    /// A parity record's TLVs: its PROFILE_CONTEXT, fragment 4 of a 4+2 stripe, and the escrow of four sealed members.
+    fn parity_tlvs(index: u8) -> Vec<Tlv> {
+        let t = |typ, flags, value| Tlv { typ, flags, value };
+        let members: Vec<EscrowEntry> = (1..=4u8)
+            .map(|tag| EscrowEntry {
+                record_id: [tag; 16],
+                encryption_code: 0x0202,
+                encryption_version: 1,
+                tlvs: vec![
+                    t(
+                        TLV_PROFILE_CONTEXT,
+                        TLV_CRITICAL | TLV_IN_AAD,
+                        vec![tag; 40],
+                    ),
+                    t(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
+                    t(TLV_AEAD_PARAMS, TLV_CRITICAL, vec![tag; 32]),
+                    t(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
+                ],
+            })
+            .collect();
+        let frag = EcFragment {
+            stripe_id: [0x5A; 16],
+            coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+            coding_matrix_version: CODING_MATRIX_VERSION_1,
+            k: 4,
+            m: 2,
+            fragment_index: index,
+            stripe_data_length: (4 * FRAG - 100) as u64,
+            fragment_length: FRAG as u64,
+            stripe_generation: 1,
+            topology_generation: 1,
+        };
+        vec![
+            profile_context(),
+            t(TLV_EC_FRAGMENT, TLV_CRITICAL, frag.encode().unwrap()),
+            t(
+                TLV_EC_ESCROW,
+                TLV_CRITICAL,
+                encode_escrow(&members).unwrap(),
+            ),
+        ]
+    }
+
+    fn header_of(
+        st: &XfsStore,
+        sc: &StoreScope,
+        r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+    ) -> nv_stx_format::record::RecordHeaderV1 {
+        let mut buf = vec![0u8; r.stored_length as usize];
+        let req = ReadRequest {
+            record_id: r.record_id,
+            security_domain: r.security_domain,
+            locator: r.locator,
+            range: None,
+        };
+        block_on(st.read_record(sc, req, &mut buf)).unwrap().header
+    }
+
+    /// ALLOW, in one segment holding a data record and a parity record (the oracle for seal and scan is the format
+    /// crate reading the file, `sealed_records`): the parity reads back as kind 3 with its TLVs byte for byte; the
+    /// reclaim scan reads both the sealed segment and the open one clean; crash replay reads them with no damage; the
+    /// seal index names it and `verify_seal` accepts the seal; relocation copies it to a new segment as kind 3 with its
+    /// escrow unchanged (physical fields only, INV-PF-19).
+    #[test]
+    fn a_kind_3_parity_record_is_written_read_scanned_sealed_and_relocated() {
+        let pool = pool_with(AllocationState::Active);
+        // a 16 KiB record spans 20 KiB at a 4 KiB alignment: the header block and two records fill the segment
+        let st = store_target(&pool, 4096 + 2 * 20_480);
+        let sc = scope(&OWNER, rw());
+        let pc = [profile_context()];
+        let (data, p4, p5) = (pattern(61, FRAG), pattern(62, FRAG), pattern(63, FRAG));
+        let (t4, t5) = (parity_tlvs(4), parity_tlvs(5));
+        fn parity(w: RecordWrite<'_>) -> RecordWrite<'_> {
+            RecordWrite {
+                kind: RecordKind::EcFragment,
+                ..w
+            }
+        }
+        let mut rs = Vec::new();
+        for w in [
+            record(610, OWNER.security_domain_id, &data, &pc),
+            parity(record(611, OWNER.security_domain_id, &p4, &t4)),
+            parity(record(612, OWNER.security_domain_id, &p5, &t5)),
+        ] {
+            rs.push(
+                block_on(st.write_records(&sc, batch(&[w])))
+                    .unwrap()
+                    .remove(0),
+            );
+        }
+        let full = rs[0].locator.segment_id;
+        assert_eq!(rs[1].locator.segment_id, full);
+        let open = rs[2].locator.segment_id;
+        assert_ne!(open, full, "the second parity record rolled over");
+
+        // read back: kind 3, every TLV byte for byte, the payload
+        let h = header_of(&st, &sc, &rs[1]);
+        assert_eq!(h.kind, RecordKind::EcFragment);
+        assert_eq!(h.required_features, nv_stx_format::record::REQ_EC_FRAGMENT);
+        assert_eq!(h.tlvs, t4);
+        assert_eq!(read_all(&st, &sc, &rs[1]), p4);
+        assert_eq!(read_all(&st, &sc, &rs[0]), data);
+
+        // the open segment: the reclaim scan and crash replay read the parity record
+        let scan_of = |seg: &[u8; 16]| {
+            nv_stx_cp_014_xfs_store::lane::scan_segment(
+                pool.fd(),
+                &OWNER.allocation_id,
+                seg,
+                &RawCodes,
+            )
+            .unwrap()
+        };
+        let s = scan_of(&open);
+        assert!(s.clean);
+        assert_eq!(s.records.len(), 1);
+        #[cfg(feature = "object-meta")]
+        for (seg, n) in [(&full, 2), (&open, 1)] {
+            let r = nv_stx_cp_014_xfs_store::lane::scan_segment_for_replay(
+                pool.fd(),
+                &OWNER.allocation_id,
+                seg,
+                &RawCodes,
+            )
+            .unwrap();
+            assert_eq!(r.records, n);
+            assert!(r.damaged.is_empty() && r.quarantined.is_empty());
+        }
+
+        // seal: the index names the data and the parity record, and verify_seal accepts it
+        assert_eq!(st.seal_lanes_blocking(SEAL_IDLE).unwrap(), 1);
+        assert_eq!(
+            sealed_records(&pool, &full),
+            vec![*rs[0].record_id.as_bytes(), *rs[1].record_id.as_bytes()]
+        );
+        let s = scan_of(&full);
+        assert!(
+            s.clean,
+            "a sealed segment with a kind-3 record ends cleanly"
+        );
+        assert_eq!(s.records.len(), 2);
+
+        // relocation: a new segment, kind 3, the escrow carried verbatim
+        let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+        let plan = RelocationPlan {
+            source: SegmentRef::of(&rs[1]),
+            records: vec![RelocateRecord {
+                record_id: rs[1].record_id,
+                security_domain: rs[1].security_domain,
+                locator: rs[1].locator,
+            }],
+            media: MediaClass::Nvme,
+        };
+        let moved = block_on(st.relocate(&mv, &plan)).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_ne!(moved[0].copy.locator.segment_id, full);
+        let copied = header_of(&st, &sc, &moved[0].copy);
+        assert_eq!(
+            (copied.kind, copied.tlvs),
+            (RecordKind::EcFragment, t4.to_vec())
+        );
+        assert_eq!(read_all(&st, &sc, &moved[0].copy), p4);
+    }
+}

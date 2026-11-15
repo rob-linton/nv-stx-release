@@ -17,7 +17,8 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceProfileGrant,
+    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
+    NamespaceProfileGrant,
     OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
@@ -320,6 +321,14 @@ pub enum ScopePurpose {
     /// reads by point get and writes only by compare-and-set; every other family, key, scan, delete and marker is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked (the document records the CommitId).
     LimitsAdmin = 19,
+    /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; 19-27 are allocated,
+    /// 25 `RoleBindingRead` stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
+    /// under a kernel-minted [`NamespaceAuthzReadGrant`] ([`MetadataScope::for_namespace_authz_read`]): its own
+    /// namespace's NamespaceRoleBinding `0x43` rows (point get and one bounded range read), that namespace's NsPolicy
+    /// stripe 0, and exact point gets of its subject's Principal `0x04` row under the scope's tenant or the system
+    /// home; every write, delete, other family, other namespace, other principal or staging key is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
+    NamespaceAuthzRead = 28,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1053,6 +1062,59 @@ impl MetadataScope {
         s.purpose = ScopePurpose::RoleBindingAdmin;
         s.binding_subject = subject;
         s
+    }
+
+    /// (S4.21 evaluate; nv-stx5's SEAM-03 ruling of 14 November 2026, item 1) The read-only `NamespaceAuthzRead` scope
+    /// of a kernel-minted [`NamespaceAuthzReadGrant`] (consumed: one grant, one dispatch): the grant's namespace, its
+    /// subject as the one principal whose rows it reaches, the grant's deadline, not self-marked (it writes nothing).
+    /// The store admits under it only what [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_namespace_authz_read(grant: NamespaceAuthzReadGrant) -> Self {
+        let scope = grant.scope();
+        Self::namespace_authz_read(
+            scope.tenant,
+            scope.namespace,
+            grant.subject(),
+            grant.deadline(),
+        )
+    }
+
+    /// (S4.21) A test `NamespaceAuthzRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_namespace_authz_read`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_authz_read(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        subject: PrincipalId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::namespace_authz_read(tenant, namespace, subject, deadline)
+    }
+
+    fn namespace_authz_read(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        subject: PrincipalId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Namespace,
+            tenant: Some(tenant),
+            namespace: Some(namespace),
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::NamespaceAuthzRead,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: None,
+            profile_actor: None,
+            binding_subject: Some(subject),
+        }
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -2726,9 +2788,15 @@ impl RecordKey for PrincipalKey {
         // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
         // is homed Tenant(t), nv-stx8, 13 November 2026)
         let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
+        // SEAM-03 INV-MD-02: (S4.21, nv-stx5's ruling of 14 November 2026, item 3) a NamespaceAuthzRead scope names
+        // exactly its subject's row, under its own tenant or the system home: one exact key, never another principal
+        let authz_subject = scope.purpose == ScopePurpose::NamespaceAuthzRead
+            && scope.domain == DomainClass::Namespace
+            && scope.binding_subject() == Some(&self.principal)
+            && (self.home.is_none() || self.home == scope.tenant);
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
-        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) {
+        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) && !authz_subject {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {
