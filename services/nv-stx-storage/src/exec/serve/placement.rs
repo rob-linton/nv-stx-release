@@ -345,6 +345,8 @@ fn place_one(
 struct GateState {
     verdict: Result<(), Refused>,
     checked_at: Instant,
+    /// Whether the kernel has validated a placement of this allocation (its verdict was `Ok` once).
+    placed: bool,
 }
 
 /// One allocation's write verdict. A capacity refusal, and a placement whose pool's fresh reading is past high-water,
@@ -361,6 +363,7 @@ impl WriteGate {
             state: Mutex::new(GateState {
                 verdict,
                 checked_at: at,
+                placed: verdict.is_ok(),
             }),
         }
     }
@@ -385,6 +388,26 @@ impl WriteGate {
     /// The stored verdict.
     pub(super) fn current(&self) -> Result<(), Refused> {
         self.lock().verdict
+    }
+
+    /// Whether the reclaimer may compact into the allocation (copy its live records into the same allocation): while
+    /// it takes writes, and while a placement the kernel validated is refused only for being past high-water. Compaction
+    /// nets space, and the high-water mark leaves it headroom, so a pool kept past the mark by partly-live segments
+    /// after deletes can still drop below it and clear the capacity 503 without an operator. Any other refusal, an
+    /// unreadable capacity or an allocation never placed takes no compaction write.
+    pub(super) fn compacts(&self) -> bool {
+        let s = self.lock();
+        match s.verdict {
+            Ok(()) => true,
+            Err(r) => {
+                s.placed
+                    && matches!(
+                        r.by,
+                        Refuser::Cp013(PlacementError::OverHighWater)
+                            | Refuser::Kernel(PlacementReject::OverHighWater)
+                    )
+            }
+        }
     }
 
     /// The verdict a write for `namespace` sees at `now`, re-evaluating a capacity refusal once it is
@@ -443,6 +466,7 @@ impl WriteGate {
             _ => {}
         }
         s.verdict = fresh;
+        s.placed |= fresh.is_ok();
         fresh
     }
 }

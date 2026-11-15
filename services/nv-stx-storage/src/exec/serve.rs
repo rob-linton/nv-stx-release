@@ -535,7 +535,9 @@ fn drive_plan<'a>(
 
 /// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
 /// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
-/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+/// placement admits a write, or a validated placement is refused only for being past high-water (S4.5: compaction is
+/// how such a pool drops below the mark again, `WriteGate::compacts`); plain RECLAIM otherwise, so the sweep still runs
+/// and nothing is compacted.
 fn reclaim_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
@@ -544,7 +546,7 @@ fn reclaim_scope(
     let s = ctx.scope();
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = if a.gate.current().is_ok() {
+    let ops = if a.gate.compacts() {
         nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
     } else {
         StoreOps::RECLAIM

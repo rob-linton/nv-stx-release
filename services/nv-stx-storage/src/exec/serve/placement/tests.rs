@@ -497,7 +497,9 @@ fn a_placed_allocation_is_kept_below_high_water_and_on_a_stale_or_missing_readin
 
 /// S4.5 slice 2, through `write_scopes` (what `DataPath::write_scope` takes a PUT's WRITE scope from): once its pool's
 /// reading is past high-water a placed namespace gets no WRITE scope, so no PUT session begins and nothing is written,
-/// and the answer is the retryable capacity 503. Its data stays readable and its reclaim drops to plain RECLAIM.
+/// and the answer is the retryable capacity 503. Its data stays readable and its reclaim keeps compaction (the way
+/// the pool drops below the mark again, XO 16 November 2026); an allocation never placed, or refused for another
+/// reason, reclaims without compaction.
 #[test]
 fn a_put_into_a_pool_past_high_water_gets_no_write_scope_and_the_retryable_503() {
     use nv_stx_encoded_store::store::StoreOps;
@@ -531,5 +533,22 @@ fn a_put_into_a_pool_past_high_water_gets_no_write_scope_and_the_retryable_503()
     assert_eq!((s3.code, s3.http), ("ServiceUnavailable", 503));
     assert!(super::super::read_scopes(&pools, &ctx, CAP).is_some());
     let reclaim = super::super::reclaim_scope(&pools[0].allocations, &ctx, CAP).unwrap();
+    assert_eq!(
+        reclaim.ops,
+        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
+    );
+    // never placed: refused for capacity at its first placement, it takes no compaction write
+    let mut never = allocation(2);
+    (never.tenant, never.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    let (full, _, _) = pool(10 * GIB);
+    let never = place_pool(&full, vec![never], placed_at);
+    assert!(never[0].gate.current().is_err_and(|r| r.is_capacity()));
+    let reclaim = super::super::reclaim_scope(&never, &ctx, CAP).unwrap();
+    assert_eq!(reclaim.ops, StoreOps::RECLAIM);
+    // a sticky refusal: no compaction
+    let mut sticky = allocation(3);
+    (sticky.tenant, sticky.namespace) = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+    sticky.gate = Arc::new(WriteGate::not_placed(placed_at));
+    let reclaim = super::super::reclaim_scope(&[sticky], &ctx, CAP).unwrap();
     assert_eq!(reclaim.ops, StoreOps::RECLAIM);
 }
