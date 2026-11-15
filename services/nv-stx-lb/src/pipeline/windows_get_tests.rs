@@ -706,10 +706,16 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
         valid_from_ms: u64::MAX - 1,
         valid_until_ms: u64::MAX,
     });
-    // S4.7 task 3: and the owner comparison (field 12, present)
+    // S4.7 task 3: and the owner comparison (field 12, present), with the M1 pin (field 13), which rides beside a
+    // head-selected version only: so the answer is checked against the worst-case request naming `null` (its version
+    // field is shorter than a token's, and the request's own bound is checked above with the token)
     answer.caller_is_owner = Some(true);
+    answer.evaluated_generation =
+        Some(nv_stx_types::id::InternalGenerationId::from_bytes([0xFF; 16]).unwrap());
+    let mut null_req = req.clone();
+    null_req.version_id = Some(nv_stx_types::PublicVersionId::Null);
     // the answer is checked against the worst-case request (one answer per prefix)
-    let answered = wire::encode_policy_state_answer(&answer, &req).unwrap();
+    let answered = wire::encode_policy_state_answer(&answer, &null_req).unwrap();
     let response_frame = nv_stx_rpc::proto::ResponseEnvelope {
         status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
         error: None,
@@ -813,7 +819,7 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
     // and the decoder takes both back
     assert_eq!(wire::decode_read_policy_state(&body).unwrap(), req);
     assert_eq!(
-        wire::decode_policy_state_answer(&answered, &req).unwrap(),
+        wire::decode_policy_state_answer(&answered, &null_req).unwrap(),
         answer
     );
 }
@@ -1096,4 +1102,230 @@ fn s47_creator_owner_another_owners_deny_leaves_a_third_party_allowed() {
         vec![(NAME, as_other("GET", ""))],
     );
     assert_refused(&a[0], 403, "AccessDenied", "B's GET with the owner unknown");
+}
+
+// --- S4.7 task 3, the M1 pin (graded MAJOR by the orchestrator; shape agreed with the SEAM-03 owners): the version
+// served is the one whose owner resolved CREATOR OWNER, or nothing -----------------------------------------------------
+
+/// The generation `g` × 16.
+fn pin_gen(g: u8) -> nv_stx_types::id::InternalGenerationId {
+    nv_stx_types::id::InternalGenerationId::from_bytes([g; 16]).unwrap()
+}
+
+/// One GET `head` through the real pipeline and an EXEC storage that serves it ([`one_served_get_on`]): the answer,
+/// the double and the bytes written on the connection.
+fn served_get(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Arc<Double>, Vec<u8>) {
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    one_served_get_on(tag, d, w, head)
+}
+
+/// DENY, end to end (SigV4, both policy reads, the product decision, the Windows layer, the pinned ResolveRead, the
+/// EXEC read): the folder grants only `CREATOR OWNER`; A (OWNER) put the current version v1. B (OTHER) overwrites it
+/// with v2 between A's policy read (which compared A with v1's owner, and pinned v1) and A's ResolveRead. CP-019's
+/// pin refuses (`MD_SELECTION_MOVED`, nothing served), so A's request is decided once more, on v2's owner B, and denied:
+/// A gets no byte of v2 under its CREATOR OWNER grant, and no read is dispatched. A HEAD likewise renders nothing of v2.
+#[test]
+fn s47_creator_owner_pin_deny_an_overwrite_after_the_policy_read_serves_no_byte_of_it() {
+    let world = || {
+        let d = creator_owner_world(vec![put_by(None, OWNER)]);
+        d.overwrites.lock().unwrap().push((pin_gen(0x92), OTHER));
+        d
+    };
+    let (a, d, written) = served_get("p-s47pin-get", world(), as_owner("GET", ""));
+    assert_refused(&a, 403, "AccessDenied", "A's GET after B's overwrite");
+    assert_eq!(a.code.error(), Some(auz::AUZ_DENIED));
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES),
+        "no byte of the object reached A: {written:?}"
+    );
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![Some(double::golden_generation())],
+        "one ResolveRead, pinned to v1, the version whose owner was compared"
+    );
+    let (a, d) = answers(
+        "p-s47pin-head",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, as_owner("HEAD", ""))],
+    );
+    assert_head_denied(&a[0], "A's HEAD after B's overwrite");
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![Some(double::golden_generation())]
+    );
+}
+
+/// DENY, retry bounded: the head moves again after the one re-decision (B overwrites with v2 as A's own version, then
+/// overwrites that with v3 put by B before the second ResolveRead), so the second pinned ResolveRead is refused too
+/// and A gets a retryable 503 SlowDown, never a third attempt, never an unpinned read, and no byte.
+#[test]
+fn s47_creator_owner_pin_deny_a_head_that_moves_again_is_503_slowdown() {
+    let d = creator_owner_world(vec![put_by(None, OWNER)]);
+    d.overwrites
+        .lock()
+        .unwrap()
+        .extend([(pin_gen(0x92), OWNER), (pin_gen(0x93), OTHER)]);
+    let (a, d, written) = served_get("p-s47pin-twice", d, as_owner("GET", ""));
+    assert_refused(&a, 503, "SlowDown", "a head that moved twice");
+    assert_eq!(a.code.error(), Some(nv_stx_errors::md::MD_SELECTION_MOVED));
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|w| w == SERVED_BYTES),
+        "no byte: {written:?}"
+    );
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![Some(double::golden_generation()), Some(pin_gen(0x92))],
+        "two ResolveReads, each pinned to the version its decision compared; no unpinned fallback"
+    );
+}
+
+/// ALLOW, with no extra round trip:
+/// - an unchanged head serves A's GET (200 and the object's bytes) through one ResolveRead pinned to the generation the
+///   policy read compared, after the two policy reads every GET makes: no extra policy read and no retry;
+/// - a HEAD under the pin costs exactly the C2 calls of the same HEAD in a bucket with no folder (two policy reads and
+///   one ResolveRead), so the pin adds no round trip (the pinned ResolveRead's own store trips equal an unpinned one's:
+///   cp-019 `s47_creator_owner_pin_a_matching_generation_serves_and_a_moved_head_refuses_unread`);
+/// - a GET and a HEAD naming a version (`versionId`) carry no pin: the token pins itself;
+/// - a GET in a bucket with no folder sends no pin and keeps B3's unresolved read (no ResolveRead), as before.
+#[test]
+fn s47_creator_owner_pin_allow_an_unchanged_head_is_served_with_no_extra_round_trip() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let (a, d, written) = served_get(
+        "p-s47pin-allow",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        as_owner("GET", ""),
+    );
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES), "the body: {written:?}");
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![Some(double::golden_generation())]
+    );
+    assert_eq!(
+        (
+            d.calls(double::READ_POLICY_STATE),
+            d.calls(double::RESOLVE_READ)
+        ),
+        (2, 1),
+        "the decision's two reads and one pinned ResolveRead"
+    );
+    // HEAD: pinned under the folder, unpinned without it, the same C2 calls
+    let (a, pinned) = one(
+        "p-s47pin-head-allow",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        as_owner("HEAD", ""),
+    );
+    assert_head_served(&a, "A's HEAD, pinned");
+    let mut no_folder = creator_owner_world(vec![put_by(None, OWNER)]);
+    no_folder.folders_ever.clear();
+    let (a, unpinned) = one("p-s47pin-head-nofolder", no_folder, as_owner("HEAD", ""));
+    assert_head_served(&a, "A's HEAD, no folder");
+    assert_eq!(
+        *pinned.expected_requests.lock().unwrap(),
+        vec![Some(double::golden_generation())]
+    );
+    assert_eq!(*unpinned.expected_requests.lock().unwrap(), vec![None]);
+    assert_eq!(
+        (
+            pinned.calls(double::READ_POLICY_STATE),
+            pinned.calls(double::RESOLVE_READ)
+        ),
+        (
+            unpinned.calls(double::READ_POLICY_STATE),
+            unpinned.calls(double::RESOLVE_READ)
+        ),
+        "the pin adds no round trip"
+    );
+    // a named version carries no pin
+    let older = PublicVersionId::Versioned(VersionToken::of(pin_gen(0x42)));
+    let q = format!("versionId={older}");
+    let versioned = || {
+        let mut d = creator_owner_world(vec![put_by(None, OTHER), put_by(Some(older), OWNER)]);
+        d.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+        d
+    };
+    let (a, d) = one("p-s47pin-head-v", versioned(), as_owner("HEAD", &q));
+    assert_head_served(&a, "A's HEAD of the version A put");
+    assert_eq!(*d.expected_requests.lock().unwrap(), vec![None]);
+    let (a, d, written) = served_get("p-s47pin-get-v", versioned(), as_owner("GET", &q));
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    assert_eq!(*d.expected_requests.lock().unwrap(), vec![None]);
+    // PRESERVE: no folder, no owner answer, no pin: B3's unresolved GET, no ResolveRead
+    let mut no_folder = creator_owner_world(vec![put_by(None, OWNER)]);
+    no_folder.folders_ever.clear();
+    let (a, d, written) = served_get("p-s47pin-get-nofolder", no_folder, as_owner("GET", ""));
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(written.ends_with(SERVED_BYTES));
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+}
+
+/// DENY, fail closed without the HELLO bit (the SEAM-03 co-owner's condition 1): a storage that does not offer bit 24
+/// `meta.resolve-pin` would drop a pin, so the lb uses no owner answer it cannot pin. The owner is then unknown: A's
+/// CREATOR OWNER allow is dropped (GET and HEAD refused 403), and another owner's CREATOR OWNER deny cannot be resolved,
+/// so the third party B is refused too; no ResolveRead carries a pin. PRESERVE: with the bit, the same requests are
+/// served (A's HEAD; B's GET beside the owner's deny).
+#[test]
+fn s47_creator_owner_pin_deny_without_the_hello_bit_the_owner_is_unknown() {
+    let old_storage = |mut d: Double| {
+        d.no_resolve_pin = true;
+        d
+    };
+    let (a, d) = answers(
+        "p-s47pin-nobit",
+        old_storage(creator_owner_world(vec![put_by(None, OWNER)])),
+        directory(NAME),
+        true,
+        vec![(NAME, as_owner("GET", "")), (NAME, as_owner("HEAD", ""))],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "A's GET without bit 24");
+    assert_head_denied(&a[1], "A's HEAD without bit 24");
+    assert!(
+        d.expected_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(Option::is_none),
+        "no pin is ever sent to a storage without bit 24"
+    );
+    let deny_then_allows = || {
+        sd(&[
+            (DENY, OI, READ, creator_owner()),
+            (ALLOW, OI, READ, user()),
+            (ALLOW, OI, READ, acct(2002)),
+        ])
+    };
+    let (a, _) = one(
+        "p-s47pin-nobit-third",
+        old_storage(creator_owner_world_of(
+            deny_then_allows(),
+            vec![put_by(None, OWNER)],
+        )),
+        as_other("GET", ""),
+    );
+    assert_refused(
+        &a,
+        403,
+        "AccessDenied",
+        "B beside an unresolvable CREATOR OWNER deny",
+    );
+    // PRESERVE: with the bit
+    let (a, _) = one(
+        "p-s47pin-bit",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        as_owner("HEAD", ""),
+    );
+    assert_head_served(&a, "A's HEAD with bit 24");
+    let (a, _) = one(
+        "p-s47pin-bit-third",
+        creator_owner_world_of(deny_then_allows(), vec![put_by(None, OWNER)]),
+        as_other("GET", ""),
+    );
+    assert_authorized(&a, "B beside the owner's CREATOR OWNER deny, with bit 24");
 }

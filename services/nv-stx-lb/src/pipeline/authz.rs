@@ -1146,6 +1146,11 @@ pub(crate) struct Decided {
     /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
     /// (the kernel issuer's `issue_governance_bypass`, which checks it again, in the relay). `None` for every other request.
     pub(crate) bypass_governance: Option<AcceptedDecision>,
+    /// (S4.7 task 3, the M1 pin) The generation whose owner resolved `CREATOR OWNER` in this decision (SEAM-03
+    /// `PolicyStateAnswer.evaluated_generation`, [`owner_pin`]): every `ResolveRead` of the read this decision
+    /// authorizes carries it as `expected_generation`, so it serves that version or nothing. `None`: nothing to pin (no
+    /// owner answer used, or a `Versioned` token).
+    pub(crate) evaluated_generation: Option<nv_stx_types::id::InternalGenerationId>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -1264,9 +1269,9 @@ fn windows_layer(
     };
     let depth = depth_below(key, usize::from(prefix_len));
     // SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
-    // CREATOR OWNER, and only for a version the request named validly (otherwise the owner is unknown); never
-    // rendered, logged or carried further
-    let caller_is_owner = answer.caller_is_owner.filter(|_| w.ask.version_known);
+    // CREATOR OWNER, and only for a version the request named validly and the read can pin (otherwise the owner is
+    // unknown); never rendered, logged or carried further
+    let (caller_is_owner, _) = owner_pin(w.ask, answer);
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
@@ -1340,6 +1345,29 @@ pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
     let below = key.get(prefix_len..).unwrap_or_default();
     let below = below.strip_suffix(b"/").unwrap_or(below);
     u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
+}
+
+/// (S4.7 task 3, the M1 pin) The owner answer read #2 may be used with, and the generation its `ResolveRead` must pin.
+/// - A `versionId` CP-021 refuses: the owner is unknown and nothing is pinned.
+/// - A `Versioned` token: the token already names the generation, so the owner answer stands and nothing more is
+///   pinned (SEAM-03 never answers field 13 for it).
+/// - The current version, or `Null`: the owner answer stands only beside the generation SEAM-03 compared it on (field
+///   13), which the read then pins; without it (an older storage, or bit 24 not negotiated, where the meta client
+///   already dropped both) the owner is unknown. The lb never uses an owner answer it cannot pin.
+pub(crate) fn owner_pin(
+    ask: &FolderAsk,
+    answer: &PolicyStateAnswer,
+) -> (Option<bool>, Option<nv_stx_types::id::InternalGenerationId>) {
+    if !ask.version_known || answer.caller_is_owner.is_none() {
+        return (None, None);
+    }
+    match ask.version_sent() {
+        Some(PublicVersionId::Versioned(_)) => (answer.caller_is_owner, None),
+        None | Some(PublicVersionId::Null) => match answer.evaluated_generation {
+            Some(g) => (answer.caller_is_owner, Some(g)),
+            None => (None, None),
+        },
+    }
 }
 
 /// (S4.7) Whether the Windows layer lets the product decision stand (L2 ∧ L3 through CP-018's pure `windows_get`: an
@@ -1534,6 +1562,8 @@ pub(crate) fn decide(
             .as_ref()
             .and_then(|p| p.document.clone()),
         bucket_versioning: answer.bucket_versioning,
+        // S4.7 task 3: whenever the answer carried a usable field 13 (a GET, HEAD, copy source or lineage source)
+        evaluated_generation: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
     })
 }
 

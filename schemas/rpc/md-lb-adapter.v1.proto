@@ -146,6 +146,12 @@ message PolicyStateAnswer {
   // token, or a read error on those rows), which is never false. nv-stx-lb uses it only to resolve CREATOR OWNER in the
   // Windows layer.
   optional bool caller_is_owner = 12;
+  // S4.7 task 3 (the orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner): the InternalGenerationId whose
+  // owner_principal field 12 compared, exactly 16 bytes (any other length is refused). Present exactly when field 12
+  // is and the version was selected through the head (no version_id: the head's current version; Null: its null
+  // version, or the current one on a never-versioned bucket); absent for a Versioned token (already pinned), refused
+  // there and wherever field 12 would be refused. nv-stx-lb pins it into ResolveReadRequest.expected_generation.
+  optional bytes evaluated_generation = 13;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope
@@ -261,6 +267,12 @@ message ResolveReadRequest {
   // S3.5 slice 3a: the caller guards a derived (lineage) version's GET, HEAD and COPY source itself. When false (a
   // caller from before the field), CP-019 refuses a version carrying lineage with EXT_LINEAGE_DENIED, never planning it
   bool lineage_aware = 7;
+  // S4.7 task 3 (the M1 pin): the PolicyStateAnswer.evaluated_generation of the same selector, exactly 16 bytes, never
+  // all zero; refused beside a named version (Id). CP-019 compares it with the generation its own snapshot's head
+  // selects; a mismatch is refused MD_SELECTION_MOVED and serves nothing, never the pinned older version. Absent: as
+  // before the field. nv-stx-lb sends it only on a session that negotiated SEAM-08 bit 24 meta.resolve-pin (an older
+  // storage would drop it as an unknown field).
+  optional bytes expected_generation = 8;
 }
 
 // SEAM-02 InstanceRef, wire-identical to `nvstx.rpc.v1.InstanceRef` (SEAM-08 `schemas/rpc/v1/envelope.proto`, moving

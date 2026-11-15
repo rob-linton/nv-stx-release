@@ -12,7 +12,9 @@
 //!    `Folder` guard is re-read like the others);
 //! 5. trusted time from the clock port (`AUZ_TIME_UNTRUSTED` without it; never the wall clock);
 //! 6. one snapshot: the context check, the head, the version, the release row and, for an object, the one inline
-//!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders;
+//!    manifest page (SEAM-04 `verify_root`), its RecordDirectory rows and the holders. (S4.7 task 3, the M1 pin) With
+//!    `expected_generation` (field 8, `Current` or `Null` only), the generation the head selects must equal it, else
+//!    `MD_SELECTION_MOVED` before the version's rows are read: nothing is served, never the pinned older version;
 //! 7. the plan, its token sealed by the adapter's long-lived `TokenSealer`, `check_shape` and encode.
 
 use core::num::NonZeroU64;
@@ -77,7 +79,7 @@ async fn prime_resolve<P: PolicySnapshot>(
         PublicVersionSelector::Id(t) => Some(t.generation()),
         PublicVersionSelector::Current | PublicVersionSelector::Null => None,
     };
-    prime_object_read(
+    prime_object_read_pinned(
         snap,
         scope,
         req.bucket,
@@ -85,6 +87,7 @@ async fn prime_resolve<P: PolicySnapshot>(
         generation,
         &guard_keys,
         Vec::new(),
+        req.expected_generation,
     )
     .await
 }
@@ -103,6 +106,29 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
     generation: Option<InternalGenerationId>,
     guard_keys: &[PolicyGuardKey],
     extra: Vec<Vec<u8>>,
+) -> Result<(), MdError> {
+    prime_object_read_pinned(
+        snap, scope, bucket, key, generation, guard_keys, extra, None,
+    )
+    .await
+}
+
+/// [`prime_object_read`] for a read pinned to `pin` (S4.7 task 3, the M1 pin; `ResolveRead`'s `expected_generation`):
+/// round 2 primes the head's current version only when it is the pinned one, so a pin the head no longer selects
+/// reads no row of the version that replaced it (the read is then refused before any version row).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "prime_object_read's seven and the pin; a struct for one private helper adds nothing"
+)]
+async fn prime_object_read_pinned<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: Option<InternalGenerationId>,
+    guard_keys: &[PolicyGuardKey],
+    extra: Vec<Vec<u8>>,
+    pin: Option<InternalGenerationId>,
 ) -> Result<(), MdError> {
     let version_keys = |generation: InternalGenerationId| {
         [
@@ -154,6 +180,7 @@ pub(crate) async fn prime_object_read<P: PolicySnapshot>(
         && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
             .ok()
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+        && pin.is_none_or(|p| p == generation)
     {
         second.extend(version_keys(generation));
     }
@@ -644,7 +671,21 @@ where
                 if selected.is_empty() {
                     return Err(concealed());
                 }
-                InternalGenerationId::from_bytes(id16(&selected)?).map_err(|_| malformed())?
+                let selected =
+                    InternalGenerationId::from_bytes(id16(&selected)?).map_err(|_| malformed())?;
+                // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) the generation nv-stx-lb's ReadPolicyState compared the
+                // owner on must be the one this snapshot's head selects for the same selector. A writer moved it in
+                // between: refused before the version's row is read, so nothing is served, and never the pinned
+                // older version, which may be in reclaim or below the GC safe point. Absent: as before the field
+                if req.expected_generation.is_some_and(|g| g != selected) {
+                    // SEAM-18 INV-TEL-10: the code only, never the key or a generation
+                    tracing::info!(
+                        code = ?md::MD_SELECTION_MOVED,
+                        "md.lb_adapter: a pinned ResolveRead found the head moved; nothing served"
+                    );
+                    return Err(error(md::MD_SELECTION_MOVED));
+                }
+                selected
             }
         };
         // (iii) the version: absent answers as `resolve` does (M3; INV-MD-34)

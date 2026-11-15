@@ -26,6 +26,12 @@
 //!   caller's principal, compared under the caller mapping's conditions (a `Present` folder, the same snapshot and
 //!   namespace). No identity row of the owner is read. A request names a version only beside a non-empty chain.
 //!   Absent is the only fallback, and it is never `false`: the owner is then unknown, never guessed.
+//! - **Pin** (S4.7 task 3, answer field 13 `evaluated_generation`, the orchestrator's MAJOR M1 fix, shape agreed with
+//!   the SEAM-03 owner): the `InternalGenerationId` the owner comparison used, present exactly when field 12 is and the
+//!   version was selected through the head (no `version_id`: the head's current version; `Null`: its null version or
+//!   the unversioned-current rule). Absent for a `Versioned` token, which already names its generation. Gated like
+//!   field 12. nv-stx-lb pins it into `ResolveRead` (request field 8 `expected_generation`), so the version it serves is
+//!   the one whose owner was compared, or nothing.
 use core::num::NonZeroU64;
 
 use nv_stx_types::FolderPrefix;
@@ -331,6 +337,41 @@ pub(crate) fn check_caller_is_owner(
         .any(|f| matches!(f.read, FolderRead::Present { .. }))
     {
         return Err(reject("caller_is_owner with no present folder"));
+    }
+    Ok(())
+}
+
+/// (S4.7 task 3, the M1 pin) The rules of answer field 13 against its answer and request: gated exactly like field 12
+/// (an open gate and a `Present` folder), only beside a field 12, and never for a request naming a `Versioned` token
+/// (whose generation is already pinned). [`check_caller_is_owner`] has already held field 12's rules.
+pub(crate) fn check_evaluated_generation(
+    bucket_has_folders: bool,
+    folders: &[FolderAnswer],
+    caller_is_owner: Option<bool>,
+    evaluated: bool,
+    version_id: Option<nv_stx_types::PublicVersionId>,
+) -> Result<(), ShapeReject> {
+    if !evaluated {
+        return Ok(());
+    }
+    // SEAM-03 INV-MD-34: the pin travels only with the owner comparison it records
+    if !bucket_has_folders {
+        return Err(reject("evaluated_generation behind a closed gate"));
+    }
+    if !folders
+        .iter()
+        .any(|f| matches!(f.read, FolderRead::Present { .. }))
+    {
+        return Err(reject("evaluated_generation with no present folder"));
+    }
+    if caller_is_owner.is_none() {
+        return Err(reject("evaluated_generation without caller_is_owner"));
+    }
+    if matches!(
+        version_id,
+        Some(nv_stx_types::PublicVersionId::Versioned(_))
+    ) {
+        return Err(reject("evaluated_generation for a named version"));
     }
     Ok(())
 }

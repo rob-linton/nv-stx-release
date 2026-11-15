@@ -258,6 +258,7 @@ fn resolve_absent() -> Vec<u8> {
         range: None,
         window_pages: 1,
         lineage_aware: true,
+        expected_generation: None,
     })
     .unwrap()
 }

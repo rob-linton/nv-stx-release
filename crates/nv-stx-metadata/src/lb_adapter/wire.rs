@@ -253,6 +253,9 @@ pub mod pb {
         /// owner is unknown (explicit presence, so `false` is written and stays distinct from absent).
         #[prost(bool, optional, tag = "12")]
         pub caller_is_owner: Option<bool>,
+        /// S4.7 task 3 (the M1 pin): the InternalGenerationId field 12 compared, when the head selected it.
+        #[prost(bytes = "vec", optional, tag = "13")]
+        pub evaluated_generation: Option<Vec<u8>>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -336,6 +339,9 @@ pub mod pb {
         pub window_pages: u32,
         #[prost(bool, tag = "7")]
         pub lineage_aware: bool,
+        /// S4.7 task 3 (the M1 pin): the generation the policy read evaluated, 16 bytes non-zero when present.
+        #[prost(bytes = "vec", optional, tag = "8")]
+        pub expected_generation: Option<Vec<u8>>,
     }
 
     impl core::fmt::Debug for ResolveReadRequest {
@@ -1247,6 +1253,7 @@ pub fn encode_policy_state_answer(
             })
             .collect::<Result<_, _>>()?,
         caller_is_owner: a.caller_is_owner,
+        evaluated_generation: a.evaluated_generation.map(|g| g.as_bytes().to_vec()),
     }))
 }
 
@@ -1432,6 +1439,19 @@ pub fn decode_policy_state_answer(
         },
         // SEAM-03 INV-MD-34: (S4.7 task 3) explicit presence: absent is an unknown owner, never read as false
         caller_is_owner: w.caller_is_owner,
+        // SEAM-03 INV-MD-38: (S4.7 task 3, the M1 pin) exactly 16 bytes, never all zero; any other length is refused
+        evaluated_generation: w
+            .evaluated_generation
+            .as_deref()
+            .map(|b| {
+                id(
+                    b,
+                    InternalGenerationId::from_bytes,
+                    OP_POLICY,
+                    "evaluated_generation is not a 16-byte non-zero id",
+                )
+            })
+            .transpose()?,
     };
     a.check_against(request)?;
     Ok(a)
@@ -2107,6 +2127,7 @@ pub fn encode_resolve_read(r: &ResolveRead) -> Result<Vec<u8>, ShapeReject> {
         range: r.range.as_ref().map(Cbe::to_cbe_vec),
         window_pages: u32::from(r.window_pages),
         lineage_aware: r.lineage_aware,
+        expected_generation: r.expected_generation.map(|g| g.as_bytes().to_vec()),
     }))
 }
 
@@ -2142,6 +2163,19 @@ pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
         window_pages: u16::try_from(w.window_pages)
             .map_err(|_| reject(OP_RESOLVE, "window_pages outside 1..=16"))?,
         lineage_aware: w.lineage_aware,
+        // SEAM-03 INV-MD-38: (S4.7 task 3, the M1 pin) exactly 16 bytes, never all zero; absent is no pin
+        expected_generation: w
+            .expected_generation
+            .as_deref()
+            .map(|b| {
+                id(
+                    b,
+                    InternalGenerationId::from_bytes,
+                    OP_RESOLVE,
+                    "expected_generation is not a 16-byte non-zero id",
+                )
+            })
+            .transpose()?,
     };
     r.check_shape()?;
     Ok(r)

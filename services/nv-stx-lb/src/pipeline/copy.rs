@@ -11,6 +11,8 @@
 //!    accepted on its own (SEAM-14 §3.10; MVP §7 L528 "evaluated separately"), and two authorities. (S4.7) The source
 //!    decision carries the folder ACL layer as a GetObject's does; its deny refuses the copy before anything moves.
 //! 4. The source's current version is resolved (C2), its bytes read under an `ObjectRead` token for that generation.
+//!    (S4.7 task 3, the M1 pin) A source decision that resolved `CREATOR OWNER` pins the generation it compared into
+//!    that ResolveRead; on `MD_SELECTION_MOVED` the source is decided and resolved once more, then refused 503.
 //! 5. The destination is written under an `ObjectStage` token and a fresh lb-minted generation, then committed with
 //!    the permit over the bytes read (their MD5 and SHA-256).
 //!
@@ -220,10 +222,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .await?;
         refuse_encrypted(&src, &dst)?;
         // the source version, pinned from metadata alone (a miss is NoSuchKey with no EXEC session, as a HEAD's)
-        let plan = self
-            .copy_source_plan(&c, &src)
-            .await
-            .map_err(at(Stage::Relay))?;
+        let (src, plan) = self.pinned_source(&c, src).await?;
+        refuse_encrypted(&src, &dst)?;
         // the pilot gathers the source whole: one over the limit is 501 (CopyObject's own 5 GiB, OD-S3-20, is above it)
         if plan.logical_length > COPY_LIMIT {
             return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
@@ -287,10 +287,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_side(&c, S3OperationId::UploadPart, dst_bucket, dst_key)
             .await?;
         refuse_encrypted(&src, &dst)?;
-        let plan = self
-            .copy_source_plan(&c, &src)
-            .await
-            .map_err(at(Stage::Relay))?;
+        let (src, plan) = self.pinned_source(&c, src).await?;
+        refuse_encrypted(&src, &dst)?;
         let total = plan.logical_length;
         // per SEAM-07 §3.11, the source condition is checked against the version pinned, before any transfer
         if pc.if_match.as_ref().is_some_and(|m| !m.matches(&plan.etag)) {
@@ -432,6 +430,41 @@ impl<C: MonotonicClock> Pipeline<C> {
             policy_guards: side.decided.accepted.guard_bytes().to_vec(),
             digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         })
+    }
+
+    /// (S4.7 task 3, the M1 pin) [`Self::copy_source_plan`] under `src`'s decision; when that decision resolved
+    /// `CREATOR OWNER` on the source's current version and CP-019 found the head moved since (`MD_SELECTION_MOVED`,
+    /// nothing served), the source side is read, decided and resolved once more (never an unpinned read), and a second
+    /// move is the answer (SlowDown 503 by its kind). Returns the side the plan was resolved under.
+    async fn pinned_source(
+        &self,
+        c: &Copy<'_, '_>,
+        src: Side,
+    ) -> Result<(Side, LbReadPlan), Failed> {
+        match self.copy_source_plan(c, &src).await {
+            Err(e)
+                if src.decided.evaluated_generation.is_some()
+                    && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED =>
+            {
+                // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                tracing::info!(
+                    err.code = nv_stx_errors::md::MD_SELECTION_MOVED.name(),
+                    "a pinned copy source found the version moved; decided and resolved once more"
+                );
+                let again = Box::pin(self.copy_side(
+                    c,
+                    S3OperationId::GetObject,
+                    &c.source.bucket,
+                    &c.source.key,
+                ))
+                .await?;
+                let plan = Box::pin(self.copy_source_plan(c, &again))
+                    .await
+                    .map_err(at(Stage::Relay))?;
+                Ok((again, plan))
+            }
+            other => other.map(|p| (src, p)).map_err(at(Stage::Relay)),
+        }
     }
 
     /// The source's current version (C2), refused unless it is a released object version (the caller bounds what it

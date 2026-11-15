@@ -452,6 +452,12 @@ pub struct ResolveRead {
     /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
     /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
     pub lineage_aware: bool,
+    /// (S4.7 task 3, field 8; the M1 pin) The generation `ReadPolicyState` answered in `evaluated_generation` for the
+    /// same selector (`Current` or `Null` only; refused beside `Id`). CP-019 compares it with the generation its own
+    /// snapshot's head selects and, when they differ, refuses `MD_SELECTION_MOVED` and serves nothing (never the
+    /// pinned older version). `None` behaves exactly as before the field. Sent only on a session that negotiated
+    /// SEAM-08 bit 24 `meta.resolve-pin`.
+    pub expected_generation: Option<InternalGenerationId>,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -465,6 +471,8 @@ impl core::fmt::Debug for ResolveRead {
             .field("range", &self.range)
             .field("window_pages", &self.window_pages)
             .field("lineage_aware", &self.lineage_aware)
+            // SEAM-18 INV-TEL-10: whether a pin rides, never the generation
+            .field("pinned", &self.expected_generation.is_some())
             .finish()
     }
 }
@@ -482,6 +490,15 @@ impl ResolveRead {
         }
         if self.window_pages == 0 || self.window_pages > crate::read_plan::WINDOW_PAGES_MAX {
             return Err(ShapeReject::shape(OP, "window_pages outside 1..=16"));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 task 3) a named version is already pinned; a second pin beside it is malformed
+        if self.expected_generation.is_some()
+            && matches!(self.version, PublicVersionSelector::Id(_))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "expected_generation beside a named version",
+            ));
         }
         Ok(())
     }
@@ -1832,6 +1849,12 @@ pub struct PolicyStateAnswer {
     /// snapshot and namespace as `caller_mapping` and only when a folder is `Present`. `None`: the owner is unknown,
     /// which is never `Some(false)`. Used only to resolve `CREATOR OWNER` inside nv-stx-lb's Windows layer.
     pub caller_is_owner: Option<bool>,
+    /// (S4.7 task 3, wire field 13; the orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner) The
+    /// `InternalGenerationId` whose `owner_principal` `caller_is_owner` compared, when the version was selected through
+    /// the head (the request named no version, or `Null`). `None` beside a `Versioned` token (already pinned) and
+    /// whenever `caller_is_owner` is `None`. nv-stx-lb pins it into `ResolveRead` (`expected_generation`), so the
+    /// version served is the one whose owner was compared, or nothing.
+    pub evaluated_generation: Option<InternalGenerationId>,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1905,7 +1928,19 @@ impl PolicyStateAnswer {
         )?;
         // SEAM-03 INV-MD-34: (S4.7 task 3) the owner comparison under the caller mapping's gate: behind an open gate
         // and beside a Present folder only
-        folders::check_caller_is_owner(self.bucket_has_folders, &self.folders, self.caller_is_owner)
+        folders::check_caller_is_owner(
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_is_owner,
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) field 13 under field 12's gate, beside it, never for a token
+        folders::check_evaluated_generation(
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_is_owner,
+            self.evaluated_generation.is_some(),
+            request.version_id,
+        )
     }
 
     /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered

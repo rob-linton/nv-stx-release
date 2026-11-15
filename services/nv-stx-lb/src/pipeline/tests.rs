@@ -301,6 +301,8 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     sc.policy_state = true;
     // S4.6 slice 3b: a storage before slice 3b offers no bit 21
     sc.list_versions = !d.no_list_versions;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
             d.record_envelope(&seen.request_id, &seen.trace);
@@ -11505,6 +11507,8 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.reserve_inline = true;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     let read_of = |m: &crate::session::tests::acceptor::MetaSeen| {
         let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
         let target = match &e.body {

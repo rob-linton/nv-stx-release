@@ -350,6 +350,7 @@ fn resolve(key: Vec<u8>, window_pages: u16) -> ResolveRead {
         range: None,
         window_pages,
         lineage_aware: true,
+        expected_generation: None,
     }
 }
 

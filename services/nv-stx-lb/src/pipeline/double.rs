@@ -213,6 +213,20 @@ pub(crate) struct Double {
     pub(crate) object_owners: Vec<OwnerRow>,
     /// (S4.7 task 3) Every `ReadPolicyState`'s `version_id`, in order.
     pub(crate) version_requests: Mutex<Vec<Option<nv_stx_types::PublicVersionId>>>,
+    /// (S4.7 task 3, the M1 pin) The key's head now: the generation it selects for `Current` and `Null` (`None`: the
+    /// golden plan's) and who overwrote it last (`None`: the seeded owners stand). [`Double::head_now`] reads it.
+    pub(crate) head: Mutex<(
+        Option<nv_stx_types::id::InternalGenerationId>,
+        Option<[u8; 16]>,
+    )>,
+    /// (S4.7 task 3, the M1 pin) Overwrites still to land, in order: each is applied as the next plan-serving
+    /// `ResolveRead` arrives, before it is answered (another writer's PUT landing between the caller's policy read and
+    /// its ResolveRead): the head then selects the new generation, put by the given principal.
+    pub(crate) overwrites: Mutex<Vec<(nv_stx_types::id::InternalGenerationId, [u8; 16])>>,
+    /// (S4.7 task 3, the M1 pin) Every plan-serving `ResolveRead`'s `expected_generation`, in order.
+    pub(crate) expected_requests: Mutex<Vec<Option<nv_stx_types::id::InternalGenerationId>>>,
+    /// (S4.7 task 3) Storage offers no bit 24 `meta.resolve-pin` (a storage before the pin).
+    pub(crate) no_resolve_pin: bool,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
@@ -401,6 +415,7 @@ fn resolved_plan(
     holderless: bool,
     lineage: Option<&[nv_stx_metadata::lb_adapter::LineageSource]>,
     empty: bool,
+    head: Option<nv_stx_types::id::InternalGenerationId>,
 ) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
     let golden = if lineage.is_some() {
@@ -426,6 +441,14 @@ fn resolved_plan(
     // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
     if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
         plan.generation = t.generation();
+    } else if let Some(head) = head {
+        // (S4.7 task 3) after an overwrite, `Current` and `Null` resolve to what the head selects now, the new version
+        plan.generation = head;
+        if plan.public_version.is_some() {
+            plan.public_version = Some(nv_stx_types::PublicVersionId::Versioned(
+                nv_stx_types::VersionToken::of(head),
+            ));
+        }
     }
     match metadata {
         Some(true) => {
@@ -591,6 +614,10 @@ impl Double {
             folder_requests: Mutex::new(Vec::new()),
             object_owners: Vec::new(),
             version_requests: Mutex::new(Vec::new()),
+            head: Mutex::new((None, None)),
+            overwrites: Mutex::new(Vec::new()),
+            expected_requests: Mutex::new(Vec::new()),
+            no_resolve_pin: false,
         }
     }
 
@@ -748,8 +775,27 @@ impl Double {
                         .expect("harness: the lb's ResolveRead")
                         .version,
                 );
+                // (S4.7 task 3, the M1 pin) another writer's overwrite lands first, then the pin is held to the head
+                // as CP-019's `build_plan` holds it: a mismatch serves nothing
+                self.expected_requests
+                    .lock()
+                    .unwrap()
+                    .push(asked.expected_generation);
+                {
+                    let mut queued = self.overwrites.lock().unwrap();
+                    if !queued.is_empty() {
+                        let (g, by) = queued.remove(0);
+                        *self.head.lock().unwrap() = (Some(g), Some(by));
+                    }
+                }
+                let (head_generation, _) = self.head_now();
+                let moved = asked
+                    .expected_generation
+                    .is_some_and(|g| g != head_generation)
+                    && !matches!(asked.version, nv_stx_types::PublicVersionSelector::Id(_));
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
+                    None if moved => refusal(RESOLVE_READ, nv_stx_errors::md::MD_SELECTION_MOVED),
                     // S4.6 slice 2: the key's current version is a delete marker (SEAM-03's golden marker plan)
                     None if self.serves_marker => {
                         let req =
@@ -776,6 +822,7 @@ impl Double {
                         self.plan_holderless,
                         self.plan_lineage.then_some(&self.plan_sources[..]),
                         self.plan_empty,
+                        self.head.lock().unwrap().0,
                     ),
                 }
             }
@@ -1132,6 +1179,7 @@ impl Double {
         a.folders = Vec::new();
         a.caller_mapping = None;
         a.caller_is_owner = None;
+        a.evaluated_generation = None;
         if !gate {
             return;
         }
@@ -1194,7 +1242,7 @@ impl Double {
         // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only, compared with
         // the caller's principal (no mapping of the owner is consulted); a caller with no principal, or no seeded
         // owner, answers an unknown owner
-        let owner = self
+        let seeded = self
             .object_owners
             .iter()
             .find(|(ns, b, k, v, _)| {
@@ -1204,8 +1252,36 @@ impl Double {
                     && *v == req.version_id
             })
             .map(|r| r.4);
+        // (S4.7 task 3, the M1 pin) the current version is the head's now: after an overwrite ([`Double::overwrites`]),
+        // its writer's; and beside an answered owner of a head-selected version (no version_id, or Null), the generation
+        // compared, as CP-019's field 13 (the double's head names one generation for both)
+        let (head_generation, overwritten_by) = self.head_now();
+        let owner = match (req.version_id, overwritten_by) {
+            (None, Some(by)) => Some(by),
+            _ => seeded,
+        };
         a.caller_is_owner = principal.and_then(|p| owner.map(|o| o == p));
+        a.evaluated_generation = match req.version_id {
+            Some(nv_stx_types::PublicVersionId::Versioned(_)) => None,
+            None | Some(nv_stx_types::PublicVersionId::Null) => {
+                a.caller_is_owner.map(|_| head_generation)
+            }
+        };
     }
+
+    /// (S4.7 task 3, the M1 pin) The generation the key's head selects now, and the principal whose overwrite put it
+    /// (`None`: no overwrite; the seeded owners stand). Before any overwrite the generation is the golden plan's.
+    pub(crate) fn head_now(&self) -> (nv_stx_types::id::InternalGenerationId, Option<[u8; 16]>) {
+        let h = self.head.lock().unwrap();
+        (h.0.unwrap_or_else(golden_generation), h.1)
+    }
+}
+
+/// The generation of SEAM-03's golden `lb-read-plan`, which [`resolved_plan`] answers for an unmoved head.
+pub(crate) fn golden_generation() -> nv_stx_types::id::InternalGenerationId {
+    wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4)
+        .expect("harness: the golden plan")
+        .generation
 }
 
 /// The bucket ID the double answers for (namespace, name): distinct per bucket, never zero.

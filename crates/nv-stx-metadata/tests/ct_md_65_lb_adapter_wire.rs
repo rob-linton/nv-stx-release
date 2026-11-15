@@ -276,6 +276,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         caller_mapping: None,
         role_bindings: Vec::new(),
         caller_is_owner: None,
+        evaluated_generation: None,
     }
 }
 
@@ -332,6 +333,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         caller_mapping: None,
         role_bindings: Vec::new(),
         caller_is_owner: None,
+        evaluated_generation: None,
     }
 }
 
@@ -376,6 +378,7 @@ fn resolve_read(id_range: bool) -> ResolveRead {
         range: id_range.then(|| ByteRange::new(0, 100).unwrap()),
         window_pages: if id_range { 16 } else { 4 },
         lineage_aware: false,
+        expected_generation: None,
     }
 }
 
@@ -562,8 +565,19 @@ fn request_for(name: &str) -> ReadPolicyState {
             ))),
             ..read_policy_state(true)
         },
+        // S4.7 task 3, the M1 pin: the same chain and versionId=null
+        "read-policy-state-folders-null" => ReadPolicyState {
+            folder_chain: FolderChain::of(b"photos/2026/cat.jpg").unwrap(),
+            version_id: Some(PublicVersionId::Null),
+            ..read_policy_state(true)
+        },
         other => panic!("no request {other}"),
     }
+}
+
+/// S4.7 task 3, the M1 pin: the reference's evaluated generation (0x4E × 16).
+fn eval_gen() -> InternalGenerationId {
+    InternalGenerationId::from_bytes(b16(0x4E)).unwrap()
 }
 
 fn endpoint_ns(ctx: &str) -> NamespaceId {
@@ -744,6 +758,27 @@ fn run(c: &Case) -> Result<(), String> {
                     },
                     ..policy_answer(Some(bucket_context(false)))
                 },
+                // S4.7 task 3, the M1 pin: field 12 and field 13 for the current (true) and the null version (false)
+                "policy-state-answer-folders-owner-pinned"
+                | "policy-state-answer-folders-owner-pinned-null" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    bucket_has_folders: true,
+                    folders: vec![absent_folder(), present_folder(0x5D, 2, 5, true)],
+                    caller_mapping: Some(CallerSidMapping {
+                        sid: caller_sid(),
+                        sid_row: SidRowState::Active,
+                        valid_from_ms: 1_700_000_000_000,
+                        valid_until_ms: 0,
+                    }),
+                    caller_is_owner: Some(c.name == "policy-state-answer-folders-owner-pinned"),
+                    evaluated_generation: Some(eval_gen()),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 "policy-state-answer-folders-closed" => PolicyStateAnswer {
                     bucket_policy: Some(BucketPolicyState {
                         generation: NonZeroU64::new(12).unwrap(),
@@ -767,6 +802,13 @@ fn run(c: &Case) -> Result<(), String> {
             let v = decode_resolve_read(&c.bytes).map_err(e)?;
             let mut want = resolve_read(c.name == "resolve-read-id-range");
             want.lineage_aware = c.name == "resolve-read-lineage-aware";
+            // S4.7 task 3, the M1 pin: field 8 beside Current or Null
+            if c.name.starts_with("resolve-read-pinned") {
+                want.expected_generation = Some(eval_gen());
+            }
+            if c.name == "resolve-read-pinned-null" {
+                want.version = PublicVersionSelector::Null;
+            }
             assert_eq!(v, want, "{}", c.name);
             assert_eq!(encode_resolve_read(&v).unwrap(), c.bytes, "{}", c.name);
         }
@@ -858,7 +900,10 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // pl-delete-marker-with-sources, pl-source-*)
     // S4.7 task 3 (request field 8 version_id, answer field 12 caller_is_owner) adds four ok cases (a request and three
     // answers: true, false, absent) and seven rejects (rp-version-*, pa-objowner-*)
-    assert_eq!((ok.len(), bad.len()), (42, 198), "case set changed");
+    // S4.7 task 3, the M1 pin (answer field 13 evaluated_generation, request field 8 expected_generation) adds five ok
+    // cases (a null-version request, two pinned answers, two pinned ResolveReads) and eleven rejects (pa-evalgen-*,
+    // rr-expected-*)
+    assert_eq!((ok.len(), bad.len()), (47, 209), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1407,6 +1452,143 @@ fn s47_creator_owner_version_and_caller_is_owner_rejects_are_refused_for_their_o
         assert!(
             encode_policy_state_answer(&a, &rp).is_ok(),
             "{owner} beside a present folder"
+        );
+    }
+}
+
+/// S4.7 task 3, the M1 pin, against the independent reference: every `pa-evalgen-*` and `rr-expected-*` reject is
+/// refused for its own reason, and with answer field 13, or request field 8, taken out of the very same bytes each
+/// decodes, so no other rule refused it. PRESERVE: field 13 rides last in tag order (`6a 10` + 16 bytes) and field 8
+/// of ResolveRead likewise (`42 10` + 16 bytes), so neither moves an earlier byte; writers refuse what readers refuse.
+#[test]
+fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
+    use nv_stx_metadata::lb_adapter::wire::pb;
+    use prost::Message as _;
+    let all = cases();
+    let by = |n: &str| all.iter().find(|c| c.name == n).unwrap().bytes.clone();
+    let mut field_13 = vec![0x6a, 16];
+    field_13.extend([0x4E; 16]);
+    assert_eq!(
+        by("policy-state-answer-folders-owner-pinned"),
+        [by("policy-state-answer-folders-owner-true"), field_13].concat()
+    );
+    let mut field_8 = vec![0x42, 16];
+    field_8.extend([0x4E; 16]);
+    assert_eq!(
+        by("resolve-read-pinned"),
+        [by("resolve-read"), field_8].concat()
+    );
+    let rejects: Vec<&Case> = all
+        .iter()
+        .filter(|c| {
+            !c.ok && (c.name.starts_with("pa-evalgen-") || c.name.starts_with("rr-expected-"))
+        })
+        .collect();
+    assert_eq!(rejects.len(), 11, "the M1 pin rejects");
+    for (name, why) in [
+        (
+            "pa-evalgen-behind-closed-gate",
+            "evaluated_generation behind a closed gate",
+        ),
+        (
+            "pa-evalgen-without-present-folder",
+            "evaluated_generation with no present folder",
+        ),
+        (
+            "pa-evalgen-without-owner",
+            "evaluated_generation without caller_is_owner",
+        ),
+        (
+            "pa-evalgen-for-versioned",
+            "evaluated_generation for a named version",
+        ),
+        (
+            "pa-evalgen-15",
+            "evaluated_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "pa-evalgen-17",
+            "evaluated_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "pa-evalgen-zero",
+            "evaluated_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "rr-expected-15",
+            "expected_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "rr-expected-17",
+            "expected_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "rr-expected-zero",
+            "expected_generation is not a 16-byte non-zero id",
+        ),
+        (
+            "rr-expected-with-id",
+            "expected_generation beside a named version",
+        ),
+    ] {
+        let c = rejects.iter().find(|c| c.name == name).unwrap();
+        let e = if c.op == "resolve-read" {
+            let e = decode_resolve_read(&c.bytes).unwrap_err();
+            let mut w = pb::ResolveReadRequest::decode(c.bytes.as_slice()).unwrap();
+            assert!(
+                w.expected_generation.is_some(),
+                "{name}: field 8 is written"
+            );
+            w.expected_generation = None;
+            assert!(
+                decode_resolve_read(&w.encode_to_vec()).is_ok(),
+                "{name}: refused for another rule"
+            );
+            e
+        } else {
+            let req = request_for(&c.ctx);
+            let e = decode_policy_state_answer(&c.bytes, &req).unwrap_err();
+            let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
+            assert!(
+                w.evaluated_generation.is_some(),
+                "{name}: field 13 is written"
+            );
+            w.evaluated_generation = None;
+            assert!(
+                decode_policy_state_answer(&w.encode_to_vec(), &req).is_ok(),
+                "{name}: refused for another rule"
+            );
+            e
+        };
+        assert_eq!(e.why, why, "{name}");
+    }
+    // writers refuse what readers refuse
+    let mut rr = resolve_read(true);
+    rr.expected_generation = Some(eval_gen());
+    assert!(encode_resolve_read(&rr).is_err(), "a pin beside a token");
+    rr.version = PublicVersionSelector::Current;
+    assert!(encode_resolve_read(&rr).is_ok(), "a pin beside Current");
+    let versioned = request_for("read-policy-state-folders-version");
+    let mut a = policy_answer(Some(bucket_context(false)));
+    a.bucket_has_folders = true;
+    a.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
+    a.evaluated_generation = Some(eval_gen());
+    assert!(
+        encode_policy_state_answer(&a, &request_for("read-policy-state-folders")).is_err(),
+        "a pin without an owner"
+    );
+    a.caller_is_owner = Some(true);
+    assert!(
+        encode_policy_state_answer(&a, &versioned).is_err(),
+        "a pin for a named version"
+    );
+    for current_or_null in [
+        "read-policy-state-folders",
+        "read-policy-state-folders-null",
+    ] {
+        assert!(
+            encode_policy_state_answer(&a, &request_for(current_or_null)).is_ok(),
+            "a pin beside the owner for {current_or_null}"
         );
     }
 }

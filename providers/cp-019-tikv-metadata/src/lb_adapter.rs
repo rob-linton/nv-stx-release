@@ -1418,10 +1418,12 @@ where
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
             // (S4.7 task 3) and whether the caller owns the version the request names, beside a Present folder
+            // (S4.7 task 3, the M1 pin) and the generation that comparison used, when the head selected it
             let folders::FolderReads {
                 folders,
                 caller_mapping,
                 caller_is_owner,
+                evaluated_generation,
             } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
                     let object = folders::OwnerAsk {
@@ -1458,6 +1460,7 @@ where
                 caller_mapping,
                 role_bindings,
                 caller_is_owner,
+                evaluated_generation,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent

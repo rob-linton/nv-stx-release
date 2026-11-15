@@ -66,11 +66,16 @@ impl Feature {
     /// `GET_LOCK_CONFIG`). A storage without it would refuse the field as unknown or create a plain bucket, so the lb
     /// sends either only when it is negotiated, and answers 501 itself otherwise.
     pub const EXEC_OBJECT_LOCK_CONFIG: Feature = Feature(23);
+    /// (S4.7 task 3, the SEAM-03 co-owner's condition 1) C2 `ResolveReadRequest` field 8 `expected_generation`: the
+    /// storage's CP-019 compares it with its own snapshot's selection and refuses `MD_SELECTION_MOVED` on a mismatch. A
+    /// storage without it would drop the field as unknown and serve whatever its head selects, so the lb sends the pin
+    /// only when it is negotiated, and without it treats a `ReadPolicyState` `caller_is_owner` as unknown (fail closed).
+    pub const META_RESOLVE_PIN: Feature = Feature(24);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 25] = [
+    pub const ALL: [Feature; 26] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -95,6 +100,7 @@ impl Feature {
         Feature::META_LIST_VERSIONS,
         Feature::EXEC_DELETE_VERSION,
         Feature::EXEC_OBJECT_LOCK_CONFIG,
+        Feature::META_RESOLVE_PIN,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -135,6 +141,7 @@ impl Feature {
             21 => "meta.list-versions",
             22 => "exec.delete-version",
             23 => "exec.object-lock-config",
+            24 => "meta.resolve-pin",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -153,8 +160,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-22 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_00FF_FFFF);
+    /// Every registered bit (bits 0-24 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_01FF_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -318,7 +325,7 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 25);
+        assert_eq!(all.unregistered().bits().count(), 128 - 26);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
@@ -327,6 +334,7 @@ mod tests {
             || b == 21
             || b == 22
             || b == 23
+            || b == 24
             || b == 64));
         assert_eq!(
             FeatureSet::from_bits(1 << 30 | 1 << 127)
@@ -345,6 +353,10 @@ mod tests {
         assert_eq!(
             Feature::from_bit(21).map(Feature::name),
             Some("meta.list-versions")
+        );
+        assert_eq!(
+            Feature::from_bit(24).map(Feature::name),
+            Some("meta.resolve-pin")
         );
         assert_eq!(
             Feature::from_bit(19).map(Feature::name),

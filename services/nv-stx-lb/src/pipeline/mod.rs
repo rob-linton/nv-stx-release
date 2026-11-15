@@ -1892,8 +1892,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                     }
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
                 };
+                // S4.7 task 3 (the M1 pin): CP-019 found the head moved since this decision resolved CREATOR OWNER on
+                // the version it selected (MD_SELECTION_MOVED, nothing served): the policy read, the decision and the
+                // pinned ResolveRead run once more (never an unpinned read); a second move is the answer, SlowDown 503
+                // by its kind
+                let pin_moved = |e: &S3Error| {
+                    decided.evaluated_generation.is_some()
+                        && e.error().code() == nv_stx_errors::md::MD_SELECTION_MOVED
+                };
                 let answered = match answered {
-                    Err(e) if from_cache && moved(&e) => {
+                    Err(e) if (from_cache && moved(&e)) || pin_moved(&e) => {
+                        if pin_moved(&e) {
+                            // SEAM-18 INV-TEL-10: the code only, never the key, principal or generation
+                            tracing::info!(
+                                err.code = nv_stx_errors::md::MD_SELECTION_MOVED.name(),
+                                "a pinned read found the version moved; decided and resolved once more"
+                            );
+                        }
                         let again = Redecide {
                             parts: &parts,
                             p: &p,

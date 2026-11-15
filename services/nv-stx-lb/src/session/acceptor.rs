@@ -294,6 +294,9 @@ pub(crate) struct Script {
     /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
+    /// (S4.7 task 3) With [`Script::policy_state`], storage also offers bit 24 `meta.resolve-pin`, as a META host
+    /// does; off, it is an older storage that would drop a ResolveRead pin as an unknown field.
+    pub(crate) resolve_pin: bool,
     /// (S4.6 slice 3c) Storage offers bit 22 `exec.delete-version`, as every storage of slice 3c does; off, it is an
     /// older storage that would run a version DELETE as a key DELETE.
     pub(crate) delete_version: bool,
@@ -347,6 +350,7 @@ impl Script {
             reserve_inline: false,
             events: None,
             list_versions: true,
+            resolve_pin: true,
             delete_version: true,
             object_lock: true,
             instance_id: STORAGE_INSTANCE,
@@ -428,6 +432,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.policy_state && s.list_versions {
         supported = supported.with(Feature::META_LIST_VERSIONS);
+    }
+    if s.policy_state && s.resolve_pin {
+        supported = supported.with(Feature::META_RESOLVE_PIN);
     }
     if s.delete_version {
         supported = supported.with(Feature::EXEC_DELETE_VERSION);

@@ -18,6 +18,13 @@
 //!   No IdentityMapping or SID row of the owner is read. Absent is the only fallback: a caller with no principal, no
 //!   head or version, a delete marker, a token naming a null-kind version, or a read error on any of these rows
 //!   answers no owner (logged by code only), never `false`, never a guess and never a failed answer.
+//! - (S4.7 task 3, the M1 pin: graded MAJOR by the orchestrator, shape agreed with the SEAM-03 owner) Beside an
+//!   answered owner whose version the head selected (no `version_id`: `head.current`; `Null`: `head.null_version`, or
+//!   `head.current` on a never-versioned bucket), the generation compared ([`FolderReads::evaluated_generation`],
+//!   answer field 13). None for a `Versioned` token, which names its generation itself. nv-stx-lb pins it into
+//!   `ResolveRead` (`expected_generation`, `lb_adapter_resolve`), whose own snapshot may select another version if a
+//!   writer moved the head in between: that read is then refused `MD_SELECTION_MOVED` and serves nothing, so a
+//!   `CREATOR OWNER` grant on one version never serves another.
 //!
 //! Every key derives from the endpoint's scope (INV-MD-02), so another namespace's bucket of the same name, its
 //! folders and its mappings are other keys and simply absent here (SEAM-14 INV-AUZ-26).
@@ -55,13 +62,20 @@ pub(super) struct OwnerAsk<'a> {
     pub(super) versioning: Option<Versioning>,
 }
 
-/// What [`read_folders`] answers: fields 9, 10 and (S4.7 task 3) 12 of the `PolicyStateAnswer`.
+/// What [`read_folders`] answers: fields 9, 10 and (S4.7 task 3) 12 and 13 of the `PolicyStateAnswer`.
 #[derive(Debug, Default)]
 pub(super) struct FolderReads {
     pub(super) folders: Vec<FolderAnswer>,
     pub(super) caller_mapping: Option<CallerSidMapping>,
     pub(super) caller_is_owner: Option<bool>,
+    /// (S4.7 task 3, the M1 pin) The generation `caller_is_owner` compared when the head selected it; `None` beside a
+    /// token and whenever `caller_is_owner` is.
+    pub(super) evaluated_generation: Option<InternalGenerationId>,
 }
+
+/// (S4.7 task 3) An answered owner comparison: whether the caller owns the version, and the generation the head
+/// selected for it (`None` for a token, which names its own).
+type Owner = (bool, Option<InternalGenerationId>);
 
 /// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping and (S4.7 task 3)
 /// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate.
@@ -169,14 +183,16 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     };
     // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have; a caller
     // with no principal reads nothing more and answers an unknown owner
-    let is_owner = match principal {
+    let owner = match principal {
         Some(p) => caller_is_owner(snap, scope, bucket, object, p).await,
         None => None,
     };
     Ok(FolderReads {
         folders: answers,
         caller_mapping: caller,
-        caller_is_owner: is_owner,
+        caller_is_owner: owner.map(|(is, _)| is),
+        // SEAM-03 INV-MD-34: (the M1 pin) only beside an answered owner, and only for a head-selected version
+        evaluated_generation: owner.and_then(|(_, g)| g),
     })
 }
 
@@ -185,13 +201,14 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
 /// identity row is read. Absent is the only fallback (the SEAM-03 owner's condition 2): an object that is not there,
 /// and a read error on its head or version row, answer `None` (the owner is unknown, so nv-stx-lb drops a `CREATOR
 /// OWNER` allow and refuses a `CREATOR OWNER` deny), never `Some(false)`, never a failed answer and never a guess.
+/// (S4.7 task 3, the M1 pin) Beside the comparison, the generation the head selected for it, if it did.
 async fn caller_is_owner<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     bucket: BucketId,
     object: OwnerAsk<'_>,
     caller: [u8; 16],
-) -> Option<bool> {
+) -> Option<Owner> {
     match owner_rows(snap, scope, bucket, object, caller).await {
         Ok(m) => m,
         Err(e) => {
@@ -227,14 +244,15 @@ fn owner_first_key(
 
 /// The reads behind [`caller_is_owner`]: for a token, its version (primed by [`read_folders`], so no round trip); for
 /// the current or the null version, the head (primed) and then the version it names (one round trip). `Ok(None)`: the
-/// owner is unknown.
+/// owner is unknown. (S4.7 task 3, the M1 pin) The generation is answered beside the comparison only when the head
+/// selected it: nv-stx-lb pins exactly that one into its `ResolveRead`.
 async fn owner_rows<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     bucket: BucketId,
     object: OwnerAsk<'_>,
     caller: [u8; 16],
-) -> Result<Option<bool>, MdError> {
+) -> Result<Option<Owner>, MdError> {
     // the chain's key is the request's one object key (1..=1,024 bytes of UTF-8, which the decode held)
     let key = ObjectKey::from_wire_bytes(object.key).map_err(|_| malformed())?;
     // SEAM-02 INV-DM-06: a token is a candidate generation, read under this request's own (scope, bucket, exact key),
@@ -297,7 +315,10 @@ async fn owner_rows<P: PolicySnapshot>(
         .as_slice()
         .try_into()
         .map_err(|_| malformed())?;
-    Ok(Some(owner == caller))
+    // SEAM-03 INV-MD-34: (the M1 pin) a token's generation is the request's own, so only a head selection is answered
+    let selected =
+        (!matches!(object.version, Some(PublicVersionId::Versioned(_)))).then_some(generation);
+    Ok(Some((owner == caller, selected)))
 }
 
 fn present(f: &FolderSecurity) -> Result<FolderRead, MdError> {

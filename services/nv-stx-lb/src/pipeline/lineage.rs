@@ -9,7 +9,9 @@
 //! 2. for each source, runs the very evaluation a direct `GetObject` of it by the same caller runs
 //!    ([`super::authz::read_policy_state`] and [`super::authz::decide`]; `s3:GetObjectVersion` when the source is not
 //!    its key's current version, and the folder ACL layer of its own key), in the request's namespace only (the
-//!    endpoint the request arrived on names it, and the sources' buckets are named by name within it);
+//!    endpoint the request arrived on names it, and the sources' buckets are named by name within it); (S4.7 task 3)
+//!    a decision that resolved `CREATOR OWNER` on the version a source's head selected is held to that generation by
+//!    one pinned `ResolveRead` of the source, decided and resolved once more on `MD_SELECTION_MOVED`;
 //! 3. refuses the request on any deny, with the one `EXT_LINEAGE_DENIED` (403 `AccessDenied`), whose rendering names no
 //!    source bucket, key or reason. A transient failure (retry class `backoff`) keeps its own code.
 //!
@@ -17,17 +19,19 @@
 //! depth) and refuses an unpinned (current, unresolved) read of a derived version, which the relay then resolves and
 //! guards here before reading it pinned. A DELETE is not a read and never comes here.
 
-use nv_stx_errors::{ErrorCode, RetryClass, auz, ext};
+use nv_stx_errors::{ErrorCode, RetryClass, auz, ext, md};
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
 use nv_stx_metadata::lb_adapter::{LbReadPlan, LineageSource};
 use nv_stx_s3::adapter::S3Error;
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
+use nv_stx_types::{PublicVersionId, PublicVersionSelector};
 
 use super::Pipeline;
 use super::authn::GrantFacts;
 use super::authz;
 use super::relay::Relay;
+use crate::meta::MetaHeader;
 
 // (SEAM-03 owner's condition 3) CP-019 refuses a plan encoded past its restated bound (`LB_READ_PLAN_ENCODED_MAX`, as
 // nv-stx-metadata has no nv-stx-rpc edge); this crate links both, so the two numbers are held equal at compile time
@@ -130,10 +134,34 @@ impl<C: MonotonicClock> Pipeline<C> {
         Ok(())
     }
 
+    /// [`Self::source_decided`], once more when its pinned `ResolveRead` found the source's head moved (S4.7 task 3, the
+    /// M1 pin: `MD_SELECTION_MOVED`); a second move is the answer (SlowDown 503: a transient code keeps itself).
+    async fn source_readable(
+        &self,
+        r: &Relay<'_, '_>,
+        caller: Caller<'_>,
+        source: &LineageSource,
+    ) -> Result<(), ErrorCode> {
+        match self.source_decided(r, caller, source).await {
+            Err(c) if c == md::MD_SELECTION_MOVED => {
+                // SEAM-18 INV-TEL-10: the code only, never the source's bucket, key or generation
+                tracing::info!(
+                    err.code = md::MD_SELECTION_MOVED.name(),
+                    "lineage: a pinned source found its version moved; decided and resolved once more"
+                );
+                self.source_decided(r, caller, source).await
+            }
+            other => other,
+        }
+    }
+
     /// One source, decided exactly as a direct `GetObject` of it (`GetObjectVersion` for a named version) by `r`'s caller
     /// is: read #1 and #2 of its bucket by name, in the endpoint's namespace, then `decide` with its key's folder chain.
-    /// The answered bucket must be the source's own: a name that now names another bucket is refused.
-    async fn source_readable(
+    /// The answered bucket must be the source's own: a name that now names another bucket is refused. (S4.7 task 3, the
+    /// M1 pin) A decision that resolved `CREATOR OWNER` on the version the source's head selected is then held to it by
+    /// one `ResolveRead` of the source pinned to that generation, as a direct GET of it is: a moved head refuses
+    /// `MD_SELECTION_MOVED`, and an absent or concealed source denies.
+    async fn source_decided(
         &self,
         r: &Relay<'_, '_>,
         caller: Caller<'_>,
@@ -176,6 +204,26 @@ impl<C: MonotonicClock> Pipeline<C> {
         if answer.bucket.as_ref().map(|b| b.bucket) != Some(source.bucket) {
             return Err(auz::AUZ_DENIED);
         }
-        authz::decide(&parts, &answer).map(|_| ())
+        let decided = authz::decide(&parts, &answer)?;
+        if decided.evaluated_generation.is_none() {
+            return Ok(());
+        }
+        let selector = match source.version_id {
+            None => PublicVersionSelector::Current,
+            Some(PublicVersionId::Null) => PublicVersionSelector::Null,
+            Some(PublicVersionId::Versioned(t)) => PublicVersionSelector::Id(t),
+        };
+        let scope = caller.endpoint.scope;
+        let eh = MetaHeader {
+            scope: super::relay::envelope_scope(&scope, &decided.view),
+            ..r.header.clone()
+        };
+        let pinned =
+            Pipeline::<C>::resolve_request_for(r.ev, &decided, scope, &source.key, selector);
+        self.meta
+            .resolve_read(&eh, &pinned)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.resolve_code())
     }
 }

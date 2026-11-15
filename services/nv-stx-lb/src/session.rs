@@ -1547,6 +1547,9 @@ fn local_hello_for(kind: SessionKind, relay: bool) -> Option<LocalHello> {
         .with(Feature::META_POLICY_STATE)
         // S4.6 slice 3b: a versions-mode ListObjects is sent only on a session that negotiated bit 21
         .with(Feature::META_LIST_VERSIONS)
+        // S4.7 task 3: a pinned ResolveRead is sent only on a session that negotiated bit 24; without it a
+        // ReadPolicyState owner answer is treated as unknown (meta::MetaClient::read_policy_state)
+        .with(Feature::META_RESOLVE_PIN)
         // S4.6 slice 3c: a DELETE naming a version is sent only on a session that negotiated bit 22
         .with(Feature::EXEC_DELETE_VERSION)
         // S4.6 Object Lock slice 2: a lock-enabled CreateBucket and bucket ops 8/9 are sent only on a session that

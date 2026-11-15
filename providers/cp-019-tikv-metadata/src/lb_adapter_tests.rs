@@ -3356,6 +3356,120 @@ mod policy_state {
         }
     }
 
+    /// S4.7 task 3, the M1 pin (answer field 13 `evaluated_generation`; graded MAJOR by the orchestrator, shape agreed
+    /// with the SEAM-03 owners). Beside an answered owner, the generation the comparison used, exactly when the head
+    /// selected it:
+    /// - ALLOW: the current version (no `version_id`) answers the head's current generation beside `Some(true)`; `Null`
+    ///   answers the head's null version beside its own owner (`Some(false)`, another principal's);
+    /// - a `Versioned` token answers no field 13 (its generation is already the request's own);
+    /// - DENY input: an unknown owner (the current version a delete marker) answers neither field 12 nor field 13.
+    #[test]
+    fn s47_creator_owner_pin_the_answer_names_the_generation_the_head_selected() {
+        use nv_stx_metadata::authority::ObjectHeadKey;
+        use nv_stx_metadata::records::publication::{
+            EntryKind, HeadSummary, ObjectHead, PublicVersionKind,
+        };
+        let mut m = s47_owner_world();
+        let head = plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
+        plant_version(
+            &mut m,
+            NS_A,
+            PHOTOS,
+            b"a/x.jpg",
+            0x71,
+            false,
+            PublicVersionKind::Versioned,
+            0x50,
+        );
+        plant_version(
+            &mut m,
+            NS_A,
+            PHOTOS,
+            b"a/x.jpg",
+            0x72,
+            false,
+            PublicVersionKind::Null,
+            0x5E,
+        );
+        // the head names 0x72 as its null version beside the current 0x71
+        let s = ns(NS_A);
+        assert_eq!(
+            head,
+            ObjectHeadKey {
+                bucket: bucket(PHOTOS),
+                key: nv_stx_types::name::ObjectKey::from_wire_bytes(b"a/x.jpg").unwrap(),
+            }
+            .encode_in(&s)
+            .unwrap()
+        );
+        m.put(
+            s,
+            head,
+            &ObjectHead {
+                current: vec![0x71; 16],
+                current_kind: EntryKind::Object as i32,
+                last_version_seq: 0x72,
+                summary: Some(HeadSummary {
+                    logical_length: 1,
+                    etag: vec![],
+                    last_modified_ns: 1,
+                    storage_class: 0,
+                    tso_ordered: false,
+                }),
+                // the header's record_revision is always 1 in `Mem::put`, and R8 couples them
+                head_revision: 1,
+                last_commit_id: vec![0x99; 16],
+                payload_inline: true,
+                null_version: vec![0x72; 16],
+                ..Default::default()
+            },
+        );
+        let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let ask = |m: &Mem, version| {
+            reset_counts(m);
+            let a = call(
+                &adapter_both(),
+                m,
+                &Stand { tenant: true },
+                &lb(),
+                &ReadPolicyState {
+                    version_id: version,
+                    ..base.clone()
+                },
+            )
+            .unwrap();
+            (a.caller_is_owner, a.evaluated_generation)
+        };
+        assert_eq!(
+            ask(&m, None),
+            (Some(true), Some(s47_gen(0x71))),
+            "the current version: the head's current generation"
+        );
+        assert_eq!(
+            ask(&m, Some(nv_stx_types::PublicVersionId::Null)),
+            (Some(false), Some(s47_gen(0x72))),
+            "the null version: the head's null generation"
+        );
+        assert_eq!(
+            ask(&m, s47_versioned(0x71)),
+            (Some(true), None),
+            "a token pins itself: no field 13"
+        );
+        // DENY input: the current version a delete marker, so no owner and no pin
+        plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x73, true);
+        plant_version(
+            &mut m,
+            NS_A,
+            PHOTOS,
+            b"a/x.jpg",
+            0x73,
+            true,
+            PublicVersionKind::Versioned,
+            0x50,
+        );
+        assert_eq!(ask(&m, None), (None, None), "an unknown owner pins nothing");
+    }
+
     /// One protobuf varint.
     fn put_varint(out: &mut Vec<u8>, mut n: u64) {
         while n >= 0x80 {

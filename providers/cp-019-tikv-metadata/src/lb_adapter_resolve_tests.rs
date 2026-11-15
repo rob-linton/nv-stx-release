@@ -524,6 +524,7 @@ fn req_with(c: LbVerifiedContext, key: &[u8], version: PublicVersionSelector) ->
         range: None,
         window_pages: 1,
         lineage_aware: false,
+        expected_generation: None,
     }
 }
 
@@ -2906,4 +2907,116 @@ fn s35_a_plan_encoded_past_the_meta_1_bound_is_refused_never_truncated() {
     let e = super::bounded_plan(vec![0x5A; LB_READ_PLAN_ENCODED_MAX + 1]).unwrap_err();
     assert_eq!(e.code(), nv_stx_errors::md::MD_BOUND_EXCEEDED);
     assert_eq!(e.kind(), nv_stx_errors::ErrorKind::LimitExceeded);
+}
+
+/// S4.7 task 3, the M1 pin (request field 8 `expected_generation`; graded MAJOR by the orchestrator, shape agreed with
+/// the SEAM-03 owners), security-relevant (CREATOR OWNER).
+/// ALLOW: a pin equal to the generation this snapshot's head selects is served exactly as the unpinned read (the same
+/// generation, length, ETag and pages), for `Current` and for `Null` (the never-versioned bucket's current version),
+/// with the same store round trips: the pin costs none.
+/// DENY: a pin the head no longer selects (a writer moved it after the policy read) is `MD_SELECTION_MOVED`, and nothing
+/// of the version the head now selects is read: with that version's row malformed, the unpinned read is refused on
+/// it while the pinned one is refused for the move alone, before the row; with the version's rows gone it is the same.
+/// The pinned older version is never served (it is not even looked up).
+/// PRESERVE: a request without the field behaves as before it.
+#[test]
+fn s47_creator_owner_pin_a_matching_generation_serves_and_a_moved_head_refuses_unread() {
+    let fx = fixture();
+    let pinned = |r: ResolveRead, g: u8| ResolveRead {
+        expected_generation: Some(gen_(g)),
+        ..r
+    };
+    let null_req = || {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            KEY,
+            PublicVersionSelector::Null,
+        )
+    };
+    let mut null = object(a());
+    null.public_kind = PublicVersionKind::Null;
+    let null_store = || {
+        with_bucket_record(
+            store_with(core::slice::from_ref(&null)),
+            Versioning::Unversioned,
+        )
+    };
+    for (what, store, base) in [
+        ("current", store_with(&[object(a())]), req()),
+        ("null", null_store(), null_req()),
+    ] {
+        let ad = adapter(&fx, store);
+        let before = ask(&ad, &lb(), &base).unwrap();
+        let unpinned_trips = ad.ports().store.trips();
+        let p = ask(&ad, &lb(), &pinned(base.clone(), 0x77)).unwrap();
+        let pinned_trips = ad.ports().store.trips() - unpinned_trips;
+        assert_eq!(
+            (
+                p.generation,
+                p.logical_length,
+                &p.etag,
+                &p.pages,
+                p.public_version
+            ),
+            (
+                before.generation,
+                before.logical_length,
+                &before.etag,
+                &before.pages,
+                before.public_version
+            ),
+            "{what}: the pinned read serves what the unpinned one does"
+        );
+        assert_eq!(p.generation, gen_(0x77), "{what}");
+        assert_eq!(
+            pinned_trips, unpinned_trips,
+            "{what}: the pin costs no round trip"
+        );
+        // DENY: the head moved past the pin (0x76 was evaluated, 0x77 is selected now)
+        assert_eq!(
+            ask(&ad, &lb(), &pinned(base.clone(), 0x76)).err(),
+            Some(md::MD_SELECTION_MOVED),
+            "{what}: a moved head serves nothing"
+        );
+    }
+    // DENY, nothing read: the row of the version the head now selects is malformed, so reading it would refuse on it
+    let version_key = ObjectVersionKey {
+        bucket: bucket(),
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let mut m = store_with(&[object(a())]);
+    m.insert(version_key.clone(), vec![0xFF; 12]);
+    let ad = adapter(&fx, m);
+    let read_it = ask(&ad, &lb(), &req()).err();
+    assert!(
+        read_it.is_some() && read_it != Some(md::MD_SELECTION_MOVED),
+        "the unpinned read reads the row and refuses on it: {read_it:?}"
+    );
+    assert_eq!(
+        ask(&ad, &lb(), &pinned(req(), 0x76)).err(),
+        Some(md::MD_SELECTION_MOVED),
+        "the pinned read is refused before that row is read"
+    );
+    // and with the version's rows gone, the move is still the answer (never the concealed miss of a read made)
+    let mut m = store_with(&[object(a())]);
+    m.remove(&version_key);
+    let ad = adapter(&fx, m);
+    assert_eq!(
+        ask(&ad, &lb(), &pinned(req(), 0x76)).err(),
+        Some(md::MD_SELECTION_MOVED)
+    );
+    // PRESERVE: no field, as before (the shape refuses a pin beside a named version before any read)
+    assert_eq!(req().expected_generation, None);
+    let named = ResolveRead {
+        expected_generation: Some(gen_(0x77)),
+        ..req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            KEY,
+            PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
+        )
+    };
+    assert!(wire::encode_resolve_read(&named).is_err());
 }
