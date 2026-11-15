@@ -1799,6 +1799,7 @@ async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compacti
                 &sealer,
                 CAP,
                 &DeleteRequest {
+                    bypass_governance: false,
                     ctx: &ctx,
                     bucket: req.bucket,
                     key: &req.key,
@@ -2529,6 +2530,7 @@ async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() 
             &sealer,
             CAP,
             &DeleteRequest {
+                bypass_governance: false,
                 ctx: &c,
                 bucket: gone_req.bucket,
                 key: &gone_req.key,
