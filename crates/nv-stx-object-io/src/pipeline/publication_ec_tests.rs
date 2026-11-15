@@ -5,8 +5,9 @@ use super::*;
 use crate::pipeline::ec::{EcRows, EcStripeRows};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::stripe::{
-    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-    StripeFragment, StripeMember, encode_stripe_descriptor,
+    CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, STRIPE_AUTH_TAG_LEN,
+    StripeAuthKey, StripeDescriptorV1, StripeFragment, StripeMember, encode_stripe_descriptor,
+    encode_stripe_descriptor_v2,
 };
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, StripeDescriptorBody};
@@ -61,9 +62,26 @@ fn rows(
                     .collect(),
                 group_sha256: group(j),
             };
+            // S4.12b C2: a stripe of sealed data members publishes a tagged (v2) descriptor, a raw one an untagged (v1)
+            let sealed = d
+                .iter()
+                .any(|r| r.representation.encryption != crate::pipeline::put::RAW.encryption);
+            let descriptor = if sealed {
+                let key = StripeAuthKey {
+                    key_id: [0x4b; 16],
+                    key_version: 1,
+                };
+                encode_stripe_descriptor_v2(&desc, key, |_| {
+                    Ok::<_, ()>([0x7a; STRIPE_AUTH_TAG_LEN])
+                })
+                .unwrap()
+                .unwrap()
+            } else {
+                encode_stripe_descriptor(&desc).unwrap()
+            };
             EcStripeRows {
                 stripe_id,
-                descriptor: encode_stripe_descriptor(&desc).unwrap(),
+                descriptor,
                 parity,
             }
         })
