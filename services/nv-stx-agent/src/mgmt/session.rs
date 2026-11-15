@@ -788,6 +788,12 @@ async fn route<S: AsyncRead + Unpin>(
         "system.plugin_installations.get" => {
             super::installations::get_route(&params, &session, host)
         }
+        // the installations, paged (SEAM-17 §3.14.3 "GET lists/reads"), for node.admin only
+        "system.plugin_installations.list" => super::installations::list_route(
+            rq.target.split_once('?').map(|(_, q)| q),
+            &session,
+            host,
+        ),
         // served above, before the body is read; a target with a query string is not that route
         "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only

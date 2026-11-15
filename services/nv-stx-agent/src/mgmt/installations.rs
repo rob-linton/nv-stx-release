@@ -61,6 +61,19 @@
 //!   one, by [`created_by`], else omitted: never an ID the delegate's own GET would conceal, SEAM-17 INV-MGT-09). An
 //!   `active` installation with no active successor reads `current: false` with no `superseded_by` and is logged at
 //!   `warn`, never refused.
+//! - **The list** (SEAM-17 §3.14.3 "GET lists/reads"; nv-stx3's SEAM-17 ruling): `GET …/plugin-installations`
+//!   ([`list`]) answers [`InstallationList`], each item built by [`item_view`], the view's own serializer (`current`
+//!   and `superseded_by` included). Order: `target_instance` ascending, then `generation` descending, then
+//!   `installation_id` ascending. Paging is the audit list's: `page_size` 1..=500 (default 100) and `cursor`, parsed
+//!   and issued by `super::audit_read::{parse_query_in, cursor_in}` under [`LIST_CURSOR_DOMAIN`]; the cursor's
+//!   position is the journal seq of the installation the page ended with (its first `0x8032` record, which compaction
+//!   never folds), and the next page starts after that installation. A cursor naming no installation the caller may
+//!   read is `MGT_INVALID_CURSOR`, like every other bad cursor. A page also stops before its items pass
+//!   [`LIST_PAGE_BYTES`] (at least one item), so a delegate's page fits one channel response. The node administrator
+//!   lists every installation; a console delegate (group `observe`) only those its own binding created
+//!   ([`created_ids`], the one rule of [`created_by`]), decided before any installation is read, with `superseded_by`
+//!   named only when its binding created the successor (SEAM-17 INV-MGT-09). No query crosses the channel (SEAM-23
+//!   §3.12 check 6), so a delegate reads the first page at the default size.
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -121,7 +134,7 @@
 //!   (floor-carrying records on the same instance, or whose staged package name equals the release's) is refused
 //!   `DEP_ROLLBACK_REFUSED`; equal to the floor is admitted. The exact revoked digest stays `DEP_ARTIFACT_REVOKED`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -140,10 +153,10 @@ use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
-    InstallationCreate, InstallationPatch, InstallationRemoved, InstallationRevoked,
-    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_REASON_PENDING_UNIT_EDGE,
-    STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN, TEARDOWN_PARAM, installation_path,
-    plugin_change_warning,
+    InstallationCreate, InstallationList, InstallationPatch, InstallationRemoved,
+    InstallationRevoked, InstallationView, LIST_CURSOR_DOMAIN, REVOKE_SUFFIX, RevokeRequest,
+    STATE_REASON_PENDING_UNIT_EDGE, STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN,
+    TEARDOWN_PARAM, installation_path, plugin_change_warning,
 };
 use nv_stx_mgmt_api::meta::Revision;
 use nv_stx_mgmt_api::operation::{
@@ -159,6 +172,7 @@ use nv_stx_types::id::{AuditEventId, InstallationId, NodeId, OperationId, Princi
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
+use super::audit_read::{self, QueryError};
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
 use super::operations::{self as ops, Entry, OPERATIONS_PATH};
@@ -823,15 +837,25 @@ fn first_frame(frames: &[Frame], op: &OperationId) -> Option<usize> {
 /// read, so an installation another principal created and one nobody created answer alike. Read from the journal,
 /// never the in-memory operations store, which drops old terminal operations.
 pub(crate) fn created_by(frames: &[Frame], principal: PrincipalId, id: &InstallationId) -> bool {
-    let path = installation_path(id);
-    op_frames(frames).any(|(at, r)| {
-        r.initiated_by == principal
-            && r.kind == OperationKind::PluginInstallation
-            && r.rev == 1
-            && r.target == path
-            && batch_record(frames, at).is_some_and(|rec| {
-                rec.installation_id == *id && rec.state == InstallationState::Activating
-            })
+    created_ids(frames, principal).any(|c| c == *id)
+}
+
+/// Every installation `principal` created, by [`created_by`]'s one rule: its own `plugin_installation` operation's
+/// first record, batched right after that installation's `activating` record and targeting its path. The list reads a
+/// delegate's whole set in one pass of the journal ([`list`]); the item routes ask for one ID ([`created_by`]).
+fn created_ids(
+    frames: &[Frame],
+    principal: PrincipalId,
+) -> impl Iterator<Item = InstallationId> + '_ {
+    op_frames(frames).filter_map(move |(at, r)| {
+        if r.initiated_by != principal || r.kind != OperationKind::PluginInstallation || r.rev != 1
+        {
+            return None;
+        }
+        let rec = batch_record(frames, at)?;
+        (rec.state == InstallationState::Activating
+            && r.target == installation_path(&rec.installation_id))
+        .then_some(rec.installation_id)
     })
 }
 
@@ -1251,74 +1275,244 @@ pub(crate) fn view(
         if !admin && !created_by(frames, principal, &id) {
             return Err(err::ERR_CONCEALED_NOT_FOUND);
         }
-        let Some((_, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id) else {
+        // SEAM-17 INV-MGT-09: a delegate is named only a successor its own binding created (the routes' check)
+        let named = |by: &InstallationId| admin || created_by(frames, principal, by);
+        let Some((view, revision)) = item_view(&records, frames.len(), id, &named)? else {
             return Err(err::ERR_CONCEALED_NOT_FOUND);
         };
-        let revision = revision_before(&records, &id, frames.len());
         let tag = etag(revision).ok_or(err::ERR_INTERNAL)?;
-        // ADMIN §3 L103: the effective state never claims the desired one before the unit has followed it
-        let pending =
-            latest.desired == DesiredState::Disabled && latest.state == InstallationState::Active;
-        // S2.2 task 5d-a (condition 1): a removed installation's release files are kept, their reclaim pending
-        let removed = latest.removal.is_some();
-        let state_reason = if removed {
-            Some(STATE_REASON_RELEASE_KEPT.to_owned())
-        } else {
-            pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
-        };
-        // the SEAM-17 owner's view-only ruling (16 November 2026): the run set's own selection, derived, never stored
-        let selection = provider_run::selection(
-            records.iter().map(|(_, r)| r),
-            latest.instance.as_str(),
-            id,
-        );
-        let (current, superseded_by) = match selection {
-            provider_run::Selection::Current => (true, None),
-            // SEAM-17 INV-MGT-09: a delegate is named only a successor its own binding created (the routes' check),
-            // never an ID its own GET would conceal; omitted otherwise, `current` unchanged
-            provider_run::Selection::SupersededBy(by) => {
-                (false, (admin || created_by(frames, principal, &by)).then_some(by))
-            }
-            provider_run::Selection::Unselected(selected) => {
-                // an active installation no active one supersedes: told, never an error
-                if latest.state == InstallationState::Active {
-                    tracing::warn!(
-                        f.installation_id = %id.to_text(),
-                        f.instance = latest.instance.as_str(),
-                        f.selected_installation_id = selected.map(|s| s.to_text()).as_deref().unwrap_or("none"),
-                        "installations: an active installation is not the selected one and no active installation supersedes it"
-                    );
-                }
-                (false, None)
-            }
-        };
-        let view = InstallationView {
-            installation_id: id,
-            target_instance: latest.instance.as_str().to_owned(),
-            artifact_digest: ArtifactDigest(latest.artifact),
-            generation: DesiredGeneration::new(latest.generation),
-            state: latest.state.name().to_owned(),
-            // derived from the removal, never stored: a version-3 record has no key 8
-            desired_state: if removed {
-                DESIRED_REMOVED.to_owned()
-            } else {
-                latest.desired.name().to_owned()
-            },
-            current,
-            superseded_by,
-            revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
-            dep_code: latest.dep_code.clone(),
-            state_reason,
-            // Rule (SEAM-16 §3.3 RevocationFloor): key 7 of a revoked record, or of the removal of one (kept)
-            revocation_floor: latest.floor.map(DesiredGeneration::new),
-            // key 25 of a version-4 revoked record, exactly as stored (a removal carries none)
-            reason: latest.reason.clone(),
-        };
         let body = serde_json::to_vec(&view).map_err(|_| err::ERR_INTERNAL)?;
         Ok((body, tag))
     });
     match answer {
         Ok((body, tag)) => Answer::Tagged(200, body, tag),
+        Err(code) => Answer::Refused(Refusal::problem(code)),
+    }
+}
+
+/// The [`InstallationView`] of installation `id` and its revision, over `records` (the `0x8032` records with their
+/// frame index, [`indexed_records`]) up to frame `end`: the one serializer of the item route ([`view`]) and the list
+/// ([`list`]). `named` says whether the caller may be named installation `by` as the successor in `superseded_by`
+/// (the node administrator: every one; a console delegate: only one its own binding created). `None` when `id` has no
+/// record. The caller decides, before this, whether the caller may read `id` at all.
+fn item_view(
+    records: &[(usize, InstallationRecord)],
+    end: usize,
+    id: InstallationId,
+    named: &dyn Fn(&InstallationId) -> bool,
+) -> Result<Option<(InstallationView, u64)>, ErrorCode> {
+    let Some((_, latest)) = records.iter().rev().find(|(_, r)| r.installation_id == id) else {
+        return Ok(None);
+    };
+    let revision = revision_before(records, &id, end);
+    // ADMIN §3 L103: the effective state never claims the desired one before the unit has followed it
+    let pending =
+        latest.desired == DesiredState::Disabled && latest.state == InstallationState::Active;
+    // S2.2 task 5d-a (condition 1): a removed installation's release files are kept, their reclaim pending
+    let removed = latest.removal.is_some();
+    let state_reason = if removed {
+        Some(STATE_REASON_RELEASE_KEPT.to_owned())
+    } else {
+        pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
+    };
+    // the SEAM-17 owner's view-only ruling (16 November 2026): the run set's own selection, derived, never stored
+    let selection =
+        provider_run::selection(records.iter().map(|(_, r)| r), latest.instance.as_str(), id);
+    let (current, superseded_by) = match selection {
+        provider_run::Selection::Current => (true, None),
+        // SEAM-17 INV-MGT-09: a delegate is named only a successor its own binding created (the routes' check),
+        // never an ID its own GET would conceal; omitted otherwise, `current` unchanged
+        provider_run::Selection::SupersededBy(by) => (false, named(&by).then_some(by)),
+        provider_run::Selection::Unselected(selected) => {
+            // an active installation no active one supersedes: told, never an error
+            if latest.state == InstallationState::Active {
+                tracing::warn!(
+                    f.installation_id = %id.to_text(),
+                    f.instance = latest.instance.as_str(),
+                    f.selected_installation_id = selected.map(|s| s.to_text()).as_deref().unwrap_or("none"),
+                    "installations: an active installation is not the selected one and no active installation supersedes it"
+                );
+            }
+            (false, None)
+        }
+    };
+    let view = InstallationView {
+        installation_id: id,
+        target_instance: latest.instance.as_str().to_owned(),
+        artifact_digest: ArtifactDigest(latest.artifact),
+        generation: DesiredGeneration::new(latest.generation),
+        state: latest.state.name().to_owned(),
+        // derived from the removal, never stored: a version-3 record has no key 8
+        desired_state: if removed {
+            DESIRED_REMOVED.to_owned()
+        } else {
+            latest.desired.name().to_owned()
+        },
+        current,
+        superseded_by,
+        revision: Revision::new(NonZeroU64::new(revision).ok_or(err::ERR_INTERNAL)?),
+        dep_code: latest.dep_code.clone(),
+        state_reason,
+        // Rule (SEAM-16 §3.3 RevocationFloor): key 7 of a revoked record, or of the removal of one (kept)
+        revocation_floor: latest.floor.map(DesiredGeneration::new),
+        // key 25 of a version-4 revoked record, exactly as stored (a removal carries none)
+        reason: latest.reason.clone(),
+    };
+    Ok(Some((view, revision)))
+}
+
+/// The most bytes of serialized items one list page carries (at least one item, whatever its size): with the
+/// `{"items":[…],"next_cursor":…}` wrapper it stays inside one console channel response's inline body
+/// (`nv_stx_console_proto::envelope::MAX_INLINE_BODY`, 64 KiB), which a delegate's page must fit.
+pub(crate) const LIST_PAGE_BYTES: usize = 60 * 1024;
+// the bound leaves room for the wrapper and the cursor: a delegate's page always fits one inline body
+const _: () = assert!(LIST_PAGE_BYTES + 4096 <= nv_stx_console_proto::envelope::MAX_INLINE_BODY);
+
+/// Whether `method` and `target` are the list (`GET` on the collection, with or without a query).
+pub(crate) fn is_list_route(method: &str, target: &str) -> bool {
+    method == "GET" && split_query(target).0 == INSTALLATIONS_PATH
+}
+
+/// `GET /v1/system/plugin-installations` on `agent.mgmt`: an unrestricted `node.admin` session (SEAM-14
+/// INV-AUZ-13), then [`list`] over every installation. `query` is the target's query string, without `?`.
+pub(crate) fn list_route(
+    query: Option<&str>,
+    session: &nv_stx_auth::session::VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    // SEAM-17 INV-MGT-34: no packages store is an error, never a silent success or an empty list
+    let Some(p) = host.packages.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    list(p, session.principal_id, true, query)
+}
+
+/// One installation in the list's order: the journal seq of its first `0x8032` record (the cursor's position), its
+/// instance and generation (from its latest record), and its ID.
+struct Listed {
+    position: u64,
+    instance: String,
+    generation: u64,
+    id: InstallationId,
+}
+
+/// The installations `readable` admits, in the list's order (module doc, "The list").
+fn list_order(
+    frames: &[Frame],
+    records: &[(usize, InstallationRecord)],
+    readable: &dyn Fn(&InstallationId) -> bool,
+) -> Result<Vec<Listed>, ErrorCode> {
+    let mut by_id: HashMap<InstallationId, Listed> = HashMap::new();
+    for (at, r) in records {
+        if !readable(&r.installation_id) {
+            continue;
+        }
+        let seq = frames.get(*at).ok_or(err::ERR_INTERNAL)?.seq;
+        let e = by_id.entry(r.installation_id).or_insert_with(|| Listed {
+            position: seq,
+            instance: String::new(),
+            generation: 0,
+            id: r.installation_id,
+        });
+        // the latest record decides the instance and the generation, as the item view's
+        e.instance = r.instance.as_str().to_owned();
+        e.generation = r.generation;
+    }
+    let mut order: Vec<Listed> = by_id.into_values().collect();
+    order.sort_by(|a, b| {
+        a.instance
+            .as_bytes()
+            .cmp(b.instance.as_bytes())
+            .then(b.generation.cmp(&a.generation))
+            .then(a.id.cmp(&b.id))
+    });
+    Ok(order)
+}
+
+/// One page of the installation list for `principal`, the one body of the local route (`admin`: every installation)
+/// and of the console channel's (never `admin`: only the installations its own binding's console delegate created).
+/// 200 with [`InstallationList`]; no `ETag`. Order of checks: the query (422 a bad word or size, 400
+/// `MGT_INVALID_CURSOR` a cursor this node did not issue to `principal` for this list), the store (503, never an
+/// empty list), the caller's readable set (SEAM-17 INV-MGT-09: decided before any installation is read), then the
+/// cursor's installation, which must be in that set (else the same `MGT_INVALID_CURSOR`, so a delegate's forged
+/// cursor tells a foreign installation from an absent one by nothing).
+pub(crate) fn list(
+    p: &PackageHost,
+    principal: PrincipalId,
+    admin: bool,
+    query: Option<&str>,
+) -> Answer {
+    let answer = p.install_txn(|t| {
+        let node = t.journal.node_id().unwrap_or_default();
+        let q = match audit_read::parse_query_in(
+            LIST_CURSOR_DOMAIN,
+            query,
+            principal.as_bytes(),
+            &node,
+        ) {
+            Ok(q) => q,
+            Err(e) => return Ok(Err(e)),
+        };
+        // S6-R18b: an unreadable store is one answer, never an empty list (SEAM-17 INV-MGT-04)
+        if t.ops.unreadable() {
+            return Err(err::ERR_DEPENDENCY_UNAVAILABLE);
+        }
+        let frames = t.journal.frames();
+        let records = indexed_records(frames)?;
+        // SEAM-17 INV-MGT-09: a delegate's set is its own binding's creations, by the item routes' own rule, decided
+        // before any installation is read; the node administrator's is every installation
+        let own: Option<BTreeSet<InstallationId>> =
+            (!admin).then(|| created_ids(frames, principal).collect());
+        let readable = |id: &InstallationId| own.as_ref().is_none_or(|s| s.contains(id));
+        let order = list_order(frames, &records, &readable)?;
+        let start = match q.after {
+            None => 0,
+            // the installation the previous page ended with, only among those the caller may read
+            Some(pos) => match order.iter().position(|e| e.position == pos) {
+                Some(i) => i.saturating_add(1),
+                None => return Ok(Err(QueryError::Cursor)),
+            },
+        };
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        for e in order.iter().skip(start) {
+            if items.len() >= q.page_size {
+                break;
+            }
+            // the item route's own serializer; `readable` is also who may be named a successor
+            let Some((view, _)) = item_view(&records, frames.len(), e.id, &readable)? else {
+                return Err(err::ERR_INTERNAL);
+            };
+            let n = serde_json::to_vec(&view)
+                .map_err(|_| err::ERR_INTERNAL)?
+                .len()
+                .saturating_add(1);
+            if !items.is_empty() && bytes.saturating_add(n) > LIST_PAGE_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(n);
+            items.push(view);
+        }
+        let taken = start.saturating_add(items.len());
+        let next_cursor = if taken < order.len() {
+            order.get(taken.saturating_sub(1)).map(|e| {
+                audit_read::cursor_in(LIST_CURSOR_DOMAIN, e.position, principal.as_bytes(), &node)
+            })
+        } else {
+            None
+        };
+        let body = serde_json::to_vec(&InstallationList { items, next_cursor })
+            .map_err(|_| err::ERR_INTERNAL)?;
+        Ok(Ok(body))
+    });
+    match answer {
+        Ok(Ok(body)) => Answer::Json(200, body),
+        Ok(Err(QueryError::Field(f))) => Answer::Refused(Refusal::field(f)),
+        // SEAM-17 INV-MGT-09: every bad cursor is the one refusal
+        Ok(Err(QueryError::Cursor)) => Answer::Refused(Refusal::problem(mgt::MGT_INVALID_CURSOR)),
         Err(code) => Answer::Refused(Refusal::problem(code)),
     }
 }

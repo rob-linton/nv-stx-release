@@ -564,6 +564,16 @@
           "reason": { "type": "string", "minLength": 1, "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal" }
         }
       },
+      "InstallationList": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/plugin-installations (SEAM-17 §3.14.3, §3.5): nv-stx-mgmt-api `installation::InstallationList`. One page of the installations the caller may read, each the InstallationView its own GET answers, ordered by target_instance (ascending bytes), then generation descending, then installation_id ascending. next_cursor is null when nothing followed at the time of reading",
+        "required": ["items", "next_cursor"],
+        "properties": {
+          "items": { "type": "array", "maxItems": 500, "items": { "$ref": "#/components/schemas/InstallationView" } },
+          "next_cursor": { "type": ["string", "null"], "pattern": "^[0-9a-f]{50}$" }
+        }
+      },
       "RevokeRequest": {
         "type": "object",
         "additionalProperties": false,
