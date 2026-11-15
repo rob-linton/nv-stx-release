@@ -4856,6 +4856,20 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
+        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+            self.host.bench.as_deref(),
+            self.host
+                .replayed
+                .load(std::sync::atomic::Ordering::Acquire),
+            bucket,
+            md_scope.deadline(),
+        )) {
+            let status = engine_status(&e);
+            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+            return failure(status, &e);
+        }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
