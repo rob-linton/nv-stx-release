@@ -113,12 +113,54 @@ impl HelperPort for StubHelper {
     }
 }
 
-/// One storage card: its runtime directory, the stub helper, the production-wired storage SCC and the launcher.
+/// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
+struct StubUnits(Mutex<Option<bool>>);
+impl crate::mgmt::kms_launch::UnitState for StubUnits {
+    fn active(&self, _: &str) -> Option<bool> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// One storage card: its runtime directory, the stub helper, the stub systemd, the production-wired storage SCC and
+/// the launcher.
 struct Card {
     rt: TmpDir,
     helper: Arc<StubHelper>,
+    units: Arc<StubUnits>,
     scc: Arc<SupervisorStorageScc>,
     launcher: StorageLauncher,
+}
+
+/// The agent's launch-token copies under a card's directory: `<rt>/state/launch` (the agent's state directory's
+/// `launch/` on a card).
+fn copies_dir(rt: &Path) -> PathBuf {
+    rt.join("state/launch")
+}
+
+/// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
+/// of the code under test: the directory 0700, the file 0600, 32 token bytes then the 32 release digest bytes.
+fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
+    let dir = copies_dir(rt);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(format!("{role}.token"));
+    let mut bytes = token.to_vec();
+    bytes.extend_from_slice(&release.0);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The `UnitControl` ops the helper was asked for on nv-stx-storage.service.
+fn unit_ops(reqs: &[HelperRequest]) -> Vec<UnitOp> {
+    reqs.iter()
+        .filter_map(|r| match &r.action {
+            HelperAction::UnitControl { unit, op, .. } if unit.as_str() == STORAGE_UNIT => {
+                Some(*op)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn card(admitted: Result<ArtifactDigest, String>) -> Card {
@@ -127,6 +169,7 @@ fn card(admitted: Result<ArtifactDigest, String>) -> Card {
     j.append_batch(&[(FILLER, 1, vec![0xf0])]).unwrap();
     let journal: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(j));
     let helper = Arc::new(StubHelper::default());
+    let units = Arc::new(StubUnits(Mutex::new(Some(false))));
     // the production constructor: the socket path lifecycle::serve passes, under this card's runtime directory
     let scc = Arc::new(SupervisorStorageScc::new(
         rt.0.join("supervisor/storage/supervisor.sock"),
@@ -142,6 +185,7 @@ fn card(admitted: Result<ArtifactDigest, String>) -> Card {
     Card {
         rt,
         helper,
+        units,
         scc,
         launcher,
     }
@@ -507,4 +551,111 @@ fn storage_token_deny_stale_t_after_the_agent_holds_t2() {
     drop(c);
     let (_, conns) = s.join().unwrap();
     assert_eq!(conns[0].dispatched.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// An agent restart adopts the running storage it launched (SEAM-19 §3.11 step 8)
+
+/// ALLOW (SEAM-19 §3.11 step 8: "adopt running role units ... Must not: restart running roles"): the agent restarts
+/// while nv-stx-storage runs the admitted release A under the previous agent run's launch token T, whose copy that
+/// run left. systemd reports the unit active and the running storage's `HelloAck` returns T, so storage is adopted:
+/// no `UnitControl` start or restart is queued, T is held, and the session check reaches the storage answering T. T
+/// is in no log.
+#[test]
+fn adopt_storage_agent_restart_adopts_the_running_storage_without_a_restart() {
+    let c = card(Ok(A));
+    *c.units.0.lock().unwrap() = Some(true);
+    let t = InstanceToken::generate().unwrap();
+    write_copy(&c.rt.0, "storage", t.wire_bytes(), A, 0o600);
+    let s = serve(listen(&c.rt.0), t.wire_bytes().to_vec(), 2);
+    let (_, logs) = captured(|| c.launcher.start());
+    let ops = unit_ops(&c.requests());
+    assert!(
+        ops.is_empty(),
+        "an agent restart queued {ops:?} for the running nv-stx-storage (SEAM-19 §3.11 step 8: must not restart \
+         running roles)"
+    );
+    assert!(
+        c.scc.holds_launch(),
+        "the adopted launch's token is not held"
+    );
+    assert!(!logs.contains(&t.env_value()), "the token reached a log");
+    // the held token is the copy's: the storage answering T is used
+    assert_eq!(c.resolve().unwrap().status, 200);
+    drop(c);
+    let (_, conns) = s.join().unwrap();
+    assert_eq!(conns.len(), 2, "{conns:?}");
+    // the adoption's proof was one Hello; the session check came after it
+    hello_only(&conns[0]);
+    assert_eq!(conns[1].dispatched.len(), 1);
+}
+
+/// First launch: with no copy, the agent's start restarts nv-stx-storage with a fresh token whether systemd reports
+/// the unit inactive or active (no copy proves the running process is this agent's launch), and holds it.
+#[test]
+fn adopt_storage_first_launch_without_a_copy_launches_with_a_fresh_token() {
+    for active in [Some(false), Some(true), None] {
+        let c = card(Ok(A));
+        *c.units.0.lock().unwrap() = active;
+        assert_eq!(c.launcher.start(), AtStart::Launch(Launched::Held));
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{active:?}");
+        let t = launch_token(&reqs[0]);
+        assert!(c.scc.holds_launch());
+        let s = serve(listen(&c.rt.0), wire(&t), 1);
+        assert_eq!(c.resolve().unwrap().status, 200);
+        drop(c);
+        s.join().unwrap();
+    }
+}
+
+/// DENY: a copy that does not prove the running storage is the agent's launch is never adopted; storage is restarted
+/// with a fresh token (neither the copy's nor the running storage's): the running storage's `HelloAck` returns another
+/// token T2; no storage answers `Hello` (nothing listens); the copy names another release than the admitted one;
+/// systemd reports the unit inactive.
+#[test]
+fn adopt_storage_deny_mismatched_copy_restarts_with_a_fresh_token() {
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let t = InstanceToken::generate().unwrap();
+    let t2 = InstanceToken::generate().unwrap();
+    for (case, release, answer, active) in [
+        ("HelloAck T2", A, Some(t2.wire_bytes().to_vec()), Some(true)),
+        ("no Hello answer", A, None, Some(true)),
+        ("copy of release B", B, None, Some(true)),
+        ("unit inactive", A, None, Some(false)),
+    ] {
+        let c = card(Ok(A));
+        *c.units.0.lock().unwrap() = active;
+        write_copy(&c.rt.0, "storage", t.wire_bytes(), release, 0o600);
+        let s = answer.map(|tok| serve(listen(&c.rt.0), tok, 1));
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Launch(Launched::Held),
+            "{case}"
+        );
+        let reqs = c.requests();
+        assert_eq!(unit_ops(&reqs), [UnitOp::Restart], "{case}");
+        let fresh = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        assert_ne!(
+            fresh,
+            t2.env_value(),
+            "{case}: the running storage's token was reused"
+        );
+        let l = match s {
+            Some(s) => {
+                // the refused storage got Hello only
+                let (l, conns) = s.join().unwrap();
+                assert!(conns.len() <= 1, "{case}: {conns:?}");
+                conns.iter().for_each(hello_only);
+                l
+            }
+            None => listen(&c.rt.0),
+        };
+        // the storage answering the fresh token is used
+        let s = serve(l, wire(&fresh), 1);
+        assert_eq!(c.resolve().unwrap().status, 200, "{case}");
+        drop(c);
+        s.join().unwrap();
+    }
 }

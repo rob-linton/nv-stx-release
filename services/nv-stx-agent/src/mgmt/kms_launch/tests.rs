@@ -345,6 +345,40 @@ fn relay_against(c: &Card, token: Vec<u8>) -> (Result<Vec<u8>, RelayError>, Vec<
     (r, s.join().unwrap())
 }
 
+/// The agent's launch-token copies under a card's directory: `<rt>/state/launch` (the agent's state directory's
+/// `launch/` on a card).
+fn copies_dir(rt: &Path) -> PathBuf {
+    rt.join("state/launch")
+}
+
+/// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
+/// of the code under test: the directory 0700, the file `mode`, 32 token bytes then the 32 release digest bytes.
+fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
+    let dir = copies_dir(rt);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join(format!("{role}.token"));
+    let mut bytes = token.to_vec();
+    bytes.extend_from_slice(&release.0);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The `UnitControl` start or restart ops the helper was asked for on nv-stx-kms.service.
+fn launch_ops(reqs: &[HelperRequest]) -> Vec<UnitOp> {
+    reqs.iter()
+        .filter_map(|r| match &r.action {
+            HelperAction::UnitControl { unit, op, .. }
+                if unit.as_str() == KMS_UNIT && matches!(op, UnitOp::Start | UnitOp::Restart) =>
+            {
+                Some(*op)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Every event and span field logged while `f` runs on this thread, as `name=value` text.
 fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone)]
@@ -920,4 +954,140 @@ fn b_relay_guard_is_not_held_across_the_dial() {
     );
     assert_eq!(first.join().unwrap().unwrap(), b"kms-result");
     assert_eq!(s.join().unwrap().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// An agent restart adopts the running role it launched (SEAM-19 §3.11 step 8)
+
+/// ALLOW (SEAM-19 §3.11 step 8: "adopt running role units ... Must not: restart running roles"): the agent restarts
+/// while nv-stx-kms runs the standing release A under the previous agent run's launch token T, whose copy that run
+/// left. systemd reports the unit active and the running role's `HelloAck` returns T, so the role is adopted: no
+/// `UnitControl` start or restart is queued, T is held, and the relay manages the role answering T. T is in no log.
+#[test]
+fn adopt_kms_agent_restart_adopts_the_running_role_without_a_restart() {
+    let c = card(
+        &[rec(ActivationState::Active, A, 1)],
+        Ok((Some(A), 1)),
+        Some(true),
+    );
+    let t = InstanceToken::generate().unwrap();
+    write_copy(&c.rt.0, "kms", t.wire_bytes(), A, 0o600);
+    let s = standin(
+        &c.rt.0,
+        t.wire_bytes().to_vec(),
+        b"kms-result".to_vec(),
+        None,
+    );
+    let (out, logs) = captured(|| c.launcher.start());
+    let ops = launch_ops(&c.helper.requests());
+    assert!(
+        ops.is_empty(),
+        "an agent restart queued {ops:?} for the running nv-stx-kms (SEAM-19 §3.11 step 8: must not restart \
+         running roles)"
+    );
+    assert!(
+        matches!(out, AtStart::Reconciled(Reconcile::Nothing, Some(_))),
+        "{out:?}"
+    );
+    assert!(
+        c.scc.holds_launch(),
+        "the adopted launch's token is not held"
+    );
+    assert!(!logs.contains(&t.env_value()), "the token reached a log");
+    // the adoption's proof was one Hello, and nothing else reached the role
+    let got = s.join().unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(matches!(got[0], ScBody::Hello(_)));
+    // the held token is the copy's: the role answering T is managed
+    let (r, _) = relay_against(&c, t.wire_bytes().to_vec());
+    assert_eq!(r.unwrap(), b"kms-result");
+}
+
+/// First launch: with no copy, the agent's start launches the standing release with a fresh token, a `start` when
+/// systemd reports the unit inactive and a `restart` when it reports it active (no copy proves the running process
+/// is this agent's launch).
+#[test]
+fn adopt_kms_first_launch_without_a_copy_launches_with_a_fresh_token() {
+    for (active, want) in [(Some(false), UnitOp::Start), (Some(true), UnitOp::Restart)] {
+        let c = card(
+            &[rec(ActivationState::Active, A, 1)],
+            Ok((Some(A), 1)),
+            active,
+        );
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held))
+        );
+        let reqs = c.helper.requests();
+        assert_eq!(launch_ops(&reqs), [want], "{active:?}");
+        let (_, hex) = launch_token(&reqs[0]);
+        assert!(c.scc.holds_launch());
+        let (r, _) = relay_against(&c, wire(&hex));
+        assert_eq!(r.unwrap(), b"kms-result");
+    }
+}
+
+/// DENY: a copy that does not prove the running role is the agent's launch is never adopted; the role is launched
+/// again with a fresh token (neither the copy's nor the running role's): the running role's `HelloAck` returns
+/// another token T2; no role answers `Hello` (nothing listens); the copy names another release than the standing
+/// one; systemd reports the unit inactive (a `start` then).
+#[test]
+fn adopt_kms_deny_mismatched_copy_relaunches_with_a_fresh_token() {
+    let t = InstanceToken::generate().unwrap();
+    let t2 = InstanceToken::generate().unwrap();
+    for (case, release, answer, active, want) in [
+        (
+            "HelloAck T2",
+            A,
+            Some(t2.wire_bytes().to_vec()),
+            Some(true),
+            UnitOp::Restart,
+        ),
+        ("no Hello answer", A, None, Some(true), UnitOp::Restart),
+        ("copy of release B", B, None, Some(true), UnitOp::Restart),
+        ("unit inactive", A, None, Some(false), UnitOp::Start),
+    ] {
+        let c = card(
+            &[rec(ActivationState::Active, A, 1)],
+            Ok((Some(A), 1)),
+            active,
+        );
+        write_copy(&c.rt.0, "kms", t.wire_bytes(), release, 0o600);
+        let s = answer.map(|tok| standin(&c.rt.0, tok, b"kms-result".to_vec(), None));
+        assert_eq!(
+            c.launcher.start(),
+            AtStart::Reconciled(Reconcile::Nothing, Some(Launched::Held)),
+            "{case}"
+        );
+        let reqs = c.helper.requests();
+        assert_eq!(launch_ops(&reqs), [want], "{case}");
+        let (_, fresh) = launch_token(&reqs[0]);
+        assert_ne!(fresh, t.env_value(), "{case}: the copy's token was reused");
+        assert_ne!(
+            fresh,
+            t2.env_value(),
+            "{case}: the running role's token was reused"
+        );
+        if let Some(s) = s {
+            // a role the agent reached and refused got Hello only (bounded: a stand-in never dialled is left behind)
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !s.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if s.is_finished() {
+                let got = s.join().unwrap();
+                assert_eq!(got.len(), 1, "{case}: {got:?}");
+                assert!(matches!(got[0], ScBody::Hello(_)), "{case}");
+            }
+        }
+        // the role answering the copy's token is refused; the one answering the fresh token is managed
+        let (r, _) = relay_against(&c, t.wire_bytes().to_vec());
+        assert_eq!(
+            r,
+            Err(RelayError::Refused(SccRefusal::TokenMismatch)),
+            "{case}"
+        );
+        let (r, _) = relay_against(&c, wire(&fresh));
+        assert_eq!(r.unwrap(), b"kms-result", "{case}");
+    }
 }
