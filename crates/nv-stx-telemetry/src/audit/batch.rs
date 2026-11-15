@@ -105,7 +105,7 @@ impl std::fmt::Debug for AuditBatch {
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SourceRange {
     /// Exactly one member.
-    #[prost(oneof = "source_range::Range", tags = "1, 2")]
+    #[prost(oneof = "source_range::Range", tags = "1, 3")]
     pub range: Option<source_range::Range>,
 }
 
@@ -117,8 +117,8 @@ pub mod source_range {
         /// T1: an outbox partition's commit orders.
         #[prost(message, tag = "1")]
         Outbox(super::OutboxRange),
-        /// J1 (S4.22 S4): the host journal's sequence numbers.
-        #[prost(message, tag = "2")]
+        /// J1 (S4.22 S4): the host journal's sequence numbers. Tag 3: tag 2 is T2's `head` (nv-stx6, #2394, S1.18 (C)).
+        #[prost(message, tag = "3")]
         Journal(super::JournalRange),
     }
 }
