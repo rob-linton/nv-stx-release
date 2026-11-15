@@ -676,6 +676,8 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// (SEAM-04 0.14) The stream a chunked PUT writes on, and every segment its receipts name so far.
     stream: Option<StagingLeaseId>,
     written: Vec<SegmentRef>,
+    /// Rob q125: every segment a copied PUT's copies on its other pools name so far, with the copy's allocation.
+    written_copies: Vec<([u8; 16], SegmentRef)>,
     /// Set when publication is called and never cleared: after it, metadata may reference the records, so the stream's
     /// segments are kept whatever the outcome.
     publish_began: bool,
@@ -933,6 +935,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             received_crc32c: 0,
             stream: ingest.stream(),
             written: Vec::new(),
+            written_copies: Vec::new(),
             publish_began: false,
             lease,
             quota: None,
@@ -1040,6 +1043,31 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             self.deferring_last = false;
         }
         Ok(on)
+    }
+
+    /// Rob q125: writes this PUT's records as `m + 1` full copies (`PutSession::set_copies`, which applies it only to a
+    /// session that writes records, never to an inline, empty, held, coded or striped one); called after
+    /// [`Self::set_ec`] declined, before any window and instead of [`Self::set_stripe`]. Whether it applies.
+    ///
+    /// # Errors
+    /// The session's refusal of a plan that is not this request's own.
+    #[cfg(feature = "data-path")]
+    pub(crate) fn set_copies(
+        &mut self,
+        plan: nv_stx_object_io::pipeline::ec::CopyPlan<'s>,
+    ) -> Result<bool, NvStxError> {
+        let on = match self.ingest.as_mut() {
+            Some(ingest) => ingest.set_copies(&self.ctx, plan)?,
+            None => false,
+        };
+        // a copied PUT is never answered early, so it never holds an early place either
+        self.coded |= on;
+        Ok(on)
+    }
+
+    /// Rob q125: whether this PUT writes any record (not an inline or empty body), so needs copies under the EC layout.
+    pub(crate) fn writes_records(&self) -> bool {
+        self.ingest.as_ref().is_some_and(PutSession::writes_records)
     }
 
     pub(crate) fn accepted(&self) -> px::Accepted {
@@ -1310,6 +1338,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                     self.written.push(s);
                 }
             }
+            // Rob q125: a copied PUT's stream has segments on every copy pool
+            #[cfg(feature = "data-path")]
+            for r in ingest.copy_receipts() {
+                let s = (r.locator.allocation_id, SegmentRef::of(r));
+                if !self.written_copies.contains(&s) {
+                    self.written_copies.push(s);
+                }
+            }
         }
         if let Err(e) = written {
             let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
@@ -1332,6 +1368,29 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             return Some((stream, &[]));
         }
         Some((stream, &self.written))
+    }
+
+    /// Rob q125: [`Self::stream_release`] on the copy pool `scope` names (its allocation): the segments this PUT's
+    /// copies wrote there, when it was abandoned before its publication.
+    pub(crate) fn copy_stream_release(
+        &self,
+        completed: bool,
+        scope: &StoreScope,
+    ) -> Option<(StagingLeaseId, Vec<SegmentRef>)> {
+        let stream = self.stream?;
+        // SEAM-05 INV-IO-23: only unreferenced staging is reclaimed
+        if completed || self.publish_began {
+            return Some((stream, Vec::new()));
+        }
+        let allocation = *scope.allocation.as_bytes();
+        Some((
+            stream,
+            self.written_copies
+                .iter()
+                .filter(|(a, _)| *a == allocation)
+                .map(|(_, s)| *s)
+                .collect(),
+        ))
     }
 
     /// The lb's `StreamEnd`: the body is complete and every record is durable.
@@ -2069,7 +2128,10 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 retention: RetentionJudgement::InTransaction(None),
                 // a part presents no lock token (CP-021 refuses one on an UploadPart; owed)
                 writer: None,
-                ec: None,
+                // S4.12 B1: a part of one stripe commits its descriptor and parity rows with its part row
+                ec: ready.ec(),
+                // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
+                copies: ready.copies(),
                 release: None,
             };
             let req = PartCommitRequest {
@@ -2199,6 +2261,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             writer: self.writer,
             // S4.12 slice 1: an erasure-coded PUT's descriptor and parity rows commit with its version
             ec: ready.ec(),
+            // Rob q125: a body written as m + 1 copies under the EC layout publishes every copy as a placement
+            copies: ready.copies(),
             // S3.3: the gate's release decision, written into the version release row
             release: release.as_ref(),
         };
@@ -2591,6 +2655,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             && ungated
             // S4.12: an erasure-coded PUT is never answered early: the early job publishes no stripe rows
             && ready.ec().is_none()
+            // Rob q125: nor is a PUT written as m + 1 copies under the EC layout (it is published before its answer)
+            && ready.copies().is_none()
     }
 
     /// Option (A): asks this PUT to write its OBJECT_META record after its verdict, before its early answer (`Some`:
@@ -2640,7 +2706,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Option (A): whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
     /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, v2's 190 bytes since E3a, its 2-byte
     /// `tag_count` included; the principal at most `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value;
-    /// each tag 4 + key + value; q79 slice 3: `earlier` v5 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
+    /// each tag 4 + key + value; q79 slice 3: `earlier` v7 entries of `object_meta::EARLIER_ENTRY_LEN` and the sections
     /// byte, for a held last record). A PUT that does not fit is never held, so it takes the synchronous
     /// publication (two syncs) and is never refused for it. A tag the codec cannot carry does not fit either: S3
     /// bounds a tag in characters (128 key, 256 value), the codec in bytes, so a multi-byte key S3 accepts can be over
@@ -2938,14 +3004,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             MetaAudit, MetaChain, MetaEarlierRecord, MetaPart, ObjectMetaV1,
         };
         let ready = self.ready.as_ref()?;
-        // q79 slice 3: a held last record names every earlier record (all durable, their receipts in object order) with
-        // its own digest, so the replay can rebuild and check the body from its blocks; a held single record is the
-        // whole object
-        let digests = self
-            .deferred
-            .as_ref()
-            .map_or(&[][..], |d| d.earlier_sha256());
-        // q79 C4: a chained body's v6 lists only its final chunk's earlier records; the rest are named along the chain
+        // q79 slice 3 option (a): a held last record names every earlier record (all durable, their receipts in object
+        // order) with its logical length and whole-payload CRC-32C from its receipt, so the replay can rebuild and
+        // check the body from its blocks (OBJECT_META v7/v8); a held single record is the whole object
+        let entries = self.deferred.as_ref().map_or(&[][..], |d| d.earlier());
+        // q79 C4: a chained body's v8 lists only its final chunk's earlier records; the rest are named along the chain
         let chain = self.deferred.as_ref().and_then(|d| d.chain());
         let start = match chain {
             Some(c) => usize::try_from(c.chunks)
@@ -2955,19 +3018,20 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             None => 0,
         };
         let listed = ready.receipts().get(start..)?;
-        if self.deferring_last && digests.len() != listed.len() {
+        // SEAM-04 INV-PF-13: the held entries are exactly the receipts the body publishes, entry for entry (record,
+        // locator, length, CRC), or no value is written and the held PUT is refused (`permit_early`), never answered
+        // over a carrier naming other records
+        if self.deferring_last
+            && (entries.len() != listed.len()
+                || entries
+                    .iter()
+                    .zip(listed)
+                    .any(|(e, r)| *e != nv_stx_object_io::pipeline::put::earlier_entry(r)))
+        {
             return None;
         }
         let earlier: Vec<MetaEarlierRecord> = if self.deferring_last {
-            listed
-                .iter()
-                .zip(digests)
-                .map(|(r, sha256)| MetaEarlierRecord {
-                    record_id: *r.record_id.as_bytes(),
-                    locator: r.locator,
-                    sha256: *sha256,
-                })
-                .collect()
+            entries.to_vec()
         } else {
             Vec::new()
         };

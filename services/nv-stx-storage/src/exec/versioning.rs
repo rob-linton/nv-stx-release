@@ -136,6 +136,13 @@ impl VersionPolicy for Adapter {
     fn admit_removal(&self, lock: Option<&[u8]>) -> Result<(), NvStxError> {
         self.0.admit_removal(lock)
     }
+    fn admit_removal_with(
+        &self,
+        lock: Option<&[u8]>,
+        bypass_governance: bool,
+    ) -> Result<(), NvStxError> {
+        self.0.admit_removal_with(lock, bypass_governance)
+    }
     // S4.6 Object Lock slice 2 step 2d: the default rule at publication, passed through (pure, 7(iii))
     fn effective_retention(
         &self,

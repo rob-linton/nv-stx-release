@@ -679,6 +679,87 @@
         "required": ["key_id", "alg", "fingerprint"],
         "type": "object"
       },
+      "LimitsPatch": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits (WP-D3-19 task 2, API-B05; SEAM-21 §3.5 typed set/unset per dimension): set replaces a dimension's whole terms, unset returns it to the registry default; a dimension appears at most once and at least one is named. Ceiling and burst are SEAM-21 tri-state forms, decimals are strings. Only server-whitelisted terms are writable: usage, effective values and generations are server-owned",
+        "properties": {
+          "set": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "burst": {
+                  "properties": { "mode": { "type": "string" } },
+                  "required": ["mode"],
+                  "type": "object"
+                },
+                "ceiling": {
+                  "properties": {
+                    "mode": { "enum": ["disabled", "unlimited_within_parent", "max"], "type": "string" },
+                    "value": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+                  },
+                  "required": ["mode"],
+                  "type": "object"
+                },
+                "dimension": { "type": "string" },
+                "guaranteed": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+              },
+              "required": ["dimension", "ceiling", "guaranteed", "burst"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "unset": { "items": { "type": "string" }, "maxItems": 64, "type": "array" }
+        },
+        "type": "object"
+      },
+      "LimitsView": {
+        "additionalProperties": false,
+        "description": "A tenant's or namespace's configured limits (WP-D3-19 task 2, API-B05; the SEAM-21 §3.20 subset): the configured document's generation (0: none) and ETag, then each settable dimension of the scope with its unit, whether this release enforces it, and its configured terms (source the scope) or the registry default (source default). Nothing admits against a tenant or namespace document until the tenant envelope and namespace grant exist (SEAM-21 OD-ADM-10), so enforced_generation is \"0\" and apply_state \"pending\"; effective values, usage and inherited ceilings come with that later slice",
+        "properties": {
+          "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+          "configured_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "dimensions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dimension": { "type": "string" },
+                "enforced": { "type": "boolean" },
+                "source": { "enum": ["tenant", "namespace", "default"], "type": "string" },
+                "terms": { "type": "object" },
+                "unit": { "type": "string" }
+              },
+              "required": ["dimension", "unit", "enforced", "source", "terms"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "etag": { "type": "string" },
+          "scope": { "enum": ["tenant", "namespace"], "type": "string" }
+        },
+        "required": [
+          "scope",
+          "configured_generation",
+          "enforced_generation",
+          "apply_state",
+          "etag",
+          "dimensions"
+        ],
+        "type": "object"
+      },
+      "LimitsWritten": {
+        "additionalProperties": false,
+        "description": "A committed tenant or namespace limits change (WP-D3-19 task 2, API-B05): the new configured generation and its ETag; enforced_generation \"0\" and apply_state \"pending\" (SEAM-21 OD-ADM-10). A replay under the same Idempotency-Key answers the same bytes; GET reads the document",
+        "properties": {
+          "apply_state": { "enum": ["pending", "applied"], "type": "string" },
+          "configured_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "enforced_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "etag": { "type": "string" }
+        },
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag"],
+        "type": "object"
+      },
       "LogRecordList": {
         "description": "GET /v1/system/logs (SEAM-17 §3.12 Evidence row; SEAM-18 §3.4; view v1): nv-stx-mgmt-api `logs::LogListView`. One page of the node agent's own nvstx.log.v1 records, oldest first (the rotated file, then the current one). Each item is a stored record exactly as the agent's sink wrote it (already through SEAM-18's encoder and its deny-by-default sensitivity filter): never re-rendered, no member added. next_cursor is null when no further record matched at the time of reading; skipped counts the stored lines in the page's range that are not nvstx.log.v1 JSON objects (never served). A response view: clients ignore members they do not know",
         "properties": {
@@ -714,10 +795,13 @@
         "additionalProperties": false,
         "properties": {
           "access_token": { "description": "`nvx1a_...`, returned once", "type": "string" },
-          "refresh_token": { "description": "`nvx1r_...`, returned once", "type": "string" },
+          "refresh_token": {
+            "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)",
+            "type": "string"
+          },
           "session": { "$ref": "#/components/schemas/SessionView" }
         },
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "type": "object"
       },
       "MeView": {
@@ -1263,6 +1347,28 @@
                 "planes": {
                   "items": { "enum": ["logs", "metrics", "traces", "audit"], "type": "string" },
                   "type": "array"
+                },
+                "r2": {
+                  "description": "S4.22 S4, GET only, on an R2 audit sink: its R2 cursor for the host journal's audit stream (J1), the last batch the sink acknowledged Durable for that batch's exact batch_digest, journalled as the 0x80B1 AuditExportCursor record. Absent on other sinks and in PUT's answer. Display data; audit_copy stays unavailable (acceptance is not qualification)",
+                  "properties": {
+                    "batch_digest": {
+                      "description": "its batch_digest, lowercase hex; null while none",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "type": ["string", "null"]
+                    },
+                    "batch_seq": {
+                      "description": "the last durable batch_seq; \"0\" while none",
+                      "pattern": "^(0|[1-9][0-9]{0,19})$",
+                      "type": "string"
+                    },
+                    "last_success": {
+                      "description": "when the host journalled that ack; null while none",
+                      "format": "date-time",
+                      "type": ["string", "null"]
+                    }
+                  },
+                  "required": ["batch_seq", "batch_digest", "last_success"],
+                  "type": "object"
                 }
               },
               "required": ["name", "kind", "planes", "audit_ack", "audit_copy"],
@@ -1370,6 +1476,51 @@
           "type": { "type": "string" }
         },
         "required": ["type", "title", "status", "code"],
+        "type": "object"
+      },
+      "RacksSnapshot": {
+        "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
+        "properties": {
+          "assignment": { "type": "object" },
+          "baseline_epoch": { "pattern": "^[0-9a-f]{16}$", "type": "string" },
+          "clock": {
+            "properties": { "state": { "type": "string" } },
+            "required": ["state"],
+            "type": "object"
+          },
+          "cursor": { "type": ["string", "null"] },
+          "dictionary": { "type": "object" },
+          "generated_at": { "type": ["string", "null"] },
+          "placement": { "type": "object" },
+          "publishers": { "type": "object" },
+          "retained": { "type": ["object", "null"] },
+          "schema": { "enum": ["nvstx.racks.snapshot.v1"], "type": "string" },
+          "scope": {
+            "properties": {
+              "namespace_id": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+              "tenant_id": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+            },
+            "required": ["tenant_id", "namespace_id"],
+            "type": "object"
+          },
+          "topology": { "type": "object" },
+          "view": { "type": ["object", "null"] }
+        },
+        "required": [
+          "schema",
+          "scope",
+          "baseline_epoch",
+          "cursor",
+          "generated_at",
+          "clock",
+          "retained",
+          "view",
+          "topology",
+          "dictionary",
+          "assignment",
+          "placement",
+          "publishers"
+        ],
         "type": "object"
       },
       "RecoveryBundleImport": {
@@ -2850,6 +3001,40 @@
         ],
         "type": "object"
       },
+      "UsageView": {
+        "additionalProperties": false,
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "properties": {
+          "dimensions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "usage": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "committed": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "coverage": { "enum": ["complete", "partial"], "type": "string" },
+                    "reserved": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "uncounted_buckets": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                    "unreadable_namespaces": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+                  },
+                  "required": ["committed", "reserved", "coverage", "uncounted_buckets"],
+                  "type": "object"
+                }
+              },
+              "required": ["dimension", "unit", "usage"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "scope": { "enum": ["namespace", "tenant"], "type": "string" }
+        },
+        "required": ["scope", "dimensions"],
+        "type": "object"
+      },
       "VerificationResult": {
         "additionalProperties": false,
         "properties": {
@@ -3014,7 +3199,7 @@
         "security": [],
         "summary": "Local-account login (SEAM-17 §3.10.1; SEAM-14 §3.4)",
         "x-nv-stx-action": "mgmt:auth.sessions.create",
-        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-authority": ["node", "cluster"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B03",
@@ -3234,7 +3419,13 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/BackupPolicyVerifyResult" } }
             },
-            "description": "The verify result: whether the checkpoint verified, and each refused object's key and reason"
+            "description": "The verify result: whether the checkpoint verified, and each refused object's key and reason",
+            "headers": {
+              "Cache-Control": {
+                "description": "no-store: the result is never cached or stored",
+                "schema": { "type": "string" }
+              }
+            }
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
@@ -3363,6 +3554,140 @@
           "name": "bucket_id",
           "required": true,
           "schema": { "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/namespaces/{namespace_id}/limits": {
+      "get": {
+        "operationId": "namespaces.limits.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsView" } }
+            },
+            "description": "The namespace's configured limits"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A namespace's configured limits (WP-D3-19 task 2; SEAM-21 §3.20; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_limits.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A super administrator, or an administrator of the namespace's tenant, reads it; any other caller, an unknown namespace and another tenant's are the concealed 404. enforced_generation is \"0\" and apply_state \"pending\" (SEAM-21 OD-ADM-10). The ETag is \"lim-<configured_generation>\"",
+        "x-nv-stx-action": "mgmt:namespaces.limits.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "namespaces.limits.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/LimitsPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsWritten" } }
+            },
+            "description": "The namespace's new configured generation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a namespace's configured limits (WP-D3-19 task 2; SEAM-21 §3.5, INV-ADM-17/-18/-19; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_limits.update). A super administrator or an administrator of the namespace's tenant; any other caller, an unknown namespace and another tenant's are the concealed 404. The change, its idempotency record and its T1 audit row commit in one transaction (INV-MGT-12). A Max above the tenant's current ceiling is 409 ADM_PARENT_LIMIT; a dimension this release does not enforce is ADM_DIMENSION_UNSUPPORTED; a guarantee is 501. If-Match is required (428 missing, 412 stale) and so is Idempotency-Key. Nothing admits against it yet: enforced_generation \"0\", apply_state \"pending\" (SEAM-21 OD-ADM-10)",
+        "x-nv-stx-action": "mgmt:namespaces.limits.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/namespaces/{namespace_id}/observability/racks/snapshot": {
+      "get": {
+        "operationId": "namespaces.observability.racks.read",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/RacksSnapshot" } }
+            },
+            "description": "The namespace's racks-snapshot.v1 document"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape): CP-020's baseline for [the caller's home tenant, this namespace], its retained range, its newest closed interval and the cursor to resume after it. Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The agent asks storage's internal.auz.evaluate for mgmt:namespaces.observability.racks.read on the path's namespace first, and dispatches to CP-020 only on its explicit allow: a namespace that is unknown, of another tenant or not granted to the caller is the same concealed 404; a system principal is 403. What CP-020 does not hold is unavailable with a reason, never an empty list. No query parameters or body are read. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
     },
@@ -3547,6 +3872,45 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "ProductDispatch"
       }
+    },
+    "/v1/namespaces/{namespace_id}/usage": {
+      "get": {
+        "operationId": "namespaces.usage.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UsageView" } }
+            },
+            "description": "The namespace's usage"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.namespace_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The one counted dimension, logical_total_bytes, with coverage \"complete\" only when every bucket is provably counted since its creation; otherwise \"partial\", the sums a lower bound, with uncounted_buckets. No ETag: usage is server-owned",
+        "x-nv-stx-action": "mgmt:namespaces.usage.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/openapi.json": {
       "get": {
@@ -5636,6 +6000,141 @@
         "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/tenants/{tenant_id}/limits": {
+      "get": {
+        "operationId": "tenants.limits.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsView" } }
+            },
+            "description": "The tenant's configured limits"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's configured limits (WP-D3-19 task 2; SEAM-21 §3.20; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_limits.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). A super administrator, or an administrator of that tenant, reads it; any other caller and an unknown tenant are the concealed 404. enforced_generation is \"0\" and apply_state \"pending\" until the tenant envelope exists (SEAM-21 OD-ADM-10). The ETag is \"lim-<configured_generation>\"",
+        "x-nv-stx-action": "mgmt:tenants.limits.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ],
+      "patch": {
+        "operationId": "tenants.limits.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/LimitsPatch" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/LimitsWritten" } }
+            },
+            "description": "The tenant's new configured generation"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Change a tenant's configured limits (WP-D3-19; SEAM-21 §3.5). PLANNED: answers 501 ERR_FEATURE_PLANNED in this release, because no transactional tenant audit stream exists yet and no mutation is acknowledged without its audit in the same commit (SEAM-17 INV-MGT-12; XO ruling of 14 November 2026). Super administrator only once served; If-Match and Idempotency-Key are required",
+        "x-nv-stx-action": "mgmt:tenants.limits.update",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      }
+    },
+    "/v1/tenants/{tenant_id}/usage": {
+      "get": {
+        "operationId": "tenants.usage.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/UsageView" } }
+            },
+            "description": "The tenant's usage"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "A tenant's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026, condition 4; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.tenant_usage.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Only the tenant's Active root reads it (403 AUZ_DENIED for any other principal of the tenant). The sum of the tenant's namespaces' usage, each read in its own transaction (the tenant view is not one snapshot across namespaces): coverage \"partial\" when any bucket is uncounted or any namespace's records do not decode or are foreign-owned, or a namespace is not active, e.g. being deleted (unreadable_namespaces, never skipped as if empty), the sums then a lower bound; any other failed namespace read refuses the whole read with that error (503 when retryable). No ETag: usage is server-owned",
+        "x-nv-stx-action": "mgmt:tenants.usage.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B05",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "tenant_id",
+          "required": true,
+          "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     }
   },
   "servers": [

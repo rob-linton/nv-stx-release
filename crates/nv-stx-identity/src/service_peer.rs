@@ -30,7 +30,7 @@
 //! | # | Check | Code |
 //! |---|---|---|
 //! | 1 | chain to the policy's anchors, clientAuth, ECDSA P-256/P-384 (an unattested peer: another CA) | `ID_CERT_CHAIN_INVALID` |
-//! | 2 | every certificate of the chain valid at trusted `now` | `ID_CERT_EXPIRED` |
+//! | 2 | every certificate of the chain valid at trusted `now` | `ID_CERT_EXPIRED` (past notAfter), `ID_TIME_UNTRUSTED` (before notBefore) |
 //! | 3 | exactly one identity URI (else `ID_CERT_CHAIN_INVALID`) in the grammar, naming the policy's domain and cluster (`dev-*` under a `prod` policy included) | `ID_TRUST_DOMAIN_MISMATCH` |
 //! | 3a | exactly one admission URI (§3.12 SAN URI 2) | `ID_CERT_CHAIN_INVALID` |
 //! | 4 | `(role, qualifier)` of the identity URI is an accepted pair | `ID_ROLE_MISMATCH` |
@@ -485,6 +485,9 @@ impl ClientCertVerifier for ServicePeerVerifier {
         match check_leaf(&chain, now, &self.policy) {
             Ok(_) => Ok(ClientCertVerified::assertion()),
             Err(IdCode::CertExpired) => Err(Error::InvalidCertificate(CertificateError::Expired)),
+            Err(IdCode::TimeUntrusted) => {
+                Err(Error::InvalidCertificate(CertificateError::NotValidYet))
+            }
             Err(IdCode::CertChainInvalid) => {
                 Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
             }
@@ -580,6 +583,9 @@ impl rustls::client::danger::ServerCertVerifier for ServicePeerServerVerifier {
         match check_leaf_for(&chain, now, &self.policy, LeafUsage::ServerAuth) {
             Ok(_) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
             Err(IdCode::CertExpired) => Err(Error::InvalidCertificate(CertificateError::Expired)),
+            Err(IdCode::TimeUntrusted) => {
+                Err(Error::InvalidCertificate(CertificateError::NotValidYet))
+            }
             Err(IdCode::CertChainInvalid) => {
                 Err(Error::InvalidCertificate(CertificateError::UnknownIssuer))
             }

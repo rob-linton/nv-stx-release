@@ -209,6 +209,17 @@ impl VersionPolicy for Locking {
             (false, None) => Ok(()),
         }
     }
+    fn admit_removal_with(
+        &self,
+        lock: Option<&[u8]>,
+        bypass_governance: bool,
+    ) -> Result<(), NvStxError> {
+        // as the reference provider: the bypass lifts GOVERNANCE only, never a hold or COMPLIANCE
+        match lock_state(lock)? {
+            (false, Some(r)) if bypass_governance && r.mode == RetentionMode::Governance => Ok(()),
+            _ => self.admit_removal(lock),
+        }
+    }
     /// S4.6 Object Lock slice 2 step 2d, as the ruling's table: no rule none; a rule without time
     /// `LK_TIME_UNQUALIFIED`; a rule with time a retention from `upper` (a double that computes one, so core's refusal
     /// of any retention is exercised; the reference provider refuses instead).
@@ -377,22 +388,24 @@ fn a_default_rule_is_never_applied_without_qualified_time() {
 /// (routed by owner alone, never read), and malformed field-64 bytes.
 #[test]
 fn the_removal_gate_routes_field_64_by_its_owner() {
-    assert!(removal_gate(None, &[]).is_ok());
-    assert!(removal_gate(Some(&Locking), &[]).is_ok());
+    assert!(removal_gate(None, &[], false).is_ok());
+    assert!(removal_gate(Some(&Locking), &[], false).is_ok());
     let held = held_field64();
     assert_eq!(
-        removal_gate(Some(&Locking), &held).unwrap_err().code(),
+        removal_gate(Some(&Locking), &held, false)
+            .unwrap_err()
+            .code(),
         nv_stx_errors::lk::LK_LEGAL_HOLD_ACTIVE
     );
     assert_eq!(legal_hold_of(Some(&Locking), &held).unwrap(), LegalHold::On);
     for p in [None, Some(&Aws { attachment: false } as &dyn VersionPolicy)] {
         assert_eq!(
-            removal_gate(p, &held).unwrap_err().code(),
+            removal_gate(p, &held, false).unwrap_err().code(),
             err::ERR_FEATURE_NOT_INSTALLED
         );
     }
     assert_eq!(
-        removal_gate(Some(&Down), &held).unwrap_err().code(),
+        removal_gate(Some(&Down), &held, false).unwrap_err().code(),
         err::ERR_PROVIDER_UNAVAILABLE
     );
     let o = lock_owner();
@@ -411,12 +424,14 @@ fn the_removal_gate_routes_field_64_by_its_owner() {
         .to_cbe_vec();
     for f in [foreign, other_schema] {
         assert_eq!(
-            removal_gate(Some(&Locking), &f).unwrap_err().code(),
+            removal_gate(Some(&Locking), &f, false).unwrap_err().code(),
             err::ERR_FEATURE_NOT_INSTALLED
         );
     }
     assert_eq!(
-        removal_gate(Some(&Locking), &[0xA5; 4]).unwrap_err().code(),
+        removal_gate(Some(&Locking), &[0xA5; 4], false)
+            .unwrap_err()
+            .code(),
         err::ERR_INTERNAL
     );
     // a write: ON gives exactly the held attachment, OFF removes it; only a lock-enabled bucket admits one (slice 2)

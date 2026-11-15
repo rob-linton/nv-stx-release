@@ -23,7 +23,8 @@
       "system_only": false,
       "actions": [
         "nvstx:GetBucketLimits",
-        "nvstx:PutBucketLimits"
+        "nvstx:PutBucketLimits",
+        "mgmt:namespaces.observability.racks.read"
       ],
       "never_combined_with": [
         "namespace.key-admin"

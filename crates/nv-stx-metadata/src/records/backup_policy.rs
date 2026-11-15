@@ -1,5 +1,5 @@
 //! SEAM-03 §3.6 / SEAM-24 §3.5.1 (S4.18 B4): the BackupRecord `0xB0` kind `0x01` BackupPolicy body v1 (`schema_id`
-//! 0x0338, a pilot allocation in MD's `0x03xx` range), keyed `(kind 0x01, policy_id)`.
+//! 0x033F, a pilot allocation in MD's `0x03xx` range), keyed `(kind 0x01, policy_id)`.
 //!
 //! The minimal subset the first create writes: the policy, its destination (`dest_id`, the MD `0x0E` Destination row it
 //! names, and that row's `egress_grant`), its one repository, its schedule and its verification interval. Every other
@@ -15,7 +15,7 @@ use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
 /// `schema_id` of the BackupPolicy body (pilot allocation).
-pub const BACKUP_POLICY_SCHEMA_ID: u16 = 0x0338;
+pub const BACKUP_POLICY_SCHEMA_ID: u16 = 0x033F;
 /// `schema_version` of the BackupPolicy body.
 pub const BACKUP_POLICY_SCHEMA_VERSION: u16 = 1;
 /// SEAM-24 §3.5.1: the scheduled interval bounds, 300 s - 7 d.

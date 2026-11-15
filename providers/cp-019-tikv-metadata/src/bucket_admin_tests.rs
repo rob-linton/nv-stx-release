@@ -246,8 +246,12 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
-        // CP-019's header_of: a system-scope administrative value's owner is all-zero
-        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
+        // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
+        // limits scope's 0x09 document)
+        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY);
+        let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
+        let admin = R::DOMAIN == nv_stx_metadata::key::DomainClass::Administrative;
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
@@ -260,7 +264,12 @@ impl MemTxn<'_> {
                     schema_version: R::SCHEMA_VERSION,
                     flags: 0,
                     owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
-                    owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
+                    owner_namespace: owner(
+                        self.scope
+                            .namespace_id()
+                            .filter(|_| !admin)
+                            .map(|n| *n.as_bytes()),
+                    ),
                     record_revision: 0,
                     required_caps: Vec::new(),
                     ext: Vec::new(),
@@ -1620,6 +1629,11 @@ mod principal_admin;
 #[cfg(test)]
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
+
+// The shared tenant-create write's unit half reuses it too (P9 9b-3)
+#[cfg(test)]
+#[path = "tenant_create_tests.rs"]
+mod tenant_create;
 
 /// S4.6 Object Lock slice 2 (owner ruling D3 (ii)): the store's backstop on a BucketRecord rewrite. DENY: a lock-enabled
 /// record (field 64 present) rewritten without it is MD_VALUE_MALFORMED. ALLOW: the same attachment rewritten, a new

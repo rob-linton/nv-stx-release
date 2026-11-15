@@ -529,6 +529,7 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+        need(m.get("authority") in (None, "node", "cluster"), "details.authority")
     elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
         # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
         common_ok(m.get("common"))
@@ -611,6 +612,12 @@ def validate_member(name, m):
         need(id16(m.get("egress_grant", b"")), "details.egress_grant")
         need(m.get("destination_kind", 0) in (1,), "details.destination_kind")
         need(id16(m.get("policy_id", b"")), "details.policy_id")
+    elif name == "mgt_namespace_limits_updated":
+        # WP-D3-19 task 2: the old and new generations (appended, never skipped) and the request key's 8-byte
+        # fingerprint, never the key; no limit values
+        common_ok(m.get("common"))
+        need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -938,6 +945,8 @@ K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
 # §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
 K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
+# WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
+K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1550,11 +1559,11 @@ def goldens():
     policy_id, repository_id = bytes.fromhex("62700000000000000000000000000081"), bytes.fromhex("62720000000000000000000000000081")
     dest_id, egress_grant = bytes.fromhex("64650000000000000000000000000081"), bytes.fromhex("65670000000000000000000000000081")
     for n, kind, resource_kind, rid, member, details in (
-            (83, K_BAK_POLICY_CREATED, "backup_policy", policy_id, "bak_policy_created", {
+            (84, K_BAK_POLICY_CREATED, "backup_policy", policy_id, "bak_policy_created", {
                 "common": common("namespaces.backup_policies.create", origin=2), "policy_id": policy_id,
                 "generation": 1, "required": False, "repository_id": repository_id, "dest_id": dest_id,
                 "key_fingerprint": bytes.fromhex("a1b2c3d401020305")}),
-            (84, K_BAK_DESTINATION_GRANTED, "backup_destination", dest_id, "bak_destination_granted", {
+            (85, K_BAK_DESTINATION_GRANTED, "backup_destination", dest_id, "bak_destination_granted", {
                 "common": common("namespaces.backup_policies.create", origin=2), "dest_id": dest_id,
                 "egress_grant": egress_grant, "destination_kind": 1, "policy_id": policy_id})):
         ev = base(n, kind)
@@ -1565,6 +1574,18 @@ def goldens():
                   action=BACKUP_POLICY_CREATE, request_id=REQ, trace_id=REQ)
         ev["details"] = {member: details}
         g["kind-" + member.replace("_", "-")] = ev
+    # WP-D3-19 task 2: CP-019 commits a namespace's limits generation 2, its T1 record the generation transaction's own
+    # audit.required event in outbox partition 0; actor the dispatch's principal, target the namespace
+    ev = base(83, K_NS_LIMITS_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "namespace", "resource_id": NAMESPACE},
+              action=NAMESPACE_LIMITS_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_namespace_limits_updated": {
+        "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
+        "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-namespace-limits-updated"] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -1958,6 +1979,13 @@ def refusals(g):
     mutate("refuse-bak-destination-kind-unspecified", "kind-bak-destination-granted",
            "Invalid(details.destination_kind)",
            lambda e: e["details"]["bak_destination_granted"].update(destination_kind=0))
+    # WP-D3-19 task 2: a limits record skipping a generation, or carrying anything but the key's 8-byte fingerprint
+    nsl = "mgt_namespace_limits_updated"
+    mutate("refuse-namespace-limits-skipped-generation", "kind-mgt-namespace-limits-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][nsl].update(to_generation=3))
+    mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))

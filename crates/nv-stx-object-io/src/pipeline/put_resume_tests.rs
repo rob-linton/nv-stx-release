@@ -68,6 +68,7 @@ fn req(c: &Case) -> PublishRequest<'_> {
         retention: Default::default(),
         writer: None,
         ec: None,
+        copies: None,
         release: None,
     }
 }
@@ -412,6 +413,7 @@ mod answered {
                         withdraw_chunks: std::slice::from_ref(ch),
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                     },
                 ))
                 .unwrap();

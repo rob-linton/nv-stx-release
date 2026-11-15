@@ -64,7 +64,7 @@ use nv_stx_encoded_store::store::{
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, ext, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c_combine, crc32c_of_blocks};
-use nv_stx_format::locator::decode_locator;
+use nv_stx_format::locator::{RecordLocatorV1, decode_locator};
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, verify_part, verify_root,
 };
@@ -696,6 +696,9 @@ struct Window {
     /// against the directory, opened by this opener (tag verified first) and only then copied into the lease and
     /// narrowed to the part sent ([`fetch_sealed`]).
     opener: Option<Arc<dyn RecordOpener>>,
+    /// Rob q125: the record's other copies this GET may read (a placement whose allocation the request has a scope
+    /// for), tried in order when the read of `req.locator` fails or does not verify ([`fetch_checked`]).
+    alternates: Vec<(RecordLocatorV1, Arc<StoreScope>)>,
 }
 
 /// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
@@ -711,8 +714,48 @@ type EcRef = Option<core::convert::Infallible>;
 mod ec;
 
 /// A window's read and verification, or (S4.12 slice 1) its record rebuilt from its stripe when that read fails or its
-/// pool is gone.
+/// pool is gone. Rob q125: a record with copies on other pools is read from the next copy when a copy's read fails (a
+/// store or device error) or does not verify (its checksum, its header or its whole check), in the directory's order;
+/// the GET fails only when every copy failed, with the last copy's error. A whole record's piece already recorded is
+/// never recorded twice (the whole check refuses that, fail closed), so a copy never splices into a released record.
 async fn fetch_checked<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    mut win: Window,
+) -> Result<Served, GetError> {
+    let alternates = core::mem::take(&mut win.alternates);
+    if alternates.is_empty() {
+        return fetch_copy(store, pool, win).await;
+    }
+    let mut out = fetch_copy(store, pool, win.clone()).await;
+    for (locator, scope) in alternates {
+        match &out {
+            Err(GetError::Store(e)) => {
+                tracing::warn!(
+                    err.code = %e.code(),
+                    record = ?win.req.record_id,
+                    "io.get: a copy's read failed; reading the record's next copy"
+                );
+            }
+            Err(GetError::Integrity(k)) => {
+                tracing::warn!(
+                    integrity = ?k,
+                    record = ?win.req.record_id,
+                    "io.get: a copy did not verify; reading the record's next copy"
+                );
+            }
+            _ => break,
+        }
+        let mut next = win.clone();
+        next.req.locator = locator;
+        next.store_scope = scope;
+        out = fetch_copy(store, pool, next).await;
+    }
+    out
+}
+
+/// One copy's read and verification ([`fetch_checked`]).
+async fn fetch_copy<S: EncodedStore>(
     store: &S,
     pool: &HostPool,
     win: Window,
@@ -1388,6 +1431,8 @@ struct PlannedRead {
     ec: EcRef,
     /// WP-M0-20 4c slice 2b: an encrypted record, read whole and opened by the engine's opener (see [`Window::opener`]).
     sealed: bool,
+    /// Rob q125: the record's other placements (copies on other pools), in the entry's order after `req.locator`.
+    alternates: Vec<RecordLocatorV1>,
 }
 
 /// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
@@ -1650,7 +1695,35 @@ impl<M: SnapshotSource> GetEngine<M> {
         let scopes: Vec<Arc<StoreScope>> = scopes.into_iter().map(Arc::new).collect();
         let mut chosen: Vec<Arc<StoreScope>> = Vec::with_capacity(plan.reads.len());
         let mut degraded: Vec<bool> = Vec::with_capacity(plan.reads.len());
-        for r in &plan.reads {
+        let mut failover: Vec<Vec<(RecordLocatorV1, Arc<StoreScope>)>> =
+            Vec::with_capacity(plan.reads.len());
+        let mut plan = plan;
+        let scope_of = |l: &RecordLocatorV1| {
+            scopes
+                .iter()
+                .find(|s| *s.allocation.as_bytes() == l.allocation_id)
+                .cloned()
+        };
+        for r in &mut plan.reads {
+            // Rob q125: a record with copies is read from its first placement this GET has a scope for (a copy whose
+            // pool is not open here is skipped); the copies after it stay its failover. With none, the answer is the
+            // first placement's, as before
+            let mut copies: Vec<(RecordLocatorV1, Arc<StoreScope>)> =
+                core::iter::once(r.req.locator)
+                    .chain(core::mem::take(&mut r.alternates))
+                    .filter_map(|l| scope_of(&l).map(|s| (l, s)))
+                    .collect();
+            if !copies.is_empty() {
+                let (l, _) = copies.remove(0);
+                if l != r.req.locator {
+                    tracing::debug!(
+                        record = ?r.req.record_id,
+                        "io.get: the record's first placement is not readable here; reading a copy"
+                    );
+                }
+                r.req.locator = l;
+            }
+            failover.push(copies);
             let loc = &r.req.locator;
             match scopes
                 .iter()
@@ -1744,7 +1817,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             .into_iter()
             .zip(chosen)
             .zip(degraded)
-            .map(|((p, store_scope), degraded)| {
+            .zip(failover)
+            .map(|(((p, store_scope), degraded), alternates)| {
                 // planning marks a record sealed only when the engine holds an opener (`expected_from_directory`)
                 let opener = if p.sealed {
                     Some(opener.clone().ok_or(GetError::Internal)?)
@@ -1766,6 +1840,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     ec: p.ec,
                     degraded,
                     opener,
+                    alternates,
                 })
             })
             .collect::<Result<_, GetError>>()?;
@@ -2317,8 +2392,13 @@ impl<M: SnapshotSource> GetEngine<M> {
         if entry.stored_length > self.slot_bytes {
             return Err(GetError::Unsupported(Unsupported::RecordLargerThanSlot));
         }
-        let placement = entry.placements.first().ok_or_else(dir)?;
-        let locator = decode_locator(&placement.locator).map_err(|_| dir())?;
+        // Rob q125: every placement is a copy of the record; the first is read, the others are its failover
+        let mut locators = entry
+            .placements
+            .iter()
+            .map(|p| decode_locator(&p.locator).map_err(|_| dir()));
+        let locator = locators.next().ok_or_else(dir)??;
+        let alternates = locators.collect::<Result<Vec<_>, GetError>>()?;
         let security_domain =
             SecurityDomainId::from_bytes(expected.facts.security_domain).map_err(|_| dir())?;
         let req = |range| ReadRequest {
@@ -2338,6 +2418,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 whole: None,
                 ec: None,
                 sealed: true,
+                alternates: alternates.clone(),
             });
             return Ok(());
         }
@@ -2355,6 +2436,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     whole: None,
                     ec: None,
                     sealed: false,
+                    alternates: alternates.clone(),
                 });
                 return Ok(());
             }
@@ -2378,6 +2460,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     whole: Some((Arc::clone(&pieces), i)),
                     ec: None,
                     sealed: false,
+                    alternates: alternates.clone(),
                 });
                 s = s.checked_add(n).ok_or(GetError::Internal)?;
             }
@@ -2407,6 +2490,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 whole: None,
                 ec: None,
                 sealed: false,
+                alternates: alternates.clone(),
             });
             s = next;
         }

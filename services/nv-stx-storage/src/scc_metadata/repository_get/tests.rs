@@ -16,8 +16,8 @@ use nv_stx_backup::destination::DestinationProfile;
 use nv_stx_cp_019_tikv_metadata::test_doubles::LbAdapterFixture;
 use nv_stx_cp_019_tikv_metadata::test_doubles::MemPolicyStore;
 use nv_stx_cp_019_tikv_metadata::test_doubles::backup_read::{
-    BUCKET, BUCKET_NAME, DEST, DEST_B, OTHER, OWNER, PSG, fixture, ns_a, repository, seed_bucket,
-    store,
+    BUCKET, BUCKET_NAME, DEST, DEST_B, OTHER, OWNER, POLICY, PSG, fixture, ns_a, policy_id,
+    repository, seed_bucket, store,
 };
 use nv_stx_mgmt_api::dispatch::{ScopeKind, ScopeRef};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HOST_METHOD_REPOSITORY_GET, Origin};
@@ -190,6 +190,74 @@ fn allow_the_root_reads_its_own_repository_object_byte_for_byte() {
             dispatch::REPOSITORY_GET_MAX_REPLY_BYTES
         )]
     );
+}
+
+/// Every stored row of `m`, keys as stored and values read back through a fresh snapshot (heads are not grouped in
+/// this world, so stored keys are the logical keys a snapshot reads).
+fn md_rows(m: &MemPolicyStore) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::{PolicySnapshot as _, PolicyStateStore as _};
+    let mut snap = run(m.snapshot()).unwrap();
+    m.stored_keys()
+        .into_iter()
+        .map(|k| {
+            let v = run(snap.get(k.clone())).unwrap();
+            (k, v)
+        })
+        .collect()
+}
+
+/// S4.18 B3a (SEAM-17 owner nv-stx's ruling (a), 16 November 2026, condition 4; the verify route ruling of 15 November,
+/// condition 2). ALLOW: a verify's storage half, the policy read and then the three repository reads of checkpoint 5
+/// (all answered 200), leaves the metadata store byte-identical, every key and every value, while it did open snapshots
+/// (the reads happened); no answer carries an ETag or an audit reference (nothing was committed).
+#[test]
+fn s418_b3a_a_verifys_reads_leave_md_state_byte_identical() {
+    let w = World::new();
+    let before = md_rows(&w.store);
+    assert!(!before.is_empty());
+    let opened = w.store.snapshots();
+    // the policy read CP-005 sends first (policy_get's own request shape)
+    let fx = fixture(None, true);
+    let policy_deps = crate::scc_metadata::policy_get::Deps {
+        store: &w.store,
+        stand_ins: &&fx,
+        admitted: true,
+    };
+    let get = DispatchRequest {
+        operation: dispatch::OPERATION_BACKUP_POLICY_GET.into(),
+        body: format!(r#"{{"policy_id":"{}"}}"#, policy_id(POLICY).to_text()).into_bytes(),
+        ..request("repository")
+    };
+    let p = crate::scc_metadata::policy_get::answer(
+        run(crate::scc_metadata::policy_get::serve(
+            &policy_deps,
+            &get,
+            clock(NOW, 0),
+        )),
+        &[0x41; 16],
+    );
+    assert_eq!(p.status, 200, "{}", String::from_utf8_lossy(&p.body));
+    assert_eq!((p.etag_revision, p.audit_ref.is_empty()), (None, true));
+    // then the three derived reads
+    let keys = [
+        "ckpt/0000000000000005.mf",
+        "ckpt/0000000000000005.seal",
+        "repository",
+    ];
+    let fake = Fake {
+        objects: keys
+            .iter()
+            .map(|k| (full(k), Ok(format!("NXBK {k}").into_bytes())))
+            .collect(),
+        ..Fake::default()
+    };
+    for k in keys {
+        let r = answer(read(&fake, w.serve(&request(k)).unwrap()), &[0x41; 16]);
+        assert_eq!(r.status, 200, "{k}");
+        assert_eq!((r.etag_revision, r.audit_ref.is_empty()), (None, true));
+    }
+    assert!(w.store.snapshots() > opened, "the reads opened snapshots");
+    assert_eq!(md_rows(&w.store), before, "MD state is byte-identical");
 }
 
 #[test]

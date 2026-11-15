@@ -169,6 +169,7 @@ pub fn tenant_row(m: &mut MemPolicyStore, root: u8, state: u32) {
             root_principal: vec![root; 16],
             state,
             state_generation: 4,
+            name: "acme".into(),
         },
     );
 }

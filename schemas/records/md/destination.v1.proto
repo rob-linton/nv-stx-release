@@ -2,7 +2,7 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-03 §3.6 record body for SEAM-16 §3.8 / §3.24 (S4.18 B3a; SEAM-16 owner ruling, 14 November 2026): Destination
-// `0x0E` (`schema_id` 0x0336, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by `dest_id:id128`.
+// `0x0E` (`schema_id` 0x033E, a pilot allocation in MD's 0x03xx range; `schema_version` 1), keyed by `dest_id:id128`.
 // One outbound connector destination of a namespace: the SEAM-12 EgressGrant it dials under and the subset of SEAM-16's
 // ConnectorEgressPolicy the broker enforces. A CP-005 backup destination (purpose E-11) carries the SEAM-24
 // DestinationProfile v1 as opaque bytes (field 16). Decode rules R1, R2 and R4 (§3.6.11); every refusal is
@@ -19,7 +19,7 @@ message SecretRef {
   uint64 version = 3; // >= 1
 }
 
-// 0x0336, family 0x0E.
+// 0x033E, family 0x0E.
 message Destination {
   bytes dest_id = 1;                // 16 B, never all-zero; equal to the key's dest_id
   bytes egress_grant = 2;           // SEAM-12 EgressGrantId (SEAM-02 0x0049 `xg`), 16 B, never all-zero

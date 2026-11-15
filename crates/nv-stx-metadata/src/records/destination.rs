@@ -1,5 +1,5 @@
 //! SEAM-03 §3.6 / SEAM-16 §3.8, §3.24 (S4.18 B3a; SEAM-16 owner nv-stx6's ruling of 14 November 2026): the Destination
-//! `0x0E` body v1 (`schema_id` 0x0336, a pilot allocation in MD's `0x03xx` range), the hand-written prost mirror of
+//! `0x0E` body v1 (`schema_id` 0x033E, a pilot allocation in MD's `0x03xx` range), the hand-written prost mirror of
 //! `schemas/records/md/destination.v1.proto`.
 //!
 //! One outbound connector destination of a namespace: the SEAM-12 `EgressGrant` it dials under and the subset of
@@ -24,7 +24,7 @@ use super::publication::{Body, bad, id};
 use crate::error::MdCodecError;
 
 /// `schema_id` of the Destination body (pilot allocation).
-pub const DESTINATION_SCHEMA_ID: u16 = 0x0336;
+pub const DESTINATION_SCHEMA_ID: u16 = 0x033E;
 /// `schema_version` of the Destination body.
 pub const DESTINATION_SCHEMA_VERSION: u16 = 1;
 

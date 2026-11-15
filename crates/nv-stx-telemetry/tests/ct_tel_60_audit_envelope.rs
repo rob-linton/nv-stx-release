@@ -725,6 +725,15 @@ impl Flat {
                     f.e(&format!("{p}destination_kind"), x.destination_kind);
                     f.b(&format!("{p}policy_id"), &x.policy_id);
                 }
+                Some(Details::MgtNamespaceLimitsUpdated(x)) => {
+                    let p = f.m("details.mgt_namespace_limits_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}key_fingerprint"), &x.key_fingerprint);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);
