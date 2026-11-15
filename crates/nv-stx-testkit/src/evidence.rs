@@ -1697,7 +1697,15 @@ mod tests {
         });
         // CT-TOP-50 (SEAM-11 INV-TOP-48): a two-card record no longer carries the one-card fixture's label
         m.dev_limitations.retain(|d| d != "single-card");
-        assert!(satisfies(&m, Level::MultiCard));
+        // WP-D4-02 task 1: two cards whose nodes state no target, tags, independence or fabric are not enough either
+        assert!(
+            !satisfies(&m, Level::MultiCard),
+            "two bare nodes never satisfy a multi-card CT"
+        );
+        assert!(satisfies(
+            &parse(&multi_card_record()).unwrap(),
+            Level::MultiCard
+        ));
         let mut n = r;
         n.outcome = Outcome::NoData;
         n.health_post.clear();
