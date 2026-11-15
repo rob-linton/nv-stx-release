@@ -543,6 +543,105 @@ fn s22_5db1_allow_start_on_the_latest_active_record_with_exec_start_from_the_rel
     assert_eq!(read_journal_epoch(&b.host).unwrap().get(), EPOCH);
 }
 
+/// ALLOW, journal-decided cp-020 (its activating then active `0x8032` records, its release's provider entrypoint, the
+/// accounts nvstx-cp020 and nvstx-lb): the management socket's unit file and the drop-ins are written, the management
+/// socket is started before the nvpv/1 socket, and the service drop-in names nv-stx-lb's uid (read from `/etc/passwd`)
+/// as the host and the agent's as the agent. node.toml is not read.
+#[test]
+fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
+    const EP20: &str = "nv-stx-cp-020-rack-telemetry";
+    let b = bed_of(
+        None,
+        &manifest("provider", "product-service-provider", EP20, &files(EP20)),
+    );
+    accounts(
+        &b.dir,
+        &format!(
+            "{CP023_PW}\nnvstx-cp020:x:987:987:x:/nonexistent:/usr/sbin/nologin\n\
+             nvstx-lb:x:986:986:x:/nonexistent:/usr/sbin/nologin\n"
+        ),
+        &format!("{CP023_GR}\nnvstx-cp020:x:987:\nnvstx-lb:x:986:\n"),
+    );
+    let exe = b.state.join(format!("releases/{}/bin/{EP20}", b.name));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    let inst = b.state.join("installations/cp-020");
+    std::fs::create_dir_all(&inst).unwrap();
+    mode(&inst, 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{}", b.name), inst.join("active")).unwrap();
+    write_journal(
+        &b,
+        &[(
+            1,
+            [
+                header(1),
+                mode_record(2, EPOCH, 1),
+                install_of(3, "cp-020", b.digest.0, InstallationState::Activating),
+                install_of(ACTIVE_SEQ, "cp-020", b.digest.0, InstallationState::Active),
+            ]
+            .concat(),
+        )],
+    );
+    let row = &INTERIM_PROVIDER_UNITS[2];
+    let m = row.mgmt.as_ref().unwrap();
+    put(
+        &b,
+        &request(
+            row.socket,
+            "start",
+            &b.digest.to_string(),
+            EPOCH,
+            ACTIVE_SEQ,
+        ),
+    );
+    let mut r = Rec {
+        service_dropin: dropin(&b, row.service),
+        ..rec(&b)
+    };
+    assert_eq!(run(&b, &mut r), Ok(Done::Executed));
+    assert_eq!(
+        r.calls,
+        [
+            Call::DaemonReload,
+            Call::StartMgmtSocket(m),
+            Call::StartSocket(row)
+        ]
+    );
+    let agent = b.host.agent.clone().unwrap().uid;
+    assert_ne!(agent, 986);
+    let want = format!(
+        "[Service]\nExecStart={}\nUser=nvstx-cp020\nGroup=nvstx-cp020\nEnvironment=NVSTX_PROVIDER_RELEASE_DIGEST={}\n\
+         Environment=NVSTX_PROVIDER_HOST_UID=986\nEnvironment=NVSTX_PROVIDER_AGENT_UID={agent}\n\
+         Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
+         [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n",
+        exec_start_of(&b, &format!("bin/{EP20}")),
+        b.name
+    );
+    assert_eq!(r.service_dropin_at_start, [Some(want.clone())]);
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.service)).unwrap(),
+        want
+    );
+    assert_eq!(
+        std::fs::read_to_string(dropin(&b, row.socket)).unwrap(),
+        "[Socket]\nSocketUser=nvstx-cp020\nSocketGroup=nvstx-lb\n"
+    );
+    let unit = std::fs::read_to_string(
+        b.dir
+            .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket"),
+    )
+    .unwrap();
+    assert!(
+        unit.contains("\nSocketUser=nvstx-cp020\nSocketGroup=nvstx-agent\n"),
+        "{unit}"
+    );
+    assert!(
+        unit.contains("\nListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock\n"),
+        "{unit}"
+    );
+    assert_eq!(result(&b)["outcome"], "executed");
+}
+
 /// S2.2 5d-b-1 ALLOW: Stop on a latest record that is not active (removed, failed, revoked, activating) stops the
 /// socket then the service and writes no drop-in. It needs neither node.toml, nor the admitted release, nor the epoch.
 #[test]
@@ -796,17 +895,45 @@ fn the_core_upgrade_record_at_a_journal_seq_is_read_whole() {
 // DENY: the unit and the record
 
 /// S2.2 5d-b-1 DENY: a hostable unit that is not the instance of the record at `journal_seq` (cp-020 against cp-023's
-/// record), for Start and Stop. Since the merge with #1808 the helper's units come from the compiled provider-unit
-/// table, which has no cp-020 row, so the cp-020 unit is refused by the unit rule before the record is read (the
-/// expectation this merge changed: it was "unit instance cp-020 is not the instance cp-023").
+/// record, with a cp-020 record in the journal so the journal decides cp-020), for Start and Stop. cp-020 has a
+/// compiled unit row (its management socket), so its unit passes the unit rule and is refused by the record binding,
+/// the expectation from before the merge with #1808. cp-006, hostable with no row, is still refused by the unit rule.
 #[test]
 fn s22_5db1_deny_a_unit_that_is_not_the_records_instance() {
     for op in ["start", "stop"] {
         let b = bed();
+        write_journal(
+            &b,
+            &[(
+                1,
+                [
+                    journal(&b, EPOCH),
+                    install_of(5, "cp-020", b.digest.0, InstallationState::Active),
+                ]
+                .concat(),
+            )],
+        );
         put(
             &b,
             &request(
                 "nv-stx-provider@cp-020.socket",
+                op,
+                &b.digest.to_string(),
+                EPOCH,
+                ACTIVE_SEQ,
+            ),
+        );
+        denied(&b, "unit instance cp-020 is not the instance cp-023");
+        assert!(
+            !b.dir
+                .join("usr/local/lib/systemd/system/nv-stx-provider-mgmt@cp-020.socket")
+                .exists()
+        );
+        let b = bed();
+        put(
+            &b,
+            &request(
+                "nv-stx-provider@cp-006.socket",
                 op,
                 &b.digest.to_string(),
                 EPOCH,
@@ -1766,10 +1893,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
     // even with an account named as %i would format it
     accounts(
         &b.dir,
-        "nvstx-cp020:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
-        "nvstx-cp020:x:988:\n",
+        "nvstx-cp006:x:988:988:x:/nonexistent:/usr/sbin/nologin\n",
+        "nvstx-cp006:x:988:\n",
     );
-    for instance in ["cp-020", "cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
+    for instance in ["cp-006", "cp-0230", "CP-023", "cp-023 ", ""] {
         let e = service_account(&b.host.root, uid, instance).unwrap_err();
         assert!(
             e.detail
@@ -1782,9 +1909,10 @@ fn ct_dep_40_an_instance_outside_the_compiled_table_has_no_service_account() {
         nv_stx_config::bootstrap::interim_provider_service_account("cp-023"),
         Some(("nvstx-cp023", "nvstx-cp023"))
     );
+    // cp-020's row (its management socket) has its §3.2 account
     assert_eq!(
         nv_stx_config::bootstrap::interim_provider_service_account("cp-020"),
-        None
+        Some(("nvstx-cp020", "nvstx-cp020"))
     );
     // S4.22 S2a: cp-006 is hostable but its unit drop-ins are packaging (out of the slice), so it has none either
     assert_eq!(

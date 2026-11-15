@@ -102,7 +102,9 @@ pub const INSTANCES: [Instance; 3] = [
         name: "cp-020",
         select: Selector::Cp("CP-020"),
         kind: ProductServiceKind::General,
-        sysusers: None,
+        sysusers: Some(include_bytes!(
+            "../../../packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf"
+        )),
     },
     Instance {
         name: "authn-reference",

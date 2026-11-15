@@ -21,10 +21,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_config::bootstrap::{interim_provider_account_groups, interim_provider_service_account};
 use nv_stx_config::core_layout::{
     AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, CORE_ACCOUNT_NAMES, DirSpec,
-    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers,
-    parse_tmpfiles,
+    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_release_sysusers,
+    parse_sysusers, parse_tmpfiles,
 };
 
 fn read_packaging(rel: &str) -> String {
@@ -640,4 +641,38 @@ fn ct_dep_80_sysusers_spec_lists_the_agent_memberships() {
             group: group.into(),
         }));
     }
+}
+
+/// cp-020's release fragment against the ceiling the helper derives from the compiled tables (SEAM-19 §3.4 accounts
+/// table: `nvstx-cp020`, no supplementary group, written out here). ALLOW: the shipped
+/// `packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf` is `nvstx-cp020` in no group. DENY: the same account
+/// joining any group, including the one `nvstx-cp023` may join, and another account's `u` line, are refused.
+#[test]
+fn ct_dep_80_cp020_release_fragment_is_its_account_in_no_group() {
+    let path = format!(
+        "{}/../../packaging/providers/cp-020/sysusers.d/nv-stx-provider.conf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let shipped = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("harness: {path} is unreadable (NO DATA): {e}"));
+    let (user, group) = interim_provider_service_account("cp-020").unwrap();
+    assert_eq!((user, group), ("nvstx-cp020", "nvstx-cp020"));
+    let allowed = interim_provider_account_groups("cp-020").unwrap();
+    assert!(allowed.is_empty(), "{allowed:?}");
+    let a = parse_release_sysusers(&shipped, user, allowed).unwrap();
+    assert_eq!(a.name, "nvstx-cp020");
+    assert_eq!(a.gecos.as_deref(), Some("nv-stx provider cp-020"));
+    assert!(a.groups.is_empty(), "{:?}", a.groups);
+    for g in [
+        "nvstx-mdadmin",
+        "nvstx-agent",
+        "nvstx-telemetry",
+        "nvstx-lb",
+    ] {
+        let text = format!("u nvstx-cp020 - - - -\nm nvstx-cp020 {g}\n");
+        let e = parse_release_sysusers(text.as_bytes(), user, allowed).unwrap_err();
+        assert_eq!((e.line, e.rule), (2, FragmentRule::UnknownAccount), "{g}");
+    }
+    let e = parse_release_sysusers(b"u nvstx-cp023 - - - -\n", user, allowed).unwrap_err();
+    assert_eq!((e.line, e.rule), (1, FragmentRule::UnknownAccount));
 }
