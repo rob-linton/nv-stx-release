@@ -1023,8 +1023,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
     }
 
-    /// S4.12 slice 1: writes this PUT as one erasure-coded stripe (`PutSession::set_ec`, which applies it only to a
-    /// whole body of exactly `k` records written on the shared lane, never to a held or striped one); called right after
+    /// S4.12 slice 1: writes this PUT as erasure-coded stripes (`PutSession::set_ec`, which applies it only to a whole
+    /// body of `n × k` records, S4.12b A2 over one page too, never to a held, chained or striped one); called right after
     /// `accept` and the bench hold, before any window and before [`Self::set_stripe`]. Whether it applies.
     ///
     /// # Errors
@@ -1044,6 +1044,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if on && self.deferring_last {
             self.deferring = false;
             self.deferring_last = false;
+        }
+        // S4.12b A2: a coded body over one page writes nothing on its stream (its stripes go to each pool's shared lane),
+        // so it has no stream segment to name or reclaim when it ends (`stream_release`); its abandoned records are
+        // orphans for CP-017's sweep, as a one-page coded PUT's are
+        if on {
+            self.stream = self.ingest.as_ref().and_then(PutSession::stream);
         }
         Ok(on)
     }

@@ -107,6 +107,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
+#[cfg(feature = "dev-gate")]
+mod repository_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -4538,10 +4542,19 @@ impl<S: ExecSource> SessionExec<S> {
             });
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
+        // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
+        // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
+        #[cfg(feature = "bed-config-source")]
+        let own = self.host.bench.as_ref().and_then(|_| {
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
+        });
+        #[cfg(not(feature = "bed-config-source"))]
+        let own: Option<nv_stx_types::id::NodeId> = None;
         match self.host.rt.block_on(delete_bucket_fenced(
             self.host.meta.authority(),
             &req,
             others.as_deref().unwrap_or(&[]),
+            own,
         )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
@@ -5163,7 +5176,7 @@ impl<S: ExecSource> SessionExec<S> {
         let done = delete_commit(
             self.host.meta.authority(),
             &self.host.rt,
-            self.host.failpoints.at(&key),
+            self.host.failpoints.at(&a.ctx, bucket, &key),
             &self.host.reclaim,
             &self.host.sealer,
             cap,
