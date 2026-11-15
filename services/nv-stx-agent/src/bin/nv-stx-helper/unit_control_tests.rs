@@ -639,6 +639,10 @@ fn cp020_journal_start_starts_the_mgmt_socket_before_nvpv_with_both_uids() {
         unit.contains("\nListenStream=/run/nv-stx/provider-mgmt/%i/mgmt.sock\n"),
         "{unit}"
     );
+    // a stopped management socket unlinks its file, like the nvpv/1 template's (no stale socket in /run)
+    assert!(unit.contains("\nRemoveOnStop=yes\n"), "{unit}");
+    assert!(unit.contains("\nSocketMode=0660\n"), "{unit}");
+    assert!(!unit.contains("[Install]"), "{unit}");
     assert_eq!(result(&b)["outcome"], "executed");
 }
 
