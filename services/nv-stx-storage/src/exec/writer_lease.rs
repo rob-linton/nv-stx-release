@@ -34,8 +34,10 @@
 //!   record it read and CASes this process's entry Active when it passes ([`WriterLease::active`]); until then the
 //!   node's cross-node serving waits on the record's UNKNOWN members ([`WriterLease::cross_node_gated`]).
 //!
-//! Slices C2 (holders publish after the bound or at a fence, needs slice B) and C3 (quarantine of a returning fenced
-//! node) build on this row.
+//! - **Release and return** (S6.23 M6a, `super::membership::release_pass`): each renewed pass of a joined process also
+//!   observes the other members and releases one silent for T; a process whose row its release fenced re-acquires it
+//!   at a new generation ([`LeasePort::rejoin`]) only when [`WriterLease::allow_rejoin`] was set (its start replay left
+//!   no pending ack), else it stops for good as before (M6b).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -105,6 +107,20 @@ pub(crate) trait LeasePort: Send + Sync {
         generation: u64,
         expected: Option<u64>,
     ) -> Result<LeaseCas, NvStxError>;
+    /// S6.23 M6a: acquires `node`'s row over the fence its release wrote, only while its membership entry is Fenced
+    /// (CP-019 `bed_rejoin_member_lease`); a port without it answers [`LeaseCas::Fenced`] (no rejoin).
+    ///
+    /// # Errors
+    /// As [`Self::acquire`].
+    fn rejoin(
+        &self,
+        _node: NodeId,
+        _instance: [u8; 16],
+        _ttl_ms: u32,
+        _renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Fenced)
+    }
 }
 
 /// What [`WriterLease::renew_once`] did.
@@ -166,6 +182,15 @@ pub(crate) struct WriterLease {
     watch: super::membership::LeaseWatch,
     /// S6.23 M7: a record above this binary's protocol was seen (its ERROR line is written once).
     protocol_refused: AtomicBool,
+    /// S6.23 M6a: the other members' activity as this process's release observer last saw it.
+    release_watch: super::membership::ReleaseWatch,
+    /// S6.23 M6a: releases this process committed (each one PROVISIONAL loss report).
+    releases: AtomicU64,
+    /// S6.23 M6a: this process's start replay left no pending ack, so a fenced row may be re-acquired (the rejoin).
+    rejoin: AtomicBool,
+    /// S6.23 M6a: the last loss report this process emitted (tests).
+    #[cfg(test)]
+    last_release: Mutex<Option<super::membership::LossReport>>,
 }
 
 impl core::fmt::Debug for WriterLease {
@@ -231,6 +256,11 @@ impl WriterLease {
             serving: Mutex::new(super::membership::Serving::Clear),
             watch: super::membership::LeaseWatch::default(),
             protocol_refused: AtomicBool::new(false),
+            release_watch: super::membership::ReleaseWatch::default(),
+            releases: AtomicU64::new(0),
+            rejoin: AtomicBool::new(false),
+            #[cfg(test)]
+            last_release: Mutex::new(None),
         }
     }
 
@@ -370,6 +400,42 @@ impl WriterLease {
         &self.watch
     }
 
+    /// S6.23 M6a: the release observer's memory.
+    pub(crate) fn release_watch(&self) -> &super::membership::ReleaseWatch {
+        &self.release_watch
+    }
+
+    /// S6.23 M6a: a release this process committed: its loss report is emitted and counted.
+    pub(crate) fn note_release(&self, report: super::membership::LossReport) {
+        self.releases.fetch_add(1, Ordering::Relaxed);
+        report.emit();
+        #[cfg(test)]
+        {
+            *self
+                .last_release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(report);
+        }
+    }
+
+    /// S6.23 M6a: the releases this process committed, and the last one's loss report.
+    #[cfg(test)]
+    pub(crate) fn releases(&self) -> (u64, Option<super::membership::LossReport>) {
+        (
+            self.releases.load(Ordering::Relaxed),
+            self.last_release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    /// S6.23 M6a: this process's start replay left no pending ack: if its row was fenced by a release, its acquire
+    /// rejoins at a new generation instead of stopping for good (set before its first acquire).
+    pub(crate) fn allow_rejoin(&self) {
+        self.rejoin.store(true, Ordering::Release);
+    }
+
     /// S6.23 M2: this process's own membership entry committed Joining at its lease generation.
     pub(crate) fn note_joined(&self) {
         self.joined.store(true, Ordering::Release);
@@ -440,7 +506,17 @@ impl WriterLease {
         let renew_ms = u32::try_from(self.renew.as_millis()).unwrap_or(u32::MAX);
         let acquiring = h.generation == 0;
         let answer = if acquiring {
-            port.acquire(self.node, self.instance, ttl_ms, renew_ms)
+            match port.acquire(self.node, self.instance, ttl_ms, renew_ms) {
+                // S6.23 M6a, the return of a released node with no pending ack: a new generation over the fence
+                Ok(LeaseCas::Fenced) if self.rejoin.load(Ordering::Acquire) => {
+                    tracing::info!(
+                        "S6.23 M6a: this node was released and its start replay left no pending ack: it rejoins at a \
+                         new lease generation"
+                    );
+                    port.rejoin(self.node, self.instance, ttl_ms, renew_ms)
+                }
+                a => a,
+            }
         } else {
             port.renew(self.node, self.instance, h.generation, h.expected)
         };
@@ -573,7 +649,13 @@ pub(crate) fn renew_and_join(
         && !lease.joined()
         && let Some(j) = join
     {
-        match super::membership::join_once(j, lease.node(), lease.generation(), &*lease.clock) {
+        match super::membership::join_once_as(
+            j,
+            lease.node(),
+            lease.generation(),
+            &*lease.clock,
+            lease.rejoin.load(Ordering::Acquire),
+        ) {
             Ok(()) => {
                 lease.note_joined();
                 tracing::info!(
@@ -614,6 +696,15 @@ pub(crate) fn renew_and_join(
                     } else if r == Renewal::Renewed {
                         super::membership::activate(lease, j, rec.as_ref());
                     }
+                }
+                // S6.23 M6a: a joined process holding its renewed lease observes the others and releases one silent
+                // for T (never above this binary's protocol)
+                if r == Renewal::Renewed
+                    && lease.joined()
+                    && let Some(stored) = &rec
+                    && stored.0.protocol_floor <= super::membership::MEMBERSHIP_PROTOCOL
+                {
+                    super::membership::release_pass(lease, j, stored);
                 }
             }
             Err(e) => {
@@ -680,6 +771,22 @@ impl LeasePort for MdLease {
                 self.meta
                     .authority()
                     .bed_renew_member_lease(node, instance, generation, expected),
+            )
+            .map(cas_of)
+    }
+
+    fn rejoin(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        self.rt
+            .block_on(
+                self.meta
+                    .authority()
+                    .bed_rejoin_member_lease(node, instance, ttl_ms, renew_ms),
             )
             .map(cas_of)
     }

@@ -1712,6 +1712,137 @@ fn s623_m2_m8_cluster_membership_is_a_revision_cas_of_own_entries_only() {
     );
 }
 
+/// S6.23 M6a: `release_apply`, the pure half of `bed_release_member` (the pessimistic transaction around it reads the
+/// keys locked, puts the bytes and commits). ALLOW: X releases Y, unchanged since the observation: the record at the next
+/// revision with Y Fenced at its lease generation and the epoch + 1, Y's lease row fenced, its window row settled and
+/// departed at `s`, the listed buckets counted. Refused, nothing written (`Changed`): the record at another revision, the
+/// lease or window row at another revision than observed, Y already Fenced. DENY (M8): a release by Y itself or by a
+/// Declared member is `MD_SCOPE_VIOLATION`.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_m6a_release_apply_writes_only_over_the_observation() {
+    use nv_stx_metadata::records::cluster_membership::{
+        ClusterMembership, Member, cluster_membership_key, decode_cluster_membership,
+    };
+    use nv_stx_metadata::records::node_window::{NODE_WINDOW_DEPARTED, NodeWindow};
+    const X: [u8; 16] = [0x58; 16];
+    const Y: [u8; 16] = [0x59; 16];
+    const Z: [u8; 16] = [0x5A; 16];
+    let joining = |n: [u8; 16], g: u64| Member {
+        node: n.to_vec(),
+        state: MemberState::Joining as i32,
+        instance_generation: g,
+        protocol: 1,
+        fenced_at_generation: 0,
+    };
+    let rec = ClusterMembership {
+        cluster_epoch: 3,
+        protocol_floor: 1,
+        created_on_empty: true,
+        members: vec![joining(X, 1), joining(Y, 4), Member::seeded(Z)],
+    };
+    let rkey = cluster_membership_key().unwrap();
+    let rval = encode_cluster_membership(&rkey, &rec, 7).unwrap();
+    let lkey = member_lease_key(&Y).unwrap();
+    let lease = MemberLease {
+        node: Y.to_vec(),
+        instance: vec![0xA1; 16],
+        generation: 5,
+        renew_seq: 2,
+        ttl_ms: 20_000,
+        renew_ms: 5_000,
+        fenced_at_generation: 0,
+    };
+    let lval = encode_member_lease(&lkey, &lease, 11).unwrap();
+    let ns = NamespaceScope {
+        tenant: nv_stx_types::id::TenantId::from_bytes([0x31; 16]).unwrap(),
+        namespace: nv_stx_types::id::NamespaceId::from_bytes([0x32; 16]).unwrap(),
+    };
+    let wkey = {
+        use nv_stx_metadata::authority::NamespaceKey as _;
+        NodeWindowKey {
+            node: nv_stx_types::id::NodeId::from_bytes(Y).unwrap(),
+        }
+        .encode_in(&ns)
+        .unwrap()
+    };
+    let row = NodeWindow {
+        node: Y.to_vec(),
+        s: 50,
+        mark: 40,
+        buckets: vec![vec![1; 16], vec![2; 16]],
+        epoch: 2,
+        seen: 30,
+        features: 0,
+    };
+    let wval = node_window_value(&ns, &wkey, &row, 9).unwrap();
+    let windows = vec![(ns, wkey.clone(), Some(wval))];
+    let seen = (Some(11), vec![Some(9)]);
+    let apply =
+        |rval: &[u8], writer: [u8; 16], expected: u64, seen: (Option<u64>, Vec<Option<u64>>)| {
+            release_apply(
+                (&rkey, Some(rval)),
+                (&lkey, Some(&lval)),
+                &windows,
+                &writer,
+                &Y,
+                expected,
+                seen,
+                100,
+            )
+        };
+    // ALLOW
+    let (out, writes) = apply(&rval, X, 7, seen.clone()).unwrap();
+    assert_eq!(
+        out,
+        ReleaseOutcome::Released {
+            cluster_epoch: 4,
+            pending_buckets: 2
+        }
+    );
+    assert_eq!(writes.len(), 3);
+    let (new, rev) = decode_cluster_membership(&rkey, &writes[0].1).unwrap();
+    let y = new.member(&Y).unwrap();
+    assert_eq!(
+        (
+            rev,
+            y.member_state(),
+            y.fenced_at_generation,
+            y.instance_generation
+        ),
+        (8, MemberState::Fenced, 5, 5)
+    );
+    let (l, lrev) = decode_member_lease(&lkey, &writes[1].1).unwrap();
+    assert_eq!((l.fenced_at_generation, lrev), (5, 12));
+    let w = decode_record::<NodeWindow>(&wkey, &writes[2].1).unwrap();
+    assert!(w.record.buckets.is_empty() && w.record.features & NODE_WINDOW_DEPARTED != 0);
+    assert_eq!((w.record.s, w.record.mark, w.revision), (100, 100, 10));
+    // Changed: another record revision, a renewal or a row write since the observation, an already fenced victim
+    for (expected, seen) in [
+        (6, seen.clone()),
+        (7, (Some(12), vec![Some(9)])),
+        (7, (Some(11), vec![Some(10)])),
+        (7, (Some(11), vec![None])),
+    ] {
+        assert_eq!(
+            apply(&rval, X, expected, seen).unwrap(),
+            (ReleaseOutcome::Changed, Vec::new())
+        );
+    }
+    let fenced = encode_cluster_membership(&rkey, &new, 7).unwrap();
+    assert_eq!(
+        apply(&fenced, X, 7, seen.clone()).unwrap().0,
+        ReleaseOutcome::Changed
+    );
+    // DENY (M8): the victim itself, a Declared member
+    for writer in [Y, Z] {
+        assert_eq!(
+            apply(&rval, writer, 7, seen.clone()).map_err(|e| e.code()),
+            Err(md::MD_SCOPE_VIOLATION)
+        );
+    }
+}
+
 /// S6.23 J1a, the pure half of `bed_put_node_window`'s listing check: only the buckets a write ADDS to the row are read
 /// for update (a rewrite of the same listing, or a drop, reads none), and only an `Active` bucket record admits one.
 /// DENY: absent, `Deleting`. ALLOW: `Active`. The commit-time conflict with DeleteBucket is TiKV's (Lock write on the

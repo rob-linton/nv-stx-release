@@ -69,8 +69,8 @@ use nv_stx_metadata::records::binding_settings::{
 };
 #[cfg(feature = "bed-config-source")]
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, check_own_change, cluster_membership_key, decode_cluster_membership,
-    encode_cluster_membership,
+    ClusterMembership, MemberState, check_own_change, check_release, cluster_membership_key,
+    decode_cluster_membership, encode_cluster_membership, released_record,
 };
 use nv_stx_metadata::records::credential::S3CredentialBody;
 use nv_stx_metadata::records::index::IndexDefinition;
@@ -1804,6 +1804,134 @@ pub(crate) fn member_lease_apply(
     }
 }
 
+/// BED ONLY (S6.23 M6a): one member's activity as a release observer reads it ([`TikvAuthority::bed_member_activity`]):
+/// its MemberLease `0x21` row and its NodeWindow `0x1B` row in each namespace asked, each with its record revision.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberActivity {
+    /// The lease row and its revision (`None`: no row).
+    pub lease: Option<(MemberLease, u64)>,
+    /// The window row and its revision per namespace asked, in order (`None`: no row).
+    pub windows: Vec<Option<(NodeWindow, u64)>>,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl MemberActivity {
+    /// The revisions alone: what a release compares with what it re-reads.
+    #[must_use]
+    pub fn revisions(&self) -> (Option<u64>, Vec<Option<u64>>) {
+        (
+            self.lease.as_ref().map(|(_, r)| *r),
+            self.windows
+                .iter()
+                .map(|w| w.as_ref().map(|(_, r)| *r))
+                .collect(),
+        )
+    }
+}
+
+/// BED ONLY (S6.23 M6a): what [`TikvAuthority::bed_release_member`] did.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseOutcome {
+    /// Committed: the victim is Fenced at `cluster_epoch`; its settled window rows listed `pending_buckets` buckets.
+    Released {
+        /// The record's new cluster epoch.
+        cluster_epoch: u64,
+        /// The buckets its settled rows listed (each may hold acks of the victim that are not published).
+        pending_buckets: usize,
+    },
+    /// The record, the victim's entry, its lease row or a window row changed since the observation: nothing written.
+    Changed,
+}
+
+/// BED ONLY (S6.23 M6a): the pure half of [`TikvAuthority::bed_release_member`] over the values read locked: the record
+/// (`(key, value)`), the victim's lease row and its window rows (`(scope, key, value)` per namespace). Refuses
+/// ([`ReleaseOutcome::Changed`]) unless the record is at `expected` and every revision equals `seen`'s, then writes the
+/// record as [`released_record`] at the lease row's generation (0 without one) under [`check_release`], the lease row
+/// fenced at its generation, and each window row [`NodeWindow::settled_by_release`] at TSO `s`, each at its next revision.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` (the M8 release rule), `MD_VALUE_MALFORMED` (a stored value that does not decode, never
+/// overwritten), the codec's.
+#[cfg(feature = "bed-config-source")]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn release_apply(
+    record: (&[u8], Option<&[u8]>),
+    lease: (&[u8], Option<&[u8]>),
+    windows: &[(NamespaceScope, Vec<u8>, Option<Vec<u8>>)],
+    writer: &[u8; 16],
+    victim: &[u8; 16],
+    expected: u64,
+    seen: (Option<u64>, Vec<Option<u64>>),
+    s: u64,
+) -> Result<(ReleaseOutcome, Vec<(Vec<u8>, Vec<u8>)>), MdError> {
+    let changed = Ok((ReleaseOutcome::Changed, Vec::new()));
+    let Some((old, rev)) = record
+        .1
+        .map(|v| decode_cluster_membership(record.0, v))
+        .transpose()?
+    else {
+        return changed;
+    };
+    let row = lease
+        .1
+        .map(|v| decode_member_lease(lease.0, v))
+        .transpose()?;
+    let mut rows = Vec::with_capacity(windows.len());
+    for (_, k, v) in windows {
+        rows.push(
+            v.as_deref()
+                .map(|v| decode_record::<NodeWindow>(k, v).map(|r| (r.record, r.revision)))
+                .transpose()?,
+        );
+    }
+    let now = (
+        row.as_ref().map(|(_, r)| *r),
+        rows.iter().map(|w| w.as_ref().map(|(_, r)| *r)).collect(),
+    );
+    // SEAM-03 INV-MD-16: written only over exactly what the observer saw unchanged for T
+    if rev != expected || now != seen {
+        return changed;
+    }
+    let fenced_at = row.as_ref().map_or(0, |(r, _)| r.generation);
+    let Some(new) = released_record(&old, victim, fenced_at) else {
+        return changed;
+    };
+    check_release(&old, &new, writer, victim)?;
+    let mut writes = Vec::new();
+    let next = |r: u64| r.checked_add(1).ok_or_else(malformed);
+    writes.push((
+        record.0.to_vec(),
+        encode_cluster_membership(record.0, &new, next(rev)?)?,
+    ));
+    if let Some((mut r, lrev)) = row {
+        r.fenced_at_generation = r.generation;
+        writes.push((
+            lease.0.to_vec(),
+            encode_member_lease(lease.0, &r, next(lrev)?)?,
+        ));
+    }
+    let mut pending_buckets = 0usize;
+    for ((scope, k, _), w) in windows.iter().zip(rows) {
+        if let Some((w, wrev)) = w {
+            pending_buckets = pending_buckets.saturating_add(w.buckets.len());
+            let settled = w.settled_by_release(s);
+            writes.push((
+                k.clone(),
+                node_window_value(scope, k, &settled, next(wrev)?)?,
+            ));
+        }
+    }
+    Ok((
+        ReleaseOutcome::Released {
+            cluster_epoch: new.cluster_epoch,
+            pending_buckets,
+        },
+        writes,
+    ))
+}
+
 /// BED ONLY (S6.23 M2/M8): the pure half of [`TikvAuthority::bed_put_cluster_membership`] over the `stored` value bytes
 /// at `key`: the stored record is decoded (a record that does not decode is refused, never overwritten), the write is
 /// a revision CAS (`expected` `None`: the record must be absent; another revision is `MD_CONFLICT`), then `writer`'s
@@ -2396,6 +2524,172 @@ impl TikvAuthority {
                 Err(map_client_error(&e, None))
             }
         }
+    }
+
+    /// BED ONLY (S6.23 M6a, the release observer): each of `nodes`' [`MemberActivity`] over `namespaces`, read at one
+    /// fresh snapshot, and that snapshot's TSO (its physical part is the observer's clock: TiKV time, design rev 2 §3 M6).
+    /// `nodes.len() * (1 + namespaces.len())` point reads.
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` past 256 nodes; a zero ID; a row that does not decode; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_member_activity(
+        &self,
+        nodes: &[nv_stx_types::id::NodeId],
+        namespaces: &[NamespaceScope],
+    ) -> Result<(u64, Vec<MemberActivity>), MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        // SEAM-03 INV-MD-08: bounded by the record's own member bound
+        if nodes.len() > nv_stx_metadata::records::cluster_membership::MEMBERS_MAX {
+            return Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build());
+        }
+        let (ts, mut snap) = self.snapshot_at(None).await?;
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let key = member_lease_key(node.as_bytes())?;
+            let lease = match PolicySnapshot::get(&mut snap, key.clone()).await? {
+                None => None,
+                Some(v) => Some(decode_member_lease(&key, &v)?),
+            };
+            let mut windows = Vec::with_capacity(namespaces.len());
+            for scope in namespaces {
+                let k = NodeWindowKey { node: *node }.encode_in(scope)?;
+                windows.push(match PolicySnapshot::get(&mut snap, k.clone()).await? {
+                    None => None,
+                    Some(v) => {
+                        let r = decode_record::<NodeWindow>(&k, &v)?;
+                        Some((r.record, r.revision))
+                    }
+                });
+            }
+            out.push(MemberActivity { lease, windows });
+        }
+        Ok((ts, out))
+    }
+
+    /// BED ONLY (S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): releases `victim` by `writer` (a joined storage
+    /// node) in ONE pessimistic transaction: the record, the victim's lease row and its window rows in `namespaces` are
+    /// read locked (an absent key too), and [`release_apply`] writes, only when nothing changed since `seen` (the
+    /// observation) and the record is still at `expected`: the victim's entry Fenced at its lease generation with the
+    /// cluster epoch + 1 (M8's release rule), its lease row fenced, its window rows settled and departed at this
+    /// transaction's start TSO. Nothing is deleted. An unknown commit outcome is the store's error: the caller's next
+    /// pass re-reads.
+    ///
+    /// # Errors
+    /// As [`release_apply`]; `MD_CONFLICT` for a racing writer; the metadata store's.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_release_member(
+        &self,
+        writer: nv_stx_types::id::NodeId,
+        victim: nv_stx_types::id::NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+        namespaces: &[NamespaceScope],
+    ) -> Result<ReleaseOutcome, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        if seen.windows.len() != namespaces.len() {
+            return Err(malformed());
+        }
+        let rkey = cluster_membership_key()?;
+        let lkey = member_lease_key(victim.as_bytes())?;
+        let wkeys = namespaces
+            .iter()
+            .map(|s| NodeWindowKey { node: victim }.encode_in(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let active = self.gc_enter()?;
+        let mut txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let s = txn.start_timestamp().version();
+        if let Some(a) = &active {
+            a.started(s);
+        }
+        let mut read = Vec::with_capacity(2 + wkeys.len());
+        for k in std::iter::once(&rkey).chain([&lkey]).chain(&wkeys) {
+            match txn.get_for_update(k.clone()).await {
+                Ok(v) => read.push(v),
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(map_client_error(&e, None));
+                }
+            }
+        }
+        let mut read = read.into_iter();
+        let (r, l) = (read.next().flatten(), read.next().flatten());
+        let windows: Vec<_> = namespaces
+            .iter()
+            .zip(wkeys)
+            .zip(read)
+            .map(|((s, k), v)| (*s, k, v))
+            .collect();
+        let applied = release_apply(
+            (&rkey, r.as_deref()),
+            (&lkey, l.as_deref()),
+            &windows,
+            writer.as_bytes(),
+            victim.as_bytes(),
+            expected,
+            seen.revisions(),
+            s,
+        );
+        let (outcome, writes) = match applied {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(e);
+            }
+        };
+        if writes.is_empty() {
+            let _ = txn.rollback().await;
+            return Ok(outcome);
+        }
+        for (k, v) in writes {
+            if let Err(e) = txn.put(k, v).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        }
+        match txn.commit().await {
+            Ok(_) => Ok(outcome),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        }
+    }
+
+    /// BED ONLY (S6.23 M6a, the return of a released node): acquires `node`'s MemberLease row over the fence its release
+    /// wrote ([`nv_stx_metadata::records::member_lease::rejoin_step`]: the next generation, unfenced), only while the
+    /// node's ClusterMembership entry is Fenced (a release committed; else [`MemberLeaseCas::Fenced`], nothing written).
+    /// Storage asks only from a process whose start replay left no pending ack. The entry stays Fenced until this node
+    /// itself rejoins, so the record is read at a fresh snapshot before the lease transaction.
+    ///
+    /// # Errors
+    /// As [`Self::bed_acquire_member_lease`]; a record that does not decode.
+    #[cfg(feature = "bed-config-source")]
+    pub async fn bed_rejoin_member_lease(
+        &self,
+        node: nv_stx_types::id::NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<MemberLeaseCas, MdError> {
+        let n = *node.as_bytes();
+        let fenced = self.bed_cluster_membership().await?.is_some_and(|(r, _)| {
+            r.member(&n)
+                .is_some_and(|m| m.member_state() == MemberState::Fenced)
+        });
+        if !fenced {
+            return Ok(MemberLeaseCas::Fenced);
+        }
+        self.member_lease_cas(node, move |stored| {
+            nv_stx_metadata::records::member_lease::rejoin_step(
+                stored, &n, &instance, ttl_ms, renew_ms,
+            )
+        })
+        .await
     }
 
     /// Storage's crash replay's lock sweep (the bench (A) crash replay, XO 9 November 2026; every build since S1.23

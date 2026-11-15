@@ -24,6 +24,11 @@
 //! floor and own read-after-write through the real `BenchAck` (its place floor is the process-global
 //! `node_window::floor_now`, shared by every simulated node and every parallel test in the binary).
 //!
+//! S6.23 M6a: a joined node's lease pass also runs the real release observer (`membership::release_pass`, T = twice the
+//! lease TTL, the sim's own hook) over CP-019's release rule; a released node's restart rejoins when its replay left
+//! nothing unpublished. Scripted scenarios (`model::Scenario`) give one seeded node a fate: never boots, crashes for
+//! good, crashes and returns, or is cut off with its process running and healed after its release.
+//!
 //! Nightly: `NV_STX_SIM_SEEDS=10000 NV_STX_SIM_FROM=1000000 cargo test -p nv-stx-storage --features
 //! bed-config-source,bed-file-identity -- --ignored s623_p1_sim_nightly` (through remote-cargo).
 
@@ -40,7 +45,7 @@ mod model;
 use std::fmt::Write as _;
 
 use checker::{Counts, Violation, check, counts};
-use model::{Cfg, World};
+use model::{Cfg, Scenario, World};
 
 /// The fixed list run by `cargo test`.
 const SEEDS: u64 = 500;
@@ -105,6 +110,7 @@ fn cfg(seed: u64, faults: bool) -> Cfg {
         skip_listing: false,
         mutate_seen: false,
         m4_gate: true,
+        scenario: Scenario::Random,
     }
 }
 
@@ -125,7 +131,8 @@ fn all_hold(from: u64, n: u64, faults: bool) -> Counts {
 /// what slice 2 adds (cache passes, handshakes run out, the Q4 race, a restart's held bucket, J1a refusals, one-sync
 /// acks after a takeover, crashes inside an operation), and S6.23 M3 (e)'s ambiguous commits (a membership CAS, a lease
 /// acquire or renewal and a NodeWindow row write that committed while their caller, still running, got an error), and
-/// S6.23 M4's Active CASes (plain and ambiguous) and the Joining node's 503s for an UNKNOWN member.
+/// S6.23 M4's Active CASes (plain and ambiguous) and the Joining node's 503s for an UNKNOWN member, and S6.23 M6a's
+/// releases (of a running process too) and rejoins after one (T = 2 TTL in the sim).
 #[test]
 fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
     let c = all_hold(0, SEEDS, true);
@@ -155,6 +162,9 @@ fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
         ("Active CASes", c.active_cases),
         ("ambiguous Active CASes", c.ambiguous_actives),
         ("Joining 503s for an UNKNOWN member", c.unknown_refusals),
+        ("releases (S6.23 M6a)", c.releases),
+        ("releases of a running process", c.running_releases),
+        ("rejoins after a release", c.rejoins),
     ];
     for (what, n) in floors {
         assert!(n > 0, "the fixed seeds never exercised {what}: {c:?}");
@@ -168,6 +178,63 @@ fn s623_p1_sim_fixed_seeds_with_faults_hold_s1_s2_s3_m8() {
 fn s623_p1_sim_no_faults_every_node_joins_and_reads_settle() {
     let c = all_hold(0, SEEDS, false);
     assert!(c.active_cases > 0 && c.unknown_refusals > 0, "{c:?}");
+}
+
+/// S6.23 M6a: the fixed seeds per scripted scenario.
+const SCENARIO_SEEDS: u64 = 100;
+
+/// S6.23 M6a: every seed of `scenario` (faults off: the script is the victim's only fault; short lease, T = 2 TTL)
+/// holds S1, S2, S3 (accepting exactly the acks a release covered), M8 (with the release transition), A1, R1 and L1;
+/// the summed counts.
+fn scenario_holds(scenario: Scenario) -> Counts {
+    let mut c = Counts::default();
+    for r in par(0, SCENARIO_SEEDS, |x| {
+        run(Cfg {
+            scenario,
+            ..cfg(seed(x), false)
+        })
+    }) {
+        match r {
+            Ok(one) => c.add(&one),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    c
+}
+
+/// S6.23 M6a (a): a seeded member never boots on a `created_on_empty` cluster: it is released after T and every other
+/// node reaches Active with no operator step (L1).
+#[test]
+fn s623_m6a_sim_a_seed_that_never_boots_is_released_and_the_rest_go_active() {
+    let c = scenario_holds(Scenario::NeverBoots);
+    assert!(c.never_booted_releases > 0 && c.active_cases > 0, "{c:?}");
+}
+
+/// S6.23 M6a (b): a member crashes for good: it is released (its unpublished acks covered and reported) and the rest
+/// are Active at the end.
+#[test]
+fn s623_m6a_sim_a_member_that_crashes_forever_is_released() {
+    let c = scenario_holds(Scenario::CrashForever);
+    assert!(c.releases > 0 && c.covered_acks > 0, "{c:?}");
+}
+
+/// S6.23 M6a (c): a released member comes back: its replay publishes its acks (late), it re-acquires its fenced lease
+/// row at a new generation and rejoins (Fenced -> Joining), Active at the end (L1).
+#[test]
+fn s623_m6a_sim_a_released_member_that_returns_rejoins() {
+    let c = scenario_holds(Scenario::Returns);
+    assert!(
+        c.releases > 0 && c.rejoins > 0 && c.rejoined_entries > 0,
+        "{c:?}"
+    );
+}
+
+/// S6.23 M6a (B2): a member is cut off with its process running: its lease lapses (self-fence), it is released after
+/// T, and after the heal its process acks nothing one-sync (R1) and stays stopped for good.
+#[test]
+fn s623_m6a_sim_a_partitioned_member_is_released_and_never_acks_after() {
+    let c = scenario_holds(Scenario::Partitioned);
+    assert!(c.running_releases > 0, "{c:?}");
 }
 
 /// The first of the fixed seeds whose run under `broken` fails with a message containing one of `rules`, scanned in

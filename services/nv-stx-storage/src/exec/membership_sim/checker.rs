@@ -11,7 +11,12 @@
 //!   (stretched by the slowest clock rate, 900 per mille, plus 1 ms) before that node's lease read: a member seen as
 //!   Declared-seeded with no live lease at the check's read never lets it be Active.
 //! - L1 (no-fault runs only): every started node's own entry is Active in the last record (every seeded node started
-//!   in the drain), and no last read is a 503.
+//!   in the drain), and no last read is a 503. S6.23 M6a: except a node released after its last start (that process
+//!   stopped for good, C1), or whose last start after a release held a replayed bucket (M6b: it keeps C1's stop).
+//! - S6.23 M6a, the release: M8 allows exactly one other entry turned Fenced from a state that may hold an ack, by a
+//!   Joining or Active writer, with the cluster epoch + 1. The victim's acks unpublished at the release are COVERED
+//!   (its PROVISIONAL loss report): S1, S2 and S3 accept exactly those. R1 (B2): no one-sync ack by a released node's
+//!   process after its release (until it starts again).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,6 +55,15 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     let mut lease_written: BTreeMap<usize, (u64, u32)> = BTreeMap::new();
     let mut lease_read: BTreeMap<usize, u64> = BTreeMap::new();
     let active = MemberState::Active as i32;
+    // S6.23 M6a: acks covered by a release, the nodes released since their last start, the cluster epoch, and per node
+    // the log index of its last start and last release, and whether its last start held a replayed bucket
+    let mut covered: BTreeSet<u64> = BTreeSet::new();
+    let mut released: BTreeSet<usize> = BTreeSet::new();
+    let mut epoch = 1u64;
+    let mut last_start: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut last_release: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut held: BTreeSet<usize> = BTreeSet::new();
+    let mut start_held: BTreeSet<usize> = BTreeSet::new();
     for (at, e) in log.iter().enumerate() {
         match e {
             Ev::Ack {
@@ -58,8 +72,15 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 t,
                 vid,
                 del,
-                ..
+                one_sync,
             } => {
+                if *one_sync && released.contains(node) {
+                    return bad(
+                        "R1",
+                        at,
+                        format!("node {node} acked one-sync vid {vid} after its release"),
+                    );
+                }
                 if !published.contains(vid) {
                     unpub.entry(*node).or_default().insert(*vid);
                 }
@@ -92,7 +113,10 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 got,
                 last,
             } => {
-                if liveness && *last && *got == Got::Unavailable {
+                // S6.23 M6a: a process stopped for good by a release (or its M6b start) is not live
+                let stopped = released.contains(node)
+                    || (last_release.contains_key(node) && start_held.contains(node));
+                if liveness && *last && *got == Got::Unavailable && !stopped {
                     return bad(
                         "L1",
                         at,
@@ -115,7 +139,12 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
                 }
                 let newest = acks
                     .iter()
-                    .filter(|a| a.at < *admitted && a.key == *key && !lost.contains(&a.vid))
+                    .filter(|a| {
+                        a.at < *admitted
+                            && a.key == *key
+                            && !lost.contains(&a.vid)
+                            && !covered.contains(&a.vid)
+                    })
                     .max_by_key(|a| a.t);
                 if let Some(a) = newest
                     && got_t < a.t
@@ -158,6 +187,49 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             Ev::Start { node } => {
                 started.insert(*node);
                 lease_read.remove(node);
+                released.remove(node);
+                last_start.insert(*node, at);
+                if held.remove(node) {
+                    start_held.insert(*node);
+                } else {
+                    start_held.remove(node);
+                }
+            }
+            Ev::Release {
+                writer,
+                victim,
+                epoch: e,
+                entries,
+                ..
+            } => {
+                let new: BTreeMap<usize, (i32, u64)> =
+                    entries.iter().map(|(n, s, g)| (*n, (*s, *g))).collect();
+                let fenced = MemberState::Fenced as i32;
+                let ok = members.as_ref().is_some_and(|old| {
+                    old.get(writer)
+                        .is_some_and(|(s, _)| *s == active || *s == MemberState::Joining as i32)
+                        && old.get(victim).is_some_and(|(s, _)| may_hold_ack(*s))
+                        && new.get(victim).is_some_and(|(s, _)| *s == fenced)
+                        && old.len() == new.len()
+                        && old
+                            .iter()
+                            .all(|(n, v)| n == victim || new.get(n) == Some(v))
+                });
+                if !ok || *e != epoch + 1 {
+                    return bad(
+                        "M8",
+                        at,
+                        format!(
+                            "node {writer}'s release of node {victim} changed more than its entry to Fenced, or the \
+                             epoch {epoch} -> {e}"
+                        ),
+                    );
+                }
+                epoch = *e;
+                members = Some(new);
+                covered.extend(unpub.remove(victim).unwrap_or_default());
+                released.insert(*victim);
+                last_release.insert(*victim, at);
             }
             Ev::LeaseWrite {
                 node,
@@ -219,6 +291,12 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
             Ev::Crash { node, .. } | Ev::Stop { node } => {
                 lease_read.remove(node);
             }
+            Ev::Cov {
+                node,
+                what: Cov::HoldReplayed,
+            } => {
+                held.insert(*node);
+            }
             Ev::Partition { .. } | Ev::Heal { .. } | Ev::Cov { .. } => {}
         }
     }
@@ -232,6 +310,15 @@ pub(super) fn check(log: &[Ev], liveness: bool) -> Result<(), Violation> {
     }
     if liveness {
         for n in &started {
+            // S6.23 M6a: a process released after its start stopped for good; one that started after its release
+            // holding a replayed bucket keeps C1's stop (M6b)
+            let released_after = last_release
+                .get(n)
+                .is_some_and(|r| last_start.get(n).is_none_or(|s| r > s));
+            let m6b = last_release.contains_key(n) && start_held.contains(n);
+            if released_after || m6b {
+                continue;
+            }
             if !members
                 .as_ref()
                 .and_then(|m| m.get(n))
@@ -291,6 +378,14 @@ pub(super) struct Counts {
     pub(super) active_cases: u64,
     pub(super) ambiguous_actives: u64,
     pub(super) unknown_refusals: u64,
+    /// S6.23 M6a: releases; of a node never started; of a node whose process was running; acks they covered; rejoins
+    /// of a released node (its fenced row re-acquired) and its entry back to Joining after its release.
+    pub(super) releases: u64,
+    pub(super) never_booted_releases: u64,
+    pub(super) running_releases: u64,
+    pub(super) covered_acks: u64,
+    pub(super) rejoins: u64,
+    pub(super) rejoined_entries: u64,
 }
 
 impl Counts {
@@ -323,6 +418,12 @@ impl Counts {
         f(&mut self.active_cases, o.active_cases);
         f(&mut self.ambiguous_actives, o.ambiguous_actives);
         f(&mut self.unknown_refusals, o.unknown_refusals);
+        f(&mut self.releases, o.releases);
+        f(&mut self.never_booted_releases, o.never_booted_releases);
+        f(&mut self.running_releases, o.running_releases);
+        f(&mut self.covered_acks, o.covered_acks);
+        f(&mut self.rejoins, o.rejoins);
+        f(&mut self.rejoined_entries, o.rejoined_entries);
     }
 }
 
@@ -331,6 +432,7 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
     let mut unpub: BTreeMap<u64, (usize, u8)> = BTreeMap::new();
     let mut at_admission: Vec<BTreeMap<u64, (usize, u8)>> = Vec::with_capacity(log.len());
     let mut own: BTreeMap<usize, i32> = BTreeMap::new();
+    let (mut ever, mut running) = (BTreeSet::new(), BTreeSet::new());
     for e in log {
         at_admission.push(unpub.clone());
         match e {
@@ -374,12 +476,31 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 }
             }
             Ev::DeleteBucket { .. } => c.delete_buckets += 1,
-            Ev::Crash { media_lost, .. } => {
+            Ev::Crash { node, media_lost } => {
                 c.crashes += 1;
                 c.media_lost += u64::from(*media_lost);
+                running.remove(node);
             }
-            Ev::Start { .. } => c.starts += 1,
-            Ev::Stop { .. } => c.stops += 1,
+            Ev::Start { node } => {
+                c.starts += 1;
+                ever.insert(*node);
+                running.insert(*node);
+            }
+            Ev::Stop { node } => {
+                c.stops += 1;
+                running.remove(node);
+            }
+            Ev::Release {
+                victim, entries, ..
+            } => {
+                c.releases += 1;
+                c.never_booted_releases += u64::from(!ever.contains(victim));
+                c.running_releases += u64::from(running.contains(victim));
+                let n = unpub.values().filter(|x| x.0 == *victim).count();
+                c.covered_acks += n as u64;
+                unpub.retain(|_, x| x.0 != *victim);
+                own = entries.iter().map(|(n, s, _)| (*n, *s)).collect();
+            }
             Ev::Partition { .. } => c.partitions += 1,
             Ev::Members { writer, entries } => {
                 c.member_writes += 1;
@@ -390,6 +511,11 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                     .map(|(_, s, _)| *s);
                 if now == Some(active) && own.get(writer) != Some(&active) {
                     c.active_cases += 1;
+                }
+                if now == Some(MemberState::Joining as i32)
+                    && own.get(writer) == Some(&(MemberState::Fenced as i32))
+                {
+                    c.rejoined_entries += 1;
                 }
                 own = entries.iter().map(|(n, s, _)| (*n, *s)).collect();
             }
@@ -406,6 +532,7 @@ pub(super) fn counts(log: &[Ev], c: &mut Counts) {
                 Cov::AmbiguousRow => c.ambiguous_rows += 1,
                 Cov::AmbiguousActive => c.ambiguous_actives += 1,
                 Cov::UnknownRefused => c.unknown_refusals += 1,
+                Cov::Rejoined => c.rejoins += 1,
             },
             Ev::Heal { .. } | Ev::LeaseWrite { .. } | Ev::LeaseRead { .. } => {}
         }

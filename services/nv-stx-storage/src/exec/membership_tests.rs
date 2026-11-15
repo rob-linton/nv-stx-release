@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_errors::{ErrorCode, NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change,
+    ClusterMembership, MemberState, check_own_change, check_release, released_record,
 };
 use nv_stx_metadata::records::member_lease::MemberLease;
+use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
 
@@ -62,6 +64,9 @@ struct Record {
     leases: Mutex<BTreeMap<[u8; 16], MemberLease>>,
     /// S6.23 M4: the next committed write answers an error (an ambiguous commit).
     lose_answer: Mutex<bool>,
+    /// S6.23 M6a: TiKV time (ms) and the members' window rows (one namespace) with their revisions.
+    now_ms: Mutex<u64>,
+    windows: Mutex<BTreeMap<[u8; 16], (NodeWindow, u64)>>,
 }
 
 impl Record {
@@ -121,6 +126,59 @@ impl MembershipPort for Record {
             .map(|n| rows.get(n.as_bytes()).cloned())
             .collect())
     }
+
+    // a lease row's revision is its renew_seq + 1 here (each renewal writes it once)
+    fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        if let Some(c) = *self.fail.lock().unwrap() {
+            return Err(NvStxError::builder(c).build());
+        }
+        let (rows, wins) = (self.leases.lock().unwrap(), self.windows.lock().unwrap());
+        let acts = nodes
+            .iter()
+            .map(|n| MemberActivity {
+                lease: rows.get(n.as_bytes()).map(|r| (r.clone(), r.renew_seq + 1)),
+                windows: vec![wins.get(n.as_bytes()).cloned()],
+            })
+            .collect();
+        Ok((*self.now_ms.lock().unwrap(), acts))
+    }
+
+    // CP-019's `release_apply` rule over the in-memory rows
+    fn release(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        let now = self.activity(&[victim])?.1.remove(0);
+        let mut rec = self.rec.lock().unwrap();
+        let (old, rev) = rec.clone().expect("a record");
+        if rev != expected || now.revisions() != seen.revisions() {
+            return Ok(ReleaseOutcome::Changed);
+        }
+        let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
+        let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
+            return Ok(ReleaseOutcome::Changed);
+        };
+        check_release(&old, &new, writer.as_bytes(), victim.as_bytes())
+            .map_err(NvStxError::from)?;
+        *rec = Some((new.clone(), rev + 1));
+        if let Some(r) = self.leases.lock().unwrap().get_mut(victim.as_bytes()) {
+            r.fenced_at_generation = r.generation;
+            r.renew_seq += 1;
+        }
+        let mut pending_buckets = 0;
+        if let Some((w, wrev)) = self.windows.lock().unwrap().get_mut(victim.as_bytes()) {
+            pending_buckets = w.buckets.len();
+            *w = w.settled_by_release(w.s + 1);
+            *wrev += 1;
+        }
+        Ok(ReleaseOutcome::Released {
+            cluster_epoch: new.cluster_epoch,
+            pending_buckets,
+        })
+    }
 }
 
 impl Record {
@@ -171,8 +229,12 @@ fn join(port: &Arc<Record>, holders: &[[u8; 16]], empty: bool) -> Join {
         port: Arc::clone(port) as Arc<dyn MembershipPort>,
         holders: holders.iter().copied().map(id).collect(),
         empty,
+        release_after: T,
     }
 }
+
+/// S6.23 M6a: T in these tests (the floor).
+const T: Duration = Duration::from_secs(60);
 
 /// The lease `start_lease` installs on a bed (required on any number of nodes, S6.23 M1; held for an ack only once
 /// joined, M2), on a fake clock, set on a one-sync `BenchAck`.
@@ -668,4 +730,219 @@ fn s623_m7_a_protocol_floor_above_the_binary_refuses_join_and_ack() {
     assert_eq!(store.get().1, 5, "nothing written");
     assert_eq!(lease.serving_refusal(), Some(Vec::new()));
     assert!(!w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+}
+
+/// S6.23 M6a: one pass of X at TiKV time `ms`.
+fn pass_at(store: &Record, lease: &WriterLease, j: &Join, ms: u64) {
+    *store.now_ms.lock().unwrap() = ms;
+    assert_eq!(renew_and_join(lease, &Grant(3), Some(j)), Renewal::Renewed);
+}
+
+fn t_ms() -> u64 {
+    u64::try_from(T.as_millis()).unwrap()
+}
+
+/// S6.23 M6a (R2 q136): on a `created_on_empty` cluster a seeded member that never boots keeps X Joining with its reads
+/// refused until T has passed on TiKV time (DENY: not released at T - 1 ms), then X releases it with no operator step
+/// (Fenced at generation 0, the epoch + 1, one PROVISIONAL loss report with N = 0), goes Active and serves.
+#[test]
+fn s623_m6a_a_never_booted_seed_is_released_after_t_and_the_peer_goes_active() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (ack, lease) = bed_lease(X, &clock);
+    let w = gated_window(&ack, &lease);
+    let j = join(&store, &[X, Y], true);
+    pass_at(&store, &lease, &j, 1_000);
+    assert_eq!(lease.serving_refusal(), Some(vec![id(Y)]));
+    pass_at(&store, &lease, &j, 1_000 + t_ms() - 1);
+    assert_eq!(
+        state_of(&store, Y),
+        MemberState::DeclaredSeeded,
+        "DENY: not before T"
+    );
+    assert!(!super::bench_ack::cross_node_barrier(
+        &ack,
+        &ns(),
+        bucket(1)
+    ));
+    pass_at(&store, &lease, &j, 1_000 + t_ms());
+    let (rec, _) = store.get();
+    let y = rec.member(&Y).unwrap();
+    assert_eq!(
+        (y.member_state(), y.fenced_at_generation, rec.cluster_epoch),
+        (MemberState::Fenced, 0, 2)
+    );
+    let (n, report) = lease.releases();
+    assert_eq!(n, 1);
+    let report = report.unwrap();
+    assert_eq!(
+        (report.victim, report.cluster_epoch, report.pending_buckets),
+        (id(Y), 2, 0)
+    );
+    assert_eq!(super::membership::LossReport::STATUS, "PROVISIONAL");
+    pass_at(&store, &lease, &j, 2_000 + t_ms());
+    assert!(lease.active(), "Active with no operator step");
+    assert!(w.hold_for(&ns(), bucket(1), Duration::ZERO, &|_| {}));
+    assert!(super::bench_ack::cross_node_barrier(&ack, &ns(), bucket(1)));
+}
+
+/// S6.23 M6a DENY: a member that keeps heartbeating (its lease row renewed, or only its window row rewritten, or its
+/// entry rejoined at a new generation) is never released, however long it runs; ALLOW: a crashed one (lease and row
+/// unchanged for T) is released, its lease row fenced at its generation, its window row settled, N = its listed
+/// buckets.
+#[test]
+fn s623_m6a_a_heartbeating_member_is_never_released_and_a_silent_one_is() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], true);
+    pass_at(&store, &lease, &j, 0);
+    join_once(&j, id(Y), 2, &*clock).unwrap();
+    store.renew(Y);
+    let row = |seq: u64| NodeWindow {
+        node: Y.to_vec(),
+        s: 10 + seq,
+        mark: 5,
+        buckets: vec![vec![1; 16], vec![2; 16]],
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    store.windows.lock().unwrap().insert(Y, (row(0), 1));
+    let mut ms = 0;
+    for k in 0..10u64 {
+        ms += t_ms() / 2 + 1;
+        if k < 5 {
+            store.renew(Y);
+        } else {
+            let mut w = store.windows.lock().unwrap();
+            let e = w.get_mut(&Y).unwrap();
+            *e = (row(k), e.1 + 1);
+        }
+        pass_at(&store, &lease, &j, ms);
+        assert_eq!(state_of(&store, Y), MemberState::Joining, "DENY at {k}");
+    }
+    assert_eq!(lease.releases().0, 0);
+    // Y crashes: nothing changes for T
+    pass_at(&store, &lease, &j, ms + 1);
+    pass_at(&store, &lease, &j, ms + 1 + t_ms());
+    let y = store.get().0.member(&Y).unwrap().clone();
+    assert_eq!(
+        (
+            y.member_state(),
+            y.fenced_at_generation,
+            y.instance_generation
+        ),
+        (MemberState::Fenced, 1, 2)
+    );
+    assert_eq!(store.leases.lock().unwrap()[&Y].fenced_at_generation, 1);
+    let (w, _) = store.windows.lock().unwrap()[&Y].clone();
+    assert!(
+        w.buckets.is_empty()
+            && w.features & nv_stx_metadata::records::node_window::NODE_WINDOW_DEPARTED != 0
+    );
+    assert_eq!(lease.releases().1.unwrap().pending_buckets, 2);
+}
+
+/// S6.23 M6a, the branch point both ways (nv-stx3 B1): a fresh bed's record releases; a migrated cluster's never does
+/// (a pre-M process cannot see the settle), with or without a lease row seen, and a store-level run of 3 T keeps the
+/// migrated cluster's silent seed Declared-seeded.
+#[test]
+fn s623_m6a_the_migrated_cluster_rule_both_ways() {
+    use super::membership::release_allowed;
+    assert!(release_allowed(true, false) && release_allowed(true, true));
+    assert!(!release_allowed(false, false) && !release_allowed(false, true));
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let (_ack, lease) = bed_lease(X, &clock);
+    let j = join(&store, &[X, Y], false);
+    for k in 0..4 {
+        pass_at(&store, &lease, &j, k * t_ms());
+    }
+    assert_eq!(state_of(&store, Y), MemberState::DeclaredSeeded);
+    assert_eq!(lease.releases().0, 0);
+}
+
+/// S6.23 M6a (R2, B2): T's config rule: the floor, and above the self-fence bound L = TTL - 1 s plus 10 s.
+#[test]
+fn s623_m6a_release_after_floor_and_self_fence_bound() {
+    use super::membership::{check_release_after, self_fence_bound_ms};
+    assert_eq!(self_fence_bound_ms(DEFAULT_TTL_MS), 19_000);
+    assert!(check_release_after(60_000, DEFAULT_TTL_MS).is_ok());
+    assert!(check_release_after(59_999, DEFAULT_TTL_MS).is_err());
+    assert!(check_release_after(68_000, 58_999).is_ok());
+    assert!(check_release_after(67_999, 58_999).is_err());
+}
+
+/// A lease row its release fenced: the acquire answers Fenced; the rejoin takes generation 6.
+struct FencedRow;
+
+impl LeasePort for FencedRow {
+    fn acquire(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Fenced)
+    }
+    fn renew(
+        &self,
+        _: NodeId,
+        _: [u8; 16],
+        g: u64,
+        _: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation: g,
+            revision: 9,
+            took_over: false,
+        })
+    }
+    fn rejoin(&self, _: NodeId, _: [u8; 16], _: u32, _: u32) -> Result<LeaseCas, NvStxError> {
+        Ok(LeaseCas::Written {
+            generation: 6,
+            revision: 8,
+            took_over: true,
+        })
+    }
+}
+
+/// S6.23 M6a, the return of a released node (step 5): with pending acks (no `allow_rejoin`) it stops for good as C1
+/// (DENY: never joined, never acks, its entry stays Fenced); with none, it re-acquires at a new generation and CASes
+/// its own entry Fenced -> Joining at it (M4 then runs as for any joiner).
+#[test]
+fn s623_m6a_a_released_node_rejoins_only_with_no_pending_ack() {
+    let clock = Arc::new(Clock::default());
+    let store = Arc::new(Record::default());
+    let j = join(&store, &[X, Y], true);
+    join_once(&j, id(Y), 2, &*clock).unwrap();
+    join_once(&j, id(X), 5, &*clock).unwrap();
+    let (rec, rev) = store.get();
+    *store.rec.lock().unwrap() = Some((released_record(&rec, &X, 5).unwrap(), rev + 1));
+    let (ack, held) = bed_lease(X, &clock);
+    assert_eq!(renew_and_join(&held, &FencedRow, Some(&j)), Renewal::Fenced);
+    assert!(!held.joined() && ack.admit(bucket(1), b"k").is_none());
+    assert_eq!(state_of(&store, X), MemberState::Fenced);
+    let lease = Arc::new(
+        WriterLease::with_clock(
+            true,
+            id(X),
+            [0xA2; 16],
+            DEFAULT_TTL_MS,
+            DEFAULT_RENEW_MS,
+            Arc::clone(&clock) as Arc<dyn WindowClock>,
+        )
+        .require_join(),
+    );
+    lease.allow_rejoin();
+    assert_eq!(
+        renew_and_join(&lease, &FencedRow, Some(&j)),
+        Renewal::Renewed
+    );
+    assert!(lease.joined());
+    let x = store.get().0.member(&X).unwrap().clone();
+    assert_eq!(
+        (
+            x.member_state(),
+            x.instance_generation,
+            x.fenced_at_generation
+        ),
+        (MemberState::Joining, 6, 0)
+    );
 }

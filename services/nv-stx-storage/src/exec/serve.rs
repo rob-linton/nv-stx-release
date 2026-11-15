@@ -768,6 +768,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// `holders[]` row; `None`: one is minted at the start), `membership.lease_ttl_ms` and `membership.lease_renew_ms`.
     #[cfg(feature = "bed-config-source")]
     member_lease: (Option<[u8; 16]>, u32, u32),
+    /// S6.23 M6a: `membership.release_after_ms` (T, checked at load: `super::membership::check_release_after`).
+    #[cfg(feature = "bed-config-source")]
+    release_after_ms: u64,
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1013,6 +1016,8 @@ impl<S: ExecSource> ExecHost<S> {
                 super::writer_lease::DEFAULT_TTL_MS,
                 super::writer_lease::DEFAULT_RENEW_MS,
             ),
+            #[cfg(feature = "bed-config-source")]
+            release_after_ms: super::membership::DEFAULT_RELEASE_AFTER_MS,
             #[cfg(test)]
             test_now: None,
         }
@@ -1255,6 +1260,13 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.23 M6a: `membership.release_after_ms`, T of the release observer (checked at load).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_release_after(mut self, ms: u64) -> Self {
+        self.release_after_ms = ms;
+        self
+    }
+
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events (`one_sync_audit_reserve_events`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
@@ -1396,7 +1408,14 @@ impl<S: ExecSource> ExecHost<S> {
         // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
         // every PUT until the replay gate opens, after this): on a bed (S6.23 M1: any number of nodes) no one-sync
         // write is admitted or acked until this process holds it and its own membership entry is Joining (M2)
-        self.start_lease(bench, node.as_ref().ok().copied(), namespaces.is_empty());
+        // S6.23 M6a: a released node rejoins only when its replay left nothing unpublished
+        let left = self.left_unpublished.take();
+        self.start_lease(
+            bench,
+            node.as_ref().ok().copied(),
+            &namespaces,
+            left.is_empty(),
+        );
         let Ok(node) = node else {
             return;
         };
@@ -1410,7 +1429,7 @@ impl<S: ExecSource> ExecHost<S> {
             windows.gate_on(lease);
         }
         // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
-        windows.hold_replayed(self.left_unpublished.take());
+        windows.hold_replayed(left);
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
@@ -1427,7 +1446,9 @@ impl<S: ExecSource> ExecHost<S> {
     /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, renewed by its own thread over the bed
     /// metadata. S6.23 M1: required on every bed node, a lone one too (no `holders > 1` exemption). S6.23 M2: held for
     /// an ack only once the same thread has CASed this node's own ClusterMembership entry to Joining
-    /// (`super::membership`, seeded from the bed source's `holders[]`; `empty`: the source names no namespace yet).
+    /// (`super::membership`, seeded from the bed source's `holders[]`; the record is `created_on_empty` when
+    /// `namespaces`, the bed source's, is empty). S6.23 M6a: the release observer reads and settles window rows in
+    /// `namespaces`; `rejoin`: the start replay left nothing unpublished, so a row its release fenced is re-acquired.
     /// With no node identity, an instance ID that cannot be minted or a thread that cannot start, the lease stays
     /// installed and never held: every one-sync write of this process takes two-sync (fail closed), with one ERROR line.
     #[cfg(feature = "bed-config-source")]
@@ -1435,7 +1456,8 @@ impl<S: ExecSource> ExecHost<S> {
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
         node: Option<nv_stx_types::id::NodeId>,
-        empty: bool,
+        namespaces: &[NamespaceScope],
+        rejoin: bool,
     ) {
         use super::membership::{Join, MdMembership};
         use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
@@ -1464,8 +1486,11 @@ impl<S: ExecSource> ExecHost<S> {
             );
             return;
         };
-        let lease =
-            Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join());
+        let lease = WriterLease::new(required, node, instance, ttl_ms, renew_ms).require_join();
+        if rejoin {
+            lease.allow_rejoin();
+        }
+        let lease = Arc::new(lease);
         bench.set_lease(Arc::clone(&lease));
         let port = Arc::new(MdLease {
             meta: self.meta.clone(),
@@ -1475,9 +1500,11 @@ impl<S: ExecSource> ExecHost<S> {
             port: Arc::new(MdMembership {
                 meta: self.meta.clone(),
                 rt: self.rt.clone(),
+                namespaces: namespaces.to_vec(),
             }),
             holders: self.source.holder_nodes(),
-            empty,
+            empty: namespaces.is_empty(),
+            release_after: std::time::Duration::from_millis(self.release_after_ms),
         };
         if spawn_renewals(lease, port, Some(join)).is_err() {
             tracing::error!(

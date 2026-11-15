@@ -9,8 +9,11 @@
 //!   membership protocol, before its first one-sync ack (storage's `exec::membership`).
 //! - **Who may write what** ([`check_own_change`], M8): a writer changes only its own entry, and creates the record
 //!   only with every other member Declared-seeded. CP-019 runs the check inside the CAS transaction; a refusal is
-//!   `MD_SCOPE_VIOLATION` with nothing written. Fenced and Removed of another node come in later slices through a
-//!   separate, explicit path (policy or the management API), never through this check.
+//!   `MD_SCOPE_VIOLATION` with nothing written. A Fenced member writes its own entry again only to rejoin, Joining at
+//!   a new generation (S6.23 M6a, after its release).
+//! - **Release** ([`check_release`], S6.23 M6a, design rev 2 §3 M6 "Permanent failure"): the one non-own transition, run
+//!   only by CP-019's release path (`bed_release_member`): another member's entry becomes Fenced and the cluster epoch
+//!   goes up by one, nothing else changes. Removed of another node comes later (the management API).
 //!
 //! Access: CP-019's bed-only `bed_cluster_membership` / `bed_put_cluster_membership`. The body has no `Record` impl, so
 //! no tenant or namespace scope reaches the family. Encoding and decoding go through [`encode_cluster_membership`] /
@@ -279,7 +282,8 @@ fn by_node(r: &ClusterMembership) -> BTreeMap<&[u8], &Member> {
 ///   or one of its own states ([`MemberState::own`]).
 /// - Update: `cluster_epoch`, `protocol_floor` and `created_on_empty` are unchanged; every entry but the writer's is
 ///   present in both and byte-equal; the writer may add its entry or change it, to an own state only, never from
-///   Fenced or Removed, never removing it, and never lowering its `instance_generation`.
+///   Removed, from Fenced only to Joining above the fenced entry's `instance_generation` (S6.23 M6a rejoin), never
+///   removing it, and never lowering its `instance_generation`.
 ///
 /// # Errors
 /// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
@@ -342,15 +346,95 @@ pub fn check_own_change(
         return Err(deny("the writer's own entry in a state it may not write"));
     }
     if let Some(was) = was {
-        if matches!(
-            was.member_state(),
-            MemberState::Fenced | MemberState::Removed
-        ) {
-            return Err(deny("a fenced or removed member rewrote its own entry"));
+        if was.member_state() == MemberState::Removed {
+            return Err(deny("a removed member rewrote its own entry"));
+        }
+        // SEAM-11 INV-TOP-15: a fenced generation never writes again; only a new process rejoins
+        if was.member_state() == MemberState::Fenced
+            && !(now.member_state() == MemberState::Joining
+                && now.instance_generation > was.instance_generation)
+        {
+            return Err(deny(
+                "a fenced member rewrote its own entry other than as Joining at a new generation",
+            ));
         }
         if now.instance_generation < was.instance_generation {
             return Err(deny("the writer lowered its own generation"));
         }
+    }
+    Ok(())
+}
+
+/// A state whose member may hold a one-sync ack, and so may be released (S6.23 M6a): Joining, Active, Draining or
+/// Declared-seeded.
+#[must_use]
+pub fn releasable(s: MemberState) -> bool {
+    matches!(
+        s,
+        MemberState::Joining
+            | MemberState::Active
+            | MemberState::Draining
+            | MemberState::DeclaredSeeded
+    )
+}
+
+/// S6.23 M6a (pure): `old` with `victim`'s entry released: Fenced at `fenced_at` (the generation of its MemberLease
+/// row, 0 when it has none), its `instance_generation` raised to `fenced_at` when lower (a body rule), node and protocol
+/// kept; and the cluster epoch + 1 (M8: a fence changes allocation eligibility). `None` when `victim` has no entry or
+/// one in a state that is not [`releasable`], or at epoch overflow.
+#[must_use]
+pub fn released_record(
+    old: &ClusterMembership,
+    victim: &[u8; 16],
+    fenced_at: u64,
+) -> Option<ClusterMembership> {
+    let mut next = old.clone();
+    next.cluster_epoch = old.cluster_epoch.checked_add(1)?;
+    let m = next
+        .members
+        .iter_mut()
+        .find(|m| m.node.as_slice() == victim)?;
+    if !releasable(m.member_state()) {
+        return None;
+    }
+    m.state = MemberState::Fenced as i32;
+    m.instance_generation = m.instance_generation.max(fenced_at);
+    m.fenced_at_generation = fenced_at;
+    Some(next)
+}
+
+/// M8's one non-own transition (security; S6.23 M6a): whether `writer` may replace `old` with `new` as the release of
+/// `victim`. Allowed only when the writer is another member whose own entry is Joining or Active, and `new` is exactly
+/// [`released_record`] of `old` for `victim` (at the `fenced_at_generation` `new` names; CP-019 checks that value against
+/// the victim's lease row in the same transaction): every other entry byte-equal, the cluster epoch + 1, the floor and
+/// `created_on_empty` kept.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` naming the rule broken (nothing is written).
+pub fn check_release(
+    old: &ClusterMembership,
+    new: &ClusterMembership,
+    writer: &[u8; 16],
+    victim: &[u8; 16],
+) -> Result<(), MdCodecError> {
+    let deny = MdCodecError::ScopeViolation;
+    if writer.iter().all(|b| *b == 0) || writer == victim {
+        return Err(deny("a release by a zero writer or by the victim itself"));
+    }
+    if !old
+        .member(writer)
+        .is_some_and(|m| matches!(m.member_state(), MemberState::Joining | MemberState::Active))
+    {
+        return Err(deny("a release by a writer that is not a joined member"));
+    }
+    let fenced_at = new
+        .member(victim)
+        .ok_or(deny("a release that drops the victim"))?
+        .fenced_at_generation;
+    if released_record(old, victim, fenced_at).as_ref() != Some(new) {
+        return Err(deny(
+            "a release changes only the victim's entry, to Fenced, and the cluster epoch by one",
+        ));
     }
     Ok(())
 }
@@ -521,13 +605,21 @@ mod tests {
         for (what, new) in &cases {
             assert!(denied(Some(&old), new, X), "{what}");
         }
-        // DENY: a fenced member never rewrites itself back to Joining
+        // DENY: a fenced member never rewrites itself back to Joining at its fenced generation, nor to Active or Draining
+        // at a new one (S6.23 M6a: only Joining at a new generation, the ALLOW test)
         let mut fenced = old.clone();
         fenced.members[0].state = MemberState::Fenced as i32;
         fenced.members[0].fenced_at_generation = 2;
-        let mut back = fenced.clone();
-        back.members[0] = joining(X, 3);
-        assert!(denied(Some(&fenced), &back, X));
+        for (state, generation) in [
+            (MemberState::Joining, 2),
+            (MemberState::Active, 3),
+            (MemberState::Draining, 3),
+        ] {
+            let mut back = fenced.clone();
+            back.members[0] = joining(X, generation);
+            back.members[0].state = state as i32;
+            assert!(denied(Some(&fenced), &back, X), "{state:?} {generation}");
+        }
         // DENY: creation with another member already Joining, or with the creator's own entry Fenced
         assert!(denied(None, &record(vec![joining(X, 1), joining(Y, 1)]), X));
         let mut own_fenced = record(vec![Member::seeded(Y), joining(X, 1)]);
@@ -568,5 +660,110 @@ mod tests {
             assert!(check_own_change(Some(&next), &moved, &X).is_ok(), "{s:?}");
         }
         assert!(check_own_change(Some(&next), &next, &Y).is_ok());
+        // S6.23 M6a: a released member rejoins Joining at a new generation (a never-booted seed's fence names 0)
+        let mut fenced = next.clone();
+        fenced.members[0] = released_entry_of(&next.members[0], 2);
+        let mut back = fenced.clone();
+        back.members[0] = joining(X, 3);
+        assert!(check_own_change(Some(&fenced), &back, &X).is_ok());
+        let seed = record(vec![Member::seeded(Y), joining(X, 1)]);
+        let released = released_record(&seed, &Y, 0).unwrap();
+        let mut rejoined = released.clone();
+        rejoined.members[0] = joining(Y, 1);
+        assert!(check_own_change(Some(&released), &rejoined, &Y).is_ok());
+    }
+
+    fn released_entry_of(m: &Member, fenced_at: u64) -> Member {
+        let mut r = m.clone();
+        r.state = MemberState::Fenced as i32;
+        r.instance_generation = r.instance_generation.max(fenced_at);
+        r.fenced_at_generation = fenced_at;
+        r
+    }
+
+    /// S6.23 M6a, M8's release transition. ALLOW: a joined X (Joining or Active) fences Y (Joining, Active, Draining or
+    /// Declared-seeded) at Y's lease generation, or at 0 with no lease row, with the epoch + 1; the result passes the body
+    /// rules (a declared entry's generation raised to its lease's).
+    #[test]
+    fn s623_m6a_m8_allow_a_release_of_another_member() {
+        for (x_state, y) in [
+            (MemberState::Active, joining(Y, 4)),
+            (MemberState::Joining, Member::seeded(Y)),
+        ] {
+            let mut old = record(vec![joining(X, 2), y.clone(), Member::seeded(Z)]);
+            old.members[0].state = x_state as i32;
+            for fenced_at in [0, 4, 6] {
+                let new = released_record(&old, &Y, fenced_at).unwrap();
+                assert!(check_release(&old, &new, &X, &Y).is_ok(), "{fenced_at}");
+                assert_eq!(new.cluster_epoch, 2);
+                assert_eq!(new.members[1], released_entry_of(&y, fenced_at));
+                assert!(encode_body(&new).is_ok());
+            }
+        }
+    }
+
+    /// S6.23 M6a, M8 DENY (security): a release that changes anything but the victim's entry to Fenced and the epoch by
+    /// one is refused: another field of the victim (protocol, node), a third member's entry, no epoch bump or a bump of
+    /// two, the floor or `created_on_empty`, a Fenced victim with another state; and so is a release by the victim itself,
+    /// by a writer not Joining or Active (Declared, Fenced), of an entry already Fenced, Removed or Drained, and the
+    /// release form through the own-entry rule (another member's entry is never fenced there).
+    #[test]
+    fn s623_m6a_m8_deny_a_release_changing_anything_else() {
+        let old = record(vec![joining(X, 2), joining(Y, 4), Member::seeded(Z)]);
+        let ok = released_record(&old, &Y, 4).unwrap();
+        let mut cases: Vec<(&str, ClusterMembership)> = Vec::new();
+        let mut c = ok.clone();
+        c.members[1].protocol = 2;
+        cases.push(("victim protocol", c));
+        let mut c = ok.clone();
+        c.members[2] = joining(Z, 1);
+        cases.push(("third member", c));
+        let mut c = ok.clone();
+        c.cluster_epoch = 1;
+        cases.push(("no epoch bump", c));
+        let mut c = ok.clone();
+        c.cluster_epoch = 3;
+        cases.push(("epoch + 2", c));
+        let mut c = ok.clone();
+        c.protocol_floor = 2;
+        cases.push(("floor", c));
+        let mut c = ok.clone();
+        c.created_on_empty = false;
+        cases.push(("created_on_empty", c));
+        let mut c = ok.clone();
+        c.members[1].state = MemberState::Removed as i32;
+        cases.push(("Removed, not Fenced", c));
+        let mut c = ok.clone();
+        c.members.remove(1);
+        cases.push(("victim dropped", c));
+        for (what, new) in &cases {
+            assert!(
+                matches!(
+                    check_release(&old, new, &X, &Y),
+                    Err(MdCodecError::ScopeViolation(_))
+                ),
+                "{what}"
+            );
+        }
+        // DENY: by the victim, by a zero writer, by a Declared or Fenced writer
+        assert!(check_release(&old, &ok, &Y, &Y).is_err());
+        assert!(check_release(&old, &ok, &[0; 16], &Y).is_err());
+        let z_rel = released_record(&old, &X, 2).unwrap();
+        assert!(check_release(&old, &z_rel, &Z, &X).is_err());
+        let fenced_x = released_record(&old, &X, 2).unwrap();
+        let y_by_fenced = released_record(&fenced_x, &Y, 4).unwrap();
+        assert!(check_release(&fenced_x, &y_by_fenced, &X, &Y).is_err());
+        // DENY: an entry already Fenced, or Removed or Drained, is not releasable
+        for s in [
+            MemberState::Fenced,
+            MemberState::Removed,
+            MemberState::Drained,
+        ] {
+            let mut o = old.clone();
+            o.members[1].state = s as i32;
+            assert!(released_record(&o, &Y, 4).is_none(), "{s:?}");
+        }
+        // DENY: the release form through the own-entry rule
+        assert!(denied(Some(&old), &ok, X));
     }
 }

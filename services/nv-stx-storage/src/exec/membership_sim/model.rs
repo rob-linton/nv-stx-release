@@ -22,11 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{
-    ClusterMembership, MemberState, check_own_change,
+    ClusterMembership, MemberState, check_own_change, check_release, released_record,
 };
-use nv_stx_metadata::records::member_lease::{LeaseStep, MemberLease, acquire_step, renew_step};
+use nv_stx_metadata::records::member_lease::{
+    LeaseStep, MemberLease, acquire_step, rejoin_step, renew_step,
+};
 use nv_stx_metadata::records::node_window::NodeWindow;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BucketId, NamespaceId, NodeId, TenantId};
@@ -183,6 +186,15 @@ pub(super) enum Ev {
         writer: usize,
         entries: Vec<(usize, i32, u64)>,
     },
+    /// S6.23 M6a: `writer` released `victim` (the record committed with `entries` at cluster epoch `epoch`); its
+    /// PROVISIONAL loss report named `pending` buckets.
+    Release {
+        writer: usize,
+        victim: usize,
+        epoch: u64,
+        pending: usize,
+        entries: Vec<(usize, i32, u64)>,
+    },
     /// S6.23 M4: `node`'s MemberLease row write committed at global time `at_us` (its answer may be lost), TTL
     /// `ttl_ms`.
     LeaseWrite {
@@ -232,6 +244,8 @@ pub(super) enum Cov {
     /// S6.23 M4: a read or DELETE refused while this Joining node saw an UNKNOWN (Declared-seeded, no live lease)
     /// member.
     UnknownRefused,
+    /// S6.23 M6a: a released node's process re-acquired its fenced lease row at a new generation.
+    Rejoined,
 }
 
 /// The store: one namespace's NodeWindow rows, the member lease rows, the membership record, the published objects
@@ -310,6 +324,8 @@ struct Slot {
     /// This node's clock (µs) at its tick thread's last refresh and last tick (paced at `REFRESH`, `ROW_PERIOD`).
     refreshed_us: AtomicU64,
     ticked_us: AtomicU64,
+    /// S6.23 M6a: this node's clock (µs) at its last background renewal (paced in scenarios).
+    renewed_us: AtomicU64,
 }
 
 /// How a run is set up.
@@ -327,6 +343,29 @@ pub(super) struct Cfg {
     /// S6.23 M4: each node's barrier is gated on its membership verdict while Joining (`NodeWindows::gate_on`), as
     /// the product start does. Off only for the seen-mutation bite test (module doc of `super`).
     pub(super) m4_gate: bool,
+    /// S6.23 M6a: a scripted fate for node [`VICTIM`] (faults off, short lease, renewals paced), or none.
+    pub(super) scenario: Scenario,
+}
+
+/// S6.23 M6a: the node a scenario scripts.
+pub(super) const VICTIM: usize = 1;
+/// S6.23 M6a: the event at which a scenario's victim crashes or is cut off, and (Partitioned) is healed.
+const SCRIPT_AT: usize = 40;
+const HEAL_AT: usize = 280;
+
+/// S6.23 M6a: the scripted fate of [`VICTIM`] (a seeded node).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Scenario {
+    /// No script: every fate is drawn.
+    Random,
+    /// It never boots: the others must reach Active after T.
+    NeverBoots,
+    /// It crashes at [`SCRIPT_AT`] and never returns.
+    CrashForever,
+    /// It crashes at [`SCRIPT_AT`] and returns in the end's drain (after its release).
+    Returns,
+    /// It is cut off at [`SCRIPT_AT`] (its process running) and healed at [`HEAL_AT`].
+    Partitioned,
 }
 
 /// An operation run on a node's lane.
@@ -588,6 +627,44 @@ impl LeasePort for Port {
             },
         )
     }
+    // CP-019 `bed_rejoin_member_lease`: only while the node's entry is Fenced
+    fn rejoin(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        self.write_call(
+            Cov::AmbiguousLease,
+            |a| matches!(a, LeaseCas::Written { .. }),
+            |w| {
+                let mut db = w.db();
+                let fenced = db.members.as_ref().is_some_and(|(r, _)| {
+                    r.member(node.as_bytes())
+                        .is_some_and(|m| m.member_state() == MemberState::Fenced)
+                });
+                if !fenced {
+                    return Ok(LeaseCas::Fenced);
+                }
+                let stored = db.leases.get(node.as_bytes()).cloned();
+                let step = rejoin_step(
+                    stored.as_ref().map(|(r, v)| (r, *v)),
+                    node.as_bytes(),
+                    &instance,
+                    ttl_ms,
+                    renew_ms,
+                )
+                .map_err(|_| md_err(md::MD_VALUE_MALFORMED))?;
+                let a = lease_answer(&mut db, node, step);
+                drop(db);
+                w.lease_written(self.i, &a);
+                w.cov(self.i, Cov::Rejoined);
+                self.took_over.store(true, Ordering::Release);
+                Ok(a)
+            },
+        )
+    }
 }
 
 impl MembershipPort for Port {
@@ -652,6 +729,80 @@ impl MembershipPort for Port {
                 .collect())
         })
     }
+    // TiKV time is the global time
+    fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        self.call(|w| {
+            let db = w.db();
+            let acts = nodes.iter().map(|n| activity_of(&db, n)).collect();
+            Ok((w.now_us.load(Ordering::Acquire) / 1000, acts))
+        })
+    }
+    // CP-019 `bed_release_member`'s rule (`release_apply`) over the serial store: one atomic step
+    fn release(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        self.write_call(
+            Cov::AmbiguousMembership,
+            |o| matches!(o, ReleaseOutcome::Released { .. }),
+            |w| {
+                let mut db = w.db();
+                let Some((old, rev)) = db.members.clone() else {
+                    return Ok(ReleaseOutcome::Changed);
+                };
+                let now = activity_of(&db, &victim);
+                if rev != expected || now.revisions() != seen.revisions() {
+                    return Ok(ReleaseOutcome::Changed);
+                }
+                let fenced_at = now.lease.as_ref().map_or(0, |(r, _)| r.generation);
+                let Some(new) = released_record(&old, victim.as_bytes(), fenced_at) else {
+                    return Ok(ReleaseOutcome::Changed);
+                };
+                check_release(&old, &new, writer.as_bytes(), victim.as_bytes())
+                    .map_err(|_| md_err(md::MD_SCOPE_VIOLATION))?;
+                db.members = Some((new.clone(), rev + 1));
+                if let Some((r, lrev)) = db.leases.get_mut(victim.as_bytes()) {
+                    r.fenced_at_generation = r.generation;
+                    *lrev += 1;
+                }
+                db.tso += 1;
+                let s = db.tso;
+                let mut pending = 0;
+                if let Some((r, wrev)) = db.windows.get_mut(victim.as_bytes().as_slice()) {
+                    pending = r.buckets.len();
+                    *r = r.settled_by_release(s);
+                    *wrev += 1;
+                }
+                drop(db);
+                w.push(Ev::Release {
+                    writer: self.i,
+                    victim: slot_of(victim.as_bytes()),
+                    epoch: new.cluster_epoch,
+                    pending,
+                    entries: new
+                        .members
+                        .iter()
+                        .map(|m| (slot_of(&m.node), m.state, m.instance_generation))
+                        .collect(),
+                });
+                Ok(ReleaseOutcome::Released {
+                    cluster_epoch: new.cluster_epoch,
+                    pending_buckets: pending,
+                })
+            },
+        )
+    }
+}
+
+/// S6.23 M6a: `node`'s lease row and window row with their revisions, as the store holds them.
+fn activity_of(db: &Tikv, node: &NodeId) -> MemberActivity {
+    MemberActivity {
+        lease: db.leases.get(node.as_bytes()).cloned(),
+        windows: vec![db.windows.get(node.as_bytes().as_slice()).cloned()],
+    }
 }
 
 /// A node's CLOCK_BOOTTIME stand-in: `offset + global * rate / 1000`. A sleep advances the global time and runs
@@ -690,6 +841,7 @@ impl World {
                 hs_at_us: AtomicU64::new(0),
                 refreshed_us: AtomicU64::new(0),
                 ticked_us: AtomicU64::new(0),
+                renewed_us: AtomicU64::new(0),
             })
             .collect();
         // the bed's holders: the first nodes, and a late node seeded or not (it then adds its own entry)
@@ -697,7 +849,7 @@ impl World {
             .filter(|i| *i < FIRST || rng.below(2) == 0)
             .map(node_id)
             .collect();
-        let lease_ms = if rng.below(2) == 0 {
+        let lease_ms = if cfg.scenario == Scenario::Random && rng.below(2) == 0 {
             (DEFAULT_TTL_MS, DEFAULT_RENEW_MS)
         } else {
             (SHORT_TTL_MS, SHORT_RENEW_MS)
@@ -1000,7 +1152,13 @@ impl World {
             last.store(now, Ordering::Release);
             p.win.refresh(&scope(), &*self.nodes[j].pool);
         }
-        if self.chance(3) {
+        // S6.23 M6a: a scenario paces renewals on the node's clock as the product does (a starved renewal is a
+        // silent member, released after T)
+        let renewed = &self.nodes[j].renewed_us;
+        let paced = self.cfg.scenario != Scenario::Random
+            && now >= renewed.load(Ordering::Acquire) + u64::from(self.lease_ms.1) * 1000;
+        if paced || self.chance(3) {
+            renewed.store(now, Ordering::Release);
             self.renew(j);
         }
     }
@@ -1042,6 +1200,9 @@ impl World {
             port: port.clone(),
             holders: self.holders.clone(),
             empty: true,
+            // the sim's own T (harness hook, never product config): twice the TTL, above the TTL stretched by the
+            // slowest clock (900 per mille), the B2 rule at the sim's drift
+            release_after: Duration::from_millis(2 * u64::from(self.lease_ms.0)),
         };
         // S6.23 M4: the window's barrier waits on the membership while this process is Joining
         if self.cfg.m4_gate {
@@ -1060,6 +1221,9 @@ impl World {
             .collect();
         if !held.is_empty() {
             self.cov(i, Cov::HoldReplayed);
+        } else {
+            // S6.23 M6a: a replay that left nothing unpublished may rejoin over a fenced row
+            lease.allow_rejoin();
         }
         win.hold_replayed(held);
         win.ready();
@@ -1386,9 +1550,9 @@ impl World {
                 self.crash(i, lost);
             }
             // a restart may begin while the node is cut off (its replay then cannot publish: `hold_replayed`)
-            85..=88 if !live => self.on_lane(i, move |w| w.start(i)),
+            85..=88 if !live && !self.held_down(i, false) => self.on_lane(i, move |w| w.start(i)),
             89..=90 if f => self.set_cut(i, true),
-            91..=94 => self.set_cut(i, false),
+            91..=94 if !self.held_down(i, false) => self.set_cut(i, false),
             95 if f => self.on_lane(i, move |w| w.leave(i)),
             _ => self.background(),
         }
@@ -1405,6 +1569,32 @@ impl World {
 
     fn failed(&self) -> bool {
         self.sched().quit
+    }
+
+    /// S6.23 M6a: whether node `i` is kept down (not started, not healed) by the scenario, in the run (`drain` false)
+    /// or the end's drain.
+    fn held_down(&self, i: usize, drain: bool) -> bool {
+        i == VICTIM
+            && match self.cfg.scenario {
+                Scenario::Random => false,
+                Scenario::NeverBoots | Scenario::CrashForever => true,
+                Scenario::Returns | Scenario::Partitioned => !drain,
+            }
+    }
+
+    /// S6.23 M6a: the scenario's scripted event before drawn event `n`.
+    fn script(&self, n: usize) {
+        match (self.cfg.scenario, n) {
+            (Scenario::CrashForever | Scenario::Returns, SCRIPT_AT) => {
+                self.crash(VICTIM, false);
+            }
+            (Scenario::Partitioned, SCRIPT_AT) => self.set_cut(VICTIM, true),
+            (Scenario::Partitioned, HEAL_AT) => {
+                self.set_cut(VICTIM, false);
+                self.on_lane(VICTIM, move |w| w.renew(VICTIM));
+            }
+            _ => {}
+        }
     }
 
     /// The run: one thread per lane, the first nodes start, `events` drawn events, then the end (no fault and no new
@@ -1432,19 +1622,25 @@ impl World {
 
     fn drive(&self) {
         for i in 0..FIRST {
-            self.on_lane(i, move |w| w.start(i));
+            if !(self.cfg.scenario == Scenario::NeverBoots && i == VICTIM) {
+                self.on_lane(i, move |w| w.start(i));
+            }
         }
-        for _ in 0..self.cfg.events {
+        for n in 0..self.cfg.events {
             if self.failed() {
                 return;
             }
+            self.script(n);
             self.step();
         }
         self.draining.store(true, Ordering::Release);
         for i in 0..SLOTS {
             self.set_cut(i, false);
             let started = self.nodes[i].started.load(Ordering::Acquire);
-            if (started || !self.cfg.faults) && self.proc_of(i).is_none() {
+            if (started || !self.cfg.faults)
+                && self.proc_of(i).is_none()
+                && !self.held_down(i, true)
+            {
                 self.on_lane(i, move |w| w.start(i));
             }
         }

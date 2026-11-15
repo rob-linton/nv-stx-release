@@ -1374,6 +1374,8 @@ async fn start_and_serve(
                 cfg.membership_lease_ttl_ms,
                 cfg.membership_lease_renew_ms,
             )
+            // S6.23 M6a: T of the release observer
+            .with_release_after(cfg.membership_release_after_ms)
             // S6.25 item 1(b): `[billing] metering_enabled`, one WARN when on (development-only evidence)
             .with_metering(crate::exec::route_put::metering_at_start(
                 cfg.metering_enabled,

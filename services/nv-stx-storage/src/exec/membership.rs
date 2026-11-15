@@ -28,15 +28,29 @@
 //! - **Max protocol** (M7): a record whose `protocol_floor` is above [`MEMBERSHIP_PROTOCOL`] is never joined nor acked
 //!   on (`MD_SCHEMA_TOO_NEW`, one ERROR line): two-sync, and cross-node reads 503 as with an unreadable record.
 //!
-//! No fencing and no lb in this slice.
+//! - **Release after T** (S6.23 M6a, design rev 2 §3 M6 "Permanent failure", R2 q136; [`release_pass`]): each pass of
+//!   a joined process reads, at one snapshot, every other member's lease row and window rows (in each namespace of the
+//!   bed source) and the TiKV time; a member that may hold an ack and shows exactly the same entry and revisions for T
+//!   (`membership.release_after_ms`, default 10 min, at least 60 s and above the lease's self-fence bound L plus a
+//!   margin, [`check_release_after`]) is released in ONE CP-019 transaction that re-reads all of it: Fenced at its lease
+//!   generation, the cluster epoch + 1, its lease row fenced, its window rows settled and departed. Only where
+//!   [`release_allowed`] says so (fresh beds). The release is reported PROVISIONAL with N ([`LossReport`]).
+//! - **Return** (S6.23 M6a): a released process whose start replay left nothing unpublished acquires a new lease
+//!   generation over the fenced row (`WriterLease::allow_rejoin`) and rejoins Joining at it (M8 allows Fenced ->
+//!   Joining at a new generation); one with pending acks keeps C1's stop-for-good (M6b).
+//!
+//! No lb in this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use nv_stx_cp_019_tikv_metadata::authority::{MemberActivity, ReleaseOutcome};
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
-use nv_stx_metadata::records::member_lease::MemberLease;
+use nv_stx_metadata::records::member_lease::{
+    ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS, MemberLease,
+};
 use nv_stx_types::id::NodeId;
 
 use super::node_window::WindowClock;
@@ -72,6 +86,28 @@ pub(crate) trait MembershipPort: Send + Sync {
     /// # Errors
     /// The store's.
     fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError>;
+    /// S6.23 M6a: the TiKV time (ms, the TSO's physical part) and each of `nodes`' lease row and window rows, read at
+    /// one snapshot. A port with none (a test double) answers unavailable: nothing is ever released through it.
+    ///
+    /// # Errors
+    /// The store's.
+    fn activity(&self, _nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+    }
+    /// S6.23 M6a: releases `victim` by `writer` over record revision `expected`, only if its activity is still `seen`
+    /// (CP-019 `bed_release_member`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` (M8), `MD_CONFLICT`, the store's (the outcome may be unknown).
+    fn release(
+        &self,
+        _writer: NodeId,
+        _victim: NodeId,
+        _expected: u64,
+        _seen: &MemberActivity,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+    }
 }
 
 /// What the `writer-lease` thread joins with: the port and the bed's seed.
@@ -82,6 +118,9 @@ pub(crate) struct Join {
     pub(crate) holders: Vec<NodeId>,
     /// The bed source names no namespace yet (the record's `created_on_empty`).
     pub(crate) empty: bool,
+    /// S6.23 M6a: T, how long another member must show no activity before this node releases it (the config's
+    /// `membership.release_after_ms`, checked at load by [`check_release_after`]; the sim sets its own).
+    pub(crate) release_after: Duration,
 }
 
 impl core::fmt::Debug for Join {
@@ -162,13 +201,30 @@ pub(crate) fn joined_record(
 ///
 /// # Errors
 /// `MD_SCHEMA_TOO_NEW` for a record whose `protocol_floor` is above [`MEMBERSHIP_PROTOCOL`] (M7); the last
-/// `MD_CONFLICT` after [`JOIN_TRIES`] attempts; any other refusal or store error at once (a fenced or removed
-/// entry is refused `MD_SCOPE_VIOLATION` by the own-entry rule: this process then never acks one-sync).
+/// `MD_CONFLICT` after [`JOIN_TRIES`] attempts; any other refusal or store error at once (a removed entry, or a fenced
+/// one at a generation not above the fenced entry's, is refused `MD_SCOPE_VIOLATION` by the own-entry rule: this process
+/// then never acks one-sync).
 pub(crate) fn join_once(
     join: &Join,
     node: NodeId,
     generation: u64,
     clock: &dyn WindowClock,
+) -> Result<(), NvStxError> {
+    join_once_as(join, node, generation, clock, true)
+}
+
+/// [`join_once`] by a process that may (`rejoin`) or may not rejoin over its own Fenced entry: S6.23 M6a, a process
+/// whose start replay left a pending ack never rewrites its Fenced entry (C1's stop-for-good, M6b), refused
+/// `MD_SCOPE_VIOLATION` with nothing written.
+///
+/// # Errors
+/// As [`join_once`].
+pub(crate) fn join_once_as(
+    join: &Join,
+    node: NodeId,
+    generation: u64,
+    clock: &dyn WindowClock,
+    rejoin: bool,
 ) -> Result<(), NvStxError> {
     let mut backoff = JOIN_BACKOFF;
     let mut last = NvStxError::builder(md::MD_CONFLICT).build();
@@ -183,6 +239,14 @@ pub(crate) fn join_once(
             && r.protocol_floor > MEMBERSHIP_PROTOCOL
         {
             return Err(NvStxError::builder(md::MD_SCHEMA_TOO_NEW).build());
+        }
+        if !rejoin
+            && stored.as_ref().is_some_and(|(r, _)| {
+                r.member(node.as_bytes())
+                    .is_some_and(|m| m.member_state() == MemberState::Fenced)
+            })
+        {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let Some(new) = joined_record(
             stored.as_ref().map(|(r, _)| r),
@@ -449,10 +513,217 @@ pub(crate) fn activate(
     }
 }
 
+/// S6.23 M6a: T's default (10 min), `membership.release_after_ms`'s.
+pub(crate) const DEFAULT_RELEASE_AFTER_MS: u64 = 600_000;
+/// The least T the config takes: SEAM-11 OD-TOP-07's minimum failure-declaration time (60 s).
+pub(crate) const RELEASE_AFTER_MIN_MS: u64 = FAILURE_DECLARATION_MIN_MS as u64;
+/// What T keeps above the self-fence bound L: clock-rate drift between a member's own lease clock and TiKV time, and
+/// the TSO's own uncertainty (SEAM-11 co-owner condition B2).
+pub(crate) const RELEASE_MARGIN_MS: u64 = 10_000;
+
+/// L, the self-fence bound (B2): the longest a member that can no longer renew its lease keeps acking or serving from
+/// state only its lease guards. It acks only while `now + ACK_MARGIN < t_send + ttl` of its last committed renewal
+/// (`WriterLease::held_for_ack`, checked at admission and again before each answer), so its last ack is sent before
+/// `ttl - 1 s` after that renewal was sent, on its own clock. Its q90 Q4 read cache passes reads for at most
+/// `node_window::LEASE` (0.5 s) after its last committed refresh, inside that. Every other serving path (barrier, row
+/// reads, publication, DELETE) needs a TiKV read or write at the time it serves, which a partitioned member cannot
+/// make, and which, once the member is released, sees the release.
+#[must_use]
+pub(crate) fn self_fence_bound_ms(ttl_ms: u32) -> u64 {
+    let lease = u64::try_from(super::node_window::LEASE.as_millis()).unwrap_or(u64::MAX);
+    u64::from(ttl_ms.saturating_sub(ACK_MARGIN_MS)).max(lease)
+}
+
+/// The config rule of `membership.release_after_ms` (R2, B2): at least [`RELEASE_AFTER_MIN_MS`], and above
+/// [`self_fence_bound_ms`] of the lease TTL plus [`RELEASE_MARGIN_MS`] (so a released member stopped acking before
+/// any other node may release it, at the floor too).
+///
+/// # Errors
+/// The rule broken, as text.
+pub(crate) fn check_release_after(release_ms: u64, ttl_ms: u32) -> Result<(), &'static str> {
+    if release_ms < RELEASE_AFTER_MIN_MS {
+        return Err("below 60 000 ms (SEAM-11 OD-TOP-07's failure-declaration minimum)");
+    }
+    if release_ms <= self_fence_bound_ms(ttl_ms).saturating_add(RELEASE_MARGIN_MS) {
+        return Err(
+            "not above the lease's self-fence bound (lease_ttl_ms - 1 000) plus the 10 000 ms clock margin",
+        );
+    }
+    Ok(())
+}
+
+/// THE BRANCH POINT (S6.23 M6a; SEAM-11 co-owner nv-stx3 may change it, so it is this one function): whether a member
+/// unchanged for T may be released on a cluster whose record has `created_on_empty`, `lease_seen` telling whether this
+/// observer ever saw a MemberLease row of it.
+///
+/// - `created_on_empty` (a fresh bed): yes.
+/// - A migrated cluster: NO (design rev 2 §3 M7, fresh beds only; nv-stx3's B1). A pre-M process cannot see a release:
+///   on origin/main its window writer answers a CAS conflict by re-reading its row and writing its still-pending
+///   buckets back over the settled one (`node_window.rs` `write`'s conflict arm sets `loaded = false`; `load` adopts
+///   the stored revision and owes every bucket it had listed; `tick` writes the owed busy buckets back), and it keeps
+///   acking (main has no writer lease). The XO-lean alternative, one line: `created_on_empty || !lease_seen` (a member
+///   with no 0x21 row ever seen, its 0x1B rows already unchanged for T).
+#[must_use]
+pub(crate) fn release_allowed(created_on_empty: bool, lease_seen: bool) -> bool {
+    let _ = lease_seen;
+    created_on_empty
+}
+
+/// A member's entry (state, instance generation), and its lease and window row revisions.
+type Sighting = ((i32, u64), (Option<u64>, Vec<Option<u64>>));
+
+/// One other member as this observer last saw it.
+#[derive(Debug)]
+struct Watched {
+    seen: Sighting,
+    /// TiKV time (ms) when this observer first saw exactly `seen`.
+    first_ms: u64,
+    /// A lease row of it was seen at some observation.
+    lease_seen: bool,
+}
+
+/// S6.23 M6a, the release observer's memory (design rev 2 §3 M6, TiKV time, cond. 4): per other member that may hold
+/// an ack, its entry, its lease row revision and its window rows' revisions with the TiKV time this observer first saw
+/// exactly that. Any change (a renewal, a row write, its entry's state or generation) restarts its clock; so does a
+/// restart of this observer (a delay, never an early release). Touched by the `writer-lease` thread.
+#[derive(Debug, Default)]
+pub(crate) struct ReleaseWatch(Mutex<BTreeMap<[u8; 16], Watched>>);
+
+impl ReleaseWatch {
+    /// Notes `acts` (one per `subjects`, read at TiKV time `now_ms`) over `rec`; answers the indices of the subjects
+    /// unchanged for at least `t` that [`release_allowed`] admits. Nodes not in `subjects` are forgotten.
+    pub(crate) fn observe(
+        &self,
+        rec: &ClusterMembership,
+        subjects: &[NodeId],
+        acts: &[MemberActivity],
+        now_ms: u64,
+        t: Duration,
+    ) -> Vec<usize> {
+        let t_ms = u64::try_from(t.as_millis()).unwrap_or(u64::MAX);
+        let mut w = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        w.retain(|n, _| subjects.iter().any(|s| s.as_bytes() == n));
+        let mut due = Vec::new();
+        for (k, (node, act)) in subjects.iter().zip(acts).enumerate() {
+            let entry = rec
+                .member(node.as_bytes())
+                .map_or((0, 0), |m| (m.state, m.instance_generation));
+            let seen = (entry, act.revisions());
+            let lease = act.lease.is_some();
+            let e = w.entry(*node.as_bytes()).or_insert_with(|| Watched {
+                seen: seen.clone(),
+                first_ms: now_ms,
+                lease_seen: lease,
+            });
+            e.lease_seen |= lease;
+            if e.seen != seen {
+                e.seen = seen;
+                e.first_ms = now_ms;
+            }
+            if now_ms.saturating_sub(e.first_ms) >= t_ms
+                && release_allowed(rec.created_on_empty, e.lease_seen)
+            {
+                due.push(k);
+            }
+        }
+        due
+    }
+
+    /// Forgets `node` (its next observation starts a new clock).
+    fn forget(&self, node: NodeId) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(node.as_bytes());
+    }
+}
+
+/// R1, the loss report of one committed release (PROVISIONAL until the victim's return reconciles, M6b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LossReport {
+    pub(crate) victim: NodeId,
+    /// The record's cluster epoch the release committed.
+    pub(crate) cluster_epoch: u64,
+    /// N: the buckets its settled window rows listed (0 for a never-booted seed); each may hold acks of the victim not
+    /// published at the settle. The rows list buckets, not acks: N bounds where the acks are, not how many.
+    pub(crate) pending_buckets: usize,
+}
+
+impl LossReport {
+    /// The report's audit status.
+    pub(crate) const STATUS: &'static str = "PROVISIONAL";
+
+    /// Emits it: storage has no audit draft reachable from the lease thread (the audit path is per namespace, through
+    /// a request's or the replay's borrowed context, and no SEAM-18 kind is registered for a membership release), so it
+    /// is one structured WARN with the audit fields, counted by [`WriterLease::releases`].
+    pub(crate) fn emit(&self) {
+        tracing::warn!(
+            audit_event = "membership.release",
+            audit_status = Self::STATUS,
+            victim = ?self.victim,
+            cluster_epoch = self.cluster_epoch,
+            pending_buckets = self.pending_buckets,
+            "S6.23 M6a: released a member that showed no activity for release_after_ms: up to its acks in \
+             pending_buckets buckets are unpublished at the settle (they stay on its disk; nothing is deleted)"
+        );
+    }
+}
+
+/// S6.23 M6a (module doc of `super::writer_lease`): one release pass of this joined process over `stored` (the record
+/// this pass read): one activity read of the other members that may hold an ack, then at most one release, of the
+/// first member [`ReleaseWatch::observe`] answers. A refusal (`Changed`), a conflict or an unknown outcome is decided by
+/// the next pass's reads. At most one batch read and one transaction.
+pub(crate) fn release_pass(lease: &WriterLease, join: &Join, stored: &(ClusterMembership, u64)) {
+    let (rec, revision) = stored;
+    let own = lease.node();
+    let subjects = lease_subjects(rec, own);
+    if subjects.is_empty() {
+        return;
+    }
+    let acts = match join.port.activity(&subjects) {
+        Ok((now_ms, acts)) if acts.len() == subjects.len() => {
+            let due =
+                lease
+                    .release_watch()
+                    .observe(rec, &subjects, &acts, now_ms, join.release_after);
+            due.first().map(|k| (subjects[*k], acts[*k].clone()))
+        }
+        Ok(_) | Err(_) => {
+            tracing::debug!("S6.23 M6a: the members' activity was not read; no release this pass");
+            None
+        }
+    };
+    let Some((victim, seen)) = acts else { return };
+    match join.port.release(own, victim, *revision, &seen) {
+        Ok(ReleaseOutcome::Released {
+            cluster_epoch,
+            pending_buckets,
+        }) => {
+            lease.release_watch().forget(victim);
+            lease.note_release(LossReport {
+                victim,
+                cluster_epoch,
+                pending_buckets,
+            });
+        }
+        Ok(ReleaseOutcome::Changed) => tracing::debug!(
+            ?victim,
+            "S6.23 M6a: the member changed since the observation; not released"
+        ),
+        Err(e) => tracing::warn!(
+            code = %e.code(),
+            ?victim,
+            "S6.23 M6a: the release did not commit (or its outcome is unknown); the next pass's read decides"
+        ),
+    }
+}
+
 /// The bed's [`MembershipPort`]: CP-019's bed-only ClusterMembership calls on the bed metadata.
 pub(crate) struct MdMembership {
     pub(crate) meta: crate::meta_serve::SharedAuthority,
     pub(crate) rt: tokio::runtime::Handle,
+    /// S6.23 M6a: the bed source's namespaces, whose window rows a release reads and settles.
+    pub(crate) namespaces: Vec<nv_stx_types::NamespaceScope>,
 }
 
 impl MembershipPort for MdMembership {
@@ -478,5 +749,31 @@ impl MembershipPort for MdMembership {
     fn leases(&self, nodes: &[NodeId]) -> Result<Vec<Option<MemberLease>>, NvStxError> {
         self.rt
             .block_on(self.meta.authority().bed_member_leases(nodes))
+    }
+
+    fn activity(&self, nodes: &[NodeId]) -> Result<(u64, Vec<MemberActivity>), NvStxError> {
+        let (ts, acts) = self.rt.block_on(
+            self.meta
+                .authority()
+                .bed_member_activity(nodes, &self.namespaces),
+        )?;
+        // the TSO's physical part: TiKV time in ms
+        Ok((ts >> 18, acts))
+    }
+
+    fn release(
+        &self,
+        writer: NodeId,
+        victim: NodeId,
+        expected: u64,
+        seen: &MemberActivity,
+    ) -> Result<ReleaseOutcome, NvStxError> {
+        self.rt.block_on(self.meta.authority().bed_release_member(
+            writer,
+            victim,
+            expected,
+            seen,
+            &self.namespaces,
+        ))
     }
 }
