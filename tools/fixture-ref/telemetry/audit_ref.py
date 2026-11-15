@@ -529,6 +529,7 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+        need(m.get("authority") in (None, "node", "cluster"), "details.authority")
     elif name in ("dep_upgrade_planned", "dep_upgrade_started"):
         # WP-D0-10 task 2: the OperationId and the two digests; from_digest all zero = the bootstrap's unknown core
         common_ok(m.get("common"))
@@ -967,10 +968,10 @@ ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
-# S5.5 (WP-D4-05): the requalification, production_ineligible -> production; kind and action 102 =
+# S5.5 (WP-D4-05): the requalification, production_ineligible -> production; kind and action 105 =
 # local.development.requalify from the XO's number register (15 November 2026)
 K_DEV_REQUALIFY = 0x000A000B
-LOCAL_DEVELOPMENT_REQUALIFY = 102
+LOCAL_DEVELOPMENT_REQUALIFY = 105
 # WP-D0-10 task 2: the core-upgrade routes' J1 records, in the batch of their 0x8041 record; actions 82 =
 # system.upgrades.create and 78 = system.upgrades.start (SEAM-17 MGT audit_code; SEAM-17 owner ruling: create 77->82,
 # 77 taken by #1909)
@@ -1386,7 +1387,7 @@ def goldens():
     ev = _copy(g["kind-dev-mode-ineligible"])
     ev.update(event_id=eid(40), occurred_unix_ns=T0 + 40, actor={"system": {"service": "agent"}})
     g["dev-mode-ineligible-resumed"] = ev
-    # S5.5: the requalification by node-root in the batch of its 0x8050 v2 record, stamped production, action 102
+    # S5.5: the requalification by node-root in the batch of its 0x8050 v2 record, stamped production, action 105
     ev = base(81, K_DEV_REQUALIFY)
     ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_REQUALIFY,
               request_id=b"", claim_class=3, mode={"production": {}},

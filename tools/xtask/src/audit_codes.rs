@@ -96,8 +96,11 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
-    // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (97-101 are other lanes')
-    (102, "local.development.requalify"),
+    // 97-101 and 103-104 are taken by PRs not yet on main (the lane ledger of 14 November 2026 and the XO's number
+    // register of 15 November 2026); S4.21 takes 102
+    (102, "namespaces.observability.racks.read"),
+    // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
+    (105, "local.development.requalify"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

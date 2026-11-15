@@ -1023,7 +1023,7 @@ fn refused_with(reasons: &[&'static str]) -> Result<ModeState, Refused> {
 /// DENY (CT-DEP-18, the node of today): every other requirement restored, a verified production admission at the
 /// card's key epoch, and the requalification is still refused, naming `credentials_not_rotated` alone: no MK recovery
 /// rotation exists in this build (slice 2), so a real node stays `credentials_rotated: pending`. Nothing is written,
-/// the refusal is audited with action 102, and the status view shows the checklist naming exactly that.
+/// the refusal is audited with action 105, and the status view shows the checklist naming exactly that.
 #[test]
 fn a_requalification_without_an_mk_rotation_is_refused_and_says_so() {
     let (_d, c) = disabled_card(
@@ -1184,7 +1184,7 @@ fn each_unrestored_fact_and_each_unfit_admission_is_named() {
 }
 
 /// DENY: requalify leaves only `ProductionIneligible`: a node never entered, in `Development`, is refused with
-/// `transition_not_allowed` and audited with action 102; the never-entered view has no checklist and stays eligible.
+/// `transition_not_allowed` and audited with action 105; the never-entered view has no checklist and stays eligible.
 #[test]
 fn requalify_leaves_only_production_ineligible() {
     let d = tmp("requalify-sources");

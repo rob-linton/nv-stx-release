@@ -703,11 +703,11 @@ details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligible until requalification); PDE §8 L168 (interrupted restoration stays fail-closed); MVP §16 L1087 (security audit)"
 
-# `requalify` (S5.5 WP-D4-05; kind 0x000A000B and MGT audit_code 102 from the XO's number register, 15 November 2026):
+# `requalify` (S5.5 WP-D4-05; kind 0x000A000B and MGT audit_code 105 from the XO's number register, 15 November 2026):
 # the persisted step production_ineligible -> production at the same epoch, in the batch of its 0x8050 payload v2
-# record (key 5, the completed requalification) and its 0x8013 floor advance; `action` 102
+# record (key 5, the completed requalification) and its 0x8013 floor advance; `action` 105
 # (`local.development.requalify`, agent.admin.local, not a route-registry row); actor node-root (uid 0); mode stamp
-# production. A refused requalification writes `dev.mode.refused` with action 102 instead.
+# production. A refused requalification writes `dev.mode.refused` with action 105 instead.
 [[kind]]
 code           = 0x000A000B
 name           = "dev.mode.requalify"

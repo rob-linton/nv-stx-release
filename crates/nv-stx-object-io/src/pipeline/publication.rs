@@ -1074,6 +1074,25 @@ pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest
 #[path = "publication_ec.rs"]
 mod stripe;
 
+/// S4.12 B1: the StripeDescriptor `0x25` row of an erasure-coded publication or multipart part (the part commit writes
+/// it with its part row, `super::multipart::commit_part`); `None` without a stripe. The caller ran [`precheck`], which
+/// checked the stripe against the request (and, without `ec-provisional`, refuses one).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` from the body's bound check (never for a descriptor `precheck` accepted).
+#[cfg(feature = "ec-provisional")]
+pub(crate) fn stripe_descriptor_row(
+    req: &PublishRequest<'_>,
+) -> Result<
+    Option<(
+        nv_stx_metadata::authority::StripeDescriptorKey,
+        nv_stx_metadata::records::record_directory::StripeDescriptorBody,
+    )>,
+    NvStxError,
+> {
+    stripe::descriptor_row(req)
+}
+
 /// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
 /// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
 fn owner_row(req: &PublishRequest<'_>, r: &DurabilityReceipt) -> (RecordOwnerKey, RecordOwner) {
@@ -2109,7 +2128,7 @@ async fn attempt<T: GuardedTxn + Send>(
     }
     // S4.12 slice 1: the stripe's descriptor, expected absent (a fresh EcGroupId), next to its members' rows
     #[cfg(feature = "ec-provisional")]
-    if let Some((k, v)) = stripe::descriptor_row(req)? {
+    if let Some((k, v)) = stripe_descriptor_row(req)? {
         txn.put_if_revision(&k, &v, None)?;
     }
     let evidence = capture(req, current.as_ref(), metered, metering)?;
