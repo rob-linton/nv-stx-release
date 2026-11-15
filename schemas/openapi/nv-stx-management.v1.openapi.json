@@ -1117,6 +1117,57 @@
         "required": ["node_id", "services"],
         "type": "object"
       },
+      "NodeStorageDiscoveries": {
+        "description": "GET /v1/system/nodes/{node_id}/storage-discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; view v1, S1.6 task 5): nv-stx-mgmt-api `storage_discoveries::NodeStorageDiscoveriesView`, mapped from the report nv-stx-storage sent after one read-only SEAM-04 §3.2 discovery pass. discoveries is sorted by mount_ref, at most 64; truncated is true when the pass found more. Each discovery mirrors one SEAM-04 StorageDiscovery: fs_uuid and fs_uuid_source are null when no fs UUID was found (never guessed); transport is set for a host-exported attachment only; descriptor is the state at nv-stx/POOL.desc only (none, ours or foreign), never its bytes or IDs; excluded is the reason the device is never an enrollment candidate, or null. Every string is at most 256 bytes with no control character. observed_unix_ms, size_bytes and free_bytes are decimal strings. A response view: clients ignore members they do not know",
+        "properties": {
+          "discoveries": {
+            "items": {
+              "properties": {
+                "attachment": { "maxLength": 256, "type": "string" },
+                "descriptor": { "maxLength": 256, "type": "string" },
+                "device_id": { "maxLength": 256, "type": "string" },
+                "device_id_kind": { "maxLength": 256, "type": "string" },
+                "device_serial": { "maxLength": 256, "type": "string" },
+                "excluded": { "maxLength": 256, "type": ["string", "null"] },
+                "free_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "fs_uuid": { "maxLength": 256, "type": ["string", "null"] },
+                "fs_uuid_source": { "maxLength": 256, "type": ["string", "null"] },
+                "media_class": { "maxLength": 256, "type": "string" },
+                "mount_ref": { "maxLength": 256, "type": "string" },
+                "occupied": { "type": "boolean" },
+                "qualification": { "maxLength": 256, "type": "string" },
+                "size_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "transport": { "maxLength": 256, "type": ["string", "null"] }
+              },
+              "required": [
+                "mount_ref",
+                "fs_uuid",
+                "fs_uuid_source",
+                "device_id_kind",
+                "device_id",
+                "device_serial",
+                "attachment",
+                "transport",
+                "size_bytes",
+                "free_bytes",
+                "media_class",
+                "descriptor",
+                "occupied",
+                "qualification",
+                "excluded"
+              ],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "observed_unix_ms": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "truncated": { "type": "boolean" }
+        },
+        "required": ["node_id", "observed_unix_ms", "truncated", "discoveries"],
+        "type": "object"
+      },
       "NodeTopology": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
@@ -4737,6 +4788,43 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/storage-discoveries": {
+      "get": {
+        "operationId": "system.nodes.storage_discoveries.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeStorageDiscoveries" } }
+            },
+            "description": "The node's storage discoveries"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's storage discoveries (SEAM-17 §3.12 node routes, self only; §3.21.1 StorageDiscoveryReport; SEAM-04 §3.2 StorageDiscovery; S1.6 task 5): the agent asks its nv-stx-storage role over the supervisor channel (StorageDiscoveryQuery, a bounded wait) and storage answers from one read-only discovery pass (SEAM-04 CT-PF-30: nothing is written, formatted or claimed). One entry per discovered mount, sorted by mount_ref, at most 64 (truncated true when the pass found more): mount_ref, fs_uuid and its source (null when none was found, never guessed), the device identity (device_id_kind, device_id in hex, device_serial), attachment and its transport, size_bytes and free_bytes (decimal strings), media_class, descriptor (the state at nv-stx/POOL.desc only: none, ours or foreign), occupied, qualification and excluded (the reason, or null); observed_unix_ms is storage's synchronised clock at the pass (\"0\" when it had none). Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no storage role launched, one that does not answer in time, a failed discovery pass or a report that breaks a field rule is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.storage_discoveries.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
