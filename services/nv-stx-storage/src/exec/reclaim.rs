@@ -38,7 +38,7 @@ use nv_stx_object_io::pipeline::reclaim::{
     COMPACTION_OPS, LiveLeases, OUTBOX_RETENTION_NS, OrphanClock, Orphans, RECLAIM_CONSUMER,
     TRIM_BATCH, apply_compaction, apply_sweep, consume_handoffs, plan_pass, trim_outbox,
 };
-use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_member};
+use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_copy, repair_member};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -221,7 +221,8 @@ pub(crate) struct ReclaimRun {
     pub(crate) compact_deferred: usize,
     /// Outbox events the retention trim deleted.
     pub(crate) trimmed: usize,
-    /// S4.12b R1a: lost erasure-coded data members rewritten and switched to their new copies.
+    /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
+    /// rewritten and switched to their new copies.
     pub(crate) repaired_members: usize,
 }
 
@@ -482,6 +483,34 @@ impl Reclaimer {
                     Ok(Repaired::NotSwitched) => {}
                     Err(e) => {
                         tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
+                    }
+                }
+            }
+            // S4.12b R1c: every queued lost copy, read from the copy its GET verified (under the READ scope of that
+            // copy's allocation) and rewritten under the relocation scope of the lost copy's; the same drop rule
+            for c in queue.take_copies() {
+                let pairs = scopes_of(&c.ctx, c.capability);
+                let read = pairs
+                    .iter()
+                    .find(|(r, _)| *r.allocation.as_bytes() == c.source.allocation_id)
+                    .map(|(r, _)| r);
+                let rc = pairs.iter().map(|(_, rc)| rc).find(|rc| {
+                    *rc.allocation.as_bytes() == c.replaces.allocation_id
+                        && rc.ops.contains(COMPACTION_OPS)
+                });
+                let (Some(read), Some(rc)) = (read, rc) else {
+                    tracing::warn!(
+                        record = ?c.record_id,
+                        "exec: a queued copy repair has no read or relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&c.ctx, deadline());
+                match repair_copy(md, store, &scope, read, rc, &c, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost copy was not repaired")
                     }
                 }
             }

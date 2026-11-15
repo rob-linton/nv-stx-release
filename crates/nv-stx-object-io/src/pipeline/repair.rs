@@ -22,7 +22,12 @@
 //! parity member is read only by a rebuild, so a parity loss with every data member readable is not found by a GET
 //! (residual: no scrub reads parity yet).
 //!
-//! Copies (R1c) and a lost pool with no spare (R1d) are not repaired here.
+//! R1c: a record stored as COPIES on several pools (Rob q125) whose copy a GET found unreadable, and which the GET
+//! then read from another copy, is offered as a [`CopyIntent`]: no bytes, only the lost and the verified locators. The
+//! host reads the verified copy whole and rewrites the lost one from its stored bytes and its own header
+//! ([`repair_copy`]), then switches that one placement under the same transaction rules.
+//!
+//! A lost pool with no spare (R1d) is not repaired here.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -79,11 +84,55 @@ pub struct RepairIntent {
     pub tlvs: Vec<Tlv>,
 }
 
-/// The host's bounded, de-duplicated queue of [`RepairIntent`]s (in memory only: a restart loses it, and the next
-/// degraded GET offers the member again).
+/// S4.12b R1c: one lost or corrupt COPY of a record stored as copies on several pools (Rob q125), as a GET found it:
+/// its read failed or did not verify, and the GET then read and verified another copy of the same record (`source`),
+/// which the host reads whole to rewrite this one from ([`repair_copy`]). It carries no bytes.
+#[derive(Clone, Debug)]
+pub struct CopyIntent {
+    /// As [`RepairIntent::ctx`]: the GET's context, lent for its namespace only.
+    pub ctx: Arc<RequestContext>,
+    /// The scoped capability of the GET's READ scope.
+    pub capability: [u8; 16],
+    pub bucket: BucketId,
+    pub key: ObjectKey,
+    pub record_id: RecordId,
+    pub security_domain: SecurityDomainId,
+    /// The copy that failed, as the GET's snapshot named it.
+    pub replaces: RecordLocatorV1,
+    /// The copy the GET read and verified after it.
+    pub source: RecordLocatorV1,
+    /// The directory's CRC-32C of the whole stored payload.
+    pub crc: u32,
+    /// The directory's stored length.
+    pub stored_length: u64,
+}
+
+#[derive(Debug, Default)]
+struct Queued {
+    members: VecDeque<RepairIntent>,
+    copies: VecDeque<CopyIntent>,
+}
+
+impl Queued {
+    fn full(&self, what: &'static str, record: RecordId) -> bool {
+        let full = self.members.len().saturating_add(self.copies.len()) >= REPAIR_QUEUE_CAP;
+        if full {
+            tracing::warn!(
+                record = ?record,
+                what,
+                origin = ORIGIN,
+                "io.repair: the repair queue is full; the record is offered again by its next GET that finds it lost"
+            );
+        }
+        full
+    }
+}
+
+/// The host's bounded, de-duplicated queue of [`RepairIntent`]s and [`CopyIntent`]s, [`REPAIR_QUEUE_CAP`] together
+/// (in memory only: a restart loses it, and the next GET that finds the record lost offers it again).
 #[derive(Debug, Default)]
 pub struct RepairQueue {
-    q: Mutex<VecDeque<RepairIntent>>,
+    q: Mutex<Queued>,
 }
 
 impl RepairQueue {
@@ -97,36 +146,56 @@ impl RepairQueue {
         let Ok(mut q) = self.q.lock() else {
             return false;
         };
-        if q.iter()
+        if q.members
+            .iter()
             .any(|x| x.stripe == i.stripe && x.member_index == i.member_index)
+            || q.full("member", i.record_id)
         {
             return false;
         }
-        if q.len() >= REPAIR_QUEUE_CAP {
-            tracing::warn!(
-                stripe = ?i.stripe,
-                member = i.member_index,
-                origin = ORIGIN,
-                "io.repair: the repair queue is full; the member is offered again by its next degraded GET"
-            );
-            return false;
-        }
-        q.push_back(i);
+        q.members.push_back(i);
         true
     }
 
-    /// Takes every queued intent, whatever its namespace (XO MAJOR, 16 November 2026: a namespace that only serves GETs
-    /// is never noted by the host's pass, so an intent held for it would wedge the queue for good).
+    /// S4.12b R1c: queues `c` unless the same copy is already queued or the queue is full; whether it was queued.
+    pub fn offer_copy(&self, c: CopyIntent) -> bool {
+        let Ok(mut q) = self.q.lock() else {
+            return false;
+        };
+        if q.copies
+            .iter()
+            .any(|x| x.record_id == c.record_id && x.replaces == c.replaces)
+            || q.full("copy", c.record_id)
+        {
+            return false;
+        }
+        q.copies.push_back(c);
+        true
+    }
+
+    /// Takes every queued member intent, whatever its namespace (XO MAJOR, 16 November 2026: a namespace that only
+    /// serves GETs is never noted by the host's pass, so an intent held for it would wedge the queue for good).
     pub fn take_all(&self) -> Vec<RepairIntent> {
         self.q
             .lock()
-            .map(|mut q| q.drain(..).collect())
+            .map(|mut q| q.members.drain(..).collect())
             .unwrap_or_default()
     }
 
-    /// The intents queued.
+    /// S4.12b R1c: takes every queued copy intent, whatever its namespace (as [`Self::take_all`]).
+    pub fn take_copies(&self) -> Vec<CopyIntent> {
+        self.q
+            .lock()
+            .map(|mut q| q.copies.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// The intents queued, members and copies.
     pub fn len(&self) -> usize {
-        self.q.lock().map(|q| q.len()).unwrap_or(0)
+        self.q
+            .lock()
+            .map(|q| q.members.len().saturating_add(q.copies.len()))
+            .unwrap_or(0)
     }
 
     /// Whether nothing is queued.
@@ -149,15 +218,26 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
 
-fn skip(why: &'static str, i: &RepairIntent) -> Repaired {
+fn skip(why: &'static str, record: RecordId) -> Repaired {
     tracing::info!(
-        stripe = ?i.stripe,
-        member = i.member_index,
+        record = ?record,
         why,
         origin = ORIGIN,
-        "io.repair: a data member was not repaired"
+        "io.repair: a lost copy of a record was not repaired"
     );
     Repaired::NotSwitched
+}
+
+/// Which placement of the row the repair switches, and what the row must still be for it to.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    /// R1a/R1b: the row of this stripe member, whose one placement is the lost copy.
+    Member {
+        stripe: EcGroupId,
+        member_index: u32,
+    },
+    /// R1c: a row with no stripe, one of whose placements is the lost copy.
+    Copy,
 }
 
 /// Repairs the data member `i` names under the metadata `scope` (the namespace's maintenance scope) and the kernel's
@@ -177,75 +257,199 @@ pub async fn repair_member<M: MetadataAuthority, S: EncodedStore>(
     if crc32c(&i.payload) != i.crc {
         return Ok(skip(
             "the rebuilt fragment's CRC32C is not the descriptor's",
-            i,
+            i.record_id,
         ));
     }
     let logical_length = u64::try_from(i.payload.len()).map_err(|_| refuse(err::ERR_INTERNAL))?;
-    let copy = match store
-        .rewrite_record(
-            write,
-            RewriteRecord {
-                record_id: i.record_id,
-                kind: i.kind,
-                security_domain: i.security_domain,
-                representation: i.representation,
-                logical_length,
-                payload: &i.payload,
-                tlvs: &i.tlvs,
-                staging_lease: i.staging_lease,
-                replaces: i.replaces,
-                expected_payload_crc32c: i.crc,
-                media: MediaClass::Nvme,
+    let rw = RewriteRecord {
+        record_id: i.record_id,
+        kind: i.kind,
+        security_domain: i.security_domain,
+        representation: i.representation,
+        logical_length,
+        payload: &i.payload,
+        tlvs: &i.tlvs,
+        staging_lease: i.staging_lease,
+        replaces: i.replaces,
+        expected_payload_crc32c: i.crc,
+        media: MediaClass::Nvme,
+    };
+    let slot = Slot::Member {
+        stripe: i.stripe,
+        member_index: i.member_index,
+    };
+    rewrite_and_switch(md, store, scope, write, rw, i.bucket, &i.key, slot, mint).await
+}
+
+/// S4.12b R1c: repairs the lost copy `c` names from the copy the GET verified after it. That copy is read whole under
+/// `read` (the kernel's READ scope for its allocation) and must be the directory's record (its ID, stored length and
+/// CRC-32C); its own header (kind, representation, logical length, lease and TLVs, as the PUT wrote them) and its
+/// stored bytes, never decoded, are rewritten under the same record ID into the lost copy's allocation under `write`,
+/// then switched as a member's is (the row must have no stripe and still name the lost copy among its placements;
+/// only that placement changes).
+///
+/// # Errors
+/// Metadata store errors; a commit identity `mint` refuses.
+pub async fn repair_copy<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    write: &StoreScope,
+    c: &CopyIntent,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Repaired, NvStxError> {
+    let len = usize::try_from(c.stored_length).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let mut buf = vec![0u8; len];
+    let rec = match store
+        .read_record(
+            read,
+            ReadRequest {
+                record_id: c.record_id,
+                security_domain: c.security_domain,
+                locator: c.source,
+                range: None,
             },
+            &mut buf,
         )
         .await
     {
-        Ok(c) if c.record_id == i.record_id && c.from == i.replaces => c,
-        Ok(_) => return Ok(skip("the store's receipt names another record", i)),
+        Ok(r) => r,
         Err(e) => {
             tracing::info!(
                 code = %e.code(),
-                stripe = ?i.stripe,
-                member = i.member_index,
+                record = ?c.record_id,
                 origin = ORIGIN,
-                "io.repair: the store did not rewrite a data member"
+                "io.repair: the verified copy did not read whole; the lost copy is not repaired"
             );
             return Ok(Repaired::NotSwitched);
         }
     };
-    let old = encode_locator(&i.replaces).map_err(|_| refuse(err::ERR_INTERNAL))?;
+    let h = &rec.header;
+    // SEAM-04 INV-PF-20: the source must be the directory's record, byte for byte
+    if h.record_id != *c.record_id.as_bytes()
+        || rec.payload.len() != len
+        || crc32c(rec.payload) != c.crc
+    {
+        return Ok(skip(
+            "the verified copy is not the directory's record",
+            c.record_id,
+        ));
+    }
+    let Ok(staging_lease) = StagingLeaseId::from_bytes(h.staging_lease_id) else {
+        return Ok(skip(
+            "the verified copy's staging lease is not an ID",
+            c.record_id,
+        ));
+    };
+    let rw = RewriteRecord {
+        record_id: c.record_id,
+        kind: h.kind,
+        security_domain: c.security_domain,
+        representation: Representation::of(h),
+        logical_length: h.logical_length,
+        payload: rec.payload,
+        tlvs: &h.tlvs,
+        staging_lease,
+        replaces: c.replaces,
+        expected_payload_crc32c: c.crc,
+        media: MediaClass::Nvme,
+    };
+    rewrite_and_switch(
+        md,
+        store,
+        scope,
+        write,
+        rw,
+        c.bucket,
+        &c.key,
+        Slot::Copy,
+        mint,
+    )
+    .await
+}
+
+/// The store's rewrite of `rw` and the pessimistic switch of the row's `slot` placement to it (the module comment's
+/// steps 2 and 3).
+#[allow(clippy::too_many_arguments)]
+async fn rewrite_and_switch<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    write: &StoreScope,
+    rw: RewriteRecord<'_>,
+    bucket: BucketId,
+    object: &ObjectKey,
+    slot: Slot,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Repaired, NvStxError> {
+    let (record_id, security_domain, replaces, crc, len) = (
+        rw.record_id,
+        rw.security_domain,
+        rw.replaces,
+        rw.expected_payload_crc32c,
+        rw.payload.len(),
+    );
+    let copy = match store.rewrite_record(write, rw).await {
+        Ok(c) if c.record_id == record_id && c.from == replaces => c,
+        Ok(_) => return Ok(skip("the store's receipt names another record", record_id)),
+        Err(e) => {
+            tracing::info!(
+                code = %e.code(),
+                record = ?record_id,
+                slot = ?slot,
+                origin = ORIGIN,
+                "io.repair: the store did not rewrite a lost copy"
+            );
+            return Ok(Repaired::NotSwitched);
+        }
+    };
+    let old = encode_locator(&replaces).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let new = encode_locator(&copy.copy.locator).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
     let switched = async {
         // SEAM-05 INV-IO-33: the row is locked (0x2B, then 0x22) and rechecked in the transaction that switches it
-        let Some((key, row)) = owned_entry_keyed(&mut txn, i.record_id, true).await? else {
+        let Some((key, row)) = owned_entry_keyed(&mut txn, record_id, true).await? else {
             return Ok::<_, NvStxError>(Err("the record has no directory entry"));
         };
-        if key.bucket != i.bucket || key.key != i.key {
+        if key.bucket != bucket || key.key != *object {
             return Ok(Err("the record's entry is another object's"));
         }
         let e: &RecordDirectoryEntry = &row.record;
-        let same_stripe = e.stripe.as_ref().is_some_and(|s| {
-            s.stripe_id.as_slice() == i.stripe.as_bytes().as_slice()
-                && s.member_index == i.member_index
-        });
-        if e.protection_state != ProtectionState::Protected as i32
-            || !same_stripe
-            || e.placements.len() != 1
-            || e.placements.first().map(|p| p.locator.as_slice()) != Some(old.as_slice())
-        {
+        let at = match slot {
+            Slot::Member {
+                stripe,
+                member_index,
+            } => {
+                let same_stripe = e.stripe.as_ref().is_some_and(|s| {
+                    s.stripe_id.as_slice() == stripe.as_bytes().as_slice()
+                        && s.member_index == member_index
+                });
+                (same_stripe
+                    && e.placements.len() == 1
+                    && e.placements.first().map(|p| p.locator.as_slice()) == Some(old.as_slice()))
+                .then_some(0)
+            }
+            Slot::Copy if e.stripe.is_none() => e
+                .placements
+                .iter()
+                .position(|p| p.locator.as_slice() == old.as_slice()),
+            Slot::Copy => None,
+        };
+        let Some(at) = at.filter(|_| e.protection_state == ProtectionState::Protected as i32)
+        else {
             return Ok(Err("the record's row changed since the GET"));
-        }
+        };
         // the new copy must still read and verify NOW, under the lock: a sweep that took its segment aborts the switch
-        let mut buf = vec![0u8; i.payload.len()];
+        let mut buf = vec![0u8; len];
         let back = store
             .read_record(
                 write,
                 ReadRequest {
-                    record_id: i.record_id,
-                    security_domain: i.security_domain,
+                    record_id,
+                    security_domain,
                     locator: copy.copy.locator,
                     range: None,
                 },
@@ -253,11 +457,11 @@ pub async fn repair_member<M: MetadataAuthority, S: EncodedStore>(
             )
             .await;
         match back {
-            Ok(r) if crc32c(r.payload) == i.crc => {}
+            Ok(r) if crc32c(r.payload) == crc => {}
             _ => return Ok(Err("the new copy does not read back under the lock")),
         }
         let mut placements = e.placements.clone();
-        let Some(p) = placements.first_mut() else {
+        let Some(p) = placements.get_mut(at) else {
             return Ok(Err("the record has no placement"));
         };
         // SEAM-04 INV-PF-19: only where the copy lives (and its receipt's physical facts) change; the placement
@@ -281,7 +485,7 @@ pub async fn repair_member<M: MetadataAuthority, S: EncodedStore>(
         Ok(Ok(b)) => b,
         Ok(Err(why)) => {
             let _ = txn.rollback().await;
-            return Ok(skip(why, i));
+            return Ok(skip(why, record_id));
         }
         Err(e) => {
             let _ = txn.rollback().await;
@@ -306,10 +510,10 @@ pub async fn repair_member<M: MetadataAuthority, S: EncodedStore>(
     // as compaction's: a repair publishes no object, so its marker stays at `0x16 commit_id` (D37 K1)
     commit_placed(txn, MarkerPut::standalone, marker).await?;
     tracing::warn!(
-        stripe = ?i.stripe,
-        member = i.member_index,
+        record = ?record_id,
+        slot = ?slot,
         origin = ORIGIN,
-        "io.repair: a lost erasure-coded data member was rewritten and its row switched to the new copy"
+        "io.repair: a lost copy of a record was rewritten and its row switched to the new copy"
     );
     Ok(Repaired::Switched)
 }

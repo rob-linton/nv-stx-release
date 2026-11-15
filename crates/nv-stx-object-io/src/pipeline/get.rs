@@ -699,6 +699,47 @@ struct Window {
     /// Rob q125: the record's other copies this GET may read (a placement whose allocation the request has a scope
     /// for), tried in order when the read of `req.locator` fails or does not verify ([`fetch_checked`]).
     alternates: Vec<(RecordLocatorV1, Arc<StoreScope>)>,
+    /// S4.12b R1c: where a copy this GET found lost is offered for repair (`None` without the host's queue).
+    #[cfg(feature = "ec-provisional")]
+    copy_repair: Option<Arc<CopyRepair>>,
+}
+
+/// S4.12b R1c: the host's repair queue and the object a GET's records belong to (shared by the GET's windows).
+#[cfg(feature = "ec-provisional")]
+struct CopyRepair {
+    queue: Arc<super::repair::RepairQueue>,
+    bucket: nv_stx_types::id::BucketId,
+    key: nv_stx_types::name::ObjectKey,
+}
+
+/// S4.12b R1c: offers each copy in `failed` for repair from `source`, the copy of the same record this GET read and
+/// verified after them (only a copy whose own read failed or did not verify: a copy this GET has no scope for is never
+/// tried, so never offered).
+#[cfg(feature = "ec-provisional")]
+fn offer_copies(win: &Window, failed: &[RecordLocatorV1], source: RecordLocatorV1) {
+    let Some(r) = &win.copy_repair else {
+        return;
+    };
+    for &replaces in failed {
+        let offered = r.queue.offer_copy(super::repair::CopyIntent {
+            ctx: Arc::clone(&win.ctx),
+            capability: *win.store_scope.capability.as_bytes(),
+            bucket: r.bucket,
+            key: r.key.clone(),
+            record_id: win.req.record_id,
+            security_domain: win.req.security_domain,
+            replaces,
+            source,
+            crc: win.expected.payload_crc32c,
+            stored_length: win.expected.facts.stored_length,
+        });
+        if offered {
+            tracing::warn!(
+                record = ?win.req.record_id,
+                "io.get: a lost copy of a record is queued for repair from the copy read"
+            );
+        }
+    }
 }
 
 /// S4.12 slice 1: a planned read's stripe and member index (cargo feature `ec-provisional`).
@@ -728,6 +769,9 @@ async fn fetch_checked<S: EncodedStore>(
         return fetch_copy(store, pool, win).await;
     }
     let mut out = fetch_copy(store, pool, win.clone()).await;
+    // S4.12b R1c: the copies whose read failed or did not verify, and the copy last read
+    let mut failed: Vec<RecordLocatorV1> = Vec::new();
+    let mut current = win.req.locator;
     for (locator, scope) in alternates {
         match &out {
             Err(GetError::Store(e)) => {
@@ -746,10 +790,16 @@ async fn fetch_checked<S: EncodedStore>(
             }
             _ => break,
         }
+        failed.push(current);
+        current = locator;
         let mut next = win.clone();
         next.req.locator = locator;
         next.store_scope = scope;
         out = fetch_copy(store, pool, next).await;
+    }
+    #[cfg(feature = "ec-provisional")]
+    if out.is_ok() && !failed.is_empty() {
+        offer_copies(&win, &failed, current);
     }
     out
 }
@@ -1656,7 +1706,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let scopes: ReadScopes = scopes.into();
         admit_and_bind(&ctx, req, &scopes)?;
         let plan = self.plan(&ctx, req, whole_digest).await?;
-        self.open_session(ctx, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan)
     }
 
     /// [`GetEngine::get_with`] reading at the timestamp of a snapshot the caller already holds from an earlier read of
@@ -1687,16 +1737,20 @@ impl<M: SnapshotSource> GetEngine<M> {
         // key below is built and checked under it, exactly as a fresh snapshot's would be
         let snap = held.scoped(&scope).map_err(md)?;
         let plan = self.plan_in(snap, &ctx, req, whole_digest).await?;
-        self.open_session(ctx, scopes, exec, plan)
+        self.open_session(ctx, req, scopes, exec, plan)
     }
 
     fn open_session(
         &self,
         ctx: Arc<RequestContext>,
+        req: &GetRequest,
         scopes: ReadScopes,
         exec: ExecutionGeneration,
         plan: Plan,
     ) -> Result<GetSession, GetError> {
+        // S4.12b R1c: the request names the object a lost copy belongs to (read only by the ec-provisional repair)
+        #[cfg(not(feature = "ec-provisional"))]
+        let _ = req;
         // every read's scope, decided before any read or lease (S6.27, the SEAM-04 owner's Q1: the locator only selects
         // among the kernel's scopes). E4 (multi-node bed): a version whose records sit in an allocation of another
         // node's pool is not read here, so the lb routes the GET to the records' holder (SEAM-08 SOURCE_MOVED). A record
@@ -1825,6 +1879,15 @@ impl<M: SnapshotSource> GetEngine<M> {
             return Ok(session);
         }
         let opener = self.opener.get().cloned();
+        // S4.12b R1c: the host's repair queue, with the object the GET's copies belong to
+        #[cfg(feature = "ec-provisional")]
+        let copy_repair = self.repair.get().map(|q| {
+            Arc::new(CopyRepair {
+                queue: Arc::clone(q),
+                bucket: req.bucket,
+                key: req.key.clone(),
+            })
+        });
         session.windows = plan
             .reads
             .into_iter()
@@ -1854,6 +1917,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                     degraded,
                     opener,
                     alternates,
+                    #[cfg(feature = "ec-provisional")]
+                    copy_repair: copy_repair.clone(),
                 })
             })
             .collect::<Result<_, GetError>>()?;

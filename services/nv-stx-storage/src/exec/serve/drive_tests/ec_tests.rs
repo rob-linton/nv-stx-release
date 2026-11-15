@@ -4417,3 +4417,101 @@ async fn s412b_r1b_a_corrupt_parity_member_found_by_a_rebuild_is_re_encoded_and_
     let get = engine(&bed, copy(&md));
     reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
 }
+
+/// S4.12b R1c (plan S4.12b R1; Rob q125). A one-record object written as 3 copies (pools 0, 1, 2) whose first copy is
+/// corrupt on disk. A GET reads it back exact from the second copy and queues the first for repair from it. Before the
+/// repair, the object with pools 1 and 2 lost is refused (only the corrupt copy is left). The reclaimer's pass reads the
+/// second copy whole and rewrites the first under the same record ID on its own pool, in another segment; only that
+/// placement of the row changes. The object then reads back exact with pools 1 and 2 lost, from the repaired copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1c_a_corrupt_copy_is_rewritten_from_the_copy_read_and_survives_losing_the_others() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1c-copy");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body_of((2 << 20) + 777);
+    let (req, records) = put_copied_into(&bed, &md, b"r1c-copy", &body, 4 << 20, 0xE7, 0x33).await;
+    assert_eq!(records.len(), 1, "harness: one record");
+    let entry = |md: &Mem| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.record_id.as_slice() == records[0].as_bytes().as_slice())
+            .expect("the record's entry")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = entry(&md);
+    assert_eq!(before.placements.len(), 3, "harness: three copies");
+    corrupt(&bed.roots[0]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(e.is_none() && got == body, "the next copy serves it: {e:?}");
+    assert_eq!(queue.len(), 1, "the GET queued the corrupt copy");
+    // the oracle: before the repair, copies 1 and 2 lost leaves only the corrupt copy 0, refused as q125's last copy
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[1, 2])).await;
+    assert!(got.is_empty(), "{} bytes released", got.len());
+    let e = e.expect("before the repair: copies 1 and 2 lost, copy 0 corrupt: refused");
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH
+    );
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = entry(&md);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    assert_eq!(
+        after.placements[1..],
+        before.placements[1..],
+        "the other copies are untouched"
+    );
+    // copies 1 and 2 lost: only the repaired copy 0 is left, read whole and by a range
+    let get = engine(&bed, copy(&md));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[1, 2])).await;
+    assert!(e.is_none() && got == body, "after the repair, whole: {e:?}");
+    let at = 65536 + 100;
+    let (got, e) = read(
+        &get,
+        &req,
+        Some((at, at + 4096)),
+        scopes_without(&bed.pools, &[1, 2]),
+    )
+    .await;
+    assert!(
+        e.is_none() && got == body[at..at + 4096],
+        "after the repair, a range: {e:?}"
+    );
+}
