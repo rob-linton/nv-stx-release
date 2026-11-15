@@ -1305,7 +1305,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .as_deref()
                     .map(|a| (a.prefix.as_slice(), a.delimiter.as_slice()))
             })
-            .map(|(prefix, delimiter)| authz::list_ask_of(prefix, delimiter));
+            .map(|(prefix, delimiter)| authz::list_ask_of(prefix, delimiter))
+            // (S4.7 folder ACL slice C) a ListMultipartUploads takes no delimiter (CP-021 refuses one), so it lists keys
+            // across every folder: recursive, refused in a folder bucket until slice D (OD-AUZ-11), as a ListObjects is
+            .or_else(|| {
+                (p.op() == S3OperationId::ListMultipartUploads).then(|| {
+                    (
+                        authz::WindowsAccess::List { recursive: true },
+                        authz::FolderAsk::default(),
+                        false,
+                    )
+                })
+            });
         let windows_access = match p.op() {
             S3OperationId::GetObject | S3OperationId::HeadObject => {
                 Some(authz::WindowsAccess::Read)

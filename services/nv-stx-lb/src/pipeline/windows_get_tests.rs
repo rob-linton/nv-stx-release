@@ -3236,6 +3236,38 @@ fn s47_folder_list_a_bucket_that_never_had_a_folder_lists_recursively_as_before(
     );
 }
 
+/// (Slice C review H1) ListMultipartUploads takes no delimiter, so it lists upload keys across every folder.
+/// - DENY: in a folder bucket whose folders grant the owner everything, the owner's `GET /?uploads` is refused 400
+///   `S3_FOLDER_LIST_UNSUPPORTED` before any ListUploads, as a recursive ListObjects is.
+/// - ALLOW: in a bucket that never had a folder, the same request is served, with one ListUploads.
+#[test]
+fn s47_folder_list_multipart_uploads_in_a_folder_bucket_is_refused_and_lists_without_folders() {
+    let open = sd(&[(ALLOW, OI | CI, 0x001F_01FF, user())]);
+    let (a, d) = one(
+        "p-s47-list-uploads-deny",
+        list_world(vec![row(b"dir/", 7, open)], true),
+        list_q("uploads"),
+    );
+    assert_refused(&a, 400, "InvalidRequest", "uploads in a folder bucket");
+    assert_eq!(
+        a.code.error(),
+        Some(nv_stx_errors::s3::S3_FOLDER_LIST_UNSUPPORTED)
+    );
+    assert_eq!(
+        d.calls(double::LIST_UPLOADS),
+        0,
+        "refused before any listing"
+    );
+
+    let (a, d) = one("p-s47-list-uploads-allow", world(), list_q("uploads"));
+    assert_eq!(
+        (a.response.status, a.stage),
+        (200, Stage::Served),
+        "PRESERVE: a bucket that never had a folder lists its uploads"
+    );
+    assert_eq!(d.calls(double::LIST_UPLOADS), 1);
+}
+
 /// Existence (SEAM-14): a caller denied a folder listing gets the same answer, byte for byte, whether or not the listed
 /// folder has a record of its own (here one with the same deny) and whether or not objects exist under it, and the same
 /// as the product deny of another principal: 403 AccessDenied, decided before any ListObjects, so nothing about the

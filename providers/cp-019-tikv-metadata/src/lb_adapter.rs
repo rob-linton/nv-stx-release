@@ -2071,7 +2071,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     snap: &mut P,
     scope: &NamespaceScope,
     id: BucketId,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, bool)>, MdError> {
     // SEAM-03 INV-MD-05: an ID of another namespace is simply not under this namespace's key; the same answer as none
     let Some(record) =
         read_record::<BucketRecord, _>(snap, BucketRecordKey { bucket: id }.encode_in(scope)?)
@@ -2086,7 +2086,7 @@ async fn read_bucket_by_id<P: PolicySnapshot>(
     let found = read_bucket(snap, scope, &record.name, name_key).await?;
     Ok(found
         .filter(|(b, _, _, _)| b.context.bucket == id)
-        .map(|(b, p, _versioning, _folders)| (b, p)))
+        .map(|(b, p, _versioning, folders_ever)| (b, p, folders_ever)))
 }
 
 /// The encoded answer. A failure here is an answer the authority should never have produced (its restriction lists

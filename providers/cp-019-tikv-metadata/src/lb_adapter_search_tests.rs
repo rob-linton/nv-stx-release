@@ -121,6 +121,18 @@ fn bucket_ctx(id: u8) -> BucketContext {
 
 /// One Active bucket `name` (ID `id`, owner `owner`) of `s`, with its catalog entry, record and stripe 0.
 fn seed_bucket(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u8, owner: u8) {
+    seed_bucket_with(m, s, name, id, owner, false);
+}
+
+/// [`seed_bucket`], with the record's `folders_ever` (S4.7 folder ACL slice C).
+fn seed_bucket_with(
+    m: &mut MemPolicyStore,
+    s: &NamespaceScope,
+    name: &str,
+    id: u8,
+    owner: u8,
+    folders_ever: bool,
+) {
     let k02 = BucketNameKey {
         name: name.as_bytes().to_vec(),
     }
@@ -154,7 +166,7 @@ fn seed_bucket(m: &mut MemPolicyStore, s: &NamespaceScope, name: &str, id: u8, o
             state: BucketState::Active as i32,
             context: bucket_ctx(id).to_cbe_vec(),
             provider_attachment: Vec::new(),
-            folders_ever: false,
+            folders_ever,
         },
     );
     let k = PolicyStripeKey {
@@ -557,6 +569,34 @@ fn authz_deny_and_allow_list_bucket_through_the_principal() {
     // DENY: a principal with no membership, even naming a bucket that exists; the same bytes as above
     let (stranger, _) = refused(&f, &request(STRANGER, a(), "photos", "", 10, None));
     assert_eq!(stranger, deny);
+}
+
+/// (S4.7 folder ACL slice C review H2) Hits are filtered by the product layer only, so a bucket that ever had a folder
+/// is not searched until slice D (OD-AUZ-11).
+/// - DENY: the owner's search of `photos`, once its record has `folders_ever`, is `ERR_FEATURE_DISABLED`, with or
+///   without a prefix, and no hit is answered.
+/// - Concealment kept: another member's search of the same folder bucket is still the concealed answer, byte for byte
+///   as on the bucket without folders, so the refusal tells nothing to a caller the bucket is hidden from.
+/// - ALLOW: on the same store, `alpha` (no folder) is still searched by its owner.
+#[test]
+fn a_search_of_a_bucket_with_folders_is_refused_and_one_without_is_served() {
+    let fx = fixture();
+    let mut folders = store();
+    seed_bucket_with(&mut folders, &a(), "photos", 0x42, OWNER, true);
+    let f = adapter_over(&fx, folders);
+    for prefix in ["", "photos/"] {
+        let (_, c) = refused(&f, &request(OWNER, a(), "photos", prefix, 10, None));
+        assert_eq!(c, err::ERR_FEATURE_DISABLED, "prefix {prefix:?}");
+    }
+    let (on_folders, c) = refused(&f, &request(OTHER, a(), "photos", "", 10, None));
+    assert_eq!(c, err::ERR_CONCEALED_NOT_FOUND);
+    let plain = adapter(&fx);
+    let (on_plain, _) = refused(&plain, &request(OTHER, a(), "photos", "", 10, None));
+    assert_eq!(on_folders, on_plain, "the same concealed bytes");
+    assert_eq!(
+        keys(&page(&f, &request(OTHER, a(), "alpha", "", 10, None))),
+        ["secret-a"]
+    );
 }
 
 #[test]
