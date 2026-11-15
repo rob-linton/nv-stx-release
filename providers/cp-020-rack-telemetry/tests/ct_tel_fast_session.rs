@@ -545,6 +545,58 @@ async fn deny_ticketless_connects_beyond_the_ceiling_hold_no_slot_and_a_ticketed
     s.close(0, b"done");
 }
 
+/// #2576 review MED (XO ruling, 15 November 2026: pre-auth exhaustion is MAJOR once reachable). DENY: 32 clients whose
+/// Initials reach the publisher from a source that cannot receive (a one-way relay, as a spoofed source address is:
+/// the publisher's Retry is never seen) take no pre-authentication slot and no session slot, against a cap of 2.
+/// ALLOW, at the same time: a client at a real address passes the Retry, is admitted with its ticket and gets datagrams.
+#[tokio::test]
+async fn deny_initials_from_an_unvalidated_address_take_no_preauth_slot() {
+    let bed = Bed::start_with(Arc::new(TestProducer), 2, 2).await;
+    let digest = bed.hub.endpoint_digest();
+    // the one-way relay: client datagrams go to the publisher, the publisher's answers (its Retry) are dropped
+    let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = relay.local_addr().unwrap();
+    let pump = {
+        let relay = Arc::clone(&relay);
+        let to = bed.addr;
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                if from != to {
+                    let _ = relay.send_to(&buf[..n], to).await;
+                }
+            }
+        })
+    };
+    let spoofed: Vec<_> = (0..32)
+        .map(|_| tokio::spawn(quic(relay_addr, digest)))
+        .collect();
+    // the Initials (and their retransmissions) arrive while this waits
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        bed.hub.preauth_in_use(),
+        0,
+        "an Initial from an unvalidated address holds no pre-authentication slot"
+    );
+    assert_eq!(bed.hub.sessions_in_use(), 0);
+    // ALLOW: a real client passes the Retry and is served, the cap of 2 notwithstanding
+    let t = bed.sign(&bed.payload());
+    let s = connect(bed.addr, digest, false).await;
+    let o = run(&s, Some(hello(&t)), Duration::from_millis(500)).await;
+    assert_eq!(o.ack.expect("hello-ack")["type"], "hello-ack");
+    assert!(!o.frames.is_empty(), "the validated client gets datagrams");
+    assert_eq!(
+        bed.hub.preauth_in_use(),
+        0,
+        "the unvalidated Initials still hold nothing"
+    );
+    s.close(0, b"done");
+    for h in spoofed {
+        h.abort();
+    }
+    pump.abort();
+}
+
 /// #2566 review MED. DENY: a connection that stalls before its `CONNECT` is closed by the pre-authentication
 /// deadline, and an established session that sends no hello is closed `0x0101` by it, each well inside SEAM-18
 /// §3.22's 5 s; neither holds a slot afterwards. ALLOW: a hello sent at once on the same publisher is admitted and
