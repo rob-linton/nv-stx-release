@@ -82,8 +82,12 @@ fn target(
         tracing::warn!("SCC ingress group read: a system scope of another cluster; concealed");
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // an unparseable ID answers exactly as an unknown group does
-    IngressGroupId::parse_text(&param.value).map_err(|_| err::ERR_CONCEALED_NOT_FOUND)
+    // an unparseable or non-canonical ID answers exactly as an unknown group does: the typed ID must round-trip to the
+    // very text sent (nv-stx3's SEAM-17 ruling of 16 November 2026)
+    IngressGroupId::parse_text(&param.value)
+        .ok()
+        .filter(|g| g.to_text() == param.value)
+        .ok_or(err::ERR_CONCEALED_NOT_FOUND)
 }
 
 /// `metadata.ingress_group.get` (module docs), over `deps` and the kernel clock reading `clock`.

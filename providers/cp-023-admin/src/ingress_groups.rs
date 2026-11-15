@@ -14,14 +14,20 @@
 //!   catalog). Any other chain is `ERR_MALFORMED_MESSAGE` (the agent builds it). The path parameters are exactly
 //!   `ingress_group_id`; its text must parse as an `ig_` ID, and an unparseable one is `ERR_CONCEALED_NOT_FOUND`, the
 //!   bytes an unknown group answers, with nothing sent.
+//! - **Two revisions.** The body's own `revision` is the SEAM-11 `IngressRevision`, the semantic desired-state revision
+//!   agents converge on: it is what the render's header and every JSON `revision` carry. The row's `record_revision` is
+//!   the store's compare-and-set revision: it is only the ETag (SEAM-17 §3.3 revisions start at 1, as record revisions
+//!   do: no offset, unlike `/limits`' generation + 1). The two move independently (lane ruling, nv-stx8 as SEAM-12
+//!   co-owner). In JSON a revision is a decimal string (SEAM-02: generations in JSON are decimal strings).
 //! - **`get`.** The group as JSON, field names mirroring SEAM-12 `IngressGroupNet` (IDs and addresses as their text
-//!   forms, codes as lowercase names), plus `etag`; the ETag revision is the row's `record_revision` (SEAM-17 §3.3
-//!   revisions start at 1, as record revisions do: no offset, unlike `/limits`' generation + 1).
+//!   forms, codes as lowercase names), plus `revision` and `etag`.
 //! - **`frontend_config`.** The query is exactly `frontend=<token>` (SEAM-12 `Token`), re-validated here whatever the
-//!   agent checked; anything else is `MGT_FIELD_INVALID`, with nothing sent. The answer is `{frontend, revision, digest,
-//!   text}`: `text` is `nv_stx_net::ingress::render_frontend` of the group at the record revision (lint-clean by
-//!   construction: INV-NET-07), `digest` its SHA-256 in lowercase hex. A group the model refuses (an unknown frontend,
-//!   no endpoint, no serving member, ...) is `NET_FRONTEND_RENDER_INVALID` with no text (INV-NET-07).
+//!   agent checked; anything else is `MGT_FIELD_INVALID`, with nothing sent. Only a `CustomerManaged` frontend is served
+//!   (the SEAM-12 L1183 pull): a `Managed` one is `ERR_FEATURE_PLANNED` (501) with no text, since agent-managed reload
+//!   (§3.10.4) is a later slice. The answer is `{frontend, revision, digest, text}`: `text` is
+//!   `nv_stx_net::ingress::render_frontend` of the group at its `IngressRevision` (lint-clean by construction:
+//!   INV-NET-07), `digest` its SHA-256 in lowercase hex. A group the model refuses (an unknown frontend, no endpoint, no
+//!   serving member, ...) is `NET_FRONTEND_RENDER_INVALID` with no text (INV-NET-07).
 //! - **Backend names** (INV-NET-27): `be_` and the first 8 bytes, in hex, of HMAC-SHA256 keyed by the group ID's 16
 //!   bytes over the endpoint ID's 16 bytes: stable for a group and endpoint, opaque, and never an endpoint, tenant or
 //!   namespace ID.
@@ -132,8 +138,12 @@ fn target(request: &DispatchRequest) -> Result<IngressGroupId, ErrorCode> {
     if param.name != PARAM_INGRESS_GROUP_ID {
         return Err(err::ERR_MALFORMED_MESSAGE);
     }
-    // an unparseable ID answers exactly as an unknown group does
-    IngressGroupId::parse_text(&param.value).map_err(|_| err::ERR_CONCEALED_NOT_FOUND)
+    // an unparseable or non-canonical ID answers exactly as an unknown group does: the typed ID must round-trip to the
+    // very text sent (nv-stx3's SEAM-17 ruling of 16 November 2026)
+    IngressGroupId::parse_text(&param.value)
+        .ok()
+        .filter(|g| g.to_text() == param.value)
+        .ok_or(err::ERR_CONCEALED_NOT_FOUND)
 }
 
 /// `frontend_config`'s frontend: the query exactly `frontend=<token>`.
@@ -266,17 +276,26 @@ pub fn backend_name(group: &IngressGroupId, endpoint: &EndpointId) -> Option<Bac
     BackendName::new(&format!("be_{}", hex(tag.as_ref().get(..8)?)))
 }
 
-/// The group CP-019 answered, checked and converted, with its record revision.
+/// The group CP-019 answered, checked and converted.
+struct Read {
+    group: IngressGroupNet,
+    /// The body's own SEAM-11 revision (module docs, two revisions).
+    ingress_revision: IngressRevision,
+    /// The row's compare-and-set revision: the ETag only.
+    record_revision: u64,
+}
+
+/// The group CP-019 answered, checked and converted, with both revisions.
 ///
 /// # Errors
 /// CP-019's own problem, passed through; `ERR_DEPENDENCY_UNAVAILABLE` for a forward with no answer; `ERR_INTERNAL` for
-/// a 200 without a revision or with a body that does not decode, convert or name this group.
+/// a 200 without a record revision or with a body that does not decode, convert or name this group.
 fn read(
     request: &DispatchRequest,
     group: IngressGroupId,
     id: &[u8; 16],
     forward: &dyn MetadataForward,
-) -> Result<(IngressGroupNet, u64), DispatchResponse> {
+) -> Result<Read, DispatchResponse> {
     let r = match forward.forward(&inner(request, group)) {
         Forwarded::Answered(r) if r.status == 200 => r,
         Forwarded::Answered(r) => return Err(r),
@@ -296,8 +315,17 @@ fn read(
             return Err(refuse(err::ERR_INTERNAL, id));
         }
     };
+    // the body decoder refuses a zero revision; refused here too rather than trusted
+    let Some(ingress_revision) = IngressRevision::new(stored.revision) else {
+        tracing::error!("cp-023: a stored ingress group has no IngressRevision");
+        return Err(refuse(err::ERR_INTERNAL, id));
+    };
     match to_net(&stored) {
-        Some(g) if g.group_id == group => Ok((g, revision)),
+        Some(g) if g.group_id == group => Ok(Read {
+            group: g,
+            ingress_revision,
+            record_revision: revision,
+        }),
         Some(_) => {
             tracing::error!("cp-023: CP-019 answered another ingress group");
             Err(refuse(err::ERR_INTERNAL, id))
@@ -317,8 +345,9 @@ fn desired_name(d: MemberDesired) -> &'static str {
     }
 }
 
-/// The group's JSON (module docs, `get`).
-fn group_json(g: &IngressGroupNet, revision: u64) -> serde_json::Value {
+/// The group's JSON (module docs, `get`): `revision` the body's, `etag` the record's.
+fn group_json(r: &Read) -> serde_json::Value {
+    let g = &r.group;
     use serde_json::json;
     json!({
         "schema_version": g.schema_version,
@@ -357,7 +386,9 @@ fn group_json(g: &IngressGroupNet, revision: u64) -> serde_json::Value {
             "vips": f.vips.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "drain_bound_s": g.drain_bound_s,
-        "etag": format!("\"r{revision}\""),
+        // a generation in JSON is a decimal string (SEAM-02)
+        "revision": r.ingress_revision.get().to_string(),
+        "etag": format!("\"r{}\"", r.record_revision),
     })
 }
 
@@ -375,10 +406,10 @@ fn get(
         return refuse(mgt::MGT_FIELD_INVALID, id);
     }
     match read(request, group, id, forward) {
-        Ok((g, revision)) => DispatchResponse {
+        Ok(r) => DispatchResponse {
             status: 200,
-            body: group_json(&g, revision).to_string().into_bytes(),
-            etag_revision: Some(revision),
+            body: group_json(&r).to_string().into_bytes(),
+            etag_revision: Some(r.record_revision),
             audit_ref: Vec::new(),
         },
         Err(r) => r,
@@ -397,12 +428,24 @@ fn frontend_config(
     let Some(frontend) = frontend_of(&request.query) else {
         return refuse(mgt::MGT_FIELD_INVALID, id);
     };
-    let (g, revision) = match read(request, group, id, forward) {
+    let Read {
+        group: g,
+        ingress_revision,
+        ..
+    } = match read(request, group, id, forward) {
         Ok(r) => r,
         Err(r) => return r,
     };
-    let (Some(check), Some(ingress_revision)) = (check_policy(), IngressRevision::new(revision))
-    else {
+    // only a CustomerManaged frontend is pulled (SEAM-12 L1183); a Managed one is the agent's reload (§3.10.4), a later
+    // slice, so it is planned, never rendered (an unknown frontend is the model's refusal below)
+    if g.frontends
+        .iter()
+        .any(|f| f.frontend_id == frontend && f.mode == FrontendMode::Managed)
+    {
+        tracing::info!("cp-023: frontend-config for a managed frontend; planned, not served");
+        return refuse(err::ERR_FEATURE_PLANNED, id);
+    }
+    let Some(check) = check_policy() else {
         return refuse(err::ERR_INTERNAL, id);
     };
     // SEAM-12 INV-NET-27: every endpoint's opaque name, derived before rendering (none may fail)
@@ -431,7 +474,8 @@ fn frontend_config(
                 aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, rendered.text.as_bytes());
             let body = serde_json::json!({
                 "frontend": frontend.as_str(),
-                "revision": revision,
+                // a generation in JSON is a decimal string (SEAM-02)
+                "revision": ingress_revision.get().to_string(),
                 "digest": hex(digest.as_ref()),
                 "text": rendered.text,
             });

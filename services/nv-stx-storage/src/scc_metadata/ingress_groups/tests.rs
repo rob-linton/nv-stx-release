@@ -557,7 +557,8 @@ fn s58_e_another_provider_and_the_host_are_refused_before_any_grant() {
     assert_eq!(d.counts(), (2, 0, 0));
 }
 
-/// Concealed: an unknown group (read, absent), an unparseable ID and another cluster's system scope (neither read)
+/// Concealed: an unknown group (read, absent), an unparseable or non-canonical ID and another cluster's system scope
+/// (neither read)
 /// answer the byte-identical problem, `ERR_CONCEALED_NOT_FOUND`, for one request ID.
 #[test]
 fn s58_e_an_unknown_or_unparseable_group_is_concealed() {
@@ -580,6 +581,9 @@ fn s58_e_an_unknown_or_unparseable_group_is_concealed() {
         request(rid, "ig_zz"),
         request(rid, ""),
         request(rid, &ig_text(GROUP).to_uppercase()),
+        // non-canonical: the first base32 digit carries the two bits above 128 (`z` = 31), and a trailing space
+        request(rid, &format!("ig_z{}", &ig_text(GROUP)[4..])),
+        request(rid, &format!("{} ", ig_text(GROUP))),
         other_cluster,
     ] {
         assert_eq!(answer(&d, &cp023(), &rid, &r, clock()), unknown);

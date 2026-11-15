@@ -2,15 +2,16 @@
 //! and how CP-023 answers). Security-relevant (who reads the cluster's infrastructure): each refusal is paired with its
 //! allowed case.
 //!
-//! - ALLOW: a system principal at the cluster's authority reads the group's JSON with the record revision as ETag, and
-//!   its frontend's configuration: lint-clean text, `digest` = SHA-256(text), `revision` = the record revision, backend
-//!   names from an independently computed HMAC vector. The inner request carries fields 4, 9 and 14 as sent, the chain,
+//! - ALLOW: a system principal at the cluster's authority reads the group's JSON with the record revision as ETag and
+//!   the body's `IngressRevision` as `revision` (a decimal string; the seeded group has the two differ), and its
+//!   frontend's configuration: lint-clean text, `digest` = SHA-256(text), `revision` and the text's header = the body's
+//!   `IngressRevision`, never the record revision, backend names from an independently computed HMAC vector. The inner request carries fields 4, 9 and 14 as sent, the chain,
 //!   the group's canonical `ig_` text and nothing else.
 //! - DENY, each with nothing forwarded: a tenant or namespace chain, another cluster's system scope, a tenant principal,
 //!   disagreeing fields 3 and 4, another parameter set; an unparseable group (the concealed bytes of an unknown one); a
 //!   missing or invalid `frontend`, and any query on `get`.
 //! - DENY (render): an unknown frontend, a group with no serving member or no endpoint: `NET_FRONTEND_RENDER_INVALID`
-//!   with no text. An inconvertible stored answer is `ERR_INTERNAL`, never a partial one.
+//!   with no text. A `Managed` frontend: `ERR_FEATURE_PLANNED` (501) with no text; the `CustomerManaged` one renders. An inconvertible stored answer is `ERR_INTERNAL`, never a partial one.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -35,8 +36,11 @@ const CLUSTER: [u8; 16] = [0x0c; 16];
 const GROUP: [u8; 16] = [0x16; 16];
 const ENDPOINT: [u8; 16] = [0x3e; 16];
 const PSG: u64 = 7;
-/// The stored row's `record_revision`.
+/// The stored row's `record_revision` (the ETag only).
 const REVISION: u64 = 4;
+/// The body's own SEAM-11 `IngressRevision`, deliberately not [`REVISION`]: the render and every JSON `revision` carry
+/// this one.
+const INGRESS_REVISION: u64 = 9;
 /// `be_` + the first 8 bytes of HMAC-SHA256(key = 16 x 0x16, msg = 16 x 0x3e), computed outside this crate (Python
 /// `hmac`), the independent oracle for the backend name.
 const BACKEND: &str = "be_66fa6575aa1c618f";
@@ -100,7 +104,7 @@ fn stored(id: [u8; 16]) -> IngressGroup {
     IngressGroup {
         schema_version: 1,
         group_id: id.to_vec(),
-        revision: 1,
+        revision: INGRESS_REVISION,
         endpoints: vec![StoredEndpoint {
             endpoint_id: ENDPOINT.to_vec(),
             aliases: vec![StoredAlias {
@@ -201,7 +205,9 @@ fn s58_f_allow_get_answers_the_groups_json_and_etag() {
     let b = json(&r);
     assert_eq!(b["group_id"], ig_text(GROUP));
     assert_eq!(b["schema_version"], 1);
+    // the ETag is the record's revision; `revision` is the body's, a decimal string (SEAM-02)
     assert_eq!(b["etag"], "\"r4\"");
+    assert_eq!(b["revision"], "9");
     assert_eq!(
         b["endpoints"][0]["endpoint_id"],
         EndpointId::from_bytes(ENDPOINT).unwrap().to_text()
@@ -251,11 +257,13 @@ fn s58_f_allow_frontend_config_answers_lint_clean_text_and_its_digest() {
     let text = b["text"].as_str().unwrap();
     assert_eq!(nv_stx_net::haproxy::lint(text), Ok(()));
     assert_eq!(b["frontend"], "fe1");
-    assert_eq!(b["revision"], REVISION);
+    // the body's IngressRevision as a decimal string, never the record revision (4)
+    assert_eq!(b["revision"], "9");
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     assert_eq!(b["digest"], hex(digest.as_ref()));
     assert_eq!(b["digest"].as_str().unwrap().len(), 64);
-    assert!(text.contains("ingress revision 4"), "{text}");
+    assert!(text.contains("ingress revision 9"), "{text}");
+    assert!(!text.contains("ingress revision 4"), "{text}");
     assert!(text.contains(BACKEND), "{text}");
     assert_eq!(
         backend_name(
@@ -381,7 +389,7 @@ fn s58_f_deny_another_target_or_caller_before_any_forward() {
     }
 }
 
-/// DENY: an unparseable group ID is `ERR_CONCEALED_NOT_FOUND` with nothing sent, byte-identical to the answer for an
+/// DENY: an unparseable or non-canonical group ID is `ERR_CONCEALED_NOT_FOUND` with nothing sent, byte-identical to the answer for an
 /// unknown group (CP-019's concealed not-found, passed through).
 #[test]
 fn s58_f_deny_an_unparseable_group_is_the_concealed_unknown() {
@@ -399,6 +407,9 @@ fn s58_f_deny_an_unparseable_group_is_the_concealed_unknown() {
             "",
             "tn_00000000000000000000000000",
             &ig_text(GROUP).to_uppercase(),
+            // non-canonical: the first base32 digit carries the two bits above 128 (`z` = 31), and a trailing space
+            &format!("ig_z{}", &ig_text(GROUP)[4..]),
+            &format!("{} ", ig_text(GROUP)),
         ] {
             let fwd = Fwd::answering(ok(&stored(GROUP)));
             let mut req = request(op);
@@ -438,6 +449,30 @@ fn s58_f_deny_an_unknown_frontend_or_unrenderable_group_answers_no_text() {
     }
     let fwd = Fwd::answering(ok(&stored(GROUP)));
     assert_eq!(route(&request(OP_FRONTEND_CONFIG), &fwd).status, 200);
+}
+
+/// DENY: a `Managed` frontend is `ERR_FEATURE_PLANNED` (501) with no text (agent-managed reload is a later slice);
+/// ALLOW beside it: the group's `CustomerManaged` frontend renders from the same stored answer.
+#[test]
+fn s58_f_deny_a_managed_frontend_is_planned_with_no_text() {
+    let mut g = stored(GROUP);
+    g.frontends.push(StoredFrontend {
+        frontend_id: "fe2".into(),
+        mode: 1,
+        vips: vec!["203.0.113.11:443".into()],
+    });
+    let mut managed = request(OP_FRONTEND_CONFIG);
+    managed.query = vec![param(QUERY_FRONTEND, "fe2")];
+    let fwd = Fwd::answering(ok(&g));
+    let r = route(&managed, &fwd);
+    assert_eq!(r.status, 501);
+    assert_eq!(detail_code(&r), "ERR_FEATURE_PLANNED");
+    assert!(json(&r).get("text").is_none() && json(&r).get("digest").is_none());
+    assert!(!String::from_utf8_lossy(&r.body).contains("frontend fe"));
+    let fwd = Fwd::answering(ok(&g));
+    let r = route(&request(OP_FRONTEND_CONFIG), &fwd);
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    assert!(json(&r)["text"].as_str().unwrap().contains("frontend fe1"));
 }
 
 /// DENY (nothing sent): a missing `frontend`, an invalid one (uppercase, empty, over 32 bytes), another query name, two
