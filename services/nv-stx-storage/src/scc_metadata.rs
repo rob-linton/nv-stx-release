@@ -1369,6 +1369,8 @@ impl MetadataHandler for ProductHandler {
 /// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
 /// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
+// the merge of S2.7's staged release and S1.18's statement digest: eight inputs of the one start line in `serve.rs`
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
     catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
