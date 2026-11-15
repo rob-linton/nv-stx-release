@@ -17,7 +17,8 @@
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
     "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
-    "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" }
+    "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+    "policy_id": { "type": "string", "pattern": "^bp_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
     {
@@ -317,6 +318,41 @@
         "summary": "This node's desired configuration as a redacted document (SEAM-17 §3.22; export v1): node_id, authority_scope, generation \"0\" and document null while no desired document has been applied. Never carries a secret value; with the typed document, certificates stay references and secret fields are replaced by their references (INV-MGT-13). Takes no body (empty or {}; any other body is 422 MGT_FIELD_INVALID) and has no side effect. Needs an unrestricted node.admin session; an unreadable account store is 503",
         "success": { "status": 200, "description": "NodeConfigExport v1" },
         "problems": [401, 403, 422, 503]
+      }
+    },
+    {
+      "operation": "system.config.apply",
+      "method": "POST",
+      "path_template": "/v1/system/config/apply",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.apply" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 97,
+      "request_schema": "NodeDesiredDocument",
+      "response_schema": "NodeConfigApplied",
+      "openapi": {
+        "summary": "Apply this node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): the services section only, each entry a role the helper launches (kms, storage, lb; each at most once) and its values (integers only, printable ASCII strings, SEAM-19 §3.10 keys: no mode, epoch, unsigned or debug key; no key naming a share, secret, password, token or private value and no PEM block), at most 61440 canonical bytes. Every other §3.22 section is 501 ERR_FEATURE_PLANNED naming it; an ill-formed field is 422 MGT_FIELD_INVALID naming its fixed path, never its value. Guard order: an unrestricted node.admin session (401, 403), Idempotency-Key (400), no query (422), at most one If-Match, the body at most 61440 bytes (413), a replay of the key (the first answer; another body is 409), If-Match on the current generation, \"<generation>\" and \"0\" before the first apply (missing 428, stale 412), the document, then one fdatasynced batch of the next generation's 0x8081 NodeDesiredConfig record and its J1 mgt.config.applied audit record (action 97). The agent writes each named role's effective configuration (services/<role>/current.json) before it next launches that role; nothing is converged at once",
+        "success": {
+          "status": 200,
+          "description": "The generation now in force and the roles the document names (or the replay of the same key and body, with Idempotent-Replayed: true)",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation now in force, `\"<generation>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 501, 503]
       }
     },
     {
@@ -2155,6 +2191,39 @@
         "summary": "Create a namespace's backup policy and its destination (S4.18 B4; SEAM-24 §3.5, §3.9; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03); on agent.mgmt.cluster the cluster session check runs before routing (OD-MGT-27) and the agent relays the row to CP-005's management session. CP-005 forwards metadata.backup_policy.create to storage, which writes the 0x0E Destination and the 0xB0 BackupPolicy in one owner-checked transaction with their audit rows. Only destination kind development_loopback is accepted, and only when storage's own development gate is on (501 BAK_DESTINATION_NOT_QUALIFIED otherwise). Idempotency-Key is required; a replay answers the first result",
         "success": { "status": 201, "description": "The policy was created; its ID, with ETag revision 1" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
+      }
+    },
+    {
+      "operation": "namespaces.backup_policies.verify",
+      "method": "POST",
+      "path_template": "/v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify",
+      "authorities": ["cluster"],
+      "class": { "kind": "product_dispatch", "role": "backup" },
+      "action": { "fixed": "mgmt:namespaces.backup_policies.verify" },
+      "roles": [],
+      "body": { "kind": "json", "max_bytes": 512 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B21",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 99,
+      "non_mutating": true,
+      "request_schema": "BackupPolicyVerify",
+      "response_schema": "BackupPolicyVerifyResult",
+      "openapi": {
+        "summary": "Verify one checkpoint of a backup policy's repository against the operator's trust anchor (S4.18 B3a, interim: the XO and the SEAM-17 owners, 15 November 2026; SEAM-24 §3.10.2, §3.18.2; SEAM-17 §3.2 ProductDispatch(Backup), CP-005). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). Non-mutating: no Idempotency-Key and no If-Match are read, nothing is journaled, written or stored, and the answer is synchronous (never 202), Cache-Control: no-store. Owner only; a policy of another namespace, or a caller that is not its owner, gets the same 404 as a missing one. The server derives the keys ckpt/<seq>.mf and ckpt/<seq>.seal under the policy's repository, reads each (at most 256 KiB) through storage's repository.get (0x0102), and reports the result; a tampered object is a reported verify failure, not a 5xx. Retired (lifecycle retired, code kept) when the checkpoint-ID verify route lands",
+        "success": {
+          "status": 200,
+          "description": "The verify result: whether the checkpoint verified, and each refused object's key and reason",
+          "headers": [
+            { "name": "Cache-Control", "description": "no-store: the result is never cached or stored" }
+          ]
+        },
+        "problems": [400, 401, 403, 404, 413, 421, 422, 500, 501, 503]
       }
     },
     {

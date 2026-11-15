@@ -51,6 +51,10 @@
 //!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `config export`: the redacted desired document, `POST /v1/system/config/export` with no body (node administrators
 //!   only); it prints the JSON body;
+//! - `config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]` (S1.6 part 3): `POST
+//!   /v1/system/config/apply` of the file's exact bytes (at most 61440), under `If-Match: "<generation>"` (always: the
+//!   generation `config show` reports, `0` before the first apply) and the key given (checked by the §3.14 validator)
+//!   or one the OS CSPRNG makes; the answer prints as any JSON body, and a failed apply names its key on stderr;
 //! - `me show` (S0.7 WP-M0-07 task 7): the caller's own row of the role matrix, `GET /v1/me`; the table is key/value
 //!   rows PRINCIPAL, LOGIN, AUDIENCE, ROLES (comma-joined, `-` for none), RESTRICTED, SESSION and EXPIRES (the access token's);
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
@@ -224,6 +228,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system observability alerts\n          \
      config show\n          \
      config export\n          \
+     config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]   (--if-match 0 before the first apply)\n          \
      accounts list\n          \
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
@@ -334,6 +339,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("config show", "system.config.get"),
     ("config export", "system.config.export"),
+    ("config apply", "system.config.apply"),
     ("accounts list", "system.accounts.list"),
     ("accounts create", "system.accounts.create"),
     ("accounts disable", "system.accounts.disable"),
@@ -574,6 +580,16 @@ pub(crate) enum Command {
     ConfigShow,
     /// `config export`: `POST /v1/system/config/export` with no body; the JSON body is printed.
     ConfigExport,
+    /// `config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]` (S1.6 part 3): `POST
+    /// /v1/system/config/apply` of the file's exact bytes.
+    ConfigApply {
+        /// The desired-config document to apply.
+        file: PathBuf,
+        /// `If-Match: "<generation>"`, always sent: the current desired generation, 0 before the first apply.
+        if_match: u64,
+        /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
+        key: Option<String>,
+    },
     /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
     /// GENERATION.
     AccountsList,
@@ -1115,8 +1131,8 @@ pub(crate) fn me_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
-/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
-/// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
+/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none` while no document is
+/// applied, else `services: <roles>`), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
 /// not exactly the v1 view, and the raw body is printed instead.
 pub(crate) fn config_table(body: &[u8]) -> Option<String> {
@@ -1125,7 +1141,17 @@ pub(crate) fn config_table(body: &[u8]) -> Option<String> {
     let rows = [
         ("NODE", v.node_id),
         ("GENERATION", String::from(v.generation)),
-        ("DESIRED", "none".to_owned()),
+        // S1.6 part 3: the applied document's roles (`services: kms, lb`), or `none` while nothing is applied
+        (
+            "DESIRED",
+            v.desired.as_ref().map_or_else(
+                || "none".to_owned(),
+                |d| {
+                    let roles: Vec<&str> = d.services.iter().map(|s| s.service.as_str()).collect();
+                    format!("services: {}", roles.join(", "))
+                },
+            ),
+        ),
         (
             "DEVELOPMENT",
             format!(
@@ -1330,6 +1356,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::CoreUpgradeStart { .. }
         | Command::Search(_)
         | Command::ConfigExport
+        | Command::ConfigApply { .. }
         | Command::ObservabilityValidate { .. }
         | Command::ObservabilityApply { .. }
         | Command::Login { .. }
@@ -1801,7 +1828,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // account verbs take the key
     let validate = matches!(words.as_slice(), ["system", "observability", "validate"]);
     // S4.22 S1: `system observability apply` takes all three
-    let apply = matches!(words.as_slice(), ["system", "observability", "apply"]);
+    // S1.6 part 3: `config apply` takes all three too
+    let apply = matches!(
+        words.as_slice(),
+        ["system", "observability", "apply"] | ["config", "apply"]
+    );
     // S2.2 task 7b: both service-upgrade verbs take the key
     let keyed_verb = installing
         || registering
@@ -1820,10 +1851,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         && ((file.is_some() && !validate) || if_match.is_some() || (key.is_some() && !keyed_verb))
     {
         return Err(
-            "--if-match belongs to `trust update` and `system observability apply` only, --file to those and \
-             `system observability validate`, and --idempotency-key to `trust update`, `system observability apply`, \
-             `plugins install`, `service-upgrades plan|start`, `console register`, `upgrades plan|start`, \
-             `accounts create` and \
+            "--if-match belongs to `trust update`, `system observability apply` and `config apply` only, --file to \
+             those and `system observability validate`, and --idempotency-key to `trust update`, `system \
+             observability apply`, `config apply`, `plugins install`, `service-upgrades plan|start`, \
+             `console register`, `upgrades plan|start`, `accounts create` and \
              `accounts disable`"
                 .to_owned(),
         );
@@ -1880,6 +1911,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
         (["system", "observability", "show"], None) => Command::ObservabilityShow,
         (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
+        // S1.6 part 3: the document is sent as the file's exact bytes; --if-match is always required (the generation
+        // `config show` reports, 0 before the first apply), a decimal u64
+        (["config", "apply"], None) => {
+            let (Some(file), Some(g), key) = update else {
+                return Err(
+                    "config apply needs --file <desired.json> and --if-match <generation> (0 before the first apply)"
+                        .to_owned(),
+                );
+            };
+            let if_match = g
+                .parse::<u64>()
+                .ok()
+                .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
+            Command::ConfigApply {
+                file: PathBuf::from(file),
+                if_match,
+                key: valid_key(key)?,
+            }
+        }
         (["trust", "update"], None) => {
             // WP-D1-14: per SEAM-17 §3.24.1 the key is optional; run_with generates one when it is absent
             let (Some(file), Some(g), key) = update else {
@@ -3274,6 +3325,45 @@ pub(crate) fn run_paced(
             replay = Some(apply_replay_line(&key, *if_match));
             (
                 client.observability_apply_head(*if_match, &key, payload.len()),
+                true,
+            )
+        }
+        // S1.6 part 3: the document's exact bytes, within the journal record's ceiling, under one key for the run
+        Command::ConfigApply {
+            file,
+            if_match,
+            key,
+        } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            let bound = nv_stx_mgmt_api::config::MAX_APPLY_BYTES;
+            if payload.len() > bound {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: {} is larger than {bound} bytes",
+                    file.display()
+                );
+                return EXIT_USAGE;
+            }
+            // per SEAM-17 §3.24.1: the caller's key, else one from the OS CSPRNG; a failed source sends nothing
+            let key = match key.clone().map_or_else(idem::generate, Ok) {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_INTERNAL;
+                }
+            };
+            replay = Some(format!(
+                "idempotency key: {key} (replay: nv-stxctl ... config apply --file <same desired.json> --if-match \
+                 {if_match} --idempotency-key {key})"
+            ));
+            (
+                client.config_apply_head(*if_match, &key, payload.len()),
                 true,
             )
         }

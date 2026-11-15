@@ -95,6 +95,15 @@ pub(crate) fn ctx_for(
     scope: NamespaceScope,
     encryption: BucketEncryptionSummary,
 ) -> Arc<RequestContext> {
+    ctx_for_format(scope, encryption, 1)
+}
+
+/// [`ctx_for`] for a namespace pinned at `storage_format` (S4.12b C1: a sealed stripe needs StorageFormatVersion 2).
+pub(crate) fn ctx_for_format(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -130,7 +139,7 @@ pub(crate) fn ctx_for(
             trust_class: TrustClass::TrustedInfrastructure,
         },
         PolicyGeneration::new(4).unwrap(),
-        StorageFormatVersion(1),
+        StorageFormatVersion(storage_format),
         NamespaceEpoch::new(1).unwrap(),
     );
     let parts = RequestParts {

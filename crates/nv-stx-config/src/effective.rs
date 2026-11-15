@@ -182,7 +182,7 @@ pub fn render(
         return Err(ConfigError::Envelope("preset"));
     }
     let mut env = serde_json::Map::new();
-    // Per SEAM-02: the generation is a decimal string on the wire
+    // the generation is a decimal string on the wire (SEAM-02)
     env.insert("generation".into(), Value::String(generation.to_string()));
     env.insert("preset".into(), Value::String(preset.to_owned()));
     env.insert(
