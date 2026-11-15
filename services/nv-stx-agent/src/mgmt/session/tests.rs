@@ -1037,9 +1037,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // AUZ_DEPENDENCY_UNAVAILABLE before any routing, until a cluster verifier exists (OD-MGT-27: no route answers
     // before authentication). 9 with S4.7 slice 5's role-binding create and revoke rows, the same shape; 10 since
     // S4.21: GET N/observability/racks/snapshot, ProductDispatch(RackTelemetry), the same cluster-only shape; 11 with
-    // its SSE twin GET N/observability/racks/stream; 12 since S4.21 tasks 3-4: POST N/observability/racks/sessions,
+    // its SSE twin GET N/observability/racks/stream; 12 since S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies
+    // (ProductDispatch(Backup), CP-005), the same expectations; 13 since S4.21 tasks 3-4: POST N/observability/racks/sessions,
     // the same shape
-    assert_eq!(dispatch.len(), 12, "the ProductDispatch rows: {dispatch:?}");
+    assert_eq!(dispatch.len(), 13, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

@@ -132,13 +132,23 @@ pub(crate) static LOG: LogSink = LogSink::new(LOG_FILE_CAP);
 pub(crate) struct LogSubscriber {
     sink: &'static LogSink,
     start: Instant,
+    svc: &'static str,
 }
 
 impl LogSubscriber {
+    /// The agent's subscriber over `sink` (the tests' entry; the process installs through [`install`]).
+    #[cfg(test)]
     pub(crate) fn new(sink: &'static LogSink) -> Self {
+        Self::for_svc(sink, "agent")
+    }
+
+    /// The same subscriber for another core process, whose records carry `svc` (the helper's `helper`: the SEAM-18
+    /// owner's ruling of 15 November 2026, S1.18 #224).
+    pub(crate) fn for_svc(sink: &'static LogSink, svc: &'static str) -> Self {
         Self {
             sink,
             start: Instant::now(),
+            svc,
         }
     }
 }
@@ -171,7 +181,7 @@ impl tracing::Subscriber for LogSubscriber {
             &mut line,
             event,
             Producer {
-                svc: "agent",
+                svc: self.svc,
                 boot: 0,
             },
             SystemTime::now(),
@@ -188,7 +198,13 @@ impl tracing::Subscriber for LogSubscriber {
 
 /// Installs the agent's subscriber (INFO and above, through [`LOG`]). A second install is a no-op.
 pub(crate) fn install() {
-    let _ = tracing::subscriber::set_global_default(LogSubscriber::new(&LOG));
+    install_as("agent");
+}
+
+/// Installs the subscriber for the process whose records carry `svc` (INFO and above, through [`LOG`]). A second
+/// install is a no-op.
+pub(crate) fn install_as(svc: &'static str) {
+    let _ = tracing::subscriber::set_global_default(LogSubscriber::for_svc(&LOG, svc));
 }
 
 #[cfg(test)]

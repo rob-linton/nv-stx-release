@@ -106,6 +106,7 @@ impl Cp020 {
 impl RouteHandler for Cp020 {
     fn dispatch(
         &self,
+        role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(
             &[u8; 32],
@@ -118,7 +119,7 @@ impl RouteHandler for Cp020 {
             return Err(RouteFailure::NotSent);
         };
         let mut s = s.lock().unwrap();
-        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP020_DIGEST, request, relay)
+        crate::mgmt::cluster_dispatch::dispatch_on(&mut s, &CP020_DIGEST, role, request, relay)
     }
 }
 
