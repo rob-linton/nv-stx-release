@@ -453,7 +453,8 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        match start_and_serve(cfg, read).await {
+        // boxed: the dev-gate build's start future passes clippy's large_futures bound (16 KiB); started once
+        match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
