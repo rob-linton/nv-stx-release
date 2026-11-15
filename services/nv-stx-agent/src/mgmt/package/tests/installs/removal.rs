@@ -1089,6 +1089,82 @@ fn a_replaced_installations_desired_state_never_moves_the_instance_generation() 
     drop(helper);
 }
 
+/// The XO's probable MAJOR (16 November 2026, field reads on fsp01-bf3: six cp-023 installations read `active`): the
+/// outcome of removing the current installation after a reinstall and an update, all through the real create and
+/// DELETE handlers. cp-023 is installed (generation 1), installed again from the same digest (2), then updated to
+/// another release (3); the current (3) is removed. Expected: the feature reads not installed (the provider set over
+/// the journal leaves CP-023 `not_installed`, the input of `feature_not_installed` in `session::host_facts`; readiness
+/// counts 0) and no installation of cp-023 still reads `active` through its view.
+#[test]
+fn removing_the_current_installation_after_a_reinstall_leaves_no_active_installation() {
+    let d = tmp("install-remove-after-reinstall");
+    stage(&d.0);
+    let other = stage_provider(
+        &d.0,
+        br#"{"artifact_kind":"provider","name":"nv-stx-cp-023-admin","release":"q"}"#,
+        "nv-stx-fixture",
+        "0.4.0",
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let mut ids = Vec::new();
+    for (key, digest, expected) in [
+        ("ik_install_create_0001", provider(), "0"),
+        ("ik_install_create_0002", provider(), "1"),
+        ("ik_install_create_0003", other, "2"),
+    ] {
+        let (s, _, r) = create(&h, &admin, key, &body(&digest, "cp-023", expected));
+        assert_eq!(s, 202, "{r}");
+        let v = json(&r);
+        let op = v["operation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+        ids.push(v["installation_id"].as_str().unwrap().to_owned());
+    }
+    // harness: every activation's provider-socket Start is answered before the helper goes
+    assert_eq!(helper.verbs_after(9).len(), 9);
+    drop(helper);
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let dir = d.0.clone();
+    let set = ProviderSet::new(
+        Providers {
+            hosted: vec![CP023.instance.to_owned()],
+        },
+        Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
+    );
+    set.reconcile(&p.journal);
+    // the oracle's sanity: before the removal cp-023 is installed (supervised; no provider answers in the bed)
+    assert_ne!(
+        set.statuses()[0].get(),
+        crate::mgmt::providers::ProviderState::NotInstalled
+    );
+    let current = ids.last().unwrap().clone();
+    let (s, _, r) = delete(&h, Some(&admin), Some(RM_KEY), &current);
+    assert_eq!(s, 200, "{r}");
+    // the feature: not installed
+    set.reconcile(&p.journal);
+    assert_eq!(
+        set.statuses()[0].get(),
+        crate::mgmt::providers::ProviderState::NotInstalled,
+        "cp-023 still installed after its current installation was removed"
+    );
+    assert_eq!(runs_cp023(&p), None);
+    let (s, _, b) = ask(&h, request("GET", "/v1/readiness", Some(&admin), "", b""));
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(json(&b)["installed_count"], 0, "{b}");
+    // no installation of cp-023 reads active
+    for id in &ids {
+        let (s, _, r) = view(&h, &admin, id);
+        assert_eq!(s, 200, "{r}");
+        let v = json(&r);
+        assert_ne!(
+            v["state"], "active",
+            "installation {id} (generation {}) still reads active after the current one was removed: {r}",
+            v["generation"]
+        );
+    }
+}
+
 /// S2.2 task 5c fix 2 (nv-stx6's 5c-1, "mapped"). DENY: once the installation is removed (its record no longer pins
 /// the digest), a provider session still up from the release makes the staged removal 409 `EXT_PACKAGE_REFERENCED`,
 /// with nothing journalled and the tree kept. ALLOW: with no provider running from it (a restart), it is the 204.
