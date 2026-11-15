@@ -1112,9 +1112,9 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
-/// S4.6 (Rob, q140, 15 Nov 2026): the key path of the node's versioning switch, `on` (the default) or `off`, every
-/// build. `off` binds no version-lifecycle provider: an unversioned bucket's DELETE takes no stripe fence (main's
-/// path before S4.6) and a PutBucketVersioning answers 501, for perf and MLPerf runs.
+/// S4.6: the key path of the node's S3 object versioning setting, `on` (the default) or `off`, every build. `off`
+/// disables S3 object versioning on this node: no version-lifecycle provider is bound, DELETE takes the unversioned
+/// path (no stripe fence) and PutBucketVersioning answers 501.
 pub(crate) const VERSIONING_KEY: &str = "metadata.versioning";
 
 /// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
