@@ -43,7 +43,7 @@ use nv_stx_metadata::records::ingress_group::{
     FrontendMode as StoredFrontendMode, IngressGroup, MemberDesired as StoredDesired,
     ProxyProtocol as StoredProxy, WeightMode as StoredWeights,
 };
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, Param, ScopeKind};
+use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, PathParam, ScopeKind};
 use nv_stx_net::endpoint::AliasName;
 use nv_stx_net::haproxy::{BackendName, Token};
 use nv_stx_net::ingress::{
@@ -147,7 +147,7 @@ fn target(request: &DispatchRequest) -> Result<IngressGroupId, ErrorCode> {
 }
 
 /// `frontend_config`'s frontend: the query exactly `frontend=<token>`.
-fn frontend_of(query: &[Param]) -> Option<Token> {
+fn frontend_of(query: &[PathParam]) -> Option<Token> {
     let [q] = query else { return None };
     (q.name == QUERY_FRONTEND).then(|| Token::new(&q.value))?
 }
@@ -160,7 +160,7 @@ fn inner(request: &DispatchRequest, group: IngressGroupId) -> DispatchRequest {
         request_id: request.request_id.clone(),
         operation: INNER_GET.to_owned(),
         target_chain: request.target_chain.clone(),
-        path_params: vec![Param {
+        path_params: vec![PathParam {
             name: PARAM_INGRESS_GROUP_ID.to_owned(),
             value: group.to_text(),
         }],

@@ -25,7 +25,7 @@
 //!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
 
 use nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ;
-use nv_stx_mgmt_api::dispatch::{Param, ParamsField};
+use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
 use nv_stx_types::action::ActionId;
 use nv_stx_types::id::IngressGroupId;
 
@@ -71,13 +71,13 @@ pub(crate) struct SystemCall {
     /// The `[System]` target: the session's cluster.
     pub(crate) cluster: nv_stx_types::id::ClusterId,
     /// Field 6.
-    pub(crate) path_params: Vec<Param>,
+    pub(crate) path_params: Vec<PathParam>,
     /// Field 7.
-    pub(crate) query: Vec<Param>,
+    pub(crate) query: Vec<PathParam>,
 }
 
 /// The query string's parameters checked against `rule` (module docs, "Params").
-fn query_params(raw: Option<&str>, rule: QueryRule) -> Result<Vec<Param>, Refused> {
+fn query_params(raw: Option<&str>, rule: QueryRule) -> Result<Vec<PathParam>, Refused> {
     let invalid = || Refused::Field(ParamsField::Query.path());
     let mut out = Vec::new();
     for seg in raw
@@ -90,7 +90,7 @@ fn query_params(raw: Option<&str>, rule: QueryRule) -> Result<Vec<Param>, Refuse
             return Err(invalid());
         }
         let (name, value) = seg.split_once('=').ok_or_else(invalid)?;
-        out.push(Param {
+        out.push(PathParam {
             name: name.to_owned(),
             value: value.to_owned(),
         });
@@ -141,7 +141,7 @@ pub(crate) fn system_call(
             .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?,
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
     };
-    let path_params = vec![Param {
+    let path_params = vec![PathParam {
         name: PARAM_INGRESS_GROUP_ID.to_owned(),
         value: group.to_text(),
     }];
@@ -228,6 +228,7 @@ impl ClusterDispatch {
             body: Vec::new(),
             // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+            development_epoch: self.development_epoch(),
             principal_state_generation: permit.principal_state_generation(),
             path_params: call.path_params,
             query: call.query,
@@ -238,7 +239,7 @@ impl ClusterDispatch {
             );
             return Err(Refused::Code(err::ERR_INTERNAL));
         }
-        self.send(input.row, &outer)
+        self.send(session, input.row, &outer)
     }
 }
 

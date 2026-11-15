@@ -23,7 +23,7 @@ use nv_stx_auth::session::{Assurance, Restriction};
 use nv_stx_errors::{ErrorCode, auz, err, md, mgt};
 use nv_stx_extension_api::provider_channel::host::{DispatchIds, NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::dispatch::{
-    self, DispatchRequest, DispatchResponse, Param, ScopeKind, decode_request,
+    self, DispatchRequest, DispatchResponse, PathParam, ScopeKind, decode_request,
 };
 use nv_stx_mgmt_api::scc::{HandlerRole, ProviderOrigin};
 use nv_stx_types::generation::PrincipalStateGeneration;
@@ -108,6 +108,7 @@ fn group_view() -> DispatchResponse {
 impl RouteHandler for Cp023 {
     fn dispatch(
         &self,
+        _role: nv_stx_mgmt_api::discovery::ProviderRole,
         request: &DispatchRequest,
         relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
     ) -> Result<DispatchResponse, RouteFailure> {
@@ -287,14 +288,14 @@ fn s58_h_allow_a_bound_system_principal_dispatches_the_system_chain_with_fields_
     assert_eq!(o.target_chain[0].id, CLUSTER.to_vec());
     assert_eq!(
         o.path_params,
-        vec![Param {
+        vec![PathParam {
             name: "ingress_group_id".into(),
             value: IG.into()
         }]
     );
     assert_eq!(
         o.query,
-        vec![Param {
+        vec![PathParam {
             name: "frontend".into(),
             value: "fe-public".into()
         }]

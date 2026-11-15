@@ -24,7 +24,7 @@ use nv_stx_metadata::authority::RoleBindingKey;
 use nv_stx_metadata::records::role_binding::{
     BindingScope, BindingScopeKind, RoleBinding, RoleBindingState, binding_subject::Subject,
 };
-use nv_stx_mgmt_api::dispatch::Param;
+use nv_stx_mgmt_api::dispatch::PathParam;
 use nv_stx_types::generation::PrincipalStateGeneration;
 use nv_stx_types::id::RoleBindingId;
 
@@ -371,7 +371,7 @@ fn s58_i_a_target_naming_both_kinds_or_neither_is_malformed() {
 fn s58_i_an_evaluate_carrying_path_params_or_query_is_refused() {
     let d = system_deps();
     d.make_root();
-    let p = Param {
+    let p = PathParam {
         name: "ingress_group_id".into(),
         value: "x".into(),
     };

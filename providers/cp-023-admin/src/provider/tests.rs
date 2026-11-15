@@ -306,7 +306,7 @@ fn with_path_params(n: usize) -> Vec<u8> {
         operation: "system.params.probe".to_owned(),
         deadline_unix_ms: 1,
         path_params: (0..n)
-            .map(|i| dispatch::Param {
+            .map(|i| dispatch::PathParam {
                 name: format!("p{i}"),
                 value: format!("pathvaluemarker{i}"),
             })

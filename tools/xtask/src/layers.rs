@@ -366,6 +366,18 @@ const BOOTSTRAP_FUNNEL_FNS: [&str; 3] = [
 const BOOTSTRAP_KINDS: [&str; 2] = ["TenantKind", "NamespaceKind"];
 /// `(package, file)` of the funnel's product callers: storage's first-tenant driver (P9 9b-2), and nothing else.
 const BOOTSTRAP_CALLERS: &[(&str, &str)] = &[("nv-stx-storage", "src/first_tenant.rs")];
+/// S4.18 B3a (nv-stx's condition 2, 15 November 2026): the kernel feature of the backup read mint, granted to
+/// nv-stx-storage alone and enabled there only by its development feature [`BACKUP_READ_MINT_FEATURE`].
+const BACKUP_READ_MINT: &str = "backup-read-mint";
+/// The one package that may enable [`BACKUP_READ_MINT`].
+const BACKUP_READ_MINT_GRANTEE: &str = "nv-stx-storage";
+/// The grantee's one feature that may name it (development builds only; never in a production feature set).
+const BACKUP_READ_MINT_FEATURE: &str = "dev-gate";
+/// The kernel functions only the backup read handler calls: the mint and its decision acceptance.
+const BACKUP_READ_FNS: [&str; 2] = ["mint_backup_read_context", "accept_owner_read_decision"];
+/// `(package, file)` of their one product caller: storage's `repository.get` (0x0102) handler.
+const BACKUP_READ_CALLERS: &[(&str, &str)] =
+    &[("nv-stx-storage", "src/scc_metadata/repository_get.rs")];
 
 /// Bin targets scanned as their own package (SEAM-01 0.53): `nv-stx-helper` is a bin of the agent package, holds no
 /// mint grant and draws no ID, so its files (`src/bin/` of the agent; the agent's own bin is `src/main.rs`) are read
@@ -2293,6 +2305,40 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     p.name
                 ));
             }
+            // S4.18 B3a (nv-stx's condition 2): `backup-read-mint` is storage's alone, whatever the enabler's row
+            if dep == KERNEL && feat == BACKUP_READ_MINT && p.name != BACKUP_READ_MINT_GRANTEE {
+                f.err(format!(
+                    "INV-WS-40: {} enables {KERNEL}/{BACKUP_READ_MINT}, granted to {BACKUP_READ_MINT_GRANTEE} \
+                     alone (S4.18 B3a)",
+                    p.name
+                ));
+            }
+        }
+        // ... and in storage only through its development feature: never a normal edge, never another feature
+        if p.name == BACKUP_READ_MINT_GRANTEE {
+            let named = |v: &str| {
+                v.split_once('/').is_some_and(|(d, x)| {
+                    d.trim_end_matches('?') == KERNEL && x == BACKUP_READ_MINT
+                })
+            };
+            for d in p.deps.iter().filter(|d| d.name == KERNEL) {
+                if d.features.iter().any(|x| x == BACKUP_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {} enables {KERNEL}/{BACKUP_READ_MINT} on a dependency edge; only its \
+                         {BACKUP_READ_MINT_FEATURE} feature may (S4.18 B3a)",
+                        p.name
+                    ));
+                }
+            }
+            for (name, list) in &p.features {
+                if name != BACKUP_READ_MINT_FEATURE && list.iter().any(|v| named(v)) {
+                    f.err(format!(
+                        "INV-WS-40: {} feature {name} enables {KERNEL}/{BACKUP_READ_MINT}; only \
+                         {BACKUP_READ_MINT_FEATURE} may (S4.18 B3a)",
+                        p.name
+                    ));
+                }
+            }
         }
         // nor may another kernel feature imply it
         if p.name == KERNEL {
@@ -2301,6 +2347,12 @@ fn check_feature_grants(ws: &Workspace, layers: &Layers) -> Findings {
                     f.err(format!(
                         "INV-WS-40: {KERNEL} feature {name} implies {BOOTSTRAP_MINT}, granted to \
                          {BOOTSTRAP_MINT_GRANTEE} alone (P9 9b-2)"
+                    ));
+                }
+                if name != BACKUP_READ_MINT && list.iter().any(|x| x == BACKUP_READ_MINT) {
+                    f.err(format!(
+                        "INV-WS-40: {KERNEL} feature {name} implies {BACKUP_READ_MINT}, granted to \
+                         {BACKUP_READ_MINT_GRANTEE} alone (S4.18 B3a)"
                     ));
                 }
             }
@@ -4612,6 +4664,7 @@ pub fn kernel_funnel_violations(
 /// its own package.
 fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> Vec<String> {
     let mut v = bootstrap_pair_violations(pkg, rel, text, test, layers);
+    v.extend(backup_read_call_violations(pkg, rel, text, test));
     v.extend(match pkg {
         KERNEL => kernel_funnel_violations(rel, text, test, layers),
         TYPES => Vec::new(),
@@ -4624,6 +4677,30 @@ fn mint_scan(pkg: &str, rel: &str, text: &str, test: bool, layers: &Layers) -> V
             v
         }
     });
+    v
+}
+
+/// S4.18 B3a (nv-stx's condition 2): the backup read mint and its decision acceptance ([`BACKUP_READ_FNS`]) are
+/// named in product code only by storage's `repository.get` handler ([`BACKUP_READ_CALLERS`]); the kernel, which
+/// defines them, a test target and a `#[cfg(test)]` item are not product callers.
+fn backup_read_call_violations(pkg: &str, rel: &str, text: &str, test: bool) -> Vec<String> {
+    let mut v = Vec::new();
+    if pkg == KERNEL || test || is_dev_target(rel) || BACKUP_READ_CALLERS.contains(&(pkg, rel)) {
+        return v;
+    }
+    let code = scan_code(text);
+    let spans = cfg_test_spans(&code);
+    for f in BACKUP_READ_FNS {
+        if let Ok(re) = Regex::new(&format!(r"\b{f}\b")) {
+            for m in re.find_iter(&code) {
+                if !spans.iter().any(|&(s, e)| s <= m.start() && m.start() <= e) {
+                    v.push(format!(
+                        "{pkg} {rel} names {f} outside storage's repository.get handler (S4.18 B3a, INV-WS-40)"
+                    ));
+                }
+            }
+        }
+    }
     v
 }
 
@@ -5475,6 +5552,9 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S1.18 cluster session verifier step 3 (SEAM-03 owner's ruling of 13 November 2026): the read-only cluster session
     // grant, built only by the kernel's `mint_cluster_session_read_grant` (kernel feature `cluster-session-mint`)
     ("ClusterSessionReadGrant", "mint"),
+    // S4.18 B4 (SEAM-03 owner nv-stx5): the backup-policy grant, built only by the kernel's `mint_backup_policy_grant`
+    // (kernel feature `backup-policy-mint`)
+    ("BackupPolicyGrant", "mint"),
     // S1.18 cluster session issuer (SEAM-03 owner's rulings Q2 and Q3 of 13 November 2026): the account lookup's
     // read-only grant and the session issue's write grant, built only by the kernel's
     // `mint_cluster_account_lookup_grant` and `mint_cluster_session_issue_grant` (kernel feature `cluster-session-mint`)
@@ -8036,6 +8116,91 @@ mod tests {
         );
         let f = check_feature_grants(&real, &l);
         assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.18 B3a (nv-stx's condition 2, CT fixture "second enabler"): `nv-stx-kernel/backup-read-mint` is storage's
+    /// alone and only through its `dev-gate` feature. PRESERVE: storage's `dev-gate` naming it, and the real tree
+    /// (where `dev-gate` reaches it and the default set does not). DENY: an lb `[features]` entry and a library's,
+    /// storage through another feature or a dependency edge, and a kernel feature implying it.
+    #[test]
+    fn s418_b3a_backup_read_mint_is_storage_dev_gate_only() {
+        let l = layers();
+        let kernel = || {
+            let mut p = test_pkg("nv-stx-kernel", json!({}), &["nv-stx-types"]);
+            p.features.insert(BACKUP_READ_MINT.into(), vec![]);
+            p.features.insert("object".into(), vec![]);
+            p
+        };
+        let named = format!("nv-stx-kernel/{BACKUP_READ_MINT}");
+        let with = |pkg: &str, feat: &str| {
+            let mut p = test_pkg(pkg, json!({}), &["nv-stx-kernel"]);
+            p.features.insert(feat.into(), vec![named.clone()]);
+            p
+        };
+        let ok = check_feature_grants(
+            &ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]),
+            &l,
+        );
+        assert!(ok.ok(), "storage dev-gate: {ok:?}");
+        for pkg in ["nv-stx-lb", "nv-stx-object-io"] {
+            let bad = ws(vec![kernel(), with(pkg, "x")]);
+            assert!(check_feature_grants(&bad, &l).has("INV-WS-40"), "{pkg}");
+        }
+        let other_feature = ws(vec![kernel(), with(BACKUP_READ_MINT_GRANTEE, "data-path")]);
+        assert!(check_feature_grants(&other_feature, &l).has("INV-WS-40"));
+        let edge = ws(vec![
+            kernel(),
+            test_pkg(BACKUP_READ_MINT_GRANTEE, json!({}), &[named.as_str()]),
+        ]);
+        assert!(check_feature_grants(&edge, &l).has("INV-WS-40"));
+        let mut implied = kernel();
+        implied
+            .features
+            .insert("object".into(), vec![BACKUP_READ_MINT.into()]);
+        let bad = ws(vec![implied, with(BACKUP_READ_MINT_GRANTEE, "dev-gate")]);
+        assert!(check_feature_grants(&bad, &l).has("INV-WS-40"));
+        let real = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        let storage = real.pkgs.get("nv-stx-storage").expect("storage");
+        assert!(feature_closure(storage, "dev-gate").contains(&named));
+        assert!(!feature_closure(storage, "default").contains(&named));
+        assert!(!feature_closure(storage, "bed-config-source").contains(&named));
+        let f = check_feature_grants(&real, &l);
+        assert!(f.ok(), "the real tree: {f:?}");
+    }
+
+    /// S4.18 B3a (nv-stx's condition 2, CT fixture "second call site"): the mint and its acceptance are named in
+    /// product code only by storage's `repository.get` handler. PRESERVE: that file, the kernel, a test target, a
+    /// `#[cfg(test)]` item. DENY: another storage file, another package.
+    #[test]
+    fn s418_b3a_backup_read_mint_has_one_call_site() {
+        let call = "fn f() { let _ = nv_stx_kernel::authority::mint_backup_read_context(a, b, c, d, e, f, g); }";
+        let accept =
+            "fn f() { let _ = authority::accept_owner_read_decision(a, b, c, d, e, f, g); }";
+        let handler = "src/scc_metadata/repository_get.rs";
+        assert!(backup_read_call_violations("nv-stx-storage", handler, call, false).is_empty());
+        assert!(backup_read_call_violations("nv-stx-storage", handler, accept, false).is_empty());
+        assert!(
+            backup_read_call_violations(KERNEL, "src/authority/backup_read.rs", call, false)
+                .is_empty()
+        );
+        assert!(backup_read_call_violations("nv-stx-storage", "tests/t.rs", call, true).is_empty());
+        let in_test = format!("#[cfg(test)]\nmod t {{\n    {call}\n}}\n");
+        assert!(
+            backup_read_call_violations("nv-stx-storage", "src/lib.rs", &in_test, false).is_empty()
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/exec/serve.rs", call, false).len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-storage", "src/scc_metadata.rs", accept, false)
+                .len(),
+            1
+        );
+        assert_eq!(
+            backup_read_call_violations("nv-stx-lb", "src/pipeline/authz.rs", accept, false).len(),
+            1
+        );
     }
 
     /// P9 9b-2 (nv-stx's SEAM-02 ruling on Q3 (a), conditions 1 and 2): `nv-stx-kernel/bootstrap-mint` is storage's

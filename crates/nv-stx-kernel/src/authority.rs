@@ -47,9 +47,10 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
-    ClusterAccountLookupGrant, ClusterSessionIssueGrant, ClusterSessionReadGrant,
-    IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
-    NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass, RoleBindingReadGrant,
+    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
+    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
+    NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
+    RoleBindingReadGrant,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -945,11 +946,27 @@ fn first_unserved_principal_facts() -> bool {
 }
 
 /// Kernel acceptance of an authorization decision (SEAM-14 §3.11; D36 P5-3d-3a G1), behind the feature
-/// `capabilities` like every other nv-stx-auth use in the kernel.
-#[cfg(feature = "capabilities")]
+/// `capabilities` like every other nv-stx-auth use in the kernel; (S4.18 B3a) the owner-read acceptance and the
+/// accepted type itself also behind `backup-read-mint` (nv-stx-storage's), which links nv-stx-auth without its
+/// `mint` half.
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
 mod accept;
 #[cfg(feature = "capabilities")]
-pub use accept::{AcceptRefusal, AcceptedDecision, accept_decision};
+pub use accept::accept_decision;
+#[cfg(feature = "backup-read-mint")]
+pub use accept::accept_owner_read_decision;
+#[cfg(any(feature = "capabilities", feature = "backup-read-mint"))]
+pub use accept::{AcceptRefusal, AcceptedDecision};
+
+/// (S4.18 B3a) The backup read mint: the context storage's `repository.get` (0x0102) handler reads one repository
+/// object under (kernel feature `backup-read-mint`, nv-stx-storage's `dev-gate` alone).
+#[cfg(feature = "backup-read-mint")]
+mod backup_read;
+#[cfg(feature = "backup-read-mint")]
+pub use backup_read::{
+    ACTION_GET_OBJECT, ACTION_GET_OBJECT_VERSION, BackupReadTarget, backup_repository_root,
+    mint_backup_read_context,
+};
 
 #[cfg(test)]
 mod s3_input_tests;
@@ -1254,7 +1271,9 @@ pub fn mint_recovery_context(
     feature = "outbox-scan-mint",
     feature = "bootstrap-mint",
     feature = "namespace-profile-mint",
-    feature = "cluster-session-mint"
+    feature = "cluster-session-mint",
+    feature = "backup-policy-mint",
+    feature = "backup-read-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1348,6 +1367,49 @@ pub fn mint_namespace_profile_grant(
         local.issuer,
         deadline,
         op,
+    ))
+}
+
+/// The longest a [`BackupPolicyGrant`] lives, whatever deadline its dispatch carries: [`mint_backup_policy_grant`]
+/// cuts a later deadline to this.
+#[cfg(feature = "backup-policy-mint")]
+pub const BACKUP_POLICY_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// S4.18 B4 (SEAM-03 owner nv-stx5; kernel feature `backup-policy-mint`, enabled only by nv-stx-storage's CP-019
+/// build): the [`BackupPolicyGrant`] one relayed `metadata.backup_policy.create` dispatch writes its namespace's first
+/// BackupPolicy `0xB0` kind `0x01` and Destination `0x0E` rows under (`MetadataScope::for_backup_policy`). Its caller,
+/// storage's supervisor endpoint, mints only after the peer is the agent, the dispatch's origin is the cp-005 provider
+/// under host method 0x0101, and the operation is on CP-019's allowlist. Every value comes from the live view; the
+/// caller names only the namespace, and the deadline is the dispatch's own (never later, never past the cap). The
+/// grant names no principal; its actor is this storage instance.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance, or the namespace is unknown to the
+///   live view, owned by another tenant or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace; nothing else
+#[cfg(feature = "backup-policy-mint")]
+pub fn mint_backup_policy_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<BackupPolicyGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(&scope).ok_or(DomainError::ScopeMismatch)?;
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    // SEAM-14 INV-AUZ-34: the grant lives no longer than the dispatch, and never more than BACKUP_POLICY_GRANT_MAX
+    let deadline = deadline.earliest(Deadline::after(now, BACKUP_POLICY_GRANT_MAX));
+    Ok(BackupPolicyGrant::mint(
+        &SEAL,
+        scope,
+        ns.namespace_epoch,
+        local.issuer,
+        deadline,
     ))
 }
 
@@ -2802,7 +2864,11 @@ mod tests {
             )
         }
 
-        #[cfg(any(feature = "recovery-mint", feature = "outbox-scan-mint"))]
+        #[cfg(any(
+            feature = "recovery-mint",
+            feature = "outbox-scan-mint",
+            feature = "backup-policy-mint"
+        ))]
         fn storage_live() -> Live {
             let mut l = live();
             l.admissions.insert(local().issuer, local().admission);
@@ -3104,6 +3170,74 @@ mod tests {
             )
             .unwrap();
             assert_eq!(g.deadline(), near);
+        }
+
+        /// S4.18 B4. DENY: an lb instance (admitted or not), a storage instance with no live admission, a stale
+        /// admission, an unknown namespace, another tenant's namespace and a spent deadline are each refused; a
+        /// deadline a minute away is cut to BACKUP_POLICY_GRANT_MAX. ALLOW: an admitted storage instance mints a grant
+        /// for an Active namespace at the live epoch, minted by itself, naming no principal.
+        #[cfg(feature = "backup-policy-mint")]
+        #[test]
+        fn s418_a_backup_policy_grant_is_minted_only_by_an_admitted_storage_instance() {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let refused = |live: &Live, local: &LocalService, scope, d| {
+                mint_backup_policy_grant(live, local, scope, d).unwrap_err()
+            };
+            assert_eq!(
+                refused(&lb_admitted, &lb(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            assert_eq!(
+                refused(&live(), &local(), ns(2), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), ns(2), deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), ns(9), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other_tenant = NamespaceScope {
+                tenant: TenantId::from_bytes([7; 16]).unwrap(),
+                namespace: ns(2).namespace,
+            };
+            assert_eq!(
+                refused(&l, &local(), other_tenant, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), ns(2), spent),
+                DomainError::StaleGeneration
+            );
+            // ALLOW on the same fixtures
+            let before = Instant::now();
+            let far = Deadline::after(before, Duration::from_secs(60));
+            let g = mint_backup_policy_grant(&l, &local(), ns(2), far).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(
+                g.namespace_epoch(),
+                l.namespaces.get(&ns(2)).unwrap().namespace_epoch
+            );
+            assert_eq!(g.minted_by(), local().issuer);
+            assert!(
+                g.deadline()
+                    .expired(Instant::now() + BACKUP_POLICY_GRANT_MAX)
+            );
+            let near = Deadline::after(Instant::now(), Duration::from_secs(2));
+            let g = mint_backup_policy_grant(&l, &local(), ns(2), near).unwrap();
+            assert_eq!(g.deadline(), near);
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
         }
 
         /// WP-D3-19 task 2 ALLOW: an admitted storage instance mints a limits grant for an Active namespace of the

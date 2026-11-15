@@ -134,17 +134,17 @@ fn binding() -> IdempotencyBinding {
 /// (S5.8 slice 1) The reference's `SYSTEM` case: `minimal()` with a `[System(cluster)]` chain, `ingress_group_id` and
 /// `frontend=fe1`.
 fn system() -> DispatchRequest {
-    use nv_stx_mgmt_api::dispatch::Param;
+    use nv_stx_mgmt_api::dispatch::PathParam;
     DispatchRequest {
         target_chain: vec![ScopeRef {
             kind: ScopeKind::System as i32,
             id: (0x21u8..=0x30).collect(),
         }],
-        path_params: vec![Param {
+        path_params: vec![PathParam {
             name: "ingress_group_id".into(),
             value: "ig_0123456789abcdefghjkmnpqrs".into(),
         }],
-        query: vec![Param {
+        query: vec![PathParam {
             name: "frontend".into(),
             value: "fe1".into(),
         }],
@@ -153,8 +153,8 @@ fn system() -> DispatchRequest {
 }
 
 fn expected_request(name: &str) -> DispatchRequest {
-    use nv_stx_mgmt_api::dispatch::Param;
-    let p = |n: &str, v: &str| Param {
+    use nv_stx_mgmt_api::dispatch::PathParam;
+    let p = |n: &str, v: &str| PathParam {
         name: n.into(),
         value: v.into(),
     };
@@ -185,6 +185,14 @@ fn expected_request(name: &str) -> DispatchRequest {
         },
         "req-chain-8" => DispatchRequest {
             target_chain: vec![tenant(); 8],
+            ..update()
+        },
+        // S4.18 B3a: field 6, one path parameter outside the chain
+        "req-path-params" => DispatchRequest {
+            path_params: vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "policy_id".into(),
+                value: "bp_01h00000000000000000000000".into(),
+            }],
             ..update()
         },
         "req-caller" => DispatchRequest {
@@ -232,19 +240,19 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" | "req-chain-kind-3" => DispatchRefusal::TargetChain,
         "req-path-params-9"
-        | "req-path-param-name-upper"
         | "req-path-param-name-digit"
         | "req-path-param-name-65"
-        | "req-path-param-repeated"
-        | "req-path-param-slash"
         | "req-path-param-control"
-        | "req-path-param-empty"
         | "req-path-param-129"
         | "req-query-17"
         | "req-query-name-empty"
         | "req-query-name-65"
-        | "req-query-value-1025" => DispatchRefusal::Params,
+        | "req-query-value-1025" => DispatchRefusal::PathParams,
         "req-deadline-zero" => DispatchRefusal::Deadline,
+        "req-path-param-repeated"
+        | "req-path-param-name-upper"
+        | "req-path-param-value-slash"
+        | "req-path-param-empty-value" => DispatchRefusal::PathParams,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -321,8 +329,9 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    // (S5.8 slice 1: + 3 accepted and 14 refused cases of fields 5-7, the System chain at kind 4)
-    assert_eq!(count("request", true), 13);
+    // (S5.8 slice 1: + 3 accepted and 10 refused cases of fields 5-7, the System chain at kind 4; S4.18 B3a: + 1
+    // accepted and 4 refused cases of field 6)
+    assert_eq!(count("request", true), 14);
     assert_eq!(count("request", false), 47);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
@@ -708,16 +717,16 @@ fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
 /// S5.8 slice 1 (nv-stx3's SEAM-17 rulings of 15 and 16 November 2026): request fields 6 `path_params` and 7 `query`,
 /// and the `[System]` chain (System = 4). ALLOW: a `[System(cluster)]` chain with one path parameter and one query
 /// parameter round-trips at their wire numbers (6 and 7, length-delimited), and each field's bounds are met exactly.
-/// DENY, each one `DispatchRefusal::Params` naming its field: 9 path parameters, a bad or repeated name, a `/`, a
+/// DENY, each one `DispatchRefusal::PathParams` or `DispatchRefusal::PathParams` by its field: 9 path parameters, a bad or repeated name, a `/`, a
 /// non-printable byte, an empty or 129-byte value; 17 query entries, an empty or 65-byte query name, a 1025-byte query
 /// value.
 #[test]
 fn s58_path_params_query_and_the_system_chain() {
     use nv_stx_mgmt_api::dispatch::{
         MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
-        MAX_PATH_PARAMS, Param, ParamsField, check_params,
+        MAX_PATH_PARAMS, ParamsField, PathParam, check_params,
     };
-    let p = |n: &str, v: &str| Param {
+    let p = |n: &str, v: &str| PathParam {
         name: n.into(),
         value: v.into(),
     };
@@ -741,7 +750,7 @@ fn s58_path_params_query_and_the_system_chain() {
     // at every bound: 8 path parameters with unique names (one of 64 bytes) and 128-byte visible values (`!` and
     // `~`, the range's ends); 16 query entries with a 64-byte name, a 1024-byte value and an empty one
     let long_name = format!("a{}", "_".repeat(MAX_PARAM_NAME_BYTES - 1));
-    let mut path_at: Vec<Param> = (0..MAX_PATH_PARAMS - 1)
+    let mut path_at: Vec<PathParam> = (0..MAX_PATH_PARAMS - 1)
         .map(|i| {
             p(
                 &format!("p{i}"),
@@ -760,10 +769,10 @@ fn s58_path_params_query_and_the_system_chain() {
     };
     assert_eq!(check_request(&at), Ok(()));
     assert_eq!(decode_request(&at.encode_to_vec()), Ok(at.clone()));
-    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+    let nine: Vec<PathParam> = (0..=MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), "v"))
         .collect();
-    let bad_path: [(&str, Vec<Param>); 13] = [
+    let bad_path: [(&str, Vec<PathParam>); 13] = [
         ("9 entries", nine),
         ("uppercase name", vec![p("Ingress", "v")]),
         ("leading digit", vec![p("1a", "v")]),
@@ -781,7 +790,7 @@ fn s58_path_params_query_and_the_system_chain() {
             vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
         ),
     ];
-    let bad_query: [(&str, Vec<Param>); 4] = [
+    let bad_query: [(&str, Vec<PathParam>); 4] = [
         ("17 entries", vec![p("q", "v"); MAX_PARAMS + 1]),
         ("empty name", vec![p("", "v")]),
         (
@@ -810,10 +819,10 @@ fn s58_path_params_query_and_the_system_chain() {
             (why, r, ParamsField::Query)
         }));
     for (why, r, field) in cases {
-        assert_eq!(check_request(&r), Err(DispatchRefusal::Params), "{why}");
+        assert_eq!(check_request(&r), Err(DispatchRefusal::PathParams), "{why}");
         assert_eq!(
             decode_request(&r.encode_to_vec()),
-            Err(DispatchRefusal::Params),
+            Err(DispatchRefusal::PathParams),
             "{why}"
         );
         assert_eq!(check_params(&r.path_params, &r.query), Err(field), "{why}");
@@ -830,16 +839,16 @@ fn s58_path_params_query_and_the_system_chain() {
 fn s58_params_breach_names_the_bound() {
     use nv_stx_mgmt_api::dispatch::{
         MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
-        MAX_PATH_PARAMS, Param, ParamsBreach, ParamsField, check_params, params_breach,
+        MAX_PATH_PARAMS, ParamsBreach, ParamsField, PathParam, check_params, params_breach,
     };
-    let p = |n: &str, v: &str| Param {
+    let p = |n: &str, v: &str| PathParam {
         name: n.into(),
         value: v.into(),
     };
-    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+    let nine: Vec<PathParam> = (0..=MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), "v"))
         .collect();
-    let path_cases: Vec<(Vec<Param>, &str)> = vec![
+    let path_cases: Vec<(Vec<PathParam>, &str)> = vec![
         (nine, "count"),
         (vec![p("Ingress", "v")], "name"),
         (vec![p("1a", "v")], "name"),
@@ -873,7 +882,7 @@ fn s58_params_breach_names_the_bound() {
             "{bound}"
         );
     }
-    let query_cases: Vec<(Vec<Param>, &str)> = vec![
+    let query_cases: Vec<(Vec<PathParam>, &str)> = vec![
         (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
         (vec![p("", "v")], "name"),
         (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
@@ -894,9 +903,74 @@ fn s58_params_breach_names_the_bound() {
         assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
     }
     // PRESERVE: at every bound, nothing is breached
-    let path_at: Vec<Param> = (0..MAX_PATH_PARAMS)
+    let path_at: Vec<PathParam> = (0..MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
         .collect();
     let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
     assert_eq!(params_breach(&path_at, &query_at), Ok(()));
+}
+
+/// S4.18 B3a (the inner-hop ruling for `repository.get`): `target_chain_fields` returns every field 5 entry's raw
+/// bytes in wire order, so the agent can compare a nested request's chain with the open dispatch's byte for byte.
+/// PRESERVE: the update's `[tenant, namespace]` chain, each entry the exact encoding of its `ScopeRef`; an empty chain;
+/// other fields of every wire type skipped. DENY (a different chain is visible): another namespace, the entries
+/// swapped, an entry dropped or added. DENY (malformed): field 5 as a varint, more than `MAX_TARGET_CHAIN` entries,
+/// truncation.
+#[test]
+fn s418_b3a_target_chain_fields_reads_the_raw_chain() {
+    use nv_stx_mgmt_api::dispatch::{MAX_TARGET_CHAIN, target_chain_fields};
+    let r = update();
+    let enc = r.encode_to_vec();
+    let chain = target_chain_fields(&enc).unwrap();
+    assert_eq!(
+        chain,
+        vec![
+            tenant().encode_to_vec().as_slice(),
+            namespace().encode_to_vec().as_slice()
+        ]
+    );
+    assert!(
+        target_chain_fields(&minimal().encode_to_vec())
+            .unwrap()
+            .is_empty()
+    );
+    let mut other_ns = namespace();
+    other_ns.id = vec![0x99; 16];
+    let variants = [
+        vec![tenant(), other_ns],
+        vec![namespace(), tenant()],
+        vec![tenant()],
+        vec![tenant(), namespace(), namespace()],
+    ];
+    for v in variants {
+        let e = DispatchRequest {
+            target_chain: v,
+            ..update()
+        }
+        .encode_to_vec();
+        assert_ne!(target_chain_fields(&e).unwrap(), chain);
+    }
+    // unknown fields of each wire type are skipped: varint 12, bytes 6, fixed64 20, fixed32 21
+    let mut extra = enc.clone();
+    extra.extend_from_slice(&[12 << 3, 1, (6 << 3) | 2, 1, 0xAA, (20 << 3) | 1]);
+    extra.extend_from_slice(&[0; 8]);
+    extra.extend_from_slice(&[(21 << 3) | 5, 0, 0, 0, 0]);
+    assert_eq!(target_chain_fields(&extra).unwrap(), chain);
+    // malformed: field 5 as a varint; too many entries; truncation
+    let mut varint5 = enc.clone();
+    varint5.extend_from_slice(&[5 << 3, 1]);
+    assert_eq!(
+        target_chain_fields(&varint5),
+        Err(DispatchRefusal::Malformed)
+    );
+    let long = DispatchRequest {
+        target_chain: vec![tenant(); MAX_TARGET_CHAIN + 1],
+        ..update()
+    }
+    .encode_to_vec();
+    assert_eq!(target_chain_fields(&long), Err(DispatchRefusal::Malformed));
+    assert_eq!(
+        target_chain_fields(&enc[..enc.len() - 1]),
+        Err(DispatchRefusal::Malformed)
+    );
 }

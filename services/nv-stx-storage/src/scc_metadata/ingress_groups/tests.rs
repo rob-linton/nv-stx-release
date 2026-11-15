@@ -32,7 +32,7 @@ use nv_stx_metadata::records::ingress_group::{
     EndpointRoutes, FrontendSpec, IngressGroup, MemberNet, RouteAlias,
 };
 use nv_stx_metadata::scope_gate::ScopeGate;
-use nv_stx_mgmt_api::dispatch::{Param, ScopeRef, decode_response};
+use nv_stx_mgmt_api::dispatch::{PathParam, ScopeRef, decode_response};
 use nv_stx_mgmt_api::scc::{
     DispatchOrigin, HandlerRole, Hello, HostOrigin, OriginFrom, ProviderOrigin, ScBody,
     encode_packet, split_dispatch,
@@ -370,7 +370,7 @@ fn request(rid: [u8; 16], ig: &str) -> DispatchRequest {
             kind: ScopeKind::System as i32,
             id: CLUSTER.to_vec(),
         }],
-        path_params: vec![Param {
+        path_params: vec![PathParam {
             name: PARAM_INGRESS_GROUP_ID.into(),
             value: ig.into(),
         }],
@@ -619,7 +619,7 @@ fn s58_e_another_chain_parameter_set_or_a_query_is_malformed() {
             r.path_params[0].name = "group_id".into()
         }),
         ("a query", |r| {
-            r.query.push(Param {
+            r.query.push(PathParam {
                 name: "frontend".into(),
                 value: "fe1".into(),
             });

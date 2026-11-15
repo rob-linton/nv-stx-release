@@ -98,6 +98,7 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
             binding_digest: vec![0xd1; 32],
             actor_key_digest: vec![0xa7; 32],
         }),
+        development_epoch: 0,
         principal_state_generation: PSG,
         path_params: Vec::new(),
         query: Vec::new(),

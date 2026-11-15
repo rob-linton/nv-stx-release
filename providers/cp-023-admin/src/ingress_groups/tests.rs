@@ -68,8 +68,8 @@ fn ig_text(id: [u8; 16]) -> String {
     IngressGroupId::from_bytes(id).unwrap().to_text()
 }
 
-fn param(name: &str, value: &str) -> Param {
-    Param {
+fn param(name: &str, value: &str) -> PathParam {
+    PathParam {
         name: name.into(),
         value: value.into(),
     }
@@ -479,7 +479,7 @@ fn s58_f_deny_a_managed_frontend_is_planned_with_no_text() {
 /// entries, and any query on `get`: `MGT_FIELD_INVALID`.
 #[test]
 fn s58_f_deny_a_missing_or_invalid_frontend_query() {
-    let bad: [Vec<Param>; 6] = [
+    let bad: [Vec<PathParam>; 6] = [
         Vec::new(),
         vec![param(QUERY_FRONTEND, "FE1")],
         vec![param(QUERY_FRONTEND, "")],

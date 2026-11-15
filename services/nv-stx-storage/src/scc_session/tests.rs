@@ -879,7 +879,7 @@ fn send_request(s: &mut Session<'_, Deps>, req: &DispatchRequest) -> DispatchRes
 fn resolve_with_path_params(n: usize) -> DispatchRequest {
     let mut req = request(OP_SESSION_RESOLVE, fresh(), hash().to_vec());
     req.path_params = (0..n)
-        .map(|i| nv_stx_mgmt_api::dispatch::Param {
+        .map(|i| nv_stx_mgmt_api::dispatch::PathParam {
             name: format!("p{i}"),
             value: format!("pathvaluemarker{i}"),
         })
