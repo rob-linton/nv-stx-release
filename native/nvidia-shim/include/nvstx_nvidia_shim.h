@@ -1,4 +1,8 @@
-/* nvstx_nvidia_shim.h: nv-stx NVIDIA native adapter C ABI, version 1.0 (SEAM-10, document version 0.1).
+/* nvstx_nvidia_shim.h: nv-stx NVIDIA native adapter C ABI, version 1.1 (SEAM-10, document version 0.1).
+ *
+ * ABI 1.1 (S0.9 task 3, additive under the §3.3 struct growth rule): nvstx_engine_config_t grows from 32 to 56 bytes
+ * with the cuObject server endpoint, and nvstx_engine_caps_t.limit_source gets named bits. A 1.0 caller (struct_size
+ * 32) is still accepted for every engine except CUOBJ_SERVER, which needs the endpoint.
  *
  * Normative text: PLANS/architecture/seams/SEAM-10-native-ffi.md §3.3-§3.8, §3.12, §3.13. This header is C11
  * using only <stdint.h> and <stddef.h>; it never includes a vendor header, so Rust bindings do not depend on vendor
@@ -27,7 +31,7 @@ extern "C" {
 
 /* SEAM-10 §3.6: ABI version and the seam document version (diagnostic only, §3.2 step 4). */
 #define NVSTX_SHIM_ABI_MAJOR 1u
-#define NVSTX_SHIM_ABI_MINOR 0u
+#define NVSTX_SHIM_ABI_MINOR 1u
 #define NVSTX_SHIM_SEAM_VERSION "1.0"
 
 /* ---- §3.3, §3.5 shared conventions (0.7): the status type and values, vendor component ids, nvstx_hdr_t and
@@ -80,14 +84,30 @@ NVSTX_STATIC_ASSERT(sizeof(nvstx_ctx_config_t) == 56, "nvstx_ctx_config_t is 56 
 NVSTX_STATIC_ASSERT(offsetof(nvstx_ctx_config_t, fault_seed) == 48, "fault_seed at offset 48 (SEAM-10 §3.6)");
 
 #define NVSTX_NIXL_BACKEND_UCX 1u
+/* ABI 1.1: endpoint_family values. CUOBJ_SERVER needs IPV4 or IPV6; every other engine ignores the endpoint. */
+#define NVSTX_ENDPOINT_NONE 0u
+#define NVSTX_ENDPOINT_IPV4 4u
+#define NVSTX_ENDPOINT_IPV6 6u
+/* The ABI 1.0 size of nvstx_engine_config_t: the smallest struct_size the shim accepts (§3.3). */
+#define NVSTX_ENGINE_CONFIG_SIZE_V1_0 32u
 typedef struct nvstx_engine_config {
-  nvstx_hdr_t hdr;          /*  0 */
-  uint32_t max_outstanding; /* 16  default 256, clamped to the discovered limit */
-  uint32_t completion_ring; /* 20  equal to max_outstanding */
-  uint32_t backend_id;      /* 24  required for NIXL; 0 is rejected */
-  uint32_t flags;           /* 28  no bits in v1.0; must be 0 */
+  nvstx_hdr_t hdr;           /*  0 */
+  uint32_t max_outstanding;  /* 16  default 256, clamped to the discovered limit */
+  uint32_t completion_ring;  /* 20  equal to max_outstanding */
+  uint32_t backend_id;       /* 24  required for NIXL; 0 is rejected */
+  uint32_t flags;            /* 28  no bits in v1.0; must be 0 */
+  /* ABI 1.1, read only when hdr.struct_size >= 56: the cuObject server endpoint (cuObjServer ip and port). */
+  uint16_t endpoint_family;  /* 32  NVSTX_ENDPOINT_* */
+  uint16_t endpoint_port;    /* 34  host byte order, nonzero for CUOBJ_SERVER */
+  uint32_t reserved1;        /* 36  zero */
+  uint8_t endpoint_addr[16]; /* 40  network byte order: IPV4 in bytes 0..3 (12..15 zero), IPV6 all 16 */
 } nvstx_engine_config_t;
-NVSTX_STATIC_ASSERT(sizeof(nvstx_engine_config_t) == 32, "nvstx_engine_config_t is 32 bytes (SEAM-10 §3.6)");
+NVSTX_STATIC_ASSERT(sizeof(nvstx_engine_config_t) == 56, "nvstx_engine_config_t is 56 bytes (ABI 1.1)");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_engine_config_t, endpoint_family) == NVSTX_ENGINE_CONFIG_SIZE_V1_0,
+                    "the ABI 1.1 fields start at the ABI 1.0 size (additive growth, SEAM-10 §3.3)");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_engine_config_t, endpoint_port) == 34, "endpoint_port at offset 34 (ABI 1.1)");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_engine_config_t, reserved1) == 36, "reserved1 at offset 36 (ABI 1.1)");
+NVSTX_STATIC_ASSERT(offsetof(nvstx_engine_config_t, endpoint_addr) == 40, "endpoint_addr at offset 40 (ABI 1.1)");
 
 #define NVSTX_FENCE_FENCED   1u
 #define NVSTX_FENCE_UNPROVEN 2u
@@ -196,6 +216,17 @@ typedef struct nvstx_engine_caps {
   uint32_t reserved1;           /* 116  zero */
 } nvstx_engine_caps_t;
 NVSTX_STATIC_ASSERT(sizeof(nvstx_engine_caps_t) == 120, "nvstx_engine_caps_t is 120 bytes [PROPOSED here]");
+/* ABI 1.1: nvstx_engine_caps_t.limit_source bits, one per limit field in struct order (§3.12: bit set = the value is
+ * taken from the pinned vendor-pins.toml profile, not queried from the vendor library). */
+#define NVSTX_LIMIT_SRC_MAX_TASK_BYTES      0x001u
+#define NVSTX_LIMIT_SRC_MAX_SGE             0x002u
+#define NVSTX_LIMIT_SRC_MAX_OUTSTANDING     0x004u
+#define NVSTX_LIMIT_SRC_MAX_EC_K            0x008u
+#define NVSTX_LIMIT_SRC_MAX_EC_M            0x010u
+#define NVSTX_LIMIT_SRC_MIN_ALIGNMENT       0x020u
+#define NVSTX_LIMIT_SRC_BLOCK_SIZE_MULTIPLE 0x040u
+#define NVSTX_LIMIT_SRC_MAX_TOKEN_LEN       0x080u
+#define NVSTX_LIMIT_SRC_MAX_AAD_LEN         0x100u
 
 /* ---- §3.7 operation catalogue ---- */
 #define NVSTX_ENGINE_DOCA_EC       1u

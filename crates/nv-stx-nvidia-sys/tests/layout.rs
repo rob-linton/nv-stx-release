@@ -65,6 +65,10 @@ fn rust_layout() -> Vec<(String, usize)> {
         O(nvstx_engine_config_t, completion_ring),
         O(nvstx_engine_config_t, backend_id),
         O(nvstx_engine_config_t, flags),
+        O(nvstx_engine_config_t, endpoint_family),
+        O(nvstx_engine_config_t, endpoint_port),
+        O(nvstx_engine_config_t, reserved1),
+        O(nvstx_engine_config_t, endpoint_addr),
         S(nvstx_fence_result_t),
         O(nvstx_fence_result_t, hdr),
         O(nvstx_fence_result_t, outcome),
@@ -275,7 +279,7 @@ fn compare(rust: &[(String, usize)], c: &BTreeMap<String, usize>) -> Result<usiz
 fn ct_ffi_01_rust_layout_equals_the_c_compiler() {
     assert_eq!(
         compare(&rust_layout(), &c_layout()),
-        Ok(189),
+        Ok(193), // ABI 1.1: + endpoint_family, endpoint_port, reserved1, endpoint_addr
         "regenerate both lists from the header if the count changed"
     );
 }
@@ -307,4 +311,12 @@ fn stated_sizes_hold_on_the_rust_side() {
     assert_eq!(size_of::<nvstx_completion_t>(), 80);
     assert_eq!(offset_of!(nvstx_completion_t, bytes_out), 48);
     assert_eq!(size_of::<nvstx_api_v1_t>(), 8 + 27 * size_of::<usize>());
+    // ABI 1.1 (S0.9 task 3): the engine config grew by the cuObject endpoint, after the 1.0 fields (§3.3 growth).
+    assert_eq!(size_of::<nvstx_engine_config_t>(), 56);
+    assert_eq!(
+        offset_of!(nvstx_engine_config_t, endpoint_family),
+        NVSTX_ENGINE_CONFIG_SIZE_V1_0 as usize
+    );
+    assert_eq!(offset_of!(nvstx_engine_config_t, endpoint_addr), 40);
+    assert_eq!(NVSTX_SHIM_ABI_MINOR, 1);
 }

@@ -46,6 +46,12 @@ message ClusterSessionRecord {
   uint32 revoke_reason = 21;         // 0 unless state = 2; then 1 logout, 2 administrative, 3 refresh reuse
   uint32 restriction = 22;           // 0 (none) only: a row carrying a restriction is malformed (fail closed)
   repeated MappedGroup mapped_groups = 23; // at most 64, groups mapped by claim rules, with their expiry
+  bytes commit_id = 24;              // append-only (nv-stx5's ruling (b), 14 November 2026; schema_version unchanged):
+                                     // the 16 B non-zero CommitId of the issue that wrote this row, the issue scope's
+                                     // storage-minted CommitId. This row is the issue's reconcile row (its 0x29 is
+                                     // written in the same transaction). Empty on a row from before this field: no
+                                     // commit identity, which never matches a reconcile. Any other length, or all
+                                     // zero, is malformed
 }
 
 // A group a claim rule mapped, valid until `expires_at_ms`.

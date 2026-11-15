@@ -21,10 +21,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nv_stx_config::bootstrap::{
+    INTERIM_CP020_ACCOUNT_LINE, INTERIM_PROVIDER_UNITS, interim_provider_account_groups,
+    interim_provider_service_account,
+};
 use nv_stx_config::core_layout::{
     AGENT_ACCOUNT, AGENT_GROUPS, AGENT_HOME, ALLOWED_ROOTS, CORE_ACCOUNT_NAMES, DirSpec,
-    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_sysusers,
-    parse_tmpfiles,
+    FragmentError, FragmentRule, MAX_FRAGMENT_BYTES, Membership, Principal, parse_release_sysusers,
+    parse_sysusers, parse_tmpfiles,
 };
 
 fn read_packaging(rel: &str) -> String {
@@ -640,4 +644,39 @@ fn ct_dep_80_sysusers_spec_lists_the_agent_memberships() {
             group: group.into(),
         }));
     }
+}
+
+/// cp-020's account line, which the helper applies at cp-020's Start (its release ships no fragment, XO q134), against
+/// the ceiling the helper derives from the compiled tables (SEAM-19 §3.4 accounts table: `nvstx-cp020`, no
+/// supplementary group, written out here). ALLOW: the compiled line is `nvstx-cp020` in no group, and it is cp-020's
+/// row's `helper_account` and no other row's. DENY: the same account joining any group, including the one
+/// `nvstx-cp023` may join, and another account's `u` line, are refused.
+#[test]
+fn ct_dep_80_cp020_helper_account_line_is_its_account_in_no_group() {
+    let owners: Vec<(&str, &str)> = INTERIM_PROVIDER_UNITS
+        .iter()
+        .filter_map(|r| r.helper_account.map(|l| (r.instance, l)))
+        .collect();
+    assert_eq!(owners, [("cp-020", INTERIM_CP020_ACCOUNT_LINE)]);
+    let line = format!("{INTERIM_CP020_ACCOUNT_LINE}\n");
+    let (user, group) = interim_provider_service_account("cp-020").unwrap();
+    assert_eq!((user, group), ("nvstx-cp020", "nvstx-cp020"));
+    let allowed = interim_provider_account_groups("cp-020").unwrap();
+    assert!(allowed.is_empty(), "{allowed:?}");
+    let a = parse_release_sysusers(line.as_bytes(), user, allowed).unwrap();
+    assert_eq!(a.name, "nvstx-cp020");
+    assert_eq!(a.gecos.as_deref(), Some("nv-stx provider cp-020"));
+    assert!(a.groups.is_empty(), "{:?}", a.groups);
+    for g in [
+        "nvstx-mdadmin",
+        "nvstx-agent",
+        "nvstx-telemetry",
+        "nvstx-lb",
+    ] {
+        let text = format!("u nvstx-cp020 - - - -\nm nvstx-cp020 {g}\n");
+        let e = parse_release_sysusers(text.as_bytes(), user, allowed).unwrap_err();
+        assert_eq!((e.line, e.rule), (2, FragmentRule::UnknownAccount), "{g}");
+    }
+    let e = parse_release_sysusers(b"u nvstx-cp023 - - - -\n", user, allowed).unwrap_err();
+    assert_eq!((e.line, e.rule), (1, FragmentRule::UnknownAccount));
 }
