@@ -113,7 +113,9 @@ impl EncodedStore for MemStore {
                 // raw framing: the stored payload is the logical payload (CP-014 lane)
                 stored_length: r.logical_length,
                 prefix_crc32c: 1,
-                payload_crc32c: 2,
+                // the whole stored payload's CRC-32C, as CP-014's lane issues it (q79 slice 3: an OBJECT_META v7/v8
+                // or CHUNK_LINK v2 entry carries it)
+                payload_crc32c: nv_stx_format::crc32c::crc32c(r.payload),
                 representation: r.representation,
                 flush_profile: FlushProfile::XfsBufferedFdatasync,
                 qualification: Qualification::DevelopmentOnly,
@@ -2803,7 +2805,13 @@ fn drive_receipt(scope: &StoreScope, r: &OwnedRecord, pool: DriveId) -> Durabili
         logical_length: r.logical_length,
         stored_length: r.logical_length,
         prefix_crc32c: 1,
-        payload_crc32c: 2,
+        // the whole stored payload's CRC-32C (one buffer, or the shared parts in order), as CP-014's lane issues it
+        payload_crc32c: r
+            .parts
+            .iter()
+            .fold(nv_stx_format::crc32c::crc32c(&r.payload), |c, p| {
+                nv_stx_format::crc32c::crc32c_append(c, p)
+            }),
         representation: r.representation,
         flush_profile: FlushProfile::XfsBufferedFdatasync,
         qualification: Qualification::DevelopmentOnly,
@@ -3520,6 +3528,81 @@ fn deny_a_failed_or_noop_seal_writes_nothing() {
         assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
         assert!(s.finish().is_err(), "{name}");
         assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+    }
+}
+
+/// q79 slice 3 option (a), lane nv-stx's SEAM-05 ruling condition 1 (raw carriers only). DENY: a sealed (keyed)
+/// session is never held one-sync: a body of 3 records (shared lane) does not hold its last record, and a body of 33
+/// records (a stream lane, 3 chunks) is not chained. Every record is written sealed, `finish_deferred` hands no record
+/// over, and no record carries an OBJECT_META or CHUNK_LINK, so no v7/v8 or link v2 entry ever names a keyed record.
+/// PRESERVE: a raw session of each body holds (its last record; as a chain).
+#[cfg(feature = "object-meta")]
+#[test]
+fn q79_s3_a_sealed_session_is_never_held_so_no_crc_entry_names_a_keyed_record() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    fn hold_of(n: usize, s: &mut PutSession<'_, MemStore>) -> bool {
+        if n > 16 {
+            s.defer_chained(chunk_ids(chunk_count(n)))
+        } else {
+            s.defer_last_record()
+        }
+    }
+    for n in [3usize, 33] {
+        let b = body((n - 1) * 4096 + 7);
+        let ctx = encrypted_ctx();
+        let st = MemStore::default();
+        let mut s = PutSession::begin_sealed(
+            &ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            Box::new(XorSealer::default()),
+        )
+        .unwrap();
+        assert_eq!(s.stream().is_some(), n > 16, "harness: {n}");
+        assert!(!hold_of(n, &mut s), "{n}: a sealed session is never held");
+        let mut ids = Counter(0);
+        for w in b.chunks(5000) {
+            block_on(s.write(w, &mut ids)).unwrap();
+        }
+        let (r, held) = s.finish_deferred().unwrap();
+        assert!(
+            held.is_none(),
+            "{n}: no record handed over, so no carrier and no entry"
+        );
+        assert_eq!(r.receipts().len(), n);
+        let w = st.0.lock().unwrap();
+        assert_eq!(w.payloads.len(), n);
+        for t in &w.tlvs {
+            assert!(
+                t.iter()
+                    .all(|x| x.typ != nv_stx_format::object_meta::TLV_OBJECT_META
+                        && x.typ != nv_stx_format::object_meta::TLV_CHUNK_LINK),
+                "{n}: no mark on a sealed record"
+            );
+            assert!(
+                t.iter()
+                    .any(|x| x.typ == nv_stx_format::record::TLV_KEY_CONTEXT),
+                "{n}: every record sealed"
+            );
+        }
+        drop(w);
+        // PRESERVE: a raw session of the same body holds
+        let raw_ctx = context();
+        let st = MemStore::default();
+        let mut s = PutSession::begin_with(
+            &raw_ctx,
+            &st,
+            scope(2),
+            &put_req(b.len() as u64),
+            &LIMITS,
+            lease(),
+            &BUDGET,
+        )
+        .unwrap();
+        assert!(hold_of(n, &mut s), "{n}: a raw session holds");
     }
 }
 
