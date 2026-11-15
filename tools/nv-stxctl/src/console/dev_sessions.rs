@@ -12,11 +12,20 @@
 //!   card's registered management-key fingerprint itself. On 201 the session view is printed.
 //! - `console dev sessions list`: `GET /dev/v1/sessions`, the caller's own sessions.
 //! - `console dev sessions show <ds>`: `GET /dev/v1/sessions/{ds}`.
+//! - `console dev sessions start <ds>`: `POST /dev/v1/sessions/{ds}/start` `{}`. The console pins each session card's
+//!   development epoch from its live channel and makes the session active; a card that is not connected, not in
+//!   development mode or does not delegate `dev` refuses the whole start. A repeat on an active session answers it
+//!   unchanged. Only the session's creator may start it.
 //! - `console dev sessions stop <ds>`: `POST /dev/v1/sessions/{ds}/stop` `{}`. Only the session's creator may stop it;
 //!   a repeat (or an already stopped session) answers the session unchanged.
 //! - `console dev sessions readiness <ds>`: `GET /dev/v1/sessions/{ds}/readiness`, each session card's five readiness
 //!   states (core installed, card registered, development enabled, development channel authenticated, data stack
 //!   ready), as the console sees them now.
+//! - `console dev sessions capabilities <ds> <nd>` and `state <ds> <nd>`: `GET /dev/v1/sessions/{ds}/cards/{nd}/
+//!   capabilities` (or `/state`). The console relays `dev.capabilities.get` (or `dev.state.snapshot`) to that card of
+//!   the caller's active session and prints the card's answer: its development ops, debug levels and fault points, or
+//!   its generations, mode, development epoch, journal sequence and loaded core. Reads only; a card refusal passes
+//!   through with the card's code, and a card that does not answer in time is `CON_REQUEST_EXPIRED`.
 //! - `console dev sessions reset <ds>` and `reseed <ds>`: `POST /dev/v1/sessions/{ds}/reset` (or `/reseed`) `{}`. The
 //!   console records the session's next workspace generation; the card side stays `pending` until the card frame
 //!   exists. Each call is a new generation; a created or active session only.
@@ -24,7 +33,7 @@
 //! Every argument is checked to the console's own bounds and forms before any connection (exit 2, nothing sent):
 //! 1-16 distinct cards, each a node ID; a workspace and each operation 1-64 of `[a-z0-9._-]`; 1-64 operations; at most
 //! 16 endpoints, each 1-256 bytes of printable ASCII without spaces; a ttl of 60-86400 seconds; a session ID that is a
-//! `ds_…` ID, so neither ID can reshape the path; an SSH host key fingerprint in OpenSSH's SHA-256 form (`SHA256:` and
+//! `ds_…` ID and a card that is an `nd_…` ID, so no ID can reshape the path; an SSH host key fingerprint in OpenSSH's SHA-256 form (`SHA256:` and
 //! 43 base64), a login account (`[a-z_][a-z0-9_-]{0,31}`), 1-2 distinct actions of `inspect` and `restart`, and a
 //! recovery card that is one of the session's cards (named when the session has several). The nine create options
 //! belong to `create` only.
@@ -32,8 +41,9 @@
 //! What the console answers (exits per SEAM-20 §3.26 through `problem_exit`): only a `pdk` console serves `/dev/v1`,
 //! and any other answers the concealed 404 (5); a card the console has not registered is the concealed 404 (5); a
 //! card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED` (4); another administrator's session, or
-//! none, is the concealed 404 (5) on show, stop, reset and reseed alike. A lost answer to create, stop, reset or reseed
-//! is `outcome_unknown` (12), with a stderr line saying what the console may have done.
+//! none, is the concealed 404 (5) on show, start, stop, reset and reseed alike, and on a card read so is a session that
+//! is not active or does not pin the card. A lost answer to create, start, stop,
+//! reset or reseed is `outcome_unknown` (12), with a stderr line saying what the console may have done.
 
 use std::io::Write;
 use std::ops::RangeInclusive;
@@ -46,13 +56,18 @@ use crate::remote::EXIT_USAGE;
 
 /// The session collection (`D/sessions`, per SEAM-17 §3.18.5).
 const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
-/// The `D/stop` suffix.
+/// The `D/start` and `D/stop` suffixes.
+const START_SUFFIX: &str = "/start";
 const STOP_SUFFIX: &str = "/stop";
 /// The `D/reset` and `D/reseed` suffixes.
 const RESET_SUFFIX: &str = "/reset";
 const RESEED_SUFFIX: &str = "/reseed";
 /// The `D/readiness` suffix.
 const READINESS_SUFFIX: &str = "/readiness";
+/// The segment before a card, and the card-read suffixes (`D/cards/{node_id}/capabilities` and `…/state`).
+const CARDS_SEGMENT: &str = "/cards/";
+const CAPABILITIES_SUFFIX: &str = "/capabilities";
+const STATE_SUFFIX: &str = "/state";
 /// The console's bounds (`nv-stx-console` `api/dev.rs` `create`).
 const MAX_CARDS: usize = 16;
 const MAX_OPERATIONS: usize = 64;
@@ -78,8 +93,9 @@ const OS_ACTIONS: [&str; 2] = ["inspect", "restart"];
 const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
                      <a,b,…> [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… \
                      --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
-                     [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, `stop <ds>`, \
-                     `reset <ds>` and `reseed <ds>`";
+                     [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \
+                     `capabilities <ds> <nd>`, `state <ds> <nd>`, `start <ds>`, `stop <ds>`, `reset <ds>` and \
+                     `reseed <ds>`";
 
 /// A `console dev sessions` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +106,8 @@ pub(crate) enum DevSessionsCommand {
     List,
     /// `show <ds>`.
     Show(String),
+    /// `start <ds>`.
+    Start(String),
     /// `stop <ds>`.
     Stop(String),
     /// `reset <ds>`.
@@ -98,6 +116,10 @@ pub(crate) enum DevSessionsCommand {
     Reseed(String),
     /// `readiness <ds>`.
     Readiness(String),
+    /// `capabilities <ds> <nd>`: the session, then the card.
+    Capabilities(String, String),
+    /// `state <ds> <nd>`: the session, then the card.
+    State(String, String),
 }
 
 /// A checked `create` request.
@@ -228,6 +250,12 @@ fn session_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a development session ID (ds_…)"))
 }
 
+fn card_id(s: &str) -> Result<String, String> {
+    NodeId::parse_text(s)
+        .map(|n| n.to_text())
+        .map_err(|_| format!("{s} is not a node ID (nd_…)"))
+}
+
 fn create(flags: &[(&str, &str)]) -> Result<Create, String> {
     let (mut cards, mut endpoints) = (Vec::new(), Vec::new());
     let (mut workspace, mut operations, mut ttl) = (None, None, None);
@@ -321,10 +349,13 @@ pub(crate) fn parse(words: &[&str], flags: &[(&str, &str)]) -> Result<DevSession
         ["create"] => DevSessionsCommand::Create(create(flags)?),
         ["list"] => DevSessionsCommand::List,
         ["show", ds] => DevSessionsCommand::Show(session_id(ds)?),
+        ["start", ds] => DevSessionsCommand::Start(session_id(ds)?),
         ["stop", ds] => DevSessionsCommand::Stop(session_id(ds)?),
         ["reset", ds] => DevSessionsCommand::Reset(session_id(ds)?),
         ["reseed", ds] => DevSessionsCommand::Reseed(session_id(ds)?),
         ["readiness", ds] => DevSessionsCommand::Readiness(session_id(ds)?),
+        ["capabilities", ds, nd] => DevSessionsCommand::Capabilities(session_id(ds)?, card_id(nd)?),
+        ["state", ds, nd] => DevSessionsCommand::State(session_id(ds)?, card_id(nd)?),
         _ => return Err(USAGE.to_owned()),
     })
 }
@@ -343,6 +374,16 @@ pub(crate) fn run(
         DevSessionsCommand::Show(ds) => (format!("{DEV_SESSIONS_PATH}/{ds}"), None, None),
         DevSessionsCommand::Readiness(ds) => (
             format!("{DEV_SESSIONS_PATH}/{ds}{READINESS_SUFFIX}"),
+            None,
+            None,
+        ),
+        DevSessionsCommand::Capabilities(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{CAPABILITIES_SUFFIX}"),
+            None,
+            None,
+        ),
+        DevSessionsCommand::State(ds, nd) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{CARDS_SEGMENT}{nd}{STATE_SUFFIX}"),
             None,
             None,
         ),
@@ -376,6 +417,13 @@ pub(crate) fn run(
                 ),
             )
         }
+        DevSessionsCommand::Start(ds) => (
+            format!("{DEV_SESSIONS_PATH}/{ds}{START_SUFFIX}"),
+            Some("{}".to_owned()),
+            Some(
+                "the console may have started the session: run `console dev sessions show` to see",
+            ),
+        ),
         DevSessionsCommand::Stop(ds) => (
             format!("{DEV_SESSIONS_PATH}/{ds}{STOP_SUFFIX}"),
             Some("{}".to_owned()),

@@ -44,7 +44,7 @@ use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::{NodeId, OperationId};
 
 use super::listener::OsEntropy;
-use super::providers::{AUTHN_REF, CP023, ProviderSpec, SupervisorConfig};
+use super::providers::{AUTHN_REF, CP020, CP023, ProviderSpec, SupervisorConfig};
 
 /// How long one request's result is waited for (the helper's `TimeoutStartSec` is 300 s; a start is seconds).
 pub(crate) const RESULT_WAIT: Duration = Duration::from_secs(60);
@@ -55,7 +55,7 @@ pub(crate) const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
 /// The agent's provider spec of a compiled row's instance, if the agent knows that instance.
 pub(crate) fn spec_of(row: &InterimProviderUnit) -> Option<&'static ProviderSpec> {
-    [&CP023, &AUTHN_REF]
+    [&CP023, &AUTHN_REF, &CP020]
         .into_iter()
         .find(|s| s.instance == row.instance)
 }

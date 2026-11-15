@@ -22,6 +22,13 @@
 //! goes `removed`, its channel ends) so the card can register again; it erases no data. The ID is the canonical
 //! `cb_…` text only, checked before any connection. 204 (removed, or already removed) is exit 0; a problem exits by its
 //! kind and effect; no connection is 13.
+//!
+//! `sudo nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4;
+//! SEAM-17 §3.17.2 "Renew credential"): `POST /v1/system/console-bindings/{binding_id}/credentials/renew` on
+//! `agent.mgmt.local`, node-root only. It re-authorizes the binding at its console with a fresh device-authorization
+//! ceremony (same `binding_generation`, `credential_generation` + 1). `--recovery` is required exactly after an MK
+//! recovery rotation (the agent refuses it otherwise, and refuses its absence then). 202 prints the user code and the
+//! card's fingerprint for the console administrator, exit 0; a problem exits by its kind and effect.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -41,7 +48,8 @@ use crate::remote::{EXIT_USAGE, problem_exit};
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]\n       \
      nv-stxctl node claim-info [--socket <path>]\n       \
-     nv-stxctl console unregister <binding_id> [--socket <path>]";
+     nv-stxctl console unregister <binding_id> [--socket <path>]\n       \
+     nv-stxctl console renew <binding_id> [--recovery] [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -80,13 +88,24 @@ pub(crate) enum Local {
     Claim(Claim),
     ClaimInfo(ClaimInfo),
     Unregister(Unregister),
+    Renew(Renew),
+}
+
+/// `console renew` (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Renew {
+    /// The canonical `cb_…` text.
+    pub(crate) binding_id: String,
+    /// `--recovery`: after an MK recovery rotation.
+    pub(crate) recovery: bool,
+    pub(crate) socket: PathBuf,
 }
 
 /// Whether `argv` is a local command this module serves.
 pub(crate) fn is_local(argv: &[&str]) -> bool {
     matches!(
         argv,
-        ["node", "claim" | "claim-info", ..] | ["console", "unregister", ..]
+        ["node", "claim" | "claim-info", ..] | ["console", "unregister" | "renew", ..]
     )
 }
 
@@ -120,6 +139,32 @@ pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
             }))
         }
         ["console", "unregister"] => Err("console unregister needs a <binding_id>".to_owned()),
+        ["console", "renew", id, rest @ ..] => {
+            // the canonical ID only, so it can never reshape the path
+            ConsoleBindingId::parse_text(id)
+                .map_err(|_| format!("{id} is not a console-binding ID (cb_…)"))?;
+            let (mut recovery, mut socket) = (false, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                match *flag {
+                    "--recovery" if !recovery => recovery = true,
+                    "--socket" if socket.is_none() => {
+                        let path = it
+                            .next()
+                            .filter(|p| !p.is_empty())
+                            .ok_or_else(|| "--socket needs a value".to_owned())?;
+                        socket = Some(PathBuf::from(path));
+                    }
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Local::Renew(Renew {
+                binding_id: (*id).to_owned(),
+                recovery,
+                socket: socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET)),
+            }))
+        }
+        ["console", "renew"] => Err("console renew needs a <binding_id>".to_owned()),
         _ => parse_argv(argv).map(Local::Claim),
     }
 }
@@ -130,6 +175,51 @@ pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -
         Local::Claim(c) => run(c, out, err),
         Local::ClaimInfo(c) => run_claim_info(c, out, err),
         Local::Unregister(u) => run_unregister(u, out, err),
+        Local::Renew(r) => run_renew(r, out, err),
+    }
+}
+
+/// The `console renew` request bytes: `{"recovery":true}` or `{}`, no `Idempotency-Key` (the row's rule is
+/// `not_applicable`; a repeat starts a new ceremony that supersedes the last).
+pub(crate) fn renew_request(binding_id: &str, recovery: bool) -> Vec<u8> {
+    let body = if recovery {
+        r#"{"recovery":true}"#
+    } else {
+        "{}"
+    };
+    format!(
+        "POST {CONSOLE_BINDINGS_PATH}/{binding_id}/credentials/renew HTTP/1.1\r\nhost: localhost\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Runs `console renew`: on `202` prints the answer (the user code, the verification URI and the card's `nvfp1:`
+/// fingerprint the console administrator approves with; never the device code, which the agent keeps sealed).
+pub(crate) fn run_renew(r: &Renew, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match exchange(&r.socket, &renew_request(&r.binding_id, r.recovery)) {
+        Ok((202, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(
+                err,
+                "console binding {}: waiting for the console administrator to approve the user code; confirm the \
+                 fingerprint out of band",
+                r.binding_id
+            );
+            0
+        }
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", r.socket.display());
+            EXIT_TRANSPORT
+        }
     }
 }
 
@@ -488,6 +578,56 @@ mod tests {
         assert!(
             r.contains("idempotency-key: ik_X\r\n")
                 && r.ends_with("content-length: 0\r\nconnection: close\r\n\r\n")
+        );
+    }
+
+    /// S5.5 slice 2. ALLOW: `console renew <cb_…> [--recovery]` is a local verb on the default socket (or `--socket`), and
+    /// its request is exactly `POST …/credentials/renew` with `{"recovery":true}` or `{}` and no key. DENY (usage,
+    /// nothing sent): no ID, a non-canonical ID, an unknown flag, a repeated flag, an empty `--socket`.
+    #[test]
+    fn console_renew_parses_to_the_local_post() {
+        const CB: &str = "cb_00000000000000000000000001";
+        assert!(is_local(&["console", "renew", CB]));
+        assert_eq!(
+            parse_local(&["console", "renew", CB]).unwrap(),
+            Local::Renew(Renew {
+                binding_id: CB.to_owned(),
+                recovery: false,
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
+        );
+        assert_eq!(
+            parse_local(&["console", "renew", CB, "--recovery", "--socket", "/tmp/s"]).unwrap(),
+            Local::Renew(Renew {
+                binding_id: CB.to_owned(),
+                recovery: true,
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["console", "renew"][..],
+            &["console", "renew", "cb_x"],
+            &["console", "renew", "../uploads"],
+            &["console", "renew", CB, "--force"],
+            &["console", "renew", CB, "--recovery", "--recovery"],
+            &["console", "renew", CB, "--socket"],
+            &["console", "renew", CB, "--socket", ""],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(renew_request(CB, true)).unwrap();
+        assert_eq!(
+            r,
+            format!(
+                "POST /v1/system/console-bindings/{CB}/credentials/renew HTTP/1.1\r\nhost: localhost\r\n\
+                 content-type: application/json\r\ncontent-length: 17\r\nconnection: close\r\n\r\n\
+                 {{\"recovery\":true}}"
+            )
+        );
+        let r = String::from_utf8(renew_request(CB, false)).unwrap();
+        assert!(
+            r.ends_with("content-length: 2\r\nconnection: close\r\n\r\n{}"),
+            "{r}"
         );
     }
 

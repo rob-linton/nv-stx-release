@@ -26,6 +26,11 @@ const ITEMS: &str = r#"{"items":[{"session_id":"ds_00000000000000000000000001","
 const STOPPED: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","permitted_operations":["builds"],"external_test_endpoints":[],"state":"stopped","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 /// A `D/readiness` answer: one card with a live development channel.
 const READINESS: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":[{"node_id":"nd_00000000000000000000000001","core_installed":"ready","card_registered":"ready","development_enabled":"ready","development_channel_authenticated":"ready","data_stack_ready":"not_ready","loaded_core":null}]}"#;
+/// A `D/cards/{nd}/capabilities` answer (the console's `CapabilitiesView`).
+const CAPABILITIES: &str =
+    r#"{"ops":["dev.capabilities.get","dev.state.snapshot"],"debug":[1,2],"faults":["io.write"]}"#;
+/// A `D/cards/{nd}/state` answer (the console's `StateView`).
+const CARD_STATE: &str = r#"{"binding_generation":"3","credential_generation":"1","delegation_revision":"2","key_epoch":"1","mode":"development","development_epoch":"7","journal_high_seq":"41","loaded_core":null}"#;
 /// A `D/reset` answer: the next workspace generation, the card side pending.
 const RESET: &str = r#"{"session_id":"ds_00000000000000000000000001","cards":["nd_00000000000000000000000001"],"development_epochs":[],"workspace":"ws-lab-1","workspace_generation":"2","workspace_reset":{"kind":"reset","requested_at":"2026-11-09T01:00:00.000Z","card_state":"pending"},"permitted_operations":["builds"],"external_test_endpoints":[],"state":"active","created_at":"2026-11-09T00:00:00.000Z","expires_at":"2026-11-09T08:00:00.000Z"}"#;
 /// `ERR_CONCEALED_NOT_FOUND` as the console renders it: no `detail_code` (SEAM-20 INV-ERR-06).
@@ -227,6 +232,12 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             VIEW,
         ),
         (
+            vec!["console", "dev", "sessions", "start", DS],
+            format!("POST /dev/v1/sessions/{DS}/start HTTP/1.1"),
+            "{}",
+            VIEW,
+        ),
+        (
             vec!["console", "dev", "sessions", "stop", DS],
             format!("POST /dev/v1/sessions/{DS}/stop HTTP/1.1"),
             "{}",
@@ -237,6 +248,18 @@ fn dev_sessions_list_show_and_stop_send_their_routes() {
             format!("GET /dev/v1/sessions/{DS}/readiness HTTP/1.1"),
             "",
             READINESS,
+        ),
+        (
+            vec!["console", "dev", "sessions", "capabilities", DS, ND1],
+            format!("GET /dev/v1/sessions/{DS}/cards/{ND1}/capabilities HTTP/1.1"),
+            "",
+            CAPABILITIES,
+        ),
+        (
+            vec!["console", "dev", "sessions", "state", DS, ND2],
+            format!("GET /dev/v1/sessions/{DS}/cards/{ND2}/state HTTP/1.1"),
+            "",
+            CARD_STATE,
         ),
         (
             vec!["console", "dev", "sessions", "reset", DS],
@@ -276,8 +299,31 @@ fn dev_session_refusals_exit_by_their_problem() {
     let stop = ["console", "dev", "sessions", "stop", DS];
     let show = ["console", "dev", "sessions", "show", DS];
     let list = ["console", "dev", "sessions", "list"];
+    let start = ["console", "dev", "sessions", "start", DS];
+    let caps = ["console", "dev", "sessions", "capabilities", DS, ND1];
+    let state = ["console", "dev", "sessions", "state", DS, ND1];
     for (verb, status, problem, exit, needle) in [
+        // a card read of another administrator's session, or one not active or not pinning the card
+        (&caps[..], 404, CONCEALED, 5, "not_found"),
+        (&state[..], 404, CONCEALED, 5, "not_found"),
+        // the card's own refusal passes through
+        (
+            &state[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
         (&stop[..], 404, CONCEALED, 5, "not_found"),
+        // a start whose card no longer delegates `dev` refuses the whole start
+        (
+            &start[..],
+            403,
+            NOT_DELEGATED,
+            4,
+            "CON_ACTION_NOT_DELEGATED",
+        ),
+        (&start[..], 404, CONCEALED, 5, "not_found"),
         (&show[..], 404, CONCEALED, 5, "not_found"),
         (
             &CREATE[..],
@@ -307,6 +353,11 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
     for (verb, exit, what) in [
         (&CREATE[..], 12, Some("may have created the session")),
         (
+            &["console", "dev", "sessions", "start", DS][..],
+            12,
+            Some("may have started the session"),
+        ),
+        (
             &["console", "dev", "sessions", "stop", DS][..],
             12,
             Some("may have stopped the session"),
@@ -322,6 +373,16 @@ fn a_lost_answer_to_create_or_stop_is_outcome_unknown() {
             Some("may have recorded a workspace reseed"),
         ),
         (&["console", "dev", "sessions", "list"][..], 13, None),
+        (
+            &["console", "dev", "sessions", "capabilities", DS, ND1][..],
+            13,
+            None,
+        ),
+        (
+            &["console", "dev", "sessions", "state", DS, ND1][..],
+            13,
+            None,
+        ),
     ] {
         let got = serve_and_drop(&f.l, &f.cfg);
         let (code, out, err) = f.call(&f.pin, verb);
@@ -530,6 +591,31 @@ fn dev_session_arguments_are_checked_before_any_connection() {
         ],
         vec!["console", "dev", "sessions", "reset"],
         vec!["console", "dev", "sessions", "show", ND1],
+        // card reads: no card, the IDs swapped, a card that is not an ID or reshapes the path, an extra word
+        vec!["console", "dev", "sessions", "capabilities", DS],
+        vec!["console", "dev", "sessions", "state", ND1, DS],
+        vec!["console", "dev", "sessions", "state", DS, "nd_x"],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "capabilities",
+            DS,
+            "nd_00000000000000000000000001/state",
+        ],
+        vec!["console", "dev", "sessions", "state", DS, "../cards"],
+        vec!["console", "dev", "sessions", "state", DS, ND1, "x"],
+        vec![
+            "console",
+            "dev",
+            "sessions",
+            "capabilities",
+            "ds_00000000000000000000000001/cards",
+            ND1,
+        ],
+        vec![
+            "console", "dev", "sessions", "state", DS, ND1, "--card", ND2,
+        ],
         // the create options on another verb
         vec!["console", "dev", "sessions", "list", "--card", ND1],
         vec!["console", "dev", "sessions", "show", DS, "--ttl", "60"],
