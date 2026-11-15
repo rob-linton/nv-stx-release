@@ -255,8 +255,8 @@ pub struct NamespaceLayoutV1 {
     pub security_domain_id: Id16,
     /// The lineages.
     pub lineages: Vec<LineageV1>,
-    /// Layout 2: every record of the namespace in families `0x10`, `0x12`, `0x13`, `0x14`, `0x18` and `0x19`, key
-    /// order; empty in layout 1.
+    /// Layout 2: every record of the namespace in families `0x10`, `0x11`, `0x12`, `0x13`, `0x14`, `0x15`, `0x18` and
+    /// `0x19`, family then key order; empty in layout 1.
     pub records: Vec<RecordBytes>,
 }
 

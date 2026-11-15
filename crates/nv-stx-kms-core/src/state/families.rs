@@ -4,12 +4,13 @@
 //!
 //! Only the families `decide_lease`'s [`StateView`](crate::policy::StateView) reads are implemented (WP-D3-14
 //! task 2). Families `0x18`, `0x19`, `0x1A` (task 6), `0x23`, `0x41` (task 6 slice 3b) and the Meta names are this
-//! slice's choices where SEAM-22 leaves the layout open; they are listed for the docs PR.
+//! slice's choices where SEAM-22 leaves the layout open; they are listed for the docs PR. Family `0x11` (WP-M0-20 task 4c
+//! slice 2c) takes SEAM-22's key layout and struct code, with a value chosen here.
 
 use nv_stx_kms_proto::keyref::KeyDomain;
 use nv_stx_locks::UnixMillis;
 use nv_stx_types::id::{
-    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyId, LeaseId, NodeId,
+    AdmissionId, BucketEncryptionProfileId, InstanceId, KeyId, LeaseId, NodeId, SecurityDomainId,
 };
 use nv_stx_types::scope::NamespaceScope;
 
@@ -23,6 +24,10 @@ pub enum Family {
     Authority = 0x01,
     /// `10 ‖ tenant ‖ namespace`: `NamespaceKeyDomainRecord` (0x2210).
     Domain = 0x10,
+    /// `11 ‖ tenant ‖ namespace ‖ security_domain`: `SecurityDomainRecord` (0x2211), the security domain's registered
+    /// default suite (SEAM-22 §3.12 names the family and struct; the value is chosen here, WP-M0-20 task 4c slice 2c,
+    /// written only by `KmsAdmin` op 0x0201).
+    SecurityDomain = 0x11,
     /// `12 ‖ tenant ‖ namespace ‖ security_domain (zero when namespace-wide) ‖ purpose u16`: the key policy (0x2212).
     Policy = 0x12,
     /// `13 ‖ tenant ‖ namespace ‖ key_id`: `KeyLineageRecord` (0x2213).
@@ -64,9 +69,10 @@ pub enum Family {
 
 impl Family {
     /// Every implemented family, in code order.
-    pub const ALL: [Family; 15] = [
+    pub const ALL: [Family; 16] = [
         Family::Authority,
         Family::Domain,
+        Family::SecurityDomain,
         Family::Policy,
         Family::Lineage,
         Family::Version,
@@ -99,6 +105,7 @@ impl Family {
         match self {
             Family::Authority => "kms.f01",
             Family::Domain => "kms.f10",
+            Family::SecurityDomain => "kms.f11",
             Family::Policy => "kms.f12",
             Family::Lineage => "kms.f13",
             Family::Version => "kms.f14",
@@ -167,6 +174,27 @@ pub fn domain_key(scope: &NamespaceScope) -> Vec<u8> {
     let mut k = key(Family::Domain, 33);
     push_scope(&mut k, scope);
     k
+}
+
+/// `11 ‖ tenant ‖ namespace ‖ security_domain`.
+pub fn security_domain_key(scope: &NamespaceScope, sd: &SecurityDomainId) -> Vec<u8> {
+    let mut k = key(Family::SecurityDomain, 49);
+    push_scope(&mut k, scope);
+    k.extend_from_slice(sd.as_bytes());
+    k
+}
+
+/// `18`: every BEP projection of every namespace (a key scan that reads no value).
+pub fn bep_family_prefix() -> Vec<u8> {
+    key(Family::BucketProfile, 1)
+}
+
+/// The BEP ID of a family-0x18 key (`18 ‖ tenant ‖ namespace ‖ bep_id`), `None` for a key of another shape.
+pub fn bep_of_key(k: &[u8]) -> Option<&[u8]> {
+    match k {
+        [f, rest @ ..] if *f == Family::BucketProfile.code() && rest.len() == 48 => rest.get(32..),
+        _ => None,
+    }
 }
 
 /// `12 ‖ tenant ‖ namespace ‖ security_domain (zero when namespace-wide) ‖ purpose u16`.
