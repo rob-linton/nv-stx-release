@@ -41,7 +41,7 @@ message KmsAdminRequest {
     NamespaceScope namespace = 7;         // session.proto
   }
   uint32 op = 8;                          // SEAM-22 §3.19 op code
-  bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody;
+  bytes op_body = 9;                      // the op's body (0x0225: KeyDestructionBody; 0x0222: RevokeKeyBody; 0x0223: RetireKeyBody;
                                           // 0x0220: RotateKeyBody; 0x0228: GetKeyBody), 1..4096 B
   bytes approval_id = 10;                 // 16-byte KmsApprovalId when executing an approved request, else absent
   bytes trace_context = 11;               // SEAM-18, at most 256 B
@@ -86,6 +86,24 @@ message RevokeKeyBody {
   bytes key_id = 1;                       // 16-byte KeyId, non-zero
   uint64 version = 2;                     // KeyVersion, non-zero
   uint32 reason = 3;                      // a §3.11 RevocationReason code (1..7); billing and licensing are refused
+}
+
+// Op 0x0223 RetireKey (§3.7 "Retire": DecryptOnly -> Retired, namespace scope, `namespace.key-admin`; "1 other key
+// admin if the rewrap campaign is not complete"). This version carries the Retire step only (sub_op 0); RecoverKey and
+// ReinstateKey are refused. The campaign is complete when storage's census of the exact KeyRef (key_id, version) finds
+// no record left under it: no RecordDirectory row with that key_ref whose newest SupersedingEnvelope (0x26) row is not
+// under a later version, parity escrow members included (S4.3). The census rides in this body, which the storage-
+// signed assertion binds by op_digest; an absent census is "not complete" (the approval path, not carried here: refused).
+message RetireKeyBody {
+  bytes key_id = 1;                       // 16-byte KeyId, non-zero
+  uint64 version = 2;                     // KeyVersion, non-zero
+  uint32 sub_op = 3;                      // 0 Retire (the only step carried)
+  RewrapCensus census = 4;                // storage's census of (key_id, version); absent: not proven complete
+}
+
+message RewrapCensus {
+  uint64 outstanding = 1;                 // records whose current envelope is still under the version
+  uint64 snapshot_commit_ts = 2;          // the one MD snapshot the census read, non-zero
 }
 
 // Op 0x0220 GenerateKey / RotateKey (§3.7 "Generate / Rotate": the lineage's next version becomes Active and the

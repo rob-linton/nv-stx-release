@@ -54,6 +54,9 @@ pub const ADMIN_VERSION: u32 = 1;
 pub const OP_KEY_DESTRUCTION: u32 = 0x0225;
 /// The op code of `RevokeKey` (§3.19 op table; §3.7 "Revoke").
 pub const OP_REVOKE_KEY: u32 = 0x0222;
+/// The op code of `RetireKey` / `RecoverKey` / `ReinstateKey` (§3.19 op table; §3.7 "Retire"); this version carries the
+/// retire step only ([`RETIRE_SUB_OP_RETIRE`]).
+pub const OP_RETIRE_KEY: u32 = 0x0223;
 /// The op code of `GenerateKey` / `RotateKey` (§3.19 op table; §3.7 "Generate / Rotate"); this version carries the
 /// rotate step only ([`ROTATE_SUB_OP_ROTATE`]). With [`OP_KEY_DESTRUCTION`], [`OP_REVOKE_KEY`] and [`OP_GET_KEY`], the
 /// ops this version carries.
@@ -317,7 +320,7 @@ impl Body for KmsAdminRequest {
         self.scope_typed()?;
         if !matches!(
             self.op,
-            OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_ROTATE_KEY | OP_GET_KEY
+            OP_KEY_DESTRUCTION | OP_REVOKE_KEY | OP_RETIRE_KEY | OP_ROTATE_KEY | OP_GET_KEY
         ) {
             return Err(FrameError::Method(self.op));
         }
@@ -555,6 +558,76 @@ impl Body for RevokeKeyBody {
         self.key()?;
         // SEAM-22 INV-KMS-21: billing or licence never revokes; only a §3.11 reason (1..7) is carried
         ensure((1..=7).contains(&self.reason), "reason")
+    }
+}
+
+/// `RetireKeyBody.sub_op` of `RetireKey` (0, the field absent): the only step this version carries.
+pub const RETIRE_SUB_OP_RETIRE: u32 = 0;
+
+/// `RewrapCensus`: storage's census of one exact `KeyRef` (S4.3): how many records still have their current envelope
+/// under the version, read in one MD snapshot.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RewrapCensus {
+    /// Records whose current envelope (the newest `0x26` row, else the in-record `WRAPPED_DEK`) is under the version.
+    #[prost(uint64, tag = "1")]
+    pub outstanding: u64,
+    /// The MD snapshot the census read, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub snapshot_commit_ts: u64,
+}
+
+/// `RetireKeyBody`: op `0x0223`'s `op_body` (SEAM-22 §3.7 "Retire": `DecryptOnly` → `Retired`; one other key admin's
+/// approval unless the rewrap campaign is complete). Only [`RETIRE_SUB_OP_RETIRE`] is carried; `RecoverKey` and
+/// `ReinstateKey` are refused. `census` absent means the campaign is not proven complete, never "nothing outstanding".
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct RetireKeyBody {
+    /// 16-byte `KeyId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub key_id: Vec<u8>,
+    /// The version, non-zero.
+    #[prost(uint64, tag = "2")]
+    pub version: u64,
+    /// [`RETIRE_SUB_OP_RETIRE`].
+    #[prost(uint32, tag = "3")]
+    pub sub_op: u32,
+    /// Storage's census of `(key_id, version)`, bound to the request by the assertion's `op_digest`.
+    #[prost(message, optional, tag = "4")]
+    pub census: Option<RewrapCensus>,
+}
+
+impl RetireKeyBody {
+    /// The typed key.
+    ///
+    /// # Errors
+    /// `Field("key_id")` or `Field("version")`.
+    pub fn key(&self) -> Result<(KeyId, KeyVersion), FrameError> {
+        Ok((
+            id16(&self.key_id, KeyId::from_bytes, "key_id")?,
+            KeyVersion::new(self.version).map_err(|_| field("version"))?,
+        ))
+    }
+
+    /// The census proves the campaign complete: present, read at a real snapshot, nothing outstanding.
+    #[must_use]
+    pub fn campaign_complete(&self) -> bool {
+        self.census
+            .as_ref()
+            .is_some_and(|c| c.outstanding == 0 && c.snapshot_commit_ts != 0)
+    }
+}
+
+impl Body for RetireKeyBody {
+    fn check(&self) -> Result<(), FrameError> {
+        self.key()?;
+        // SEAM-22 INV-KMS-34: an unknown step is refused before anything is issued
+        ensure(self.sub_op == RETIRE_SUB_OP_RETIRE, "sub_op")?;
+        // a census read at no snapshot is malformed, not "incomplete"
+        ensure(
+            self.census
+                .as_ref()
+                .is_none_or(|c| c.snapshot_commit_ts != 0),
+            "census",
+        )
     }
 }
 
