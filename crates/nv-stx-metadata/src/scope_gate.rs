@@ -89,6 +89,24 @@
 //! header, which these administrative system scopes do not have). The in-transaction T1 audit row nv-stx5's ruling Q3
 //! (a) names is not admitted: the administrative-domain audit families (`0x20` AuditEvent, `0x21` AuditHead) have no
 //! body or writer yet (owed with their schema IDs).
+//!
+//! (S3.6 R1/R2; nv-stx5's SEAM-03 ruling of 15 November 2026, purpose 31) [`ScopePurpose::BindingReconcile`], storage's
+//! binding reconcile sweep under a kernel-minted grant, is restricted to its own namespace and its own tenant:
+//! - PluginBinding `0x80`: point gets and bounded range reads; a write only as one of two edges against the rows this
+//!   transaction point-read ([`ScopeGate::put`]): a binding's next generation inserted (expected absent) at stored
+//!   generation + 1, differing from the stored row only in `effective_state`, `reason` and `generation`, by exactly
+//!   `Pending -> Active` (desired `Enabled`) or `Draining -> Disabled` (desired `Disabled`, mode `drain`); and the
+//!   bucket's BindingSetHead advanced by one by compare-and-set at the revision read. Every other transition (a
+//!   `Cancelling` or `Suspended` row, an activation of a disabled binding), any desired, settings or subscription
+//!   change, any overwrite and any delete is refused.
+//! - BucketRecord `0x03`: range reads only, so the sweep can name the bucket `scope_id`s whose `0x80` rows it reads
+//!   (R23: a reader never scans a head row, so no one range read of the family can cross buckets).
+//! - TenantInstallation `0x07` (administrative): point gets of exactly the scope tenant's own rows, never another
+//!   tenant's or the system scope's.
+//! - Outbox partition 0 as `emit` writes it: OutboxEvent `0x70` inserted, its OutboxPartitionHead `0x71` read and
+//!   advanced by compare-and-set; never another partition, never a read of the events.
+//!
+//! No marker row and no unchecked operation; its commit is self-marked (the batch's outbox rows record its CommitId).
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -156,8 +174,14 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::BindingReconcile
     )
 }
+
+/// The administrative TenantInstallation family tag (§3.4.6 row `0x07`, tuple `install_id`, tenant scope). No `0x07`
+/// body exists on main yet (nv-stx6's S2.7 task 3 adds it with `authority::FAMILY_TENANT_INSTALLATION`, which replaces
+/// this); the `BindingReconcile` gate already pins its one read to the scope tenant's own rows.
+const TENANT_INSTALLATION_FAMILY: u8 = 0x07;
 
 /// (P9 9b-3) Whether a value of administrative `family` written under `purpose` is system-owned (owner stamp all
 /// zero) even when the scope carries a tenant: the bootstrap scope's ClusterBootstrap `0x2B`, TenantNameIndex `0x02` and
@@ -247,6 +271,24 @@ pub fn family_admitted(
             DomainClass::Namespace => matches!(
                 (family, op),
                 (FAMILY_NAMESPACE_ROLE_BINDING, Get | Scan) | (FAMILY_POLICY_STRIPE, Get)
+            ),
+            _ => false,
+        };
+    }
+    if purpose == ScopePurpose::BindingReconcile {
+        // SEAM-03 INV-MD-02: (S3.6; nv-stx5's ruling of 15 November 2026, conditions 1-5) the namespace's binding rows
+        // (point get, the bounded range read, and writes `ScopeGate::put` narrows to the next generation's insert and
+        // the head's compare-and-set), its bucket records read by range only (they name the 0x80 scope_ids), outbox
+        // partition 0 (`ScopeGate` pins the partition), and the scope tenant's own TenantInstallation 0x07 by point get
+        // (`ScopeGate` pins the key); no delete, no other family or domain
+        return match domain {
+            DomainClass::Administrative => family == TENANT_INSTALLATION_FAMILY && op == Get,
+            DomainClass::Namespace => matches!(
+                (family, op),
+                (FAMILY_PLUGIN_BINDING, Get | Scan | Put)
+                    | (FAMILY_BUCKET_RECORD, Scan)
+                    | (FAMILY_OUTBOX_EVENT, Put)
+                    | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
             ),
             _ => false,
         };
@@ -383,7 +425,15 @@ pub struct ScopeGate {
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
     /// home.
     authz_exact: Vec<(u8, Vec<u8>)>,
+    /// `BindingReconcile` (S3.6): the scope's tenant, the only tenant whose TenantInstallation `0x07` rows it may read.
+    reconcile_tenant: Option<[u8; 16]>,
+    /// `BindingReconcile`: each `0x80` row this transaction point-read, with its `schema_id`, body bytes and revision
+    /// (`None`: absent), the base its next generation and its head's compare-and-set must move from.
+    reconcile_seen: Vec<(Vec<u8>, ReconcileSeen)>,
 }
+
+/// A `0x80` row as a `BindingReconcile` transaction read it: its `schema_id`, body and revision, `None` when absent.
+type ReconcileSeen = Option<(u16, Vec<u8>, u64)>;
 
 /// An administrative key header (`01 20 scope [tenant]`): a family key under `scope` less its family byte.
 fn admin_header(scope: AdminScope) -> Result<Vec<u8>, MdError> {
@@ -536,7 +586,143 @@ impl ScopeGate {
             boot_tenant_header,
             bindings: Vec::new(),
             authz_exact,
+            reconcile_tenant: (scope.purpose() == ScopePurpose::BindingReconcile)
+                .then(|| t.map(|t| *t.as_bytes()))
+                .flatten(),
+            reconcile_seen: Vec::new(),
         })
+    }
+
+    /// Under `BindingReconcile`: `key` is exactly one TenantInstallation `0x07` row of the scope's own tenant
+    /// (`01 20 01 ‖ tenant ‖ 07 ‖ install_id`, nothing after), never another tenant's or the system scope's.
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 2) the only installation read is the binding's own tenant's
+    fn reconcile_installation_key(&self, key: &[u8]) -> bool {
+        let Some(tenant) = self.reconcile_tenant else {
+            return false;
+        };
+        let Ok((h, mut r)) = read_header(key) else {
+            return false;
+        };
+        h.domain == DomainClass::Administrative
+            && h.family == TENANT_INSTALLATION_FAMILY
+            && h.record_family == TENANT_INSTALLATION_FAMILY
+            && h.admin_scope == Some(AdminScope::Tenant(tenant))
+            && r.id().is_ok()
+            && r.finish().is_ok()
+    }
+
+    /// Under `BindingReconcile`: `key` (of `family`, already checked to be this scope's) names outbox partition 0's head
+    /// or an event in it; every other family is not narrowed here.
+    // SEAM-03 INV-MD-30: (nv-stx5's condition 5) outbox partition 0 only
+    fn reconcile_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
+        if self.purpose != ScopePurpose::BindingReconcile {
+            return Ok(());
+        }
+        let tail = key
+            .get(self.header.len().saturating_add(1)..)
+            .unwrap_or_default();
+        let ok = match family {
+            FAMILY_OUTBOX_PARTITION_HEAD => tail == PROFILE_PARTITION,
+            FAMILY_OUTBOX_EVENT => tail.len() > 2 && tail.starts_with(&PROFILE_PARTITION),
+            _ => true,
+        };
+        if ok { Ok(()) } else { Err(violation()) }
+    }
+
+    /// Under `BindingReconcile`: whether writing `v` at `key` (a `0x80` key) with compare-and-set `expected` is one of
+    /// the two writes the sweep makes (nv-stx5's conditions 3 and 4):
+    /// - the head row, advanced by one from the head this transaction read, at that revision;
+    /// - a binding's next generation, inserted (expected absent) after the generation this transaction read, whose body
+    ///   differs from that row only in `effective_state`, `reason` and `generation`, by exactly `Pending -> Active`
+    ///   (desired `Enabled`) or `Draining -> Disabled` (desired `Disabled`, mode `drain`), with no reason.
+    // SEAM-03 INV-MD-02: (nv-stx5's condition 3) never a desired, settings or subscription change, never another edge
+    fn reconciles<R: Record>(&self, key: &[u8], v: &R, expected: Option<Option<u64>>) -> bool {
+        use crate::records::plugin_binding::{
+            BINDING_SET_HEAD_SCHEMA_ID, BindingSetHead, DesiredState, DisableMode, EffectiveState,
+            PLUGIN_BINDING_SCHEMA_ID, PluginBinding,
+        };
+        let Some((bucket, binding, generation)) = binding_key_of(key) else {
+            return false;
+        };
+        let mut new_body = Vec::new();
+        if v.encode_body(&mut new_body).is_err() {
+            return false;
+        }
+        let seen = |want: &dyn Fn(Option<[u8; 16]>, u64) -> bool| {
+            self.reconcile_seen.iter().find_map(|(k, s)| {
+                let (b, id, g) = binding_key_of(k)?;
+                (b == bucket && want(id, g)).then_some(s.as_ref()).flatten()
+            })
+        };
+        match binding {
+            None => {
+                // the head: a compare-and-set at the revision read, one above the generation read
+                let Some((schema, old, revision)) = seen(&|id, _| id.is_none()) else {
+                    return false;
+                };
+                if R::SCHEMA_ID != BINDING_SET_HEAD_SCHEMA_ID
+                    || *schema != BINDING_SET_HEAD_SCHEMA_ID
+                    || expected != Some(Some(*revision))
+                {
+                    return false;
+                }
+                let v1 = <BindingSetHead as Record>::SCHEMA_VERSION;
+                let (Ok(old), Ok(new)) = (
+                    <BindingSetHead as Record>::decode_body(old, v1),
+                    <BindingSetHead as Record>::decode_body(&new_body, v1),
+                ) else {
+                    return false;
+                };
+                old.binding_set_generation.checked_add(1) == Some(new.binding_set_generation)
+            }
+            Some(id) => {
+                let Some(previous) = generation.checked_sub(1).filter(|g| *g >= 1) else {
+                    return false;
+                };
+                let Some((schema, old_body, _)) = seen(&|b, g| b == Some(id) && g == previous)
+                else {
+                    return false;
+                };
+                if R::SCHEMA_ID != PLUGIN_BINDING_SCHEMA_ID
+                    || *schema != PLUGIN_BINDING_SCHEMA_ID
+                    || expected != Some(None)
+                {
+                    return false;
+                }
+                let v1 = <PluginBinding as Record>::SCHEMA_VERSION;
+                let (Ok(old), Ok(new)) = (
+                    <PluginBinding as Record>::decode_body(old_body, v1),
+                    <PluginBinding as Record>::decode_body(&new_body, v1),
+                ) else {
+                    return false;
+                };
+                let edge = (old.desired(), old.effective(), new.effective());
+                let allowed = match edge {
+                    (
+                        Ok(DesiredState::Enabled),
+                        Ok(EffectiveState::Pending),
+                        Ok(EffectiveState::Active),
+                    ) => true,
+                    (
+                        Ok(DesiredState::Disabled),
+                        Ok(EffectiveState::Draining),
+                        Ok(EffectiveState::Disabled),
+                    ) => old.disable_mode == DisableMode::Drain as i32,
+                    _ => false,
+                };
+                if !allowed || new.generation != generation || new.reason != 0 {
+                    return false;
+                }
+                // every other field, settings and subscriptions included, byte for byte the row read
+                let mut same = new;
+                same.effective_state = old.effective_state;
+                same.reason = old.reason;
+                same.generation = old.generation;
+                let mut same_body = Vec::new();
+                <PluginBinding as Record>::encode_body(&same, &mut same_body).is_ok()
+                    && same_body == *old_body
+            }
+        }
     }
 
     /// Under `NamespaceProfileAdmin` or `LimitsAdmin`, whether `key` of administrative `family` is exactly one of the
@@ -602,6 +788,15 @@ impl ScopeGate {
     fn own_key(&self, family: u8, key: &[u8]) -> Result<(), MdError> {
         if !self.restricted() {
             return Ok(());
+        }
+        // SEAM-03 INV-MD-02: (S3.6, nv-stx5's condition 2) the reconcile's installation read is one exact key of its own
+        // tenant (`family_admitted` fixed the administrative domain and the point get)
+        if self.purpose == ScopePurpose::BindingReconcile && family == TENANT_INSTALLATION_FAMILY {
+            return if self.reconcile_installation_key(key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2)) the owner check's administrative reads are pinned to their exact keys
         if let Some(exact) = self.profile_admin_key(family, key) {
@@ -697,6 +892,7 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Get)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.reconcile_key(R::FAMILY, key)?;
         if self.purpose == ScopePurpose::FeedDelivery
             && R::FAMILY == FAMILY_OUTBOX_CONSUMER
             && !self.own_cursor(key)
@@ -716,6 +912,17 @@ impl ScopeGate {
             let seen = got.and_then(|v| binding_of(&v.record).map(|b| (b, v.revision)));
             self.bindings.retain(|(k, _)| k.as_slice() != key);
             self.bindings.push((key.to_vec(), seen));
+            return;
+        }
+        // (S3.6) a BindingReconcile gate remembers each 0x80 row it point-read: a next generation's and a head's base
+        if self.purpose == ScopePurpose::BindingReconcile && R::FAMILY == FAMILY_PLUGIN_BINDING {
+            let seen = got.and_then(|v| {
+                let mut body = Vec::new();
+                v.record.encode_body(&mut body).ok()?;
+                Some((R::SCHEMA_ID, body, v.revision))
+            });
+            self.reconcile_seen.retain(|(k, _)| k.as_slice() != key);
+            self.reconcile_seen.push((key.to_vec(), seen));
             return;
         }
         if self.purpose != ScopePurpose::FeedDelivery || R::FAMILY != FAMILY_OUTBOX_CONSUMER {
@@ -760,6 +967,21 @@ impl ScopeGate {
         self.admit(R::DOMAIN, R::FAMILY, FamilyOp::Put)?;
         self.own_key(R::FAMILY, key)?;
         self.profile_key(R::FAMILY, key)?;
+        self.reconcile_key(R::FAMILY, key)?;
+        // SEAM-03 INV-MD-02: (S3.6, nv-stx5's conditions 3-5) a binding's next generation is inserted from the row this
+        // transaction read with exactly Pending -> Active or Draining -> Disabled, the head moves by compare-and-set one
+        // above what it read, an outbox event is inserted and its partition head moves by compare-and-set; nothing else
+        if self.purpose == ScopePurpose::BindingReconcile {
+            let ok = match R::FAMILY {
+                FAMILY_PLUGIN_BINDING => self.reconciles(key, v, expected),
+                FAMILY_OUTBOX_EVENT => expected == Some(None),
+                FAMILY_OUTBOX_PARTITION_HEAD => expected.is_some(),
+                _ => false,
+            };
+            if !ok {
+                return Err(violation());
+            }
+        }
         // SEAM-03 INV-MD-02: (KMS 2e, nv-stx5 condition 5) a profile version, an idempotency record and an outbox event
         // are inserted, never overwritten; the partition head moves only by compare-and-set at the revision read
         // (INV-MD-31), never by a plain put
@@ -913,7 +1135,9 @@ impl ScopeGate {
             | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::RoleBindingAdmin
             | ScopePurpose::LimitsAdmin
-            | ScopePurpose::NamespaceAuthzRead => Err(violation()),
+            | ScopePurpose::NamespaceAuthzRead
+            // (S3.6) the reconcile's commit is self-marked (its outbox rows record the CommitId): no marker row
+            | ScopePurpose::BindingReconcile => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -992,6 +1216,20 @@ fn exact_account_key(family: u8, key: &[u8]) -> bool {
         _ => false,
     };
     tuple && r.finish().is_ok()
+}
+
+/// The `(bucket, binding, generation)` a namespace PluginBinding `0x80` key names (`binding` `None` for the head row),
+/// or `None` for any other key.
+fn binding_key_of(key: &[u8]) -> Option<([u8; 16], Option<[u8; 16]>, u64)> {
+    let (h, mut r) = read_header(key).ok()?;
+    if h.domain != DomainClass::Namespace || h.family != FAMILY_PLUGIN_BINDING {
+        return None;
+    }
+    let bucket = r.id().ok()?;
+    let binding = r.id_or_zero().ok()?;
+    let generation = r.inv_u64().ok()?;
+    r.finish().ok()?;
+    Some((bucket, binding, generation))
 }
 
 /// The cursor body of a `0x72` record, through its own codec (`None` for any other record or a body that fails it).

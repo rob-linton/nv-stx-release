@@ -131,6 +131,10 @@ pub(crate) mod binding_gate;
 // OutboxScan probe and the FeedDelivery scope of one page); data-path with the committed feed it serves (P3b-2 S4)
 #[cfg(feature = "data-path")]
 pub(crate) mod outbox_scan;
+// S3.6 R1/R2: the binding reconcile sweep (Pending -> Active, Draining -> Disabled) under the kernel's sealed
+// BindingReconcile grant (SEAM-03 purpose 31, SEAM-14 `binding-reconcile-mint`, enabled by `data-path`)
+#[cfg(feature = "data-path")]
+pub(crate) mod binding_reconcile;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // S4.6 writer locks: admission of a WriterLock Dispatch (SEAM-08 tag 11, SEAM-14 kind 15) and the lock-token key

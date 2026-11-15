@@ -600,7 +600,9 @@ impl GuardedTxn for MemTxn<'_> {
                 data: ev.data,
                 bytes_through: None,
             };
-            if let Err(e) = self.put(&key, &event) {
+            // inserted expected absent, as the trait's default `emit_all` and CP-019 insert an event (S3.6: the
+            // BindingReconcile gate admits an outbox event only so)
+            if let Err(e) = self.put_if_revision(&key, &event, None) {
                 failed = Some(e);
                 break;
             }

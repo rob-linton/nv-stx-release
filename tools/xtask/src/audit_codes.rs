@@ -102,6 +102,8 @@ pub const CODES: &[(u32, &str)] = &[
     (101, "namespaces.limits.update"),
     // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
+    // S3.6 R1: storage's ext.binding.activated carries nv-stx6's create code (the same row their binding-create PR adds)
+    (107, "namespaces.buckets.plugin_bindings.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

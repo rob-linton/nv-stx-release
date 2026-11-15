@@ -1454,6 +1454,138 @@ impl core::fmt::Debug for OutboxScanPass<'_> {
     }
 }
 
+/// (S3.6 R1/R2; SEAM-14 owner nv-stx7's ruling of 15 November 2026) A storage instance's authority to reconcile one
+/// namespace's plugin bindings: the effective-state sweep that moves a `Pending` binding to `Active` and a `Draining`
+/// one to `Disabled` (SEAM-03 purpose `BindingReconcile`). Shaped exactly as [`OutboxScanGrant`]: it is NOT a
+/// [`RequestContext`] and names no principal (the actor is [`BindingReconcileGrant::minted_by`], the storage instance);
+/// its fields are private and its one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`; the
+/// kernel mints it from its live view only (`nv_stx_kernel::authority::mint_binding_reconcile_grant`, kernel feature
+/// `binding-reconcile-mint`) and re-checks that view before every batch.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and its `Debug` prints the namespace and the
+/// epoch only.
+///
+/// ```compile_fail
+/// use nv_stx_types::context::{BindingReconcileGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &BindingReconcileGrant) { wants_ctx(g) }
+/// ```
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BindingReconcileGrant>();
+/// ```
+/// ```compile_fail
+/// let _ = nv_stx_types::context::BindingReconcileGrant::default();
+/// ```
+/// The paired positive:
+/// ```
+/// use nv_stx_types::context::{BindingReconcileGrant, BindingReconcilePass};
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<BindingReconcileGrant>();
+/// needs_debug::<BindingReconcilePass<'static>>();
+/// fn tenant(g: &BindingReconcileGrant) -> nv_stx_types::id::TenantId { g.tenant() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BindingReconcileGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    policy_generation: PolicyGeneration,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BindingReconcileGrant {
+    /// The kernel's constructor (S3.6). The values are the kernel's live view's (its caller checks them); the parts
+    /// are [`OutboxScanGrantParts`]' shape, which building is harmless.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(_seal: &crate::MintToken, p: OutboxScanGrantParts) -> Self {
+        Self {
+            tenant: p.scope.tenant,
+            namespace: p.scope.namespace,
+            namespace_epoch: p.namespace_epoch,
+            policy_generation: p.policy_generation,
+            minted_by: p.minted_by,
+            deadline: p.deadline,
+        }
+    }
+
+    /// The grant's tenant.
+    pub fn tenant(&self) -> crate::id::TenantId {
+        self.tenant
+    }
+    /// The grant's namespace.
+    pub fn namespace(&self) -> crate::id::NamespaceId {
+        self.namespace
+    }
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The policy generation the grant was minted at.
+    pub fn policy_generation(&self) -> PolicyGeneration {
+        self.policy_generation
+    }
+    /// The storage instance that minted it: the actor of everything done under it (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline (at most the kernel's `BINDING_RECONCILE_GRANT_MAX` after its mint).
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BindingReconcileGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BindingReconcileGrant")
+            .field("namespace", &self.namespace)
+            .field("namespace_epoch", &self.namespace_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S3.6) Proof that the kernel re-checked a [`BindingReconcileGrant`] against its live view for ONE batch: the only
+/// input of `MetadataScope::for_binding_reconcile`. Built only by the kernel (`revalidate_binding_reconcile`) with its
+/// token; not `Clone` or `Copy`, and consumed by the scope it builds.
+///
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BindingReconcilePass<'static>>();
+/// ```
+pub struct BindingReconcilePass<'g> {
+    grant: &'g BindingReconcileGrant,
+}
+
+impl<'g> BindingReconcilePass<'g> {
+    /// The kernel's constructor, after its revalidation of `grant` passed.
+    // SEAM-02 INV-DM-32: only the kernel attests a revalidation; the token is the seal
+    #[cfg(feature = "mint-context")]
+    pub fn new(_seal: &crate::MintToken, grant: &'g BindingReconcileGrant) -> Self {
+        Self { grant }
+    }
+    /// The grant the pass is for.
+    pub fn grant(&self) -> &'g BindingReconcileGrant {
+        self.grant
+    }
+}
+
+impl core::fmt::Debug for BindingReconcilePass<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("BindingReconcilePass")
+            .field(self.grant)
+            .finish()
+    }
+}
+
 /// (P9 9b-2) A storage instance's authority for the cluster's first-tenant bootstrap: the system-scope administrative
 /// steps that claim and read the ClusterBootstrap latch (SEAM-03 administrative `0x2B`). It is NOT a
 /// [`RequestContext`] and names no principal: the actor is [`ClusterBootstrapGrant::minted_by`], the storage instance,

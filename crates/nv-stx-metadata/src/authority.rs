@@ -16,9 +16,10 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
-    NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    BindingReconcilePass, ClusterAccountLookupGrant, ClusterBootstrapGrant,
+    ClusterSessionIssueGrant, ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp,
+    NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -328,6 +329,16 @@ pub enum ScopePurpose {
     /// home; every write, delete, other family, other namespace, other principal or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
     NamespaceAuthzRead = 28,
+    // 29 and 30 are held for #2382's AdminAudit and AdminAuditSeal (nv-stx5's numbering); never take them here
+    /// (S3.6 R1/R2; nv-stx5's SEAM-03 ruling of 15 November 2026, purpose 31) storage's binding reconcile sweep over one
+    /// served namespace, under a kernel-minted `BindingReconcileGrant` ([`MetadataScope::for_binding_reconcile`]):
+    /// bounded range reads of the namespace's PluginBinding `0x80` rows (every bucket `scope_id`) and of its
+    /// BucketRecord `0x03` rows (read only, to name those `scope_id`s), point gets of `0x80`, a point get of the scope
+    /// tenant's own TenantInstallation `0x07` rows, the next generation's `0x80` row inserted from the row this
+    /// transaction read with exactly `Pending -> Active` or `Draining -> Disabled` and nothing else changed, the
+    /// BindingSetHead advanced by compare-and-set, and outbox partition 0; every other family, transition, overwrite,
+    /// delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked.
+    BindingReconcile = 31,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -669,6 +680,82 @@ impl MetadataScope {
         );
         s.delivery_consumer = Some(consumer.to_owned());
         Ok(s)
+    }
+
+    /// (S3.6 R1/R2; nv-stx5's SEAM-03 ruling of 15 November 2026) The `BindingReconcile` scope (purpose 31) of ONE batch
+    /// of storage's binding reconcile sweep: built only from the [`BindingReconcilePass`] the kernel's revalidation of
+    /// the grant answered for that batch, which it consumes. The grant's tenant, namespace, epoch, policy generation and
+    /// deadline, no principal (the actor is the minting storage instance), self-marked with `commit` (the batch's
+    /// outbox rows record it, so an undetermined commit is re-read by the next sweep). What the store admits under it is
+    /// [`crate::scope_gate`]'s (purpose 31).
+    ///
+    /// The pass opens this purpose only (nv-stx7's condition 3): it is no input of another purpose's constructor.
+    /// ```compile_fail
+    /// use nv_stx_metadata::authority::MetadataScope;
+    /// use nv_stx_types::context::BindingReconcilePass;
+    /// fn widen(p: BindingReconcilePass<'_>, d: nv_stx_errors::Deadline) {
+    ///     let _ = MetadataScope::for_feed_delivery(p, "dev-gate/object.committed", d);
+    /// }
+    /// ```
+    /// ```compile_fail
+    /// use nv_stx_metadata::authority::MetadataScope;
+    /// use nv_stx_types::context::BindingReconcileGrant;
+    /// fn widen(g: &BindingReconcileGrant, d: nv_stx_errors::Deadline) {
+    ///     let _ = MetadataScope::for_outbox_scan(g, d);
+    /// }
+    /// ```
+    /// The paired positive (same paths, so each failure above is the type, not a typo):
+    /// ```
+    /// use nv_stx_metadata::authority::MetadataScope;
+    /// use nv_stx_types::context::BindingReconcilePass;
+    /// fn build(p: BindingReconcilePass<'_>, c: nv_stx_types::id::CommitId) -> MetadataScope {
+    ///     MetadataScope::for_binding_reconcile(p, c)
+    /// }
+    /// ```
+    // SEAM-03 INV-MD-02: scope comes from the kernel's per-batch pass only; SEAM-14 (nv-stx7's condition 3): one purpose
+    pub fn for_binding_reconcile(pass: BindingReconcilePass<'_>, commit: CommitId) -> Self {
+        let g = pass.grant();
+        let s = g.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: g.policy_generation(),
+                namespace_epoch: g.namespace_epoch(),
+                deadline: g.deadline(),
+            },
+            ScopePurpose::BindingReconcile,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope
+    }
+
+    /// (S3.6) A test `BindingReconcile` scope that no kernel minted, as [`MetadataScope::for_binding_reconcile`] builds
+    /// one. `test-doubles` (or this crate's tests) only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only]
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_binding_reconcile(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+    ) -> Self {
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BindingReconcile,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope
     }
 
     /// The fields a grant-built scope takes from the grant: no principal.

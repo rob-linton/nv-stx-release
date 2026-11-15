@@ -428,6 +428,23 @@ details_schema = "audit-event.v1.proto#ExtInstallationRevoked"
 owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); ADMIN §5 L172 (revocation fences the release, distinct from disable); SEAM-16 §3.7.2 (Active -> Revoked by revoke)"
 
+# `binding.activated` (S3.6 R1; nv-stx3's SEAM-18 allocation of 15 November 2026; 0x0008000C-0x0008000F are held by
+# nv-stx6's binding and installation slices): storage's binding reconcile sweep moved a plugin binding (SEAM-03 0x80)
+# from effective Pending to Active once its pinned release was staged and its tenant installation usable, in the
+# sweep's own CP-019 transaction (A1, T1 `audit.required` outbox row, partition 0, beside the binding's next generation;
+# nothing commits without it). No route causes it: the actor is the storage instance (a system actor), never a
+# principal; `action` 107 is `namespaces.buckets.plugin_bindings.create` (nv-stx6's allocation), the operation whose
+# Pending binding the edge completes; the target is the binding (resource_kind "plugin_binding", resource_id its
+# 16-byte ID) in the namespace scope. No details message yet: IDs only, never settings.
+[[kind]]
+code           = 0x00080010
+name           = "ext.binding.activated"
+stream         = "namespace"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "MVP §16 L1083 (audit before acknowledgment); ADMIN §3 L103 (desired vs effective state); SEAM-16 §3.7.3 (Pending -> Active)"
+
 # Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
 # code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
 # revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the

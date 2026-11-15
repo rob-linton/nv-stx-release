@@ -1945,6 +1945,9 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             if let Some(feed) = self.committed.as_ref() {
                 feed.scan_idle(&scopes);
             }
+            // S3.6 R1/R2: the binding reconcile sweep, once now (a release staged while storage was down activates its
+            // Pending bindings with no operator step) and then every SWEEP_TICK, beside the data path
+            self.spawn_binding_reconcile();
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
@@ -2190,6 +2193,79 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
         })
+    }
+}
+
+/// S3.6: the binding reconcile sweep's live views: this instance's admission and a fresh read of one namespace
+/// (`ExecReads::recovery_live`), with the node's assignment read from the source now (`LiveAuthority::serves`).
+struct ReconcilePort<S: ExecSource> {
+    reads: ExecReads<SharedAuthority, S::StandIns>,
+    local: LocalService,
+    admitted: Arc<dyn super::bench_replay::AdmittedNow>,
+    source: S,
+}
+
+impl<S: ExecSource> super::binding_reconcile::ReconcileLive for ReconcilePort<S> {
+    fn local(&self) -> LocalService {
+        self.local
+    }
+
+    fn served(&self) -> Vec<NamespaceScope> {
+        nv_stx_types::id::NodeId::from_bytes(*self.local.issuer.node.as_bytes())
+            .map(|n| self.source.assigned_namespaces(&n))
+            .unwrap_or_default()
+    }
+
+    fn live(&self, scope: NamespaceScope) -> super::outbox_scan::LiveFuture<'_> {
+        Box::pin(async move {
+            let served = self.served();
+            self.reads
+                .recovery_live(self.local, &*self.admitted, scope, &[])
+                .await
+                .map(|inner| {
+                    Box::new(super::binding_reconcile::ServedLive { inner, served })
+                        as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>
+                })
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
+    }
+}
+
+impl<S: ExecSource> ExecHost<S> {
+    /// S3.6 R1/R2: the binding reconcile thread: one sweep now, then one every `SWEEP_TICK` for the life of the process.
+    /// It blocks this thread only, never a request.
+    fn spawn_binding_reconcile(&self) {
+        use super::binding_reconcile::{
+            NoInstallationRecord, NoWorkerAttached, Reconciler, SWEEP_TICK, StagedReleases,
+        };
+        let port = ReconcilePort {
+            reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+            local: self.service,
+            admitted: self.admitted.clone(),
+            source: self.source.clone(),
+        };
+        // INTERIM stand-ins (module doc): nv-stx6's staging function and TenantInstallation record replace the first two
+        let sweeper = Reconciler::new(
+            Box::new(StagedReleases::node()),
+            NoInstallationRecord,
+            Box::new(NoWorkerAttached),
+            self.s1_boot().unwrap_or(0),
+        );
+        let (meta, rt) = (self.meta.clone(), self.rt.clone());
+        let spawned = std::thread::Builder::new()
+            .name("binding-reconcile".into())
+            .spawn(move || {
+                rt.block_on(sweeper.sweep(meta.authority(), &port, "start"));
+                loop {
+                    std::thread::sleep(SWEEP_TICK);
+                    rt.block_on(sweeper.sweep(meta.authority(), &port, "tick"));
+                }
+            });
+        if spawned.is_err() {
+            tracing::error!(
+                "exec: the binding reconcile thread did not start; no binding moves without an operator step"
+            );
+        }
     }
 }
 

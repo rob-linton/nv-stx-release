@@ -42,7 +42,10 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
 # S4.4 slice 1 (WP-D3-04): it also names CP-017 (already in `default`, `generic` and `bed-config-source`), whose
 # compaction planner the reclaimer (`exec::reclaim`, a `data-path` module) runs.
-data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+# S3.6 R1/R2 (SEAM-14 owner nv-stx7's ruling of 15 November 2026): it also enables the kernel's `binding-reconcile-mint`
+# (SEAM-01 `[kernel-features]` grants it to this crate alone), the grant the binding reconcile sweep
+# (`exec::binding_reconcile`) runs under, so a default and a generic build reconcile bindings, never only the bed.
+data-path = ["provider-cp-014", "provider-cp-017", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-kernel/binding-reconcile-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an

@@ -47,9 +47,9 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// S6.25 (F) D1: the sealed read-only outbox grant and its per-page pass live in `nv_stx_types::context` (the
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
-    ClusterAccountLookupGrant, ClusterSessionIssueGrant, ClusterSessionReadGrant, LimitsAdminGrant,
-    NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant,
-    OutboxScanPass,
+    BindingReconcileGrant, BindingReconcilePass, ClusterAccountLookupGrant,
+    ClusterSessionIssueGrant, ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp,
+    NamespaceAuthzReadGrant, NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1038,6 +1038,13 @@ pub trait LiveAuthority {
     fn endpoint(&self, scope: &NamespaceScope, endpoint: EndpointId) -> Option<EndpointGeneration>;
     /// The current bucket context of a bucket that namespace owns (never another namespace's bucket).
     fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext>;
+    /// (S3.6; SEAM-14 owner nv-stx7's condition 1 of 15 November 2026) Whether this node currently serves `scope`, by
+    /// the live view's own assignment record, never a caller's list. The default is `false` (fail closed): only a view
+    /// that reads the assignment answers `true`, so `mint_binding_reconcile_grant` refuses under every other view.
+    fn serves(&self, scope: &NamespaceScope) -> bool {
+        let _ = scope;
+        false
+    }
 }
 
 /// Re-validate a received [`ContextClaim`] and mint a fresh local context (SEAM-02 §3.13; D36 D9-0). A claim is never
@@ -1254,7 +1261,8 @@ pub fn mint_recovery_context(
     feature = "outbox-scan-mint",
     feature = "bootstrap-mint",
     feature = "namespace-profile-mint",
-    feature = "cluster-session-mint"
+    feature = "cluster-session-mint",
+    feature = "binding-reconcile-mint"
 ))]
 pub(crate) fn storage_admitted_now(
     live: &dyn LiveAuthority,
@@ -1572,6 +1580,100 @@ pub fn revalidate_outbox_scan<'g>(
         return Err(DomainError::StaleGeneration);
     }
     Ok(OutboxScanPass::new(&SEAL, grant))
+}
+
+/// The longest a [`BindingReconcileGrant`] lives, whatever deadline its caller passes (SEAM-14 owner nv-stx7's
+/// condition 4 of 15 November 2026): [`mint_binding_reconcile_grant`] cuts a later deadline to this, as
+/// `mint_namespace_profile_grant` cuts to its own maximum.
+#[cfg(feature = "binding-reconcile-mint")]
+pub const BINDING_RECONCILE_GRANT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The live checks a binding reconcile grant is minted and revalidated under (nv-stx7's condition 1): this instance is
+/// an admitted storage instance now, the namespace is `Active` in the live view (the view answers only an active one),
+/// and this node serves it by the live view's own assignment. Answers the namespace's live values.
+#[cfg(feature = "binding-reconcile-mint")]
+fn binding_reconcile_live(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: &NamespaceScope,
+) -> Result<LiveNamespace, DomainError> {
+    storage_admitted_now(live, local)?;
+    let ns = live.namespace(scope).ok_or(DomainError::ScopeMismatch)?;
+    // SEAM-14 INV-AUZ-34: (nv-stx7's condition 1) the live view's assignment, never a caller's list
+    if !live.serves(scope) {
+        return Err(DomainError::ScopeMismatch);
+    }
+    Ok(ns)
+}
+
+/// S3.6 R1/R2 (SEAM-14 owner nv-stx7's ruling of 15 November 2026; kernel feature `binding-reconcile-mint`, enabled
+/// only by nv-stx-storage's `data-path`): the [`BindingReconcileGrant`] storage's binding reconcile sweep moves one
+/// namespace's PluginBinding effective state under (SEAM-03 purpose `BindingReconcile`). Modelled on
+/// [`mint_outbox_scan_grant`]: every value comes from the live view, the caller only names the namespace. The grant
+/// names no principal; its actor is this storage instance (a system actor in every audit row written under it). Its
+/// deadline is cut to [`BINDING_RECONCILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not a storage instance whose admission names it, it holds no live
+///   admission, the namespace is unknown to the live view or not `Active`, or this node does not serve it.
+/// - `StaleGeneration`: this instance's admission is not the live one.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace this node serves; nothing else
+#[cfg(feature = "binding-reconcile-mint")]
+pub fn mint_binding_reconcile_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    scope: NamespaceScope,
+    deadline: Deadline,
+) -> Result<BindingReconcileGrant, DomainError> {
+    let ns = binding_reconcile_live(live, local, &scope)?;
+    let now = std::time::Instant::now();
+    // nv-stx7's condition 4: never longer than BINDING_RECONCILE_GRANT_MAX, whatever deadline the caller passes
+    let deadline = deadline.earliest(Deadline::after(now, BINDING_RECONCILE_GRANT_MAX));
+    Ok(BindingReconcileGrant::mint(
+        &SEAL,
+        nv_stx_types::context::OutboxScanGrantParts {
+            scope,
+            namespace_epoch: ns.namespace_epoch,
+            policy_generation: ns.policy_generation,
+            minted_by: local.issuer,
+            deadline,
+        },
+    ))
+}
+
+/// S3.6 (nv-stx7's condition 4): re-check `grant` against the live view before ONE batch. It passes only while the
+/// minting storage instance is still admitted at the same admission, the namespace is still `Active` and served by
+/// this node, its namespace epoch and policy generation still equal the grant's, and the grant's deadline has not
+/// passed; the answer is the [`BindingReconcilePass`] that batch's scope is built from
+/// (`MetadataScope::for_binding_reconcile`), consumed by it. On a refusal the caller drops the grant; a new one is
+/// minted at the next start, staging arrival or tick, never widened from this one.
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): `local` is not the grant's minter or not an admitted storage instance, or the
+///   namespace is no longer `Active` or served.
+/// - `StaleGeneration`: the admission moved, the namespace epoch or the policy generation advanced, or the grant's
+///   deadline passed.
+// SEAM-14 INV-AUZ-30: revalidated before every batch, never widened
+#[cfg(feature = "binding-reconcile-mint")]
+pub fn revalidate_binding_reconcile<'g>(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    grant: &'g BindingReconcileGrant,
+) -> Result<BindingReconcilePass<'g>, DomainError> {
+    if local.issuer != grant.minted_by() {
+        return Err(DomainError::ScopeMismatch);
+    }
+    let ns = binding_reconcile_live(live, local, &grant.scope())?;
+    if ns.namespace_epoch != grant.namespace_epoch()
+        || ns.policy_generation != grant.policy_generation()
+    {
+        return Err(DomainError::StaleGeneration);
+    }
+    if grant.deadline().expired(std::time::Instant::now()) {
+        return Err(DomainError::StaleGeneration);
+    }
+    Ok(BindingReconcilePass::new(&SEAL, grant))
 }
 
 #[cfg(test)]
@@ -3254,6 +3356,214 @@ mod tests {
             );
             // PRESERVE on the same fixtures: the unmoved view still passes
             assert!(revalidate_outbox_scan(&l, &local(), &g).is_ok());
+        }
+
+        /// A live view that answers [`LiveAuthority::serves`] from its own assignment (`served`), every other getter as
+        /// `l`'s.
+        #[cfg(feature = "binding-reconcile-mint")]
+        struct Assigned<'a> {
+            l: &'a Live,
+            served: Vec<NamespaceScope>,
+        }
+
+        #[cfg(feature = "binding-reconcile-mint")]
+        impl LiveAuthority for Assigned<'_> {
+            fn admission(&self, s: &ServiceInstanceRef) -> Option<AdmissionRef> {
+                self.l.admission(s)
+            }
+            fn namespace(&self, s: &NamespaceScope) -> Option<LiveNamespace> {
+                self.l.namespace(s)
+            }
+            fn endpoint(&self, s: &NamespaceScope, e: EndpointId) -> Option<EndpointGeneration> {
+                self.l.endpoint(s, e)
+            }
+            fn bucket(&self, s: &NamespaceScope, b: BucketId) -> Option<BucketContext> {
+                self.l.bucket(s, b)
+            }
+            fn serves(&self, s: &NamespaceScope) -> bool {
+                self.served.contains(s)
+            }
+        }
+
+        #[cfg(feature = "binding-reconcile-mint")]
+        fn assigned(l: &Live) -> Assigned<'_> {
+            Assigned {
+                l,
+                served: vec![ns(2)],
+            }
+        }
+
+        /// S3.6 ALLOW (nv-stx7's ruling of 15 November 2026): an admitted storage instance mints a binding reconcile
+        /// grant for an Active namespace this node serves; every value is the live view's, the minter is this instance,
+        /// no principal is named, and the pass builds exactly the BindingReconcile scope (purpose 31).
+        #[cfg(feature = "binding-reconcile-mint")]
+        #[test]
+        fn s36_an_admitted_storage_instance_mints_a_binding_reconcile_grant_for_a_served_namespace()
+        {
+            let l = storage_live();
+            let a = assigned(&l);
+            let g = mint_binding_reconcile_grant(&a, &local(), ns(2), deadline()).unwrap();
+            let live_ns = *l.namespaces.get(&ns(2)).unwrap();
+            assert_eq!(g.scope(), ns(2));
+            assert_eq!(g.namespace_epoch(), live_ns.namespace_epoch);
+            assert_eq!(g.policy_generation(), live_ns.policy_generation);
+            assert_eq!(g.minted_by(), local().issuer);
+            use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
+            let commit = nv_stx_types::id::CommitId::from_bytes([0xC1; 16]).unwrap();
+            let pass = revalidate_binding_reconcile(&a, &local(), &g).unwrap();
+            let s = MetadataScope::for_binding_reconcile(pass, commit);
+            assert_eq!(s.purpose(), ScopePurpose::BindingReconcile);
+            assert_eq!(s.tenant_id(), Some(ns(2).tenant));
+            assert_eq!(s.namespace_id(), Some(ns(2).namespace));
+            assert_eq!(s.namespace_epoch(), g.namespace_epoch());
+            assert_eq!(s.policy_generation(), g.policy_generation());
+            assert_eq!(s.self_marked_commit(), Some(&commit));
+            assert!(s.principal().is_none());
+            let shown = format!("{g:?}");
+            assert!(shown.contains("namespace") && !shown.contains("minted_by"));
+            // condition 4: a far deadline is cut to BINDING_RECONCILE_GRANT_MAX
+            let far = Deadline::after(Instant::now(), Duration::from_secs(3_600));
+            let cut = mint_binding_reconcile_grant(&a, &local(), ns(2), far).unwrap();
+            assert!(
+                cut.deadline()
+                    .expired(Instant::now() + BINDING_RECONCILE_GRANT_MAX)
+            );
+            assert!(!far.expired(Instant::now() + BINDING_RECONCILE_GRANT_MAX));
+        }
+
+        /// S3.6 DENY (nv-stx7's condition 1): a non-storage role, a storage instance not admitted now, a stale
+        /// admission (`StaleGeneration`), an inactive or unknown namespace, a namespace this node does not serve, and a
+        /// view that reads no assignment (the trait default) are each refused. PRESERVE on the same fixtures.
+        #[cfg(feature = "binding-reconcile-mint")]
+        #[test]
+        fn s36_d_a_binding_reconcile_grant_is_refused_outside_an_admitted_storage_instance_serving_the_namespace()
+         {
+            let l = storage_live();
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            let mint = |v: &dyn LiveAuthority, who: &LocalService, n: u8| {
+                mint_binding_reconcile_grant(v, who, ns(n), deadline()).unwrap_err()
+            };
+            assert_eq!(
+                mint(&assigned(&lb_admitted), &lb(), 2),
+                DomainError::ScopeMismatch,
+                "a non-storage role"
+            );
+            assert_eq!(
+                mint(&assigned(&live()), &local(), 2),
+                DomainError::ScopeMismatch,
+                "an unadmitted instance"
+            );
+            let mut stale = l.clone();
+            let mut adm = local().admission;
+            adm.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, adm);
+            assert_eq!(
+                mint(&assigned(&stale), &local(), 2),
+                DomainError::StaleGeneration,
+                "a stale admission"
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                mint(&assigned(&inactive), &local(), 2),
+                DomainError::ScopeMismatch,
+                "an inactive namespace"
+            );
+            let unserved = Assigned {
+                l: &l,
+                served: vec![ns(3)],
+            };
+            assert_eq!(
+                mint(&unserved, &local(), 2),
+                DomainError::ScopeMismatch,
+                "a namespace this node does not serve"
+            );
+            assert_eq!(
+                mint(&l, &local(), 2),
+                DomainError::ScopeMismatch,
+                "a view with no assignment (fail closed)"
+            );
+            // PRESERVE
+            assert!(
+                mint_binding_reconcile_grant(&assigned(&l), &local(), ns(2), deadline()).is_ok()
+            );
+        }
+
+        /// S3.6 DENY (nv-stx7's condition 4): revalidation refuses after an epoch bump, a policy generation bump, the
+        /// namespace leaving Active or this node's assignment, the minter's admission moving, another instance
+        /// presenting it, and once the cap has passed. PRESERVE: the unmoved view passes.
+        #[cfg(feature = "binding-reconcile-mint")]
+        #[test]
+        fn s36_e_revalidation_refuses_a_binding_reconcile_grant_after_the_namespace_moved() {
+            let l = storage_live();
+            let g =
+                mint_binding_reconcile_grant(&assigned(&l), &local(), ns(2), deadline()).unwrap();
+            let bumped = |f: &dyn Fn(&mut LiveNamespace)| {
+                let mut m = l.clone();
+                f(m.namespaces.get_mut(&ns(2)).unwrap());
+                m
+            };
+            let again =
+                |v: &Live| revalidate_binding_reconcile(&assigned(v), &local(), &g).map(|_| ());
+            let epoch = bumped(&|n| n.namespace_epoch = n.namespace_epoch.next().unwrap());
+            assert_eq!(
+                again(&epoch).unwrap_err(),
+                DomainError::StaleGeneration,
+                "epoch bump"
+            );
+            let policy = bumped(&|n| n.policy_generation = n.policy_generation.next().unwrap());
+            assert_eq!(
+                again(&policy).unwrap_err(),
+                DomainError::StaleGeneration,
+                "policy_generation bump"
+            );
+            let mut inactive = l.clone();
+            inactive.namespaces.remove(&ns(2));
+            assert_eq!(
+                again(&inactive).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "not Active"
+            );
+            let unserved = Assigned {
+                l: &l,
+                served: Vec::new(),
+            };
+            assert_eq!(
+                revalidate_binding_reconcile(&unserved, &local(), &g).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "no longer served"
+            );
+            let mut stale = l.clone();
+            let mut adm = local().admission;
+            adm.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, adm);
+            assert_eq!(
+                again(&stale).unwrap_err(),
+                DomainError::StaleGeneration,
+                "admission moved"
+            );
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            assert_eq!(
+                revalidate_binding_reconcile(&assigned(&lb_admitted), &lb(), &g).unwrap_err(),
+                DomainError::ScopeMismatch,
+                "presented by another instance"
+            );
+            let past = mint_binding_reconcile_grant(
+                &assigned(&l),
+                &local(),
+                ns(2),
+                Deadline::after(Instant::now(), Duration::ZERO),
+            )
+            .unwrap();
+            assert_eq!(
+                revalidate_binding_reconcile(&assigned(&l), &local(), &past).unwrap_err(),
+                DomainError::StaleGeneration,
+                "past the cap"
+            );
+            // PRESERVE
+            assert!(again(&l).is_ok());
         }
     }
 }

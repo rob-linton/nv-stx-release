@@ -5469,6 +5469,11 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // the kernel's `mint_outbox_scan_grant` and `revalidate_outbox_scan` (kernel feature `outbox-scan-mint`)
     ("OutboxScanGrant", "mint"),
     ("OutboxScanPass", "new"),
+    // S3.6 R1/R2 (SEAM-14 owner nv-stx7's ruling of 15 November 2026): the binding reconcile grant and its per-batch
+    // pass, built only by the kernel's `mint_binding_reconcile_grant` and `revalidate_binding_reconcile` (kernel
+    // feature `binding-reconcile-mint`)
+    ("BindingReconcileGrant", "mint"),
+    ("BindingReconcilePass", "new"),
     // KMS 2e (ii-a1) (SEAM-03 owner's ruling of 13 November 2026): the namespace-profile grant, built only by the
     // kernel's `mint_namespace_profile_grant` (kernel feature `namespace-profile-mint`)
     ("NamespaceProfileGrant", "mint"),
