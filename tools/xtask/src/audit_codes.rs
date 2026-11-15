@@ -94,6 +94,10 @@ pub const CODES: &[(u32, &str)] = &[
     (92, "dev.sessions.faults.remove"),
     (93, "namespaces.security_profile.update"),
     (94, "dev.faults.disarm_all_at_start"),
+    (95, "namespaces.role_bindings.create"),
+    (96, "namespaces.role_bindings.revoke"),
+    // 97-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
+    (102, "namespaces.observability.racks.read"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

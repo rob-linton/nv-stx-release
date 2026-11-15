@@ -295,10 +295,10 @@
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "properties": {
           "access_token": { "type": "string", "description": "`nvx1a_...`, returned once" },
-          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once" },
+          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)" },
           "session": { "$ref": "#/components/schemas/SessionView" }
         }
       },
@@ -1915,6 +1915,16 @@
                     },
                     "next_retry": { "type": ["string", "null"], "format": "date-time", "description": "S4.22 S3: while backing off, when the next attempt is due; null otherwise" }
                   }
+                },
+                "r2": {
+                  "type": "object",
+                  "description": "S4.22 S4, GET only, on an R2 audit sink: its R2 cursor for the host journal's audit stream (J1), the last batch the sink acknowledged Durable for that batch's exact batch_digest, journalled as the 0x80B1 AuditExportCursor record. Absent on other sinks and in PUT's answer. Display data; audit_copy stays unavailable (acceptance is not qualification)",
+                  "required": ["batch_seq", "batch_digest", "last_success"],
+                  "properties": {
+                    "batch_seq": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "the last durable batch_seq; \"0\" while none" },
+                    "batch_digest": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "its batch_digest, lowercase hex; null while none" },
+                    "last_success": { "type": ["string", "null"], "format": "date-time", "description": "when the host journalled that ack; null while none" }
+                  }
                 }
               }
             }
@@ -2055,6 +2065,36 @@
           }
         }
       },
+      "RoleBindingCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-bindings (S4.7 slice 5, API-B14; SEAM-03 NamespaceRoleBinding 0x43): the principal of the tenant to grant and the built-in namespace role (SEAM-14 §3.9). The binding has namespace scope, no expiry, no conditions and is not delegable",
+        "required": ["principal_id", "role"],
+        "properties": {
+          "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
+          "role": { "type": "string", "enum": ["namespace.admin", "namespace.key-admin"] }
+        }
+      },
+      "RoleBindingRevoke": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "POST /v1/namespaces/{namespace_id}/role-binding-revocations (S4.7 slice 5, API-B14): the binding of this namespace to revoke. It is kept, Revoked, never deleted",
+        "required": ["role_binding_id"],
+        "properties": {
+          "role_binding_id": { "type": "string", "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$" }
+        }
+      },
+      "RoleBindingView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace role binding as recorded (S4.7 slice 5, API-B14): its ID, its state and its revision (the binding's generation), the SEAM-17 §3.4 Revision as a JSON decimal string",
+        "required": ["role_binding_id", "state", "revision"],
+        "properties": {
+          "role_binding_id": { "type": "string", "pattern": "^rb_[0-9a-hjkmnp-tv-z]{26}$" },
+          "state": { "type": "string", "enum": ["active", "revoked"] },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
       "NamespaceSecurityProfileView": {
         "type": "object",
         "additionalProperties": false,
@@ -2071,6 +2111,33 @@
             }
           },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "RacksSnapshot": {
+        "type": "object",
+        "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
+        "required": ["schema", "scope", "baseline_epoch", "cursor", "generated_at", "clock", "retained", "view", "topology", "dictionary", "assignment", "placement", "publishers"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nvstx.racks.snapshot.v1"] },
+          "scope": {
+            "type": "object",
+            "required": ["tenant_id", "namespace_id"],
+            "properties": {
+              "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+              "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "baseline_epoch": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "cursor": { "type": ["string", "null"] },
+          "generated_at": { "type": ["string", "null"] },
+          "clock": { "type": "object", "required": ["state"], "properties": { "state": { "type": "string" } } },
+          "retained": { "type": ["object", "null"] },
+          "view": { "type": ["object", "null"] },
+          "topology": { "type": "object" },
+          "dictionary": { "type": "object" },
+          "assignment": { "type": "object" },
+          "placement": { "type": "object" },
+          "publishers": { "type": "object" }
         }
       }
     },

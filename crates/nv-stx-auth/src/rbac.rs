@@ -23,7 +23,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nv_stx_types::action::ActionId;
-use nv_stx_types::id::{BucketId, GroupId, NamespaceId, NodeId, PrincipalId, RoleId, TenantId};
+use nv_stx_types::id::{
+    BucketId, GroupId, NamespaceId, NodeId, PrincipalId, RoleBindingId, RoleId, TenantId,
+};
 use nv_stx_types::principal::PrincipalHome;
 
 use crate::error::AuthError;
@@ -329,3 +331,255 @@ pub fn may_grant(
         Err(Escalation::ActionsNotCovered)
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S4.7 S1 (WP-D3-07): the effective permission of one principal for one action on one namespace target
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// XO OD-AUZ-30 (14 November 2026): while no role-binding create route exists, the Active tenant root of a namespace's
+/// tenant (`TenantRecord.root_principal`) holds an implicit Tenant-scope `namespace.key-admin`, so a fresh tenant can
+/// administer its namespaces' security profile. Slice S3 flips this to `false` when the explicit bootstrap binding is
+/// written at tenant creation (UPGRADE NOTE: a tenant created before S3 needs that binding written before the flip).
+// SEAM-14 OD-AUZ-30: the implicit tenant-root key-admin, one switch, flipped by S3
+pub const IMPLICIT_TENANT_ROOT_KEY_ADMIN: bool = true;
+
+/// The principal an evaluation is for, as the caller read it from authority records (never from the request).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrincipalView {
+    pub id: PrincipalId,
+    pub home: PrincipalHome,
+    /// The principal's state is `Active`.
+    pub active: bool,
+    /// The session's authentication assurance level (SEAM-14 §3.6), 1..=3.
+    pub assurance: u8,
+    /// `Some(t)` exactly when the principal is `TenantRecord.root_principal` of tenant `t` and that tenant is `Active`
+    /// (read with the tenant record, never inferred from a name). Used only by [`IMPLICIT_TENANT_ROOT_KEY_ADMIN`].
+    pub active_tenant_root_of: Option<TenantId>,
+}
+
+/// What is asked: one action on one namespace (the target chain resolved from authority, INV-AUZ-15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthzTarget {
+    pub action: ActionId,
+    pub tenant: TenantId,
+    pub namespace: NamespaceId,
+    /// The request carries a reason (for `RequireReason` conditions and `requires_reason` actions).
+    pub reason_given: bool,
+}
+
+/// One principal-subject binding as the evaluator reads it. Group-subject bindings never reach the evaluator: group
+/// membership is not read yet, so they grant nothing (SEAM-03 ruling item 3; the reader skips them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldBinding {
+    pub binding: RoleBindingId,
+    pub principal: PrincipalId,
+    pub role: RoleId,
+    pub scope: ResourceScope,
+    pub conditions: Vec<Condition>,
+    /// `Active` (true) or `Revoked`.
+    pub active: bool,
+    /// The binding's expiry, Unix ns on trusted time; `None`: none.
+    pub not_after_ns: Option<u64>,
+}
+
+/// Why a permission was granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grounds {
+    /// This binding.
+    Binding(RoleBindingId),
+    /// The OD-AUZ-30 implicit tenant-root `namespace.key-admin` ([`IMPLICIT_TENANT_ROOT_KEY_ADMIN`]).
+    ImplicitTenantRoot,
+}
+
+/// Why a permission was refused. A diagnostic: the host renders a refusal per SEAM-17 (403 or concealed 404).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// The action is not in the catalogue.
+    UnknownAction,
+    /// A system-only action for a principal that is not System-home.
+    SystemOnly,
+    /// The principal is not `Active`.
+    Inactive,
+    /// The action requires a reason and none was given.
+    ReasonRequired,
+    /// No binding in scope grants the action.
+    NotPermitted,
+}
+
+/// The answer of [`effective_permission`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permission {
+    Allow(Grounds),
+    /// Granted, but only at this assurance level or above.
+    StepUp(u8),
+    Deny(Denied),
+}
+
+/// SEAM-14 §3.9 `effective_permission` for a namespace target: whether `principal` may perform `target.action` on
+/// `target.namespace` at trusted time `now_ns` (Unix ns), given the bindings the caller read for it in one
+/// snapshot under their guards (the namespace's `0x43` rows: CP-019 `ReadPolicyState` field 11; the system's and the
+/// target tenant's RoleBinding `0x06` rows once their read scope lands). Pure and fail closed: only a binding that passes every rule below grants, and nothing denies but the absence
+/// of a grant (bindings are grant-only).
+///
+/// A binding counts only when it is the principal's own, `Active`, not past `not_after_ns`, scoped System (for a
+/// System-home principal only), the target's tenant or the target's namespace (never another tenant's, INV-AUZ-16;
+/// never a narrower bucket or prefix scope), its role is in the catalogue, not system-only for a tenant-home
+/// principal, and holds the action, and every condition holds now. While [`IMPLICIT_TENANT_ROOT_KEY_ADMIN`] is set, the
+/// target tenant's Active root also holds the `namespace.key-admin` actions without a binding (XO OD-AUZ-30).
+#[must_use]
+pub fn effective_permission(
+    principal: &PrincipalView,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> Permission {
+    evaluate(
+        IMPLICIT_TENANT_ROOT_KEY_ADMIN,
+        crate::catalogue::ACTIONS,
+        crate::catalogue::BUILTIN_ROLES,
+        principal,
+        target,
+        bindings,
+        now_ns,
+    )
+}
+
+/// (S4.21 `internal.auz.evaluate`; nv-stx7's condition 3 on PR/auz-evaluate) The assurance level an evaluate
+/// dispatch decides at: the request carries none, so the floor. An action whose `min_assurance` is above it is a
+/// [`Permission::StepUp`], which [`evaluate_permits`] never counts as permission. Raising it needs the session's
+/// assurance on the wire (owed).
+pub const EVALUATE_ASSURANCE: u8 = 1;
+
+/// (S4.21) Storage's `internal.auz.evaluate` decision over what it read itself: whether `principal`, homed `home` and
+/// `Active` (the caller has already checked its row and generation), may perform `target.action` holding `bindings` at
+/// `now_ns`. [`effective_permission`] at [`EVALUATE_ASSURANCE`], with no implicit tenant-root grant (the evaluate read
+/// holds no TenantRecord; owed). Only [`Permission::Allow`] is `true`; a step-up or a deny is `false`.
+#[must_use]
+pub fn evaluate_permits(
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    evaluate_permits_over(
+        crate::catalogue::ACTIONS,
+        crate::catalogue::BUILTIN_ROLES,
+        principal,
+        home,
+        target,
+        bindings,
+        now_ns,
+    )
+}
+
+/// [`evaluate_permits`] over explicit catalogues (the tests add synthetic rows).
+pub(crate) fn evaluate_permits_over(
+    actions: &[crate::catalogue::ActionRow],
+    roles: &[crate::catalogue::BuiltinRole],
+    principal: PrincipalId,
+    home: PrincipalHome,
+    target: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> bool {
+    let view = PrincipalView {
+        id: principal,
+        home,
+        active: true,
+        assurance: EVALUATE_ASSURANCE,
+        active_tenant_root_of: None,
+    };
+    matches!(
+        evaluate(
+            IMPLICIT_TENANT_ROOT_KEY_ADMIN,
+            actions,
+            roles,
+            &view,
+            target,
+            bindings,
+            now_ns,
+        ),
+        Permission::Allow(_)
+    )
+}
+
+/// Whether every condition of a binding holds for `principal` and `target` at `now_ns`.
+fn conditions_hold(cs: &[Condition], p: &PrincipalView, t: &AuthzTarget, now_ns: u64) -> bool {
+    let now_ms = now_ns / 1_000_000;
+    cs.iter().all(|c| match *c {
+        Condition::NotBefore(ms) => now_ms >= ms,
+        Condition::NotAfter(ms) => now_ms < ms,
+        Condition::MinAssurance(a) => p.assurance >= a,
+        Condition::RequireReason => t.reason_given,
+    })
+}
+
+/// [`effective_permission`] over explicit catalogues and the OD-AUZ-30 switch (the tests flip both).
+pub(crate) fn evaluate(
+    implicit_root: bool,
+    actions: &[crate::catalogue::ActionRow],
+    roles: &[crate::catalogue::BuiltinRole],
+    p: &PrincipalView,
+    t: &AuthzTarget,
+    bindings: &[HeldBinding],
+    now_ns: u64,
+) -> Permission {
+    let action = t.action.as_str();
+    let Some(row) = actions.iter().find(|a| a.id == action) else {
+        return Permission::Deny(Denied::UnknownAction);
+    };
+    let system_home = p.home == PrincipalHome::System;
+    // SEAM-14 INV-AUZ-17: a system-only action is never effective for a tenant-home principal
+    if row.system_only && !system_home {
+        return Permission::Deny(Denied::SystemOnly);
+    }
+    if !p.active {
+        return Permission::Deny(Denied::Inactive);
+    }
+    if row.requires_reason && !t.reason_given {
+        return Permission::Deny(Denied::ReasonRequired);
+    }
+    // SEAM-14 INV-AUZ-16: a tenant-home principal acts only inside its own tenant; no binding carries it into another
+    if !system_home && p.home != PrincipalHome::Tenant(t.tenant) {
+        return Permission::Deny(Denied::NotPermitted);
+    }
+    let target = ResourceScope::Namespace(t.tenant, t.namespace);
+    let granted = bindings.iter().find(|b| {
+        let role = roles.iter().find(|r| &r.id == b.role.as_bytes());
+        b.principal == p.id
+            && b.active
+            && b.not_after_ns.is_none_or(|na| now_ns < na)
+            // SEAM-14 INV-AUZ-16: only the System scope or the target's own tenant chain, never another tenant's
+            && (b.scope == ResourceScope::System || b.scope.tenant() == Some(t.tenant))
+            && b.scope.contains(&target)
+            // SEAM-14 INV-AUZ-17: a System-scope binding or a system-only role never grants a tenant-home principal
+            && (system_home || b.scope != ResourceScope::System)
+            && role.is_some_and(|r| (system_home || !r.system_only) && r.allows(action))
+            && conditions_hold(&b.conditions, p, t, now_ns)
+    });
+    let grounds = match granted {
+        Some(b) => Grounds::Binding(b.binding),
+        // SEAM-14 OD-AUZ-30: (XO ruling) the target tenant's Active root holds an implicit Tenant-scope
+        // namespace.key-admin until S3 writes explicit bootstrap bindings
+        None if implicit_root
+            && p.home == PrincipalHome::Tenant(t.tenant)
+            && p.active_tenant_root_of == Some(t.tenant)
+            && roles
+                .iter()
+                .find(|r| r.id == crate::catalogue::ROLE_NAMESPACE_KEY_ADMIN)
+                .is_some_and(|r| r.allows(action)) =>
+        {
+            Grounds::ImplicitTenantRoot
+        }
+        None => return Permission::Deny(Denied::NotPermitted),
+    };
+    if p.assurance < row.min_assurance {
+        return Permission::StepUp(row.min_assurance);
+    }
+    Permission::Allow(grounds)
+}
+
+#[cfg(test)]
+#[path = "rbac_effective_tests.rs"]
+mod effective_tests;

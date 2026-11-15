@@ -453,7 +453,9 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        match start_and_serve(cfg, read).await {
+        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
+        // start grows it further (train-20261114T234830Z)
+        match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
@@ -996,6 +998,11 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
+                    start
+                        .bootstrap
+                        .as_ref()
+                        .map(crate::product_start::Checked::digest),
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
@@ -1660,6 +1667,7 @@ async fn start_and_serve(
             &cfg.pools,
             cfg.bed_plain_pools,
             cfg.small_record_lanes,
+            cfg.large_record_lanes,
             cfg.data_io,
             cfg.drive_writers,
             b,
@@ -1715,6 +1723,7 @@ async fn start_and_serve(
             rows,
             product_node,
             cfg.small_record_lanes,
+            cfg.large_record_lanes,
             data_io,
             host,
         ))
@@ -1782,6 +1791,11 @@ async fn start_and_serve(
     // step 8), then remove only our own socket files
     let _ = notifier.stopping();
     drop(acceptors);
+    // S6.23 planned leave (S6.22 design §5.2): the listeners are closed, so this node's pending one-sync publications
+    // get a bounded time to land and its window rows stop holding buckets on the other nodes (before the broker stops:
+    // the rows are written through it). A process that keeps no rows does nothing
+    #[cfg(feature = "bed-config-source")]
+    let _ = tokio::task::spawn_blocking(crate::exec::node_window::leave_at_stop).await;
     #[cfg(feature = "bed-config-source")]
     if let Some(b) = broker {
         b.stop();

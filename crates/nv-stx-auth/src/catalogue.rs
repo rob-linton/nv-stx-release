@@ -1,0 +1,192 @@
+//! The action and built-in role catalogues (SEAM-14 §3.9), hand-written for S4.7 slice S1 (WP-D3-07) from
+//! `schemas/records/auz/actions.v1.json` and `schemas/records/auz/roles-builtin.v1.json`; the SEAM-17 `xtask codegen`
+//! writes them later (OD-AUZ-09: `mgmt:` + the SEAM-17 operation name, never hand-spelled once codegen exists).
+//! `tests/auz_catalogue.rs` holds these tables equal to the two files, row for row.
+//!
+//! Both catalogues are append-only: a row is never renumbered, renamed or reused (a retired row stays, marked).
+//!
+//! One action and one role today, the ones the namespace security-profile route needs (SEAM-17 ruling (e), 14
+//! November 2026): `mgmt:namespaces.security_profile.update`, held by the built-in `namespace.key-admin` at its
+//! reserved [`ROLE_NAMESPACE_KEY_ADMIN`]. That role holds only that action and is never combined with `namespace.admin`
+//! in a preset (SEAM-14 §3.9 role table; [ARCH] storage and key administrators separate, MVP §18 L1321).
+
+use nv_stx_types::id::RoleId;
+
+/// (S4.7 slice 3) The bucket limits read on the S3 path (`GetBucketLimits`, SEAM-21 slice 1).
+pub const ACTION_GET_BUCKET_LIMITS: &str = "nvstx:GetBucketLimits";
+/// (S4.7 slice 3) The bucket limits change on the S3 path (`PutBucketLimits`, SEAM-21 slice 1).
+pub const ACTION_PUT_BUCKET_LIMITS: &str = "nvstx:PutBucketLimits";
+
+/// The namespace security-profile update route's action: `mgmt:` + SEAM-17 `namespaces.security_profile.update`.
+pub const ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE: &str =
+    "mgmt:namespaces.security_profile.update";
+
+/// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) The namespace rack-telemetry snapshot read:
+/// `mgmt:` + SEAM-17 `namespaces.observability.racks.read`. Held by the built-in `namespace.admin` only (never
+/// `namespace.key-admin`, never a system role), and today only a `namespace.admin` binding on the namespace grants it:
+/// the evaluator knows the built-in roles only (no custom-role record exists yet), so a binding to any other role ID
+/// grants nothing. A tenant reader holding it through a custom role bound on the namespace is OWED until custom-role
+/// records exist.
+pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.racks.read";
+
+/// SEAM-14 §3.9 `ScopeKind`: the kind of target an action applies to, and the kind of scope a role binds at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeKind {
+    System,
+    Tenant,
+    Namespace,
+    Bucket,
+    Prefix,
+    Object,
+    Node,
+    Console,
+}
+
+impl ScopeKind {
+    /// The catalogue spelling (`"namespace"`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Tenant => "tenant",
+            Self::Namespace => "namespace",
+            Self::Bucket => "bucket",
+            Self::Prefix => "prefix",
+            Self::Object => "object",
+            Self::Node => "node",
+            Self::Console => "console",
+        }
+    }
+}
+
+/// One `actions.v1.json` row (SEAM-14 §3.9 `ActionDescriptor`, less the audit class, which SEAM-18 registers with the
+/// route's audit kind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionRow {
+    /// The `ActionId` text.
+    pub id: &'static str,
+    pub scope_kind: ScopeKind,
+    /// Only System-home principals may hold it.
+    pub system_only: bool,
+    /// A reason must accompany its use.
+    pub requires_reason: bool,
+    /// The AAL required at use (a step-up when lower).
+    pub min_assurance: u8,
+    /// The approver must differ from the requester.
+    pub separation_of_duties: bool,
+    /// A data-plane action, never implied by a management role.
+    pub data_access: bool,
+}
+
+/// The action catalogue.
+pub static ACTIONS: &[ActionRow] = &[
+    ActionRow {
+        id: ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_GET_BUCKET_LIMITS,
+        scope_kind: ScopeKind::Bucket,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_PUT_BUCKET_LIMITS,
+        scope_kind: ScopeKind::Bucket,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+    ActionRow {
+        id: ACTION_NAMESPACE_RACKS_READ,
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
+];
+
+/// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
+/// IDs whose first fourteen bytes are zero, which a 128-bit CSPRNG draw (every custom RoleId, SEAM-02 §3.2) never
+/// yields in practice; `0x010D` follows the SEAM-14 §3.9 role table's order and no other built-in ID is assigned yet.
+pub const ROLE_NAMESPACE_KEY_ADMIN: [u8; 16] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0D];
+
+/// (S4.7 slice 3) The reserved RoleId of the built-in `namespace.admin`: fourteen zero bytes, then `01 0B` (row 11 of
+/// the SEAM-14 §3.9 role table, as `namespace.key-admin` is row 13).
+pub const ROLE_NAMESPACE_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
+
+/// One `roles-builtin.v1.json` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinRole {
+    /// The reserved RoleId bytes.
+    pub id: [u8; 16],
+    pub name: &'static str,
+    /// The scope kind the role is defined at (a binding may sit at a scope that contains it).
+    pub scope_kind: ScopeKind,
+    /// Only System-home principals may hold it.
+    pub system_only: bool,
+    /// Its action set.
+    pub actions: &'static [&'static str],
+    /// Roles a preset never combines it with.
+    pub never_combined_with: &'static [&'static str],
+}
+
+impl BuiltinRole {
+    /// Whether the role's action set holds `action`.
+    #[must_use]
+    pub fn allows(&self, action: &str) -> bool {
+        self.actions.contains(&action)
+    }
+}
+
+/// The built-in role catalogue.
+pub static BUILTIN_ROLES: &[BuiltinRole] = &[
+    BuiltinRole {
+        id: ROLE_NAMESPACE_KEY_ADMIN,
+        name: "namespace.key-admin",
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        actions: &[ACTION_NAMESPACE_SECURITY_PROFILE_UPDATE],
+        never_combined_with: &["namespace.admin"],
+    },
+    // S4.7 slice 3: the bucket-administration actions a live route decides through bindings today (the bucket limits);
+    // the set grows route by route, never with a data action (§3.9: management roles imply no data rights)
+    BuiltinRole {
+        id: ROLE_NAMESPACE_ADMIN,
+        name: "namespace.admin",
+        scope_kind: ScopeKind::Namespace,
+        system_only: false,
+        // (S4.21) plus the namespace rack-telemetry snapshot read (nv-stx7's ruling of 15 November 2026)
+        actions: &[
+            ACTION_GET_BUCKET_LIMITS,
+            ACTION_PUT_BUCKET_LIMITS,
+            ACTION_NAMESPACE_RACKS_READ,
+        ],
+        never_combined_with: &["namespace.key-admin"],
+    },
+];
+
+/// The catalogue row of `id`, if any.
+#[must_use]
+pub fn action(id: &str) -> Option<&'static ActionRow> {
+    ACTIONS.iter().find(|a| a.id == id)
+}
+
+/// The built-in role `id`, if any.
+#[must_use]
+pub fn builtin_role(id: &RoleId) -> Option<&'static BuiltinRole> {
+    BUILTIN_ROLES.iter().find(|r| &r.id == id.as_bytes())
+}

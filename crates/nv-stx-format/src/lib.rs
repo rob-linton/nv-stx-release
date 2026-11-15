@@ -15,6 +15,8 @@
 
 pub mod crc32c;
 pub mod desc;
+#[cfg(feature = "ec-provisional")]
+pub mod ec_fragment;
 pub mod error;
 pub mod locator;
 pub mod manifest;

@@ -33,11 +33,13 @@ nv-stx-types         = { workspace = true }
 rustix               = { workspace = true }
 # S6.29: the one WARN when a pool's filesystem refuses direct I/O (SEAM-18 owns the fields); already [library]
 tracing              = { workspace = true }
+# OD-PF-16 (SEAM-04 §3.7): the seal index digest (SHA-256 over the entry array); [library], already linked into
+# nv-stx-storage
+aws-lc-rs            = { workspace = true }
 
 # WP-M0-12 test tooling (MASTER_PLAN §9.2.5: probes live under the real crate's examples/, never a product binary).
 # Dev-dependencies only: nothing here enters the CP-014 library or the nv-stx-storage artifact.
 [dev-dependencies]
-aws-lc-rs  = { workspace = true }   # tests/discovery_io.rs: sha256 of the committed window-5 capture (harness check)
 serde_json = { workspace = true }
 # D36 WP-D0-15 S4a: tests/lane_alloc.rs proves the lane's body path allocation-free (SEAM-01 0.18, CT-WS-56; T layer,
 # dev-dependency only, so no release graph links it).
@@ -55,6 +57,9 @@ failpoints = []
 # Option (A) (small-put-parity.md): the segment scan keeps each record's OBJECT_META TLV, so the committed objects
 # can be listed from the blocks (`XfsStore::scan_object_meta_blocking`). Enabled by nv-stx-storage's data path.
 object-meta = ["nv-stx-format/object-meta"]
+# S4.12b C0 (SEAM-04 §3.12; the owner's format-advance ruling, 15 Nov 2026): the store reads, scans, seals and relocates
+# kind-3 EC parity records (EC_FRAGMENT, EC_ESCROW). Enabled by nv-stx-storage's data path, as object-io's is.
+ec-provisional = ["nv-stx-format/ec-provisional"]
 
 [[example]]
 name = "xfs-durability-probe"

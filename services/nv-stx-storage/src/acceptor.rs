@@ -582,16 +582,15 @@ impl FeedState {
 
 /// WP-D3-17 L2b: the `STATUS=` part naming the revocation feed's advisories (`revocation_feed_stale`, the lifetime
 /// check's, `revocation_feed_unconfigured`), empty when there are none. An advisory never makes storage not ready (the
-/// SEAM-19 key owner's condition (a)); display only until S4.17's q122 follow-up (owner nv-stx7, XO ruling of 14
-/// November 2026) carries them into the agent's `data.advisories`, so a stale feed on storage shows in
-/// `GET /v1/readiness`.
+/// SEAM-19 key owner's condition (a)). S4.17's q122 follow-up: the agent reads them back from this unit's
+/// `StatusText` into `GET /v1/readiness` `data.advisories` (`AdvisoryCode::status_part`/`from_status`).
 pub(crate) fn feed_status(state: &FeedState) -> String {
     let r = state.advisories();
     if r.is_empty() {
         String::new()
     } else {
-        let names: Vec<&str> = r.iter().map(|a| a.as_str()).collect();
-        format!("; advisories: {}", names.join(", "))
+        // S4.17: the one form the agent reads back into `GET /v1/readiness` `data.advisories`
+        format!("; {}", AdvisoryCode::status_part(&r))
     }
 }
 
@@ -634,7 +633,8 @@ impl core::fmt::Debug for OwnAdmission {
 #[cfg_attr(not(feature = "data-path"), allow(dead_code))]
 impl OwnAdmission {
     /// Storage's admission if its own decision verifies now, `Err` (logged at warn with the generation and the
-    /// reason) when it expired, the running feed revokes it or is not installed or stale, or it no longer verifies.
+    /// reason) when it expired, the running feed's applied entries revoke it, or it no longer verifies. A stale feed is
+    /// the watch's alert, never a refusal (q122, WP-D3-17 L2b).
     /// Time is the identity's clock: on a bed [`bed_system_clock`], the SEAM-13 §3.15a stand-in for trusted time.
     pub(crate) fn admitted_now(
         &self,

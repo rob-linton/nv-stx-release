@@ -18,7 +18,7 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -368,8 +368,12 @@ pub(crate) struct DataPath {
     pub(crate) drives: Arc<DriveSet<OpenPool>>,
     /// In `drives`' pool order.
     pools: Vec<PoolData>,
-    /// S6.27: the node-wide round-robin a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object.
+    /// S6.27: the node-wide rotation cursor a PUT's home pool `h` is drawn from, so whole-object PUTs rotate per object;
+    /// WP-D3-05 slice 1: CP-013's headroom pick turns it among the pools with near-best room. It counts every pick.
     next_start: AtomicUsize,
+    /// WP-D3-05 slice 1: the picks among more than one pool that fell back to the plain rotation (no pool's capacity
+    /// known with room); touched only then, so the PUT path's one shared counter stays `next_start`.
+    homes_round_robin: AtomicU64,
     /// S6.27: the drive write variant every PUT's records take (variant (ii) `Batch` by default; the bed's
     /// `bed_stripe` chooses `Record` for its A/B).
     stripe: StripeMode,
@@ -414,11 +418,18 @@ impl DataPath {
         write_scopes(&self.pools, ctx, capability)
     }
 
-    /// S6.27: the next home index `h` into `n` write scopes (`n` > 0).
-    fn home(&self, n: usize) -> usize {
-        self.next_start
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n.max(1)
+    /// S6.27: the next home index `h` into `scopes` (non-empty). WP-D3-05 slice 1: CP-013's headroom pick over the
+    /// pools' last capacity readings, turned by the node-wide cursor; the plain rotation when no pool is known with room.
+    fn home<T>(&self, scopes: &[(DriveId, T)]) -> usize {
+        let cursor = self
+            .next_start
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pick = placement::home_of(&self.pools, scopes, std::time::Instant::now(), cursor);
+        if scopes.len() > 1 && placement::is_round_robin(&pick) {
+            self.homes_round_robin
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        pick.index
     }
 
     /// The kernel WRITE store scope of a request on its home pool `h` (S6.27: the node-wide rotation over the pools
@@ -429,7 +440,7 @@ impl DataPath {
         capability: [u8; 16],
     ) -> Result<StoreScope, placement::WriteRefusal> {
         let mut scopes = self.write_scopes(ctx, capability)?;
-        let h = self.home(scopes.len());
+        let h = self.home(&scopes);
         Ok(scopes.swap_remove(h).1)
     }
 }
@@ -716,6 +727,9 @@ pub(crate) struct ExecHost<S: ExecSource> {
     /// `data-path`, and both DELETE arms read the list through [`withdraw_list`] in every build (the XO's S6.23 HIGH of
     /// 12 November 2026: a product DELETE withdraws too).
     given_up: Arc<super::bench_replay::GivenUp>,
+    /// S6.23 restart replay: the buckets of answered PUTs the start's replay left unpublished for a later start, emptied
+    /// at each attempt; a cluster node's window rows keep them listed ([`super::bench_replay::LeftUnpublished`]).
+    left_unpublished: Arc<super::bench_replay::LeftUnpublished>,
     /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
@@ -976,6 +990,7 @@ impl<S: ExecSource> ExecHost<S> {
             index: None,
             bench: None,
             given_up: Arc::default(),
+            left_unpublished: Arc::default(),
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             metering: nv_stx_kernel::resources::metering::Metering::Disabled,
             pre_publish: None,
@@ -1208,6 +1223,8 @@ impl<S: ExecSource> ExecHost<S> {
         // q87 MP2b: CP-017's upload gate waits for the local window (an answered one-sync Complete is published first)
         if let Some(b) = &bench {
             self.reclaim.set_window(Arc::clone(b));
+            // S6.23 (review M4): a live writer-lock refusal is noted where both DELETE arms read their withdraw list
+            b.set_given_up(Arc::clone(&self.given_up));
         }
         self.bench = bench;
         self
@@ -1358,9 +1375,13 @@ impl<S: ExecSource> ExecHost<S> {
             rt: self.rt.clone(),
         });
         let windows = Arc::new(NodeWindows::new(node, port));
+        // S6.23 restart replay: before any rewrite, the buckets the replay left unpublished stay held
+        windows.hold_replayed(self.left_unpublished.take());
         windows.ready();
         bench.set_window(Arc::clone(&windows));
         let pending: Arc<dyn PendingPlaces + Send + Sync> = Arc::clone(bench) as _;
+        // S6.23: the stop's planned leave works on these rows
+        super::node_window::leave_on_stop(&windows, &pending);
         // the settle runs on the window's own thread: this caller may be inside the runtime (pilot review HIGH-1)
         if spawn_ticks(windows, pending, namespaces).is_err() {
             tracing::error!(
@@ -1510,6 +1531,7 @@ impl<S: ExecSource> ExecHost<S> {
                 }),
                 link: Box::new(move |entry, carrier| read_link(node, cap, entry, carrier)),
                 given_up: Arc::clone(&self.given_up),
+                left: Arc::clone(&self.left_unpublished),
             };
             let found = metas.len();
             let holds = Unpublished::of(&metas);
@@ -1543,9 +1565,9 @@ impl<S: ExecSource> ExecHost<S> {
                     refused = n.refused,
                     quarantined = n.quarantined,
                     segments = scanned.len(),
-                    "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, or a bucket not \
-                     Active) or quarantined; their segments stay off the replay floor and every start replays them \
-                     again"
+                    "BENCH REPLAY: answered PUTs were refused (no live namespace view or stand-in, a bucket not \
+                     Active, or a writer lock) or quarantined; their segments stay off the replay floor and every \
+                     start replays them again"
                 );
             }
             tracing::warn!(
@@ -1842,6 +1864,8 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             // retried with backoff until one succeeds (review M3, raised to HIGH): nothing is served meanwhile
             let (scopes, upto) = super::bench_ack::replay_until_done(
                 |quarantine| {
+                    // S6.23: only the attempt that succeeds names the buckets it left unpublished
+                    self.left_unpublished.clear();
                     std::thread::scope(|s| {
                         s.spawn(|| {
                             // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
@@ -1970,9 +1994,18 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
             drives,
             pools,
             next_start: AtomicUsize::new(0),
+            homes_round_robin: AtomicU64::new(0),
             stripe: self.stripe,
             drive_writers: self.drive_writers,
         });
+        // WP-D3-05 slice 1: keep the pools' capacity readings fresh for the PUT home pick (only with placement rows)
+        if self
+            .data
+            .get()
+            .is_some_and(|d| d.pools.iter().any(|p| p.placement.is_some()))
+        {
+            placement::spawn_capacity_refresh(Arc::downgrade(&self.data));
+        }
     }
 
     fn stage_sources(&self) -> Vec<StageSource> {
@@ -2323,6 +2356,44 @@ pub(crate) fn withdraw_list(
     given_up.of(bucket, key)
 }
 
+/// S6.23 (review M4): a DeleteBucket of `bucket` on this node while it holds an answered PUT this process keeps
+/// unpublished for a later start (quarantined, refused at the start's replay, or refused live by a writer lock; not yet
+/// withdrawn by a DELETE of its key). CP-019's emptiness probe reads published heads only, so it would delete the bucket
+/// and that start could never publish the write (its context refused: the bucket not `Active`): an acked write lost.
+///
+/// # Errors
+/// `MD_BUCKET_NOT_EMPTY` (409 BucketNotEmpty): the bucket holds an acknowledged object.
+pub(crate) fn kept_bucket_gate(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if given_up.holds_bucket(bucket) {
+        return Err(NvStxError::builder(md::MD_BUCKET_NOT_EMPTY).build());
+    }
+    Ok(())
+}
+
+/// S6.25 slice 1 (review M1, re-graded HIGH: an acked write lost): a PutBucketVersioning of `bucket` on this node while
+/// it holds an answered PUT this process keeps unpublished for a later start (the [`kept_bucket_gate`] set). Its
+/// ticket is released, so [`super::bench_ack::versioning_drain`] cannot wait for it; if the change committed, a later
+/// PUT of its key could publish first and that start's replay would call the kept write Superseded and drop it, an
+/// acknowledged version S3 versioning keeps as noncurrent. Refused uncommitted until a start publishes it (or a DELETE of
+/// its key withdraws it).
+///
+/// # Errors
+/// `MD_CONFLICT` (retry with backoff, effect none): the bucket holds an acknowledged write not yet published.
+pub(crate) fn kept_versioning_gate(
+    given_up: &super::bench_replay::GivenUp,
+    bucket: BucketId,
+) -> Result<(), NvStxError> {
+    if given_up.holds_bucket(bucket) {
+        return Err(NvStxError::builder(md::MD_CONFLICT)
+            .effect(Effect::None)
+            .build());
+    }
+    Ok(())
+}
+
 /// q79 C5: the chunks of each given-up chained PUT in `withdraw`, each under a kernel-minted `gc.handoff` event ID
 /// (SEAM-02 0x0022) and the DELETE's advisory time; `None` on an entropy failure, which refuses the DELETE (never a
 /// substitute ID, SEAM-02 INV-DM-24).
@@ -2599,7 +2670,8 @@ fn settle_floor(
 /// PUT took a ticket, and before the close, so after the wait every carrier in them is settled. Only then are they added
 /// to their allocation's floor. A wait that runs out, or a write that fails, keeps them for the next pass; a process
 /// that stops first leaves them to the next start's scan. With no bench state no PUT carries an OBJECT_META, so
-/// nothing is waited for.
+/// nothing is waited for. S6.23: a namespace with an answered PUT a writer lock refused after its answer settled but
+/// unpublished ([`super::bench_ack::BenchAck::floor_holds`]) adds nothing to its floor for the rest of the process.
 ///
 /// S6.27 (SEAM-04 owner's Q2): every pool keeps its own floor: each pool's closed segments are taken from that pool and
 /// settled on its own allocations (`per_pool[i]` is pool `i` of `drives`), never one floor for the set.
@@ -2645,6 +2717,16 @@ fn spawn_replay_floor(
                             .map(|(_, s)| *s)
                             .collect();
                         if segs.is_empty() {
+                            continue;
+                        }
+                        // S6.23 (review MED-3, raised to HIGH): a writer lock refused an answered PUT of this
+                        // namespace after its answer; its ticket was released, but its carrier is unpublished. The
+                        // namespace's segments never join the floor in this process (dropped from the pass, not kept),
+                        // so the next start's replay reads and publishes it
+                        if bench
+                            .as_ref()
+                            .is_some_and(|b| b.floor_holds(&a.tenant, &a.namespace))
+                        {
                             continue;
                         }
                         let held = replay_read_scope(a, cap)
@@ -3517,9 +3599,9 @@ impl<S: ExecSource> SessionExec<S> {
                 return code(RpcStatus::Failed, r.code());
             }
         };
-        // S6.27: the PUT's home pool `h`, from the node-wide rotation: a single-record, inline, held or stream-lane PUT
+        // S6.27: the PUT's home pool `h` (WP-D3-05: CP-013's headroom pick, else the node-wide rotation): a single-record, inline, held or stream-lane PUT
         // lands wholly there, a striped one starts there (record or batch 0), and its RECLAIM scope is that pool's
-        let h = data.home(scopes.len());
+        let h = data.home(&scopes);
         let Some((home, store_scope)) = scopes.get(h).cloned() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
@@ -3527,15 +3609,16 @@ impl<S: ExecSource> SessionExec<S> {
         // segment generations under it, and only for a PUT abandoned before its publication began
         let reclaim = data.store_scope_on(&home, &a.ctx, cap, StoreOps::RECLAIM);
         // S6.27 (the XO's default write path, any pool count): every PUT's records go through the drives' own writer
-        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more
-        // than one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
-        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool
-        // S4.12 slice 1: with `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation
-        let ec = self
-            .host
-            .ec
-            .as_ref()
-            .and_then(|e| super::ec::plan(e, &*data.drives, &scopes, h, a.placement));
+        // threads, never inline on this task, spread over the pools taking the namespace's writes when it has more than
+        // one record and is not on a stream lane (the ingest's `set_stripe` applies the plan only where it may)
+        // `drive_writers = false`: no plan, so the PUT writes inline through its home pool S4.12 slice 1: with
+        // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
+        // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
+        let ec = self.host.ec.as_ref().map(|e| {
+            super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
+                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
+            })
+        });
         let stripe = data
             .drive_writers
             .then(|| drive_plan(&*data.drives, scopes, h, data.stripe));
@@ -4330,6 +4413,17 @@ impl<S: ExecSource> SessionExec<S> {
                 return failure(status, &e);
             }
         };
+        // S6.23 (review M4): after the gate (its fence and its pending check: a live refusal is noted before its ticket
+        // is released), an answered PUT this process keeps unpublished for a later start
+        if let Err(e) = kept_bucket_gate(&self.host.given_up, bucket) {
+            let status = engine_status(&e);
+            tracing::warn!(
+                status = status.name(),
+                code = %e.code(),
+                "exec: DeleteBucket refused: the bucket holds an answered PUT this node keeps unpublished for a later start"
+            );
+            return failure(status, &e);
+        }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
@@ -4803,6 +4897,31 @@ impl<S: ExecSource> SessionExec<S> {
         let Some(to) = super::versioning::requested(document) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // S6.25 slice 1: one-sync PUTs answered while the bucket was unversioned publish before the change commits, and
+        // its later PUTs take two-sync, so none is ever superseded and dropped under versioning
+        if let Err(e) = self.host.rt.block_on(super::bench_ack::versioning_drain(
+            self.host.bench.as_deref(),
+            self.host
+                .replayed
+                .load(std::sync::atomic::Ordering::Acquire),
+            bucket,
+            md_scope.deadline(),
+        )) {
+            let status = engine_status(&e);
+            tracing::info!(status = status.name(), code = %e.code(), "exec: bucket versioning refused before its commit (pending one-sync publications)");
+            return failure(status, &e);
+        }
+        // review M1 (as DeleteBucket's M4): after the drain (a live refusal is noted before its ticket is released), an
+        // answered PUT this process keeps unpublished for a later start
+        if let Err(e) = kept_versioning_gate(&self.host.given_up, bucket) {
+            let status = engine_status(&e);
+            tracing::warn!(
+                status = status.name(),
+                code = %e.code(),
+                "exec: bucket versioning refused: the bucket holds an answered PUT this node keeps unpublished for a later start"
+            );
+            return failure(status, &e);
+        }
         let Ok(commit_id) = ids::mint::<Storage, CommitKind>(&mut OsEntropy::new()) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
@@ -4934,6 +5053,14 @@ impl<S: ExecSource> SessionExec<S> {
             withdraw_chunks: &withdraw_chunks,
             versioning,
             marker_generation,
+            // S4.6 (SEAM-06 §3.14.2): the GOVERNANCE bypass only from the verified token, which the lb kernel minted
+            // with RETENTION_BYPASS for a version DELETE whose second SEAM-14 decision allowed it (K2 refuses it on a
+            // key DELETE); the provider still refuses a hold and COMPLIANCE
+            bypass_governance: a
+                .capability
+                .body()
+                .ops
+                .contains(nv_stx_auth::capability::CapOps::RETENTION_BYPASS),
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let done = delete_commit(

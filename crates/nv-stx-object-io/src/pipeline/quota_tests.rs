@@ -468,6 +468,7 @@ fn deletes_free_and_growth_found_at_commit_is_refused() {
             now_ns: 1_762_000_000_000_000_000,
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],

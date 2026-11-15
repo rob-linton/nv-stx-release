@@ -318,10 +318,18 @@ fn seal_index_truncations_and_entry_rules() {
     }
     let (s, b, ix) = (seg(), block(), index());
     verify_seal(&s, &b, &ix, 24576).unwrap();
+    // S4.12b C0: a kind-3 EC parity record is listed by a build that reads EC_FRAGMENT, and refused by any other
+    let mut parity = ix.clone();
+    parity.entries[0].kind = 3;
+    assert_eq!(
+        verify_seal(&s, &b, &parity, 24576).is_ok(),
+        cfg!(feature = "ec-provisional"),
+        "kind 3 in the seal index"
+    );
     let cases: [Case<SealIndexV1>; 5] = [
         (
-            "EC kind",
-            |x| x.entries[0].kind = 3,
+            "EC stripe descriptor kind",
+            |x| x.entries[0].kind = 4,
             "PF_FORMAT_UNSUPPORTED",
         ),
         ("kind 0", |x| x.entries[0].kind = 0, "PF_FORMAT_UNSUPPORTED"),
