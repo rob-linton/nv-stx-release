@@ -2043,4 +2043,182 @@ mod tests {
             "a client never becomes a master"
         );
     }
+
+    /// WP-D0-01 (S1.1) generic baseline as one guarded plan (lane nv-stx2, 15 November 2026): the EC2 runbook's §3
+    /// steps 2-4 and 6 (`tests/benchmarks/m0/EC2-RUNBOOK.md`) in its order, on the S1.19 session's node before any core
+    /// is installed. The clock (step 1) is the plan's own probe. Its target is the S1.19 row's node (the register, an
+    /// independent source), its inline mapping is main's EC2 mapping, and the workload only reads the host and writes
+    /// under its own scratch directory.
+    #[test]
+    fn wp_d0_01_baseline_plan_follows_the_ec2_runbook_and_is_read_only() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dir = root.join("benchmarks/dev0/runs");
+        let path = dir.join("dev0-wp-d0-01-baseline-generic-x86_64-1.plan.json");
+        let path = path.to_str().unwrap();
+        let plan = read_plan(path).unwrap();
+        let probe_plan = read_plan(
+            dir.join("dev0-wp-d0-03-probe-generic-x86_64-1.plan.json")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        // the target: the S1.19 row's "One <type> node"
+        let register =
+            std::fs::read_to_string(root.join("benchmarks/m0/APPROVAL-REGISTER.md")).unwrap();
+        let row = register
+            .lines()
+            .find(|l| l.contains("PR/register-s119-x86-session"))
+            .expect("the S1.19 x86 session row is in the approval register");
+        let words: Vec<&str> = row.split_whitespace().collect();
+        let node_type = words
+            .windows(3)
+            .find(|w| w[0] == "One" && w[2] == "node")
+            .map(|w| w[1])
+            .expect("the S1.19 row names `One <type> node`");
+        let it = plan.target.as_ref().unwrap().instance_type.clone().unwrap();
+        assert_eq!(
+            it, node_type,
+            "the baseline plan does not target the S1.19 node"
+        );
+        // a definition: refused for missing provenance only; with provenance valid, and the preflight admits the
+        // node's type and refuses another
+        let err = load_host_plan(path).unwrap_err();
+        assert!(err.contains("needs build provenance"), "{err}");
+        let mut g = plan.clone();
+        interim_provenance(&mut g);
+        assert_eq!(validate_plan(&g, Target::GenericHost), Ok(()));
+        apply_instance_store_models(&mut g, vec!["Amazon EC2 NVMe Instance Storage".into()]);
+        for (product, admitted) in [(it.as_str(), true), ("c7i.16xlarge", false)] {
+            let out: &'static str = Box::leak(
+                format!(
+                    "write_cache=write back\nmodel={IS_RAW}\nproduct_name={product}\nvirt=amazon\n"
+                )
+                .into_boxed_str(),
+            );
+            let mut bed = Bed {
+                out,
+                status: Some(0),
+                calls: 0,
+            };
+            let mut p = g.clone();
+            assert_eq!(
+                host_preflight(&mut p, &mut bed).is_ok(),
+                admitted,
+                "baseline on {product}"
+            );
+        }
+        assert_eq!(plan.qualifies, vec!["WP-D0-01".to_owned()]);
+        assert!(plan.ct_ids.is_empty() && plan.level.is_generic_host());
+        assert!(plan.pin.is_none() && plan.provenance.is_none());
+        // the clock first (runbook step 1): the same staged clock-preflight probe as WP-D0-03's
+        assert_eq!(plan.probes.len(), 1);
+        assert_eq!(plan.probes[0].argv, probe_plan.probes[0].argv);
+        let names = |p: &nv_stx_testkit::runner::RunPlan| {
+            p.artifacts
+                .iter()
+                .map(|a| (a.name.clone(), a.local.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&plan), names(&probe_plan));
+        // read-only: no data disk, no unit, no root, nothing that changes a device or a mount
+        let gd = &plan.guard;
+        assert!(!gd.uses_data_disk && gd.data_mount.is_none());
+        assert!(gd.stop_units.is_empty() && gd.created_units.is_empty());
+        assert_eq!(gd.workload.len(), 3);
+        assert_eq!(gd.workload[..2], ["/bin/sh", "-c"]);
+        let sh = gd.workload[2].as_str();
+        for bad in [
+            "sudo",
+            "mkfs",
+            "mount",
+            "wipefs",
+            "dd ",
+            "rm ",
+            "systemctl",
+            "losetup",
+            "parted",
+            "nvme ",
+            "chown",
+            "chmod",
+            "tee",
+        ] {
+            assert!(!sh.contains(bad), "the baseline workload runs `{bad}`");
+        }
+        let out = format!("{}/out", plan.scratch_dir);
+        assert!(sh.starts_with(&format!("set -u; O={out}; ")), "{sh}");
+        // every redirect writes under $O (the scratch directory's out/)
+        for (i, _) in sh.match_indices('>') {
+            let target = sh[i + 1..].trim_start_matches('>').trim_start();
+            assert!(
+                target.starts_with("$O/") || target.starts_with("$M") || target.starts_with("&1"),
+                "a redirect outside the scratch directory: {}",
+                &target[..target.len().min(40)]
+            );
+        }
+        // the inline mapping is main's EC2 mapping
+        let mapping = std::fs::read_to_string(
+            root.join("../schemas/config/presets/ec2-generic-host.v1.toml"),
+        )
+        .unwrap();
+        let line = mapping
+            .lines()
+            .find(|l| l.starts_with("instance_store_model_strings"))
+            .expect("main's EC2 mapping line");
+        assert!(
+            sh.contains(&format!("'{line}' > $M")),
+            "the inline mapping is not main's: {line}"
+        );
+        // the runbook's order: health pre, facts, classify every namespace, snapshot, idle, snapshot, snapdiff, health post
+        let order = [
+            "./host-facts health --out $O --phase pre",
+            "./host-facts facts --out $O/facts --mapping $M",
+            "for d in /dev/nvme*n1; do ./host-facts classify $d --mapping $M",
+            "./host-facts snapshot --out $O/before.json",
+            "sleep ",
+            "./host-facts snapshot --out $O/after.json",
+            "./host-facts snapdiff $O/before.json $O/after.json",
+            "./host-facts health --out $O --phase post",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|s| {
+                sh.find(s)
+                    .unwrap_or_else(|| panic!("the workload lacks `{s}`"))
+            })
+            .collect();
+        assert!(
+            at.windows(2).all(|w| w[0] < w[1]),
+            "out of the runbook's order: {at:?}"
+        );
+        // the idle window: at most 30 minutes (runbook step 4), inside the guard's maximum with room for the steps
+        let idle: u64 = sh[at[4] + "sleep ".len()..]
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!((60..=1800).contains(&idle), "idle {idle} s");
+        assert!(
+            gd.max_duration_s >= idle + 120,
+            "max {} s for idle {idle} s",
+            gd.max_duration_s
+        );
+        // the pass marker is the one the script prints only when snapdiff found no gate change
+        let done = plan
+            .assertions
+            .iter()
+            .find_map(|a| match a {
+                nv_stx_testkit::runner::AssertionSpec::StdoutContains { text, .. } => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("a stdout-contains assertion");
+        assert_eq!(done, "nv-stx-d0-01-baseline-done snapdiff=0");
+        assert!(
+            sh.ends_with("echo nv-stx-d0-01-baseline-done snapdiff=$r; exit $r"),
+            "{sh}"
+        );
+    }
 }
