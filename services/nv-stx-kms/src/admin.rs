@@ -13,10 +13,12 @@
 //!    authority and `KmsMemberId`, the replay cache), then `handle_admin` under the store's write lock: op 0x0225
 //!    (destruction) or op 0x0222 (`RevokeKey`: the version is `Revoked` and its `RevocationRecord` commits in that
 //!    entry, so every later `kms.local` grant is refused), op 0x0220 (`RotateKey`) or op 0x0228 (read-only: `GetKey`,
-//!    the lineage's version numbers and states, or `ListKeys`, the namespace's lineages). Every request that passed
-//!    verification has its nonce persisted before the answer (kms-core, state family 0x41).
+//!    the lineage's version numbers and states, or `ListKeys`, the namespace's lineages), or op 0x0201
+//!    (`RegisterSecurityDomain`: the security domain and its default suite, and optionally one BEP; WP-M0-20 task 4c
+//!    slice 2c). Every request that passed verification has its nonce persisted before the answer (kms-core, state
+//!    family 0x41).
 //! 4. One `KmsAdminResult`: on success status 0, the entry's audit index, an empty body (op 0x0228: its
-//!    `GetKeyAnswer` or `ListKeysAnswer`); on a refusal status 1 and the
+//!    `GetKeyAnswer` or `ListKeysAnswer`; op 0x0201: its `RegisterSecurityDomainResult`); on a refusal status 1 and the
 //!    SEAM-20 code name only (empty body, no approval, audit index 0), so two refusals with the same code are the same
 //!    bytes: an unknown key and another namespace's key answer alike (`AUZ_NOT_FOUND`).
 //!
@@ -81,10 +83,10 @@ use nv_stx_identity::revocation::{FEED_CAP, MAX_MEMBER_KEYS, RevocationView};
 use nv_stx_identity::signing::LeafRevocation;
 use nv_stx_kms_core::admin::{
     AdminOutcome, AdminRefusal, DestroyOutcome, DestroyStandIns, ReplayCache, VerifyEnv,
-    handle_admin, open_admin_replay, verify_admin_request,
+    handle_admin_with, open_admin_replay, verify_admin_request,
 };
 use nv_stx_kms_core::state::VersionCreate;
-use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
+use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord, NamespaceKeyDomainRecord};
 use nv_stx_kms_core::state::store::NamespaceRoots;
 use nv_stx_kms_proto::admin::{Body, KmsAdminResult, STATUS_OK, STATUS_REFUSED};
 use nv_stx_kms_proto::keyref::KeyRef;
@@ -143,17 +145,74 @@ fn software_successor(
     cur: &KeyVersionRecord,
     next: &KeyRef,
 ) -> Option<VersionCreate> {
+    use nv_stx_kms_core::custody::KMS_KWP_CTX_V1;
+    software_kek(roots, next, cur.export_permitted, "rotation", |nrk| {
+        cur.wrapped_under == Some(*nrk) && cur.wrap_alg == KMS_KWP_CTX_V1
+    })
+}
+
+/// Serve's first-key rule for a security domain op 0x0201 adds (XO rulings of 13 Nov 2026, 2c extension): version 1
+/// of its new lineage is a fresh KEK from CP-022 wrapped under the namespace's NRK (the NRK the key domain record
+/// names), never exported (pool mode only). `None` (refused `ERR_UNSUPPORTED`, nothing written) when the namespace has
+/// no roots here (a decision-only or restored domain), its roots are not the record's NRK, or custody fails.
+pub(crate) fn first_key(
+    roots: &NamespaceRoots,
+    domain: &NamespaceKeyDomainRecord,
+    first: &KeyRef,
+) -> Option<VersionCreate> {
+    software_first_key(roots, domain, first)
+}
+
+#[cfg(feature = "provider-cp-022")]
+fn software_first_key(
+    roots: &NamespaceRoots,
+    domain: &NamespaceKeyDomainRecord,
+    first: &KeyRef,
+) -> Option<VersionCreate> {
+    software_kek(roots, first, false, "security domain", |nrk| {
+        *nrk == domain.nrk
+    })
+}
+
+/// Without CP-022 linked, no first key version is made (fail closed).
+#[cfg(not(feature = "provider-cp-022"))]
+fn software_first_key(
+    _roots: &NamespaceRoots,
+    _domain: &NamespaceKeyDomainRecord,
+    _first: &KeyRef,
+) -> Option<VersionCreate> {
+    None
+}
+
+/// A fresh KEK for `next` under its namespace's NRK, if `nrk_ok` accepts that NRK (SEAM-22 §3.4, INV-KMS-04: generated,
+/// never derived).
+#[cfg(feature = "provider-cp-022")]
+fn software_kek(
+    roots: &NamespaceRoots,
+    next: &KeyRef,
+    export_permitted: bool,
+    op: &'static str,
+    nrk_ok: impl FnOnce(&KeyRef) -> bool,
+) -> Option<VersionCreate> {
     use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
     use nv_stx_kms_core::custody::{
         CustodyProviderId, KMS_KWP_CTX_V1, NamespaceSession, ProviderCredentialRef,
         ProviderOperation, ProviderResult, kek_wrap_context,
     };
     let scope = next.domain().scope();
-    let (nrk, slot) = roots.nrk_slot(scope)?;
-    if cur.wrapped_under != Some(*nrk) || cur.wrap_alg != KMS_KWP_CTX_V1 {
+    let Some((nrk, slot)) = roots.nrk_slot(scope) else {
         tracing::warn!(
             code = "ERR_UNSUPPORTED",
-            "rotation: the current version is not wrapped under this namespace's NRK"
+            op,
+            "no roots are held here for this namespace"
+        );
+        return None;
+    };
+    if !nrk_ok(nrk) {
+        tracing::warn!(
+            code = "ERR_UNSUPPORTED",
+            op,
+            "the key is not wrapped under this namespace's NRK"
         );
         return None;
     }
@@ -173,12 +232,12 @@ fn software_successor(
             material: KeyMaterialRef::Software { blob },
             wrap_alg: KMS_KWP_CTX_V1,
             wrapped_under: Some(*nrk),
-            export_permitted: cur.export_permitted,
+            export_permitted,
         }),
         Ok(_) => None,
         Err(e) => {
             // SEAM-22 INV-KMS-30: the custody error names no key byte
-            tracing::warn!(code = "ERR_UNSUPPORTED", error = %e, "rotation: CP-022 KEK generation failed");
+            tracing::warn!(code = "ERR_UNSUPPORTED", op, error = %e, "CP-022 KEK generation failed");
             None
         }
     }
@@ -632,14 +691,17 @@ fn outcome_label(o: &AdminOutcome) -> &'static str {
         AdminOutcome::Rotated { .. } => "rotated",
         AdminOutcome::Key(_) => "key-read",
         AdminOutcome::Keys(_) => "keys-listed",
+        AdminOutcome::Registered(_) => "security-domain-registered",
     }
 }
 
-/// The success body: op 0x0228's `GetKeyAnswer` or `ListKeysAnswer`, empty for every other op.
+/// The success body: op 0x0228's `GetKeyAnswer` or `ListKeysAnswer`, op 0x0201's `RegisterSecurityDomainResult`, empty
+/// for every other op.
 fn outcome_body(o: &AdminOutcome) -> Result<Vec<u8>, &'static str> {
     let encoded = match o {
         AdminOutcome::Key(view) => view.answer().encode_body(),
         AdminOutcome::Keys(list) => list.answer().encode_body(),
+        AdminOutcome::Registered(r) => r.answer().encode_body(),
         _ => return Ok(Vec::new()),
     };
     encoded.map(|b| b.to_vec()).map_err(|_| "ERR_INTERNAL")
@@ -750,10 +812,16 @@ fn run(svc: &Service, request: &[u8]) -> Result<(AdminOutcome, u64), &'static st
     }
     .map_err(|e| refusal_code(&e))?;
     let mut store = auth.store_mut().map_err(|_| "ERR_INTERNAL")?;
-    // op 0x0225 (destruction), 0x0222 (RevokeKey) or 0x0220 (RotateKey), by the op the verified assertion bound
-    let out = handle_admin(&mut store, verified, &|cur, next| {
-        successor(&auth.roots, cur, next)
-    });
+    // op 0x0225 (destruction), 0x0222 (RevokeKey), 0x0220 (RotateKey), 0x0228 (GetKey/ListKeys) or 0x0201
+    // (RegisterSecurityDomain: no run-time key domain is made here, a local-software domain's roots need ARR; a new
+    // security domain's first key version is a fresh KEK under the namespace's NRK), by the op the verified assertion
+    // bound
+    let out = handle_admin_with(
+        &mut store,
+        verified,
+        &|cur, next| successor(&auth.roots, cur, next),
+        &|domain, first| first_key(&auth.roots, domain, first),
+    );
     drop(store);
     // the handler wrote at `index` (the op's transaction or its nonce alone); a later entry starts above it
     *applied = index;

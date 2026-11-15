@@ -132,6 +132,15 @@ fn deadline() -> Deadline {
     Deadline::after(Instant::now(), Duration::from_secs(30))
 }
 fn scope(purpose: ScopePurpose, n: u8) -> MetadataScope {
+    // (S4.21) the namespace authorization read always names its one subject, as its product constructor does
+    if purpose == ScopePurpose::NamespaceAuthzRead {
+        return MetadataScope::for_test_namespace_authz_read(
+            tenant(),
+            ns(n),
+            nv_stx_types::id::PrincipalId::from_bytes([0xA1; 16]).unwrap(),
+            deadline(),
+        );
+    }
     let consumer = (purpose == ScopePurpose::FeedDelivery).then_some(OWN);
     MetadataScope::for_grant_test(tenant(), ns(n), purpose, consumer, deadline())
 }
@@ -1030,7 +1039,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 19] = [
+const EVERY_PURPOSE: [ScopePurpose; 22] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1049,7 +1058,10 @@ const EVERY_PURPOSE: [ScopePurpose; 19] = [
     ScopePurpose::FolderSecurityAdmin,
     ScopePurpose::NamespaceProfileAdmin,
     ScopePurpose::ClusterSessionRead,
+    ScopePurpose::ClusterAccountLookup,
+    ScopePurpose::ClusterSessionIssue,
     ScopePurpose::RoleBindingAdmin,
+    ScopePurpose::NamespaceAuthzRead,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1071,7 +1083,10 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::FolderSecurityAdmin
         | ScopePurpose::NamespaceProfileAdmin
         | ScopePurpose::ClusterSessionRead
-        | ScopePurpose::RoleBindingAdmin => true,
+        | ScopePurpose::ClusterAccountLookup
+        | ScopePurpose::ClusterSessionIssue
+        | ScopePurpose::RoleBindingAdmin
+        | ScopePurpose::NamespaceAuthzRead => true,
     }
 }
 
@@ -1099,7 +1114,9 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // harness: both answers occur, so the comparison is not vacuous. 17 since S1.18 step 3: the new purpose
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
     // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well
-    assert_eq!(same, 18);
+    // 20 since the S1.18 issuer: ClusterAccountLookup and ClusterSessionIssue refuse both operations too; 21 since
+    // S4.21: NamespaceAuthzRead refuses both too
+    assert_eq!(same, 21);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1426,3 +1443,11 @@ mod role_binding;
 // (S1.18 verifier step 3) the ClusterSessionRead table and its exact-key rule
 #[path = "tests_cluster_session.rs"]
 mod cluster_session;
+
+// (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
+#[path = "tests_cluster_issue.rs"]
+mod cluster_issue;
+
+// (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
+#[path = "tests_namespace_authz.rs"]
+mod namespace_authz;
