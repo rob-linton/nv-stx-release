@@ -11,27 +11,35 @@
 //! - Bounds: per namespace one `SeriesBudget::for_namespace()` (its `__overflow__` rule); at most [`MAX_NAMESPACES`]
 //!   namespaces held. A request of a further namespace is not recorded; it is counted, and one WARN per
 //!   [`WARN_EVERY`] carries the count.
+//! - A total of at most [`MAX_SERIES_TOTAL`] series across every namespace (review M1, XO MAJOR, 16 November 2026).
+//!   A new series is admitted only while fewer are held; a held series keeps recording. A point of a refused new
+//!   series is dropped and counted in one overflow counter ([`S3RequestMetrics::series_dropped`],
+//!   [`Snapshot::series_dropped`]), with one WARN per [`WARN_EVERY`]. A series is keyed by its static `(op, outcome)`
+//!   pair and placed in the namespace budget only when it is inserted, so a refused series holds no label bytes.
 //! - Values are cumulative since this process started. Every snapshot carries [`Snapshot::epoch`], a nonce drawn at
 //!   start, so a reader takes a new epoch as a new series (SEAM-18 §3.18, §3.23 `rate()`), never a negative rate.
 //! - Always on, independent of the billing producer (`Pipeline::metering`); billing's `metering::counts` rule is not
 //!   used, so 403, 429 and 5xx answers are recorded (`denied`, `failed`).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_telemetry::export::prometheus::{ExportScope, Family, Sample, Value};
-use nv_stx_telemetry::metric::{Histogram, HistogramSet, SeriesBudget, metrics};
+use nv_stx_telemetry::metric::{Histogram, HistogramSet, OVERFLOW, SeriesBudget, metrics};
 use nv_stx_types::id::NamespaceId;
 
 use super::Streamed;
 
 /// The most namespaces whose series one lb holds.
 pub(crate) const MAX_NAMESPACES: usize = 4096;
-/// The interval of the WARN for requests not recorded past [`MAX_NAMESPACES`].
+/// The most series one lb holds across every namespace (review M1: bounds the recorder's memory, not the namespace).
+pub(crate) const MAX_SERIES_TOTAL: usize = 65_536;
+/// The interval of the WARN for requests not recorded past [`MAX_NAMESPACES`] or [`MAX_SERIES_TOTAL`].
 pub(crate) const WARN_EVERY: Duration = Duration::from_secs(60);
 /// The `op` of a request with no classified operation.
 pub(crate) const UNKNOWN_OP: &str = "unknown";
@@ -145,13 +153,14 @@ pub(crate) fn op_name(op: Option<S3OperationId>) -> &'static str {
     }
 }
 
-type Labels = Vec<(&'static str, String)>;
+/// A series' `(op, outcome)` labels, each a static registry value or [`OVERFLOW`].
+type SeriesKey = (&'static str, &'static str);
 
-/// One namespace's series: its budget and one histogram per admitted label set.
+/// One namespace's series: its budget and one histogram per admitted `(op, outcome)` pair.
 #[derive(Debug)]
 struct NsSeries {
     budget: SeriesBudget,
-    series: BTreeMap<Labels, Histogram>,
+    series: BTreeMap<SeriesKey, Histogram>,
 }
 
 /// One namespace's snapshot: its families, every sample of scope `Namespace(<its canonical ID text>)`.
@@ -187,6 +196,8 @@ impl NamespaceSnapshot {
 pub(crate) struct Snapshot {
     /// The process-start nonce: values are cumulative within one epoch; a new epoch is a new series.
     pub(crate) epoch: u64,
+    /// Points dropped since start because their new series would pass the total series cap.
+    pub(crate) series_dropped: u64,
     /// Per namespace.
     pub(crate) namespaces: Vec<NamespaceSnapshot>,
 }
@@ -200,10 +211,33 @@ pub(crate) struct S3RequestMetrics {
     unrecorded: AtomicU64,
     /// When the last WARN for them was written.
     last_warn: Mutex<Option<Instant>>,
+    /// The total series cap ([`MAX_SERIES_TOTAL`]; lower only in unit tests).
+    series_cap: usize,
+    /// Series held across every namespace (never above `series_cap`).
+    series_held: AtomicUsize,
+    /// Points dropped because their new series would pass `series_cap` (the one overflow counter).
+    series_dropped: AtomicU64,
+    /// When the last WARN for them was written.
+    last_series_warn: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// True at most once per [`WARN_EVERY`] per `gate`. A contended gate means another request is deciding the same WARN:
+/// never wait on it.
+fn warn_due(gate: &Mutex<Option<Instant>>) -> bool {
+    let Ok(mut last) = gate.try_lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    if last.is_none_or(|t| now.saturating_duration_since(t) >= WARN_EVERY) {
+        *last = Some(now);
+        true
+    } else {
+        false
+    }
 }
 
 fn read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -232,13 +266,27 @@ fn draw_epoch() -> u64 {
 }
 
 impl S3RequestMetrics {
-    /// Empty, with a fresh epoch.
+    /// Empty, with a fresh epoch and the total series cap [`MAX_SERIES_TOTAL`].
     pub(crate) fn new() -> Self {
+        Self::build(MAX_SERIES_TOTAL)
+    }
+
+    /// Empty, with a total series cap of `series_cap` (unit tests: a cap small enough to reach).
+    #[cfg(test)]
+    pub(crate) fn with_series_cap(series_cap: usize) -> Self {
+        Self::build(series_cap)
+    }
+
+    fn build(series_cap: usize) -> Self {
         Self {
             epoch: draw_epoch(),
             namespaces: RwLock::new(HashMap::new()),
             unrecorded: AtomicU64::new(0),
             last_warn: Mutex::new(None),
+            series_cap,
+            series_held: AtomicUsize::new(0),
+            series_dropped: AtomicU64::new(0),
+            last_series_warn: Mutex::new(None),
         }
     }
 
@@ -258,20 +306,95 @@ impl S3RequestMetrics {
             self.unrecorded_one();
             return;
         };
+        let secs = took.as_secs_f64();
+        let key: SeriesKey = (op_name(op), outcome.label());
         let mut s = lock(&slot);
         let NsSeries { budget, series } = &mut *s;
+        // a held series keeps recording, whatever the total
+        if let Some(h) = series.get_mut(&key) {
+            h.record(secs);
+            return;
+        }
+        // review M1: a new series takes a slot of the total first; refused, it is counted and enters no budget
+        if !self.reserve_series() {
+            self.series_dropped_one();
+            return;
+        }
         // SEAM-18 INV-TEL-08: past the namespace budget a dimension becomes __overflow__ (counted), never dropped
         let Ok(admitted) = budget.admit(
             &metrics::S3_REQUEST_DURATION_SECONDS,
-            &[("op", op_name(op)), ("outcome", outcome.label())],
+            &[("op", key.0), ("outcome", key.1)],
         ) else {
             // the row's keys, each once, in its own scope: refused only for a caller bug (a unit test proves none)
+            self.release_series();
             return;
         };
-        series
-            .entry(admitted.labels)
-            .or_insert_with(|| Histogram::new(SET))
-            .record(took.as_secs_f64());
+        let key = if admitted.overflowed {
+            // the budget's overflow series (a unit test proves no producible pair reaches it)
+            let pick = |k: &str, mine: &'static str| -> &'static str {
+                match admitted.labels.iter().find(|(l, _)| *l == k) {
+                    Some((_, v)) if v == OVERFLOW => OVERFLOW,
+                    _ => mine,
+                }
+            };
+            (pick("op", key.0), pick("outcome", key.1))
+        } else {
+            key
+        };
+        match series.entry(key) {
+            Entry::Occupied(mut e) => {
+                // an existing overflow series took the point: the reserved slot is not used
+                self.release_series();
+                e.get_mut().record(secs);
+            }
+            Entry::Vacant(e) => e.insert(Histogram::new(SET)).record(secs),
+        }
+    }
+
+    /// Takes one slot of the total series cap; `false` when `series_cap` series are held. A compare-exchange, so
+    /// concurrent new series never pass the cap.
+    fn reserve_series(&self) -> bool {
+        self.series_held
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.series_cap).then_some(n.saturating_add(1))
+            })
+            .is_ok()
+    }
+
+    /// Returns a slot [`Self::reserve_series`] took and no series used.
+    fn release_series(&self) {
+        // only after a successful reserve, so never below 0
+        let _ = self
+            .series_held
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    /// Counts one point dropped at the total series cap, and writes the WARN at most once per [`WARN_EVERY`].
+    fn series_dropped_one(&self) {
+        let total = self
+            .series_dropped
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if warn_due(&self.last_series_warn) {
+            tracing::warn!(
+                scope = "node",
+                listener = crate::serve::LB_S3_NAME,
+                series_cap = self.series_cap,
+                series_dropped_total = total,
+                "lb.s3 request metrics: the total series cap is reached; points of new series are not recorded"
+            );
+        }
+    }
+
+    /// Points dropped since start because their new series would pass the total series cap.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "S4.22 slice 1b carries the snapshot to the agent")
+    )]
+    pub(crate) fn series_dropped(&self) -> u64 {
+        self.series_dropped.load(Ordering::Relaxed)
     }
 
     /// `ns`'s series, created when fewer than [`MAX_NAMESPACES`] are held; `None` past the limit.
@@ -306,14 +429,7 @@ impl S3RequestMetrics {
             .unrecorded
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        // a contended gate means another request is deciding the same WARN: never wait on it
-        let Ok(mut last) = self.last_warn.try_lock() else {
-            return;
-        };
-        let now = Instant::now();
-        if last.is_none_or(|t| now.saturating_duration_since(t) >= WARN_EVERY) {
-            *last = Some(now);
-            drop(last);
+        if warn_due(&self.last_warn) {
             tracing::warn!(
                 scope = "node",
                 listener = crate::serve::LB_S3_NAME,
@@ -347,9 +463,10 @@ impl S3RequestMetrics {
                 let samples = lock(&s)
                     .series
                     .iter()
-                    .map(|(labels, h)| Sample {
+                    .map(|(&(op, outcome), h)| Sample {
                         scope: scope.clone(),
-                        labels: labels.clone(),
+                        // the row's label order (op, outcome); a unit test binds it to the row
+                        labels: vec![("op", op.to_owned()), ("outcome", outcome.to_owned())],
                         value: Value::Histogram {
                             buckets: h.counts().to_vec(),
                             sum: h.sum(),
@@ -368,6 +485,7 @@ impl S3RequestMetrics {
         namespaces.sort_by_key(|n| n.namespace);
         Snapshot {
             epoch: self.epoch,
+            series_dropped: self.series_dropped(),
             namespaces,
         }
     }
@@ -479,6 +597,11 @@ mod tests {
         assert_eq!(d.histogram_set, Some(SET.name()));
         assert_eq!(d.buckets.len(), SET.buckets());
         assert_eq!(d.scopes, &[ScopeClass::Namespace]);
+        // the snapshot writes a series' labels in this order
+        assert_eq!(
+            d.labels.iter().map(|l| l.key).collect::<Vec<_>>(),
+            ["op", "outcome"]
+        );
         // every (op, outcome) this module can produce is admitted unchanged, never refused or overflowed
         let mut b = SeriesBudget::for_namespace();
         let ops = (0..=u64::from(u16::MAX))
@@ -563,6 +686,115 @@ mod tests {
             Some(2)
         );
         assert_eq!(m.unrecorded(), 2);
+    }
+
+    /// Series held across every namespace of `s`.
+    fn series_in(s: &Snapshot) -> usize {
+        s.namespaces
+            .iter()
+            .map(|n| n.families[0].samples.len())
+            .sum()
+    }
+
+    /// Series placed in the namespace budgets of `m` (a refused series must place none).
+    fn budgeted(m: &S3RequestMetrics) -> usize {
+        read(&m.namespaces)
+            .values()
+            .map(|s| lock(s).budget.active_series())
+            .sum()
+    }
+
+    /// Review M1: past the total series cap a new series is dropped and counted in the one overflow counter, across
+    /// namespaces; a held series keeps recording; a refused series holds no budget entry. Production's cap is 65 536.
+    #[test]
+    fn the_total_series_cap_drops_new_series_and_counts_them() {
+        assert_eq!(S3RequestMetrics::new().series_cap, MAX_SERIES_TOTAL);
+        assert_eq!(MAX_SERIES_TOTAL, 65_536);
+        const CAP: usize = 10;
+        let m = S3RequestMetrics::with_series_cap(CAP);
+        let ops = [
+            S3OperationId::GetObject,
+            S3OperationId::PutObject,
+            S3OperationId::HeadObject,
+            S3OperationId::DeleteObject,
+            S3OperationId::ListObjectsV2,
+        ];
+        // 3 namespaces x 5 ops: 15 distinct series, each once
+        for i in 0..3 {
+            for op in ops {
+                m.record(Some(ns(i)), Some(op), Outcome::Ok, Duration::from_millis(1));
+            }
+        }
+        let s = m.snapshot();
+        assert_eq!(series_in(&s), CAP, "exactly the cap held");
+        assert_eq!(m.series_dropped(), 5, "every refused point counted");
+        assert_eq!(s.series_dropped, 5, "the snapshot carries the counter");
+        assert_eq!(budgeted(&m), CAP, "a refused series enters no budget");
+        assert_eq!(m.unrecorded(), 0, "the namespace limit is not involved");
+        // DENY: a refused series stays refused, each point counted; a new outcome of a held op is a new series
+        m.record(
+            Some(ns(2)),
+            Some(S3OperationId::ListObjectsV2),
+            Outcome::Ok,
+            Duration::from_millis(1),
+        );
+        m.record(
+            Some(ns(0)),
+            Some(S3OperationId::GetObject),
+            Outcome::Failed,
+            Duration::from_millis(1),
+        );
+        assert_eq!(m.series_dropped(), 7);
+        assert_eq!(sample(&m.snapshot(), ns(2), "ListObjectsV2", "ok"), None);
+        assert_eq!(sample(&m.snapshot(), ns(0), "GetObject", "failed"), None);
+        // PRESERVE: a held series keeps recording after the cap is reached
+        m.record(
+            Some(ns(0)),
+            Some(S3OperationId::GetObject),
+            Outcome::Ok,
+            Duration::from_millis(1),
+        );
+        let s = m.snapshot();
+        assert_eq!(sample(&s, ns(0), "GetObject", "ok").map(|x| x.0), Some(2));
+        assert_eq!(series_in(&s), CAP);
+        assert_eq!(s.series_dropped, 7);
+        assert_eq!(budgeted(&m), CAP);
+    }
+
+    /// Review M1: concurrent new series never pass the total cap; every point past it is counted.
+    #[test]
+    fn concurrent_new_series_never_pass_the_total_cap() {
+        const CAP: usize = 64;
+        let m = S3RequestMetrics::with_series_cap(CAP);
+        let ops: Vec<S3OperationId> = (0..=u64::from(u16::MAX))
+            .filter_map(S3OperationId::from_code)
+            .collect();
+        let outcomes = [
+            Outcome::Ok,
+            Outcome::Denied,
+            Outcome::Failed,
+            Outcome::Cancelled,
+        ];
+        const THREADS: u32 = 8;
+        std::thread::scope(|sc| {
+            for t in 0..THREADS {
+                let (m, ops) = (&m, &ops);
+                sc.spawn(move || {
+                    for op in ops {
+                        for o in outcomes {
+                            m.record(Some(ns(t)), Some(*op), o, Duration::from_micros(1));
+                        }
+                    }
+                });
+            }
+        });
+        let distinct = ops.len() * outcomes.len() * THREADS as usize;
+        assert!(distinct > CAP, "harness: more distinct series than the cap");
+        let s = m.snapshot();
+        assert_eq!(series_in(&s), CAP);
+        assert_eq!(m.series_held.load(Ordering::Relaxed), CAP);
+        assert_eq!(m.series_dropped(), (distinct - CAP) as u64);
+        assert_eq!(budgeted(&m), CAP);
     }
 
     /// Each snapshot renders in its own namespace's scope only; another namespace's family is refused there. Two
