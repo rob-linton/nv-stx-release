@@ -585,6 +585,17 @@ fn a_full_audit_share_is_never_a_success_or_a_state_change() {
 fn a_failed_write_is_never_development() {
     let d = tmp("io");
     let c = dev_card(&d.0, true);
+    // S2.12: with the supervision state writer set, the file is withdrawn before the batch and stays withdrawn when
+    // the batch's outcome is unknown (it may be durable), so recovery never reads the state being left
+    let dir = d.0.join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let p = crate::supervision_state::Publisher::new(
+        dir.clone(),
+        "nd_00000000000000000000000001".to_owned(),
+        "nvfp1:TEST".to_owned(),
+    );
+    c.dev.publish_supervision_state(p.clone(), "ready");
+    assert!(p.path().exists());
     c.journal.lock().unwrap().fail_next = true;
     assert_eq!(
         c.dev.enable(ROOT, &request(Some("area"))),
@@ -593,6 +604,7 @@ fn a_failed_write_is_never_development() {
     assert_eq!(c.dev.state(), state(NodeMode::Production, 1));
     assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
     assert_eq!(c.mode_frames(), 0);
+    assert!(!p.path().exists(), "withdrawn, not left naming production");
 }
 
 /// The policy each state gives the package verifier: `Development { epoch }` only in `Development`.

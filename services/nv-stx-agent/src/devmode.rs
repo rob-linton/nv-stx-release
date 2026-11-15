@@ -902,6 +902,11 @@ impl DevMode {
                 return Err(Refused::Code(err::ERR_INTERNAL));
             }
         };
+        // S2.12: the supervision state file is withdrawn before the batch, so a crash between the durable batch and the
+        // rewrite never leaves a file naming the state being left ([`crate::supervision_state`], "Withdrawn first")
+        if let Some(p) = self.publisher.get() {
+            p.withdraw_logged("transition");
+        }
         // per SEAM-19 §3.21, the floor advance, the 0x8050 record and the audit record are one batch, one fdatasync
         match self.floors.advance_mode(rec, &[audit]) {
             Ok(_) => {

@@ -10,8 +10,13 @@
 //! - **Atomic.** Each write goes to a temporary file in the same directory, is `fsync`ed, renamed over the file and
 //!   the directory is `fsync`ed, so a reader sees the old file or the new one, never a torn one.
 //! - **When.** At `READY=1`, and after every development-mode transition once it is durable (under the mode state's
-//!   write lock, so files are written in transition order). A failed write is logged and changes nothing else: the
-//!   older file then names an older epoch or mode, which recovery tooling refuses (fail closed).
+//!   write lock, so files are written in transition order).
+//! - **Withdrawn first.** Before a transition's batch is written, the file is removed under the same write lock, so a
+//!   crash (or a failed rewrite) between the durable batch and the new file leaves no file, never one naming the
+//!   state being left (a `development` file after a durable disable would match the session's own epoch). A failed
+//!   batch leaves it removed too: an outcome-unknown batch may be durable. With no file, recovery tooling refuses a
+//!   restart (fail closed) until the next `READY=1` or durable transition writes it again. An agent that starts
+//!   without its mode state removes a file it finds, for the same reason.
 //! - **Content.** `schema`, `node_id`, `management_key_fingerprint` (`nvfp1:` display form), `mode` (the SEAM-19
 //!   §3.21 name), `development_epoch` (a decimal string, as SEAM-17 renders generations) and `agent_pid`. No secret.
 
@@ -75,6 +80,31 @@ impl Publisher {
     /// The I/O error of the create, write, `fsync`, rename or directory `fsync`; the old file is then unchanged.
     pub(crate) fn publish(&self, state: ModeState) -> io::Result<()> {
         write_atomic(&self.dir, FILE_NAME, &self.render(state))
+    }
+
+    /// Removes the file (an absent one is fine) and `fsync`s the directory: recovery tooling then sees no proof at all
+    /// rather than one naming a state being left (module doc, "Withdrawn first").
+    ///
+    /// # Errors
+    /// The I/O error of the unlink or the directory `fsync`.
+    pub(crate) fn withdraw(&self) -> io::Result<()> {
+        match std::fs::remove_file(self.path()) {
+            Ok(()) => File::open(&self.dir)?.sync_all(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Self::withdraw`], logging a failure; never fails the caller.
+    pub(crate) fn withdraw_logged(&self, when: &str) {
+        if let Err(e) = self.withdraw() {
+            tracing::warn!(
+                f.path = %self.path().display(),
+                f.when = when,
+                error = %e,
+                "supervision state not withdrawn; it may name the state being left"
+            );
+        }
     }
 
     /// [`Self::publish`], logging the outcome; never fails the caller (module doc, "When").
@@ -187,6 +217,18 @@ mod tests {
         assert_eq!(names, [FILE_NAME]);
         let mode = std::fs::metadata(p.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Withdraw removes the file, and withdrawing an absent file is not an error.
+    #[test]
+    fn withdraw_removes_the_file_and_an_absent_one_is_fine() {
+        let d = dir("withdraw");
+        let p = Publisher::new(d.clone(), "nd_x".to_owned(), "nvfp1:x".to_owned());
+        p.publish(state(NodeMode::Development, 2)).unwrap();
+        p.withdraw().unwrap();
+        assert!(!p.path().exists());
+        p.withdraw().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     }
 
