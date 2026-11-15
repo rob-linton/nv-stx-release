@@ -124,14 +124,14 @@ impl crate::security_profile::MetadataForward for NoForward {
 /// operation (here an unserved one, so the planned status).
 #[test]
 fn a_parameter_out_of_bounds_is_refused_as_malformed() {
-    use nv_stx_mgmt_api::dispatch::Param;
+    use nv_stx_mgmt_api::dispatch::PathParam;
     let base = DispatchRequest {
         request_id: vec![0x41; 16],
         operation: "a.b".into(),
         deadline_unix_ms: 1,
         ..DispatchRequest::default()
     };
-    let p = |n: &str, v: &str| Param {
+    let p = |n: &str, v: &str| PathParam {
         name: n.into(),
         value: v.into(),
     };

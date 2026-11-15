@@ -745,7 +745,7 @@ pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
 /// The binding field 6 names (nv-stx3's SEAM-17 ruling of 16 November 2026: a sub-resource of the chain's bucket, never
 /// a scope): exactly one entry, [`PLUGIN_BINDING_ID`], whose text parses to a `BindingId` and is that ID's canonical
 /// text; `None` otherwise. Re-parsed here, never trusted as the sender checked it.
-fn binding_of(path_params: &[dispatch::Param]) -> Option<BindingId> {
+fn binding_of(path_params: &[dispatch::PathParam]) -> Option<BindingId> {
     let [p] = path_params else { return None };
     if p.name != PLUGIN_BINDING_ID {
         return None;

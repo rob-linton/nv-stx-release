@@ -515,18 +515,18 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
 /// body's `[tenant, namespace]`.
 #[test]
 fn s27c_path_params_never_reach_the_evaluate() {
-    use nv_stx_mgmt_api::dispatch::Param;
+    use nv_stx_mgmt_api::dispatch::PathParam;
     let (l, d) = (launch(), deps());
     d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
     let mut s = opened(&l, &d);
     let path = || {
-        vec![Param {
+        vec![PathParam {
             name: "plugin_binding_id".into(),
             value: "bd_0123456789abcdefghjkmnpqrs".into(),
         }]
     };
     let query = || {
-        vec![Param {
+        vec![PathParam {
             name: "frontend".into(),
             value: "fe1".into(),
         }]

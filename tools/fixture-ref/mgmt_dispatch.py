@@ -83,13 +83,9 @@ def scope(kind, sid):
     return f_msg(5, f_varint(1, kind) + f_bytes(2, sid))
 
 
-def path_param(name, value):
-    """One field-6 entry (S2.7 task 3 slice 3): a Param's fields 1 name, 2 value."""
-    return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
-
-
 def query_param(name, value):
-    """One field-7 entry (nv-stx3's SEAM-17 ruling, 16 November 2026): the same Param message as field 6."""
+    """One field-7 entry (S2.7 task 3, nv-stx3's SEAM-17 rulings of 16 November 2026): the same PathParam message as
+    field 6."""
     return f_msg(7, f_bytes(1, name) + f_bytes(2, value))
 
 
@@ -111,12 +107,17 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
     return f_bytes(1, fp) + f_bytes(2, digest) + f_bytes(3, akd)
 
 
+def path_param(name, value):
+    """A PathParam entry (field 6, S4.18 B3a): 1 name, 2 value."""
+    return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
+
+
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
             body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0,
             params=(), query=()):
     """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
-    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6's
-    (name, value) entries, in order; `query` field 7's."""
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6
+    `(name, value)` path parameters (S4.18 B3a); `query` field 7's, in order (S2.7 task 3)."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
@@ -153,49 +154,12 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     # S5.8 slice 1 declared field 6 (path_params, a repeated message): the unknown bytes field moved to 99
+     "req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte "
+     "(field 6 is path_params since S4.18 B3a)",
      request(**MIN, extra=f_bytes(99, b"\x01\x02")) + f_varint(12, 5)),
-    ("req-path-param", "request", "ok",
-     "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
-     request(params=((b"plugin_binding_id", BD_TEXT),))),
-    ("req-path-params-8", "request", "ok", "8 path parameters, names p0..p7 (the limit)",
-     request(params=tuple((b"p%d" % i, b"v") for i in range(8)))),
-    ("req-path-param-bounds", "request", "ok", "a 64-byte name and a 128-byte value (the limits)",
-     request(params=((b"a" * 64, b"~" * 128),))),
-    ("req-path-params-9", "request", "reject", "9 path parameters",
-     request(params=tuple((b"p%d" % i, b"v") for i in range(9)))),
-    ("req-path-param-repeated", "request", "reject", "the same name twice",
-     request(params=((b"plugin_binding_id", BD_TEXT), (b"plugin_binding_id", BD_TEXT)))),
-    ("req-path-param-name-empty", "request", "reject", "an empty name", request(params=((b"", b"v"),))),
-    ("req-path-param-name-digit", "request", "reject", "a name starting with a digit",
-     request(params=((b"1a", b"v"),))),
-    ("req-path-param-name-upper", "request", "reject", "a name with an upper-case letter",
-     request(params=((b"Binding_id", b"v"),))),
-    ("req-path-param-name-65", "request", "reject", "a 65-byte name", request(params=((b"a" * 65, b"v"),))),
-    ("req-path-param-value-empty", "request", "reject", "an empty value", request(params=((b"a", b""),))),
-    ("req-path-param-value-slash", "request", "reject", "a value with a `/`",
-     request(params=((b"a", b"bd_x/enable"),))),
-    ("req-path-param-value-space", "request", "reject", "a value with a space",
-     request(params=((b"a", b"bd x"),))),
-    ("req-path-param-value-129", "request", "reject", "a 129-byte value", request(params=((b"a", b"~" * 129),))),
-    # field 7 (nv-stx3's SEAM-17 ruling, 16 November 2026): S5.8's bounds, 16 entries, 1-64-byte names, values of at
-    # most 1024 bytes, no charset and no uniqueness rule
-    ("req-query", "request", "ok", "req-update plus one query parameter (field 7): frontend=fe1",
-     request(query=((b"frontend", b"fe1"),))),
-    ("req-query-16", "request", "ok", "16 query parameters, names q0..q15 (the limit)",
-     request(query=tuple((b"q%d" % i, b"v") for i in range(16)))),
-    ("req-query-bounds", "request", "ok", "a 64-byte query name and a 1024-byte value (the limits)",
-     request(query=((b"a" * 64, b"~" * 1024),))),
-    ("req-query-free-form", "request", "ok",
-     "field 6's charset, non-empty and uniqueness rules are not field 7's: an empty value, a repeated name, '/' and ' '",
-     request(query=((b"Q-1", b""), (b"Q-1", b"a b/c")))),
-    ("req-query-17", "request", "reject", "17 query parameters",
-     request(query=tuple((b"q%d" % i, b"v") for i in range(17)))),
-    ("req-query-name-empty", "request", "reject", "an empty query name", request(query=((b"", b"v"),))),
-    ("req-query-name-65", "request", "reject", "a 65-byte query name", request(query=((b"a" * 65, b"v"),))),
-    ("req-query-value-1025", "request", "reject", "a 1025-byte query value",
-     request(query=((b"q", b"~" * 1025),))),
+    ("req-path-params", "request", "ok",
+     "req-update plus one path parameter (field 6): policy_id = bp_01h00000000000000000000000",
+     request(params=((b"policy_id", b"bp_01h00000000000000000000000"),))),
     ("req-caller", "request", "ok",
      "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
      request(**CALLER)),
@@ -219,6 +183,14 @@ CASES = [
     ("req-chain-id-zero", "request", "reject", "a scope ID all zero", request(chain=((KIND_NAMESPACE, bytes(16)),))),
     ("req-chain-9", "request", "reject", "9 scopes", request(chain=((KIND_TENANT, TENANT),) * 9)),
     ("req-deadline-zero", "request", "reject", "deadline absent (0)", request(deadline=0)),
+    ("req-path-param-repeated", "request", "reject", "the path parameter policy_id twice",
+     request(params=((b"policy_id", b"a"), (b"policy_id", b"b")))),
+    ("req-path-param-name-upper", "request", "reject", "a path parameter name with an upper-case letter",
+     request(params=((b"Policy_id", b"a"),))),
+    ("req-path-param-value-slash", "request", "reject", "a path parameter value with a `/`",
+     request(params=((b"policy_id", b"a/b"),))),
+    ("req-path-param-empty-value", "request", "reject", "a path parameter with an empty value",
+     request(params=((b"policy_id", b""),))),
     ("req-op-not-utf8", "request", "reject", "operation bytes that are not UTF-8: malformed",
      request(op=b"a.\xff")),
     ("req-authority-kind-0", "request", "reject", "authority kind 0",
@@ -273,6 +245,47 @@ CASES = [
     ("resp-600", "response", "reject", "status 600", response(status=600)),
     ("resp-truncated", "response", "reject", "body's length prefix 9 with 2 bytes left: malformed",
      f_varint(1, 200) + key(2, 2) + varint(9) + b"{}"),
+    # S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026), appended after S4.18 B3a's cases: field 6's bounds
+    # (8 entries, [a-z][a-z0-9_]{0,63} names, 1-128-byte values in 0x21..=0x7E without '/': R1, space refused) beyond
+    # the four B3a cases above (repeated, name-upper, value-slash, empty-value)
+    ("req-path-param", "request", "ok",
+     "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
+     request(params=((b"plugin_binding_id", BD_TEXT),))),
+    ("req-path-params-8", "request", "ok", "8 path parameters, names p0..p7 (the limit)",
+     request(params=tuple((b"p%d" % i, b"v") for i in range(8)))),
+    ("req-path-param-bounds", "request", "ok", "a 64-byte name and a 128-byte value (the limits)",
+     request(params=((b"a" * 64, b"~" * 128),))),
+    ("req-path-params-9", "request", "reject", "9 path parameters",
+     request(params=tuple((b"p%d" % i, b"v") for i in range(9)))),
+    ("req-path-param-name-empty", "request", "reject", "an empty name", request(params=((b"", b"v"),))),
+    ("req-path-param-name-digit", "request", "reject", "a name starting with a digit",
+     request(params=((b"1a", b"v"),))),
+    ("req-path-param-name-65", "request", "reject", "a 65-byte name", request(params=((b"a" * 65, b"v"),))),
+    ("req-path-param-value-space", "request", "reject", "a value with a space",
+     request(params=((b"a", b"bd x"),))),
+    ("req-path-param-value-129", "request", "reject", "a 129-byte value", request(params=((b"a", b"~" * 129),))),
+    # field 7 (nv-stx3's SEAM-17 ruling, 16 November 2026): S5.8's bounds, 16 entries, 1-64-byte names, values of at
+    # most 1024 bytes, no charset and no uniqueness rule
+    ("req-query", "request", "ok", "req-update plus one query parameter (field 7): frontend=fe1",
+     request(query=((b"frontend", b"fe1"),))),
+    ("req-query-16", "request", "ok", "16 query parameters, names q0..q15 (the limit)",
+     request(query=tuple((b"q%d" % i, b"v") for i in range(16)))),
+    ("req-query-bounds", "request", "ok", "a 64-byte query name and a 1024-byte value (the limits)",
+     request(query=((b"a" * 64, b"~" * 1024),))),
+    ("req-query-free-form", "request", "ok",
+     "field 6's charset, non-empty and uniqueness rules are not field 7's: an empty value, a repeated name, '/' and ' '",
+     request(query=((b"Q-1", b""), (b"Q-1", b"a b/c")))),
+    ("req-query-17", "request", "reject", "17 query parameters",
+     request(query=tuple((b"q%d" % i, b"v") for i in range(17)))),
+    ("req-query-name-empty", "request", "reject", "an empty query name", request(query=((b"", b"v"),))),
+    ("req-query-name-65", "request", "reject", "a 65-byte query name", request(query=((b"a" * 65, b"v"),))),
+    ("req-query-value-1025", "request", "reject", "a 1025-byte query value",
+     request(query=((b"q", b"~" * 1025),))),
+    ("req-path-param-value-range-ends", "request", "ok",
+     "a path parameter value of the range's two ends, 0x21 and 0x7E (nv-stx3's R1)",
+     request(params=((b"a", b"!~"),))),
+    ("req-path-param-value-del", "request", "reject", "a path parameter value with 0x7F (above the range)",
+     request(params=((b"a", b"bd\x7f"),))),
 ]
 
 

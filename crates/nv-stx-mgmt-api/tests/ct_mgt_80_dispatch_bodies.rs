@@ -17,9 +17,9 @@ use nv_stx_mgmt_api::dispatch::{
     AuthorityKind, AuthorityScope, DispatchRefusal, DispatchRequest, DispatchResponse,
     IdempotencyBinding, MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS,
     MAX_PATH_PARAM_VALUE_BYTES, MAX_PATH_PARAMS, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
-    MAX_RESPONSE_ENCODED_BYTES, Param, ParamsBreach, ParamsField, PrincipalContext, PrincipalKind,
-    ScopeKind, ScopeRef, check_params, check_request, decode_request, decode_response,
-    is_operation_name, params_breach, problem_response,
+    MAX_RESPONSE_ENCODED_BYTES, ParamsBreach, ParamsField, PathParam, PrincipalContext,
+    PrincipalKind, ScopeKind, ScopeRef, check_params, check_request, decode_request,
+    decode_response, is_operation_name, params_breach, problem_response,
 };
 use prost::Message as _;
 
@@ -128,8 +128,8 @@ fn principal(kind: PrincipalKind, home: Vec<u8>) -> PrincipalContext {
 /// The reference's `BD_TEXT`: a plugin binding ID's text form, fake.
 const BD_TEXT: &str = "bd_0123456789abcdefghjkmnpqrs";
 
-fn param(name: &str, value: &str) -> Param {
-    Param {
+fn param(name: &str, value: &str) -> PathParam {
+    PathParam {
         name: name.into(),
         value: value.into(),
     }
@@ -157,6 +157,14 @@ fn expected_request(name: &str) -> DispatchRequest {
         },
         "req-chain-8" => DispatchRequest {
             target_chain: vec![tenant(); 8],
+            ..update()
+        },
+        // S4.18 B3a: field 6, one path parameter outside the chain
+        "req-path-params" => DispatchRequest {
+            path_params: vec![nv_stx_mgmt_api::dispatch::PathParam {
+                name: "policy_id".into(),
+                value: "bp_01h00000000000000000000000".into(),
+            }],
             ..update()
         },
         "req-caller" => DispatchRequest {
@@ -198,6 +206,10 @@ fn expected_request(name: &str) -> DispatchRequest {
             path_params: vec![param(&"a".repeat(64), &"~".repeat(128))],
             ..update()
         },
+        "req-path-param-value-range-ends" => DispatchRequest {
+            path_params: vec![param("a", "!~")],
+            ..update()
+        },
         "req-query" => DispatchRequest {
             query: vec![param("frontend", "fe1")],
             ..update()
@@ -231,21 +243,24 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-op-129" => DispatchRefusal::Operation,
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" => DispatchRefusal::TargetChain,
+        "req-deadline-zero" => DispatchRefusal::Deadline,
+        "req-path-param-repeated"
+        | "req-path-param-name-upper"
+        | "req-path-param-value-slash"
+        | "req-path-param-empty-value" => DispatchRefusal::PathParams,
+        // S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026): field 6's other bounds (R1: no space, no 0x7F)
+        // and field 7's, the one refusal for both fields
         "req-path-params-9"
-        | "req-path-param-repeated"
         | "req-path-param-name-empty"
         | "req-path-param-name-digit"
-        | "req-path-param-name-upper"
         | "req-path-param-name-65"
-        | "req-path-param-value-empty"
-        | "req-path-param-value-slash"
         | "req-path-param-value-space"
+        | "req-path-param-value-del"
         | "req-path-param-value-129"
         | "req-query-17"
         | "req-query-name-empty"
         | "req-query-name-65"
-        | "req-query-value-1025" => DispatchRefusal::Params,
-        "req-deadline-zero" => DispatchRefusal::Deadline,
+        | "req-query-value-1025" => DispatchRefusal::PathParams,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -322,8 +337,8 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 17);
-    assert_eq!(count("request", false), 47);
+    assert_eq!(count("request", true), 19);
+    assert_eq!(count("request", false), 48);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -452,10 +467,11 @@ fn ct_mgt_80_a_binding_is_a_path_param_never_a_scope() {
     assert_eq!(back.path_param("binding_id"), None);
 }
 
-/// nv-stx3's SEAM-17 rulings of 16 November 2026: fields 6 `path_params` and 7 `query` share one `Param` message and
-/// one refusal, `DispatchRefusal::Params`. Field 6 keeps its own bounds (8 entries, unique `[a-z][a-z0-9_]{0,63}`
-/// names, 1-128 printable ASCII bytes without `/`); field 7 takes S5.8's (16 entries, 1-64-byte names, values of at
-/// most 1024 bytes, no charset, repeats allowed). DENY: each bound broken, in either field, is `Params`, from the check
+/// nv-stx3's SEAM-17 rulings of 16 November 2026: fields 6 `path_params` and 7 `query` share main's `PathParam` message
+/// (S4.18 B3a) and one refusal, `DispatchRefusal::PathParams`. Field 6 keeps its own bounds (8 entries, unique
+/// `[a-z][a-z0-9_]{0,63}` names, 1-128 bytes in 0x21..=0x7E without `/`); field 7 takes S5.8's (16 entries, 1-64-byte
+/// names, values of at most 1024 bytes, no charset, repeats allowed). DENY: each bound broken, in either field, is
+/// `PathParams`, from the check
 /// and from the decoder; `params_breach` names the field and the bound (never the value), and `check_params` the field.
 /// The tighter field-6 rules do not leak into field 7, nor field 7's looser ones into field 6. ALLOW: each field at its
 /// limits passes all three checks.
@@ -472,11 +488,11 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
         (8, 128, 16, 64, 1024)
     );
     let secret = "SECRETVALUE";
-    let with_path = |p: Vec<Param>| DispatchRequest {
+    let with_path = |p: Vec<PathParam>| DispatchRequest {
         path_params: p,
         ..update()
     };
-    let with_query = |q: Vec<Param>| DispatchRequest {
+    let with_query = |q: Vec<PathParam>| DispatchRequest {
         query: q,
         ..update()
     };
@@ -556,9 +572,13 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
         ),
     ];
     for (field, bound, r) in &deny {
-        assert_eq!(check_request(r), Err(DispatchRefusal::Params), "{r:?}");
+        assert_eq!(check_request(r), Err(DispatchRefusal::PathParams), "{r:?}");
         let raw = r.encode_to_vec();
-        assert_eq!(decode_request(&raw), Err(DispatchRefusal::Params), "{r:?}");
+        assert_eq!(
+            decode_request(&raw),
+            Err(DispatchRefusal::PathParams),
+            "{r:?}"
+        );
         let b = params_breach(&r.path_params, &r.query).unwrap_err();
         assert_eq!(
             b,
@@ -612,16 +632,16 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
 fn s58_params_breach_names_the_bound() {
     use nv_stx_mgmt_api::dispatch::{
         MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
-        MAX_PATH_PARAMS, Param, ParamsBreach, ParamsField, check_params, params_breach,
+        MAX_PATH_PARAMS, ParamsBreach, ParamsField, PathParam, check_params, params_breach,
     };
-    let p = |n: &str, v: &str| Param {
+    let p = |n: &str, v: &str| PathParam {
         name: n.into(),
         value: v.into(),
     };
-    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+    let nine: Vec<PathParam> = (0..=MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), "v"))
         .collect();
-    let path_cases: Vec<(Vec<Param>, &str)> = vec![
+    let path_cases: Vec<(Vec<PathParam>, &str)> = vec![
         (nine, "count"),
         (vec![p("Ingress", "v")], "name"),
         (vec![p("1a", "v")], "name"),
@@ -654,7 +674,7 @@ fn s58_params_breach_names_the_bound() {
             "{bound}"
         );
     }
-    let query_cases: Vec<(Vec<Param>, &str)> = vec![
+    let query_cases: Vec<(Vec<PathParam>, &str)> = vec![
         (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
         (vec![p("", "v")], "name"),
         (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
@@ -675,11 +695,49 @@ fn s58_params_breach_names_the_bound() {
         assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
     }
     // PRESERVE: at every bound, nothing is breached
-    let path_at: Vec<Param> = (0..MAX_PATH_PARAMS)
+    let path_at: Vec<PathParam> = (0..MAX_PATH_PARAMS)
         .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
         .collect();
     let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
     assert_eq!(params_breach(&path_at, &query_at), Ok(()));
+}
+
+/// nv-stx3's R1 (SEAM-17, 16 November 2026; XO "main wins on names"): a `path_params` value is 1-128 bytes in
+/// 0x21..=0x7E. DENY: a value holding a space (0x20), a value of one space, and one holding 0x7F are each refused,
+/// from the check and the decoder, as `DispatchRefusal::PathParams` (bound `value_charset`, field `path_params`).
+/// ALLOW: a value made of the range's two ends, 0x21 and 0x7E, and a 128-byte value of 0x7E pass.
+#[test]
+fn ct_mgt_80_path_param_value_refuses_space_r1() {
+    let req = |v: &str| DispatchRequest {
+        path_params: vec![param("plugin_binding_id", v)],
+        ..update()
+    };
+    for v in ["bd_0123 abc", " ", "bd\u{7f}"] {
+        let r = req(v);
+        assert_eq!(check_request(&r), Err(DispatchRefusal::PathParams), "{v:?}");
+        assert_eq!(
+            decode_request(&r.encode_to_vec()),
+            Err(DispatchRefusal::PathParams),
+            "{v:?}"
+        );
+        assert_eq!(
+            params_breach(&r.path_params, &r.query),
+            Err(ParamsBreach {
+                field: ParamsField::PathParams,
+                bound: "value_charset"
+            }),
+            "{v:?}"
+        );
+    }
+    for v in [
+        "!~".to_owned(),
+        "~".repeat(MAX_PATH_PARAM_VALUE_BYTES),
+        BD_TEXT.to_owned(),
+    ] {
+        let r = req(&v);
+        assert_eq!(check_request(&r), Ok(()), "{v:?}");
+        assert_eq!(decode_request(&r.encode_to_vec()).as_ref(), Ok(&r));
+    }
 }
 
 #[test]

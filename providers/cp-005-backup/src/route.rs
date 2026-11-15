@@ -7,18 +7,21 @@
 //! `MetadataForward`, `Forwarded`), copied rather than shared, like this crate's accept loops; hoisting it into
 //! `nv-stx-provider-sdk` is a SEAM-16 follow-up.
 //!
-//! Served operations: `namespaces.backup_policies.create` ([`crate::backup_policies`]). Every other method or
-//! operation answers [`crate::provider::NO_METHOD_STATUS`], as before this slice.
+//! Served operations: `namespaces.backup_policies.create` ([`crate::backup_policies`]) and (S4.18 B3a)
+//! `namespaces.backup_policies.verify` ([`crate::backup_verify`], which also reads through host method `0x0102`).
+//! Every other method or operation answers [`crate::provider::NO_METHOD_STATUS`], as before this slice.
 
 use std::time::Duration;
 
+use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
-    self, DispatchRequest, DispatchResponse, METHOD_METADATA_DISPATCH, METHOD_ROUTE,
+    self, DispatchRequest, DispatchResponse, METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET,
+    METHOD_ROUTE,
 };
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, RequestError, Requester};
 
-use crate::backup_policies;
 use crate::provider::NO_METHOD_STATUS;
+use crate::{backup_policies, backup_verify};
 
 /// What became of one forward of an inner request.
 #[derive(Debug)]
@@ -31,10 +34,17 @@ pub enum Forwarded {
     Unknown,
 }
 
-/// The agent's host method that carries an inner request to storage (SEAM-16 0x0101 `metadata.dispatch`).
+/// The agent's host methods that carry an inner request to storage (SEAM-16 0x0101 `metadata.dispatch`; S4.18 B3a
+/// 0x0102 `repository.get`, listed only inside an open verify).
 pub trait MetadataForward {
-    /// Forwards `inner` once.
+    /// Forwards `inner` once over `0x0101`.
     fn forward(&self, inner: &DispatchRequest) -> Forwarded;
+
+    /// Forwards the repository read `inner` once over `0x0102`. A forward without that host method (every dispatch
+    /// but the verify) sends nothing.
+    fn repository_get(&self, _inner: &DispatchRequest) -> Forwarded {
+        Forwarded::NotSent
+    }
 }
 
 /// How long one forward waits for the agent's `RESPONSE`; the SDK bounds it by the open `DISPATCH`'s own remaining
@@ -68,6 +78,7 @@ pub fn route(
     };
     let answer = match request.operation.as_str() {
         backup_policies::OPERATION => backup_policies::create(&request, forward),
+        backup_verify::OPERATION => backup_verify::verify(&request, forward),
         _ => return Err(NO_METHOD_STATUS),
     };
     Ok(prost::Message::encode_to_vec(&answer))
@@ -99,6 +110,31 @@ impl MetadataForward for HostForward<'_> {
                 Forwarded::NotSent
             }
             Err(_) => Forwarded::Unknown,
+        }
+    }
+
+    fn repository_get(&self, inner: &DispatchRequest) -> Forwarded {
+        let body = prost::Message::encode_to_vec(inner);
+        match self
+            .requester
+            .request(self.family, METHOD_REPOSITORY_GET, &body, NESTED_WAIT)
+        {
+            Ok(r) if r.status.is_empty() => match dispatch::decode_response(&r.body) {
+                Ok(a) => Forwarded::Answered(a),
+                Err(_) => Forwarded::Unknown,
+            },
+            // the agent's own refusal of an object over the reply bound (never truncated): the read's typed answer
+            Ok(r) if r.status == "ERR_LIMIT_EXCEEDED" => {
+                match <[u8; 16]>::try_from(inner.request_id.as_slice())
+                    .ok()
+                    .and_then(|id| dispatch::problem_response(err::ERR_LIMIT_EXCEEDED, &id))
+                {
+                    Some(p) => Forwarded::Answered(p),
+                    None => Forwarded::NotSent,
+                }
+            }
+            // a read changes nothing, so any other failure is the read not done
+            Ok(_) | Err(_) => Forwarded::NotSent,
         }
     }
 }

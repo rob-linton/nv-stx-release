@@ -22,6 +22,12 @@
 //!   digest)`: `cp-023` for a `product_admin` row, `cp-005` for a `backup` row (S4.18 B4; [`instance_of`]).
 //!   Storage's answer goes back as the `RESPONSE`; a relay that sent nothing answers `ERR_DEPENDENCY_UNAVAILABLE`, one
 //!   whose outcome is unknown `ERR_OUTCOME_UNKNOWN`.
+//! - **Non-mutating rows** (S4.18 B3a, the verify row: idempotency `not_applicable`). No field 9 is filled (no key is
+//!   read or bound), the inner hop carries none either, the 2xx needs no `audit_ref`, and an unanswered dispatch is
+//!   `ERR_DEPENDENCY_UNAVAILABLE` (nothing to reconcile). A path parameter outside the chain (`policy_id`) rides as field
+//!   6. A restricted session dispatches nothing (`AUZ_DENIED`; SEAM-14 §3.8 check 6). Inside the verify, CP-005's scope
+//!   is exactly `0x0101` `metadata.backup_policy.get` and `0x0102` `repository.get`; another `0x0101` operation there,
+//!   or that read outside a verify, is a violation and nothing is relayed (nv-stx's verify-ids ruling, condition 3).
 //! - **Answer.** A 2xx carries the handler's body and the `"r<revision>"` ETag. A keyed row's (idempotency required:
 //!   the registry's mutating rows) must carry an `audit_ref` (SEAM-17 INV-MGT-12): a 2xx without one is
 //!   `ERR_OUTCOME_UNKNOWN`. A read (a GET, audited or not) needs none, and one whose answer never came is
@@ -33,14 +39,15 @@ use std::sync::Arc;
 
 use nv_stx_auth::cluster_session::VerifiedClusterSession;
 use nv_stx_auth::realm::Audience;
+use nv_stx_auth::session::Restriction;
 use nv_stx_errors::idempotency::{ActorScope, AuthorityScope as BindingAuthority, BindingTuple};
 use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::discovery::ProviderRole;
 use nv_stx_mgmt_api::dispatch::{
-    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, Param,
-    ScopeKind, ScopeRef,
+    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
+    ScopeRef,
 };
 use nv_stx_mgmt_api::route::{BodyKind, IdempotencyRule, RevisionRule, RouteClass, RouteSpec};
 use nv_stx_mgmt_api::scc::{
@@ -105,16 +112,28 @@ pub(crate) trait RouteHandler: Send + Sync {
     ) -> Result<DispatchResponse, RouteFailure>;
 }
 
-/// The host methods one routed `DISPATCH` lists (S4.18 B3a): `0x0102` `repository.get` only on CP-005's session
-/// (role `backup`) and only inside a `namespaces.backups.verify` dispatch; `0x0101` `metadata.dispatch` for every other
-/// dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing is sent.
+/// The host methods one routed `DISPATCH` lists (S4.18 B3a): on CP-005's session (role `backup`) inside a
+/// `namespaces.backup_policies.verify` dispatch, `0x0101` `metadata.dispatch` for the one operation
+/// [`verify_metadata_op_ok`] admits and `0x0102` `repository.get` (nv-stx's CP-005 verify-ids ruling, condition 3);
+/// `0x0101` alone for every other dispatch. A method not listed is answered `ERR_UNSUPPORTED` by the session and nothing
+/// is sent.
 pub(crate) fn host_methods_for(role: ProviderRole, operation: &str) -> &'static [u16] {
     // SEAM-16 INV-EXT-80: the repository read exists only for CP-005's open verify (the B3a plan item 2)
-    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUPS_VERIFY {
-        &[dispatch::METHOD_REPOSITORY_GET]
+    if role == ProviderRole::Backup && operation == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
+        &[
+            dispatch::METHOD_METADATA_DISPATCH,
+            dispatch::METHOD_REPOSITORY_GET,
+        ]
     } else {
         &[dispatch::METHOD_METADATA_DISPATCH]
     }
+}
+
+/// Whether a nested `metadata.dispatch` naming `operation` may be relayed (nv-stx's CP-005 verify-ids ruling,
+/// condition 3): inside an open verify only `metadata.backup_policy.get`, and that operation nowhere else; every other
+/// operation outside a verify is the allowlists' to judge, as before.
+pub(crate) fn verify_metadata_op_ok(verify_open: bool, operation: &str) -> bool {
+    (operation == dispatch::OPERATION_BACKUP_POLICY_GET) == verify_open
 }
 
 /// Whether `key` has the shape of a SEAM-24 §3.10.1 repository-relative key, checked before anything is sent: 1 to
@@ -322,6 +341,12 @@ impl ClusterDispatch {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         };
         let instance = instance_of(role).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
+        // nv-stx7's R6 (SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product dispatch (the
+        // session check already refuses a restricted cluster row; this holds it on the dispatch path too)
+        if session.restriction != Restriction::None {
+            tracing::info!("cluster dispatch: a restricted session on a product route; refused");
+            return Err(Refused::Code(auz::AUZ_DENIED));
+        }
         // SEAM-17 INV-MGT-23: the mode is the agent's own persisted state, never a request field
         let development_epoch = (self.development)().map_or(0, DevelopmentEpoch::get);
         let outer = outer_request(session, input, request, development_epoch)?;
@@ -389,6 +414,21 @@ impl ClusterDispatch {
             };
             if repository_get && let Some(answer) = repository_get_refusal(n.body, &own_chain) {
                 return answer;
+            }
+            // nv-stx's CP-005 verify-ids ruling, condition 3: inside a verify the scope is the one policy read (and
+            // 0x0102); that read exists nowhere else. Anything else broke the method's contract: nothing is relayed
+            if !repository_get {
+                let op_ok = dispatch::decode_request(n.body)
+                    .is_ok_and(|r| verify_metadata_op_ok(verify_open, &r.operation));
+                if !op_ok {
+                    tracing::warn!(
+                        verify_open,
+                        "cluster dispatch: a metadata.dispatch outside the open dispatch's scope; session closed"
+                    );
+                    return NestedAnswer::Violation(
+                        "a metadata.dispatch outside the open dispatch's scope",
+                    );
+                }
             }
             let origin = ProviderOrigin {
                 provider_code: if repository_get {
@@ -544,10 +584,38 @@ pub(crate) fn outer_request(
             },
         ));
     };
-    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling of 16 November 2026) the path's IDs below the bucket: field 6, never
-    // the target chain, which is the authorization resource chain (SEAM-14 INV-AUZ-15) and ends at the bucket
-    let mut path_params = Vec::new();
-    let target_chain = match input.params {
+    // the chain is the namespace's; (S4.18 B3a) the verify row's `{policy_id}` rides as field 6: a text that is no
+    // BackupPolicyId is the concealed not-found here, and a policy of another namespace is the handler's
+    let namespace_chain = |ns: &str| {
+        let ns =
+            NamespaceId::parse_text(ns).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        Ok::<_, Refused>(vec![
+            ScopeRef {
+                kind: ScopeKind::Tenant as i32,
+                id: tenant.as_bytes().to_vec(),
+            },
+            ScopeRef {
+                kind: ScopeKind::Namespace as i32,
+                id: ns.as_bytes().to_vec(),
+            },
+        ])
+    };
+    // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
+    // (CP-019); a malformed ID is the concealed not-found, as for the namespace
+    let bucket_chain = |ns: &str, bk: &str| {
+        let mut chain = namespace_chain(ns)?;
+        let bk =
+            BucketId::parse_text(bk).map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+        chain.push(ScopeRef {
+            kind: ScopeKind::Bucket as i32,
+            id: bk.as_bytes().to_vec(),
+        });
+        Ok::<_, Refused>(chain)
+    };
+    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling of 16 November 2026) the path's IDs below the bucket ride as field
+    // 6 too, never in the target chain, which is the authorization resource chain (SEAM-14 INV-AUZ-15) and ends at the
+    // bucket
+    let (target_chain, rest) = match input.params {
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is never a hint that it exists: a create route answers the concealed not-found, and (WP-D3-19
         // task 2, SEAM-03 INV-MD-02) the limits and usage rows the same AUZ_DENIED as a system principal gets
@@ -560,47 +628,22 @@ pub(crate) fn outer_request(
                     auz::AUZ_DENIED
                 }));
             }
-            vec![ScopeRef {
-                kind: ScopeKind::Tenant as i32,
-                id: tenant.as_bytes().to_vec(),
-            }]
-        }
-        [("namespace_id", ns)] => {
-            let ns = NamespaceId::parse_text(ns)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            vec![
-                ScopeRef {
+            (
+                vec![ScopeRef {
                     kind: ScopeKind::Tenant as i32,
                     id: tenant.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Namespace as i32,
-                    id: ns.as_bytes().to_vec(),
-                },
-            ]
+                }],
+                None,
+            )
         }
-        // (S2.7 task 3) a bucket route: [tenant, namespace, bucket], the bucket looked up only under that namespace
-        // (CP-019); a malformed ID is the concealed not-found, as for the namespace
-        [("namespace_id", ns), ("bucket_id", bk)] => {
-            let ns = NamespaceId::parse_text(ns)
+        [("namespace_id", ns)] => (namespace_chain(ns)?, None),
+        [("namespace_id", ns), ("policy_id", p)] => {
+            let chain = namespace_chain(ns)?;
+            let p = nv_stx_types::id::BackupPolicyId::parse_text(p)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            let bk = BucketId::parse_text(bk)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            vec![
-                ScopeRef {
-                    kind: ScopeKind::Tenant as i32,
-                    id: tenant.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Namespace as i32,
-                    id: ns.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Bucket as i32,
-                    id: bk.as_bytes().to_vec(),
-                },
-            ]
+            (chain, Some(("policy_id", p.to_text())))
         }
+        [("namespace_id", ns), ("bucket_id", bk)] => (bucket_chain(ns, bk)?, None),
         // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as
         // path parameter plugin_binding_id in its canonical text, looked up only under that bucket (CP-019); a
         // malformed ID is the concealed not-found before anything is sent, as for the bucket
@@ -609,34 +652,21 @@ pub(crate) fn outer_request(
             ("bucket_id", bk),
             (PLUGIN_BINDING_ID, bd),
         ] => {
-            let ns = NamespaceId::parse_text(ns)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            let bk = BucketId::parse_text(bk)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            let chain = bucket_chain(ns, bk)?;
             let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
-            path_params.push(Param {
-                name: PLUGIN_BINDING_ID.to_owned(),
-                value: bd.to_text(),
-            });
-            vec![
-                ScopeRef {
-                    kind: ScopeKind::Tenant as i32,
-                    id: tenant.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Namespace as i32,
-                    id: ns.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::Bucket as i32,
-                    id: bk.as_bytes().to_vec(),
-                },
-            ]
+            (chain, Some((PLUGIN_BINDING_ID, bd.to_text())))
         }
         // SEAM-17 INV-MGT-34: no other cluster target is built yet
         _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
     };
+    let path_params: Vec<dispatch::PathParam> = rest
+        .into_iter()
+        .map(|(name, value)| dispatch::PathParam {
+            name: name.to_owned(),
+            value,
+        })
+        .collect();
     let authority = AuthorityScope::Cluster(cluster);
     let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
         .ok_or(Refused::Code(err::ERR_INTERNAL))?;
