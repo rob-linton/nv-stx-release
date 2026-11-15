@@ -4189,6 +4189,7 @@ mod put_admit_gate {
                     package: PKG,
                     mode: "sync",
                     outcome,
+                    binding_generation: None,
                 })
             );
         }
@@ -4910,6 +4911,11 @@ mod put_admit_gate {
 
         /// [`bound`], with the gates' release digest `release`.
         fn bound_to(release: [u8; 32], ids: &[u8], settings: &[u8]) -> Mem {
+            bound_at(release, ids, settings, 1)
+        }
+
+        /// [`bound_to`], each binding at `generation`.
+        fn bound_at(release: [u8; 32], ids: &[u8], settings: &[u8], generation: u64) -> Mem {
             let ctx = put_ctx();
             let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
             let mem = Mem::default();
@@ -4927,7 +4933,7 @@ mod put_admit_gate {
             for id in ids {
                 let b = PluginBinding {
                     binding_id: vec![*id; 16],
-                    generation: 1,
+                    generation,
                     bucket_id: raw(BUCKET).to_vec(),
                     installation_id: vec![0x55; 16],
                     installation_generation: 1,
@@ -4948,9 +4954,12 @@ mod put_admit_gate {
                 };
                 let mut body = Vec::new();
                 b.encode_body(&mut body).unwrap();
-                let k =
-                    PluginBindingKey::binding(bucket, BindingId::from_bytes([*id; 16]).unwrap(), 1)
-                        .unwrap();
+                let k = PluginBindingKey::binding(
+                    bucket,
+                    BindingId::from_bytes([*id; 16]).unwrap(),
+                    generation,
+                )
+                .unwrap();
                 mem.rows
                     .lock()
                     .unwrap()
@@ -4967,6 +4976,58 @@ mod put_admit_gate {
                 digest: D,
             };
             (SupervisedGate::new(L(launches.clone()), key), launches)
+        }
+
+        /// S3.7 gap 1 (SEAM-18 §3.14): a bound `put.admit`'s `ext.hook` line names the generation of the bucket's own
+        /// binding it ran under (7 here, never the dev key's 1), in the record and in the written line. PRESERVE: the
+        /// interim path (a bucket with no binding records) still writes `null`.
+        #[test]
+        fn s37_a_bound_put_admit_s_ext_hook_line_carries_the_binding_generation() {
+            use crate::exec::spans;
+            let (g, _) = gate();
+            let mem = bound_at(D, &[1], b"{}", 7);
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &mem,
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let ext = lines[0].ext.expect("an ext.hook line");
+            assert_eq!(
+                (ext.hook, ext.outcome, ext.binding_generation),
+                ("put.admit", "continue", Some(7))
+            );
+            let env = proto::Envelope::default();
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert_eq!(v["ext"]["binding_generation"], 7, "{l}");
+            // PRESERVE: no binding records, so no binding is known: null
+            spans::open();
+            let got = block_on(admit(
+                &g,
+                Some(D),
+                false,
+                None,
+                &Mem::default(),
+                &put_ctx(),
+                &target(true),
+            ));
+            let lines = spans::close();
+            assert_eq!(got, Ok(()));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0].ext.and_then(|e| e.binding_generation), None);
+            let l = spans::child_line(&env, [0x34; 8], &lines[0]);
+            let v: serde_json::Value =
+                serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+            assert!(v["ext"]["binding_generation"].is_null(), "{l}");
         }
 
         #[test]
