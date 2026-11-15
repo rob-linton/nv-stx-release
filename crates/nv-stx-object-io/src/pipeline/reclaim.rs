@@ -968,7 +968,7 @@ async fn stripe_parity<T: GuardedTxn>(
     records: &[RecordId],
     owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
-    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
     use nv_stx_types::id::EcGroupId;
@@ -1025,7 +1025,10 @@ async fn stripe_parity<T: GuardedTxn>(
             }
             continue;
         };
-        let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+        // S4.12b C2b-2: a sealed stripe's descriptor is v2 (tagged). Reclamation reads it as it reads a raw stripe's v1:
+        // from the metadata row this namespace's own publication wrote, freeing parity only when every data member is
+        // one of this group's records (below); the tag guards the read path, which hands out bytes
+        let Ok((d, _tag)) = decode_stripe_descriptor_authenticated(body.record.as_bytes()) else {
             parity_kept(raw, "the descriptor does not decode");
             continue;
         };

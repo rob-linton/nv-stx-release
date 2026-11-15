@@ -112,7 +112,24 @@ fn hex(b: &[u8]) -> String {
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let (Some(serve_bin), Some(out)) = (args.next(), args.next()) else {
-        panic!("usage: kms_pool_bed <serve-binary> <out-dir>");
+        panic!(
+            "usage: kms_pool_bed <serve-binary> <out-dir> [manifest-auth|manifest-auth-revoked]"
+        );
+    };
+    // S4.12b C2b-2: with `manifest-auth` the genesis also holds the domain's manifest-auth working key (storage's
+    // stripe-descriptor tag key); `manifest-auth-revoked` revokes version 1 of each lineage
+    let genesis_of = match args.next().as_deref().and_then(|a| a.to_str()) {
+        None => POOL,
+        Some("manifest-auth") => Genesis {
+            manifest_auth: true,
+            ..POOL
+        },
+        Some("manifest-auth-revoked") => Genesis {
+            manifest_auth: true,
+            revoke_v1: true,
+            ..POOL
+        },
+        Some(other) => panic!("kms_pool_bed: unknown option {other}"),
     };
     let out = PathBuf::from(out);
     let scratch = Scratch::new("pool-bed");
@@ -123,7 +140,7 @@ fn main() {
         p
     };
     let state_dir = mkdir("state");
-    let fixture = genesis(&state_dir, POOL);
+    let fixture = genesis(&state_dir, genesis_of);
     let pool = fixture.pool.expect("a pool genesis");
     let ausk_public = dir.join("ausk.pub");
     write_file(&ausk_public, &fixture.ausk_public, 0o644);
@@ -254,6 +271,15 @@ fn main() {
         format!("other_bep={}", hex(pool.other_bep.as_bytes())),
         format!("kms_uri={}", hex(kms_uri.as_bytes())),
         format!("socket={}", hex(socket.as_os_str().as_encoded_bytes())),
+        // S4.12b C2b-2: the manifest-auth working key's lineage, when the genesis has one
+        format!(
+            "working_id={}",
+            fixture
+                .manifest_auth
+                .as_ref()
+                .map(|m| hex(m.working_id.as_bytes()))
+                .unwrap_or_default()
+        ),
     ];
     put("bed.txt", lines.join("\n").as_bytes(), 0o644);
     let mut stdout = io::stdout();
