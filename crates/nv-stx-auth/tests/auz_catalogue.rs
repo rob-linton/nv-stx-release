@@ -1,0 +1,152 @@
+//! S4.7 S1 (WP-D3-07; SEAM-17 ruling (e) of 14 November 2026): the hand-written catalogues
+//! `schemas/records/auz/actions.v1.json` and `roles-builtin.v1.json` load, `nv_stx_auth::catalogue` equals them row for
+//! row, and the namespace security-profile route's action ID is found in both (the route's action is `mgmt:` + its
+//! SEAM-17 operation name, spelled here from the operation name, not copied from the catalogue).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use nv_stx_auth::action::ActionId;
+use nv_stx_auth::catalogue::{self, ROLE_NAMESPACE_KEY_ADMIN};
+use nv_stx_types::id::RoleId;
+use serde_json::Value;
+
+fn load(name: &str) -> Value {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../schemas/records/auz")
+        .join(name);
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// The SEAM-17 operation name of the route `PATCH /v1/namespaces/{namespace_id}/security-profile`.
+const ROUTE_OPERATION: &str = "namespaces.security_profile.update";
+
+#[test]
+fn the_catalogue_loads_and_finds_the_routes_action_id() {
+    let actions = load("actions.v1.json");
+    assert_eq!(actions["x-nv-stx-seam"], "SEAM-14");
+    let rows = actions["actions"].as_array().unwrap();
+    let want = format!("mgmt:{ROUTE_OPERATION}");
+    let row = rows
+        .iter()
+        .find(|r| r["id"] == want.as_str())
+        .expect("the route's action id is in actions.v1.json");
+    // the ID is a well-formed ActionId of the mgmt plane, and the Rust catalogue knows it with the same fields
+    let id: ActionId = want.parse().unwrap();
+    assert_eq!(id.plane(), "mgmt");
+    let rust = catalogue::action(&want).expect("the Rust catalogue has the route's action");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], rust.scope_kind.as_str());
+    assert_eq!(row["system_only"], rust.system_only);
+    assert_eq!(row["requires_reason"], rust.requires_reason);
+    assert_eq!(row["min_assurance"], u64::from(rust.min_assurance));
+    assert_eq!(row["separation_of_duties"], rust.separation_of_duties);
+    assert_eq!(row["data_access"], rust.data_access);
+    // every row of each side is on the other; IDs are unique and well-formed
+    assert_eq!(rows.len(), catalogue::ACTIONS.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for r in rows {
+        let id = r["id"].as_str().unwrap();
+        assert!(id.parse::<ActionId>().is_ok(), "{id}");
+        assert!(seen.insert(id), "duplicate {id}");
+        assert!(catalogue::action(id).is_some(), "{id} missing in Rust");
+    }
+    // DENY: an action the catalogue does not hold is not found
+    assert!(catalogue::action("mgmt:namespaces.key_policies.update").is_none());
+}
+
+#[test]
+fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
+    let roles = load("roles-builtin.v1.json");
+    let rows = roles["roles"].as_array().unwrap();
+    assert_eq!(rows.len(), catalogue::BUILTIN_ROLES.len());
+    for r in rows {
+        let hex = r["id"].as_str().unwrap();
+        let bytes: Vec<u8> = (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let id = RoleId::from_bytes(bytes.as_slice().try_into().unwrap()).unwrap();
+        let rust = catalogue::builtin_role(&id).expect("a JSON role is in the Rust catalogue");
+        assert_eq!(r["name"], rust.name);
+        assert_eq!(r["scope_kind"], rust.scope_kind.as_str());
+        assert_eq!(r["system_only"], rust.system_only);
+        let acts: Vec<&str> = r["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect();
+        assert_eq!(acts, rust.actions);
+        // a built-in role's actions are all in the action catalogue
+        for a in &acts {
+            assert!(catalogue::action(a).is_some(), "{a}");
+        }
+        // reserved: fourteen leading zero bytes
+        assert!(bytes[..14].iter().all(|b| *b == 0), "{hex}");
+    }
+    let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
+        .expect("namespace.key-admin");
+    assert_eq!(key_admin.name, "namespace.key-admin");
+    assert_eq!(
+        key_admin.actions,
+        &[format!("mgmt:{ROUTE_OPERATION}").as_str()]
+    );
+    assert!(!key_admin.system_only);
+    // never combined with namespace.admin (SEAM-14 §3.9; MVP §18 L1321)
+    assert_eq!(key_admin.never_combined_with, &["namespace.admin"]);
+    let json_key_admin = rows
+        .iter()
+        .find(|r| r["name"] == "namespace.key-admin")
+        .unwrap();
+    assert_eq!(json_key_admin["never_combined_with"][0], "namespace.admin");
+}
+
+/// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) the racks snapshot read: its row as ruled, in both
+/// files; held by `namespace.admin` alone (ALLOW), never by `namespace.key-admin` or any other built-in role (DENY).
+#[test]
+fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
+    const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == RACKS)
+        .expect("the racks read is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["system_only"], false);
+    assert_eq!(row["requires_reason"], false);
+    assert_eq!(row["min_assurance"], 1);
+    assert_eq!(row["separation_of_duties"], false);
+    assert_eq!(row["data_access"], false);
+    let rust = catalogue::action(RACKS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_RACKS_READ);
+    assert_eq!(rust.scope_kind.as_str(), "namespace");
+    assert!(
+        !rust.system_only
+            && !rust.requires_reason
+            && !rust.separation_of_duties
+            && !rust.data_access
+    );
+    assert_eq!(rust.min_assurance, 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(RACKS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == RACKS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.admin"]);
+}

@@ -97,6 +97,35 @@ impl GuardedTxn for StoreTxn<'_> {
         })
         .transpose()
     }
+    // (S4.21) the evaluate's one bounded range read: the gate first, then the range's bounds under this scope
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, MdError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey as _;
+        self.gate.scan_of::<R>()?;
+        if self.store.unreachable.load(Ordering::SeqCst) {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_QUORUM_UNAVAILABLE).build());
+        }
+        let b = r.bounds(&self.scope)?;
+        let rows = self.store.rows.lock().unwrap().clone();
+        rows.range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, v)| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: R::decode_body(v, R::SCHEMA_VERSION)?,
+                        revision: 1,
+                    },
+                ))
+            })
+            .collect()
+    }
     async fn get_for_update<R: Record>(
         &mut self,
         _k: &R::Key,
@@ -214,6 +243,8 @@ struct Deps {
     /// Admission views read: the grant is minted only after one.
     lives: AtomicUsize,
     rt: tokio::runtime::Runtime,
+    /// (S4.21) The namespaces the verified catalog knows, each under its own tenant.
+    known: Mutex<Vec<nv_stx_types::NamespaceScope>>,
 }
 
 impl Deps {
@@ -227,6 +258,7 @@ impl Deps {
             rt: tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap(),
+            known: Mutex::new(Vec::new()),
         }
     }
     fn counts(&self) -> (usize, usize, usize) {
@@ -302,6 +334,9 @@ impl SessionResolveDeps for Deps {
             admission: Some(self.local.admission),
         })
     }
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        self.known.lock().unwrap().contains(scope)
+    }
     fn block_on<F: Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -313,6 +348,7 @@ impl MetadataHandler for Deps {
         let id = <[u8; 16]>::try_from(request.request_id.as_slice()).unwrap();
         match request.operation.as_str() {
             OP_SESSION_RESOLVE => answer(self, origin, &id, request),
+            OP_EVALUATE => evaluate::answer(self, origin, &id, request),
             _ => dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap(),
         }
     }
@@ -344,6 +380,8 @@ fn session() -> ClusterSessionRecord {
         revoke_reason: 0,
         restriction: 0,
         mapped_groups: vec![],
+        // a row from before field 24 (nv-stx5's ruling (b)): no commit identity, and the resolve still reads it
+        commit_id: Vec::new(),
     }
 }
 fn index() -> CredentialHashIndexRecord {
@@ -525,25 +563,45 @@ fn s118_step4_a_provider_origin_is_denied_with_no_grant_and_no_read() {
     assert_eq!(d.counts(), (0, 0, 0));
 }
 
-/// DENY: another Authorization-role operation (`internal.auz.evaluate`, or anything else) is `ERR_UNSUPPORTED`, from
-/// the host too; nothing is minted or read.
+/// (S4.21, the SEAM-17 co-owner's ruling of 14 November 2026: this was the pin of `internal.auz.evaluate` to 501, now
+/// its provider-origin deny) DENY: a provider origin (CP-023's code, or any other) naming `internal.auz.evaluate` is
+/// refused by the allowlist before any handler, as one naming `internal.auz.session_resolve` still is: no admission
+/// view, no grant, no read. An Authorization-role operation storage does not serve stays `ERR_UNSUPPORTED`, from the
+/// host too.
 #[test]
 fn s118_step4_another_authorization_operation_is_unsupported() {
     let (l, d) = (launch(), Deps::new());
     let mut s = opened(&l, &d);
-    for op in ["internal.auz.evaluate", "internal.auz.session_resolve_all"] {
-        let r = send(
-            &mut s,
-            HandlerRole::Authorization,
-            &host(),
-            op,
-            hash().to_vec(),
-        );
-        assert_eq!(
-            (r.status, detail_code(&r).as_str()),
-            (501, "ERR_UNSUPPORTED")
-        );
+    for origin in [
+        provider(
+            nv_stx_mgmt_api::scc::HOST_METHOD_METADATA_DISPATCH,
+            "cp-023",
+        ),
+        provider(7, "cp-020"),
+    ] {
+        for op in [OP_EVALUATE, OP_SESSION_RESOLVE] {
+            let r = send(
+                &mut s,
+                HandlerRole::Authorization,
+                &origin,
+                op,
+                evaluate_tests::any_body(),
+            );
+            assert_ne!(r.status, 200);
+            assert_eq!(detail_code(&r), "AUZ_DENIED");
+        }
     }
+    let r = send(
+        &mut s,
+        HandlerRole::Authorization,
+        &host(),
+        "internal.auz.session_resolve_all",
+        hash().to_vec(),
+    );
+    assert_eq!(
+        (r.status, detail_code(&r).as_str()),
+        (501, "ERR_UNSUPPORTED")
+    );
     assert_eq!(d.counts(), (0, 0, 0));
 }
 
@@ -738,3 +796,7 @@ fn s118_step4_the_hash_never_appears_in_any_log() {
         assert!(!text.contains(needle), "the log carries {needle}: {text}");
     }
 }
+
+// S4.21: `internal.auz.evaluate` through the same session and store
+#[path = "evaluate_tests.rs"]
+mod evaluate_tests;

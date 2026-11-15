@@ -67,6 +67,9 @@ use super::bench_replay::{
 
 // MASTER_PLAN S6.25: exactly one object.committed event and one job per acked one-sync PUT, over the real publication
 mod committed_once;
+// MASTER_PLAN S6.23: a crashed cluster node's restart replay, over the real publication and the q90 window rows
+#[cfg(feature = "bed-config-source")]
+mod restart_cluster;
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
     let mut b = [0u8; 16];
@@ -3108,7 +3111,10 @@ fn a_v5_carrier_holds_the_segments_of_its_earlier_records() {
             .push(nv_stx_format::object_meta::MetaEarlierRecord {
                 record_id: [seg; 16],
                 locator: loc,
-                sha256: [0x5A; 32],
+                check: nv_stx_format::object_meta::EntryCheck::Crc {
+                    logical_length: 65_536,
+                    payload_crc32c: 0x5A5A_5A5A,
+                },
             });
     }
     let held = super::bench_replay::carrier_segments(&[(m, r)]);
@@ -3393,29 +3399,53 @@ fn unhex32(s: &str) -> [u8; 32] {
     out
 }
 
-/// A v5 meta of `key` (generation `g`): its carrier (the third record, 64 KiB) and two earlier 64 KiB records, of bytes
-/// 0x01 and 0x02, on another pool's segments; with each earlier record's rebuilt receipt and payload as a store returns
-/// them.
 /// An earlier record as a store returns it: its rebuilt receipt and its payload.
 type Stored = (DurabilityReceipt, Vec<u8>);
 
-fn v5_meta(key: &[u8], g: u8) -> ((ObjectMetaV1, DurabilityReceipt), Vec<Stored>) {
+/// q79 slice 3: the entry form a carrier fixture takes: SHA-256 (v5/v6, CHUNK_LINK v1: still on pools, still replayed)
+/// or CRC (v7/v8, CHUNK_LINK v2: the only form written).
+const FORMS: [bool; 2] = [false, true];
+
+fn form(crc: bool) -> &'static str {
+    if crc { "crc (v7/v8)" } else { "sha (v5/v6)" }
+}
+
+/// The entry check of a record whose bytes are `payload`, in form `crc`: a CRC entry's length and CRC from the
+/// byte-table reference CRC-32C (the oracle; the stored receipts take the hot path's `crc32c`, as CP-014 rebuilds them),
+/// or `sha`, a SHA-256 literal or digest.
+fn check_of(crc: bool, payload: &[u8], sha: [u8; 32]) -> nv_stx_format::object_meta::EntryCheck {
+    if crc {
+        nv_stx_format::object_meta::EntryCheck::Crc {
+            logical_length: payload.len() as u64,
+            payload_crc32c: nv_stx_format::crc32c::crc32c_table(0, payload),
+        }
+    } else {
+        nv_stx_format::object_meta::EntryCheck::Sha256(sha)
+    }
+}
+
+/// A v5 meta of `key` (generation `g`): its carrier (the third record, 64 KiB) and two earlier 64 KiB records, of bytes
+/// 0x01 and 0x02, on another pool's segments; with each earlier record's rebuilt receipt and payload as a store returns
+/// them (the receipt's `payload_crc32c` the payload's, as CP-014 rebuilds it). q79 slice 3: v7 with `crc`.
+fn carrier_meta(key: &[u8], g: u8, crc: bool) -> ((ObjectMetaV1, DurabilityReceipt), Vec<Stored>) {
     let (mut m, r) = meta(BUCKET, key, g, 100);
     m.carrier_is_object = false;
     m.logical_length = 3 * 65_536;
     let mut stored = Vec::new();
     for (k, (fill, sha)) in [(1u8, SHA_ONES), (2, SHA_TWOS)].into_iter().enumerate() {
+        let payload = vec![fill; 65_536];
         let mut e = r.clone();
         e.record_id = tid(0x70 + k as u8);
         e.locator.pool_id = [0x41; 16];
         e.locator.segment_id = [0x46 + k as u8; 16];
+        e.payload_crc32c = nv_stx_format::crc32c::crc32c(&payload);
         m.earlier
             .push(nv_stx_format::object_meta::MetaEarlierRecord {
                 record_id: *e.record_id.as_bytes(),
                 locator: e.locator,
-                sha256: unhex32(sha),
+                check: check_of(crc, &payload, unhex32(sha)),
             });
-        stored.push((e, vec![fill; 65_536]));
+        stored.push((e, payload));
     }
     ((m, r), stored)
 }
@@ -3435,46 +3465,88 @@ fn reader(
 
 /// q79 slice 4 ALLOW (SEAM-05 ruling (a) condition 3, lane nv-stx's test (2b)): a clean v5 carrier left unpublished by
 /// a crash replays to the whole object: each earlier record read back hashes to its entry (hashlib literals), and the
-/// publication carries the earlier records' receipts then the carrier's, in object order.
+/// publication carries the earlier records' receipts then the carrier's, in object order. q79 slice 3 (ruling
+/// condition 2 ALLOW, condition 3 PRESERVE): the same for a v7 carrier (each record's length and CRC-32C equal to its
+/// entry's, from the reference CRC) and still for a v5 one.
 #[test]
 fn q79_a_clean_v5_carrier_replays_to_the_whole_object() {
-    let md = Md::default();
-    let ((m, r), stored) = v5_meta(b"multi", 1);
-    let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
-    assert_eq!(checked, vec![stored[0].0.clone(), stored[1].0.clone()]);
-    md.earlier
-        .borrow_mut()
-        .insert(*r.record_id.as_bytes(), checked);
-    let n = run(&md, vec![(m, r.clone())]).unwrap();
-    assert_eq!(n.published, 1);
-    let bodies = md.bodies.borrow();
-    let ids: Vec<nv_stx_types::id::RecordId> = bodies[0].iter().map(|x| x.record_id).collect();
-    assert_eq!(
-        ids,
-        vec![tid(0x70), tid(0x71), r.record_id],
-        "earlier records, then the carrier"
-    );
-    assert_eq!(
-        bodies[0].iter().map(|x| x.logical_length).sum::<u64>(),
-        3 * 65_536
-    );
+    for crc in FORMS {
+        let md = Md::default();
+        let ((m, r), stored) = carrier_meta(b"multi", 1, crc);
+        let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
+        assert_eq!(
+            checked,
+            vec![stored[0].0.clone(), stored[1].0.clone()],
+            "{}",
+            form(crc)
+        );
+        md.earlier
+            .borrow_mut()
+            .insert(*r.record_id.as_bytes(), checked);
+        let n = run(&md, vec![(m, r.clone())]).unwrap();
+        assert_eq!(n.published, 1, "{}", form(crc));
+        let bodies = md.bodies.borrow();
+        let ids: Vec<nv_stx_types::id::RecordId> = bodies[0].iter().map(|x| x.record_id).collect();
+        assert_eq!(
+            ids,
+            vec![tid(0x70), tid(0x71), r.record_id],
+            "{}: earlier records, then the carrier",
+            form(crc)
+        );
+        assert_eq!(
+            bodies[0].iter().map(|x| x.logical_length).sum::<u64>(),
+            3 * 65_536
+        );
+    }
 }
 
 /// q79 slice 4 DENY (condition 3, lane nv-stx's test (2a)): an earlier record whose bytes do not hash to its entry (one
 /// byte flipped), or that the store cannot return, refuses the body, so the carrier is held: the replay fails as the
 /// record's own fault, nothing is published (no short or absent object: the key's earlier version stays its head),
 /// and once quarantined the start holds every segment the carrier names, its earlier records' included.
+///
+/// q79 slice 3 (ruling condition 2 DENY), for v7 and still for v5. The cases: one payload byte flipped under the
+/// receipt the record was written with ("flipped"); one payload byte flipped AND the receipt rebuilt over the flipped
+/// bytes ("frame-valid"), so the bytes and the receipt agree as they would after a store's own frame checks passed
+/// (the closest the unit harness gets to a flip that passes CP-014's frame checks: on a real pool a flip fails the
+/// block CRCs pinned by the locator's prefix CRC, see the drive test
+/// `q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss`), which only the entry's own check refuses; the record
+/// missing ("missing"); and for v7 only, the rebuilt receipt's CRC differing ("receipt crc") and the entry's logical
+/// length differing ("entry length").
 #[test]
 fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_object() {
-    for case in ["flipped", "missing"] {
+    let cases = |crc: bool| {
+        let mut c = vec!["flipped", "frame-valid", "missing"];
+        if crc {
+            c.extend(["receipt crc", "entry length"]);
+        }
+        c
+    };
+    for (crc, case) in FORMS
+        .into_iter()
+        .flat_map(|crc| cases(crc).into_iter().map(move |c| (crc, c)))
+    {
         let md = Md::default();
-        let ((m, r), mut stored) = v5_meta(b"multi", 2);
+        let ((mut m, r), mut stored) = carrier_meta(b"multi", 2, crc);
         match case {
             "flipped" => stored[1].1[100] ^= 1,
+            "frame-valid" => {
+                stored[1].1[100] ^= 1;
+                stored[1].0.payload_crc32c = nv_stx_format::crc32c::crc32c(&stored[1].1);
+            }
+            "receipt crc" => stored[0].0.payload_crc32c ^= 1,
+            "entry length" => {
+                if let nv_stx_format::object_meta::EntryCheck::Crc { logical_length, .. } =
+                    &mut m.earlier[1].check
+                {
+                    *logical_length += 1;
+                }
+            }
             _ => {
                 stored.remove(0);
             }
         }
+        let case = format!("{} {case}", form(crc));
         let e = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap_err();
         assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
         // the earlier version of the key, which the replay must leave as its head
@@ -3522,10 +3594,17 @@ fn q79_a_corrupted_earlier_record_holds_the_carrier_and_never_publishes_a_short_
 /// record (the port answers none, so a read would also fail the start); only the unsettled one is read, once.
 #[test]
 fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
+    for crc in FORMS {
+        settled_carrier_is_never_re_read_at_start(crc);
+    }
+}
+
+/// [`q79_a_settled_v5_carrier_is_never_re_read_at_start`] for one entry form (q79 slice 3: v7 and v5).
+fn settled_carrier_is_never_re_read_at_start(crc: bool) {
     let b: BucketId = tid(BUCKET);
     for case in ["current", "superseded", "committed"] {
         let md = Md::default();
-        let ((m, r), _) = v5_meta(b"multi", 3);
+        let ((m, r), _) = carrier_meta(b"multi", 3, crc);
         match case {
             "current" => {
                 md.heads.borrow_mut().insert(
@@ -3564,7 +3643,7 @@ fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
     }
     // CONTRAST: the unsettled carrier (no head, marker absent) is the only one read
     let md = Md::default();
-    let ((m, r), stored) = v5_meta(b"multi", 3);
+    let ((m, r), stored) = carrier_meta(b"multi", 3, crc);
     let checked = super::bench_replay::check_earlier(&m.earlier, reader(&stored)).unwrap();
     md.earlier
         .borrow_mut()
@@ -3577,8 +3656,9 @@ fn q79_a_settled_v5_carrier_is_never_re_read_at_start() {
 
 use nv_stx_format::object_meta::{ChunkLink, MetaChain, MetaEarlierRecord};
 
-/// Record `n` of a chained body as a store returns it (16 bytes of `n`, on segment `seg` of another pool) and its entry.
-fn chained_record(r: &DurabilityReceipt, n: u8, seg: u8) -> (MetaEarlierRecord, Stored) {
+/// Record `n` of a chained body as a store returns it (16 bytes of `n`, on segment `seg` of another pool, its receipt's
+/// CRC the payload's) and its entry in form `crc` (q79 slice 3).
+fn chained_record(r: &DurabilityReceipt, n: u8, seg: u8, crc: bool) -> (MetaEarlierRecord, Stored) {
     let mut e = r.clone();
     let mut id = [0xA0u8; 16];
     id[15] = n;
@@ -3588,13 +3668,38 @@ fn chained_record(r: &DurabilityReceipt, n: u8, seg: u8) -> (MetaEarlierRecord, 
     e.locator.offset = 8192 + 4096 * u64::from(n);
     e.logical_length = 16;
     let payload = vec![n; 16];
+    e.payload_crc32c = nv_stx_format::crc32c::crc32c(&payload);
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
     let entry = MetaEarlierRecord {
         record_id: id,
         locator: e.locator,
-        sha256: d.as_ref().try_into().unwrap(),
+        check: check_of(crc, &payload, d.as_ref().try_into().unwrap()),
     };
     (entry, (e, payload))
+}
+
+/// A link's value in its entries' form: the codec's v2 for CRC entries; for SHA-256 entries a v1 value built by hand
+/// from the CHUNK_LINK table (magic, version 1, count, index, IDs, then `record_id ‖ locator ‖ sha256` for `prev` and
+/// each entry), the bytes a pre-q79-slice-3 writer left on pools (the codec writes v2 only).
+fn link_value(l: &ChunkLink, crc: bool) -> Vec<u8> {
+    if crc {
+        return l.encode().unwrap();
+    }
+    let mut v = b"NVXCLINK".to_vec();
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&u16::try_from(l.earlier.len()).unwrap().to_le_bytes());
+    v.extend_from_slice(&l.chunk_index.to_le_bytes());
+    v.extend_from_slice(&l.commit_id);
+    v.extend_from_slice(&l.manifest_id);
+    for e in l.prev.iter().chain(&l.earlier) {
+        let nv_stx_format::object_meta::EntryCheck::Sha256(d) = e.check else {
+            panic!("a v1 link holds SHA-256 entries only");
+        };
+        v.extend_from_slice(&e.record_id);
+        v.extend_from_slice(&nv_stx_format::locator::encode_locator(&e.locator).unwrap());
+        v.extend_from_slice(&d);
+    }
+    v
 }
 
 fn chunk_ids(k: u8) -> ChunkIds {
@@ -3607,15 +3712,16 @@ fn chunk_ids(k: u8) -> ChunkIds {
 /// A chained body of three chunks as C4 writes it: chunks 0 and 1 are 15 earlier records and a link record each (its
 /// CHUNK_LINK naming the chunk's IDs, its 15 earlier records and the previous link), the final chunk two earlier
 /// records and the v6 carrier. Every record before the carrier, in object order, with its entry; and each link's
-/// CHUNK_LINK value by record ID.
+/// CHUNK_LINK value by record ID. q79 slice 3: with `crc`, the v8 carrier and CHUNK_LINK v2 links.
 struct Chained {
     m: ObjectMetaV1,
     r: DurabilityReceipt,
     stored: Vec<Stored>,
     links: HashMap<[u8; 16], Vec<u8>>,
+    crc: bool,
 }
 
-fn v6_meta(key: &[u8], g: u8) -> Chained {
+fn v6_meta(key: &[u8], g: u8, crc: bool) -> Chained {
     let (mut m, r) = meta(BUCKET, key, g, 100);
     m.carrier_is_object = false;
     let mut stored = Vec::new();
@@ -3625,12 +3731,12 @@ fn v6_meta(key: &[u8], g: u8) -> Chained {
     for k in 0..2u8 {
         let mut earlier = Vec::new();
         for _ in 0..15 {
-            let (e, st) = chained_record(&r, n, 0x50 + k);
+            let (e, st) = chained_record(&r, n, 0x50 + k, crc);
             earlier.push(e);
             stored.push(st);
             n += 1;
         }
-        let (e, st) = chained_record(&r, n, 0x50 + k);
+        let (e, st) = chained_record(&r, n, 0x50 + k, crc);
         n += 1;
         let ids = chunk_ids(k);
         let link = ChunkLink {
@@ -3640,12 +3746,12 @@ fn v6_meta(key: &[u8], g: u8) -> Chained {
             prev: prev.take(),
             earlier,
         };
-        links.insert(e.record_id, link.encode().unwrap());
+        links.insert(e.record_id, link_value(&link, crc));
         stored.push(st);
         prev = Some(e);
     }
     for _ in 0..2 {
-        let (e, st) = chained_record(&r, n, 0x52);
+        let (e, st) = chained_record(&r, n, 0x52, crc);
         m.earlier.push(e);
         stored.push(st);
         n += 1;
@@ -3663,6 +3769,7 @@ fn v6_meta(key: &[u8], g: u8) -> Chained {
         r,
         stored,
         links,
+        crc,
     }
 }
 
@@ -3684,50 +3791,77 @@ impl Chained {
 
 /// q79 C5 ALLOW (design note 2, E1 "clean chain"): a clean three-chunk chain walks to every record before the carrier,
 /// in object order (chunk 0's 16, chunk 1's 16, the final chunk's 2), and to the admit IDs of each chunk, the final
-/// chunk's from the v6 value.
+/// chunk's from the v6 value. q79 slice 3: the same for a v8 carrier over CHUNK_LINK v2 links, and still for v6/v1.
 #[test]
 fn q79_c5_a_clean_chain_walks_to_every_record_and_the_admit_ids() {
-    let c = v6_meta(b"chained", 1);
-    let (receipts, ids) = c.walk().unwrap();
-    let want: Vec<DurabilityReceipt> = c.stored.iter().map(|(r, _)| r.clone()).collect();
-    assert_eq!(receipts.len(), 34);
-    assert_eq!(receipts, want, "object order");
-    assert_eq!(ids, vec![chunk_ids(0), chunk_ids(1), chunk_ids(2)]);
+    for crc in FORMS {
+        let c = v6_meta(b"chained", 1, crc);
+        let (receipts, ids) = c.walk().unwrap();
+        let want: Vec<DurabilityReceipt> = c.stored.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(receipts.len(), 34, "{}", form(crc));
+        assert_eq!(receipts, want, "{}: object order", form(crc));
+        assert_eq!(ids, vec![chunk_ids(0), chunk_ids(1), chunk_ids(2)]);
+    }
 }
 
 /// q79 C5 DENY (E1 "torn link", "corrupt middle record", "index gap"): every way a chain can fail its check holds the
 /// carrier (`IO_INTEGRITY_FAILURE`, the record's own fault), never a short object: an unreadable link record, a link
 /// whose bytes do not hash to its entry, a link with no CHUNK_LINK, an earlier record of a middle chunk flipped, a
-/// link index that skips one, a link listing fewer than 15 records and a count the chain does not match.
+/// link index that skips one, a link listing fewer than 15 records and a count the chain does not match. q79 slice 3:
+/// every case for v8/v2 and still for v6/v1, plus a link record flipped with its receipt rebuilt over the flipped
+/// bytes ("frame-valid link", only the entry's check refuses it) and, for v8/v2, the link's rebuilt receipt CRC
+/// differing from its entry ("link receipt crc").
 #[test]
 fn q79_c5_a_chain_that_does_not_check_holds_the_carrier() {
     let link1 = |c: &Chained| c.m.chain.as_ref().unwrap().prev.record_id;
     let relink = |c: &mut Chained, id: [u8; 16], f: &dyn Fn(&mut ChunkLink)| {
         let mut l = ChunkLink::decode(&c.links[&id]).unwrap();
         f(&mut l);
-        c.links.insert(id, l.encode().unwrap());
+        c.links.insert(id, link_value(&l, c.crc));
     };
-    for case in [
-        "torn link",
-        "link bytes",
-        "no CHUNK_LINK",
-        "middle record",
-        "index gap",
-        "short chunk",
-        "count high",
-        "count low",
-    ] {
-        let mut c = v6_meta(b"chained", 2);
+    let at_link = |c: &Chained, l1: [u8; 16]| {
+        c.stored
+            .iter()
+            .position(|(r, _)| *r.record_id.as_bytes() == l1)
+            .unwrap()
+    };
+    let cases = |crc: bool| {
+        let mut c = vec![
+            "torn link",
+            "link bytes",
+            "frame-valid link",
+            "no CHUNK_LINK",
+            "middle record",
+            "index gap",
+            "short chunk",
+            "count high",
+            "count low",
+        ];
+        if crc {
+            c.push("link receipt crc");
+        }
+        c
+    };
+    for (crc, case) in FORMS
+        .into_iter()
+        .flat_map(|crc| cases(crc).into_iter().map(move |c| (crc, c)))
+    {
+        let mut c = v6_meta(b"chained", 2, crc);
         let l1 = link1(&c);
         match case {
             "torn link" => c.stored.retain(|(r, _)| *r.record_id.as_bytes() != l1),
             "link bytes" => {
-                let at = c
-                    .stored
-                    .iter()
-                    .position(|(r, _)| *r.record_id.as_bytes() == l1)
-                    .unwrap();
+                let at = at_link(&c, l1);
                 c.stored[at].1[3] ^= 1;
+            }
+            "frame-valid link" => {
+                let at = at_link(&c, l1);
+                c.stored[at].1[3] ^= 1;
+                c.stored[at].0.payload_crc32c = nv_stx_format::crc32c::crc32c(&c.stored[at].1);
+            }
+            "link receipt crc" => {
+                let at = at_link(&c, l1);
+                c.stored[at].0.payload_crc32c ^= 1;
             }
             "no CHUNK_LINK" => {
                 c.links.remove(&l1);
@@ -3742,7 +3876,7 @@ fn q79_c5_a_chain_that_does_not_check_holds_the_carrier() {
             _ => c.m.chain.as_mut().unwrap().chunks = 2,
         }
         let e = c.walk().unwrap_err();
-        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{case}");
+        assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE, "{} {case}", form(crc));
     }
 }
 
@@ -3752,8 +3886,15 @@ fn q79_c5_a_chain_that_does_not_check_holds_the_carrier() {
 /// handoff event ID, so C3's resume skips any chunk an earlier attempt committed instead of re-staging it.
 #[test]
 fn q79_c5_an_unpublished_v6_carrier_is_published_whole_under_its_admit_ids() {
+    for crc in FORMS {
+        unpublished_chained_carrier_is_published_whole(crc);
+    }
+}
+
+/// [`q79_c5_an_unpublished_v6_carrier_is_published_whole_under_its_admit_ids`] for one form (q79 slice 3: v8 and v6).
+fn unpublished_chained_carrier_is_published_whole(crc: bool) {
     let md = Md::default();
-    let c = v6_meta(b"chained", 3);
+    let c = v6_meta(b"chained", 3, crc);
     let walked = c.walk().unwrap();
     md.chains
         .borrow_mut()
@@ -3776,8 +3917,16 @@ fn q79_c5_an_unpublished_v6_carrier_is_published_whole_under_its_admit_ids() {
 /// handed over for the key's DELETE; a settled v6 carrier (its marker Committed) is passed with no chain read.
 #[test]
 fn q79_c5_a_v6_carrier_whose_chain_fails_is_held_and_a_settled_one_is_not_walked() {
+    for crc in FORMS {
+        chained_carrier_whose_chain_fails_is_held(crc);
+    }
+}
+
+/// [`q79_c5_a_v6_carrier_whose_chain_fails_is_held_and_a_settled_one_is_not_walked`] for one form (q79 slice 3: v8 and
+/// v6).
+fn chained_carrier_whose_chain_fails_is_held(crc: bool) {
     let md = Md::default();
-    let c = v6_meta(b"chained", 4);
+    let c = v6_meta(b"chained", 4, crc);
     let b: BucketId = tid(BUCKET);
     let old = Head {
         generation: [0x0E; 16],
@@ -3805,7 +3954,7 @@ fn q79_c5_a_v6_carrier_whose_chain_fails_is_held_and_a_settled_one_is_not_walked
     );
     // CONTRAST: settled, never walked
     let md = Md::default();
-    let c = v6_meta(b"chained", 5);
+    let c = v6_meta(b"chained", 5, crc);
     md.markers.borrow_mut().insert(c.m.commit_id);
     let n = run(&md, vec![(c.m, c.r)]).unwrap();
     assert_eq!((md.chain_reads.get(), n.published, n.settled), (0, 0, 1));

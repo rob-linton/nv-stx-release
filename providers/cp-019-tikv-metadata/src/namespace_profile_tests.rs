@@ -149,6 +149,7 @@ fn tenant_row(mem: &Mem, tenant: [u8; 16], root: [u8; 16], state: u32) {
         root_principal: root.to_vec(),
         state,
         state_generation: 4,
+        name: "acme".into(),
     };
     plant_admin(mem, tenant_key(tenant), &record, tenant);
 }
@@ -799,3 +800,204 @@ fn kms2e_ii_a2_deny_generation_zero_before_anything_is_read() {
     assert_eq!(mem.reads(), reads);
     assert_eq!(mem.snapshot(), before);
 }
+
+/// A namespace-scope binding of `subject` to `role` on `TENANT`/namespace `on`, `Active`, with no bound.
+fn binding(
+    id: u8,
+    subject: nv_stx_metadata::records::role_binding::binding_subject::Subject,
+    role: [u8; 16],
+    on: u8,
+) -> nv_stx_metadata::records::role_binding::NamespaceRoleBinding {
+    use nv_stx_metadata::records::role_binding::{
+        BindingScope, BindingScopeKind, NamespaceRoleBinding, RoleBindingState,
+    };
+    NamespaceRoleBinding {
+        binding_id: vec![id; 16],
+        subject: Some(subject),
+        role_id: role.to_vec(),
+        scope: Some(BindingScope {
+            kind: BindingScopeKind::Namespace as i32,
+            tenant_id: TENANT.to_vec(),
+            namespace_id: vec![on; 16],
+            bucket_id: Vec::new(),
+            prefix: Vec::new(),
+        }),
+        conditions: Vec::new(),
+        delegable: false,
+        granted_by: OTHER.to_vec(),
+        generation: 1,
+        state: RoleBindingState::Active as i32,
+        not_after_ns: None,
+    }
+}
+
+/// The key of binding `b` stored in namespace `ns`.
+fn binding_key(
+    ns: u8,
+    b: &nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+) -> Vec<u8> {
+    use nv_stx_metadata::authority::NamespaceRoleBindingKey;
+    NamespaceRoleBindingKey {
+        binding: nv_stx_types::id::RoleBindingId::from_bytes(
+            b.binding_id.clone().try_into().unwrap(),
+        )
+        .unwrap(),
+    }
+    .encode(&grant_scope(ns))
+    .unwrap()
+}
+
+/// Stores binding `b` in namespace `ns` as CP-019 stores a namespace row, read back through CP-019's own decoder.
+fn plant_binding(
+    mem: &Mem,
+    ns: u8,
+    b: &nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+) {
+    use nv_stx_metadata::records::role_binding::NamespaceRoleBinding;
+    type R = NamespaceRoleBinding;
+    let key = binding_key(ns, b);
+    let mut body = Vec::new();
+    Record::encode_body(b, &mut body).unwrap();
+    let header = ValueHeader {
+        domain: <R as Record>::DOMAIN,
+        family: <R as Record>::FAMILY,
+        protection: ValueProtection::None,
+        schema_id: <R as Record>::SCHEMA_ID,
+        schema_version: <R as Record>::SCHEMA_VERSION,
+        flags: 0,
+        owner_tenant: TENANT,
+        owner_namespace: [ns; 16],
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    let (kh, _) = validate_key(&key).unwrap();
+    let bytes = encode_value(&kh, &header, &body).unwrap();
+    crate::authority::decode_record::<NamespaceRoleBinding>(&key, &bytes).unwrap();
+    mem.insert_value(key, bytes);
+}
+
+/// A tenant whose root is [`OTHER`], with [`actor`] an Active member at [`GEN`]: not the owner.
+fn member() -> Mem {
+    let mem = Mem::default();
+    tenant_row(&mem, TENANT, OTHER, TENANT_ACTIVE);
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN);
+    mem
+}
+
+/// S4.7 (SEAM-14 §3.9 row 13, §3.11.1): `namespace.key-admin` reaches the live security-profile update. A member who is
+/// not the tenant root, holding it on this namespace through a stored `0x43` binding, updates the profile; the update
+/// reads the binding locked in its own transaction (`effective_permission`, no new scope).
+/// ALLOW: that member; the root still, its read set unchanged (an undecodable `0x43` row does not touch it).
+/// DENY (`AUZ_DENIED`, nothing written): no binding; `namespace.admin`; another principal's key-admin; a group's; a
+/// revoked one; one with a `not_after_ns` or a time condition (no trusted time here); one on another namespace, by its
+/// scope or by where it is stored; the holder Suspended, at a moved generation, or in a Suspended tenant; a namespace
+/// whose bindings reach the scan bound.
+#[test]
+fn s47_namespace_key_admin_updates_the_profile_and_nothing_else_does() {
+    use nv_stx_auth::catalogue::{ROLE_NAMESPACE_ADMIN, ROLE_NAMESPACE_KEY_ADMIN};
+    use nv_stx_metadata::records::role_binding::{
+        BindingCondition, RoleBindingState, binding_condition::Condition, binding_subject::Subject,
+    };
+    let me = || Subject::PrincipalId(actor().as_bytes().to_vec());
+    let key_admin = || binding(0xB1, me(), ROLE_NAMESPACE_KEY_ADMIN, A);
+
+    // ALLOW: the member holding namespace.key-admin on this namespace
+    let mem = member();
+    assert_denied(&mem, GEN, "non-vacuity: the member with no binding");
+    plant_binding(&mem, A, &key_admin());
+    assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
+    assert!(stored(&mem, A, 1).is_some());
+
+    // ALLOW (PRESERVE): the root, with an undecodable 0x43 row present: the owner path never reads 0x43
+    let mem = owned();
+    mem.insert_value(binding_key(A, &key_admin()), vec![0xFF; 8]);
+    assert_eq!(upd_at(&mem, GEN).unwrap().version, 1);
+
+    let deny = |b: nv_stx_metadata::records::role_binding::NamespaceRoleBinding,
+                stored_in: u8,
+                case: &str| {
+        let mem = member();
+        plant_binding(&mem, stored_in, &b);
+        assert_denied(&mem, GEN, case);
+    };
+    deny(
+        binding(0xB1, me(), ROLE_NAMESPACE_ADMIN, A),
+        A,
+        "namespace.admin",
+    );
+    deny(
+        binding(
+            0xB1,
+            Subject::PrincipalId(OTHER.to_vec()),
+            ROLE_NAMESPACE_KEY_ADMIN,
+            A,
+        ),
+        A,
+        "another principal's key-admin",
+    );
+    deny(
+        binding(
+            0xB1,
+            Subject::GroupId(vec![0x6C; 16]),
+            ROLE_NAMESPACE_KEY_ADMIN,
+            A,
+        ),
+        A,
+        "a group's key-admin",
+    );
+    let mut b = key_admin();
+    b.state = RoleBindingState::Revoked as i32;
+    deny(b, A, "a revoked key-admin");
+    let mut b = key_admin();
+    b.not_after_ns = Some(u64::MAX);
+    deny(b, A, "a key-admin with not_after_ns");
+    let mut b = key_admin();
+    b.conditions = vec![BindingCondition {
+        condition: Some(Condition::NotAfterMs(u64::MAX)),
+    }];
+    deny(b, A, "a key-admin with a NotAfter condition");
+    deny(
+        binding(0xB1, me(), ROLE_NAMESPACE_KEY_ADMIN, B),
+        A,
+        "scoped to another namespace",
+    );
+    deny(key_admin(), B, "stored in another namespace");
+
+    // the holder itself: Suspended, at a moved generation, in a Suspended tenant
+    let mem = member();
+    plant_binding(&mem, A, &key_admin());
+    actor_row(&mem, Some(TENANT), PRINCIPAL_SUSPENDED, GEN);
+    assert_denied(&mem, GEN, "a Suspended holder");
+    let mem = member();
+    plant_binding(&mem, A, &key_admin());
+    actor_row(&mem, Some(TENANT), PRINCIPAL_ACTIVE, GEN + 1);
+    assert_denied(&mem, GEN, "a holder at a moved generation");
+    let mem = member();
+    plant_binding(&mem, A, &key_admin());
+    tenant_row(&mem, TENANT, OTHER, TENANT_SUSPENDED);
+    assert_denied(&mem, GEN, "a holder in a Suspended tenant");
+
+    // the scan bound: 255 other rows plus the holder's grant nothing (refused, never truncated)
+    let mem = member();
+    plant_binding(&mem, A, &key_admin());
+    for i in 0..255u8 {
+        let mut b = binding(
+            0,
+            Subject::PrincipalId(OTHER.to_vec()),
+            ROLE_NAMESPACE_ADMIN,
+            A,
+        );
+        b.binding_id = [[0xC0; 15].as_slice(), &[i]].concat();
+        plant_binding(&mem, A, &b);
+    }
+    assert_denied(&mem, GEN, "256 rows reach the scan bound");
+}
+
+// S4.7 slice 5: the root's role-binding create and revoke (purpose 26), on these fixtures
+#[path = "role_binding_admin_tests.rs"]
+mod role_binding_admin;
+
+// S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
+#[path = "namespace_authz_tests.rs"]
+mod namespace_authz;

@@ -10,7 +10,8 @@
 //! 3. a `request_id` in the done ring gets its recorded result written again, and nothing runs;
 //! 4. authorizes it ([`authorize`]); anything else is refused with `DEP_HELPER_REFUSED`, the cause named in the
 //!    result, and no systemctl call. A **role unit** must be a row of the compiled, closed [`ROLE_UNITS`] set
-//!    (`nv-stx-kms.service` only; [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
+//!    (`nv-stx-kms.service`, and `nv-stx-storage.service` under the interim [`Activation::NotYet`] rule below;
+//!    [`authorize_role`]): `Start` and `Restart` need an `instance_token` (the §3.7
 //!    `InstanceToken`, which the request parser already narrowed to 64 lowercase hex, not all zero), `expected_release`
 //!    equal to the role's admitted release (`roles/<role>/active`, §3.9; `release.rs`) and the persisted epoch; `Stop`
 //!    needs only the row and refuses a token: it reads no journal and checks neither the epoch nor `expected_release`,
@@ -18,10 +19,13 @@
 //!    A start or restart's `journal_seq` must also name the role's current `active` `RoleActivation` record (its last
 //!    `active` record in the host journal, which the helper reads itself), whose artifact and generation equal both
 //!    `roles/<role>/active` and `roles/<role>/generation` (the co-owners' Q-a and ruling 2, C3, slice (b0)); an
-//!    `activating` record never authorizes a start. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
+//!    `activating` record never authorizes a start. A row marked [`Activation::NotYet`] (storage, interim, SEAM-19
+//!    §3.6; nv-stx3's option (B)) skips only that record binding: it needs `install::role_eligible` instead, its
+//!    `journal_seq` binds nothing, each launch is logged at warn, and every activation verb naming it is refused before
+//!    any journal read. Otherwise the unit must be `nv-stx-provider@<i>.socket` with `<i>` in the closed charset and
 //!    the closed hostable list, and the socket of a row of the compiled table
-//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`), Start or
-//!    Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
+//!    `nv_stx_config::bootstrap::INTERIM_PROVIDER_UNITS` (CP-023; since WP-D3-07 slice 4c, `authn-reference`; and
+//!    `cp-020`), Start or Stop, with no instance token. The helper then reads the host journal itself ([`read_host_journal`], never the
 //!    agent's word), and which rule binds the request depends on whether the journal holds any `0x8032` installation
 //!    record of `<i>` (the merged rule of #1931 and #1808, XO, 11 November 2026):
 //!    - **a record of `<i>` exists** (A2): the frame at the request's `journal_seq` must be a `0x8032` installation
@@ -42,7 +46,18 @@
 //!    (`InterimProviderUnit::socket_dropin`, `InterimProviderUnit::service_dropin`: the one `ExecStart=`, the row's
 //!    entrypoint under the admitted release's directory, `User=`, `Group=` and the row's fixed environment), then
 //!    `systemctl daemon-reload` and `systemctl start <socket>`; `Stop` runs `systemctl stop <socket>` then
-//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them). A
+//!    `systemctl stop <service>`, and writes no drop-in (the existing ones stay; the next `Start` rewrites them). A row
+//!    with a management socket (`InterimProviderUnit::mgmt`, today only cp-020: a handler of `nv-stx.mgmt-handler.v1`
+//!    whose `nvpv/1` host is nv-stx-lb; the compiled row is the declaration, since the admitted manifest carries no
+//!    family list the helper could read) also gets, on `Start`, first its account (`nvstx-cp020`, whose release carries
+//!    no fragment so that an older helper installs it: `systemd-sysusers --inline` of the row's compiled line, then
+//!    the same usable-account check as any provider's, so `Start` does not require it beforehand), then the unit file
+//!    `nv-stx-provider-mgmt@<i>.socket` beside
+//!    the drop-ins (rewritten only when its bytes differ; the core `.deb` never ships it, so an older helper accepts
+//!    every core `.deb`), `NVSTX_PROVIDER_HOST_UID` = its data host's uid and `NVSTX_PROVIDER_AGENT_UID` = the agent's,
+//!    both resolved from the installed accounts ([`host_uid`]), and `systemctl start` of that socket before the
+//!    `nvpv/1` socket; on `Stop`, `systemctl stop` of it between the `nvpv/1` socket and the service (skipped when its
+//!    unit file was never written). A request naming the management socket itself is refused by the unit rule. A
 //!    role unit's `Start` or `Restart` writes the token to [`LAUNCH_DIR`]`/<unit>.env` (root 0600 in a root 0700
 //!    directory, exactly `NVSTX_INSTANCE_TOKEN=<64 hex>`) and the runtime drop-in
 //!    `/run/systemd/system/<unit>.d/`[`TOKEN_DROPIN`] holding only `EnvironmentFile=` of that file (never
@@ -78,8 +93,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::bootstrap::{
-    INTERIM_RELEASES_DIR, InterimProviderUnit, MAX_BOOTSTRAP_BYTES, NodeBootstrap,
-    interim_provider_service_account, interim_provider_unit,
+    INTERIM_RELEASES_DIR, InterimMgmtSocket, InterimProviderUnit, MAX_BOOTSTRAP_BYTES,
+    MGMT_DATA_HOSTS, NodeBootstrap, interim_provider_service_account, interim_provider_unit,
 };
 use nv_stx_config::core_layout::{AGENT_HOME, RELEASE_SYSUSERS, SYSTEMD_SYSUSERS};
 use nv_stx_config::devmode::NEVER_ENTERED;
@@ -91,6 +106,7 @@ use nv_stx_config::installation_record::InstallationState;
 use nv_stx_config::instance_token::INSTANCE_TOKEN_ENV;
 use nv_stx_config::provider_run::{self, Fold};
 use nv_stx_config::role_activation::{self, ActivationState, RoleFold};
+use nv_stx_config::upgrade_record::{self, CoreUpgradeRecord};
 use nv_stx_journal::frame::{FLAG_SNAPSHOT, FLAG_TOMBSTONE, Frame, JOURNAL_HEADER};
 use nv_stx_journal::header::header_payload;
 use nv_stx_journal::recover::{self, ReadOnly, State};
@@ -153,20 +169,52 @@ pub(crate) struct RoleUnit {
     /// The account the shipped unit runs as (its `User=`, SEAM-19 §3.4): `install::activate_role` activates the role
     /// only on a node whose `/etc/passwd` holds it (the interim role-eligibility signal, see `install::role_eligible`).
     pub(crate) account: &'static str,
+    /// Whether a start or restart is bound to the role's journalled activation ([`Activation`]); compiled here only.
+    pub(crate) activation: Activation,
 }
 
-/// The role units a `UnitControl` may name: `nv-stx-kms.service` only (KMS launch token, slice (a)). Adding a role is
-/// a later, reviewed row.
-pub(crate) const ROLE_UNITS: &[RoleUnit] = &[RoleUnit {
-    unit: "nv-stx-kms.service",
-    role: "kms",
-    entrypoint: "nv-stx-kms",
-    env_file: "nv-stx-kms.service.env",
-    service_role: ServiceRole::Kms,
-    kind: ArtifactKind::KmsService,
-    class: ExecutionClass::KmsService,
-    account: "nvstx-kms",
-}];
+/// How a role unit's start or restart is bound to the host journal (nv-stx3's option (B), 14 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activation {
+    /// The role's releases are activated through `ActivateGeneration`, and a start or restart's `journal_seq` must name
+    /// its current `active` `RoleActivation` record ([`current_activation`]).
+    Required,
+    /// Interim (SEAM-19 §3.6): no activation route exists for the role yet. A start or restart keeps every other
+    /// check (token, admitted release, persisted epoch, `install::role_eligible`) and skips only
+    /// [`current_activation`]; every activation verb naming the role is refused before any journal read or write.
+    NotYet,
+}
+
+/// The role units a `UnitControl` may name (KMS launch token, slice (a); the storage launch token). Adding a role is a
+/// later, reviewed row.
+pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
+    RoleUnit {
+        unit: "nv-stx-kms.service",
+        role: "kms",
+        entrypoint: "nv-stx-kms",
+        env_file: "nv-stx-kms.service.env",
+        service_role: ServiceRole::Kms,
+        kind: ArtifactKind::KmsService,
+        class: ExecutionClass::KmsService,
+        account: "nvstx-kms",
+        activation: Activation::Required,
+    },
+    // The storage role (packaging/storage/systemd/nv-stx-storage.service: `User=nvstx-storage`, `ExecStart=` below
+    // `roles/storage/active/bin/nv-stx-storage`; the account from packaging/storage/sysusers.d/nv-stx-storage.conf).
+    // `NotYet` is interim (SEAM-19 §3.6): it is removed, and this row becomes `Required`, when storage joins
+    // `nv_stx_config::role_activation::ACTIVATED_ROLES` through a real storage activation or upgrade route.
+    RoleUnit {
+        unit: "nv-stx-storage.service",
+        role: "storage",
+        entrypoint: "nv-stx-storage",
+        env_file: "nv-stx-storage.service.env",
+        service_role: ServiceRole::Storage,
+        kind: ArtifactKind::DataService,
+        class: ExecutionClass::DataService,
+        account: "nvstx-storage",
+        activation: Activation::NotYet,
+    },
+];
 
 /// The row of `unit`, if it is a role unit of [`ROLE_UNITS`].
 pub(crate) fn role_unit(unit: &str) -> Option<&'static RoleUnit> {
@@ -195,6 +243,10 @@ pub(crate) enum Call {
     DaemonReload,
     StartSocket(&'static InterimProviderUnit),
     StopSocket(&'static InterimProviderUnit),
+    /// Starts a compiled row's management socket ([`InterimProviderUnit::mgmt`]), before its `nvpv/1` socket.
+    StartMgmtSocket(&'static InterimMgmtSocket),
+    /// Stops a compiled row's management socket, after its `nvpv/1` socket and before its service.
+    StopMgmtSocket(&'static InterimMgmtSocket),
     StopService(&'static InterimProviderUnit),
     /// Restarts the service only if it runs (systemd's `try-restart`): a Start whose service drop-in changed.
     TryRestartService(&'static InterimProviderUnit),
@@ -203,6 +255,9 @@ pub(crate) enum Call {
     StopRole(&'static RoleUnit),
     /// `systemd-sysusers` on the installed `releases/<digest>/`[`RELEASE_SYSUSERS`], after `install.rs` checked it.
     Sysusers(ArtifactDigest),
+    /// `systemd-sysusers --inline <line>`: a compiled row's own account line
+    /// ([`InterimProviderUnit::helper_account`]), never request text.
+    SysusersInline(&'static str),
 }
 
 impl Call {
@@ -214,6 +269,8 @@ impl Call {
             Self::DaemonReload => v(&[SYSTEMCTL, "daemon-reload"]),
             Self::StartSocket(u) => v(&[SYSTEMCTL, "start", u.socket]),
             Self::StopSocket(u) => v(&[SYSTEMCTL, "stop", u.socket]),
+            Self::StartMgmtSocket(m) => v(&[SYSTEMCTL, "start", m.socket]),
+            Self::StopMgmtSocket(m) => v(&[SYSTEMCTL, "stop", m.socket]),
             Self::StopService(u) => v(&[SYSTEMCTL, "stop", u.service]),
             Self::TryRestartService(u) => v(&[SYSTEMCTL, "try-restart", u.service]),
             Self::StartRole(u) => v(&[SYSTEMCTL, "start", u.unit]),
@@ -226,6 +283,7 @@ impl Call {
                     nv_stx_package::digest::hex(&d.0)
                 ),
             ],
+            Self::SysusersInline(line) => v(&[SYSTEMD_SYSUSERS, "--inline", line]),
         }
     }
 }
@@ -357,6 +415,26 @@ impl HostJournal {
         Ok(epoch)
     }
 
+    /// The `0x8041 CoreUpgrade` record committed at `seq`, if that frame is one: the record a core-update request's
+    /// `journal_seq` names (SEAM-19 §3.18 "U re-verifies digest + epoch"). A frame at `seq` of another type is `None`;
+    /// a `0x8041` frame that does not decode is refused, never skipped.
+    pub(crate) fn core_upgrade_at(&self, seq: u64) -> Result<Option<CoreUpgradeRecord>, Refusal> {
+        let Some(f) = self.frames.iter().find(|f| f.seq == seq) else {
+            return Ok(None);
+        };
+        if f.record_type != upgrade_record::RECORD_TYPE {
+            return Ok(None);
+        }
+        upgrade_record::decode(&f.payload, f.payload_version)
+            .map(Some)
+            .map_err(|e| {
+                Refusal::refused(format!(
+                    "{}: the 0x8041 record at seq {seq}: {e} (newer than this reader supports, or damage)",
+                    self.dir_shown
+                ))
+            })
+    }
+
     /// The `0x8032` installation records; the first one that does not decode refuses them all (A1).
     pub(crate) fn installations(&self) -> Result<Fold, Refusal> {
         provider_run::fold(self.frames.iter().map(|f| {
@@ -421,10 +499,18 @@ pub(crate) fn read_journal_epoch(h: &Host) -> Result<DevelopmentEpoch, Refusal> 
 ///   compaction has a product caller;
 /// - more than [`MAX_JOURNAL_BYTES`] of segments or [`MAX_JOURNAL_ENTRIES`] directory entries is refused.
 pub(crate) fn read_host_journal(h: &Host) -> Result<HostJournal, Refusal> {
+    read_host_journal_beneath(&h.root, &h.root_path)
+}
+
+/// [`read_host_journal`] beneath `root` (shown as `root_path`), for a caller with no [`Host`] (the core updater).
+pub(crate) fn read_host_journal_beneath(
+    root: &OwnedFd,
+    root_path: &std::path::Path,
+) -> Result<HostJournal, Refusal> {
     let rel = format!("{}/{JOURNAL_SUBDIR}", AGENT_HOME.trim_start_matches('/'));
-    let dir_shown = h.root_path.join(&rel).display().to_string();
+    let dir_shown = root_path.join(&rel).display().to_string();
     let shown = |name: &str| format!("{dir_shown}/{name}");
-    let dir = match fsview::open_dir(&h.root, &rel) {
+    let dir = match fsview::open_dir(root, &rel) {
         Ok(d) => d,
         Err(Errno::NOENT) => {
             return Err(Refusal::refused(format!(
@@ -673,6 +759,63 @@ pub(crate) fn service_account(
     Ok((user, group))
 }
 
+/// The service account a provider Start authorizes with: [`service_account`] (present and usable now), except for a
+/// row whose account the helper creates itself ([`InterimProviderUnit::helper_account`], cp-020), which may still be
+/// absent: its names come from the same compiled table, and [`execute`] applies the row's line and then requires the
+/// account usable by [`service_account`] before it writes or starts anything else.
+fn start_account(
+    h: &Host,
+    row: &InterimProviderUnit,
+) -> Result<(&'static str, &'static str), Refusal> {
+    if row.helper_account.is_none() {
+        return service_account(&h.root, h.root_uid, row.instance);
+    }
+    // SEAM-19 INV-DEP-34: the account comes from a compiled table, never from %i or the request
+    interim_provider_service_account(row.instance).ok_or_else(|| {
+        Refusal::refused(format!(
+            "provider instance {} has no service account in the compiled table",
+            row.instance
+        ))
+    })
+}
+
+/// The uid a provider's service drop-in names as `NVSTX_PROVIDER_HOST_UID`, resolved from the installed accounts when
+/// the helper renders, never compiled: the agent's for a row without a management socket; for a row with one
+/// ([`InterimProviderUnit::mgmt`], a handler of `nv-stx.mgmt-handler.v1` hosted by a data service) its data host's,
+/// which must be one of [`MGMT_DATA_HOSTS`], be in `/etc/passwd` and `/etc/group` with a uid and gid other than 0, and
+/// differ from the agent's (the provider refuses equal uids with exit 78).
+pub(crate) fn host_uid(
+    h: &Host,
+    agent: &AgentIds,
+    row: &InterimProviderUnit,
+) -> Result<u32, Refusal> {
+    let Some(m) = &row.mgmt else {
+        return Ok(agent.uid);
+    };
+    // SEAM-19 INV-DEP-34: a management socket only for a provider a data service hosts, from the compiled row
+    if !MGMT_DATA_HOSTS.contains(&m.data_host) {
+        return Err(Refusal::refused(format!(
+            "{} names data host {}, which is not nv-stx-lb or nv-stx-storage",
+            row.instance, m.data_host
+        )));
+    }
+    let (passwd, groups) = account_files(&h.root, h.root_uid)?;
+    let (uid, _) =
+        accounts::service_account(&passwd, &groups, m.data_host, m.data_host).map_err(|e| {
+            Refusal::refused(format!(
+                "{}'s data host account {} is not usable: {}",
+                row.instance, m.data_host, e.rule
+            ))
+        })?;
+    if uid == agent.uid {
+        return Err(Refusal::refused(format!(
+            "{}'s data host account {} has the agent's uid {uid}",
+            row.instance, m.data_host
+        )));
+    }
+    Ok(uid)
+}
+
 /// What a run did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Done {
@@ -691,7 +834,11 @@ pub(crate) enum Plan {
         /// The compiled row of the requested socket.
         unit: &'static InterimProviderUnit,
         release: ArtifactDigest,
+        /// `NVSTX_PROVIDER_HOST_UID`: the agent's uid, or for a row with a management socket its data host's
+        /// ([`host_uid`]).
         host_uid: u32,
+        /// `NVSTX_PROVIDER_AGENT_UID`, written only for a row with a management socket.
+        agent_uid: u32,
         /// The service drop-in's `User=`, from the compiled table.
         user: &'static str,
         /// The service drop-in's `Group=`, from the compiled table.
@@ -884,7 +1031,7 @@ pub(crate) fn authorize(
             persisted.get()
         )));
     }
-    let (user, group) = service_account(&h.root, h.root_uid, i)?;
+    let (user, group) = start_account(h, row)?;
     let owners = Owners {
         root_uid: h.root_uid,
         root_gid: h.root_gid,
@@ -907,7 +1054,8 @@ pub(crate) fn authorize(
     Ok(Plan::Start {
         unit: row,
         release,
-        host_uid: agent.uid,
+        host_uid: host_uid(h, agent, row)?,
+        agent_uid: agent.uid,
         user,
         group,
     })
@@ -959,11 +1107,12 @@ fn authorize_unrecorded(
             persisted.get()
         )));
     }
-    let (user, group) = service_account(&h.root, h.root_uid, row.instance)?;
+    let (user, group) = start_account(h, row)?;
     Ok(Plan::Start {
         unit: row,
         release,
-        host_uid: agent.uid,
+        host_uid: host_uid(h, agent, row)?,
+        agent_uid: agent.uid,
         user,
         group,
     })
@@ -973,8 +1122,10 @@ fn authorize_unrecorded(
 /// [`ROLE_UNITS`]; `Start` or `Restart` with an instance token, `expected_release` equal to the role's admitted release
 /// (`roles/<role>/active`, §3.9) and the persisted epoch; `Stop` with no token and nothing else: it reads no journal and
 /// checks neither the epoch nor `expected_release`, so a role unit can always be stopped (the co-owners' Stop
-/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart's
-/// `journal_seq` must name the role's current `active` `RoleActivation` record ([`current_activation`]).
+/// ruling, Q-c, 13 Nov 2026). Every other op is refused, and so is a token on `Stop`. A start or restart of an
+/// [`Activation::Required`] row must have a `journal_seq` naming the role's current `active` `RoleActivation` record
+/// ([`current_activation`]); an [`Activation::NotYet`] row (storage, interim) instead needs `install::role_eligible`,
+/// its `journal_seq` binds nothing, and the launch is logged once at warn.
 pub(crate) fn authorize_role(
     h: &Host,
     agent: &AgentIds,
@@ -1042,7 +1193,29 @@ pub(crate) fn authorize_role(
     }
     // a stale expected_development_epoch is refused (§3.6 helper rules)
     persisted_epoch(req, journal)?;
-    current_activation(h, agent, req, row, &release, journal)?;
+    match row.activation {
+        Activation::Required => current_activation(h, agent, req, row, &release, journal)?,
+        Activation::NotYet => {
+            // nv-stx3's option (B): no activation record binds this start, so the role-eligibility signal that the
+            // activation would have checked is checked here, and only the activation binding is skipped
+            let owners = Owners {
+                root_uid: h.root_uid,
+                root_gid: h.root_gid,
+                agent_uid: agent.uid,
+            };
+            install::role_eligible(&h.root, &owners, row)?;
+            tracing::warn!(
+                svc = "agent",
+                instance = "nv-stx-helper",
+                origin = "core",
+                role = row.role,
+                activation = "not journalled (interim)",
+                f.unit = row.unit,
+                f.op = op.as_str(),
+                "drain-queue: role launch without a journalled activation (SEAM-19 §3.6 interim)"
+            );
+        }
+    }
     Ok(Plan::RoleLaunch {
         unit: row,
         restart,
@@ -1116,6 +1289,19 @@ fn current_activation(
     Ok(())
 }
 
+/// The row of `role` if an activation verb may name it: an activated role (the co-owners' Q2 lift: kms only; the parser
+/// already refused every other role, checked again here) whose compiled row is [`Activation::Required`]. Reads no
+/// journal, so an [`Activation::NotYet`] row is refused before any journal read or write (nv-stx3's option (B)).
+fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
+    role_row(role)
+        .filter(|r| r.activation == Activation::Required && role_activation::activated(role))
+        .ok_or_else(|| {
+            Refusal::refused(format!(
+                "role {role:?} is reserved: only kms is activated (an interim role has no activation)"
+            ))
+        })
+}
+
 /// The authority of `ActivateGeneration` for a role (the co-owners' Q2 lift; ruling 2): an activated role with a
 /// compiled row, and at the request's `journal_seq` the role's latest `RoleActivation` record, `activating`, with the
 /// request's `artifact`. Returns the row and the record's generation, which `install::activate_role` writes.
@@ -1125,12 +1311,7 @@ fn authorize_role_activation(
     artifact: &ArtifactDigest,
     journal: &mut dyn JournalSource,
 ) -> Result<(&'static RoleUnit, u64), Refusal> {
-    // the co-owners' Q2 lift: kms only (the parser already refused every other role; checked again here)
-    let row = role_row(role)
-        .filter(|_| role_activation::activated(role))
-        .ok_or_else(|| {
-            Refusal::refused(format!("role {role:?} is reserved: only kms is activated"))
-        })?;
+    let row = activatable_role(role)?;
     let seq = req.journal_seq;
     let folds = journal.role_activations()?;
     let Some(last) = folds.get(&role.code()).map(|f| &f.last) else {
@@ -1176,10 +1357,11 @@ pub(crate) fn service_dropin(
     unit: &InterimProviderUnit,
     release: &ArtifactDigest,
     host_uid: u32,
+    agent_uid: u32,
     user: &str,
     group: &str,
 ) -> String {
-    unit.service_dropin(&release_hex(release), host_uid, user, group)
+    unit.rendered_service_dropin(&release_hex(release), host_uid, agent_uid, user, group)
 }
 
 /// The socket drop-in's exact text: the row's fixed constants (§3.9).
@@ -1258,21 +1440,50 @@ pub(crate) fn write_dropin_named(
     queue::write_atomic(&dir, file, text.as_bytes(), 0o644, None)
 }
 
-/// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
-fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
-    const MAX: u64 = 64 * 1024;
+/// Writes the unit file `name` beside the units ([`unit_dir`]): root 0644 through a temporary name, `fsync` and rename
+/// (`queue::write_atomic`), and only when its bytes differ from `text`, so a Start that changes nothing rewrites
+/// nothing. `name` and `text` are compiled ([`InterimMgmtSocket`]), never request text.
+fn write_unit_file(h: &Host, name: &str, text: &str) -> Result<(), Refusal> {
     let units = unit_dir(h)?;
-    let rel = format!("{unit}.d/{DROPIN}");
-    let fd = match fsview::open_file(&units, &rel) {
+    if read_beneath(&units, name)?.as_deref() == Some(text.as_bytes()) {
+        return Ok(());
+    }
+    queue::write_atomic(&units, name, text.as_bytes(), 0o644, None)
+}
+
+/// Whether the unit file `name` may be beside the units: `false` only when the unit directory or the file is
+/// certainly absent (a unit systemd never loaded cannot be stopped, and `systemctl stop` of it fails); any other
+/// answer is `true`, so a socket that may listen is always stopped.
+fn unit_file_may_exist(h: &Host, name: &str) -> bool {
+    let units = match fsview::open_dir(&h.root, UNIT_DIR_REL) {
+        Ok(d) => d,
+        Err(Errno::NOENT) => return false,
+        Err(_) => return true,
+    };
+    !matches!(
+        rustix::fs::statat(&units, name, AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    )
+}
+
+/// Reads `rel` beneath `dir`, or `None` when it does not exist (at most 64 KiB).
+fn read_beneath(dir: &OwnedFd, rel: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    const MAX: u64 = 64 * 1024;
+    let fd = match fsview::open_file(dir, rel) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(None),
-        Err(e) => return Err(errno(&rel, e)),
+        Err(e) => return Err(errno(rel, e)),
     };
-    let bytes = fsview::read_bounded(fd, MAX).map_err(|e| errno(&rel, e))?;
+    let bytes = fsview::read_bounded(fd, MAX).map_err(|e| errno(rel, e))?;
     if bytes.len() as u64 > MAX {
         return Err(Refusal::refused(format!("{rel} is over {MAX} bytes")));
     }
     Ok(Some(bytes))
+}
+
+/// Reads the current `<unit>.d/50-nv-stx.conf`, or `None` when there is none yet.
+fn read_dropin(h: &Host, unit: &str) -> Result<Option<Vec<u8>>, Refusal> {
+    read_beneath(&unit_dir(h)?, &format!("{unit}.d/{DROPIN}"))
 }
 
 /// [`LAUNCH_DIR`], opened beneath `/run/nv-stx/helper` (root-owned, not group- or other-writable) and created when
@@ -1429,11 +1640,19 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             unit,
             release,
             host_uid,
+            agent_uid,
             user,
             group,
         } => {
+            // a row whose release cannot carry its account (cp-020) gets it from the helper first: the compiled line,
+            // idempotent; then it must be usable exactly as a release's account is, before anything is written
+            if let Some(line) = unit.helper_account {
+                let call = Call::SysusersInline(line);
+                ran(sys.run(call), call)?;
+                service_account(&h.root, h.root_uid, unit.instance)?;
+            }
             // SEAM-19 INV-DEP-34: start runs only after both drop-ins are durably in place and systemd reloaded them
-            let service = service_dropin(unit, release, *host_uid, user, group);
+            let service = service_dropin(unit, release, *host_uid, *agent_uid, user, group);
             // An upgrade or reinstall rewrites the service drop-in (its ExecStart names the release); a running
             // service keeps the old one until restarted, so it is restarted only then. A Start that leaves the
             // drop-in unchanged (a socket repair) never bounces a running provider.
@@ -1446,9 +1665,19 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
                     true
                 }
             };
+            // a management socket's unit file (only a compiled row's) is in place before the reload, like the drop-ins
+            if let Some(m) = &unit.mgmt {
+                write_unit_file(h, m.socket, &m.unit_file())?;
+            }
             write_dropin(h, unit.socket, &socket_dropin(unit))?;
             write_dropin(h, unit.service, &service)?;
             ran(sys.run(Call::DaemonReload), Call::DaemonReload)?;
+            // the management socket listens before the nvpv/1 socket can activate the service: a provider that
+            // declares one exits 69 without it, and RestartPreventExitStatus keeps it down
+            if let Some(m) = &unit.mgmt {
+                let call = Call::StartMgmtSocket(m);
+                ran(sys.run(call), call)?;
+            }
             ran(sys.run(Call::StartSocket(unit)), Call::StartSocket(unit))?;
             if changed {
                 let call = Call::TryRestartService(unit);
@@ -1461,8 +1690,17 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
             Ok(format!("{} started for release {release}", unit.socket))
         }
         Plan::Stop(unit) => {
-            // the socket first, so it cannot activate the service again, then the service if it runs
+            // the sockets first, so neither can activate the service again, then the service if it runs; a management
+            // socket whose unit file was never written was never loaded, so it is not stopped
             ran(sys.run(Call::StopSocket(unit)), Call::StopSocket(unit))?;
+            if let Some(m) = unit
+                .mgmt
+                .as_ref()
+                .filter(|m| unit_file_may_exist(h, m.socket))
+            {
+                let call = Call::StopMgmtSocket(m);
+                ran(sys.run(call), call)?;
+            }
             ran(sys.run(Call::StopService(unit)), Call::StopService(unit))?;
             Ok(format!("{} and {} stopped", unit.socket, unit.service))
         }
@@ -1570,7 +1808,8 @@ fn act(
             target: ActivationTarget::Role(role),
             artifact,
             generation,
-        } => epoch_current(req, journal)
+        } => activatable_role(*role)
+            .and_then(|_| epoch_current(req, journal))
             .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
             .and_then(|(row, next)| {
                 install::activate_role(&h.root, &owners, row, artifact, *generation, next, ports)
