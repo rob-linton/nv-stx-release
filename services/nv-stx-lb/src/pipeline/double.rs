@@ -227,6 +227,14 @@ pub(crate) struct Double {
     pub(crate) expected_requests: Mutex<Vec<Option<nv_stx_types::id::InternalGenerationId>>>,
     /// (S4.7 task 3) Storage offers no bit 24 `meta.resolve-pin` (a storage before the pin).
     pub(crate) no_resolve_pin: bool,
+    /// (S4.7 task 3, the lineage pin) Heads of other keys, as they stand when their policy is read: (namespace, bucket
+    /// name, key, the generation the head selects, its writer). A policy read of such a key with no version ID, or
+    /// `null`, compares the caller with that writer and answers that generation in field 13 (a lineage source written
+    /// over after its derived output's plan was built).
+    pub(crate) key_heads: Vec<KeyHead>,
+    /// (S4.7 task 3, the lineage pin) Answer field 12 without field 13 (a storage that compared an owner and named no
+    /// generation): the lb must not decide on that owner.
+    pub(crate) omit_evaluated: bool,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
@@ -234,6 +242,15 @@ pub(crate) type MappingRow = ([u8; 16], [u8; 16], Vec<u8>, SidRowState);
 
 /// (S4.7 task 3) One object version's owner: (namespace, bucket name, key, the version as a request names it (`None`:
 /// the current version), its `owner_principal`).
+/// (S4.7 task 3, the lineage pin) One [`Double::key_heads`] row.
+pub(crate) type KeyHead = (
+    [u8; 16],
+    Vec<u8>,
+    Vec<u8>,
+    nv_stx_types::id::InternalGenerationId,
+    [u8; 16],
+);
+
 pub(crate) type OwnerRow = (
     [u8; 16],
     Vec<u8>,
@@ -618,6 +635,8 @@ impl Double {
             overwrites: Mutex::new(Vec::new()),
             expected_requests: Mutex::new(Vec::new()),
             no_resolve_pin: false,
+            key_heads: Vec::new(),
+            omit_evaluated: false,
         }
     }
 
@@ -1255,17 +1274,28 @@ impl Double {
         // (S4.7 task 3, the M1 pin) the current version is the head's now: after an overwrite ([`Double::overwrites`]),
         // its writer's; and beside an answered owner of a head-selected version (no version_id, or Null), the generation
         // compared, as CP-019's field 13 (the double's head names one generation for both)
-        let (head_generation, overwritten_by) = self.head_now();
-        let owner = match (req.version_id, overwritten_by) {
+        let (mut head_generation, overwritten_by) = self.head_now();
+        let mut owner = match (req.version_id, overwritten_by) {
             (None, Some(by)) => Some(by),
             _ => seeded,
         };
+        // (S4.7 task 3, the lineage pin) another key's head, as it stands now, for a head-selected version
+        if let (None | Some(nv_stx_types::PublicVersionId::Null), Some(h)) = (
+            req.version_id,
+            self.key_heads.iter().find(|(ns, b, k, _, _)| {
+                ns.as_slice() == namespace && *b == name && k.as_slice() == req.folder_chain.key()
+            }),
+        ) {
+            head_generation = h.3;
+            owner = Some(h.4);
+        }
         a.caller_is_owner = principal.and_then(|p| owner.map(|o| o == p));
         a.evaluated_generation = match req.version_id {
             Some(nv_stx_types::PublicVersionId::Versioned(_)) => None,
-            None | Some(nv_stx_types::PublicVersionId::Null) => {
-                a.caller_is_owner.map(|_| head_generation)
-            }
+            None | Some(nv_stx_types::PublicVersionId::Null) => a
+                .caller_is_owner
+                .filter(|_| !self.omit_evaluated)
+                .map(|_| head_generation),
         };
     }
 

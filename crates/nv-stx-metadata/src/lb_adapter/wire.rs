@@ -781,6 +781,9 @@ pub mod pb {
         pub version_id: String,
         #[prost(bytes = "vec", tag = "4")]
         pub bucket_name: Vec<u8>,
+        /// S4.7 task 3 (the lineage pin): the source's InternalGenerationId, 16 bytes non-zero, always present.
+        #[prost(bytes = "vec", tag = "5")]
+        pub generation: Vec<u8>,
     }
 
     impl core::fmt::Debug for LineageSource {
@@ -791,6 +794,7 @@ pub mod pb {
                 .field("key_len", &self.key.len())
                 .field("version_id_len", &self.version_id.len())
                 .field("bucket_name_len", &self.bucket_name.len())
+                .field("generation_len", &self.generation.len())
                 .finish()
         }
     }
@@ -2316,6 +2320,7 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
                     .map(ToString::to_string)
                     .unwrap_or_default(),
                 bucket_name: s.bucket_name.clone(),
+                generation: s.generation.as_bytes().to_vec(),
             })
             .collect(),
     }))
@@ -2323,7 +2328,8 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
 
 /// One `LineageSource` from the wire (S3.5 slice 3b-i): a non-zero 16-byte bucket, a key and a bucket name in shape
 /// ([`LineageSource::check_shape`], run with the plan's), and a version ID that is empty (the current version) or the
-/// canonical SEAM-02 text of a public version ID, never read leniently.
+/// canonical SEAM-02 text of a public version ID, never read leniently. (S4.7 task 3, the lineage pin) The generation
+/// is required: a missing, wrong-length or zero one is refused, never read as "any version".
 fn lineage_source_from_pb(s: pb::LineageSource) -> Result<LineageSource, ShapeReject> {
     Ok(LineageSource {
         bucket: id(
@@ -2343,6 +2349,12 @@ fn lineage_source_from_pb(s: pb::LineageSource) -> Result<LineageSource, ShapeRe
                     .map_err(|_| reject(OP_RESOLVE, "a lineage source's version_id"))?,
             )
         },
+        generation: id(
+            &s.generation,
+            InternalGenerationId::from_bytes,
+            OP_RESOLVE,
+            "a lineage source's generation is not a 16-byte non-zero id",
+        )?,
     })
 }
 

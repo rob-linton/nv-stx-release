@@ -12904,18 +12904,30 @@ const THEIRS: &[u8] = b"theirs";
 /// The denied source's key: never in any answer.
 const SECRET_SOURCE_KEY: &str = "hidden/src-raw.tif";
 
-/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`.
+/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`; its
+/// generation (S4.7 task 3, the lineage pin) is the named version's own, else [`current_source_generation`].
 fn lineage_source(
     name: &[u8],
     key: &str,
     version: Option<nv_stx_types::version::PublicVersionId>,
 ) -> nv_stx_metadata::lb_adapter::LineageSource {
+    let generation = match version {
+        Some(nv_stx_types::version::PublicVersionId::Versioned(t)) => t.generation(),
+        _ => current_source_generation(),
+    };
     nv_stx_metadata::lb_adapter::LineageSource {
         bucket: nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, name)).unwrap(),
         bucket_name: name.to_vec(),
         key: key.as_bytes().to_vec(),
         version_id: version,
+        generation,
     }
+}
+
+/// (S4.7 task 3, the lineage pin) The generation a current (or `null`) lineage source carries: the version the plan's
+/// snapshot found Released.
+fn current_source_generation() -> nv_stx_types::id::InternalGenerationId {
+    nv_stx_types::id::InternalGenerationId::from_bytes([0x44; 16]).unwrap()
 }
 
 /// A named version of a source (its generation's `Versioned` id).

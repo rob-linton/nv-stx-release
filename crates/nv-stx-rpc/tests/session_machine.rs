@@ -1357,9 +1357,9 @@ fn only_a_policy_state_answer_may_exceed_64_kib() {
 }
 
 /// S3.5 slice 3b-i (SEAM-08 §3.3, SEAM-16 INV-EXT-27): a `ResolveRead` stream's RESPONSE may reach 128 KiB, so a
-/// derived version's `LbReadPlan` with its 64 lineage sources (102,503 bytes in the worst case, CT-MD-65) fits one
+/// derived version's `LbReadPlan` with its 64 lineage sources (103,655 bytes in the worst case, CT-MD-65) fits one
 /// frame. ALLOW: the worst case and exactly 128 KiB on a `ResolveRead` stream. DENY, from the header alone: 128 KiB + 1
-/// there, and the same 102,503-byte plan on a `ListObjects` stream (the allowance is the stream's request kind, never
+/// there, and the same 103,655-byte plan on a `ListObjects` stream (the allowance is the stream's request kind, never
 /// the body's); and on a session that agreed only a 64 KiB `max_frame_body`, any `ResolveRead` response over 64 KiB
 /// (its header refused by the session's decode limits; exactly 64 KiB is taken).
 #[test]
@@ -1405,7 +1405,7 @@ fn a_resolve_read_plan_may_reach_128_kib_and_no_further() {
         s.open_stream_for(service::META, meta_method::RESOLVE_READ)
             .unwrap()
     };
-    for (what, body) in [("worst case", plan(102_503)), ("at 128 KiB", at_max)] {
+    for (what, body) in [("worst case", plan(103_655)), ("at 128 KiB", at_max)] {
         let mut s = ready();
         let id = rr(&mut s);
         let got = frame(&mut s, FrameType::Response, END_STREAM, id, &body, 3);
@@ -1436,7 +1436,7 @@ fn a_resolve_read_plan_may_reach_128_kib_and_no_further() {
             FrameType::Response,
             END_STREAM,
             id,
-            &plan(102_503),
+            &plan(103_655),
             3
         ),
         RpcStatus::ProtocolViolation
@@ -1465,7 +1465,7 @@ fn a_resolve_read_plan_may_reach_128_kib_and_no_further() {
     let h = FrameHeader::new(FrameType::Response, END_STREAM, id, 65_536, limits)
         .expect("64 KiB within the agreed 64 KiB");
     assert!(s.on_frame(h, &at_64k, 3).is_empty(), "ALLOW at 64 KiB");
-    for len in [65_537, 102_503, RESOLVE_READ_BODY_MAX] {
+    for len in [65_537, 103_655, RESOLVE_READ_BODY_MAX] {
         let mut s = ready_64k();
         let id = rr(&mut s);
         assert!(

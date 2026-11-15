@@ -340,6 +340,7 @@ message LineageSource {
   bytes key = 2;         // the exact ObjectKey, 1..=1,024 bytes of UTF-8
   string version_id = 3; // the source's public version ID (SEAM-02 external form, never the internal generation); empty: the key's current version
   bytes bucket_name = 4; // the bucket's name in the plan's snapshot (SEAM-07 §3.9.1, 3..=63 bytes), which ReadPolicyState names it by
+  bytes generation = 5;  // S4.7 task 3 (the lineage pin): the source's InternalGenerationId, the exact version the DerivedArtifact row names and CP-019 found Released in this snapshot; 16 bytes non-zero, required (strict); lb-only, never rendered. A source policy read that answers caller_is_owner (12) for a head-selected source must name it in evaluated_generation (13), or nv-stx-lb refuses MD_SELECTION_MOVED
 }
 
 // --- LookupLimits (C2 method 6; SEAM-21 slice 1, bucket limits) ------------------------------------------------------

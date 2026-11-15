@@ -1265,7 +1265,7 @@ pub const LINEAGE_SOURCES_MAX: usize = crate::records::derived_artifact::MAX_SOU
 /// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) The largest encoded `LbReadPlan` an adapter answers: SEAM-08's META-1
 /// carriage bound `nv_stx_rpc::meta::MAX_LB_READ_PLAN` (126 KiB), restated here because this crate has no nv-stx-rpc
 /// edge (SEAM-01 §3.3); nv-stx-lb, which links both, asserts the two are equal. A plan encoded past it is refused, never
-/// truncated (CT-MD-65 shows the largest valid plan, 102,503 bytes, fits).
+/// truncated (CT-MD-65 shows the largest valid plan, 103,655 bytes, fits).
 pub const LB_READ_PLAN_ENCODED_MAX: usize = 126 * 1_024;
 
 /// One source of a derived version (`LbReadPlan` field 18): an exact version of an object in the plan's own namespace
@@ -1282,6 +1282,12 @@ pub struct LineageSource {
     /// The source's public version ID (SEAM-02 external form, never the internal generation); `None` when the source
     /// is its key's current version, so the lb evaluates `s3:GetObject`, else `s3:GetObjectVersion`.
     pub version_id: Option<PublicVersionId>,
+    /// (S4.7 task 3, the lineage pin, wire field 5; graded MAJOR by the XO) The exact version the DerivedArtifact row
+    /// names, as CP-019 found it Released in the plan's snapshot: always present, 16 bytes non-zero. lb-only and never
+    /// rendered (`Debug` omits it). A source policy read that resolved `CREATOR OWNER` on a head-selected version
+    /// (`PolicyStateAnswer` field 13) must name this generation, or the lb refuses `MD_SELECTION_MOVED`: the owner
+    /// compared is then the owner of the bytes the derived output came from, never a later overwrite's.
+    pub generation: InternalGenerationId,
 }
 
 impl core::fmt::Debug for LineageSource {

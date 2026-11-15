@@ -43,7 +43,7 @@ pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
 pub const POLICY_STATE_BODY_MAX: u32 = 128 * 1024;
 /// The fourth exception (S3.5 slice 3b-i, SEAM-16 INV-EXT-27): the `RESPONSE` on a stream whose `REQUEST` was META
 /// `ResolveRead`, the `LbReadPlan`, may reach 128 KiB too, so a derived version's plan carrying its lineage's 64 sources
-/// (each a key of up to 1,024 bytes; 102,503 bytes in the worst case, CT-MD-65) fits one frame. The same rules as
+/// (each a key of up to 1,024 bytes; 103,655 bytes in the worst case, CT-MD-65) fits one frame. The same rules as
 /// [`POLICY_STATE_BODY_MAX`]: the stream's allowance from the REQUEST's kind ([`response_body_max`]), checked from the
 /// header, only on a session that agreed `max_frame_body` this large (`crate::meta::MAX_LB_READ_PLAN` is the body's
 /// carriage bound inside it). An ordinary plan stays well under 64 KiB. The §3.3 row is owed in the daily docs PR.

@@ -870,12 +870,14 @@ fn s35_allow_a_derived_versions_plan_carries_its_released_sources() {
                     bucket_name: b"bed-goal1".to_vec(),
                     key: b"src/a.jpg".to_vec(),
                     version_id: None,
+                    generation: gen_(0x81),
                 },
                 LineageSource {
                     bucket: BucketId::from_bytes(SRC_BUCKET).unwrap(),
                     bucket_name: b"raw-photos".to_vec(),
                     key: b"raw/b.tif".to_vec(),
                     version_id: Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x82)))),
+                    generation: gen_(0x82),
                 },
             ],
             "{selector:?}"
@@ -900,6 +902,46 @@ fn s35_allow_a_derived_versions_plan_carries_its_released_sources() {
     let ad = adapter(&fx, store_with(&[object(a())]));
     let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
     assert!(p.lineage_sources.is_empty(), "PRESERVE an ordinary version");
+}
+
+/// S4.7 task 3, the lineage pin (graded MAJOR by the XO): every `LineageSource` carries the exact generation its
+/// DerivedArtifact row names, the version found Released in the plan's snapshot, whichever public form it is read
+/// under: the current source (no version ID, so the lb's policy read selects it through the head, which may have moved
+/// by then), a noncurrent `null` source, and a Versioned one. The lb holds a source policy read's field 13 to it.
+#[test]
+fn s47_creator_owner_lineage_the_plans_source_carries_the_rows_generation() {
+    let fx = fixture();
+    for null in [false, true] {
+        let mut srcs = sources();
+        if null {
+            srcs[1].public_kind = PublicVersionKind::Null;
+        }
+        let ad = adapter(
+            &fx,
+            derived_store(Some(lineage_row(ARTIFACT, &srcs)), &srcs),
+        );
+        let p = ask(&ad, &lb(), &aware(PublicVersionSelector::Current)).unwrap();
+        let got: Vec<_> = p
+            .lineage_sources
+            .iter()
+            .map(|s| (s.version_id, s.generation))
+            .collect();
+        let second = if null {
+            PublicVersionId::Null
+        } else {
+            PublicVersionId::Versioned(VersionToken::of(gen_(0x82)))
+        };
+        assert_eq!(
+            got,
+            vec![(None, gen_(0x81)), (Some(second), gen_(0x82))],
+            "the row's generations, current and noncurrent (null: {null})"
+        );
+        // and the plan carries it on the wire: the strict decode reads the same generations back
+        let w = aware(PublicVersionSelector::Current).window_pages;
+        let bytes = wire::encode_lb_read_plan(&p, w).unwrap();
+        let back = wire::decode_lb_read_plan(&bytes, w).unwrap();
+        assert_eq!(back.lineage_sources, p.lineage_sources);
+    }
 }
 
 /// S3.5 slice 3b-i, DENY (security-relevant, SEAM-16 INV-EXT-27/28): each failure of the lineage in the plan's snapshot

@@ -407,6 +407,7 @@ LINEAGE = bytes([0x51] * 16)  # S3.5 slice 3a: a DerivedArtifactId (SEAM-02 kind
 
 # S3.5 slice 3b-i: LbReadPlan field 18, the lineage row's sources
 SRC_BUCKET, SRC_BUCKET_2, SRC_GEN = ident(0x56), ident(0x57), ident(0x58)
+SRC_CUR_GEN = ident(0x59)  # S4.7 task 3 (the lineage pin): the current source's InternalGenerationId, field 5
 CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz"
 
 
@@ -417,14 +418,15 @@ def version_text(g):
     return ("1" + "".join(CROCKFORD[(n >> (5 * (25 - i))) & 31] for i in range(26))).encode()
 
 
-def lineage_source(bucket=SRC_BUCKET, key=b"src/a.jpg", version=b"", name=b"photos"):
-    """LineageSource: bucket_id 1, key 2, version_id 3 (a string; empty: the current version), bucket_name 4."""
-    return f_bytes(1, bucket) + f_bytes(2, key) + f_bytes(3, version) + f_bytes(4, name)
+def lineage_source(bucket=SRC_BUCKET, key=b"src/a.jpg", version=b"", name=b"photos", gen=SRC_CUR_GEN):
+    """LineageSource: bucket_id 1, key 2, version_id 3 (a string; empty: the current version), bucket_name 4,
+    generation 5 (S4.7 task 3, the lineage pin: the source's InternalGenerationId, required; empty omits it)."""
+    return f_bytes(1, bucket) + f_bytes(2, key) + f_bytes(3, version) + f_bytes(4, name) + f_bytes(5, gen)
 
 
 LINEAGE_SOURCES = [lineage_source(),
                    lineage_source(bucket=SRC_BUCKET_2, key=b"raw/b.tif", version=version_text(SRC_GEN),
-                                  name=b"raw-photos")]
+                                  name=b"raw-photos", gen=SRC_GEN)]
 
 
 def lb_read_plan_dm(**kw):
@@ -795,6 +797,10 @@ def cases():
         ("pl-source-name-upper", PL, "4", "a source bucket name with an upper-case letter (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(name=b"Photos")])),
         ("pl-source-version-upper", PL, "4", "a source version_id in upper case, a non-canonical spelling (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=version_text(SRC_GEN).upper())])),
         ("pl-source-version-generation", PL, "4", "a source version_id in the internal generation's gn_ form (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=b"gn_" + version_text(SRC_GEN)[1:])])),
+        ("pl-source-generation-absent", PL, "4", "a source with no generation (S4.7 task 3, the lineage pin)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(gen=b"")])),
+        ("pl-source-generation-15", PL, "4", "a source generation of 15 bytes (S4.7 task 3, the lineage pin)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(gen=SRC_CUR_GEN[:15])])),
+        ("pl-source-generation-17", PL, "4", "a source generation of 17 bytes (S4.7 task 3, the lineage pin)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(gen=SRC_CUR_GEN + b"\x59")])),
+        ("pl-source-generation-zero", PL, "4", "a source generation all zero (S4.7 task 3, the lineage pin)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(gen=bytes(16))])),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

@@ -198,7 +198,7 @@ fn stored_state_refused(e: &MdError) -> bool {
 
 /// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) An encoded plan within SEAM-08's META-1 carriage bound
 /// ([`LB_READ_PLAN_ENCODED_MAX`]) is answered whole; one past it is refused `MD_BOUND_EXCEEDED`, never truncated. The
-/// shape rules keep every valid plan below it (CT-MD-65: 102,503 bytes at most), so a refusal here means a field grew
+/// shape rules keep every valid plan below it (CT-MD-65: 103,655 bytes at most), so a refusal here means a field grew
 /// past its counted bound: logged with the sizes only.
 ///
 /// # Errors
@@ -453,6 +453,8 @@ async fn lineage_sources<P: PolicySnapshot>(
             bucket_name: record.name,
             key: k.as_bytes().to_vec(),
             version_id,
+            // S4.7 task 3 (the lineage pin): the exact version the row names, found Released above in this snapshot
+            generation: g,
         });
     }
     Ok(sources)

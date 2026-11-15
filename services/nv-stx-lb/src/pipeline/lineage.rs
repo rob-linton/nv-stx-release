@@ -9,9 +9,14 @@
 //! 2. for each source, runs the very evaluation a direct `GetObject` of it by the same caller runs
 //!    ([`super::authz::read_policy_state`] and [`super::authz::decide`]; `s3:GetObjectVersion` when the source is not
 //!    its key's current version, and the folder ACL layer of its own key), in the request's namespace only (the
-//!    endpoint the request arrived on names it, and the sources' buckets are named by name within it); (S4.7 task 3)
-//!    a decision that resolved `CREATOR OWNER` on the version a source's head selected is held to that generation by
-//!    one pinned `ResolveRead` of the source, decided and resolved once more on `MD_SELECTION_MOVED`;
+//!    endpoint the request arrived on names it, and the sources' buckets are named by name within it); (S4.7 task 3,
+//!    the lineage pin, graded MAJOR by the XO) for a source read through its head (no version ID, or `null`), an
+//!    answer that compared the caller with an owner (`caller_is_owner`, field 12) must name the generation it compared
+//!    (field 13), and that generation must be the source's own (`LineageSource` field 5, the version the plan's
+//!    snapshot found Released), else `MD_SELECTION_MOVED` (503 SlowDown): the owner decided is always the owner of the
+//!    bytes the derived output came from, never a later overwrite's. A fresh plan, from the client's retry, is what
+//!    follows a move, so nothing is re-decided here. No owner answered (no folder, no caller principal, a closed gate,
+//!    or a storage without HELLO bit 24): no compare. A Versioned source is exact already;
 //! 3. refuses the request on any deny, with the one `EXT_LINEAGE_DENIED` (403 `AccessDenied`), whose rendering names no
 //!    source bucket, key or reason. A transient failure (retry class `backoff`) keeps its own code.
 //!
@@ -25,13 +30,12 @@ use nv_stx_metadata::lb_adapter::{LbReadPlan, LineageSource};
 use nv_stx_s3::adapter::S3Error;
 use nv_stx_s3::op::S3OperationId;
 use nv_stx_s3::sigv4::{CredentialRestrictionView, EndpointBindingRef};
-use nv_stx_types::{PublicVersionId, PublicVersionSelector};
+use nv_stx_types::PublicVersionId;
 
 use super::Pipeline;
 use super::authn::GrantFacts;
 use super::authz;
 use super::relay::Relay;
-use crate::meta::MetaHeader;
 
 // (SEAM-03 owner's condition 3) CP-019 refuses a plan encoded past its restated bound (`LB_READ_PLAN_ENCODED_MAX`, as
 // nv-stx-metadata has no nv-stx-rpc edge); this crate links both, so the two numbers are held equal at compile time
@@ -117,7 +121,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         for (index, source) in plan.lineage_sources.iter().enumerate() {
             // boxed: two policy reads and a decision, which would otherwise grow every read path's future past
             // clippy::large_futures' 16 KiB; paid only for a derived version
-            if let Err(code) = Box::pin(self.source_readable(r, caller, source)).await {
+            if let Err(code) = Box::pin(self.source_decided(r, caller, source)).await {
                 if transient(code) {
                     return Err(S3Error::code(code));
                 }
@@ -134,33 +138,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         Ok(())
     }
 
-    /// [`Self::source_decided`], once more when its pinned `ResolveRead` found the source's head moved (S4.7 task 3, the
-    /// M1 pin: `MD_SELECTION_MOVED`); a second move is the answer (SlowDown 503: a transient code keeps itself).
-    async fn source_readable(
-        &self,
-        r: &Relay<'_, '_>,
-        caller: Caller<'_>,
-        source: &LineageSource,
-    ) -> Result<(), ErrorCode> {
-        match self.source_decided(r, caller, source).await {
-            Err(c) if c == md::MD_SELECTION_MOVED => {
-                // SEAM-18 INV-TEL-10: the code only, never the source's bucket, key or generation
-                tracing::info!(
-                    err.code = md::MD_SELECTION_MOVED.name(),
-                    "lineage: a pinned source found its version moved; decided and resolved once more"
-                );
-                self.source_decided(r, caller, source).await
-            }
-            other => other,
-        }
-    }
-
     /// One source, decided exactly as a direct `GetObject` of it (`GetObjectVersion` for a named version) by `r`'s caller
     /// is: read #1 and #2 of its bucket by name, in the endpoint's namespace, then `decide` with its key's folder chain.
     /// The answered bucket must be the source's own: a name that now names another bucket is refused. (S4.7 task 3, the
-    /// M1 pin) A decision that resolved `CREATOR OWNER` on the version the source's head selected is then held to it by
-    /// one `ResolveRead` of the source pinned to that generation, as a direct GET of it is: a moved head refuses
-    /// `MD_SELECTION_MOVED`, and an absent or concealed source denies.
+    /// lineage pin) For a source read through its head, an answered owner must come with the generation it was compared
+    /// on, and that generation must be the source's: see [`owner_pinned_to`].
     async fn source_decided(
         &self,
         r: &Relay<'_, '_>,
@@ -204,26 +186,40 @@ impl<C: MonotonicClock> Pipeline<C> {
         if answer.bucket.as_ref().map(|b| b.bucket) != Some(source.bucket) {
             return Err(auz::AUZ_DENIED);
         }
-        let decided = authz::decide(&parts, &answer)?;
-        if decided.evaluated_generation.is_none() {
-            return Ok(());
-        }
-        let selector = match source.version_id {
-            None => PublicVersionSelector::Current,
-            Some(PublicVersionId::Null) => PublicVersionSelector::Null,
-            Some(PublicVersionId::Versioned(t)) => PublicVersionSelector::Id(t),
-        };
-        let scope = caller.endpoint.scope;
-        let eh = MetaHeader {
-            scope: super::relay::envelope_scope(&scope, &decided.view),
-            ..r.header.clone()
-        };
-        let pinned =
-            Pipeline::<C>::resolve_request_for(r.ev, &decided, scope, &source.key, selector);
-        self.meta
-            .resolve_read(&eh, &pinned)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.resolve_code())
+        // S4.7 task 3, the lineage pin: before any decision, so no owner of another version is ever decided on
+        owner_pinned_to(source, answer.caller_is_owner, answer.evaluated_generation)?;
+        authz::decide(&parts, &answer).map(|_| ())
     }
+}
+
+/// S4.7 task 3, the lineage pin (graded MAJOR by the XO; nv-stx5's conditions): whether a source policy read's owner
+/// comparison may be decided on for `source`.
+/// - a Versioned source: yes (its version ID names the exact version, so field 13 is absent by design);
+/// - no owner answered (field 12 absent: no folder, no caller principal, a closed gate, or no HELLO bit 24): yes, no
+///   pin is needed and the folder layer treats the owner as unknown;
+/// - an owner answered for a source read through its head (no version ID, or `null`): only beside field 13 naming the
+///   source's own generation; field 13 absent, or naming another version (the source overwritten since the plan's
+///   snapshot), is `MD_SELECTION_MOVED`, a 503 SlowDown the client retries with a fresh plan.
+///
+/// # Errors
+/// `MD_SELECTION_MOVED` as above.
+pub(super) fn owner_pinned_to(
+    source: &LineageSource,
+    caller_is_owner: Option<bool>,
+    evaluated: Option<nv_stx_types::id::InternalGenerationId>,
+) -> Result<(), ErrorCode> {
+    if matches!(source.version_id, Some(PublicVersionId::Versioned(_))) || caller_is_owner.is_none()
+    {
+        return Ok(());
+    }
+    if evaluated == Some(source.generation) {
+        return Ok(());
+    }
+    // SEAM-18 INV-TEL-10: the code and which case only, never the source's bucket, key, principal or generation
+    tracing::info!(
+        err.code = md::MD_SELECTION_MOVED.name(),
+        evaluated = evaluated.is_some(),
+        "lineage: a source's owner was compared on another version than the plan's; refused, retry with a fresh plan"
+    );
+    Err(md::MD_SELECTION_MOVED)
 }

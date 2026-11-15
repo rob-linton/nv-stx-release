@@ -478,6 +478,8 @@ fn lineage_sources() -> Vec<LineageSource> {
             bucket_name: b"photos".to_vec(),
             key: b"src/a.jpg".to_vec(),
             version_id: None,
+            // S4.7 task 3, the lineage pin: the reference's SRC_CUR_GEN
+            generation: InternalGenerationId::from_bytes(b16(0x59)).unwrap(),
         },
         LineageSource {
             bucket: BucketId::from_bytes(b16(0x57)).unwrap(),
@@ -486,6 +488,7 @@ fn lineage_sources() -> Vec<LineageSource> {
             version_id: Some(PublicVersionId::Versioned(VersionToken::of(
                 InternalGenerationId::from_bytes(b16(0x58)).unwrap(),
             ))),
+            generation: InternalGenerationId::from_bytes(b16(0x58)).unwrap(),
         },
     ]
 }
@@ -903,7 +906,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // S4.7 task 3, the M1 pin (answer field 13 evaluated_generation, request field 8 expected_generation) adds five ok
     // cases (a null-version request, two pinned answers, two pinned ResolveReads) and eleven rejects (pa-evalgen-*,
     // rr-expected-*)
-    assert_eq!((ok.len(), bad.len()), (47, 209), "case set changed");
+    // S4.7 task 3, the lineage pin (LineageSource field 5 generation, required) adds four rejects
+    // (pl-source-generation-*); the existing lineage cases carry it
+    assert_eq!((ok.len(), bad.len()), (47, 213), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1200,6 +1205,23 @@ fn s35_lineage_sources_leave_the_ordinary_plan_unchanged_and_decode_strictly() {
         (
             "pl-source-version-generation",
             "a lineage source's version_id",
+        ),
+        // S4.7 task 3, the lineage pin: the generation is required, 16 bytes, non-zero
+        (
+            "pl-source-generation-absent",
+            "a lineage source's generation is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-source-generation-15",
+            "a lineage source's generation is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-source-generation-17",
+            "a lineage source's generation is not a 16-byte non-zero id",
+        ),
+        (
+            "pl-source-generation-zero",
+            "a lineage source's generation is not a 16-byte non-zero id",
         ),
     ] {
         let e = decode_lb_read_plan(&by(name), 4).unwrap_err();

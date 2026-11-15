@@ -1329,3 +1329,180 @@ fn s47_creator_owner_pin_deny_without_the_hello_bit_the_owner_is_unknown() {
     );
     assert_authorized(&a, "B beside the owner's CREATOR OWNER deny, with bit 24");
 }
+
+// --- S4.7 task 3, the lineage pin (graded MAJOR by the XO; nv-stx5's conditions): a derived output's source is decided on
+// the owner of the very version the plan found Released, or the read is refused ------------------------------------------
+
+/// The derived source of these tests: `own/dir/src.jpg`, under folder `dir/` (CREATOR OWNER read), current in the plan's
+/// snapshot at [`current_source_generation`].
+const LINEAGE_SOURCE_KEY: &str = "dir/src.jpg";
+
+/// [`creator_owner_world`] serving the derived version `/own/k` (outside every folder, so decided by the product layer
+/// alone) whose one source is [`LINEAGE_SOURCE_KEY`], current; that source's head, when its policy is read, selects
+/// `generation`, written by `writer`.
+fn lineage_pin_world(
+    generation: nv_stx_types::id::InternalGenerationId,
+    writer: [u8; 16],
+) -> Double {
+    let mut d = creator_owner_world(Vec::new()).serving_lineage_sources(vec![lineage_source(
+        b"own",
+        LINEAGE_SOURCE_KEY,
+        None,
+    )]);
+    d.key_heads.push((
+        A,
+        b"own".to_vec(),
+        LINEAGE_SOURCE_KEY.as_bytes().to_vec(),
+        generation,
+        writer,
+    ));
+    d
+}
+
+/// A's (OWNER's) request of the derived version `/own/k`.
+fn derived_as_owner(method: &'static str) -> Vec<u8> {
+    signed_query_at(method, NAME, "/own/k", "", &[], OWNER_KEY, SECRET, 0)
+}
+
+fn no_served_byte(written: &[u8]) -> bool {
+    !written
+        .windows(SERVED_BYTES.len())
+        .any(|w| w == SERVED_BYTES)
+}
+
+/// DENY, end to end: B (OTHER) owned the source's v1, from which the derived output was made; the plan names v1. A
+/// overwrites the source with v2 after the plan was built and before the source's policy read, so that read compares
+/// A with v2's owner, A, and names v2 in field 13. The lb refuses (`MD_SELECTION_MOVED`, 503 SlowDown, a fresh plan on
+/// the client's retry) and A gets no byte of the derived output; a HEAD likewise renders nothing. Context: with the
+/// source unchanged (still B's v1), A's CREATOR OWNER grant does not apply to it and the read is the lineage deny, so
+/// without the compare the overwrite would have been A's way in.
+#[test]
+fn s47_creator_owner_lineage_an_overwritten_source_serves_no_derived_byte() {
+    let moved = || lineage_pin_world(pin_gen(0x45), OWNER);
+    let (a, d, written) = served_get("p-s47lin-moved", moved(), derived_as_owner("GET"));
+    assert_refused(
+        &a,
+        503,
+        "SlowDown",
+        "A's derived GET after A overwrote B's source",
+    );
+    assert_eq!(a.code.error(), Some(nv_stx_errors::md::MD_SELECTION_MOVED));
+    assert!(no_served_byte(&written), "no derived byte: {written:?}");
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        1,
+        "the derived plan's ResolveRead only: nothing re-decided, no source ResolveRead"
+    );
+    let (a, _) = one("p-s47lin-moved-head", moved(), derived_as_owner("HEAD"));
+    assert_eq!(
+        (a.response.status, a.head_only),
+        (503, true),
+        "A's derived HEAD after the overwrite: {:?}",
+        a.code.name()
+    );
+    // the unchanged source, B's v1: A is not its creator, so the lineage deny
+    let (a, _, written) = served_get(
+        "p-s47lin-theirs",
+        lineage_pin_world(current_source_generation(), OTHER),
+        derived_as_owner("GET"),
+    );
+    assert_lineage_denied(&a, "A's derived GET of B's unchanged source");
+    assert!(no_served_byte(&written));
+}
+
+/// DENY (nv-stx5's condition (a)): a source policy read that answers an owner (field 12) for the current source but no
+/// generation (field 13) is refused `MD_SELECTION_MOVED` (503), never decided on: the owner it compared could be any
+/// version's. A owns the source and it never moved, so the refusal is the missing field's alone.
+#[test]
+fn s47_creator_owner_lineage_field12_without_13_is_refused() {
+    let mut d = lineage_pin_world(current_source_generation(), OWNER);
+    d.omit_evaluated = true;
+    let (a, _, written) = served_get("p-s47lin-12no13", d, derived_as_owner("GET"));
+    assert_refused(&a, 503, "SlowDown", "field 12 without field 13");
+    assert_eq!(a.code.error(), Some(nv_stx_errors::md::MD_SELECTION_MOVED));
+    assert!(no_served_byte(&written), "no derived byte: {written:?}");
+}
+
+/// ALLOW: the source is unchanged and A wrote it, so A's CREATOR OWNER grant reads it and the derived output is served
+/// whole, with one C2 call fewer than at eaa5f2935: the source is held to its generation by comparing field 13 with
+/// `LineageSource` field 5, not by a pinned `ResolveRead` of it, so the derived plan's own `ResolveRead` is the only one.
+#[test]
+fn s47_creator_owner_lineage_an_unchanged_source_is_served_with_no_source_resolve() {
+    let (a, d, written) = served_get(
+        "p-s47lin-allow",
+        lineage_pin_world(current_source_generation(), OWNER),
+        derived_as_owner("GET"),
+    );
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the derived bytes: {written:?}"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 1, "no source ResolveRead");
+    assert_eq!(
+        *d.expected_requests.lock().unwrap(),
+        vec![None],
+        "the derived plan's ResolveRead, unpinned (its key has no folder)"
+    );
+    assert_eq!(*d.lineage_aware.lock().unwrap(), vec![true]);
+}
+
+/// The compare itself, case by case (nv-stx5's (a), (b) and (c); a Versioned source is exact already): which answers a
+/// source may be decided on.
+#[test]
+fn s47_creator_owner_lineage_the_compare_follows_fields_12_and_13() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let moved = Err(nv_stx_errors::md::MD_SELECTION_MOVED);
+    let current = lineage_source(b"own", LINEAGE_SOURCE_KEY, None);
+    let mut null = current.clone();
+    null.version_id = Some(PublicVersionId::Null);
+    let g = current_source_generation();
+    let other = pin_gen(0x45);
+    for (what, s) in [("current", &current), ("null", &null)] {
+        // (c) no owner answered: today's path
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, None, None),
+            Ok(()),
+            "{what} (c)"
+        );
+        // (a) an owner without a generation
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(true), None),
+            moved,
+            "{what} (a)"
+        );
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(false), None),
+            moved,
+            "{what} (a) false"
+        );
+        // (b) another generation
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(other)),
+            moved,
+            "{what} (b)"
+        );
+        // the source's own generation
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(true), Some(g)),
+            Ok(()),
+            "{what} same"
+        );
+        assert_eq!(
+            crate::pipeline::lineage::owner_pinned_to(s, Some(false), Some(g)),
+            Ok(()),
+            "{what} same, not owner"
+        );
+    }
+    let versioned = lineage_source(
+        b"own",
+        LINEAGE_SOURCE_KEY,
+        Some(PublicVersionId::Versioned(VersionToken::of(other))),
+    );
+    assert_eq!(versioned.generation, other);
+    assert_eq!(
+        crate::pipeline::lineage::owner_pinned_to(&versioned, Some(true), None),
+        Ok(()),
+        "Versioned: exact already"
+    );
+}
