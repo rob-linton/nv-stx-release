@@ -43,9 +43,9 @@ pub(crate) const ACTION_UNROUTED: u32 = 1;
 pub(crate) const ACTION_ENABLE: u32 = 5;
 /// SEAM-17 MGT audit_code 6, `local.development.disable` (`POST /local/v1/development/disable`).
 pub(crate) const ACTION_DISABLE: u32 = 6;
-/// SEAM-17 MGT audit_code 102, `local.development.requalify` (`POST /local/v1/development/requalify`; the XO's number
+/// SEAM-17 MGT audit_code 105, `local.development.requalify` (`POST /local/v1/development/requalify`; the XO's number
 /// register, 15 November 2026).
-pub(crate) const ACTION_REQUALIFY: u32 = 102;
+pub(crate) const ACTION_REQUALIFY: u32 = 105;
 /// SEAM-17 MGT audit_code 103, `local.identity.rotate_mk` (`POST /local/v1/identity/rotate-mk`; the XO's number
 /// register, 15 November 2026).
 pub(crate) const ACTION_ROTATE_MK: u32 = 103;

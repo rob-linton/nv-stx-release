@@ -343,7 +343,7 @@ fn core_update_is_root_only_and_needs_the_packages_store() {
 }
 
 /// S5.5 (WP-D4-05): `POST /local/v1/development/requalify` on this socket.
-/// DENY: a non-root peer is 403 `MGT_LOCAL_ONLY_OPERATION` before its body, audited with action 102; node-root on a
+/// DENY: a non-root peer is 403 `MGT_LOCAL_ONLY_OPERATION` before its body, audited with action 105; node-root on a
 /// node awaiting requalification with nothing restored (no live facts: the card of a handler test) is 409
 /// `MGT_MODE_ENTRY_REJECTED` naming every unmet requirement, and nothing but the refusal's audit record is written. A
 /// body field that would carry a requirement is refused as malformed: every requirement is the agent's live reading.
@@ -353,7 +353,7 @@ fn requalify_is_root_only_and_names_what_is_missing() {
     let c = dev_card(&d.0, true);
     ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
     ask(&c.dev, ROOT, &keyed(DISABLE_PATH, DISABLE_BODY));
-    assert_eq!(development_action(REQUALIFY_PATH), Some(102));
+    assert_eq!(development_action(REQUALIFY_PATH), Some(105));
     let body = r#"{"reason":"signed core back"}"#;
     let (status, v) = ask(&c.dev, PEER, &keyed(REQUALIFY_PATH, body));
     assert_eq!((status, detail(&v)), (403, "MGT_LOCAL_ONLY_OPERATION"));
@@ -383,7 +383,7 @@ fn requalify_is_root_only_and_names_what_is_missing() {
             "no_fresh_admission"
         ])
     );
-    assert_eq!(refused_actions(&c), vec![102, 102]);
+    assert_eq!(refused_actions(&c), vec![105, 105]);
     assert_eq!(c.mode_frames(), 3);
     assert_eq!(c.dev.state().mode, NodeMode::ProductionIneligible);
 }

@@ -75,7 +75,7 @@ pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
 pub(crate) const REQUALIFY_PATH: &str = "/local/v1/development/requalify";
 /// `identity rotate-mk` (S5.5 slice 2): the SEAM-13 §3.5 `MK` recovery rotation of a `ProductionIneligible` node.
 pub(crate) const ROTATE_MK_PATH: &str = "/local/v1/identity/rotate-mk";
-/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable, 102
+/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable, 105
 /// requalify, 103 rotate-mk), whatever the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an
 /// attempt (WP-D1-04 task 6).
 pub(crate) fn development_action(path: &str) -> Option<u32> {
