@@ -920,9 +920,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
-    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Ruling R13: nothing on
-    // main launches the lb with an instance token yet, so it holds none, dials nothing and the store stays empty
-    // (slice 1b-2 adds the launcher)
+    // S4.22 task 2 slice 1b (ruling R10): the lb's SCC handle behind the namespace metric store. Slice 1b-2: on an lb
+    // card the lb launch below holds its token here; until it does (or off an lb card) it dials nothing and the store
+    // stays empty
     let lb_scc = std::sync::Arc::new(mgmt::ns_metrics::SupervisorLbScc::new(
         runtime_dir.join("supervisor/lb/supervisor.sock"),
     ));
@@ -963,7 +963,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             scc: std::sync::Arc::clone(&storage_scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
-            release: std::sync::Arc::new(mgmt::storage_launch::CardStorage::production()),
+            release: std::sync::Arc::new(mgmt::storage_launch::CardRelease::storage()),
             units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
             copies: std::sync::Arc::clone(&launch_copies),
             node: node.node_id,
@@ -976,7 +976,38 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             "storage launch: the storage account is not installed; storage is not launched here"
         );
     }
-    if kms_launcher.is_some() || storage_launcher.is_some() {
+    // S4.22 task 2 slice 1b-2 (SEAM-19 §3.6 interim, §3.11 step 8; ruling R14 design (a)): on an lb card (the lb unit's
+    // account installed, the helper's role_eligible signal) the agent adopts the nv-stx-lb its earlier run launched, or
+    // launches it with a fresh instance token, and holds the token on lb_scc above, behind the namespace metric store.
+    // In the same thread, after the storage launch: a failed lb launch blocks neither storage nor kms and never stops the
+    // agent (logged; the store stays empty)
+    let lb_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
+        crate::service_admission::PASSWD,
+    ))
+    .installed_in(
+        &crate::service_admission::ADMISSION_UNITS,
+        nv_stx_types::ServiceRole::Lb,
+    )
+    .then(|| {
+        let mode = devmode.clone();
+        mgmt::lb_launch::LbLauncher {
+            scc: std::sync::Arc::clone(&lb_scc),
+            journal: node.journal.clone(),
+            helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
+            release: std::sync::Arc::new(mgmt::lb_launch::card_release()),
+            units: std::sync::Arc::new(mgmt::kms_launch::Systemd),
+            copies: std::sync::Arc::clone(&launch_copies),
+            node: node.node_id,
+            epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
+        }
+    });
+    if lb_launcher.is_none() {
+        tracing::info!(
+            unit = mgmt::lb_launch::LB_UNIT,
+            "lb launch: the lb account is not installed; the lb is not launched here"
+        );
+    }
+    if kms_launcher.is_some() || storage_launcher.is_some() || lb_launcher.is_some() {
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
@@ -984,6 +1015,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     unit_control,
                     kms_launcher.map(|l| move || drop(l.start())),
                     storage_launcher.map(|l| move || drop(l.start())),
+                    lb_launcher.map(|l| move || drop(l.start())),
                 );
             });
         if let Err(e) = spawned {
@@ -1444,14 +1476,18 @@ pub(crate) fn watchdog_alive(
 /// wait for this start's provider `UnitControl` requests (`unit_control`, joined once), then the KMS launch runs on its
 /// own `kms-launch` thread and the storage launch on this one, so a slow or refused KMS launch (each helper request
 /// waits at most `kms_launch::RESULT_WAIT`, 60 s) never holds the storage launch back. A KMS thread that cannot be
-/// spawned launches no KMS (logged at error); the storage launch still runs.
-pub(crate) fn run_role_launches<K, S>(
+/// spawned launches no KMS (logged at error); the storage launch still runs. The lb launch (S4.22 slice 1b-2) runs on
+/// this thread after the storage launch returns (the lb unit is ordered after storage), so it never holds storage or
+/// KMS back.
+pub(crate) fn run_role_launches<K, S, L>(
     unit_control: Option<std::thread::JoinHandle<()>>,
     kms: Option<K>,
     storage: Option<S>,
+    lb: Option<L>,
 ) where
     K: FnOnce() + Send + 'static,
     S: FnOnce(),
+    L: FnOnce(),
 {
     if let Some(t) = unit_control {
         let _ = t.join();
@@ -1465,6 +1501,9 @@ pub(crate) fn run_role_launches<K, S>(
     }
     if let Some(s) = storage {
         s();
+    }
+    if let Some(l) = lb {
+        l();
     }
 }
 

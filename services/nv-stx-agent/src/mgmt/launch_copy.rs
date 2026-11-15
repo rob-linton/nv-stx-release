@@ -38,6 +38,8 @@ pub(crate) const DIR_NAME: &str = "launch";
 pub(crate) const STORAGE: &str = "storage";
 /// The KMS role's copy name.
 pub(crate) const KMS: &str = "kms";
+/// The lb role's copy name.
+pub(crate) const LB: &str = "lb";
 /// The copy's length: the token, then the release digest.
 const COPY_LEN: usize = INSTANCE_TOKEN_LEN + 32;
 

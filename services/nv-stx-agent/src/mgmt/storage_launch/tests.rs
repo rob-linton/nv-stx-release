@@ -38,20 +38,20 @@ use crate::mgmt::cluster_session::{OP_SESSION_RESOLVE, SccFailure, StorageScc};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
-const A: ArtifactDigest = ArtifactDigest([0xa1; 32]);
+pub(crate) const A: ArtifactDigest = ArtifactDigest([0xa1; 32]);
 /// A record type nothing here reads, so the journal's head is seq 1.
-const FILLER: u16 = 0x0040;
+pub(crate) const FILLER: u16 = 0x0040;
 /// The bound on every wait of the stand-in (never a hang).
-const BOUND: Duration = Duration::from_secs(10);
+pub(crate) const BOUND: Duration = Duration::from_secs(10);
 
-struct TmpDir(PathBuf);
+pub(crate) struct TmpDir(pub(crate) PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn tmp() -> TmpDir {
+pub(crate) fn tmp() -> TmpDir {
     let d = std::env::temp_dir().join(format!(
         "nvstx-storage-launch-{}-{}",
         std::process::id(),
@@ -63,7 +63,7 @@ fn tmp() -> TmpDir {
 }
 
 /// An in-memory host journal: each batch's frames take the next seqs.
-struct MemJournal(Vec<JFrame>);
+pub(crate) struct MemJournal(pub(crate) Vec<JFrame>);
 
 impl Journal for MemJournal {
     fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
@@ -88,8 +88,8 @@ impl Journal for MemJournal {
     }
 }
 
-struct StubRelease(Result<ArtifactDigest, String>);
-impl StorageRelease for StubRelease {
+pub(crate) struct StubRelease(pub(crate) Result<ArtifactDigest, String>);
+impl RoleRelease for StubRelease {
     fn admitted(&self) -> Result<ArtifactDigest, String> {
         self.0.clone()
     }
@@ -97,9 +97,9 @@ impl StorageRelease for StubRelease {
 
 /// The stub helper queue: answers from `answers` in order (`Executed` once they run out) and records each request.
 #[derive(Default)]
-struct StubHelper {
-    answers: Mutex<VecDeque<Answered>>,
-    seen: Mutex<Vec<HelperRequest>>,
+pub(crate) struct StubHelper {
+    pub(crate) answers: Mutex<VecDeque<Answered>>,
+    pub(crate) seen: Mutex<Vec<HelperRequest>>,
 }
 
 impl HelperPort for StubHelper {
@@ -114,7 +114,7 @@ impl HelperPort for StubHelper {
 }
 
 /// The stub systemd: what it answers for the storage unit's `ActiveState` (`None`: it cannot say).
-struct StubUnits(Mutex<Option<bool>>);
+pub(crate) struct StubUnits(pub(crate) Mutex<Option<bool>>);
 impl crate::mgmt::kms_launch::UnitState for StubUnits {
     fn active(&self, _: &str) -> Option<bool> {
         *self.0.lock().unwrap()
@@ -133,12 +133,12 @@ struct Card {
 
 /// The agent's launch-token copies under a card's directory: `<rt>/state/launch` (the agent's state directory's
 /// `launch/` on a card).
-fn copies_dir(rt: &Path) -> PathBuf {
+pub(crate) fn copies_dir(rt: &Path) -> PathBuf {
     rt.join("state/launch")
 }
 
 /// The card's copies, as `lifecycle::serve` builds them: below the state directory (0700), owned by this process.
-fn copies(rt: &Path) -> Arc<LaunchCopies> {
+pub(crate) fn copies(rt: &Path) -> Arc<LaunchCopies> {
     std::fs::create_dir_all(rt.join("state")).unwrap();
     std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
     Arc::new(LaunchCopies::below(
@@ -149,7 +149,7 @@ fn copies(rt: &Path) -> Arc<LaunchCopies> {
 
 /// The copy a launch left for `role`, read here independently of the code under test: its bytes, after checking it
 /// is a 0600 file in a 0700 directory.
-fn read_copy(rt: &Path, role: &str) -> Vec<u8> {
+pub(crate) fn read_copy(rt: &Path, role: &str) -> Vec<u8> {
     let dir = copies_dir(rt);
     let file = dir.join(format!("{role}.token"));
     assert_eq!(std::fs::metadata(&dir).unwrap().mode() & 0o7777, 0o700);
@@ -159,7 +159,7 @@ fn read_copy(rt: &Path, role: &str) -> Vec<u8> {
 
 /// A previous agent run's copy of the `role` launch's token `token` for release `release`, written here independently
 /// of the code under test: the directory 0700, the file 0600, 32 token bytes then the 32 release digest bytes.
-fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
+pub(crate) fn write_copy(rt: &Path, role: &str, token: &[u8], release: ArtifactDigest, mode: u32) {
     let dir = copies_dir(rt);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::set_permissions(rt.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -265,7 +265,7 @@ fn launch_token(req: &HelperRequest) -> String {
     hex
 }
 
-fn wire(hex: &str) -> Vec<u8> {
+pub(crate) fn wire(hex: &str) -> Vec<u8> {
     InstanceToken::from_env_value(hex)
         .unwrap()
         .wire_bytes()
@@ -401,7 +401,7 @@ fn hello_only(conn: &Conn) {
 }
 
 /// Every event and span field logged while `f` runs on this thread, as `name=value` text.
-fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
+pub(crate) fn captured<T>(f: impl FnOnce() -> T) -> (T, String) {
     #[derive(Clone)]
     struct Capture(Arc<Mutex<String>>);
     struct V<'a>(&'a mut String);

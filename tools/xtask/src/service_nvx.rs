@@ -45,7 +45,7 @@ pub struct Role {
 
 /// The roles `package-service` packages. kms is the one role `nv-stx-helper` installs (InstallRelease takes
 /// kms-service, the SEAM-19 co-owners' ruling 3, 13 November 2026) and activates (`Activation::Required`). The
-/// data-service roles (storage, lb) are later rows: storage's activation is still `NotYet` and lb has no role row.
+/// data-service roles (storage, lb) are later rows: both helper role rows are still `Activation::NotYet`.
 pub const ROLES: [Role; 1] = [Role {
     name: "kms",
     package: "nv-stx-kms",

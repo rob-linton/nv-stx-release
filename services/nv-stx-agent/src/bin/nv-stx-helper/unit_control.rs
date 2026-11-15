@@ -185,8 +185,8 @@ pub(crate) enum Activation {
     NotYet,
 }
 
-/// The role units a `UnitControl` may name (KMS launch token, slice (a); the storage launch token). Adding a role is a
-/// later, reviewed row.
+/// The role units a `UnitControl` may name (KMS launch token, slice (a); the storage launch token; the lb launch token,
+/// S4.22 slice 1b-2). Adding a role is a later, reviewed row.
 pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
     RoleUnit {
         unit: "nv-stx-kms.service",
@@ -212,6 +212,22 @@ pub(crate) const ROLE_UNITS: &[RoleUnit] = &[
         kind: ArtifactKind::DataService,
         class: ExecutionClass::DataService,
         account: "nvstx-storage",
+        activation: Activation::NotYet,
+    },
+    // The lb role (packaging/lb/systemd/nv-stx-lb.service: `User=nvstx-lb`, `ExecStart=` below
+    // `roles/lb/active/bin/nv-stx-lb`; the account from packaging/lb/sysusers.d/nv-stx-lb.conf), S4.22 task 2 slice
+    // 1b-2: the agent's lb launch carries the token the lb's SCC answers with. `NotYet` as storage's, for the same
+    // reason: lb is not in `nv_stx_config::role_activation::ACTIVATED_ROLES`, no lb activation route exists, and
+    // nothing journals an lb `RoleActivation`, so a `Required` row could never launch.
+    RoleUnit {
+        unit: "nv-stx-lb.service",
+        role: "lb",
+        entrypoint: "nv-stx-lb",
+        env_file: "nv-stx-lb.service.env",
+        service_role: ServiceRole::Lb,
+        kind: ArtifactKind::DataService,
+        class: ExecutionClass::DataService,
+        account: "nvstx-lb",
         activation: Activation::NotYet,
     },
 ];

@@ -47,6 +47,8 @@ pub(crate) mod kms_launch;
 pub(crate) mod kms_relay;
 // Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
 pub(crate) mod launch_copy;
+// S4.22 task 2 slice 1b-2: the lb card launches or adopts nv-stx-lb and holds each launch's instance token (SEAM-19 §3.7)
+pub(crate) mod lb_launch;
 pub(crate) mod listener;
 pub(crate) mod local;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)

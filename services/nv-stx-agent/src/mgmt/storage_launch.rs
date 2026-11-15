@@ -51,35 +51,44 @@ pub(crate) const STORAGE_UNIT: &str = "nv-stx-storage.service";
 /// The role's directory name under `roles/` and its entrypoint below the release's `bin/` (the helper row's).
 const STORAGE_ROLE: (&str, &str) = ("storage", "nv-stx-storage");
 
-/// The storage role's admitted release.
-pub(crate) trait StorageRelease: Send + Sync {
-    /// The release `roles/storage/active` names.
+/// A launched role's admitted release (storage's here; the lb's, `super::lb_launch`).
+pub(crate) trait RoleRelease: Send + Sync {
+    /// The release `roles/<role>/active` names.
     ///
     /// # Errors
     /// No link, or anything the helper's reader refuses (the text names why).
     fn admitted(&self) -> Result<ArtifactDigest, String>;
 }
 
-/// `roles/storage/active` of the card's state directory, through `crate::release::admitted_role_release`
-/// (root-owned, no symlink but the link itself, `bin/nv-stx-storage` a regular file).
-pub(crate) struct CardStorage {
+/// `roles/<role>/active` of the card's state directory, through `crate::release::admitted_role_release`
+/// (root-owned, no symlink but the link itself, `bin/<entrypoint>` a regular file): the reader the helper's role row
+/// checks `expected_release` with.
+pub(crate) struct CardRelease {
     root: PathBuf,
     state: &'static [&'static str],
     owner: u32,
+    /// The role's directory name under `roles/` and its entrypoint (the helper row's).
+    role: (&'static str, &'static str),
 }
 
-impl CardStorage {
+impl CardRelease {
     /// `/var/lib/nv-stx/roles/storage`, every component owned by root.
-    pub(crate) fn production() -> Self {
+    pub(crate) fn storage() -> Self {
+        Self::production(STORAGE_ROLE)
+    }
+
+    /// `/var/lib/nv-stx/roles/<role.0>`, every component owned by root.
+    pub(crate) fn production(role: (&'static str, &'static str)) -> Self {
         Self {
             root: PathBuf::from("/"),
             state: &crate::release::CARD_STATE,
             owner: 0,
+            role,
         }
     }
 }
 
-impl StorageRelease for CardStorage {
+impl RoleRelease for CardRelease {
     fn admitted(&self) -> Result<ArtifactDigest, String> {
         let root = rustix::fs::open(
             self.root.as_path(),
@@ -97,7 +106,7 @@ impl StorageRelease for CardStorage {
                 state: self.state,
                 owner_uid: self.owner,
             },
-            STORAGE_ROLE,
+            self.role,
         )
     }
 }
@@ -117,7 +126,7 @@ pub(crate) struct StorageLauncher {
     pub(crate) scc: Arc<SupervisorStorageScc>,
     pub(crate) journal: Arc<Mutex<dyn Journal>>,
     pub(crate) helper: Arc<dyn HelperPort>,
-    pub(crate) release: Arc<dyn StorageRelease>,
+    pub(crate) release: Arc<dyn RoleRelease>,
     /// systemd's view of the storage unit (read only).
     pub(crate) units: Arc<dyn UnitState>,
     /// The agent's copies of its launches' tokens (module doc, "Adopted at the agent's start").
@@ -267,5 +276,6 @@ impl StorageLauncher {
     }
 }
 
+// pub(crate): the lb launcher's tests reuse its doubles (journal, helper queue, systemd, launch copies)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

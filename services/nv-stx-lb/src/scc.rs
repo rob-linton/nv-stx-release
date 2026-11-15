@@ -20,9 +20,10 @@
 //!   report echoes it. A new part-0 query replaces the held snapshot; the last part releases it.
 //! - **HelloAck**: role `Lb`, this pid, the launch's `NVSTX_INSTANCE_TOKEN` (read once at start, never logged), the
 //!   interim loaded-artifact digest (SHA-256 of this executable), this release's version and `ns-metrics.v1`.
-//! - **Launch** (ruling R13): on main nothing gives the lb an instance token, so a production lb warns once and serves
-//!   no SCC (as storage does without one); slice 1b-2 adds the launcher. The no-`provider-cp-021` build has no recorder
-//!   and serves no SCC at all.
+//! - **Launch** (slice 1b-2): the agent's lb launcher (`nv-stx-agent` `mgmt::lb_launch`) starts the lb through the
+//!   helper's `nv-stx-lb.service` row with a fresh instance token, or adopts a running lb whose `HelloAck` returns the
+//!   token of its copy. An lb started without one (by hand, or before the agent launched it) warns once and serves no
+//!   SCC (as storage does without one). The no-`provider-cp-021` build has no recorder and serves no SCC at all.
 
 use std::fs::File;
 use std::io::{self, Read};

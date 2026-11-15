@@ -622,13 +622,14 @@ fn ct_dep_54_deny_role_release_epoch_op_and_unit() {
     std::fs::remove_file(b.dir.join("var/lib/nv-stx/roles/kms/active")).unwrap();
     put(&b, &launch(OP1, "start", Some(&hex)));
     denied(&b, OP1, "has no admitted release");
-    // a role unit outside the compiled set is not controlled
+    // a service unit outside the compiled set is not controlled (nv-stx-lb.service has a row since S4.22 slice 1b-2;
+    // nv-stx-console.service, a shipped service with no row, stands outside the set)
     let b = bed();
     put(
         &b,
         &request(
             OP1,
-            "nv-stx-lb.service",
+            "nv-stx-console.service",
             "start",
             &release(),
             EPOCH,
@@ -740,12 +741,13 @@ fn ct_dep_54_allow_role_stop_never_started_is_idempotent() {
     }
 }
 
-/// DENY: a Stop of a unit outside the compiled role row (another role's service, a templated KMS name) is still refused
-/// with no systemctl call.
+/// DENY: a Stop of a unit outside the compiled role rows (a shipped service with no row, a templated KMS name) is still
+/// refused with no systemctl call. (nv-stx-lb.service has a row since S4.22 slice 1b-2; nv-stx-console.service stands
+/// outside the set.)
 #[test]
 fn ct_dep_54_deny_role_stop_of_a_unit_outside_the_row() {
     for unit in [
-        "nv-stx-lb.service",
+        "nv-stx-console.service",
         "nv-stx-kms@x.service",
         "nv-stx-kms.socket",
     ] {
@@ -1108,11 +1110,33 @@ fn s_denied(b: &Bed, id: &str, cause: &str) {
     s_no_token_left(b);
 }
 
-/// The compiled rows' activation binding, pinned: kms `Required`, storage `NotYet`, and no other role row.
+/// The compiled rows' activation binding, pinned: kms `Required`, storage and lb (S4.22 slice 1b-2) `NotYet`, and no
+/// other role row.
 #[test]
 fn storage_token_rows_pin_kms_required_and_storage_not_yet() {
     assert_eq!(kms().activation, Activation::Required);
     assert_eq!(storage().activation, Activation::NotYet);
+    assert_eq!(lb().activation, Activation::NotYet);
+    assert_eq!(
+        (
+            lb().role,
+            lb().entrypoint,
+            lb().env_file,
+            lb().account,
+            lb().service_role,
+            lb().kind,
+            lb().class
+        ),
+        (
+            "lb",
+            "nv-stx-lb",
+            "nv-stx-lb.service.env",
+            "nvstx-lb",
+            ServiceRole::Lb,
+            ArtifactKind::DataService,
+            ExecutionClass::DataService
+        )
+    );
     assert_eq!(
         (
             storage().role,
@@ -1131,7 +1155,7 @@ fn storage_token_rows_pin_kms_required_and_storage_not_yet() {
             ExecutionClass::DataService
         )
     );
-    assert_eq!(ROLE_UNITS.len(), 2);
+    assert_eq!(ROLE_UNITS.len(), 3);
 }
 
 /// DENY (pins `Required`): a kms start or restart over a journal with no current `active` `0x0084` record is still
@@ -1410,5 +1434,185 @@ fn storage_token_deny_activate_generation_naming_storage_without_journal_access(
         !b.dir
             .join("var/lib/nv-stx/roles/storage/generation")
             .exists()
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The lb launch token (S4.22 task 2 slice 1b-2): the lb row is `Activation::NotYet` as storage's, and places and
+// removes its token exactly as the storage row does. The oracles are spelled out here: the unit, file and drop-in
+// names, and the account line (packaging/lb/sysusers.d/nv-stx-lb.conf's `u nvstx-lb`).
+
+const LB: &str = "nv-stx-lb.service";
+const L_ENV_FILE: &str = "run/nv-stx/helper/launch/nv-stx-lb.service.env";
+const L_DROPIN_FILE: &str = "run/systemd/system/nv-stx-lb.service.d/60-nv-stx-instance-token.conf";
+const L_DROPIN_TEXT: &str =
+    "[Service]\nEnvironmentFile=/run/nv-stx/helper/launch/nv-stx-lb.service.env\n";
+/// The lb unit's account (its `User=`), spelled out (not read from the compiled row).
+const LB_PW: &str = "nvstx-lb:x:985:985:nv-stx S3 ingress:/:/usr/sbin/nologin";
+
+/// A bed laid out as an lb card: the release `D` also carries `bin/nv-stx-lb` (0555), `roles/lb/active ->
+/// ../../releases/<D>` (no `generation` file: the lb has no activation), and `/etc/passwd` holds `nvstx-lb`.
+fn lb_bed() -> Bed {
+    let b = bed();
+    let state = b.dir.join("var/lib/nv-stx");
+    let exe = state.join(format!("releases/{D}/bin/nv-stx-lb"));
+    std::fs::write(&exe, b"exe").unwrap();
+    mode(&exe, 0o555);
+    std::fs::create_dir_all(state.join("roles/lb")).unwrap();
+    mode(&state.join("roles/lb"), 0o755);
+    std::os::unix::fs::symlink(format!("../../releases/{D}"), state.join("roles/lb/active"))
+        .unwrap();
+    write_passwd(&b, &[LB_PW]);
+    b
+}
+
+fn lb() -> &'static RoleUnit {
+    role_unit(LB).unwrap()
+}
+
+/// A recording systemd that snapshots the lb unit's token file and drop-in at launch.
+fn l_rec(b: &Bed) -> Rec {
+    Rec {
+        calls: Vec::new(),
+        fail: None,
+        env: b.dir.join(L_ENV_FILE),
+        dropin: b.dir.join(L_DROPIN_FILE),
+        at_launch: Vec::new(),
+    }
+}
+
+fn l_launch(id: &str, op: &str, token: Option<&str>) -> serde_json::Value {
+    request(id, LB, op, &release(), EPOCH, token)
+}
+
+/// No lb token file, temporary token file or drop-in remains.
+fn l_no_token_left(b: &Bed) {
+    assert!(!b.dir.join(L_ENV_FILE).exists(), "the token file remains");
+    assert!(
+        !b.dir
+            .join("run/nv-stx/helper/launch/.nv-stx-lb.service.env.tmp")
+            .exists(),
+        "the temporary token file remains"
+    );
+    assert!(!b.dir.join(L_DROPIN_FILE).exists(), "the drop-in remains");
+}
+
+/// The queued lb request was refused naming `cause`: no systemctl call, a `refused` result and no token.
+fn l_denied(b: &Bed, id: &str, cause: &str) {
+    let mut r = l_rec(b);
+    let e = drain_queue(&b.host, &mut r, &mut Journal(Vec::new())).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains(cause),
+        "{} does not name {cause}",
+        e.detail
+    );
+    assert!(r.calls.is_empty(), "systemctl ran: {:?}", r.calls);
+    assert_eq!(result(b, id)["outcome"], "refused");
+    l_no_token_left(b);
+}
+
+/// ALLOW (as storage's row): an lb start and a restart with a token, the admitted release and the persisted epoch, on a
+/// node whose `/etc/passwd` holds `nvstx-lb`, launch over a journal with no `RoleActivation` record at all: the root
+/// 0600 file holds exactly the `NVSTX_INSTANCE_TOKEN` line and the runtime drop-in only `EnvironmentFile=`, both in
+/// place when systemctl runs `[daemon-reload, start|restart nv-stx-lb.service]`; the kms and storage token files are
+/// untouched; one interim warn names `role=lb`, and the token is in no log.
+#[test]
+fn lb_token_allow_start_and_restart_place_the_token_file_and_dropin() {
+    for (op, call, verb) in [
+        ("start", Call::StartRole(lb()), "start"),
+        ("restart", Call::RestartRole(lb()), "restart"),
+    ] {
+        let b = lb_bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(&b, &l_launch(OP1, op, Some(&hex)));
+        let mut r = l_rec(&b);
+        let (out, logs) = captured(|| drain_queue(&b.host, &mut r, &mut Journal(Vec::new())));
+        assert_eq!(out.unwrap(), Done::Executed);
+        assert_eq!(r.calls, [Call::DaemonReload, call]);
+        assert_eq!(
+            argvs(&r),
+            [
+                vec!["/usr/bin/systemctl", "daemon-reload"],
+                vec!["/usr/bin/systemctl", verb, LB]
+            ]
+        );
+        let line = format!("NVSTX_INSTANCE_TOKEN={hex}\n");
+        assert_eq!(
+            r.at_launch,
+            [(
+                Some(line.into_bytes()),
+                Some(0o600),
+                Some(L_DROPIN_TEXT.to_owned())
+            )]
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.dir.join(L_DROPIN_FILE)).unwrap(),
+            L_DROPIN_TEXT
+        );
+        assert_eq!(result(&b, OP1)["outcome"], "executed");
+        no_token_left(&b);
+        s_no_token_left(&b);
+        let warns = logs
+            .lines()
+            .filter(|l| l.contains("activation=not journalled (interim)"))
+            .collect::<Vec<_>>();
+        assert_eq!(warns.len(), 1, "{logs}");
+        assert!(warns[0].contains(" role=lb"), "{logs}");
+        assert!(!logs.contains(&hex), "the token reached a log");
+    }
+}
+
+/// DENY (as storage's row): a stop of the launched lb leaves neither the token file nor the drop-in, and reloads; a
+/// stop whose systemctl fails removes them too (and is reported).
+#[test]
+fn lb_token_deny_stop_removes_the_token_file_and_dropin() {
+    for fail in [false, true] {
+        let b = lb_bed();
+        let hex = InstanceToken::generate().unwrap().env_value();
+        put(&b, &l_launch(OP1, "start", Some(&hex)));
+        drain_queue(&b.host, &mut l_rec(&b), &mut Journal(Vec::new())).unwrap();
+        assert!(b.dir.join(L_ENV_FILE).exists());
+        assert!(b.dir.join(L_DROPIN_FILE).exists());
+        put(&b, &l_launch(OP2, "stop", None));
+        let mut r = l_rec(&b);
+        if fail {
+            r.fail = Some(Call::StopRole(lb()));
+        }
+        let out = drain_queue(&b.host, &mut r, &mut Journal(Vec::new()));
+        assert_eq!(r.calls, [Call::StopRole(lb()), Call::DaemonReload]);
+        assert_eq!(argvs(&r)[0], vec!["/usr/bin/systemctl", "stop", LB]);
+        assert_eq!(out.is_err(), fail);
+        assert_eq!(
+            result(&b, OP2)["outcome"],
+            if fail { "refused" } else { "executed" }
+        );
+        l_no_token_left(&b);
+    }
+}
+
+/// DENY (as storage's row): an lb start without `roles/lb/active`, with another `expected_release`, without a token, or
+/// on a node whose `/etc/passwd` lacks `nvstx-lb` is refused with no systemctl call and no token.
+#[test]
+fn lb_token_deny_release_token_and_role_eligibility() {
+    let hex = InstanceToken::generate().unwrap().env_value();
+    let b = lb_bed();
+    std::fs::remove_file(b.dir.join("var/lib/nv-stx/roles/lb/active")).unwrap();
+    put(&b, &l_launch(OP1, "start", Some(&hex)));
+    l_denied(&b, OP1, "role lb has no admitted release");
+    let b = lb_bed();
+    let other = format!("sha256:{}", "ab".repeat(32));
+    put(&b, &request(OP1, LB, "restart", &other, EPOCH, Some(&hex)));
+    l_denied(&b, OP1, "is not the admitted release");
+    let b = lb_bed();
+    put(&b, &l_launch(OP1, "start", None));
+    l_denied(&b, OP1, "needs an instance_token");
+    let b = lb_bed();
+    write_passwd(&b, &[STORAGE_PW]);
+    put(&b, &l_launch(OP1, "restart", Some(&hex)));
+    l_denied(
+        &b,
+        OP1,
+        "this node is not a lb card: the nvstx-lb account of nv-stx-lb.service is not in /etc/passwd",
     );
 }
