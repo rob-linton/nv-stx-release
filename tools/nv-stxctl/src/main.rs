@@ -20,6 +20,7 @@
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
+mod backup;
 mod console;
 mod core;
 mod core_update;
@@ -103,6 +104,10 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // S4.18 (SEAM-24 §3.10.2): `backup verify-object`, offline over one object file (no management API, no profile)
+    if let Some(argv) = argv.as_deref().filter(|a| backup::is_backup_verify(a)) {
+        return ExitCode::from(backup::cli(argv, &mut stdout, &mut stderr));
     }
     // WP-D2-05 task 2: `grant create|revoke`, an S3 request to the bucket's endpoint (no management API, no profile)
     if let Some(argv) = argv.as_deref().filter(|a| s3::is_grant(a)) {

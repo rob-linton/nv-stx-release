@@ -5,6 +5,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -64,6 +65,9 @@ struct Done {
   // memory (a real device's error completion while fence_proof is unqualified): the completion then carries no
   // QUIESCED and the task's regions stay pinned (INV-FFI-08). The null backend is always done.
   bool quiesced = true;
+  // S0.9 task 3: the vendor's own code and component for the completion record (0 = the backend's defaults).
+  int64_t vendor_code = 0;
+  uint32_t vendor_component = 0;
 };
 Backend &backend() noexcept;  // backend_null.cpp in part B1
 
@@ -131,6 +135,10 @@ struct Task {
   std::vector<RangeRef> src, dst;
   nvstx_params_ec_t ec{};             // EC tasks (copied from the op at submit)
   nvstx_params_compress_t compress{};  // DECOMPRESS tasks
+  // S0.9 task 3, CUOBJ_PULL/CUOBJ_PUSH: the token bytes (copied at submit: the caller's pointer is valid only for the
+  // call), the remote start address the vendor call takes (descriptor base + remote_offset, validated) and length.
+  std::string cuobj_token;
+  uint64_t cuobj_remote = 0;
   uint64_t expected_bytes = 0;         // bytes_out a successful completion must report (INV-FFI-07)
   TaskState state = TaskState::Queued;
 };
@@ -161,6 +169,15 @@ struct Engine {
   uint32_t history_next = 0, history_count = 0;
   uint32_t fence_state = 0;                       // last fence outcome (NVSTX_FENCE_*), 0 = never fenced
   void *backend_state = nullptr;                  // task 2b-ii: the backend's per-engine state (DOCA: its context)
+  // S0.9 task 3: why the backend refused engine_open (a static string, for the detail record), and its component.
+  const char *open_why = nullptr;
+  uint32_t open_component = NVSTX_VC_SHIM;
+  // S0.9 task 3, CUOBJ_SERVER: the ABI 1.1 endpoint (validated at engine_open; zero for other engines).
+  uint16_t endpoint_family = 0, endpoint_port = 0;
+  uint8_t endpoint_addr[16] = {};
+  // SEAM-10 INV-FFI-32: the tokens of this engine's outstanding cuObject tasks. A token enters when its task is
+  // accepted and leaves only when that task's QUIESCED completion is reaped; a second task on it meanwhile is BUSY.
+  std::set<std::string> cuobj_tokens;
 };
 
 struct Context {
