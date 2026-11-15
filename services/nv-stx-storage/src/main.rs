@@ -213,8 +213,12 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
                 rpc = %cfg.rpc_socket().display(),
                 payload = %cfg.payload_socket().display(),
                 subtrees = ?cfg.pool_subtrees().collect::<Vec<_>>(),
+                versioning = cfg.versioning,
                 "configuration valid"
             );
+            // S4.6 (Rob, q140): `[metadata] versioning`, set before the first request is served
+            #[cfg(feature = "data-path")]
+            exec::versioning::set_enabled(cfg.versioning);
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
             // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request

@@ -195,6 +195,32 @@ fn a_plaintext_tikv_link_to_a_remote_pd_is_refused() {
     }
 }
 
+/// S4.6 (Rob, q140): `[metadata] versioning` is `on` when absent or `on`, `off` only when written, and any other
+/// value is refused at parse naming the key, never read as the default.
+#[test]
+fn the_versioning_switch_defaults_on_and_refuses_an_unknown_word() {
+    assert!(
+        parse_t(&file(values("versioning-absent"), ROLE))
+            .expect("valid")
+            .versioning
+    );
+    for (word, on) in [("on", true), ("off", false)] {
+        let mut v = values("versioning-set");
+        v["metadata"]["versioning"] = json!(word);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect(word).versioning,
+            on,
+            "{word}"
+        );
+    }
+    for bad in [json!("disabled"), json!("OFF"), json!(false)] {
+        let mut v = values("versioning-bad");
+        v["metadata"]["versioning"] = bad.clone();
+        let e = parse_t(&file(v, ROLE)).expect_err("refused");
+        assert!(e.to_string().contains("versioning"), "{bad}: {e}");
+    }
+}
+
 /// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
 #[test]
 fn a_plaintext_tikv_link_to_a_loopback_pd_is_accepted() {
