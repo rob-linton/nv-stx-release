@@ -163,10 +163,18 @@ pub(in crate::exec) fn ec_wiring<'a>(
         .unwrap()
         .unwrap();
     setup.replicas = Arc::new(FixedReplicas(replicas));
-    crate::exec::ec::wiring(&setup, &*bed.set, scopes, h, placement, |pool| {
-        let p = bed.pools.iter().find(|p| p.id == *pool)?;
-        super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
-    })
+    crate::exec::ec::wiring(
+        &setup,
+        &*bed.set,
+        scopes,
+        h,
+        placement,
+        |pool| {
+            let p = bed.pools.iter().find(|p| p.id == *pool)?;
+            super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
+        },
+        None,
+    )
 }
 
 /// S4.12 review M1: the whole object at `key` (`len` bytes) read through a GET engine with the test coder injected,
