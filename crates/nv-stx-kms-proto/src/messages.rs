@@ -405,8 +405,9 @@ fn mode_fits(purpose: KeyPurpose, mode: ReleaseMode) -> bool {
     (purpose == KeyPurpose::KeyRecordVerify) == (mode == ReleaseMode::PublicOnly)
 }
 
-/// The working-key length a purpose leases (SEAM-15 §3.4 Size column, §3.24), or `None` for public-only.
-const fn working_key_len(purpose: KeyPurpose) -> Option<usize> {
+/// The working-key length a purpose leases (SEAM-15 §3.4 Size column, §3.24), or `None` for public-only. The KMS
+/// unwraps a mode-1 working key into a slot of exactly this length, and the client lands it in one.
+pub const fn working_key_len(purpose: KeyPurpose) -> Option<usize> {
     match purpose {
         KeyPurpose::ManifestAuth => Some(48),
         KeyPurpose::ObjectRecord
