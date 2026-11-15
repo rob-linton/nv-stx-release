@@ -45,10 +45,10 @@ use nv_stx_metadata::records::ingress_group::{
 };
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, Param, ScopeKind};
 use nv_stx_net::endpoint::AliasName;
-use nv_stx_net::haproxy::{BackendName, Token};
+use nv_stx_net::haproxy::{BackendName, Token, WEIGHTS};
 use nv_stx_net::ingress::{
     CheckPolicy, EndpointRoutes, FrontendMode, FrontendSpec, IngressGroupNet, MemberDesired,
-    MemberNet, ProxyProtocol, RouteAlias, WeightMode,
+    MemberNet, ModelError, ProxyProtocol, RouteAlias, WeightMode,
 };
 use nv_stx_types::generation::IngressRevision;
 use nv_stx_types::id::{EndpointId, IngressGroupId, NodeId};
@@ -345,9 +345,26 @@ fn desired_name(d: MemberDesired) -> &'static str {
     }
 }
 
-/// The group's JSON (module docs, `get`): `revision` the body's, `etag` the record's.
+/// The group's JSON (module docs, `get`): [`net_json`], plus `revision` (the body's) and `etag` (the record's).
 fn group_json(r: &Read) -> serde_json::Value {
-    let g = &r.group;
+    let mut v = net_json(&r.group);
+    if let Some(m) = v.as_object_mut() {
+        // a generation in JSON is a decimal string (SEAM-02)
+        m.insert(
+            "revision".to_owned(),
+            r.ingress_revision.get().to_string().into(),
+        );
+        m.insert(
+            "etag".to_owned(),
+            format!("\"r{}\"", r.record_revision).into(),
+        );
+    }
+    v
+}
+
+/// The group's own fields as JSON, as `get` emits them (module docs, `get`) and a PUT body carries them:
+/// [`parse_put_body`] is its inverse.
+fn net_json(g: &IngressGroupNet) -> serde_json::Value {
     use serde_json::json;
     json!({
         "schema_version": g.schema_version,
@@ -386,10 +403,575 @@ fn group_json(r: &Read) -> serde_json::Value {
             "vips": f.vips.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "drain_bound_s": g.drain_bound_s,
-        // a generation in JSON is a decimal string (SEAM-02)
-        "revision": r.ingress_revision.get().to_string(),
-        "etag": format!("\"r{}\"", r.record_revision),
     })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S5.8 slice 2 part E (parse half): the PUT body. Slice 2's `PUT S/ingress-groups/{ig}` route uses it; the route and
+// the store operation wait for nv-stx5's (SEAM-03) and nv-stx3's (SEAM-17) rulings, so nothing calls it outside tests
+// yet.
+//
+// The body is the JSON `get` emits ([`net_json`]) without the server-owned `revision` and `etag` (a PUT names the
+// revision it replaces in If-Match, never in the body). Decoding is strict, and every refusal names the JSON field path
+// (`members[0].s3`), never a value:
+// - the body is at most [`MAX_PUT_BODY_BYTES`] and is one JSON object;
+// - an unknown or a duplicate key, a missing required field, a wrong JSON type or a value its type refuses is
+//   `MGT_FIELD_INVALID`;
+// - required: `schema_version` (1), `endpoints`, `members`, `frontends` and every field of their elements, except a
+//   member's `s3_proxied` (absent or `null`: none); optional with SEAM-12 §3.9's defaults: `weights` (`equal`),
+//   `slow_start_s` (60), `proxy_protocol` (`off`), `drain_bound_s` (120); `group_id` may be absent, and when present it
+//   is the path's group;
+// - every typed field parses through its own type (`Token`, `AliasName`, the canonical `ig_`/`ep_`/`nd_` text, a
+//   canonical `SocketAddr`, the lowercase enum names); lists keep IngressGroupNet's bounds (`MAX_*`); member names,
+//   frontend IDs and endpoint IDs are unique (the store refuses repeats); a capacity weight is in `WEIGHTS`;
+// - the parsed group must render: every frontend goes through `render_frontend` (model, render and lint) with the
+//   routes' own `CheckPolicy` and backend names, so a group that cannot render is `NET_FRONTEND_RENDER_INVALID` before
+//   anything is stored (INV-NET-07). A group with no frontend renders nothing and is refused the same way.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The largest PUT body accepted: min(16,384 bytes, the store's ceiling), so the route never takes a body the store
+/// would refuse. 16,384 is nv-stx3's SEAM-17 ruling (16 November 2026); the SEAM-17 owner may change it. The store's
+/// ceiling is `nv_stx_metadata::value::MAX_VALUE_LEN` (64 KiB, SEAM-03 `value.rs`): the 0x0340 record has no tighter
+/// body cap of its own, and its protobuf body is never much larger than the JSON it came from (IDs shrink from 29
+/// characters to 16 bytes, keys become one-byte tags; only the four defaulted fields can add a few bytes).
+pub(crate) const MAX_PUT_BODY_BYTES: usize = {
+    const RULED: usize = 16 * 1024;
+    if RULED < nv_stx_metadata::value::MAX_VALUE_LEN {
+        RULED
+    } else {
+        nv_stx_metadata::value::MAX_VALUE_LEN
+    }
+};
+
+/// What is wrong with one field of a PUT body.
+#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldProblem {
+    /// A key the shape does not have.
+    Unknown,
+    /// A key given twice in one object, or a member name, frontend ID or endpoint ID given twice in its list.
+    Duplicate,
+    /// A required field is absent.
+    Missing,
+    /// The wrong JSON type (a string for a number, a float for an integer, ...).
+    WrongType,
+    /// The right JSON type, refused by the field's own type (a bad alias, a non-canonical ID or address, an unknown
+    /// enum name, a wildcard address, schema version not 1).
+    Invalid,
+    /// A number or a list length outside its bounds.
+    OutOfRange,
+    /// `group_id` names another group than the path.
+    Mismatch,
+}
+
+/// Why a PUT body is refused; [`PutBodyError::code`] is the registered code. Nothing is stored.
+#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PutBodyError {
+    /// Over [`MAX_PUT_BODY_BYTES`].
+    TooLarge,
+    /// Not one JSON object (syntax, trailing bytes, nesting too deep, another top-level type).
+    NotJson,
+    /// One field: `path` names it (`members[0].s3`), never its value.
+    Field {
+        /// The JSON field path.
+        path: String,
+        /// What is wrong with it.
+        problem: FieldProblem,
+    },
+    /// The group has no frontend: it renders nothing.
+    NoFrontend,
+    /// `frontend` does not render: the SEAM-12 model's (or renderer's) refusal.
+    Unrenderable {
+        /// The frontend refused.
+        frontend: Token,
+        /// Why.
+        reason: ModelError,
+    },
+    /// The routes' own settings or backend names could not be built (never expected).
+    Internal,
+}
+
+#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
+impl PutBodyError {
+    /// The registered code: a shape or type problem is `MGT_FIELD_INVALID`, an unrenderable group
+    /// `NET_FRONTEND_RENDER_INVALID`.
+    pub(crate) fn code(&self) -> ErrorCode {
+        match self {
+            Self::TooLarge | Self::NotJson | Self::Field { .. } => mgt::MGT_FIELD_INVALID,
+            Self::NoFrontend | Self::Unrenderable { .. } => net::NET_FRONTEND_RENDER_INVALID,
+            Self::Internal => err::ERR_INTERNAL,
+        }
+    }
+
+    /// The JSON field path a field refusal names.
+    pub(crate) fn field(&self) -> Option<&str> {
+        match self {
+            Self::Field { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// A JSON value that keeps every member of an object in order, duplicates included (serde_json's `Value` keeps the
+/// last one silently), so the walk below can refuse a duplicate key by its path.
+enum Json {
+    Null,
+    Bool(bool),
+    Num(serde_json::Number),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(JsonVisitor)
+    }
+}
+
+struct JsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_none<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+        Ok(Json::Bool(v))
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
+        Ok(Json::Num(v.into()))
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
+        Ok(Json::Num(v.into()))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Json, E> {
+        serde_json::Number::from_f64(v)
+            .map(Json::Num)
+            .ok_or_else(|| E::custom("a non-finite number"))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+        Ok(Json::Str(v.to_owned()))
+    }
+    fn visit_string<E>(self, v: String) -> Result<Json, E> {
+        Ok(Json::Str(v))
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+        let mut v = Vec::new();
+        while let Some(x) = a.next_element()? {
+            v.push(x);
+        }
+        Ok(Json::Arr(v))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Json, A::Error> {
+        let mut v = Vec::new();
+        while let Some(entry) = a.next_entry::<String, Json>()? {
+            v.push(entry);
+        }
+        Ok(Json::Obj(v))
+    }
+}
+
+fn field_err(path: String, problem: FieldProblem) -> PutBodyError {
+    PutBodyError::Field { path, problem }
+}
+
+/// `{path}[{i}]`.
+fn index(path: &str, i: usize) -> String {
+    format!("{path}[{i}]")
+}
+
+/// One JSON object of a known shape: unknown and duplicate keys already refused.
+struct Fields<'a> {
+    path: String,
+    entries: &'a [(String, Json)],
+}
+
+impl<'a> Fields<'a> {
+    /// The object at `path`, whose keys must be among `known`, each at most once.
+    fn of(v: &'a Json, path: String, known: &[&str]) -> Result<Self, PutBodyError> {
+        let Json::Obj(entries) = v else {
+            return Err(field_err(path, FieldProblem::WrongType));
+        };
+        let at = |k: &str| {
+            // a key is caller text: only a field-shaped one is named, never arbitrary bytes
+            let shaped = (1..=32).contains(&k.len())
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            let k = if shaped { k } else { "<key>" };
+            if path.is_empty() {
+                k.to_owned()
+            } else {
+                format!("{path}.{k}")
+            }
+        };
+        for (i, (k, _)) in entries.iter().enumerate() {
+            if !known.contains(&k.as_str()) {
+                return Err(field_err(at(k), FieldProblem::Unknown));
+            }
+            if entries.iter().take(i).any(|(p, _)| p == k) {
+                return Err(field_err(at(k), FieldProblem::Duplicate));
+            }
+        }
+        Ok(Self { path, entries })
+    }
+
+    /// The path of field `name` of this object.
+    fn at(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}.{name}", self.path)
+        }
+    }
+
+    fn opt(&self, name: &str) -> Option<&'a Json> {
+        self.entries.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    }
+
+    fn req(&self, name: &str) -> Result<&'a Json, PutBodyError> {
+        self.opt(name)
+            .ok_or_else(|| field_err(self.at(name), FieldProblem::Missing))
+    }
+}
+
+fn string<'a>(v: &'a Json, path: &str) -> Result<&'a str, PutBodyError> {
+    match v {
+        Json::Str(s) => Ok(s),
+        _ => Err(field_err(path.to_owned(), FieldProblem::WrongType)),
+    }
+}
+
+fn boolean(v: &Json, path: &str) -> Result<bool, PutBodyError> {
+    match v {
+        Json::Bool(b) => Ok(*b),
+        _ => Err(field_err(path.to_owned(), FieldProblem::WrongType)),
+    }
+}
+
+/// A non-negative integer in `range` (a float or a negative number is the wrong type).
+fn uint(v: &Json, path: &str, range: core::ops::RangeInclusive<u64>) -> Result<u64, PutBodyError> {
+    let Json::Num(n) = v else {
+        return Err(field_err(path.to_owned(), FieldProblem::WrongType));
+    };
+    let n = n
+        .as_u64()
+        .ok_or_else(|| field_err(path.to_owned(), FieldProblem::WrongType))?;
+    if range.contains(&n) {
+        Ok(n)
+    } else {
+        Err(field_err(path.to_owned(), FieldProblem::OutOfRange))
+    }
+}
+
+fn u16_in(
+    v: &Json,
+    path: &str,
+    range: core::ops::RangeInclusive<u16>,
+) -> Result<u16, PutBodyError> {
+    let n = uint(v, path, u64::from(*range.start())..=u64::from(*range.end()))?;
+    u16::try_from(n).map_err(|_| field_err(path.to_owned(), FieldProblem::OutOfRange))
+}
+
+/// An array of `lengths` elements.
+fn array<'a>(
+    v: &'a Json,
+    path: &str,
+    lengths: core::ops::RangeInclusive<usize>,
+) -> Result<&'a [Json], PutBodyError> {
+    let Json::Arr(a) = v else {
+        return Err(field_err(path.to_owned(), FieldProblem::WrongType));
+    };
+    if lengths.contains(&a.len()) {
+        Ok(a)
+    } else {
+        Err(field_err(path.to_owned(), FieldProblem::OutOfRange))
+    }
+}
+
+/// A string `parse` accepts.
+fn typed<T>(
+    v: &Json,
+    path: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<T, PutBodyError> {
+    parse(string(v, path)?).ok_or_else(|| field_err(path.to_owned(), FieldProblem::Invalid))
+}
+
+/// A typed ID in its canonical text only (the text must round-trip, as `target` requires of the path).
+fn id_text<K: nv_stx_types::id::IdKind>(
+    v: &Json,
+    path: &str,
+) -> Result<nv_stx_types::id::TypedId<K>, PutBodyError> {
+    typed(v, path, |s| {
+        nv_stx_types::id::TypedId::<K>::parse_text(s)
+            .ok()
+            .filter(|id| id.to_text() == s)
+    })
+}
+
+/// A canonical `SocketAddr` text (the store's own rule: it renders back to itself), never a wildcard address or port 0.
+fn address(v: &Json, path: &str) -> Result<SocketAddr, PutBodyError> {
+    typed(v, path, |s| {
+        s.parse::<SocketAddr>().ok().filter(|a| {
+            // SEAM-12 INV-NET-01: no wildcard or unspecified address anywhere, HAProxy configs included
+            a.to_string() == s && !a.ip().is_unspecified() && a.port() != 0
+        })
+    })
+}
+
+fn endpoint_of(v: &Json, path: String) -> Result<EndpointRoutes, PutBodyError> {
+    let f = Fields::of(v, path, &["endpoint_id", "aliases"])?;
+    let endpoint_id = id_text(f.req("endpoint_id")?, &f.at("endpoint_id"))?;
+    let aliases_path = f.at("aliases");
+    let aliases = array(
+        f.req("aliases")?,
+        &aliases_path,
+        1..=nv_stx_net::ingress::MAX_ALIASES,
+    )?
+    .iter()
+    .enumerate()
+    .map(|(i, a)| {
+        let a = Fields::of(a, index(&aliases_path, i), &["name", "virtual_hosted"])?;
+        Ok(RouteAlias {
+            name: typed(a.req("name")?, &a.at("name"), |s| AliasName::new(s).ok())?,
+            virtual_hosted: boolean(a.req("virtual_hosted")?, &a.at("virtual_hosted"))?,
+        })
+    })
+    .collect::<Result<_, PutBodyError>>()?;
+    Ok(EndpointRoutes {
+        endpoint_id,
+        aliases,
+    })
+}
+
+fn member_of(v: &Json, path: String) -> Result<MemberNet, PutBodyError> {
+    let f = Fields::of(
+        v,
+        path,
+        &[
+            "name",
+            "node_id",
+            "s3",
+            "s3_proxied",
+            "readiness_port",
+            "weight",
+            "desired",
+        ],
+    )?;
+    Ok(MemberNet {
+        name: typed(f.req("name")?, &f.at("name"), Token::new)?,
+        node_id: id_text(f.req("node_id")?, &f.at("node_id"))?,
+        s3: address(f.req("s3")?, &f.at("s3"))?,
+        s3_proxied: match f.opt("s3_proxied") {
+            None | Some(Json::Null) => None,
+            Some(a) => Some(address(a, &f.at("s3_proxied"))?),
+        },
+        readiness_port: u16_in(
+            f.req("readiness_port")?,
+            &f.at("readiness_port"),
+            1..=u16::MAX,
+        )?,
+        // SEAM-12 §3.9: a capacity weight is in [25, 256] (the max/min ratio is the model's check below)
+        weight: u16_in(f.req("weight")?, &f.at("weight"), WEIGHTS)?,
+        desired: typed(f.req("desired")?, &f.at("desired"), |s| match s {
+            "serve" => Some(MemberDesired::Serve),
+            "drain" => Some(MemberDesired::Drain),
+            "remove" => Some(MemberDesired::Remove),
+            _ => None,
+        })?,
+    })
+}
+
+fn frontend_spec_of(v: &Json, path: String) -> Result<FrontendSpec, PutBodyError> {
+    let f = Fields::of(v, path, &["frontend_id", "mode", "vips"])?;
+    let vips_path = f.at("vips");
+    Ok(FrontendSpec {
+        frontend_id: typed(f.req("frontend_id")?, &f.at("frontend_id"), Token::new)?,
+        mode: typed(f.req("mode")?, &f.at("mode"), |s| match s {
+            "managed" => Some(FrontendMode::Managed),
+            "customer_managed" => Some(FrontendMode::CustomerManaged),
+            _ => None,
+        })?,
+        vips: array(
+            f.req("vips")?,
+            &vips_path,
+            0..=nv_stx_net::ingress::MAX_VIPS,
+        )?
+        .iter()
+        .enumerate()
+        .map(|(i, a)| address(a, &index(&vips_path, i)))
+        .collect::<Result<_, _>>()?,
+    })
+}
+
+/// The elements of list `name` of `f`, at most `max`, each through `each`; `key` names each element's unique field.
+fn list<T, K: PartialEq>(
+    f: &Fields<'_>,
+    name: &str,
+    max: usize,
+    each: impl Fn(&Json, String) -> Result<T, PutBodyError>,
+    key: impl Fn(&T) -> (K, &'static str),
+) -> Result<Vec<T>, PutBodyError> {
+    let path = f.at(name);
+    let mut out: Vec<T> = Vec::new();
+    for (i, v) in array(f.req(name)?, &path, 0..=max)?.iter().enumerate() {
+        let item = each(v, index(&path, i))?;
+        let (k, field) = key(&item);
+        if out.iter().any(|o| key(o).0 == k) {
+            return Err(field_err(
+                format!("{}.{field}", index(&path, i)),
+                FieldProblem::Duplicate,
+            ));
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+/// The body's group (module section above), before the render check.
+fn group_of(root: &Json, path_ig: &IngressGroupId) -> Result<IngressGroupNet, PutBodyError> {
+    use nv_stx_net::ingress as ig;
+    let f = Fields::of(
+        root,
+        String::new(),
+        &[
+            "schema_version",
+            "group_id",
+            "endpoints",
+            "members",
+            "weights",
+            "slow_start_s",
+            "proxy_protocol",
+            "frontends",
+            "drain_bound_s",
+        ],
+    )?;
+    let schema_version = u16_in(f.req("schema_version")?, "schema_version", 0..=u16::MAX)?;
+    if schema_version != ig::SCHEMA_VERSION {
+        return Err(field_err(
+            "schema_version".to_owned(),
+            FieldProblem::Invalid,
+        ));
+    }
+    if let Some(v) = f.opt("group_id") {
+        let named: IngressGroupId = id_text(v, "group_id")?;
+        if named != *path_ig {
+            return Err(field_err("group_id".to_owned(), FieldProblem::Mismatch));
+        }
+    }
+    let endpoints = list(&f, "endpoints", ig::MAX_ENDPOINTS, endpoint_of, |e| {
+        (e.endpoint_id, "endpoint_id")
+    })?;
+    let members = list(&f, "members", ig::MAX_MEMBERS, member_of, |m| {
+        (m.name.clone(), "name")
+    })?;
+    let frontends = list(&f, "frontends", ig::MAX_FRONTENDS, frontend_spec_of, |s| {
+        (s.frontend_id.clone(), "frontend_id")
+    })?;
+    Ok(IngressGroupNet {
+        schema_version,
+        group_id: *path_ig,
+        endpoints,
+        members,
+        weights: match f.opt("weights") {
+            None => WeightMode::Equal,
+            Some(v) => typed(v, "weights", |s| match s {
+                "equal" => Some(WeightMode::Equal),
+                "capacity" => Some(WeightMode::Capacity),
+                _ => None,
+            })?,
+        },
+        slow_start_s: match f.opt("slow_start_s") {
+            None => ig::DEFAULT_SLOW_START_S,
+            Some(v) => u16_in(v, "slow_start_s", 0..=u16::MAX)?,
+        },
+        proxy_protocol: match f.opt("proxy_protocol") {
+            None => ProxyProtocol::Off,
+            Some(v) => typed(v, "proxy_protocol", |s| match s {
+                "off" => Some(ProxyProtocol::Off),
+                "v2" => Some(ProxyProtocol::V2),
+                _ => None,
+            })?,
+        },
+        frontends,
+        drain_bound_s: match f.opt("drain_bound_s") {
+            None => ig::DEFAULT_DRAIN_BOUND_S,
+            Some(v) => {
+                let n = uint(v, "drain_bound_s", 0..=u64::from(ig::MAX_DRAIN_BOUND_S))?;
+                u32::try_from(n)
+                    .map_err(|_| field_err("drain_bound_s".to_owned(), FieldProblem::OutOfRange))?
+            }
+        },
+    })
+}
+
+/// SEAM-12 INV-NET-07 at PUT time: every frontend of `g` renders (model, render, lint) with the routes' own check
+/// policy and backend names, or the group is refused before anything is stored.
+fn renderable(g: &IngressGroupNet) -> Result<(), PutBodyError> {
+    let Some(first) = g.frontends.first() else {
+        return Err(PutBodyError::NoFrontend);
+    };
+    let check = check_policy().ok_or(PutBodyError::Internal)?;
+    // SEAM-12 INV-NET-27: the same opaque names `frontend_config` renders with
+    let names = g
+        .endpoints
+        .iter()
+        .map(|e| Some((e.endpoint_id, backend_name(&g.group_id, &e.endpoint_id)?)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PutBodyError::Internal)?;
+    let Some((_, fallback)) = names.first().cloned() else {
+        return Err(PutBodyError::Unrenderable {
+            frontend: first.frontend_id.clone(),
+            reason: ModelError::NoEndpoints,
+        });
+    };
+    let name_of = |e: &EndpointId| {
+        names
+            .iter()
+            .find(|(n, _)| n == e)
+            .map_or_else(|| fallback.clone(), |(_, b)| b.clone())
+    };
+    // the revision only labels the text: any valid one judges renderability alike
+    let revision = IngressRevision::new(1).ok_or(PutBodyError::Internal)?;
+    for fe in &g.frontends {
+        nv_stx_net::ingress::render_frontend(g, revision, &fe.frontend_id, name_of, &check)
+            .map_err(|reason| PutBodyError::Unrenderable {
+                frontend: fe.frontend_id.clone(),
+                reason,
+            })?;
+    }
+    Ok(())
+}
+
+/// Parses and validates a `PUT S/ingress-groups/{ig}` body for the path's group `path_ig` (module section above): the
+/// group to store, or why nothing is stored.
+///
+/// # Errors
+/// A [`PutBodyError`]: `MGT_FIELD_INVALID` naming the field path, or `NET_FRONTEND_RENDER_INVALID`.
+#[allow(dead_code)] // slice 2's PUT route uses it (module section above)
+pub(crate) fn parse_put_body(
+    path_ig: &IngressGroupId,
+    body: &[u8],
+) -> Result<IngressGroupNet, PutBodyError> {
+    if body.len() > MAX_PUT_BODY_BYTES {
+        return Err(PutBodyError::TooLarge);
+    }
+    let root: Json = serde_json::from_slice(body).map_err(|_| PutBodyError::NotJson)?;
+    if !matches!(root, Json::Obj(_)) {
+        return Err(PutBodyError::NotJson);
+    }
+    let g = group_of(&root, path_ig)?;
+    renderable(&g)?;
+    Ok(g)
 }
 
 fn get(

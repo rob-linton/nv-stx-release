@@ -552,3 +552,6 @@ fn s58_f_both_operations_are_served() {
     let out = crate::provider::route(1, dispatch::METHOD_ROUTE, &body, &fwd).unwrap();
     assert_eq!(dispatch::decode_response(&out).unwrap().status, 200);
 }
+
+/// S5.8 slice 2 part E: the PUT body parser, over this module's slice-1 groups.
+mod put_tests;
