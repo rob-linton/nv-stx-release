@@ -53,7 +53,16 @@ message AuditBatch {
 message SourceRange {
   oneof range {                                 // exactly one
     OutboxRange outbox = 1;
+    JournalRange journal = 2;                   // S4.22 S4: J1, the agent's host journal
   }
+}
+
+// J1 (S4.22 S4): the host-journal sequence numbers scanned. The stream is J1 with no partition; every 0x0100 audit
+// record with a seq in first_seq..=last_seq appears exactly once in `events`, in seq order, and consecutive batches'
+// ranges are contiguous (the first starts at 1). J1 batches are unsigned until anchored (OD-TEL-22 (a)).
+message JournalRange {
+  uint64 first_seq = 1;                         // >= 1
+  uint64 last_seq = 2;                          // >= first_seq
 }
 
 message OutboxRange {

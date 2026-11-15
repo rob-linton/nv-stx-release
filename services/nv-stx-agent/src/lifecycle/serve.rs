@@ -643,6 +643,27 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // provider's sink status comes back for GET /v1/system/observability/config; without a store or a metrics source
     // the session stays watched only
     let cp006_export = mgmt::observability_store::ExportStatus::default();
+    // S4.22 S4: R2 audit delivery over the same session: J1 batches from the host journal's audit records, the R2
+    // cursors folded from their 0x80B1 records; a damaged cursor history leaves it unopened (no R2 method declared)
+    let audit_export = claim_host.observability.clone().and_then(|observability| {
+        let wall_origin_ms = now.saturating_mul(1000);
+        let origin = std::time::Instant::now();
+        let now_ms: std::sync::Arc<dyn Fn() -> u64 + Send + Sync> =
+            std::sync::Arc::new(move || {
+                wall_origin_ms
+                    .saturating_add(u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX))
+            });
+        mgmt::audit_export::AuditExportHost::open(
+            node.journal.clone(),
+            std::sync::Arc::new(claim_host.store.clone()),
+            observability,
+            *node.node_id.as_bytes(),
+            now_ms,
+        )
+        .map_err(|e| tracing::error!(error = e, "audit export: the R2 cursor store did not open"))
+        .ok()
+        .map(std::sync::Arc::new)
+    });
     let export_ctx = match (claim_host.observability.clone(), claim_host.metrics.clone()) {
         (Some(observability), Some(metrics)) => {
             let mut producer = [0u8; 8];
@@ -657,6 +678,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     status: cp006_export.clone(),
                     producer_instance: u64::from_be_bytes(producer),
                     service_instance_id: node.node_id.to_text(),
+                    audit: audit_export.clone(),
                 })),
                 Err(_) => {
                     tracing::error!(
@@ -745,6 +767,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .with_cp020_provider(cp020_status)
         .with_cp006_provider(cp006_status)
         .with_cp006_export(cp006_export)
+        .with_audit_export(audit_export)
         .with_authn(authn);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
