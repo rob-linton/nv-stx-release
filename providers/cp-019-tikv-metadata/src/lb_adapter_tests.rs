@@ -2905,7 +2905,7 @@ mod policy_state {
     }
 
     /// `photos` in A with its gate open, folder `a/` Present, the caller 0x50 mapped to S-1-5-21-1-2-3-1001, and
-    /// principal 0x5E mapped to S-1-5-21-1-2-3-1002 (both Active).
+    /// principal 0x5E mapped to S-1-5-21-1-2-3-1002 (both Active): the rows a SID comparison of the owner would read.
     fn s47_owner_world() -> Mem {
         use nv_stx_metadata::records::identity_mapping::SidState;
         let mut m = seeded();
@@ -2934,16 +2934,36 @@ mod policy_state {
         ))
     }
 
-    /// ALLOW: the owner's mapping is answered in the request's one snapshot, beside a Present folder:
-    /// - the current version (no `version_id`): the head, then the version it names (2 reads), then the owner 0x5E's
-    ///   subject and SID rows (2 reads), each exactly once, in one snapshot;
-    /// - an explicit `version_id`: its version (1 read), and the head is never read;
-    /// - a version the caller put: the caller's own mapping, with no further identity read.
+    /// One call of `r` over `m` with fresh counts: its `caller_is_owner` and its store round trips.
+    fn s47_owner_and_trips(m: &Mem, r: &ReadPolicyState) -> (Option<bool>, usize) {
+        reset_counts(m);
+        let a = call(&adapter_both(), m, &Stand { tenant: true }, &lb(), r).unwrap();
+        assert!(a.caller_mapping.is_some(), "the caller's mapping stands");
+        (a.caller_is_owner, m.trips.load(Ordering::SeqCst))
+    }
+
+    /// ALLOW: the caller 0x50 owns the object, so the current version (no `version_id`) and the same version named
+    /// by a token both answer `Some(true)`, in the request's one snapshot, beside a Present folder. Cost against the
+    /// same request at a key with no object (whose primed head, or token's version, is found absent at no cost):
+    /// - the current version: the head (in the descriptor's batch), then the version it names, each read once: one
+    ///   round trip more;
+    /// - a token: its version only (in the descriptor's batch), never the head: no round trip more.
     #[test]
-    fn s47_creator_owner_mapping_is_answered_for_the_current_and_a_named_version() {
-        use nv_stx_metadata::lb_adapter::SidRowState;
+    fn s47_creator_owner_the_caller_owns_the_current_and_a_named_version() {
         use nv_stx_metadata::records::publication::PublicVersionKind;
         let mut m = s47_owner_world();
+        let current_ask = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let token_ask = ReadPolicyState {
+            version_id: s47_versioned(0x71),
+            ..current_ask.clone()
+        };
+        let (no_object, missing_current) = s47_owner_and_trips(&m, &current_ask);
+        let (no_version, missing_token) = s47_owner_and_trips(&m, &token_ask);
+        assert_eq!(
+            (no_object, no_version),
+            (None, None),
+            "no object: the owner is unknown"
+        );
         let head = plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
         let current = plant_version(
             &mut m,
@@ -2953,96 +2973,97 @@ mod policy_state {
             0x71,
             false,
             PublicVersionKind::Versioned,
-            0x5E,
-        );
-        let older = plant_version(
-            &mut m,
-            NS_A,
-            PHOTOS,
-            b"a/x.jpg",
-            0x70,
-            false,
-            PublicVersionKind::Versioned,
             0x50,
         );
-        let stand = Stand { tenant: true };
-        let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
-        let owner_subject = nv_stx_metadata::authority::IdentityMappingKey {
-            kind: nv_stx_metadata::records::identity_mapping::SubjectKind::Principal,
-            subject: [0x5E; 16],
-        }
-        .encode_in(&ns(NS_A))
-        .unwrap();
-        reset_counts(&m);
         m.snapshots.store(0, Ordering::SeqCst);
-        let a = call(&adapter_both(), &m, &stand, &lb(), &base).unwrap();
-        let o = a
-            .object_owner_mapping
-            .as_ref()
-            .expect("the current version's owner");
-        assert_eq!(
-            (
-                o.sid.as_slice(),
-                o.sid_row,
-                o.valid_from_ms,
-                o.valid_until_ms
-            ),
-            (account_sid(1002).as_slice(), SidRowState::Active, 1_000, 0)
-        );
-        assert_eq!(a.caller_mapping.unwrap().sid, account_sid(1001));
-        assert_eq!(
-            (
-                m.reads_of(&head),
-                m.reads_of(&current),
-                m.reads_of(&older),
-                m.reads_of(&owner_subject)
-            ),
-            (1, 1, 0, 1),
-            "one head read, one version read, one owner subject row read"
-        );
+        let (owner, trips) = s47_owner_and_trips(&m, &current_ask);
+        assert_eq!(owner, Some(true), "the current version is the caller's");
         assert_eq!(m.snapshots.load(Ordering::SeqCst), 1, "one snapshot");
-
-        // an explicit version: its own row only, never the head; here the caller put it, so the caller's mapping
-        let named = ReadPolicyState {
-            version_id: s47_versioned(0x70),
-            ..base.clone()
-        };
-        reset_counts(&m);
-        let a = call(&adapter_both(), &m, &stand, &lb(), &named).unwrap();
-        assert_eq!(a.object_owner_mapping, a.caller_mapping);
-        assert_eq!(a.object_owner_mapping.unwrap().sid, account_sid(1001));
-        assert_eq!((m.reads_of(&head), m.reads_of(&older)), (0, 1));
-        assert_eq!(m.reads_of(&owner_subject), 0, "the owner is the caller");
-        // and the current version named explicitly answers its owner 0x5E
-        let named = ReadPolicyState {
-            version_id: s47_versioned(0x71),
-            ..base.clone()
-        };
-        let a = call(&adapter_both(), &m, &stand, &lb(), &named).unwrap();
-        assert_eq!(a.object_owner_mapping.unwrap().sid, account_sid(1002));
+        assert_eq!(
+            (m.reads_of(&head), m.reads_of(&current)),
+            (1, 1),
+            "the head, then the version it names, once each"
+        );
+        assert_eq!(
+            trips,
+            missing_current + 1,
+            "the version after the primed head is the one round trip more"
+        );
+        let (owner, trips) = s47_owner_and_trips(&m, &token_ask);
+        assert_eq!(owner, Some(true), "the same version named by a token");
+        assert_eq!(
+            (m.reads_of(&head), m.reads_of(&current)),
+            (0, 1),
+            "a token reads its version, never the head"
+        );
+        assert_eq!(
+            trips, missing_token,
+            "the token's version rides the descriptor's batch"
+        );
     }
 
-    /// DENY inputs (the SEAM-03 owner's condition 2: absent is the only fallback, and the answer still succeeds): a
-    /// `version_id` naming a delete marker, one naming no version, one (a token) naming a null-kind version, a current
-    /// version that is a delete marker, an owner with no mapping row, an owner mapped only in another namespace, and a
-    /// malformed version row each answer no owner mapping, beside the caller's.
+    /// DENY input: another principal owns the object, so the current version and a token naming it answer
+    /// `Some(false)`, never `None`; an owner with no mapping row is compared all the same (no mapping is read). PRESERVE:
+    /// an older version the caller put answers `Some(true)` beside them.
+    #[test]
+    fn s47_creator_owner_another_owner_answers_false() {
+        use nv_stx_metadata::records::publication::PublicVersionKind;
+        let mut m = s47_owner_world();
+        plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x72, false);
+        for (g, by) in [(0x72, 0x5E), (0x70, 0x50), (0x74, 0x5F)] {
+            plant_version(
+                &mut m,
+                NS_A,
+                PHOTOS,
+                b"a/x.jpg",
+                g,
+                false,
+                PublicVersionKind::Versioned,
+                by,
+            );
+        }
+        let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let ask = |version| {
+            s47_owner_and_trips(
+                &m,
+                &ReadPolicyState {
+                    version_id: version,
+                    ..base.clone()
+                },
+            )
+            .0
+        };
+        assert_eq!(ask(None), Some(false), "the current version is 0x5E's");
+        assert_eq!(ask(s47_versioned(0x72)), Some(false), "named by a token");
+        assert_eq!(
+            ask(s47_versioned(0x74)),
+            Some(false),
+            "an owner with no mapping row is still not the caller"
+        );
+        assert_eq!(ask(s47_versioned(0x70)), Some(true), "the caller's own");
+    }
+
+    /// DENY inputs (the SEAM-03 owner's condition 2: absent is the only fallback, never `false`, and the answer still
+    /// succeeds): a token naming a delete marker, one naming no version, one naming a null-kind version, a current
+    /// version that is a delete marker, a malformed version row and a malformed head row each answer `None`, beside the
+    /// caller's mapping.
     #[test]
     fn s47_creator_owner_unknown_owners_answer_absent() {
-        use nv_stx_metadata::records::identity_mapping::SidState;
         use nv_stx_metadata::records::publication::PublicVersionKind;
-        let stand = Stand { tenant: true };
+        let _l = callsite_lock();
         let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
         let ask = |m: &Mem, version| {
-            let r = ReadPolicyState {
-                version_id: version,
-                ..base.clone()
-            };
-            let a = call(&adapter_both(), m, &stand, &lb(), &r).unwrap();
-            assert!(a.caller_mapping.is_some(), "the caller's mapping stands");
-            a.object_owner_mapping
+            s47_owner_and_trips(
+                m,
+                &ReadPolicyState {
+                    version_id: version,
+                    ..base.clone()
+                },
+            )
+            .0
         };
         let mut m = s47_owner_world();
-        plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x72, true);
+        let head = plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x72, true);
         plant_version(
             &mut m,
             NS_A,
@@ -3083,8 +3104,9 @@ mod policy_state {
             PublicVersionKind::Versioned,
             0x5F,
         );
-        // PRESERVE: a live version of 0x5E named explicitly answers its owner
-        assert!(ask(&m, s47_versioned(0x71)).is_some());
+        // PRESERVE: a live version named by a token is compared (0x5E's, so false), and 0x5F's beside it
+        assert_eq!(ask(&m, s47_versioned(0x71)), Some(false));
+        assert_eq!(ask(&m, s47_versioned(0x74)), Some(false));
         assert_eq!(ask(&m, s47_versioned(0x72)), None, "a delete marker");
         assert_eq!(
             ask(&m, None),
@@ -3096,24 +3118,6 @@ mod policy_state {
             ask(&m, s47_versioned(0x73)),
             None,
             "a token naming a null-kind version"
-        );
-        assert_eq!(
-            ask(&m, s47_versioned(0x74)),
-            None,
-            "an owner with no mapping row"
-        );
-        // an owner mapped only in namespace B is never looked up there (condition 1)
-        plant_mapping(
-            &mut m,
-            NS_B,
-            0x5F,
-            &account_sid(1003),
-            Some((0x5F, SidState::Active)),
-        );
-        assert_eq!(
-            ask(&m, s47_versioned(0x74)),
-            None,
-            "a mapping in another namespace"
         );
         // a version row that fails its §3.5 checks answers no owner, never a failed answer
         let bad = plant_version(
@@ -3132,10 +3136,25 @@ mod policy_state {
             None,
             "a malformed version row"
         );
-        // and so does a malformed owner subject row
+        // and so does a malformed head row, while a token never reads the head
+        m.map.insert(head, vec![0xFF; 12]);
+        assert_eq!(ask(&m, None), None, "a malformed head row");
+        assert_eq!(ask(&m, s47_versioned(0x71)), Some(false));
+    }
+
+    /// DENY inputs, bounded: a caller with no principal (its credential's index gone) owns nothing, so nothing of the
+    /// object is read and the owner is `None`; an object planted in namespace B under A's bucket ID and key is another
+    /// key, never read through A's endpoint, so A answers `None` (SEAM-14 INV-AUZ-26). PRESERVE: with the index the same
+    /// caller owns the same object.
+    #[test]
+    fn s47_creator_owner_no_principal_and_another_namespace_answer_absent() {
+        use nv_stx_metadata::records::publication::PublicVersionKind;
+        let chain = |keys: Vec<PolicyGuardKey>| {
+            with_prefixes(req(0x45, 7, keys, Some(b"photos")), b"a/x.jpg")
+        };
         let mut m = s47_owner_world();
-        plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
-        plant_version(
+        let head = plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
+        let version = plant_version(
             &mut m,
             NS_A,
             PHOTOS,
@@ -3143,21 +3162,73 @@ mod policy_state {
             0x71,
             false,
             PublicVersionKind::Versioned,
-            0x5E,
+            0x50,
         );
-        assert!(ask(&m, None).is_some());
-        let owner_subject = nv_stx_metadata::authority::IdentityMappingKey {
-            kind: nv_stx_metadata::records::identity_mapping::SubjectKind::Principal,
-            subject: [0x5E; 16],
+        // no Credential guard, so the answer stands once the index is gone
+        let no_credential_guard = chain(vec![
+            PolicyGuardKey::NsPolicy { stripe: 3 },
+            PolicyGuardKey::BucketPolicy {
+                bucket: bucket(PHOTOS),
+            },
+        ]);
+        assert_eq!(s47_owner_and_trips(&m, &no_credential_guard).0, Some(true));
+        m.map.remove(
+            &S3CredentialByIdKey {
+                credential: CredentialId::from_bytes([0x43; 16]).unwrap(),
+            }
+            .encode_in(&ns(NS_A))
+            .unwrap(),
+        );
+        for v in [None, s47_versioned(0x71)] {
+            reset_counts(&m);
+            let a = call(
+                &adapter_both(),
+                &m,
+                &Stand { tenant: true },
+                &lb(),
+                &ReadPolicyState {
+                    version_id: v,
+                    ..no_credential_guard.clone()
+                },
+            )
+            .unwrap();
+            assert!(a.bucket_has_folders);
+            assert_eq!((a.caller_mapping, a.caller_is_owner), (None, None), "{v:?}");
+            assert_eq!(
+                (m.reads_of(&head), m.reads_of(&version)),
+                (0, 0),
+                "{v:?}: no principal, so nothing of the object is read"
+            );
         }
-        .encode_in(&ns(NS_A))
-        .unwrap();
-        m.map.insert(owner_subject, vec![0xFF; 12]);
-        assert_eq!(ask(&m, None), None, "a malformed owner subject row");
+        // namespace B's object under A's bucket ID and key
+        let mut m = s47_owner_world();
+        let b_head = plant_head(&mut m, NS_B, PHOTOS, b"a/x.jpg", 0x71, false);
+        let b_version = plant_version(
+            &mut m,
+            NS_B,
+            PHOTOS,
+            b"a/x.jpg",
+            0x71,
+            false,
+            PublicVersionKind::Versioned,
+            0x50,
+        );
+        for v in [None, s47_versioned(0x71)] {
+            let r = ReadPolicyState {
+                version_id: v,
+                ..chain(all_kinds())
+            };
+            assert_eq!(s47_owner_and_trips(&m, &r).0, None, "{v:?}: B's object");
+            assert_eq!(
+                (m.reads_of(&b_head), m.reads_of(&b_version)),
+                (0, 0),
+                "{v:?}: B's keys are never read"
+            );
+        }
     }
 
     /// Bounded (the SEAM-03 owner's condition 4): with no folder Present (the gate open, every prefix Absent) or the
-    /// gate closed, neither the head, the version nor the owner's rows are read, and no owner mapping is answered.
+    /// gate closed, neither the head, the version nor the owner's rows are read, and no owner is answered.
     #[test]
     fn s47_creator_owner_rows_are_not_read_without_a_present_folder() {
         use nv_stx_metadata::records::identity_mapping::SidState;
@@ -3203,13 +3274,85 @@ mod policy_state {
                 )
                 .unwrap();
                 assert_eq!(a.bucket_has_folders, open);
-                assert_eq!((a.caller_mapping, a.object_owner_mapping), (None, None));
+                assert_eq!((a.caller_mapping, a.caller_is_owner), (None, None));
                 assert_eq!(
                     (m.reads_of(&head), m.reads_of(&version)),
                     (0, 0),
                     "open {open}, {v:?}: nothing of the object is read"
                 );
             }
+        }
+    }
+
+    /// Bounded (the SEAM-14 owner's ruling: compare principals, not SIDs): the owner's IdentityMapping `0x07` and SID
+    /// lookup `0xFF` rows are never read, for the current version and a token alike, even when they are there; a
+    /// malformed pair of them changes nothing, since nothing reads them. The caller's own two rows are read once each,
+    /// as before task 3.
+    #[test]
+    fn s47_creator_owner_never_reads_the_owners_identity_rows() {
+        use nv_stx_metadata::records::identity_mapping::SidState;
+        use nv_stx_metadata::records::publication::PublicVersionKind;
+        let mut m = seeded();
+        open_gate(&mut m, NS_A, PHOTOS);
+        plant_folder(&mut m, NS_A, PHOTOS, b"a/", (0x5A, 1, 3), Some(b"sd"));
+        let (caller_subject, caller_sid) = plant_mapping(
+            &mut m,
+            NS_A,
+            0x50,
+            &account_sid(1001),
+            Some((0x50, SidState::Active)),
+        );
+        let (owner_subject, owner_sid) = plant_mapping(
+            &mut m,
+            NS_A,
+            0x5E,
+            &account_sid(1002),
+            Some((0x5E, SidState::Active)),
+        );
+        plant_head(&mut m, NS_A, PHOTOS, b"a/x.jpg", 0x71, false);
+        plant_version(
+            &mut m,
+            NS_A,
+            PHOTOS,
+            b"a/x.jpg",
+            0x71,
+            false,
+            PublicVersionKind::Versioned,
+            0x5E,
+        );
+        let base = with_prefixes(req(0x45, 7, all_kinds(), Some(b"photos")), b"a/x.jpg");
+        let asks = [
+            base.clone(),
+            ReadPolicyState {
+                version_id: s47_versioned(0x71),
+                ..base
+            },
+        ];
+        for r in &asks {
+            let (owner, _) = s47_owner_and_trips(&m, r);
+            assert_eq!(owner, Some(false), "{:?}", r.version_id);
+            assert_eq!(
+                (m.reads_of(&owner_subject), m.reads_of(&owner_sid)),
+                (0, 0),
+                "{:?}: the owner's 0x07 and 0xFF rows are never read",
+                r.version_id
+            );
+            assert_eq!(
+                (m.reads_of(&caller_subject), m.reads_of(&caller_sid)),
+                (1, 1),
+                "{:?}: the caller's own rows, once each",
+                r.version_id
+            );
+        }
+        m.map.insert(owner_subject, vec![0xFF; 12]);
+        m.map.insert(owner_sid, vec![0xFF; 12]);
+        for r in &asks {
+            assert_eq!(
+                s47_owner_and_trips(&m, r).0,
+                Some(false),
+                "{:?}: unread rows decide nothing",
+                r.version_id
+            );
         }
     }
 

@@ -305,8 +305,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         // bucket hint, so the first entry's read #1 names the bucket and every later entry makes one read, of exactly
         // read #2's keys at its own stripe; the hint decides nothing (authz::read_policy_state_hinted)
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
-        // (S4.7 task 3) the answer lives only until the decision: held across the relay below it took the entry's
-        // future past the `large_futures` bound once it carried the owner's mapping
+        // (S4.7 task 3) the answer lives only until the decision, so no field it grows by (task 3's field 12) is held
+        // across the relay below, where the entry's future sits at the `large_futures` bound
         let decided = {
             let answer = authz::read_policy_state_hinted(
                 &self.bucket_hints,

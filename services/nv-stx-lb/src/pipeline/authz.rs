@@ -289,7 +289,7 @@ pub(crate) struct FolderAsk {
     /// The explicit `versionId` (`None`: the current version), sent only beside a non-empty chain.
     pub(crate) version_id: Option<PublicVersionId>,
     /// Whether the request's version is known: false for a `versionId` CP-021 refuses (the request is refused 400 by
-    /// its normalization later), so its owner mapping is never used (the owner is unknown, never a guess).
+    /// its normalization later), so its owner answer is never used (the owner is unknown, never a guess).
     pub(crate) version_known: bool,
 }
 
@@ -1190,7 +1190,7 @@ pub(crate) fn folder_chain_of(key: &[u8]) -> (FolderChain, bool) {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowsInputs<'a> {
     /// Exactly what read #2 asked: the key's candidate folder chain (`FolderChain::of(key)`), shortest first, empty
-    /// when `too_long`, and (S4.7 task 3) the version whose owner's mapping the answer carries.
+    /// when `too_long`, and (S4.7 task 3) the version whose owner the answer compares with the caller.
     pub(crate) ask: &'a FolderAsk,
     /// The key has more candidate folders than one read names (`ChainTooLong`), so read #2 sent none. The request is
     /// refused only when the answered bucket has folders; in a bucket that never had one it is served as before S4.7.
@@ -1263,18 +1263,16 @@ fn windows_layer(
         return Err(err::ERR_INTERNAL);
     };
     let depth = depth_below(key, usize::from(prefix_len));
-    // SEAM-03 (the owner's condition 3): (S4.7 task 3) the owner's mapping is used only here, to resolve CREATOR OWNER,
-    // and only for a version the request named validly; never rendered, logged or carried further
-    let owner = answer
-        .object_owner_mapping
-        .as_ref()
-        .filter(|_| w.ask.version_known);
+    // SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
+    // CREATOR OWNER, and only for a version the request named validly (otherwise the owner is unknown); never
+    // rendered, logged or carried further
+    let caller_is_owner = answer.caller_is_owner.filter(|_| w.ask.version_known);
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
         depth,
         answer.caller_mapping.as_ref(),
-        owner,
+        caller_is_owner,
         w,
     );
     if !stands {
@@ -1346,40 +1344,39 @@ pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
 
 /// (S4.7) Whether the Windows layer lets the product decision stand (L2 ∧ L3 through CP-018's pure `windows_get`: an
 /// allow both layers grant, or a product deny, which the kernel then refuses); false is the Windows layer's deny.
-/// `owner` (S4.7 task 3) is the object owner's mapping, which CP-018 turns into the `CREATOR OWNER` SID only when it is
-/// valid by the caller's rules; `None`: the owner is unknown.
+/// `caller_is_owner` (S4.7 task 3) is SEAM-03's comparison of the version's `owner_principal` with the caller's
+/// principal; CP-018 resolves `CREATOR OWNER` to the caller's own SID on `true`, leaves its ACEs out on `false`, and
+/// treats `None` as an unknown owner.
 #[cfg(feature = "provider-cp-018")]
 fn windows_lets_stand(
     product: nv_stx_auth::decision::DecisionEffect,
     canonical: &[u8],
     depth: u32,
     caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    owner: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    caller_is_owner: Option<bool>,
     w: WindowsInputs<'_>,
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
-    use nv_stx_cp_018_authz::windows_get::{NearestFolder, TrustedWindow, windows_get};
+    use nv_stx_cp_018_authz::windows_get::{
+        NearestFolder, ObjectOwner, TrustedWindow, windows_get,
+    };
     use nv_stx_metadata::lb_adapter::SidRowState;
-    fn mapped_of(c: &nv_stx_metadata::lb_adapter::CallerSidMapping) -> MappedSid<'_> {
-        MappedSid {
-            sid: &c.sid,
-            sid_row: match c.sid_row {
-                SidRowState::Active => SidRow::Active,
-                SidRowState::Retired => SidRow::Retired,
-                SidRowState::OtherSubject => SidRow::OtherSubject,
-                SidRowState::Absent => SidRow::Absent,
-            },
-            valid_from_ms: c.valid_from_ms,
-            valid_until_ms: c.valid_until_ms,
-        }
-    }
-    let mapped = caller.map(mapped_of);
-    let owner = owner.map(mapped_of);
+    let mapped = caller.map(|c| MappedSid {
+        sid: &c.sid,
+        sid_row: match c.sid_row {
+            SidRowState::Active => SidRow::Active,
+            SidRowState::Retired => SidRow::Retired,
+            SidRowState::OtherSubject => SidRow::OtherSubject,
+            SidRowState::Absent => SidRow::Absent,
+        },
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    });
     let (composed, refused) = windows_get(
         product,
         Some(NearestFolder { canonical, depth }),
         mapped.as_ref(),
-        owner.as_ref(),
+        ObjectOwner::from(caller_is_owner),
         TrustedWindow {
             lower_ms: w.lower_ms,
             upper_ms: w.upper_ms,
@@ -1404,7 +1401,7 @@ fn windows_lets_stand(
     _canonical: &[u8],
     _depth: u32,
     _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    _owner: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    _caller_is_owner: Option<bool>,
     _w: WindowsInputs<'_>,
 ) -> bool {
     tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");

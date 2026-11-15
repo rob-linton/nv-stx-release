@@ -275,7 +275,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         folders: Vec::new(),
         caller_mapping: None,
         role_bindings: Vec::new(),
-        object_owner_mapping: None,
+        caller_is_owner: None,
     }
 }
 
@@ -317,15 +317,6 @@ fn caller_sid() -> Vec<u8> {
     s
 }
 
-/// S4.7 task 3: the reference's object owner SID, S-1-5-21-1-2-3-1002, MS-DTYP binary form.
-fn owner_sid() -> Vec<u8> {
-    let mut s = vec![1, 5, 0, 0, 0, 0, 0, 5];
-    for sub in [21u32, 1, 2, 3, 1002] {
-        s.extend_from_slice(&sub.to_le_bytes());
-    }
-    s
-}
-
 /// A single-guard answer of the 0.25 view cases: no bucket, no owners.
 fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyStateAnswer {
     PolicyStateAnswer {
@@ -340,7 +331,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         folders: Vec::new(),
         caller_mapping: None,
         role_bindings: Vec::new(),
-        object_owner_mapping: None,
+        caller_is_owner: None,
     }
 }
 
@@ -727,8 +718,11 @@ fn run(c: &Case) -> Result<(), String> {
                     folders: vec![absent_folder(), absent_folder()],
                     ..policy_answer(Some(bucket_context(false)))
                 },
-                // S4.7 task 3: the caller's mapping (no end) and the owner's S-1-5-21-1-2-3-1002, Retired, bounded
-                "policy-state-answer-folders-owner" => PolicyStateAnswer {
+                // S4.7 task 3: the caller's mapping (no end) and field 12 true, false (written: explicit presence) or
+                // absent (the owner unknown)
+                "policy-state-answer-folders-owner-true"
+                | "policy-state-answer-folders-owner-false"
+                | "policy-state-answer-folders-owner-absent" => PolicyStateAnswer {
                     bucket_policy: Some(BucketPolicyState {
                         generation: NonZeroU64::new(12).unwrap(),
                         document: Some(
@@ -743,12 +737,11 @@ fn run(c: &Case) -> Result<(), String> {
                         valid_from_ms: 1_700_000_000_000,
                         valid_until_ms: 0,
                     }),
-                    object_owner_mapping: Some(CallerSidMapping {
-                        sid: owner_sid(),
-                        sid_row: SidRowState::Retired,
-                        valid_from_ms: 1_600_000_000_000,
-                        valid_until_ms: 1_950_000_000_000,
-                    }),
+                    caller_is_owner: match c.name.rsplit('-').next() {
+                        Some("true") => Some(true),
+                        Some("false") => Some(false),
+                        _ => None,
+                    },
                     ..policy_answer(Some(bucket_context(false)))
                 },
                 "policy-state-answer-folders-closed" => PolicyStateAnswer {
@@ -863,9 +856,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // (pl-lineage-ref-15, -17, -zero, pl-delete-marker-with-lineage)
     // S3.5 slice 3b-i adds one ok case (lb-read-plan-lineage-sources) and twelve rejects (pl-sources-*, pl-65-sources,
     // pl-delete-marker-with-sources, pl-source-*)
-    // S4.7 task 3 (request field 8 version_id, answer field 12 object_owner_mapping) adds two ok cases (a request and
-    // an answer) and eight rejects (rp-version-*, pa-objowner-*)
-    assert_eq!((ok.len(), bad.len()), (40, 199), "case set changed");
+    // S4.7 task 3 (request field 8 version_id, answer field 12 caller_is_owner) adds four ok cases (a request and three
+    // answers: true, false, absent) and seven rejects (rp-version-*, pa-objowner-*)
+    assert_eq!((ok.len(), bad.len()), (42, 198), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1293,10 +1286,11 @@ fn ct_md_65_s47_the_broker_refuses_every_chain_outside_the_length_rules() {
 /// S4.7 task 3 non-vacuity, against the independent reference: every `rp-version-*` and `pa-objowner-*` reject is
 /// refused for its own reason, and with request field 8, or answer field 12, taken out of the very same bytes each
 /// decodes, so no other rule refused it. PRESERVE: the version request is exactly the folder request followed by field
-/// 8 (`42`, length 18), so field 8 moved no earlier byte; writers refuse a version without a chain and an owner mapping
-/// behind a closed gate.
+/// 8 (`42`, length 18), so field 8 moved no earlier byte; field 12 is explicit presence (`60 00` is false, `60 01` true,
+/// no bytes the unknown owner), so false and absent are other bytes and other values; writers refuse a version without
+/// a chain and an owner comparison behind a closed gate, true and false alike.
 #[test]
-fn s47_creator_owner_version_and_owner_mapping_rejects_are_refused_for_their_own_fields() {
+fn s47_creator_owner_version_and_caller_is_owner_rejects_are_refused_for_their_own_fields() {
     use nv_stx_metadata::lb_adapter::wire::pb;
     use prost::Message as _;
     let all = cases();
@@ -1307,13 +1301,38 @@ fn s47_creator_owner_version_and_owner_mapping_rejects_are_refused_for_their_own
         by("read-policy-state-folders-version"),
         [by("read-policy-state-folders"), field_8].concat()
     );
+    // field 12, last in tag order: absent writes nothing, false and true one key byte and their varint
+    let absent = by("policy-state-answer-folders-owner-absent");
+    assert_eq!(
+        by("policy-state-answer-folders-owner-false"),
+        [absent.clone(), vec![0x60, 0x00]].concat()
+    );
+    assert_eq!(
+        by("policy-state-answer-folders-owner-true"),
+        [absent, vec![0x60, 0x01]].concat()
+    );
+    let req = request_for("read-policy-state-folders-version");
+    let owner_of = |n: &str| {
+        decode_policy_state_answer(&by(n), &req)
+            .unwrap()
+            .caller_is_owner
+    };
+    assert_eq!(
+        (
+            owner_of("policy-state-answer-folders-owner-true"),
+            owner_of("policy-state-answer-folders-owner-false"),
+            owner_of("policy-state-answer-folders-owner-absent"),
+        ),
+        (Some(true), Some(false), None),
+        "false is never read as absent, nor absent as false"
+    );
     let rejects: Vec<&Case> = all
         .iter()
         .filter(|c| {
             !c.ok && (c.name.starts_with("rp-version-") || c.name.starts_with("pa-objowner-"))
         })
         .collect();
-    assert_eq!(rejects.len(), 8, "the S4.7 task 3 rejects");
+    assert_eq!(rejects.len(), 7, "the S4.7 task 3 rejects");
     for (name, why) in [
         (
             "rp-version-without-chain",
@@ -1325,21 +1344,20 @@ fn s47_creator_owner_version_and_owner_mapping_rejects_are_refused_for_their_own
         ),
         ("rp-version-trailing", "version_id is not a PublicVersionId"),
         (
-            "pa-objowner-behind-closed-gate",
-            "an owner mapping behind a closed gate",
+            "pa-objowner-true-behind-closed-gate",
+            "caller_is_owner behind a closed gate",
         ),
         (
-            "pa-objowner-without-present-folder",
-            "an owner mapping with no present folder",
-        ),
-        ("pa-objowner-sid-row-0", "sid_row unspecified or unknown"),
-        (
-            "pa-objowner-sid-not-binary",
-            "object_owner_mapping sid is not a binary SID",
+            "pa-objowner-false-behind-closed-gate",
+            "caller_is_owner behind a closed gate",
         ),
         (
-            "pa-objowner-until-before-from",
-            "object_owner_mapping validity is not an interval",
+            "pa-objowner-true-without-present-folder",
+            "caller_is_owner with no present folder",
+        ),
+        (
+            "pa-objowner-false-without-present-folder",
+            "caller_is_owner with no present folder",
         ),
     ] {
         let c = rejects.iter().find(|c| c.name == name).unwrap();
@@ -1356,7 +1374,8 @@ fn s47_creator_owner_version_and_owner_mapping_rejects_are_refused_for_their_own
             let req = request_for(&c.ctx);
             let e = decode_policy_state_answer(&c.bytes, &req).unwrap_err();
             let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
-            w.object_owner_mapping = None;
+            assert!(w.caller_is_owner.is_some(), "{name}: field 12 is written");
+            w.caller_is_owner = None;
             assert!(
                 decode_policy_state_answer(&w.encode_to_vec(), &req).is_ok(),
                 "{name}: refused for another rule"
@@ -1371,23 +1390,25 @@ fn s47_creator_owner_version_and_owner_mapping_rejects_are_refused_for_their_own
     assert!(encode_read_policy_state(&rp).is_err(), "a version alone");
     rp.folder_chain = FolderChain::of(b"photos/2026/cat.jpg").unwrap();
     assert!(encode_read_policy_state(&rp).is_ok(), "beside a chain");
-    let mut a = policy_answer(Some(bucket_context(false)));
-    a.object_owner_mapping = Some(CallerSidMapping {
-        sid: owner_sid(),
-        sid_row: SidRowState::Active,
-        valid_from_ms: 1,
-        valid_until_ms: 0,
-    });
-    assert!(
-        encode_policy_state_answer(&a, &rp).is_err(),
-        "behind a closed gate"
-    );
-    a.bucket_has_folders = true;
-    a.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
-    assert!(
-        encode_policy_state_answer(&a, &rp).is_ok(),
-        "beside a present folder"
-    );
+    for owner in [true, false] {
+        let mut a = policy_answer(Some(bucket_context(false)));
+        a.caller_is_owner = Some(owner);
+        assert!(
+            encode_policy_state_answer(&a, &rp).is_err(),
+            "{owner} behind a closed gate"
+        );
+        a.bucket_has_folders = true;
+        a.folders = vec![absent_folder(), absent_folder()];
+        assert!(
+            encode_policy_state_answer(&a, &rp).is_err(),
+            "{owner} with no present folder"
+        );
+        a.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
+        assert!(
+            encode_policy_state_answer(&a, &rp).is_ok(),
+            "{owner} beside a present folder"
+        );
+    }
 }
 
 #[test]

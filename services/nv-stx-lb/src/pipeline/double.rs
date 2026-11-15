@@ -208,7 +208,7 @@ pub(crate) struct Double {
     pub(crate) mappings: Vec<MappingRow>,
     /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
     pub(crate) folder_requests: Mutex<Vec<Vec<Vec<u8>>>>,
-    /// (S4.7 task 3) The object versions' `owner_principal`s `ReadPolicyState` answers the owner's mapping from, as
+    /// (S4.7 task 3) The object versions' `owner_principal`s `ReadPolicyState` compares with the caller's principal, as
     /// CP-019 reads them (the double holds no version rows of its own, so a test seeds the PUT caller here).
     pub(crate) object_owners: Vec<OwnerRow>,
     /// (S4.7 task 3) Every `ReadPolicyState`'s `version_id`, in order.
@@ -1102,8 +1102,8 @@ impl Double {
     /// `folders_ever` in the envelope's namespace; with it open, one answer per requested prefix in request order, the
     /// nearest Present one carrying its descriptor, and the caller's own mapping (by the verified credential's principal)
     /// only when some folder is Present. Another namespace's rows are never answered. (S4.7 task 3) Beside the
-    /// caller's, the object owner's mapping: the seeded owner ([`Double::object_owners`]) of the request's key at its
-    /// `version_id`, mapped in the same namespace, else none.
+    /// caller's mapping, whether the caller owns the object: the seeded owner ([`Double::object_owners`]) of the
+    /// request's key at its `version_id`, in the same namespace, compared with the caller's principal, else none.
     fn answer_folders(
         &self,
         a: &mut PolicyStateAnswer,
@@ -1131,7 +1131,7 @@ impl Double {
         a.bucket_has_folders = gate;
         a.folders = Vec::new();
         a.caller_mapping = None;
-        a.object_owner_mapping = None;
+        a.caller_is_owner = None;
         if !gate {
             return;
         }
@@ -1180,7 +1180,7 @@ impl Double {
                     && c.namespace.as_slice() == namespace
             })
             .map(|c| c.principal);
-        let mapping_of = |p: [u8; 16]| {
+        a.caller_mapping = principal.and_then(|p| {
             self.mappings
                 .iter()
                 .find(|m| m.0.as_slice() == namespace && m.1 == p)
@@ -1190,9 +1190,10 @@ impl Double {
                     valid_from_ms: 1_000,
                     valid_until_ms: 0,
                 })
-        };
-        a.caller_mapping = principal.and_then(mapping_of);
-        // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only
+        });
+        // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only, compared with
+        // the caller's principal (no mapping of the owner is consulted); a caller with no principal, or no seeded
+        // owner, answers an unknown owner
         let owner = self
             .object_owners
             .iter()
@@ -1203,7 +1204,7 @@ impl Double {
                     && *v == req.version_id
             })
             .map(|r| r.4);
-        a.object_owner_mapping = owner.and_then(mapping_of);
+        a.caller_is_owner = principal.and_then(|p| owner.map(|o| o == p));
     }
 }
 

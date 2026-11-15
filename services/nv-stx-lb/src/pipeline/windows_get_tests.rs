@@ -706,8 +706,8 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
         valid_from_ms: u64::MAX - 1,
         valid_until_ms: u64::MAX,
     });
-    // S4.7 task 3: and the object owner's mapping, as large as the caller's
-    answer.object_owner_mapping = answer.caller_mapping.clone();
+    // S4.7 task 3: and the owner comparison (field 12, present)
+    answer.caller_is_owner = Some(true);
     // the answer is checked against the worst-case request (one answer per prefix)
     let answered = wire::encode_policy_state_answer(&answer, &req).unwrap();
     let response_frame = nv_stx_rpc::proto::ResponseEnvelope {
@@ -872,7 +872,7 @@ fn s47_timing_a_get_on_a_bucket_with_no_folder() {
     }
 }
 
-// --- S4.7 task 3 ("owner-at-GET", the orchestrator's ruling of 15 November 2026): CREATOR OWNER --------------------
+// --- S4.7 task 3 ("owner-at-GET"; the SEAM-14 owner's ruling: compare principals, not SIDs): CREATOR OWNER ---------
 
 /// `S-1-3-0` (CREATOR OWNER).
 fn creator_owner() -> Vec<u8> {
@@ -884,13 +884,19 @@ fn creator_owner() -> Vec<u8> {
 /// bucket policy granting OTHER `s3:GetObject` and `s3:GetObjectVersion`, so the product layer allows both callers and
 /// only the Windows layer tells them apart. `owners` are the versions' `owner_principal`s: the double holds no version
 /// rows (its storage takes no real PUT), so each is seeded as CP-019 would read it from the PUT caller's
-/// ObjectVersion (`publication.rs` sets `owner_principal` to the PUT caller).
+/// ObjectVersion (`publication.rs` sets `owner_principal` to the PUT caller), and the double compares each with the
+/// caller's principal as CP-019 does.
 fn creator_owner_world(owners: Vec<double::OwnerRow>) -> Double {
+    creator_owner_world_of(sd(&[(ALLOW, OI, READ, creator_owner())]), owners)
+}
+
+/// [`creator_owner_world`] with folder `dir/` holding `canonical` instead.
+fn creator_owner_world_of(canonical: Vec<u8>, owners: Vec<double::OwnerRow>) -> Double {
     assert!(authz::admit_cp018(double::cp018_release()));
     let other = nv_stx_types::id::PrincipalId::from_bytes(OTHER)
         .unwrap()
         .to_text();
-    let mut d = folder_world(sd(&[(ALLOW, OI, READ, creator_owner())]), true);
+    let mut d = folder_world(canonical, true);
     d.mappings.push((
         A,
         OTHER,
@@ -1047,4 +1053,47 @@ fn s47_creator_owner_an_explicit_version_resolves_its_own_owner() {
         "A's GET of the current version B put",
     );
     assert_versions_sent(&d, None);
+}
+
+/// Another owner's `CREATOR OWNER` deny leaves a third party unaffected. Folder `dir/` holds, in order, `CREATOR OWNER`
+/// deny, then explicit allows for A ([`user`]) and for B (`S-1-5-21-111-222-333-2002`); the object put by A:
+/// - ALLOW: B's GET and HEAD (the deny names the owner A, never B, so it is left out for B);
+/// - DENY: A's GET (the deny names A's own SID, ahead of A's allow);
+/// - DENY: with the owner unknown (no version row answered), the deny cannot be resolved, so B is refused as well.
+#[test]
+fn s47_creator_owner_another_owners_deny_leaves_a_third_party_allowed() {
+    let canonical = || {
+        sd(&[
+            (DENY, OI, READ, creator_owner()),
+            (ALLOW, OI, READ, user()),
+            (ALLOW, OI, READ, acct(2002)),
+        ])
+    };
+    let (a, _) = answers(
+        "p-s47co-third",
+        creator_owner_world_of(canonical(), vec![put_by(None, OWNER)]),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, as_other("GET", "")),
+            (NAME, as_other("HEAD", "")),
+            (NAME, as_owner("GET", "")),
+        ],
+    );
+    assert_authorized(&a[0], "B's own allow beside the owner's CREATOR OWNER deny");
+    assert_head_served(&a[1], "B's HEAD beside the owner's CREATOR OWNER deny");
+    assert_refused(
+        &a[2],
+        403,
+        "AccessDenied",
+        "the owner's own CREATOR OWNER deny",
+    );
+    let (a, _) = answers(
+        "p-s47co-third-unknown",
+        creator_owner_world_of(canonical(), Vec::new()),
+        directory(NAME),
+        true,
+        vec![(NAME, as_other("GET", ""))],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "B's GET with the owner unknown");
 }

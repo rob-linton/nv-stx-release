@@ -221,8 +221,6 @@ CANONICAL = bytes([1, 0, 0x00, 0x80]) + bytes(16)
 # The caller's SID S-1-5-21-1-2-3-1001 in MS-DTYP binary form: revision 1, 5 sub-authorities, authority 5.
 CALLER_SID = (bytes([1, 5, 0, 0, 0, 0, 0, 5]) + (21).to_bytes(4, "little") + (1).to_bytes(4, "little")
               + (2).to_bytes(4, "little") + (3).to_bytes(4, "little") + (1001).to_bytes(4, "little"))
-# S4.7 task 3: the object owner's SID S-1-5-21-1-2-3-1002, the same form.
-OWNER_SID = CALLER_SID[:-4] + (1002).to_bytes(4, "little")
 
 
 def folder_answer(state=1, did=DESCRIPTOR, dgen=2, ggen=5, descriptor=None):
@@ -285,7 +283,7 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
-                        versioning=AUTO, has_folders=False, folders=(), caller=None, owner_mapping=None):
+                        versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
@@ -295,7 +293,8 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     answered; None: no field 7; int: that value, written even when 0 (explicit presence).
     S4.7: `has_folders` is field 8 (`bool`, omitted when false), `folders` field 9 (FolderAnswer bodies), `caller`
     field 10 (a CallerSidMapping body, written when not None).
-    S4.7 task 3: `owner_mapping` is field 12 (a CallerSidMapping body, written when not None)."""
+    S4.7 task 3: `is_owner` is field 12 (`optional bool caller_is_owner`): None: no field 12; True or False: that
+    value, written even when False (explicit presence: false is not the unknown owner)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -314,7 +313,7 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     hf = f_varint(8, 1 if has_folders else 0)
     fs = f_repeated(9, list(folders))
     c = b"" if caller is None else f_present(10, caller)
-    om = b"" if owner_mapping is None else f_present(12, owner_mapping)
+    om = b"" if is_owner is None else key(12, 0) + varint(1 if is_owner else 0)
     return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om
 
 
@@ -537,9 +536,11 @@ def cases():
         ("policy-state-answer-folders-absent", PA, "read-policy-state-folders", "gate open: the shorter absent, the nearest present, no mapping held (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())])),
         ("policy-state-answer-folders-none-present", PA, "read-policy-state-folders", "gate open: both absent, so no descriptor and no identity read (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()])),
         ("policy-state-answer-folders-closed", PA, "read-policy-state-folders", "gate closed (folders_ever false): no folder answered for a non-empty request (S4.7)", policy_state_answer(bucket_ctx=bucket_context())),
-        # S4.7 task 3: request field 8 (version_id) and answer field 12 (object_owner_mapping)
+        # S4.7 task 3: request field 8 (version_id) and answer field 12 (caller_is_owner: true, false, absent)
         ("read-policy-state-folders-version", RP, "-", "the folder chain and an explicit Versioned versionId (S4.7 task 3)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS, version=public_version_versioned())),
-        ("policy-state-answer-folders-owner", PA, "read-policy-state-folders-version", "gate open: the nearest present, the caller's and the object owner's mappings (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), owner_mapping=caller_mapping(sid=OWNER_SID, row=2, valid_from=1_600_000_000_000, valid_until=1_950_000_000_000))),
+        ("policy-state-answer-folders-owner-true", PA, "read-policy-state-folders-version", "gate open: the nearest present, the caller's mapping, and the caller owns the version (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True)),
+        ("policy-state-answer-folders-owner-false", PA, "read-policy-state-folders-version", "gate open: the nearest present, the caller's mapping, and another principal owns the version; false is written (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False)),
+        ("policy-state-answer-folders-owner-absent", PA, "read-policy-state-folders-version", "gate open: the nearest present, the caller's mapping, and the owner unknown: no field 12 (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping())),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
@@ -608,15 +609,14 @@ def cases():
         ("pa-caller-sid-not-binary", PA, "read-policy-state-folders", "a SID one byte short (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(sid=CALLER_SID[:-1]))),
         ("pa-caller-valid-from-0", PA, "read-policy-state-folders", "valid_from_ms 0 (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_from=0))),
         ("pa-caller-until-before-from", PA, "read-policy-state-folders", "valid_until_ms before valid_from_ms (S4.7)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(valid_until=1))),
-        # S4.7 task 3: version_id (request field 8) and object_owner_mapping (answer field 12)
+        # S4.7 task 3: version_id (request field 8) and caller_is_owner (answer field 12)
         ("rp-version-without-chain", RP, "-", "a version_id with no folder chain (S4.7 task 3)", read_policy_state(version=public_version_versioned())),
         ("rp-version-selector-form", RP, "-", "a version_id in the PublicVersionSelector form, code 0x0003 (S4.7 task 3)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS, version=u16(0x0003) + GEN)),
         ("rp-version-trailing", RP, "-", "a version_id with a trailing byte (S4.7 task 3)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS, version=public_version_versioned() + b"\x00")),
-        ("pa-objowner-behind-closed-gate", PA, "read-policy-state-folders-version", "an owner mapping with bucket_has_folders false (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), owner_mapping=caller_mapping(sid=OWNER_SID))),
-        ("pa-objowner-without-present-folder", PA, "read-policy-state-folders-version", "an owner mapping with no present folder (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()], owner_mapping=caller_mapping(sid=OWNER_SID))),
-        ("pa-objowner-sid-row-0", PA, "read-policy-state-folders-version", "an owner mapping with sid_row 0 (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], owner_mapping=caller_mapping(sid=OWNER_SID, row=0))),
-        ("pa-objowner-sid-not-binary", PA, "read-policy-state-folders-version", "an owner SID one byte short (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], owner_mapping=caller_mapping(sid=OWNER_SID[:-1]))),
-        ("pa-objowner-until-before-from", PA, "read-policy-state-folders-version", "an owner mapping whose valid_until_ms is before valid_from_ms (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], owner_mapping=caller_mapping(sid=OWNER_SID, valid_until=1))),
+        ("pa-objowner-true-behind-closed-gate", PA, "read-policy-state-folders-version", "caller_is_owner true with bucket_has_folders false (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), is_owner=True)),
+        ("pa-objowner-false-behind-closed-gate", PA, "read-policy-state-folders-version", "caller_is_owner false (written) with bucket_has_folders false (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), is_owner=False)),
+        ("pa-objowner-true-without-present-folder", PA, "read-policy-state-folders-version", "caller_is_owner true with no present folder (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()], is_owner=True)),
+        ("pa-objowner-false-without-present-folder", PA, "read-policy-state-folders-version", "caller_is_owner false (written) with no present folder (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()], is_owner=False)),
         ("pa-state-0", PA, "read-policy-state", "a guard state 0", policy_state_answer(guards=[(gk_ns(3), 0, 11)] + GOOD_ANSWERS[1:])),
         ("pa-state-3", PA, "read-policy-state", "a guard state 3", policy_state_answer(guards=[(gk_ns(3), 3, 11)] + GOOD_ANSWERS[1:])),
         ("pa-present-gen-0", PA, "read-policy-state", "present with generation 0", policy_state_answer(guards=[(gk_ns(3), 1, 0)] + GOOD_ANSWERS[1:])),

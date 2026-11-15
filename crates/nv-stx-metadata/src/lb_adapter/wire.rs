@@ -249,9 +249,10 @@ pub mod pb {
         /// S4.7 slice 3: the caller's active NamespaceRoleBinding bodies (schema 0x0E01), each verbatim.
         #[prost(bytes = "vec", repeated, tag = "11")]
         pub role_bindings: Vec<Vec<u8>>,
-        /// S4.7 task 3: the object owner's mapping, read only beside a present folder.
-        #[prost(message, optional, tag = "12")]
-        pub object_owner_mapping: Option<CallerSidMapping>,
+        /// S4.7 task 3: whether the object's owner is the caller, compared only beside a present folder; absent: the
+        /// owner is unknown (explicit presence, so `false` is written and stays distinct from absent).
+        #[prost(bool, optional, tag = "12")]
+        pub caller_is_owner: Option<bool>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -1187,17 +1188,6 @@ fn caller_from_pb(c: &pb::CallerSidMapping) -> Result<CallerSidMapping, ShapeRej
     Ok(m)
 }
 
-/// (S4.7 task 3) Field 12: the caller mapping's message; its row rules are held, under the field's own name, by the
-/// answer check that follows every decode (`folders::check_owner_mapping`).
-fn owner_from_pb(c: &pb::CallerSidMapping) -> Result<CallerSidMapping, ShapeReject> {
-    Ok(CallerSidMapping {
-        sid: c.sid.clone(),
-        sid_row: SidRowState::from_code(c.sid_row)?,
-        valid_from_ms: c.valid_from_ms,
-        valid_until_ms: c.valid_until_ms,
-    })
-}
-
 fn guard_to_pb((k, g): &(PolicyGuardKey, GuardRead)) -> pb::GuardAnswer {
     let (state, generation) = match g {
         GuardRead::Present(n) => (GUARD_PRESENT, n.get()),
@@ -1256,7 +1246,7 @@ pub fn encode_policy_state_answer(
                     .map_err(|_| ShapeReject::shape(OP_POLICY, "a role binding breaks its rules"))
             })
             .collect::<Result<_, _>>()?,
-        object_owner_mapping: a.object_owner_mapping.as_ref().map(caller_to_pb),
+        caller_is_owner: a.caller_is_owner,
     }))
 }
 
@@ -1440,11 +1430,8 @@ pub fn decode_policy_state_answer(
                 })
                 .collect::<Result<_, _>>()?
         },
-        object_owner_mapping: w
-            .object_owner_mapping
-            .as_ref()
-            .map(owner_from_pb)
-            .transpose()?,
+        // SEAM-03 INV-MD-34: (S4.7 task 3) explicit presence: absent is an unknown owner, never read as false
+        caller_is_owner: w.caller_is_owner,
     };
     a.check_against(request)?;
     Ok(a)

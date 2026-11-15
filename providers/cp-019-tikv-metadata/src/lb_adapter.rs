@@ -1417,11 +1417,11 @@ where
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
-            // (S4.7 task 3) and the object owner's mapping beside a Present folder, for the version the request names
+            // (S4.7 task 3) and whether the caller owns the version the request names, beside a Present folder
             let folders::FolderReads {
                 folders,
                 caller_mapping,
-                object_owner_mapping,
+                caller_is_owner,
             } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
                     let object = folders::OwnerAsk {
@@ -1457,7 +1457,7 @@ where
                 folders,
                 caller_mapping,
                 role_bindings,
-                object_owner_mapping,
+                caller_is_owner,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent

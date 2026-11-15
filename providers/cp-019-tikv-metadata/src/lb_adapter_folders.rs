@@ -8,14 +8,16 @@
 //! - Only when at least one prefix is `Present`: the nearest one's SecurityDescriptor `0x41` and the caller's
 //!   IdentityMapping subject row (`0x07`, kind Principal, the verified credential's principal from its `0x08` record),
 //!   then that row's SID lookup row (`0xFF`). No request field names a principal or a SID; groups are not read.
-//! - (S4.7 task 3, "owner-at-GET", the orchestrator's ruling of 15 November 2026 under the SEAM-03 owner's conditions)
-//!   Under the same condition, after the caller's rows: the object owner's mapping ([`object_owner_mapping`]). The
-//!   version is the one the request's `version_id` names, else the current one: a `Versioned` token is one point read
-//!   of its ObjectVersion `0x11`; the current version (or `Null`) is two, the ObjectHead `0x10` then the version it
-//!   names. Its `owner_principal`'s subject and SID rows follow through [`caller_mapping`] (two more), or none when
-//!   the owner is the caller (the caller's own mapping, already read, is answered). Absent is the only fallback: no
-//!   version, a delete marker, a token naming a null-kind version, no mapping row, or a read error on any of these rows
-//!   answers no owner (logged by code only), never a guess and never a failed answer.
+//! - (S4.7 task 3, "owner-at-GET", under the SEAM-03 owner's conditions and the SEAM-14 owner's ruling "compare
+//!   principals, not SIDs") Under the same condition, and only for a caller with a principal: whether the object's
+//!   owner is the caller ([`caller_is_owner`]), the version's `owner_principal` compared with the caller's principal
+//!   in this snapshot. The version is the one the request's `version_id` names, else the current one: a `Versioned`
+//!   token is one point read of its ObjectVersion `0x11`; the current version (or `Null`) is two, the ObjectHead
+//!   `0x10` then the version it names. The first of these (the token's version, or the head) rides the descriptor's
+//!   batch, so the comparison costs at most one round trip of its own (the version after a head) and none for a token.
+//!   No IdentityMapping or SID row of the owner is read. Absent is the only fallback: a caller with no principal, no
+//!   head or version, a delete marker, a token naming a null-kind version, or a read error on any of these rows
+//!   answers no owner (logged by code only), never `false`, never a guess and never a failed answer.
 //!
 //! Every key derives from the endpoint's scope (INV-MD-02), so another namespace's bucket of the same name, its
 //! folders and its mappings are other keys and simply absent here (SEAM-14 INV-AUZ-26).
@@ -43,7 +45,7 @@ use nv_stx_types::{FolderPrefix, NamespaceScope, PublicVersionId};
 
 use super::{MIXED_VALUE_MAX, PolicySnapshot, Prefetch, malformed, read_record};
 
-/// (S4.7 task 3) The object whose owner [`read_folders`] maps beside a `Present` folder: the request's one key (the
+/// (S4.7 task 3) The object whose owner [`read_folders`] compares beside a `Present` folder: the request's one key (the
 /// folder chain's), its explicit version (`None`: the current one) and the answered bucket's stored versioning (from
 /// the BucketRecord `read_bucket` already read; it decides a `Null` read of a head written before `null_version`).
 #[derive(Debug, Clone, Copy)]
@@ -58,11 +60,11 @@ pub(super) struct OwnerAsk<'a> {
 pub(super) struct FolderReads {
     pub(super) folders: Vec<FolderAnswer>,
     pub(super) caller_mapping: Option<CallerSidMapping>,
-    pub(super) object_owner_mapping: Option<CallerSidMapping>,
+    pub(super) caller_is_owner: Option<bool>,
 }
 
-/// The folder answers for `prefixes` under `bucket`, in request order, and the caller's and (S4.7 task 3) the object
-/// owner's mappings when a folder is `Present`. The caller has checked the gate.
+/// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping and (S4.7 task 3)
+/// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a folder whose descriptor row is missing, names another ID or is at another generation (the
@@ -135,8 +137,11 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         .transpose()?;
     let mut second = vec![descriptor_key.clone()];
     second.extend(subject_key.clone());
-    // (S4.7 task 3) the owner read's first row (the head, or a token's version) rides this batch: no round trip of its own
-    second.extend(owner_first_key(scope, bucket, &object));
+    // (S4.7 task 3) the owner read's first row (the head, or a token's version) rides this batch: no round trip of its
+    // own. A caller with no principal owns nothing, so nothing of the owner is read for it
+    if principal.is_some() {
+        second.extend(owner_first_key(scope, bucket, &object));
+    }
     snap.prime(second, MIXED_VALUE_MAX).await?;
     // SEAM-14 INV-AUZ-27: the descriptor at exactly the generation the folder names, else stale or torn: fail closed
     let d = read_record::<SecurityDescriptorBody, _>(snap, descriptor_key)
@@ -162,39 +167,35 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         (Some(p), Some(k)) => caller_mapping(snap, scope, p, k).await?,
         _ => None,
     };
-    // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have
-    let owner = object_owner_mapping(
-        snap,
-        scope,
-        bucket,
-        object,
-        principal.map(|p| (p, caller.as_ref())),
-    )
-    .await;
+    // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have; a caller
+    // with no principal reads nothing more and answers an unknown owner
+    let is_owner = match principal {
+        Some(p) => caller_is_owner(snap, scope, bucket, object, p).await,
+        None => None,
+    };
     Ok(FolderReads {
         folders: answers,
         caller_mapping: caller,
-        object_owner_mapping: owner,
+        caller_is_owner: is_owner,
     })
 }
 
-/// (S4.7 task 3) The object owner's mapping for [`read_folders`], in its snapshot and scope: the subject and SID rows
-/// of the `owner_principal` of the version `object` names. `caller` is the caller's principal and its mapping as just
-/// read: an owner who is the caller is answered that mapping, with no read. Absent is the only fallback (the SEAM-03
-/// owner's condition 2): an object or mapping that is not there, and a read error on any of the owner's rows, answer
-/// `None` (the owner is unknown, so nv-stx-lb drops a `CREATOR OWNER` allow and refuses a `CREATOR OWNER` deny), never
-/// a failed answer and never a guess.
-async fn object_owner_mapping<P: PolicySnapshot>(
+/// (S4.7 task 3) Whether the caller owns the object, for [`read_folders`], in its snapshot and scope: the
+/// `owner_principal` of the version `object` names compared with `caller`, the verified credential's principal. No
+/// identity row is read. Absent is the only fallback (the SEAM-03 owner's condition 2): an object that is not there,
+/// and a read error on its head or version row, answer `None` (the owner is unknown, so nv-stx-lb drops a `CREATOR
+/// OWNER` allow and refuses a `CREATOR OWNER` deny), never `Some(false)`, never a failed answer and never a guess.
+async fn caller_is_owner<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     bucket: BucketId,
     object: OwnerAsk<'_>,
-    caller: Option<([u8; 16], Option<&CallerSidMapping>)>,
-) -> Option<CallerSidMapping> {
+    caller: [u8; 16],
+) -> Option<bool> {
     match owner_rows(snap, scope, bucket, object, caller).await {
         Ok(m) => m,
         Err(e) => {
-            // SEAM-18 INV-TEL-10: the code only; never the key, the owner or a SID (the SEAM-03 owner's condition 3)
+            // SEAM-18 INV-TEL-10: the code only; never the key or a principal (the SEAM-03 owner's condition 3)
             tracing::warn!(
                 code = ?e.code(),
                 "md.lb_adapter: the object owner's rows could not be read; the owner is answered unknown"
@@ -224,13 +225,16 @@ fn owner_first_key(
     }
 }
 
+/// The reads behind [`caller_is_owner`]: for a token, its version (primed by [`read_folders`], so no round trip); for
+/// the current or the null version, the head (primed) and then the version it names (one round trip). `Ok(None)`: the
+/// owner is unknown.
 async fn owner_rows<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     bucket: BucketId,
     object: OwnerAsk<'_>,
-    caller: Option<([u8; 16], Option<&CallerSidMapping>)>,
-) -> Result<Option<CallerSidMapping>, MdError> {
+    caller: [u8; 16],
+) -> Result<Option<bool>, MdError> {
     // the chain's key is the request's one object key (1..=1,024 bytes of UTF-8, which the decode held)
     let key = ObjectKey::from_wire_bytes(object.key).map_err(|_| malformed())?;
     // SEAM-02 INV-DM-06: a token is a candidate generation, read under this request's own (scope, bucket, exact key),
@@ -286,22 +290,14 @@ async fn owner_rows<P: PolicySnapshot>(
     {
         return Ok(None);
     }
+    // SEAM-03 INV-MD-34: (the SEAM-14 owner's ruling) principals are compared, never SIDs; a stored owner that is not
+    // a 16-byte principal is malformed, so the owner is unknown, never "someone else"
     let owner: [u8; 16] = version
         .owner_principal
         .as_slice()
         .try_into()
         .map_err(|_| malformed())?;
-    if let Some((p, mapping)) = caller
-        && p == owner
-    {
-        return Ok(mapping.cloned());
-    }
-    let subject_key = IdentityMappingKey {
-        kind: SubjectKind::Principal,
-        subject: owner,
-    }
-    .encode_in(scope)?;
-    caller_mapping(snap, scope, owner, subject_key).await
+    Ok(Some(owner == caller))
 }
 
 fn present(f: &FolderSecurity) -> Result<FolderRead, MdError> {

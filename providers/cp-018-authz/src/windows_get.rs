@@ -1,19 +1,25 @@
 //! The Windows layer of a GetObject or HeadObject (SEAM-14 §3.10 L3, §3.14; WP-D3-07 S4.7, XO ruling and SEAM-03
 //! owner agreement of 13 November 2026), composed with the product decision (L2) by [`compose`]. Pure: nv-stx-lb reads
 //! the inputs through SEAM-03 `ReadPolicyState` (the nearest explicit ancestor folder's canonical descriptor, the
-//! caller's own IdentityMapping row and its SID row, and the object owner's two rows, at one snapshot) and passes
-//! trusted time.
+//! caller's own IdentityMapping row and its SID row, and whether the caller owns the object, at one snapshot) and
+//! passes trusted time.
 //!
 //! The layer applies iff some candidate folder of the key is Present; nv-stx-lb answers
 //! [`WindowsLayer::NotApplicable`] itself otherwise. When it applies, every step fails closed (a refusal denies):
 //! 1. the nearest folder's canonical bytes parse ([`SecurityDescriptor::from_self_relative`]);
-//! 2. the object's effective descriptor is [`object_descriptor`]`(folder, depth, owner, None)` (S4.7 task 3,
-//!    "owner-at-GET", the orchestrator's ruling of 15 November 2026): `owner` is the SID the object owner's mapping
-//!    (the `owner_principal` of the version read, as SEAM-03 answers it) confers under exactly the caller's rules
-//!    ([`sid_token`] at both ends of the trusted-time interval: an account SID, its SID row `Active`, valid
-//!    throughout), so `CREATOR OWNER` inherits as that SID. Any other mapping, or none, is an unknown owner: an
-//!    inherited `CREATOR OWNER` allow is dropped, and a deny naming it (or `OWNER RIGHTS`) is an [`InheritFault`].
-//!    The group stays unknown (groups are not held), so a `CREATOR GROUP` deny is an [`InheritFault`] too;
+//! 2. the object's effective descriptor is inherited from that folder at its depth (S4.7 task 3, "owner-at-GET", the
+//!    SEAM-14 owner's ruling "compare principals, not SIDs"), by the [`ObjectOwner`] SEAM-03 answers (whether the
+//!    version's `owner_principal` is the caller's principal):
+//!    - [`ObjectOwner::Caller`]: `CREATOR OWNER` inherits as the caller's own user SID (the token of step 3, valid at
+//!      both ends of the window), which is also the descriptor's owner;
+//!    - [`ObjectOwner::Other`]: every `CREATOR OWNER` ACE, allow or deny, is left out (it names someone who is not
+//!      this caller), and the descriptor has no owner, so `OWNER RIGHTS` matches nobody and grants no implicit
+//!      owner rights;
+//!    - [`ObjectOwner::Unknown`]: [`object_descriptor`](crate::inherit::object_descriptor)`(folder, depth, None,
+//!      None)`: an inherited `CREATOR OWNER`
+//!      allow is dropped, and a deny naming it (or `OWNER RIGHTS`) is an [`InheritFault`].
+//!
+//!    The group stays unknown (groups are not held), so a `CREATOR GROUP` deny is an [`InheritFault`] in every case;
 //! 3. the caller's token is [`sid_token`]`(mapping, &[], t)` at both ends of the trusted-time interval, so the
 //!    mapping is valid throughout it; no mapping, or any refusal at either end, denies;
 //! 4. the group rule (mandatory while groups are not held): the token carries no group SIDs, so a deny ACE naming a
@@ -23,15 +29,37 @@
 //! 6. [`compose`]: a product deny stands first; a Windows deny stands whatever the product allows (INV-AUZ-23).
 use nv_stx_auth::AuthError;
 use nv_stx_auth::decision::DecisionEffect;
-use nv_stx_auth::windows::{DescriptorError, SecurityDescriptor, Sid, ace_type, rights};
+use nv_stx_auth::windows::{DescriptorError, SecurityDescriptor, ace_type, rights};
 
 use crate::access::{SidToken, access_check};
 use crate::compose::{Composed, WindowsLayer, compose};
-use crate::inherit::{InheritFault, object_descriptor};
+use crate::inherit::{InheritFault, OwnerSid, descriptor_for};
 use crate::sid_token::{MappedSid, SidTokenRefused, is_account_sid, sid_token};
 
 /// The right a GetObject or HeadObject requests of the Windows layer.
 pub const GET_RIGHTS: u32 = rights::FILE_READ_DATA;
+
+/// (S4.7 task 3) Who owns the object read, relative to the caller: SEAM-03 `ReadPolicyState`'s `caller_is_owner`
+/// (the version's `owner_principal` compared with the caller's principal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectOwner {
+    /// The caller put the version read.
+    Caller,
+    /// Another principal did.
+    Other,
+    /// The owner is not known (absent in the answer): never treated as either of the others.
+    Unknown,
+}
+
+impl From<Option<bool>> for ObjectOwner {
+    fn from(caller_is_owner: Option<bool>) -> Self {
+        match caller_is_owner {
+            Some(true) => Self::Caller,
+            Some(false) => Self::Other,
+            None => Self::Unknown,
+        }
+    }
+}
 
 /// The nearest explicit ancestor folder of the object, as `ReadPolicyState` answered it.
 #[derive(Debug, Clone, Copy)]
@@ -83,22 +111,8 @@ fn token(caller: Option<&MappedSid<'_>>, t: TrustedWindow) -> Result<SidToken, W
     Ok(early)
 }
 
-/// (S4.7 task 3) The SID the object owner's mapping confers throughout `t`, by the caller's own rules ([`sid_token`] at
-/// both ends, the same SID at each): an account SID whose SID row is `Active` and whose validity covers the window.
-/// `None` (the owner is unknown) for no mapping, any refusal at either end, or an inverted window.
-fn owner_sid(owner: Option<&MappedSid<'_>>, t: TrustedWindow) -> Option<Sid> {
-    let owner = owner?;
-    if t.lower_ms > t.upper_ms {
-        return None;
-    }
-    // SEAM-14 INV-AUZ-26: the owner's row confers its SID only as a caller's would (Active, in validity, account SID)
-    let early = sid_token(Some(owner), &[], t.lower_ms).ok()?;
-    let late = sid_token(Some(owner), &[], t.upper_ms).ok()?;
-    (early.user == late.user).then_some(early.user)
-}
-
 /// The Windows layer for a GetObject or HeadObject of an object under `folder`, for the caller whose own mapping is
-/// `caller`, of the object whose owner's mapping is `owner` (S4.7 task 3; `None`: unknown), at trusted time `t`.
+/// `caller`, of the object whose owner is `owner` relative to that caller (S4.7 task 3), at trusted time `t`.
 ///
 /// # Errors
 ///
@@ -106,18 +120,27 @@ fn owner_sid(owner: Option<&MappedSid<'_>>, t: TrustedWindow) -> Option<Sid> {
 pub fn windows_layer(
     folder: NearestFolder<'_>,
     caller: Option<&MappedSid<'_>>,
-    owner: Option<&MappedSid<'_>>,
+    owner: ObjectOwner,
     t: TrustedWindow,
 ) -> Result<WindowsLayer, WindowsRefused> {
     // SEAM-14 INV-AUZ-25: the stored bytes parse losslessly or the layer refuses
     let sd = SecurityDescriptor::from_self_relative(folder.canonical)
         .map_err(WindowsRefused::Descriptor)?;
-    // SEAM-14 INV-AUZ-24: (S4.7 task 3) CREATOR OWNER resolves only to an owner SID valid throughout the window;
-    // an unknown owner drops the allow and refuses the deny (inherit.rs); CREATOR GROUP stays unresolved
-    let owner = owner_sid(owner, t);
-    let effective = object_descriptor(&sd, folder.depth, owner.as_ref(), None)
-        .map_err(WindowsRefused::Inherit)?;
-    let token = token(caller, t)?;
+    // the token is built first, so an owner who is the caller resolves to its user SID; a refusal is raised after the
+    // descriptor, in the layer's order
+    let token = token(caller, t);
+    // SEAM-14 INV-AUZ-24: (S4.7 task 3) CREATOR OWNER resolves only to the caller's own SID, valid throughout the
+    // window, and only when the caller owns the object; another owner's CREATOR OWNER ACEs are left out; an unknown
+    // owner drops the allow and refuses the deny (inherit.rs); CREATOR GROUP stays unresolved
+    let owner_sid = match (owner, &token) {
+        (ObjectOwner::Caller, Ok(caller_token)) => OwnerSid::Known(&caller_token.user),
+        (ObjectOwner::Other, _) => OwnerSid::Other,
+        // a caller with no token is refused below whatever the descriptor says
+        (ObjectOwner::Caller, Err(_)) | (ObjectOwner::Unknown, _) => OwnerSid::Unknown,
+    };
+    let effective =
+        descriptor_for(&sd, folder.depth, owner_sid, None).map_err(WindowsRefused::Inherit)?;
+    let token = token?;
     // SEAM-14 INV-AUZ-24: (fail closed) a deny ACE that may name one of the caller's groups denies
     if let Some(dacl) = effective.dacl() {
         let foreign = dacl.aces().iter().any(|ace| {
@@ -135,7 +158,7 @@ pub fn windows_layer(
 }
 
 /// The composed L2 ∧ L3 answer of a GetObject or HeadObject. `folder` is `None` when no candidate folder of the key is
-/// Present (the layer does not apply); `owner` is the object owner's mapping (S4.7 task 3; `None`: unknown). A refused
+/// Present (the layer does not apply); `owner` is the object's owner relative to the caller (S4.7 task 3). A refused
 /// layer is [`Composed::WindowsDenied`] with every requested bit ungranted, so it renders exactly like the layer's own
 /// deny; the refusal's reason is returned beside it for the caller's log (this function logs nothing).
 #[must_use]
@@ -143,7 +166,7 @@ pub fn windows_get(
     product: DecisionEffect,
     folder: Option<NearestFolder<'_>>,
     caller: Option<&MappedSid<'_>>,
-    owner: Option<&MappedSid<'_>>,
+    owner: ObjectOwner,
     t: TrustedWindow,
 ) -> (Composed, Option<WindowsRefused>) {
     let layer = match folder {
