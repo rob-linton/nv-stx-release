@@ -461,6 +461,18 @@ pub(crate) fn resolve_id(request: &RequestId) -> [u8; 16] {
     }
 }
 
+/// (S4.21) The request ID of the one re-resolve after an evaluate's `STALE`: as [`resolve_id`], under the label
+/// "nv-stx/agent/session-reresolve/v1", so it never repeats the first lookup's ID on the shared session.
+pub(crate) fn reresolve_id(request: &RequestId) -> [u8; 16] {
+    let mut input = b"nv-stx/agent/session-reresolve/v1\x00".to_vec();
+    input.extend_from_slice(request.as_bytes());
+    let digest = nv_stx_package::sha256(&input);
+    match digest.first_chunk::<16>() {
+        Some(id) if *id != [0; 16] => *id,
+        _ => *request.as_bytes(),
+    }
+}
+
 /// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time). The cluster login's lookup
 /// and issue read it too ([`super::cluster_login`]).
 pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
@@ -510,17 +522,39 @@ impl ClusterVerifier {
         presented: Option<&str>,
         request: &RequestId,
     ) -> Result<VerifiedClusterSession, ErrorCode> {
-        let mut resolve = |h: &TokenHash| self.resolve(h, request);
+        self.verify_as(presented, resolve_id(request))
+    }
+
+    /// (S4.21) [`ClusterVerifier::verify`] again for the same HTTP request, after `internal.auz.evaluate` answered
+    /// `STALE` (nv-stx7's ruling: one re-resolve): its lookup takes its own derived ID ([`reresolve_id`]), since the
+    /// shared SCC session refuses an ID it has seen.
+    ///
+    /// # Errors
+    /// As [`ClusterVerifier::verify`].
+    pub(crate) fn reverify(
+        &self,
+        presented: Option<&str>,
+        request: &RequestId,
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        self.verify_as(presented, reresolve_id(request))
+    }
+
+    fn verify_as(
+        &self,
+        presented: Option<&str>,
+        id: [u8; 16],
+    ) -> Result<VerifiedClusterSession, ErrorCode> {
+        let mut resolve = |h: &TokenHash| self.resolve(h, id);
         // SEAM-14 INV-AUZ-49: verified for ClusterMgmt(<the cluster storage serves>) only; a missing or non-bearer
         // header is the empty text, refused by the parse like an unknown token
         cluster_session::verify_cluster_access(presented.unwrap_or(""), &mut resolve)
             .map_err(refusal)
     }
 
-    /// One lookup by `hash`, and the trusted time its answer brings.
-    fn resolve(&self, hash: &TokenHash, request: &RequestId) -> Result<ResolveAnswer, StoreError> {
+    /// One lookup by `hash` under dispatch ID `id`, and the trusted time its answer brings.
+    fn resolve(&self, hash: &TokenHash, id: [u8; 16]) -> Result<ResolveAnswer, StoreError> {
         let rq = DispatchRequest {
-            request_id: resolve_id(request).to_vec(),
+            request_id: id.to_vec(),
             operation: OP_SESSION_RESOLVE.to_owned(),
             // the hash only, never the token text; nothing here logs it (DispatchRequest's Debug prints its length)
             body: hash.as_bytes().to_vec(),
@@ -592,6 +626,9 @@ fn refusal(e: AuthError) -> ErrorCode {
 pub(crate) fn is_unavailable(code: ErrorCode) -> bool {
     code == auz::AUZ_TIME_UNTRUSTED || code == auz::AUZ_DEPENDENCY_UNAVAILABLE
 }
+
+// S4.21: the `internal.auz.evaluate` client (its product caller: the racks route, `super::racks_dispatch`)
+pub(crate) mod evaluate;
 
 #[cfg(test)]
 mod tests;
