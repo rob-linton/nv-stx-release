@@ -176,3 +176,74 @@ fn s412b_a1_deny_a_whole_object_or_zero_group_digest_publishes_nothing() {
         assert_eq!(counts(&md), (0, 0, 0, 0), "{what}: nothing written");
     }
 }
+
+/// S4.12b C1 (SEAM-04 owner's ruling on #2514): the group rule follows the stripe's own data members. ALLOW: a raw
+/// one-stripe body whose group is the verdict's (plaintext) digest; a sealed one-stripe and a sealed two-stripe body
+/// whose groups are their own (ciphertext) digests. DENY: a sealed stripe whose group is the verdict's plaintext digest
+/// or zero; a raw one-stripe body whose group is not the verdict's (no regression); a sealed stripe with sealed parity.
+#[test]
+fn s412b_c1_a_sealed_stripe_never_takes_the_plaintext_digest_and_a_raw_one_stripe_must() {
+    let ctx = context();
+    let check = |c: &Case, ec: &EcRows| {
+        let mut req = c.req(&ctx);
+        req.ec = Some(ec);
+        crate::pipeline::publication::stripe::check(&req).map_err(|e| e.code())
+    };
+    let sealed = |c: &mut Case| {
+        for r in &mut c.receipts {
+            r.representation.encryption = nv_stx_types::repr::ReprTag {
+                code: 0x0202,
+                version: 1,
+            };
+        }
+    };
+    let deny = Err(err::ERR_INTERNAL);
+    let mut one = Case::new(0x12, 0x62, &[RS; 4]);
+    let whole = *one.verdict.digest();
+    assert_eq!(
+        check(&one, &rows(&ctx, &one.receipts, |_| whole)),
+        Ok(()),
+        "raw: the verdict's"
+    );
+    assert_eq!(
+        check(&one, &rows(&ctx, &one.receipts, own)),
+        deny,
+        "raw: not the verdict's"
+    );
+    sealed(&mut one);
+    assert_eq!(
+        check(&one, &rows(&ctx, &one.receipts, own)),
+        Ok(()),
+        "sealed: its own"
+    );
+    assert_eq!(
+        check(&one, &rows(&ctx, &one.receipts, |_| whole)),
+        deny,
+        "sealed: plaintext"
+    );
+    assert_eq!(
+        check(&one, &rows(&ctx, &one.receipts, |_| [0; 32])),
+        deny,
+        "sealed: zero"
+    );
+    let mut parity = rows(&ctx, &one.receipts, own);
+    parity.stripes[0].parity[1].representation.encryption =
+        one.receipts[0].representation.encryption;
+    assert_eq!(check(&one, &parity), deny, "sealed parity");
+    let mut two = Case::new(0x12, 0x62, &[RS; 8]);
+    sealed(&mut two);
+    let whole = *two.verdict.digest();
+    assert_eq!(
+        check(&two, &rows(&ctx, &two.receipts, own)),
+        Ok(()),
+        "two sealed: their own"
+    );
+    assert_eq!(
+        check(
+            &two,
+            &rows(&ctx, &two.receipts, |j| if j == 1 { whole } else { own(j) })
+        ),
+        deny,
+        "two sealed: one plaintext"
+    );
+}
