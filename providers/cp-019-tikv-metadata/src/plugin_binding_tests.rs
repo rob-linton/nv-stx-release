@@ -997,6 +997,54 @@ fn s27c_a_change_of_a_row_changed_under_it_conflicts() {
     assert_eq!(mem.snapshot(), after);
 }
 
+/// DENY (review MED of S2.7 task 3 slice 3): an owner's enable never clears the host's reason of a `Suspended` binding
+/// (every reason, at either effective target): `EXT_BINDING_SUSPENDED`, and nothing to write. ALLOW pair: a disable of
+/// the same suspended binding moves it (to `Disabled`, its reason gone), and the same enable of the binding before it
+/// was suspended is served.
+#[test]
+fn s27c_an_enable_never_revives_a_suspended_binding() {
+    use nv_stx_metadata::records::plugin_binding::StateReason;
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    let active = bindings_of(&mem).remove(0);
+    let on = |effective| Target::Enabled {
+        effective,
+        installation_generation: 2,
+    };
+    for reason in [
+        StateReason::ParentRevoked,
+        StateReason::ProfileUnavailable,
+        StateReason::RuntimeUnavailable,
+        StateReason::FeedGap,
+        StateReason::Restored,
+    ] {
+        let suspended = PluginBinding {
+            effective_state: EffectiveState::Suspended as i32,
+            reason: reason as i32,
+            ..active.clone()
+        };
+        for to in [EffectiveState::Active, EffectiveState::Pending] {
+            assert_eq!(
+                next_binding(&suspended, on(to)).unwrap_err().code(),
+                nv_stx_errors::ext::EXT_BINDING_SUSPENDED,
+                "{reason:?} {to:?}"
+            );
+        }
+        let off = next_binding(&suspended, Target::Disabled).unwrap().unwrap();
+        assert_eq!(
+            (off.effective_state, off.reason),
+            (EffectiveState::Disabled as i32, 0),
+            "{reason:?}"
+        );
+    }
+    assert!(
+        next_binding(&active, on(EffectiveState::Active))
+            .unwrap()
+            .is_some()
+    );
+}
+
 /// `next_binding`'s table: what moves a generation and what does not.
 #[test]
 fn s27c_next_binding_moves_only_on_an_effective_change() {

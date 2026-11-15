@@ -20,8 +20,9 @@
 //! A commit or a replay answers 201 `{"binding_id","generation":"1"}` with ETag 1 and the T1 row's `AuditRef`.
 //!
 //! S2.7 task 3 slice 3: `metadata.plugin_bindings.enable` and `.disable`, the owner's
-//! `POST …/plugin-bindings/{binding_id}/enable` and `/disable`, take the same steps ([`change_input`], then the shared
-//! admission and grant): `target_chain` is exactly `[tenant, namespace, bucket, plugin binding]`; an enable has no body,
+//! `POST …/plugin-bindings/{plugin_binding_id}/enable` and `/disable`, take the same steps ([`change_input`], then the
+//! shared admission and grant): `target_chain` is exactly `[tenant, namespace, bucket]` and field 6 `path_params` names
+//! the binding as `plugin_binding_id`, re-parsed here (a malformed one is the concealed not-found); an enable has no body,
 //! a disable the body `{"teardown": "drain"}` (`cancel` is S3.6's: `ERR_FEATURE_PLANNED`, never a silent drain); an
 //! enable on a node with no staged release is `EXT_PROVIDER_MISSING`, a disable needs none (SEAM-16 INV-EXT-12). Then
 //! `change_binding` in one transaction, with its `ext.binding.enabled` (action 108) or `ext.binding.disabled` (109)
@@ -691,9 +692,9 @@ pub(crate) const OP_BINDING_DISABLE: &str = "metadata.plugin_bindings.disable";
 /// The owner's change of one binding, as the two routes name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
-    /// `POST …/plugin-bindings/{binding_id}/enable`.
+    /// `POST …/plugin-bindings/{plugin_binding_id}/enable`.
     Enable,
-    /// `POST …/plugin-bindings/{binding_id}/disable`.
+    /// `POST …/plugin-bindings/{plugin_binding_id}/disable`.
     Disable,
 }
 
@@ -738,32 +739,37 @@ pub(super) struct ChangeInput {
     pub(super) caller: super::Caller,
 }
 
-/// The `[tenant, namespace, bucket, plugin binding]` a request's `target_chain` names, or `None` for any other chain.
-fn chain_binding(
-    chain: &[dispatch::ScopeRef],
-) -> Option<(nv_stx_types::NamespaceScope, BucketId, BindingId)> {
-    let [t, n, b, pb] = chain else { return None };
-    if pb.kind != ScopeKind::PluginBinding as i32 {
+/// (S2.7 task 3 slice 3) The change routes' path parameter (field 6), as the agent and CP-023 name it.
+pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
+
+/// The binding field 6 names (nv-stx3's SEAM-17 ruling of 16 November 2026: a sub-resource of the chain's bucket, never
+/// a scope): exactly one entry, [`PLUGIN_BINDING_ID`], whose text parses to a `BindingId` and is that ID's canonical
+/// text; `None` otherwise. Re-parsed here, never trusted as the sender checked it.
+fn binding_of(path_params: &[dispatch::PathParam]) -> Option<BindingId> {
+    let [p] = path_params else { return None };
+    if p.name != PLUGIN_BINDING_ID {
         return None;
     }
-    let (scope, bucket) = chain_bucket(&[t.clone(), n.clone(), b.clone()])?;
-    let binding = BindingId::from_bytes(<[u8; 16]>::try_from(pb.id.as_slice()).ok()?).ok()?;
-    Some((scope, bucket, binding))
+    let id = BindingId::parse_text(&p.value).ok()?;
+    (id.to_text() == p.value).then_some(id)
 }
 
 /// `request`'s [`ChangeInput`] for `change`.
 ///
 /// # Errors
-/// `ERR_MALFORMED_MESSAGE` (chain, fields 4/9/14), `ERR_REVISION_CONFLICT` (an `If-Match`: the route takes none),
-/// `MGT_FIELD_INVALID` (an enable with a body; a disable whose body is not `{"teardown": "drain" | "cancel"}`),
-/// `ERR_FEATURE_PLANNED` (a disable with `cancel`: S3.6's drain and cancel of in-flight work).
+/// `ERR_MALFORMED_MESSAGE` (a chain other than `[tenant, namespace, bucket]`, fields 4/9/14),
+/// `ERR_CONCEALED_NOT_FOUND` (field 6 names no well-formed binding: a malformed ID names none),
+/// `ERR_REVISION_CONFLICT` (an `If-Match`: the route takes none), `MGT_FIELD_INVALID` (an enable with a body; a disable
+/// whose body is not `{"teardown": "drain" | "cancel"}`), `ERR_FEATURE_PLANNED` (a disable with `cancel`: S3.6's drain
+/// and cancel of in-flight work).
 pub(super) fn change_input(
     request: &DispatchRequest,
     change: Change,
 ) -> Result<ChangeInput, ErrorCode> {
-    let (scope, bucket, binding) =
-        chain_binding(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    let (scope, bucket) = chain_bucket(&request.target_chain).ok_or(err::ERR_MALFORMED_MESSAGE)?;
     let caller = super::caller_of(request).ok_or(err::ERR_MALFORMED_MESSAGE)?;
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket (CP-019)
+    let binding = binding_of(&request.path_params).ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
     // the routes take no If-Match (the agent never forwards one for them)
     if request.if_match.is_some() {
         return Err(err::ERR_REVISION_CONFLICT);

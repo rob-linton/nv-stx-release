@@ -460,8 +460,8 @@ owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7 (installations)"
 
 # `binding.enabled` (S2.7 task 3 slice 3; nv-stx3's SEAM-17/18 allocation of 15 November 2026): POST
-# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{binding_id}/enable enabled a plugin binding, in the
-# same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency record (A1, T1
+# /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable enabled a plugin binding,
+# in the same CP-019 transaction as its 0x80 rows, the head row, binding.changed and its idempotency record (A1, T1
 # `audit.required` outbox row, partition 0; no answer before the commit, INV-TEL-02). An enable that changed nothing
 # (already enabled at that state) still writes this event, from and to the same state at the unchanged generations.
 # `action` 108 = `namespaces.buckets.plugin_bindings.enable`; the actor is the bucket owner; the target is the bucket
@@ -479,7 +479,7 @@ owner_seam     = "SEAM-16"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1083 (audit before acknowledgment); SEAM-16 §3.7.3 (bucket binding lifecycle)"
 
 # `binding.disabled` (S2.7 task 3 slice 3; nv-stx3's allocation of 15 November 2026): POST .../plugin-bindings/
-# {binding_id}/disable disabled a plugin binding, in the same CP-019 transaction as its rows (A1, T1, partition 0), as
+# {plugin_binding_id}/disable disabled a plugin binding, in the same CP-019 transaction as its rows (A1, T1, partition 0), as
 # `ext.binding.enabled`. `action` 109 = `namespaces.buckets.plugin_bindings.disable`. Details: the same shape; the state
 # after is Draining, Cancelling or Disabled (DEV-1 writes Disabled). Disabling keeps every earlier audit event
 # (INV-TEL-42).

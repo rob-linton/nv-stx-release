@@ -16,7 +16,7 @@ use nv_stx_errors::err;
 use nv_stx_mgmt_api::dispatch::{
     AuthorityKind, AuthorityScope, DispatchRefusal, DispatchRequest, DispatchResponse,
     IdempotencyBinding, MAX_REQUEST_BODY_BYTES, MAX_REQUEST_ENCODED_BYTES,
-    MAX_RESPONSE_ENCODED_BYTES, PrincipalContext, PrincipalKind, ScopeKind, ScopeRef,
+    MAX_RESPONSE_ENCODED_BYTES, PathParam, PrincipalContext, PrincipalKind, ScopeKind, ScopeRef,
     check_request, decode_request, decode_response, is_operation_name, problem_response,
 };
 use prost::Message as _;
@@ -123,6 +123,16 @@ fn principal(kind: PrincipalKind, home: Vec<u8>) -> PrincipalContext {
     }
 }
 
+/// The reference's `BD_TEXT`: a plugin binding ID's text form, fake.
+const BD_TEXT: &str = "bd_0123456789abcdefghjkmnpqrs";
+
+fn param(name: &str, value: &str) -> PathParam {
+    PathParam {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
 fn binding() -> IdempotencyBinding {
     IdempotencyBinding {
         key_fingerprint: (0xE1u8..=0xE8).collect(),
@@ -174,6 +184,18 @@ fn expected_request(name: &str) -> DispatchRequest {
             idempotency: Some(binding()),
             ..update()
         },
+        "req-path-param" => DispatchRequest {
+            path_params: vec![param("plugin_binding_id", BD_TEXT)],
+            ..update()
+        },
+        "req-path-params-8" => DispatchRequest {
+            path_params: (0..8).map(|i| param(&format!("p{i}"), "v")).collect(),
+            ..update()
+        },
+        "req-path-param-bounds" => DispatchRequest {
+            path_params: vec![param(&"a".repeat(64), &"~".repeat(128))],
+            ..update()
+        },
         other => panic!("no expected request for {other}"),
     }
 }
@@ -191,6 +213,16 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-op-129" => DispatchRefusal::Operation,
         "req-chain-kind-0" | "req-chain-kind-9" | "req-chain-id-15" | "req-chain-id-zero"
         | "req-chain-9" => DispatchRefusal::TargetChain,
+        "req-path-params-9"
+        | "req-path-param-repeated"
+        | "req-path-param-name-empty"
+        | "req-path-param-name-digit"
+        | "req-path-param-name-upper"
+        | "req-path-param-name-65"
+        | "req-path-param-value-empty"
+        | "req-path-param-value-slash"
+        | "req-path-param-value-space"
+        | "req-path-param-value-129" => DispatchRefusal::PathParams,
         "req-deadline-zero" => DispatchRefusal::Deadline,
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
@@ -268,8 +300,8 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 10);
-    assert_eq!(count("request", false), 33);
+    assert_eq!(count("request", true), 13);
+    assert_eq!(count("request", false), 43);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -358,66 +390,44 @@ fn ct_mgt_80_bucket_chain() {
     assert_eq!(check_request(&update()), Ok(()));
 }
 
-fn plugin_binding() -> ScopeRef {
-    ScopeRef {
-        kind: ScopeKind::PluginBinding as i32,
-        id: (0xc1u8..=0xd0).collect(),
-    }
-}
-
-/// S2.7 task 3 slice 3: `ScopeKind` 4 is a plugin binding, wire value spelled here, and a chain naming one is exactly
-/// `[tenant, namespace, bucket, plugin binding]`, once each. The bucket shape is unchanged.
+/// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): the target chain is the authorization resource
+/// chain and ends at the bucket; a plugin binding is a sub-resource of it, not a scope. DENY: no scope kind follows the
+/// bucket (wire value 4 is unknown, anywhere in a chain). ALLOW: the binding's ID travels as field 6 beside the
+/// `[tenant, namespace, bucket]` chain, and reads back by its name.
 #[test]
-fn ct_mgt_80_plugin_binding_chain() {
-    assert_eq!(ScopeKind::PluginBinding as i32, 4);
-    // Allow: the binding shape decodes, and so does the bucket shape still
+fn ct_mgt_80_a_binding_is_a_path_param_never_a_scope() {
+    let four = |id: Vec<u8>| ScopeRef { kind: 4, id };
+    assert!(ScopeKind::try_from(4).is_err());
     for chain in [
-        vec![tenant(), namespace(), bucket(), plugin_binding()],
-        vec![tenant(), namespace(), bucket()],
-    ] {
-        let ok = DispatchRequest {
-            target_chain: chain,
-            ..update()
-        };
-        assert_eq!(decode_request(&ok.encode_to_vec()), Ok(ok.clone()));
-    }
-    // Deny: a binding without its bucket right before it, out of order, twice, after another binding, with a zero
-    // id; and a kind above it
-    let zero = ScopeRef {
-        id: vec![0; 16],
-        ..plugin_binding()
-    };
-    let unknown = ScopeRef {
-        kind: 5,
-        ..plugin_binding()
-    };
-    for chain in [
-        vec![plugin_binding()],
-        vec![tenant(), namespace(), plugin_binding()],
-        vec![tenant(), plugin_binding(), namespace(), bucket()],
-        vec![tenant(), namespace(), plugin_binding(), bucket()],
         vec![
             tenant(),
             namespace(),
             bucket(),
-            plugin_binding(),
-            plugin_binding(),
+            four((0xc1u8..=0xd0).collect()),
         ],
-        vec![tenant(), namespace(), bucket(), bucket()],
-        vec![tenant(), namespace(), bucket(), zero],
-        vec![tenant(), namespace(), bucket(), unknown],
+        vec![four((0xc1u8..=0xd0).collect())],
+        vec![tenant(), four((0xc1u8..=0xd0).collect())],
     ] {
         let r = DispatchRequest {
             target_chain: chain,
             ..update()
         };
         assert_eq!(
-            check_request(&r),
+            decode_request(&r.encode_to_vec()),
             Err(DispatchRefusal::TargetChain),
             "{:?}",
             r.target_chain
         );
     }
+    let ok = DispatchRequest {
+        target_chain: vec![tenant(), namespace(), bucket()],
+        path_params: vec![param("plugin_binding_id", BD_TEXT)],
+        ..update()
+    };
+    let back = decode_request(&ok.encode_to_vec()).unwrap();
+    assert_eq!(back, ok);
+    assert_eq!(back.path_param("plugin_binding_id"), Some(BD_TEXT));
+    assert_eq!(back.path_param("binding_id"), None);
 }
 
 #[test]

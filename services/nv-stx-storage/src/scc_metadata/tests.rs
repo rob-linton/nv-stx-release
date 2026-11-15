@@ -1512,22 +1512,33 @@ fn s47_5_a_grant_builds_only_its_own_operations_scope() {
     assert_eq!(r.binding_subject(), Some(&actor));
 }
 
-/// A binding enable or disable as CP-023 forwards it: `[tenant, namespace, bucket, plugin binding]`, no If-Match,
-/// fields 4, 9 and 14 filled, `body` verbatim.
+/// The text of the binding the change requests name.
+fn bd_text() -> String {
+    nv_stx_types::id::BindingId::from_bytes([0xBD; 16])
+        .unwrap()
+        .to_text()
+}
+
+fn path_param(name: &str, value: &str) -> nv_stx_mgmt_api::dispatch::PathParam {
+    nv_stx_mgmt_api::dispatch::PathParam {
+        name: name.into(),
+        value: value.into(),
+    }
+}
+
+/// A binding enable or disable as CP-023 forwards it: `[tenant, namespace, bucket]`, the binding as field 6
+/// `plugin_binding_id`, no If-Match, fields 4, 9 and 14 filled, `body` verbatim.
 fn change_request(op: &str, body: &[u8]) -> DispatchRequest {
     let mut r = binding_request("");
     r.operation = op.into();
-    r.target_chain.push(ScopeRef {
-        kind: ScopeKind::PluginBinding as i32,
-        id: vec![0xBD; 16],
-    });
+    r.path_params = vec![path_param(plugin_binding::PLUGIN_BINDING_ID, &bd_text())];
     r.body = body.to_vec();
     r
 }
 
 /// S2.7 task 3 slice 3, ALLOW: CP-023's binding enable and disable are on the allowlist (and nobody else's); an enable
-/// with no body and a disable with `{"teardown":"drain"}` are admitted, naming the chain's bucket and binding and the
-/// caller of fields 4 and 9.
+/// with no body and a disable with `{"teardown":"drain"}` are admitted, naming the chain's bucket, field 6's binding
+/// and the caller of fields 4 and 9.
 #[test]
 fn s27c_a_binding_change_is_admitted() {
     use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
@@ -1553,13 +1564,20 @@ fn s27c_a_binding_change_is_admitted() {
     }
 }
 
-/// S2.7 task 3 slice 3, DENY: a chain without the binding (the create's) or with a zero one, a request without its
-/// caller, an If-Match, an enable with a body, and a disable whose body is absent, unknown or names another teardown
-/// are refused before any grant; a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`), never a silent drain.
+/// S2.7 task 3 slice 3, DENY: a chain other than `[tenant, namespace, bucket]` (shorter, or with a fourth scope of the
+/// retired kind 4), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
+/// absent, unknown or names another teardown are refused before any grant; a field 6 that names no well-formed binding
+/// (missing, another name, another kind's ID, unparseable or non-canonical text, two entries) is the concealed
+/// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it); a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`),
+/// never a silent drain.
 #[test]
 fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
-    use plugin_binding::{Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, change_input};
+    use plugin_binding::{
+        Change, OP_BINDING_DISABLE, OP_BINDING_ENABLE, PLUGIN_BINDING_ID, change_input,
+    };
     let drain = &br#"{"teardown":"drain"}"#[..];
+    let upper = bd_text().to_uppercase().replacen("BD_", "bd_", 1);
+    assert_ne!(upper, bd_text());
     for (op, change, body) in [
         (OP_BINDING_ENABLE, Change::Enable, &b""[..]),
         (OP_BINDING_DISABLE, Change::Disable, drain),
@@ -1570,12 +1588,41 @@ fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
             change_input(&short, change).unwrap_err(),
             err::ERR_MALFORMED_MESSAGE
         );
-        let mut zero = change_request(op, body);
-        zero.target_chain[3].id = vec![0; 16];
+        let mut deep = change_request(op, body);
+        deep.target_chain.push(ScopeRef {
+            kind: 4,
+            id: vec![0xBD; 16],
+        });
         assert_eq!(
-            change_input(&zero, change).unwrap_err(),
+            change_input(&deep, change).unwrap_err(),
             err::ERR_MALFORMED_MESSAGE
         );
+        for params in [
+            vec![],
+            vec![path_param("binding_id", &bd_text())],
+            vec![path_param(
+                PLUGIN_BINDING_ID,
+                &bd_text().replacen("bd_", "cb_", 1),
+            )],
+            vec![path_param(
+                PLUGIN_BINDING_ID,
+                "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+            )],
+            vec![path_param(PLUGIN_BINDING_ID, &upper)],
+            vec![
+                path_param(PLUGIN_BINDING_ID, &bd_text()),
+                path_param(PLUGIN_BINDING_ID, &bd_text()),
+            ],
+        ] {
+            let mut r = change_request(op, body);
+            r.path_params = params;
+            assert_eq!(
+                change_input(&r, change).unwrap_err(),
+                err::ERR_CONCEALED_NOT_FOUND,
+                "{:?}",
+                r.path_params
+            );
+        }
         let mut anon = change_request(op, body);
         anon.principal = None;
         assert_eq!(

@@ -37,6 +37,7 @@ CREDENTIAL = bytes(range(0xC1, 0xD1))  # a CredentialId 0xC1..0xD0
 FP = bytes(range(0xE1, 0xE9))          # an 8-byte key fingerprint 0xE1..0xE8
 DIGEST = bytes(range(0x01, 0x21))      # a 32-byte binding digest 0x01..0x20
 AKD = bytes(range(0x31, 0x52))[:33]    # actor_key_digest bytes 0x31..0x51 (32 of them in the ok case)
+BD_TEXT = b"bd_" + b"0123456789abcdefghjkmnpqrs"  # a plugin binding ID's text form (field 6), fake
 AUTH_NODE, AUTH_CLUSTER, AUTH_CONSOLE = 1, 2, 3
 P_LOCAL_USER, P_SERVICE_ACCOUNT = 1, 2
 
@@ -82,6 +83,11 @@ def scope(kind, sid):
     return f_msg(5, f_varint(1, kind) + f_bytes(2, sid))
 
 
+def path_param(name, value):
+    """One field-6 entry (S2.7 task 3 slice 3): a PathParam's fields 1 name, 2 value."""
+    return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
+
+
 def authority_body(kind=AUTH_CLUSTER, aid=CLUSTER):
     """An AuthorityScope's fields: 1 kind (enum), 2 id."""
     return f_varint(1, kind) + f_bytes(2, aid)
@@ -101,13 +107,16 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
 
 
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
-            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0):
+            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0,
+            params=()):
     """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
-    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted)."""
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6's
+    (name, value) entries, in order."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
             + extra + b"".join(scope(k, i) for k, i in chain)
+            + b"".join(path_param(n, v) for n, v in params)
             + f_opt_varint(8, if_match)
             + (b"" if idem is None else f_msg(9, idem))
             + f_bytes(10, body) + f_varint(11, deadline)
@@ -138,8 +147,31 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 6 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     request(**MIN, extra=f_bytes(6, b"\x01\x02")) + f_varint(12, 5)),
+     "req-minimal plus unknown fields 15 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
+     request(**MIN, extra=f_bytes(15, b"\x01\x02")) + f_varint(12, 5)),
+    ("req-path-param", "request", "ok",
+     "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
+     request(params=((b"plugin_binding_id", BD_TEXT),))),
+    ("req-path-params-8", "request", "ok", "8 path parameters, names p0..p7 (the limit)",
+     request(params=tuple((b"p%d" % i, b"v") for i in range(8)))),
+    ("req-path-param-bounds", "request", "ok", "a 64-byte name and a 128-byte value (the limits)",
+     request(params=((b"a" * 64, b"~" * 128),))),
+    ("req-path-params-9", "request", "reject", "9 path parameters",
+     request(params=tuple((b"p%d" % i, b"v") for i in range(9)))),
+    ("req-path-param-repeated", "request", "reject", "the same name twice",
+     request(params=((b"plugin_binding_id", BD_TEXT), (b"plugin_binding_id", BD_TEXT)))),
+    ("req-path-param-name-empty", "request", "reject", "an empty name", request(params=((b"", b"v"),))),
+    ("req-path-param-name-digit", "request", "reject", "a name starting with a digit",
+     request(params=((b"1a", b"v"),))),
+    ("req-path-param-name-upper", "request", "reject", "a name with an upper-case letter",
+     request(params=((b"Binding_id", b"v"),))),
+    ("req-path-param-name-65", "request", "reject", "a 65-byte name", request(params=((b"a" * 65, b"v"),))),
+    ("req-path-param-value-empty", "request", "reject", "an empty value", request(params=((b"a", b""),))),
+    ("req-path-param-value-slash", "request", "reject", "a value with a `/`",
+     request(params=((b"a", b"bd_x/enable"),))),
+    ("req-path-param-value-space", "request", "reject", "a value with a space",
+     request(params=((b"a", b"bd x"),))),
+    ("req-path-param-value-129", "request", "reject", "a 129-byte value", request(params=((b"a", b"~" * 129),))),
     ("req-caller", "request", "ok",
      "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
      request(**CALLER)),

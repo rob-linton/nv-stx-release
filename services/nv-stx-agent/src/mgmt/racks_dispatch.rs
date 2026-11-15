@@ -128,6 +128,7 @@ impl RacksDispatch {
                     id: namespace.as_bytes().to_vec(),
                 },
             ],
+            path_params: Vec::new(),
             authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
             principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
             if_match: None,

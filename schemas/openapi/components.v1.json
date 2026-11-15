@@ -2153,7 +2153,7 @@
       "PluginBindingDisable": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{binding_id}/disable (S2.7 task 3 slice 3, API-B29; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50): the teardown the disable asks for. drain is served (no in-flight work exists yet, so the binding is Disabled at once); cancel is 501 ERR_FEATURE_PLANNED until the cancel of in-flight work exists. Another value or an unknown member is 422 MGT_FIELD_INVALID",
+        "description": "POST /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable (S2.7 task 3 slice 3, API-B29; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50): the teardown the disable asks for. drain is served (no in-flight work exists yet, so the binding is Disabled at once); cancel is 501 ERR_FEATURE_PLANNED until the cancel of in-flight work exists. Another value or an unknown member is 422 MGT_FIELD_INVALID",
         "required": ["teardown"],
         "properties": {
           "teardown": { "type": "string", "enum": ["drain", "cancel"] }

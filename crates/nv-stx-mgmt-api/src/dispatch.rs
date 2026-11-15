@@ -5,10 +5,15 @@
 //!   hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-dispatch/v1/`, laid by
 //!   `tools/fixture-ref/mgmt_dispatch.py` without a protobuf library (`tests/ct_mgt_80_dispatch_bodies.rs`; the
 //!   CT-MGT-80 row is owed to the daily docs PR).
-//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-5, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
+//! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-6, 8-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026). The others (request 6 path_params, 7 query, 12 trace, 13 development_epoch; response 4 location, 5
-//!   operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips them.
+//!   2026; S2.7 task 3 slice 3 added request 6 path_params, nv-stx3's SEAM-17 ruling of 16 November 2026). The others
+//!   (request 7 query, 12 trace, 13 development_epoch; response 4 location, 5 operation_id, 7 warnings) are defined by
+//!   the slice that first fills each, at that number; prost skips them.
+//! - **Target chain and path parameters.** `target_chain` is the authorization resource chain (SEAM-14 INV-AUZ-15):
+//!   `[tenant]`, `[tenant, namespace]` or `[tenant, namespace, bucket]`, never deeper. A sub-resource of the bucket (a
+//!   plugin binding) is not a scope: its ID travels in `path_params` as the path's canonical text, which the handler
+//!   re-parses to its typed ID, and `path_params` never reaches an authorization evaluate.
 //! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
 //!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
 //!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
@@ -36,6 +41,12 @@ pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
 pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 /// Longest `target_chain`.
 pub const MAX_TARGET_CHAIN: usize = 8;
+/// Most `path_params` entries.
+pub const MAX_PATH_PARAMS: usize = 8;
+/// Longest [`PathParam::name`], in bytes.
+pub const MAX_PATH_PARAM_NAME_BYTES: usize = 64;
+/// Longest [`PathParam::value`], in bytes.
+pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 /// [`DispatchRequest::deadline_unix_ms`] of a caller that has no wall clock (XO ruling TT-A1): the handler's own cap
@@ -70,9 +81,13 @@ pub struct DispatchRequest {
     /// route's dispatch and copies it onto an inner hop it forwards for that dispatch; a handler never sets it.
     #[prost(message, optional, tag = "4")]
     pub principal: Option<PrincipalContext>,
-    /// The parsed path scopes, outermost first.
+    /// The parsed path scopes, outermost first: the authorization resource chain (module docs).
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
+    /// (S2.7 task 3 slice 3) The path's parameters that are not scopes, as `(template name, canonical text)`; at most
+    /// [`MAX_PATH_PARAMS`], each name once. The agent fills it from the matched path only; never an evaluate input.
+    #[prost(message, repeated, tag = "6")]
+    pub path_params: Vec<PathParam>,
     /// The request's `If-Match` revision, when it carried one.
     #[prost(uint64, optional, tag = "8")]
     pub if_match: Option<u64>,
@@ -103,6 +118,7 @@ impl fmt::Debug for DispatchRequest {
             .field("authority", &self.authority)
             .field("principal", &self.principal)
             .field("target_chain", &self.target_chain)
+            .field("path_params", &self.path_params)
             .field("if_match", &self.if_match)
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
@@ -124,6 +140,44 @@ pub struct ScopeRef {
     /// The scope's 16-byte ID, not all zero.
     #[prost(bytes = "vec", tag = "2")]
     pub id: Vec<u8>,
+}
+
+/// One path parameter that is not a scope (`nvstx.mgmt.dispatch.v1.PathParam`; SEAM-17 §3.2.1 `path_params`).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PathParam {
+    /// The route template's parameter name: 1 to [`MAX_PATH_PARAM_NAME_BYTES`] bytes of `[a-z0-9_]`, starting with a
+    /// letter.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The parameter's canonical text: 1 to [`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII, no `/`. A handler
+    /// re-parses it to its typed value and never trusts it as checked.
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+impl PathParam {
+    fn is_valid(&self) -> bool {
+        let n = self.name.as_bytes();
+        let v = self.value.as_bytes();
+        n.first().is_some_and(u8::is_ascii_lowercase)
+            && n.len() <= MAX_PATH_PARAM_NAME_BYTES
+            && n.iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+            && !v.is_empty()
+            && v.len() <= MAX_PATH_PARAM_VALUE_BYTES
+            && v.iter().all(|b| b.is_ascii_graphic() && *b != b'/')
+    }
+}
+
+impl DispatchRequest {
+    /// The value of path parameter `name`, when the request carries it.
+    #[must_use]
+    pub fn path_param(&self, name: &str) -> Option<&str> {
+        self.path_params
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.value.as_str())
+    }
 }
 
 /// An authority (`nvstx.mgmt.dispatch.v1.AuthorityScope`; SEAM-02 `AuthorityScope`).
@@ -334,12 +388,9 @@ pub enum ScopeKind {
     Tenant = 1,
     /// A namespace (`ns_`).
     Namespace = 2,
-    /// A bucket (`bk_`), only as the third entry of `[tenant, namespace, bucket]` or
-    /// `[tenant, namespace, bucket, plugin binding]` (S2.7 task 3).
+    /// A bucket (`bk_`), only as the last entry of `[tenant, namespace, bucket]` (S2.7 task 3). A sub-resource of the
+    /// bucket is no scope kind: its ID is a `path_params` entry (nv-stx3's SEAM-17 ruling of 16 November 2026).
     Bucket = 3,
-    /// (S2.7 task 3 slice 3) A plugin binding (`bd_`), only as the last entry of
-    /// `[tenant, namespace, bucket, plugin binding]`: the binding is only ever looked up under its bucket.
-    PluginBinding = 4,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -393,6 +444,8 @@ pub enum DispatchRefusal {
     Operation,
     /// A `target_chain` entry has kind 0 or unknown, or a malformed ID, or the chain is too long.
     TargetChain,
+    /// A `path_params` entry breaks its name or value rule, a name occurs twice, or there are too many.
+    PathParams,
     /// `body` exceeds [`MAX_REQUEST_BODY_BYTES`].
     BodyTooLarge,
     /// `deadline_unix_ms` is 0.
@@ -417,6 +470,7 @@ impl fmt::Display for DispatchRefusal {
             Self::RequestId => f.write_str("dispatch request_id is malformed"),
             Self::Operation => f.write_str("dispatch operation is malformed"),
             Self::TargetChain => f.write_str("dispatch target_chain is malformed"),
+            Self::PathParams => f.write_str("dispatch path_params is malformed"),
             Self::BodyTooLarge => write!(f, "dispatch body exceeds {MAX_REQUEST_BODY_BYTES} bytes"),
             Self::Deadline => f.write_str("dispatch deadline is 0"),
             Self::Status => f.write_str("dispatch status is outside 100..=599"),
@@ -475,35 +529,36 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant
-                | ScopeKind::Namespace
-                | ScopeKind::Bucket
-                | ScopeKind::PluginBinding)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::Bucket)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {
         return Err(DispatchRefusal::TargetChain);
     }
     // (S2.7 task 3; SEAM-17 owners' ruling of 14 November 2026) a chain that names a bucket is exactly
-    // [tenant, namespace, bucket], once each: a bucket is only ever looked up under its namespace; (slice 3) a chain
-    // that names a plugin binding is exactly [tenant, namespace, bucket, plugin binding], the binding under its bucket
+    // [tenant, namespace, bucket], once each: a bucket is only ever looked up under its namespace
     let bucket_chain = [
         ScopeKind::Tenant as i32,
         ScopeKind::Namespace as i32,
         ScopeKind::Bucket as i32,
     ];
-    let binding_chain = [
-        ScopeKind::Tenant as i32,
-        ScopeKind::Namespace as i32,
-        ScopeKind::Bucket as i32,
-        ScopeKind::PluginBinding as i32,
-    ];
-    let kinds = || r.target_chain.iter().map(|s| s.kind);
-    if kinds().any(|k| k == ScopeKind::Bucket as i32 || k == ScopeKind::PluginBinding as i32)
-        && !kinds().eq(bucket_chain)
-        && !kinds().eq(binding_chain)
+    if r.target_chain
+        .iter()
+        .any(|s| s.kind == ScopeKind::Bucket as i32)
+        && !r.target_chain.iter().map(|s| s.kind).eq(bucket_chain)
     {
         return Err(DispatchRefusal::TargetChain);
+    }
+    // (S2.7 task 3 slice 3) path parameters: bounded, well formed, each name once (a repeat would let two readers pick
+    // different values)
+    if r.path_params.len() > MAX_PATH_PARAMS
+        || !r.path_params.iter().all(PathParam::is_valid)
+        || r.path_params
+            .iter()
+            .enumerate()
+            .any(|(i, p)| r.path_params.iter().take(i).any(|q| q.name == p.name))
+    {
+        return Err(DispatchRefusal::PathParams);
     }
     if r.idempotency
         .as_ref()

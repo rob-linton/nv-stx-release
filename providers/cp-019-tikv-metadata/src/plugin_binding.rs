@@ -557,7 +557,9 @@ pub enum Target {
 /// effective state and installation generation, with no reason; a disabled binding, whatever its mode).
 ///
 /// # Errors
-/// `MD_VALUE_MALFORMED`: `current`'s desired or effective state is unlisted, or its generation is exhausted.
+/// - `MD_VALUE_MALFORMED`: `current`'s desired or effective state is unlisted, or its generation is exhausted.
+/// - `EXT_BINDING_SUSPENDED`: an enable of a `Suspended` binding; its reason is the host's to clear (S3.6 revives it),
+///   never the owner's enable. A disable of one is served.
 pub fn next_binding(
     current: &PluginBinding,
     target: Target,
@@ -568,6 +570,15 @@ pub fn next_binding(
             effective: to,
             installation_generation,
         } => {
+            // Rule (SEAM-16 §3.7.3): Suspended carries the host's reason (parent revoked, feed gap, runtime or profile
+            // unavailable); an owner's enable never clears it, so a suspended binding is refused, nothing written
+            if effective == EffectiveState::Suspended {
+                tracing::info!(
+                    reason = current.reason,
+                    "binding enable refused: the binding is suspended"
+                );
+                return Err(NvStxError::builder(nv_stx_errors::ext::EXT_BINDING_SUSPENDED).build());
+            }
             if desired == DesiredState::Enabled
                 && effective == to
                 && current.reason == 0
@@ -646,7 +657,8 @@ pub struct BindingChangeDone {
 /// - `MD_SCOPE_VIOLATION`: not a self-marked `BindingAdmin` scope with a bucket whose actor is `idem.actor`.
 /// - `ERR_CONCEALED_NOT_FOUND`: the bucket is absent, unreadable or not the actor's, or has no such binding; (enable)
 ///   the pinned installation is absent.
-/// - `ERR_IDEMPOTENCY_KEY_REUSED`; (enable) `MGT_FIELD_INVALID` from [`pin_and_stage`]; nothing is written.
+/// - `ERR_IDEMPOTENCY_KEY_REUSED`; (enable) `MGT_FIELD_INVALID` from [`pin_and_stage`]; (enable) `EXT_BINDING_SUSPENDED`
+///   from [`next_binding`]; nothing is written.
 /// - `MD_VALUE_MALFORMED`: two live rows of the binding, a binding without its head row, or a stored row that fails its
 ///   read; the audit closure's refusal.
 /// - `MD_CONFLICT` (the row changed under this transaction), `MD_AMBIGUOUS_COMMIT` with the scope's CommitId, or the

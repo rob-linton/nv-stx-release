@@ -577,9 +577,10 @@ fn change_outer(
     )
 }
 
-/// S2.7 task 3 slice 3, ALLOW (tenancy): the enable and disable routes' chain is `[home tenant, namespace, bucket,
-/// plugin binding]`, the binding's 16 bytes as the path names them, with the key's binding and no If-Match (the rows
-/// take none: a tag sent anyway is not carried).
+/// S2.7 task 3 slice 3, ALLOW (tenancy; nv-stx3's SEAM-17 ruling of 16 November 2026): the enable and disable routes'
+/// chain is exactly `[home tenant, namespace, bucket]`, the authorization resource chain, and the binding travels only
+/// as field 6 `plugin_binding_id` in its canonical text, with the key's binding and no If-Match (the rows take none: a
+/// tag sent anyway is not carried).
 #[test]
 fn s27c_binding_change_routes_target_the_callers_own_binding() {
     let bd = BindingId::from_bytes([0xBD; 16]).unwrap();
@@ -604,20 +605,48 @@ fn s27c_binding_change_routes_target_the_callers_own_binding() {
                 ScopeKind::Tenant as i32,
                 ScopeKind::Namespace as i32,
                 ScopeKind::Bucket as i32,
-                ScopeKind::PluginBinding as i32
             ]
         );
         assert_eq!(o.target_chain[0].id, TENANT.to_vec());
-        assert_eq!(o.target_chain[3].id, [0xBD; 16].to_vec());
+        // no chain entry carries the binding's bytes: it is a sub-resource of the bucket, never a scope
+        assert!(o.target_chain.iter().all(|s| s.id != [0xBD; 16].to_vec()));
+        assert_eq!(
+            o.path_params,
+            [dispatch::PathParam {
+                name: "plugin_binding_id".into(),
+                value: bd.to_text(),
+            }]
+        );
+        assert_eq!(
+            o.path_param("plugin_binding_id"),
+            Some(bd.to_text().as_str())
+        );
         assert!(o.if_match.is_none() && o.idempotency.is_some());
         assert_eq!(o.body, body.to_vec());
         assert!(dispatch::check_request(&o).is_ok(), "{verb}");
     }
+    // every other cluster route carries no field 6
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", BINDING_ITEM).unwrap();
+    let create = outer_request(
+        &session(),
+        &RouteInput {
+            row,
+            path: BINDING_ITEM,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(Some(KEY)),
+            body: b"{}",
+        },
+        &rid(),
+    )
+    .unwrap();
+    assert!(create.path_params.is_empty());
 }
 
 /// S2.7 task 3 slice 3, DENY (tenancy): a malformed binding ID and another kind's ID (a console binding's `cb_`) are the
-/// concealed not-found, and a system principal on either route is the concealed not-found too (as on create), never a
-/// hint that the binding exists. Nothing is built, so nothing is sent.
+/// concealed not-found before anything is dispatched (the agent re-parses the path's text to the typed ID; no route
+/// pattern is trusted for it), and a system principal on either route is the concealed not-found too (as on create),
+/// never a hint that the binding exists. Nothing is built, so nothing is sent.
 #[test]
 fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
     let concealed = Refused::Code(err::ERR_CONCEALED_NOT_FOUND);
@@ -639,6 +668,40 @@ fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
             "{verb}"
         );
     }
+    // through the whole route: the malformed ID never reaches the handler or storage
+    let h = Arc::new(Handler {
+        nested: Vec::new(),
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(stored()),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    for bad in ["bd_zzzzzzzzzzzzzzzzzzzzzzzzzz", cb.as_str(), "bd_0"] {
+        let path: &'static str = Box::leak(format!("{BINDING_ITEM}/{bad}/enable").into_boxed_str());
+        let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
+        let r = d.run(
+            &session(),
+            &RouteInput {
+                row,
+                path,
+                params: &p,
+                if_match: Ok(None),
+                idempotency_key: Ok(Some(KEY)),
+                body: b"",
+            },
+            &rid(),
+        );
+        assert_eq!(r.unwrap_err(), concealed, "{bad}");
+    }
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    assert!(s.forwards.lock().unwrap().is_empty());
 }
 
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches

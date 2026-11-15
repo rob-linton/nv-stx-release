@@ -30,8 +30,8 @@ use nv_stx_errors::map::problem::ProblemReconcile;
 use nv_stx_errors::{ErrorCode, auz, err, ext};
 use nv_stx_extension_api::provider_channel::host::{NestedAnswer, NestedRequest};
 use nv_stx_mgmt_api::dispatch::{
-    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, ScopeKind,
-    ScopeRef,
+    self, DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse, IdempotencyBinding, PathParam,
+    ScopeKind, ScopeRef,
 };
 use nv_stx_mgmt_api::route::{BodyKind, RevisionRule, RouteSpec};
 use nv_stx_mgmt_api::scc::{HOST_METHOD_METADATA_DISPATCH, HandlerRole, ProviderOrigin};
@@ -51,6 +51,10 @@ pub(crate) const CLUSTER_SESSION_CREDENTIAL_GENERATION: u64 = 1;
 
 /// The admitted provider instance whose nested requests the agent relays (storage's allowlist names it).
 const CP023_INSTANCE: &str = "cp-023";
+
+/// (S2.7 task 3 slice 3) The plugin binding routes' path parameter (`route-registry.v1.json` `path_params`), carried
+/// under the same name in field 6.
+pub(crate) const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
 
 /// What became of one dispatch to the product handler.
 #[derive(Debug)]
@@ -356,6 +360,9 @@ pub(crate) fn outer_request(
             },
         ));
     };
+    // (S2.7 task 3 slice 3; nv-stx3's SEAM-17 ruling of 16 November 2026) the path's IDs below the bucket: field 6, never
+    // the target chain, which is the authorization resource chain (SEAM-14 INV-AUZ-15) and ends at the bucket
+    let mut path_params = Vec::new();
     let target_chain = match input.params {
         // (S2.7 task 3 slice 1) a tenant route: [tenant], only the caller's own home tenant; any other tenant ID,
         // malformed or not, is the concealed not-found (never a hint that it exists)
@@ -406,15 +413,24 @@ pub(crate) fn outer_request(
                 },
             ]
         }
-        // (S2.7 task 3 slice 3) a plugin binding's route: [tenant, namespace, bucket, plugin binding], the binding
-        // looked up only under that bucket (CP-019); a malformed ID is the concealed not-found, as for the bucket
-        [("namespace_id", ns), ("bucket_id", bk), ("binding_id", bd)] => {
+        // (S2.7 task 3 slice 3) a plugin binding's route: the chain [tenant, namespace, bucket], and the binding as
+        // path parameter plugin_binding_id in its canonical text, looked up only under that bucket (CP-019); a
+        // malformed ID is the concealed not-found before anything is sent, as for the bucket
+        [
+            ("namespace_id", ns),
+            ("bucket_id", bk),
+            (PLUGIN_BINDING_ID, bd),
+        ] => {
             let ns = NamespaceId::parse_text(ns)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             let bk = BucketId::parse_text(bk)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             let bd = BindingId::parse_text(bd)
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            path_params.push(PathParam {
+                name: PLUGIN_BINDING_ID.to_owned(),
+                value: bd.to_text(),
+            });
             vec![
                 ScopeRef {
                     kind: ScopeKind::Tenant as i32,
@@ -427,10 +443,6 @@ pub(crate) fn outer_request(
                 ScopeRef {
                     kind: ScopeKind::Bucket as i32,
                     id: bk.as_bytes().to_vec(),
-                },
-                ScopeRef {
-                    kind: ScopeKind::PluginBinding as i32,
-                    id: bd.as_bytes().to_vec(),
                 },
             ]
         }
@@ -469,6 +481,7 @@ pub(crate) fn outer_request(
         request_id: request.as_bytes().to_vec(),
         operation: row.operation.0.to_owned(),
         target_chain,
+        path_params,
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
         if_match,

@@ -7,7 +7,8 @@
 //!   any handler ([`super::allowed`]), so no grant is minted and nothing is read. The origin attests who caused the
 //!   dispatch and grants nothing.
 //! - **Request.** `DispatchRequest.body` is one `AuthzEvaluateRequest` (`nv_stx_auth::authz_evaluate`, at most 4 KiB);
-//!   anything that does not decode whole, or whose `request_id` is not the dispatch's own, is `ERR_MALFORMED_MESSAGE`.
+//!   anything that does not decode whole, or whose `request_id` is not the dispatch's own, is `ERR_MALFORMED_MESSAGE`,
+//!   and so is a dispatch carrying `path_params` (field 6 is never an evaluate input).
 //! - **Order** (each step reads nothing after a refusal): the namespace is known to the verified catalog under exactly
 //!   `[tenant, namespace]` (as #2308's grant checks it; else `CONCEALED`, nothing read); the deadline, judged on
 //!   storage's qualified time when there is one and capped at [`MAX_EVALUATE`] either way; this instance's admission and
@@ -101,6 +102,11 @@ fn result_body<D: SessionResolveDeps>(
     // other route reaches the grant
     if !allowed(origin, &request.operation) {
         return Err(auz::AUZ_DENIED);
+    }
+    // SEAM-14 INV-AUZ-15: (nv-stx3's SEAM-17 ruling of 16 November 2026) the evaluate's target is the body's
+    // [tenant, namespace] alone; a path parameter (field 6) is never an evaluate input, so one sent is refused, not read
+    if !request.path_params.is_empty() {
+        return Err(err::ERR_MALFORMED_MESSAGE);
     }
     let rq =
         authz_evaluate::decode_request(&request.body).map_err(|_| err::ERR_MALFORMED_MESSAGE)?;

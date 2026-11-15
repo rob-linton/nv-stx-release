@@ -18,12 +18,17 @@
 //! reconciled by the key fingerprint; any other answer (a concealed bucket, a pin refusal, a replay conflict) passes
 //! through.
 //!
-//! S2.7 task 3 slice 3: [`change`] serves the owner's `POST …/plugin-bindings/{binding_id}/enable` and `/disable` the
-//! same way, over the chain `[tenant, namespace, bucket, plugin binding]`, forwarding `metadata.plugin_bindings.enable`
-//! or `.disable`; their success is 200, and a 2xx of any other status is not one.
+//! S2.7 task 3 slice 3: [`change`] serves the owner's `POST …/plugin-bindings/{plugin_binding_id}/enable` and
+//! `/disable` the same way, over the chain `[tenant, namespace, bucket]` with the binding as path parameter
+//! `plugin_binding_id` (field 6; nv-stx3's SEAM-17 ruling of 16 November 2026: a binding is a sub-resource of the bucket,
+//! never a scope), forwarding `metadata.plugin_bindings.enable` or `.disable`; their success is 200, and a 2xx of any
+//! other status is not one.
 
 use nv_stx_errors::err;
-use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
+use nv_stx_mgmt_api::dispatch::{
+    self, DispatchRequest, DispatchResponse, PathParam, ScopeKind, ScopeRef,
+};
+use nv_stx_types::id::BindingId;
 
 use crate::security_profile::{
     Forwarded, MetadataForward, caller_of, outcome_unknown, refuse, unknown,
@@ -173,24 +178,26 @@ impl Verb {
     }
 }
 
-/// The `(tenant, namespace)` a `[tenant, namespace, bucket, plugin binding]` chain names, or `None` for any other
-/// chain.
-fn binding_target_of(chain: &[ScopeRef]) -> Option<([u8; 16], [u8; 16])> {
-    let [t, n, b, pb] = chain else { return None };
-    if pb.kind != ScopeKind::PluginBinding as i32
-        || pb.id.len() != 16
-        || pb.id.iter().all(|x| *x == 0)
-    {
+/// (S2.7 task 3 slice 3) The change routes' path parameter, as the agent names it in field 6.
+pub const PLUGIN_BINDING_ID: &str = "plugin_binding_id";
+
+/// The binding a change request's field 6 names: exactly one entry, [`PLUGIN_BINDING_ID`], whose text parses to a
+/// `BindingId` and is that ID's canonical text; `None` otherwise (never trusted as the agent checked it).
+fn binding_of(path_params: &[PathParam]) -> Option<BindingId> {
+    let [p] = path_params else { return None };
+    if p.name != PLUGIN_BINDING_ID {
         return None;
     }
-    target_of(&[t.clone(), n.clone(), b.clone()])
+    let id = BindingId::parse_text(&p.value).ok()?;
+    (id.to_text() == p.value).then_some(id)
 }
 
 /// (S2.7 task 3 slice 3) Handles one binding enable or disable, the way [`create`] handles a create: the chain is
-/// `[tenant, namespace, bucket, plugin binding]`, the caller a principal of the target's own tenant (anyone else is the
-/// concealed not-found and nothing is forwarded), no `If-Match`; the inner `metadata.plugin_bindings.enable` or
-/// `.disable` carries fields 4, 9 and 14 and the body verbatim. CP-019's 200 is answered when it carries the binding's
-/// ETag and this namespace's T1 audit reference; otherwise as [`create`].
+/// `[tenant, namespace, bucket]` and field 6 names the binding (a malformed or missing one is the concealed not-found),
+/// the caller a principal of the target's own tenant (anyone else is the concealed not-found and nothing is forwarded),
+/// no `If-Match`; the inner `metadata.plugin_bindings.enable` or `.disable` carries fields 4, 9 and 14, the binding's
+/// canonical field 6 and the body verbatim. CP-019's 200 is answered when it carries the binding's ETag and this
+/// namespace's T1 audit reference; otherwise as [`create`].
 pub fn change(
     request: &DispatchRequest,
     forward: &dyn MetadataForward,
@@ -206,9 +213,17 @@ pub fn change(
         };
     };
     let (Some(target), Some((principal, fp))) =
-        (binding_target_of(&request.target_chain), caller_of(request))
+        (target_of(&request.target_chain), caller_of(request))
     else {
         return refuse(err::ERR_MALFORMED_MESSAGE, &id);
+    };
+    // SEAM-14 INV-AUZ-15: the binding is looked up only under the chain's bucket, and a malformed ID names no binding
+    let Some(binding) = binding_of(&request.path_params) else {
+        tracing::info!(
+            ?verb,
+            "cp-023: binding change refused: field 6 names no well-formed plugin binding"
+        );
+        return refuse(err::ERR_CONCEALED_NOT_FOUND, &id);
     };
     // SEAM-14 INV-AUZ-62: only a principal of the bucket's own tenant can own it; anyone else sees an absent binding
     let home = matches!(
@@ -230,6 +245,10 @@ pub fn change(
         request_id: request.request_id.clone(),
         operation: verb.inner_operation().to_owned(),
         target_chain: request.target_chain.clone(),
+        path_params: vec![PathParam {
+            name: PLUGIN_BINDING_ID.to_owned(),
+            value: binding.to_text(),
+        }],
         principal: request.principal.clone(),
         if_match: None,
         idempotency: request.idempotency.clone(),
@@ -453,13 +472,22 @@ mod tests {
         assert_eq!(code_of(&a).as_deref(), Some("outcome_unknown"));
     }
 
-    /// A change route's dispatch: the bucket chain plus the plugin binding, the change's operation and body.
+    /// The binding the change requests name, as text.
+    fn bd() -> String {
+        BindingId::from_bytes([0xbd; 16]).unwrap().to_text()
+    }
+
+    fn param(name: &str, value: &str) -> PathParam {
+        PathParam {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    /// A change route's dispatch: the bucket chain, the plugin binding as field 6, the change's operation and body.
     fn change_request(home: [u8; 16], tenant: [u8; 16], verb: Verb) -> DispatchRequest {
         let mut r = request(home, tenant);
-        r.target_chain.push(ScopeRef {
-            kind: ScopeKind::PluginBinding as i32,
-            id: vec![0xbd; 16],
-        });
+        r.path_params = vec![param(PLUGIN_BINDING_ID, &bd())];
         let (op, body) = match verb {
             Verb::Enable => (ENABLE_OPERATION, &b""[..]),
             Verb::Disable => (DISABLE_OPERATION, &br#"{"teardown":"drain"}"#[..]),
@@ -479,8 +507,8 @@ mod tests {
     }
 
     /// S2.7 task 3 slice 3, ALLOW: a principal of the bucket's own tenant is forwarded once per change, with the inner
-    /// operation, the four-entry chain and the body verbatim, no If-Match and no authority; CP-019's 200 with this
-    /// namespace's T1 reference is answered as it is.
+    /// operation, the `[tenant, namespace, bucket]` chain, the binding's canonical field 6 and the body verbatim, no
+    /// If-Match and no authority; CP-019's 200 with this namespace's T1 reference is answered as it is.
     #[test]
     fn s27c_the_buckets_tenant_change_is_forwarded_and_answered() {
         for verb in [Verb::Enable, Verb::Disable] {
@@ -497,14 +525,17 @@ mod tests {
             assert_eq!(sent[0].operation, verb.inner_operation());
             assert_eq!(sent[0].body, req.body);
             assert_eq!(sent[0].target_chain, req.target_chain);
+            assert_eq!(sent[0].target_chain.len(), 3);
+            assert_eq!(sent[0].path_params, [param(PLUGIN_BINDING_ID, &bd())]);
             assert!(sent[0].authority.is_none() && sent[0].if_match.is_none());
         }
     }
 
     /// S2.7 task 3 slice 3, DENY (tenancy): another tenant's principal and a system principal are the concealed 404
-    /// and nothing is forwarded; an If-Match is 412 and a chain without the binding (or naming a zero one) is malformed,
-    /// forwarding nothing; a 200 carrying another tenant's T1 stream, and a 201 (not the route's success), are outcome
-    /// unknown.
+    /// and nothing is forwarded; an If-Match is 412, a chain other than `[tenant, namespace, bucket]` is malformed, and
+    /// a field 6 that names no well-formed binding (missing, another name, another kind's ID, a non-canonical or
+    /// unparseable text, two entries) is the concealed 404, each forwarding nothing; a 200 carrying another tenant's T1
+    /// stream, and a 201 (not the route's success), are outcome unknown.
     #[test]
     fn s27c_another_tenant_a_bad_chain_or_a_foreign_answer_is_refused() {
         for verb in [Verb::Enable, Verb::Disable] {
@@ -524,9 +555,37 @@ mod tests {
             let mut r = change_request(TENANT, TENANT, verb);
             r.target_chain.pop();
             assert_eq!(change(&r, &fwd, verb).status, 400);
+            // a fourth scope (the retired ScopeKind 4 form) is no chain this route takes
             let mut r = change_request(TENANT, TENANT, verb);
-            r.target_chain[3].id = vec![0; 16];
+            r.target_chain.push(ScopeRef {
+                kind: 4,
+                id: vec![0xbd; 16],
+            });
             assert_eq!(change(&r, &fwd, verb).status, 400);
+            let upper = bd().to_uppercase().replacen("BD_", "bd_", 1);
+            assert_ne!(upper, bd(), "the non-canonical case must differ");
+            for params in [
+                vec![],
+                vec![param("binding_id", &bd())],
+                vec![param(PLUGIN_BINDING_ID, &bd().replacen("bd_", "cb_", 1))],
+                vec![param(PLUGIN_BINDING_ID, "bd_zzzzzzzzzzzzzzzzzzzzzzzzzz")],
+                vec![param(PLUGIN_BINDING_ID, &upper)],
+                vec![param(PLUGIN_BINDING_ID, "bd_0")],
+                vec![
+                    param(PLUGIN_BINDING_ID, &bd()),
+                    param(PLUGIN_BINDING_ID, &bd()),
+                ],
+            ] {
+                let mut r = change_request(TENANT, TENANT, verb);
+                r.path_params = params;
+                let a = change(&r, &fwd, verb);
+                assert_eq!(
+                    (a.status, code_of(&a).as_deref()),
+                    (404, Some("not_found")),
+                    "{verb:?} {:?}",
+                    r.path_params
+                );
+            }
             assert!(fwd.sent.borrow().is_empty(), "{verb:?}");
             for answer in [
                 changed(OTHER_TENANT),

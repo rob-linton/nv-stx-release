@@ -6,7 +6,7 @@
   "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 20 nv-stx-agent serves today (19 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
   "path_params": {
     "challenge_id": { "type": "string", "pattern": "^lt_[0-9a-hjkmnp-tv-z]{26}$" },
-    "binding_id": { "type": "string", "pattern": "^(cb|bd)_[0-9a-hjkmnp-tv-z]{26}$" },
+    "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
     "principal_id": { "type": "string", "pattern": "^pr_[0-9a-hjkmnp-tv-z]{26}$" },
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
@@ -17,6 +17,7 @@
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
     "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" },
     "bucket_id": { "type": "string", "pattern": "^bk_[0-9a-hjkmnp-tv-z]{26}$" },
+    "plugin_binding_id": { "type": "string", "pattern": "^bd_[0-9a-hjkmnp-tv-z]{26}$" },
     "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" }
   },
   "routes": [
@@ -2159,7 +2160,7 @@
     {
       "operation": "namespaces.buckets.plugin_bindings.enable",
       "method": "POST",
-      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{binding_id}/enable",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/enable",
       "authorities": ["cluster"],
       "class": { "kind": "product_dispatch", "role": "product_admin" },
       "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.enable" },
@@ -2176,7 +2177,7 @@
       "audit_code": 108,
       "response_schema": "PluginBindingChanged",
       "openapi": {
-        "summary": "Enable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; binding_id is the plugin binding's bd_ ID. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. The binding's pinned installation is checked again as on create: absent is the concealed 404; not Enabled, floored, of another release or schema, or no longer allowing a subscribed hook is 422 MGT_FIELD_INVALID, nothing written. A storage node with no staged release refuses 503 EXT_PROVIDER_MISSING. Otherwise the binding is desired enabled, Active when its release is staged on the node, else Pending: a new generation, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.enabled row. A binding already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body; no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "summary": "Enable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, a sub-resource of the bucket: it is dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. A Suspended binding is 409 EXT_BINDING_SUSPENDED, nothing written: the host's reason is cleared by the host, never by an enable. The binding's pinned installation is checked again as on create: absent is the concealed 404; not Enabled, floored, of another release or schema, or no longer allowing a subscribed hook is 422 MGT_FIELD_INVALID, nothing written. A storage node with no staged release refuses 503 EXT_PROVIDER_MISSING. Otherwise the binding is desired enabled, Active when its release is staged on the node, else Pending: a new generation, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.enabled row. A binding already enabled at that state is not changed (no new generation); the answer still carries its audit reference. No body; no If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
         "success": { "status": 200, "description": "The binding's generation after the enable (unchanged when it was already enabled)" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
       }
@@ -2184,7 +2185,7 @@
     {
       "operation": "namespaces.buckets.plugin_bindings.disable",
       "method": "POST",
-      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{binding_id}/disable",
+      "path_template": "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings/{plugin_binding_id}/disable",
       "authorities": ["cluster"],
       "class": { "kind": "product_dispatch", "role": "product_admin" },
       "action": { "fixed": "mgmt:namespaces.buckets.plugin_bindings.disable" },
@@ -2202,7 +2203,7 @@
       "request_schema": "PluginBindingDisable",
       "response_schema": "PluginBindingChanged",
       "openapi": {
-        "summary": "Disable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; binding_id is the plugin binding's bd_ ID. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. The body names the teardown: drain (no in-flight work exists yet, so the binding is Disabled at once); cancel, the cancel of in-flight work, is 501 ERR_FEATURE_PLANNED. Needs no installation, release or staged provider: a new generation, desired disabled with mode drain, effective Disabled, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.disabled row; the bucket's put.admit plan no longer runs the binding. A binding already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
+        "summary": "Disable a plugin binding of a bucket (S2.7 task 3 slice 3; SEAM-16 §3.7.3; SEAM-17 INV-MGT-50; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 then CP-019 in storage). Cluster authority only; plugin_binding_id is the plugin binding's bd_ ID, a sub-resource of the bucket: it is dispatched as a path parameter beside the [tenant, namespace, bucket] chain, never as a scope, and a malformed one is the concealed 404 before anything is dispatched. The bucket owner only: anyone else, an absent bucket, another tenant's, or a binding the bucket does not have is the concealed 404, with nothing written. The body names the teardown: drain (no in-flight work exists yet, so the binding is Disabled at once); cancel, the cancel of in-flight work, is 501 ERR_FEATURE_PLANNED. Needs no installation, release or staged provider: a new generation, desired disabled with mode drain, effective Disabled, the bucket's binding set generation advanced and binding.changed in the same transaction, with its T1 ext.binding.disabled row; the bucket's put.admit plan no longer runs the binding. A binding already disabled is not changed; the answer still carries its audit reference. Nothing is erased. No If-Match (a tag sent is ignored); Idempotency-Key is required, and a replay answers the first 200",
         "success": { "status": 200, "description": "The binding's generation after the disable (unchanged when it was already disabled)" },
         "problems": [400, 401, 403, 404, 409, 413, 421, 422, 500, 501, 503]
       }

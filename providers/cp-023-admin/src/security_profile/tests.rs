@@ -88,6 +88,7 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
         request_id: RID.to_vec(),
         operation: "namespaces.security_profile.update".into(),
         target_chain: chain(),
+        path_params: Vec::new(),
         if_match,
         body: body.as_bytes().to_vec(),
         deadline_unix_ms: 1_800_000_002_000,

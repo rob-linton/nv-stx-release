@@ -161,7 +161,15 @@ fn send_rid(
     rid: [u8; 16],
     body: Vec<u8>,
 ) -> DispatchResponse {
-    let req = request(OP_EVALUATE, rid, body);
+    send_req(s, origin, rid, &request(OP_EVALUATE, rid, body))
+}
+
+fn send_req(
+    s: &mut Session<'_, Deps>,
+    origin: &DispatchOrigin,
+    rid: [u8; 16],
+    req: &DispatchRequest,
+) -> DispatchResponse {
     let mut out = Vec::new();
     for p in split_dispatch(
         &rid,
@@ -494,6 +502,34 @@ fn s421_a_body_over_the_cap_or_naming_another_request_is_refused_before_any_read
     assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
     assert_eq!(d.counts(), (0, 0, 0));
     // PRESERVE: the same body under its own request ID is answered
+    let r = rq(fresh(), TENANT, NS_A, GEN);
+    assert!(matches!(
+        answered(&evaluate_as(&mut s, &host(), &r), &r),
+        Answer::Allow { .. }
+    ));
+}
+
+/// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): field 6 is never an evaluate input. DENY: an
+/// evaluate dispatch carrying a path parameter is `ERR_MALFORMED_MESSAGE` before any read, even with a body that would
+/// be allowed. PRESERVE: the same body with no field 6 is the ALLOW, at the body's `[tenant, namespace]`.
+#[test]
+fn s27c_path_params_never_reach_the_evaluate() {
+    let (l, d) = (launch(), deps());
+    d.bind(TENANT, NS_A, 0x11, ROLE_NAMESPACE_ADMIN, Vec::new());
+    let mut s = opened(&l, &d);
+    let rid = fresh();
+    let mut req = request(
+        OP_EVALUATE,
+        rid,
+        encode_request(&rq(rid, TENANT, NS_A, GEN)),
+    );
+    req.path_params = vec![nv_stx_mgmt_api::dispatch::PathParam {
+        name: "plugin_binding_id".into(),
+        value: "bd_0123456789abcdefghjkmnpqrs".into(),
+    }];
+    let resp = send_req(&mut s, &host(), rid, &req);
+    assert_eq!(detail_code(&resp), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(d.counts(), (0, 0, 0));
     let r = rq(fresh(), TENANT, NS_A, GEN);
     assert!(matches!(
         answered(&evaluate_as(&mut s, &host(), &r), &r),
