@@ -64,6 +64,8 @@ fn request(operation: &str, body: &str) -> DispatchRequest {
         }),
         if_match: None,
         principal_state_generation: 7,
+        path_params: Vec::new(),
+        query: Vec::new(),
     }
 }
 
