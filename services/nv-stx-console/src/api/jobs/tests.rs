@@ -98,6 +98,7 @@ fn device(node: &str, actions: &[&str], state: &str) -> RegisteredDevice {
         observed_roles: Vec::new(),
         role_assignment: false,
         roles_as_of_unix_ms: None,
+        key_epoch: 1,
     }
 }
 

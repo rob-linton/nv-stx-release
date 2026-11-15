@@ -98,6 +98,65 @@ pub struct PolicySnapshot {
     /// An absent key is never a pair. On a non-folder kind an absent answer is a failed read (OD-AUZ-28 (b)), and
     /// SEAM-03 `PolicyStateAnswer::check_against` refuses it at decode, before a snapshot exists.
     pub guards: PolicyGuardSet,
+    /// S4.7 slice 3: the [`Self::namespace_member`]'s namespace role bindings read in the same snapshot (SEAM-03
+    /// `PolicyStateAnswer.role_bindings`), or `None` when not served. Their writes bump `NsPolicy` (every stripe) or
+    /// `BucketPolicy(b)` (§3.12), both already in [`Self::guards`] for a bucket decision.
+    pub role_grants: Option<RoleGrants>,
+}
+
+/// S4.7 slice 3: what [`role_allows`] reads beside the snapshot: the member's verified home and its own active
+/// namespace role bindings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleGrants {
+    /// The member's home, from the verified credential answer (never a default).
+    pub home: nv_stx_types::principal::PrincipalHome,
+    /// The member's own bindings in the snapshot's namespace.
+    pub bindings: Vec<crate::rbac::HeldBinding>,
+}
+
+/// S4.7 slice 3 (SEAM-14 §3.9, §3.11.1): whether a role binding, rather than ownership, allows `req` on a bucket: only
+/// on the snapshot's bucket, only for the snapshot's verified member, decided by
+/// [`crate::rbac::effective_permission`] for the bucket's namespace over the built-in catalogue (`namespace.admin`
+/// holds the bucket limits). No trusted time reaches the decision, so a binding with any time bound grants nothing
+/// (never read as unbounded); an S3 access key is assurance 1 and gives no reason.
+#[must_use]
+pub fn role_allows(req: &AuthzRequest, snap: &PolicySnapshot) -> bool {
+    use crate::rbac::{Condition, Permission, PrincipalView, effective_permission};
+    let (AuthzTarget::Bucket(b), Some(grants)) = (&req.target, &snap.role_grants) else {
+        return false;
+    };
+    if snap.bucket.as_ref() != Some(b) || snap.namespace_member != Some(req.principal) {
+        return false;
+    }
+    let timeless: Vec<crate::rbac::HeldBinding> = grants
+        .bindings
+        .iter()
+        .filter(|g| {
+            g.not_after_ns.is_none()
+                && !g
+                    .conditions
+                    .iter()
+                    .any(|c| matches!(c, Condition::NotBefore(_) | Condition::NotAfter(_)))
+        })
+        .cloned()
+        .collect();
+    let p = PrincipalView {
+        id: req.principal,
+        home: grants.home,
+        active: true,
+        assurance: 1,
+        active_tenant_root_of: None,
+    };
+    let target = crate::rbac::AuthzTarget {
+        action: req.action.clone(),
+        tenant: snap.scope.tenant,
+        namespace: snap.scope.namespace,
+        reason_given: false,
+    };
+    matches!(
+        effective_permission(&p, &target, &timeless, 0),
+        Permission::Allow(_)
+    )
 }
 
 /// Why a decision denied. Diagnostic only: it is never shown to the caller, and how a deny is rendered (including
@@ -529,6 +588,8 @@ impl OwnerOnlyEvaluator {
                 match &snap.bucket_owner {
                     None => Deny(DenyReason::OwnerUnknown),
                     Some(owner) if *owner == req.principal => Allow,
+                    // S4.7 slice 3: a namespace.admin binding of the member allows the bucket limits too
+                    Some(_) if role_allows(req, snap) => Allow,
                     Some(_) => Deny(DenyReason::NotOwner),
                 }
             }
@@ -646,6 +707,7 @@ mod ct_auz_64 {
     /// [`effect_raw`] uses the snapshot as it is.
     fn snap(owner: Option<u8>) -> PolicySnapshot {
         PolicySnapshot {
+            role_grants: None,
             scope: scope(NS),
             bucket: Some(bucket(BKT)),
             policy_generation: gen7(),

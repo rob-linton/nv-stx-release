@@ -98,6 +98,25 @@ fn code_of(s: CoreUpgradeState) -> Option<StateCode> {
     StateCode::ALL.into_iter().find(|c| c.name() == s.as_str())
 }
 
+/// Whether an upgrade's latest record is one an after-start pass still moves (`installing`, `restarting`,
+/// `committing`): what the readiness driver keeps passing for (S2.3 G1). A record that does not decode is `false`: the
+/// pass refuses it too, and the next view's pass logs it.
+pub(crate) fn pending(frames: &[Frame]) -> bool {
+    let mut latest: HashMap<[u8; 16], StateCode> = HashMap::new();
+    for f in frames.iter().filter(|f| f.record_type == rec::RECORD_TYPE) {
+        let Ok(r) = rec::decode(&f.payload, f.payload_version) else {
+            return false;
+        };
+        latest.insert(*r.upgrade_id.as_bytes(), r.state);
+    }
+    latest.values().any(|s| {
+        matches!(
+            s,
+            StateCode::Committing | StateCode::Installing | StateCode::Restarting
+        )
+    })
+}
+
 /// The records to append now, in order, each with whether it enters `committing` (the gate's start). `Err(())` when a
 /// `0x8041` record does not decode (the journal store is read-only by then).
 pub(crate) fn due(
@@ -211,6 +230,9 @@ pub(crate) mod tests {
     }
 
     impl PlanSources for Facts {
+        fn target_identity(&self, _: &PlanInputs<'_>) -> Check {
+            Check::Pass("test double".to_owned())
+        }
         fn cpu_bsp_abi(&self, _: &PlanInputs<'_>) -> Check {
             Check::Pass("test double".to_owned())
         }
@@ -416,6 +438,9 @@ pub(crate) mod tests {
     /// The product's sources with a given updater journal (the real one is a fixed path).
     struct NoSourcesWith(UpdaterProgress);
     impl PlanSources for NoSourcesWith {
+        fn target_identity(&self, i: &PlanInputs<'_>) -> Check {
+            NoSources.target_identity(i)
+        }
         fn cpu_bsp_abi(&self, i: &PlanInputs<'_>) -> Check {
             NoSources.cpu_bsp_abi(i)
         }

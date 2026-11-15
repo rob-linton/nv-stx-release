@@ -117,7 +117,7 @@ pub(in crate::exec) fn route_wiring<'a>(
 ) -> (
     &'a DriveSet<XfsStore>,
     StoreScope,
-    Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
+    Option<crate::exec::ec::EcWiring<'a>>,
     nv_stx_object_io::pipeline::put::StripePlan<'a>,
 ) {
     let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
@@ -125,15 +125,43 @@ pub(in crate::exec) fn route_wiring<'a>(
     let h = 0;
     let home = scopes[h].1.clone();
     let plan = ec.then(|| {
-        let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
-        let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
-            .unwrap()
-            .unwrap();
-        crate::exec::ec::plan(&setup, &*bed.set, &scopes, h, placement)
-            .expect("six pools take a 4+2 stripe")
+        let w = ec_wiring(bed, ctx, &scopes, h, placement, None);
+        assert!(w.coded.is_some(), "six pools take a 4+2 stripe");
+        w
     });
     let stripe = drive_plan(&*bed.set, scopes, h, DEFAULT_STRIPE);
     (&*bed.set, home, plan, stripe)
+}
+
+/// Rob q125: a PD `max-replicas` reader that reports a fixed count (`None`: unreadable), as a test injects one.
+pub(in crate::exec) struct FixedReplicas(pub(in crate::exec) Option<u64>);
+
+impl crate::ec::PdReplicas for FixedReplicas {
+    fn max_replicas(&self) -> Option<u64> {
+        self.0
+    }
+}
+
+/// The EC wiring the PUT arm builds (`exec::ec::wiring`) under `ec_layout = "4+2"` with the test coder injected, PD's
+/// `max-replicas` reported as `replicas`, over `scopes` from home `h`, each copy pool's RECLAIM scope minted as the arm
+/// mints it (`store_scope` under RECLAIM).
+pub(in crate::exec) fn ec_wiring<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    scopes: &[(DriveId, StoreScope)],
+    h: usize,
+    placement: u64,
+    replicas: Option<u64>,
+) -> crate::exec::ec::EcWiring<'a> {
+    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let mut setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
+        .unwrap()
+        .unwrap();
+    setup.replicas = Arc::new(FixedReplicas(replicas));
+    crate::exec::ec::wiring(&setup, &*bed.set, scopes, h, placement, |pool| {
+        let p = bed.pools.iter().find(|p| p.id == *pool)?;
+        super::super::store_scope(&p.allocations, ctx, CAP, StoreOps::RECLAIM)
+    })
 }
 
 /// S4.12 review M1: the whole object at `key` (`len` bytes) read through a GET engine with the test coder injected,
@@ -237,7 +265,22 @@ async fn put_fed_held(
             s.write(w, &mut rids).await.unwrap();
         }
     }
-    let ready = s.finish().unwrap();
+    // q79 slice 3 option (a), ruling condition 1 (raw carriers only): a held session the EC plan superseded hands no
+    // record over, so no OBJECT_META v7/v8 carrier and no CRC entry is ever built for an erasure-coded body
+    let ready = if held {
+        let (ready, deferred) = s.finish_deferred().unwrap();
+        assert!(
+            deferred.is_none() || !ec,
+            "an erasure-coded body is never held: no carrier, no entry"
+        );
+        assert!(
+            deferred.is_none(),
+            "harness: held is only exercised under EC"
+        );
+        ready
+    } else {
+        s.finish().unwrap()
+    };
     let on = |rs: &[DurabilityReceipt]| -> Vec<DriveId> {
         rs.iter().map(|r| r.locator.pool_id).collect()
     };
@@ -337,6 +380,7 @@ async fn publish_ready(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            copies: ready.copies(),
             release: None,
         },
     )
@@ -1056,6 +1100,7 @@ async fn put_into(
             quota: None,
             retention: Default::default(),
             ec: ready.ec(),
+            copies: ready.copies(),
             release: None,
         },
     )
@@ -1065,7 +1110,7 @@ async fn put_into(
 }
 
 /// Every record each of `bed`'s pools holds, by pool, from CP-014's own segment scan (no metadata row is read).
-async fn on_pools(bed: &Bed) -> Vec<Vec<RecordId>> {
+pub(in crate::exec) async fn on_pools(bed: &Bed) -> Vec<Vec<RecordId>> {
     let ctx = ctx();
     let mut out = Vec::new();
     for p in &bed.pools {
@@ -1685,4 +1730,882 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     for (i, (req, _)) in objects.iter().enumerate().skip(3) {
         reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
     }
+}
+
+/// S4.4 slice 1 (WP-D3-04 task 3): the CP-017 planner decides whether the reclaimer compacts. The S4.3 bed (five plain
+/// PUTs in one segment of pool 0, three DELETEd through the exec DELETE arm) under the product reclaimer's passes:
+/// - HELD: under a policy whose byte bucket is empty (burst 0), the mostly-dead segment is proposed every pass and
+///   deferred every pass: nothing is relocated, the source's file stays, and the survivors keep their records in it.
+/// - TAKEN: the same reclaimer switched to the default policy compacts it (two live records relocated) and a later
+///   pass reclaims the source (its file is gone) and both survivors read back exact.
+///
+/// Oracles independent of the planner: CP-014's segment scan (the source still holds the survivors while held) and the
+/// source's file on the pool. Falsifier: with the planner ignored, the held passes relocate 2 and unlink the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compaction() {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed("s44-planner");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(300_000)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5B))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s44-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let pool0 = store_scope_only(&bed.pools[0], &ctx);
+    let all: Vec<RecordId> = objects.iter().flat_map(|(_, r)| r.clone()).collect();
+    let before = bed.set.scan_segments(&pool0).await.unwrap();
+    let source: Vec<_> = before
+        .iter()
+        .filter(|s| s.records.iter().any(|r| all.contains(&r.record_id)))
+        .collect();
+    assert_eq!(source.len(), 1, "harness: the five PUTs share one segment");
+    let source = source[0].segment;
+    let source_file = bed.roots[0]
+        .0
+        .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &bed.pools[0].allocations[0].id,
+            &source.segment_id,
+        ));
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x65, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x66, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let passes = |n: usize| {
+        let (reclaim, md, bed) = (&reclaim, &md, &bed);
+        async move {
+            let mut total = crate::exec::reclaim::ReclaimRun::default();
+            for _ in 0..n {
+                let run = reclaim
+                    .run_once(md, &*bed.set, |ctx, cap| {
+                        bed.pools
+                            .iter()
+                            .filter_map(|p| {
+                                Some((
+                                    super::super::store_scope(
+                                        &p.allocations,
+                                        ctx,
+                                        cap,
+                                        StoreOps::READ,
+                                    )?,
+                                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .await;
+                total.relocated_records += run.relocated_records;
+                total.unlinked_segments += run.unlinked_segments;
+                total.compact_candidates += run.compact_candidates;
+                total.compact_deferred += run.compact_deferred;
+            }
+            total
+        }
+    };
+    let held = passes(4).await;
+    assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
+    assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
+    assert!(
+        held.compact_candidates >= 1 && held.compact_deferred == held.compact_candidates,
+        "HELD: proposed and deferred: {held:?}"
+    );
+    assert!(source_file.exists(), "HELD: the source's file stays");
+    let survivors: Vec<RecordId> = objects
+        .iter()
+        .skip(3)
+        .flat_map(|(_, r)| r.clone())
+        .collect();
+    let still = bed.set.scan_segments(&pool0).await.unwrap();
+    let in_source = still
+        .iter()
+        .find(|s| s.segment == source)
+        .expect("HELD: the source is still scanned");
+    for r in &survivors {
+        assert!(
+            in_source.records.iter().any(|s| s.record_id == *r),
+            "HELD: a survivor's record is still in the source"
+        );
+    }
+    reclaim.set_compaction(CompactionPolicy::default());
+    let taken = passes(4).await;
+    assert_eq!(taken.relocated_records, 2, "TAKEN: the two live records");
+    assert_eq!(
+        taken.unlinked_segments, 1,
+        "TAKEN: the source, and no other"
+    );
+    assert!(!source_file.exists(), "TAKEN: the source's file is gone");
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
+
+// ---- EC-PLAIN-CASE (Rob q125): the PUTs under `ec_layout` that are not erasure-coded are m + 1 = 3 full copies ----
+
+/// EC-PLAIN-CASE (local measurement): a pseudo-random body of `len` bytes (xorshift64 from `seed`), so no 16-byte window
+/// of it repeats and a window's count on disk is its copies.
+pub(in crate::exec) fn ec_plain_body(len: usize, seed: u64) -> Vec<u8> {
+    let mut x: u64 = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// EC-PLAIN-CASE (local measurement): a pool of `bed` whose namespace allocation no placement ran for
+/// (`WriteGate::not_placed`), so `write_scopes` leaves it out while it stays open and readable, as a pool at high-water or
+/// not placed for this namespace does. The node still has `bed.pools.len()` pool roots (the start's `parse_layout` bound).
+pub(in crate::exec) fn not_placed_for_writes(bed: &mut Bed, i: usize) {
+    for a in &mut bed.pools[i].allocations {
+        a.gate = Arc::new(placement::WriteGate::not_placed(std::time::Instant::now()));
+    }
+}
+
+/// EC-PLAIN-CASE: [`route_wiring`] without its six-pool assertion, the EC wiring as the PUT arm builds it
+/// (`exec::ec::wiring`: its stripe `None` when fewer pools than k + m take the namespace's writes, its copies `None`
+/// when fewer than m + 1 do), PD's `max-replicas` reported as `replicas`, and the scopes' count.
+pub(in crate::exec) fn route_wiring_any<'a>(
+    bed: &'a Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    placement: u64,
+    replicas: Option<u64>,
+) -> (
+    &'a DriveSet<XfsStore>,
+    StoreScope,
+    Option<crate::exec::ec::EcWiring<'a>>,
+    nv_stx_object_io::pipeline::put::StripePlan<'a>,
+    usize,
+) {
+    let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
+    let n = scopes.len();
+    let h = 0;
+    let home = scopes[h].1.clone();
+    let w = ec_wiring(bed, ctx, &scopes, h, placement, replicas);
+    let stripe = drive_plan(&*bed.set, scopes, h, DEFAULT_STRIPE);
+    (&*bed.set, home, Some(w), stripe, n)
+}
+
+/// Every byte of every file under `dir`, concatenated.
+fn ec_plain_bytes(dir: &std::path::Path, out: &mut Vec<u8>) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            ec_plain_bytes(&p, out);
+        } else {
+            out.extend_from_slice(&std::fs::read(&p).unwrap());
+        }
+    }
+}
+
+/// How often `needle` occurs in `hay`.
+fn ec_plain_count(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+/// A GET's result in one word: `ok`, `mismatch(<n> bytes)` or `err(<code> <variant>, <n> bytes out)`.
+fn ec_plain_get(got: &[u8], e: Option<GetError>, body: &[u8]) -> String {
+    match e {
+        None if got == body => "ok".to_owned(),
+        None => format!("mismatch({} bytes)", got.len()),
+        Some(e) => {
+            let variant = format!("{e:?}");
+            let variant: String = variant.chars().take(60).collect();
+            format!(
+                "err({} {variant}, {} bytes out)",
+                e.into_error().code(),
+                got.len()
+            )
+        }
+    }
+}
+
+/// EC-PLAIN-CASE: what the object `key` (`body`) published into `md` is on `bed`, each from its own source: coded (a
+/// StripeDescriptor 0x25 row and a directory entry naming a stripe), its data and parity records and each entry's
+/// placements (the RecordDirectory rows), the records on each pool (CP-014's own segment scan), the copies of its bytes
+/// on disk (the most occurrences of any of five 16-byte windows of the body, at offsets 0, len/3, len/2, 2len/3 and
+/// len-16, in every file under the pools' roots: a window that spans a record boundary is not contiguous on disk and
+/// counts 0; a systematic stripe's data members hold the body verbatim too, so 1 is "one copy", with or without
+/// parity), a GET with every pool open, and GETs with pools lost (left out of the GET's scopes and open pools, as the
+/// S4.12 tests lose a pool): every pair of the pools holding its first data record, then all of them (one pool: that
+/// pool).
+#[derive(Debug)]
+pub(in crate::exec) struct Measured {
+    pub(in crate::exec) coded: bool,
+    pub(in crate::exec) descriptors: usize,
+    pub(in crate::exec) data: usize,
+    pub(in crate::exec) parity: usize,
+    /// Each data entry's placements, as pool indexes of `bed`.
+    pub(in crate::exec) placements: Vec<Vec<usize>>,
+    /// The records each pool holds by CP-014's scan.
+    pub(in crate::exec) scanned: Vec<usize>,
+    pub(in crate::exec) copies: usize,
+    pub(in crate::exec) by_window: Vec<usize>,
+    pub(in crate::exec) get: String,
+    pub(in crate::exec) lost: Vec<(Vec<usize>, String)>,
+}
+
+/// [`Measured`] of the object `key` (`body`) published into `md` on `bed`.
+pub(in crate::exec) async fn ec_plain_measure(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+) -> Measured {
+    ec_plain_measure_with(bed, md, key, body, None).await
+}
+
+/// [`ec_plain_measure`]; with `xor`, the records were sealed by [`EcPlainXorSealer`]: the windows are searched as sealed
+/// (each byte XOR `xor`) and the GETs run with [`EcPlainXorOpener`] injected.
+async fn ec_plain_measure_with(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    xor: Option<u8>,
+) -> Measured {
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let k = descriptors
+        .first()
+        .map(|d| u32::from(decode_stripe_descriptor(d.as_bytes()).unwrap().k));
+    let coded = !descriptors.is_empty() && entries.iter().any(|e| e.stripe.is_some());
+    let is_parity = |e: &RecordDirectoryEntry| {
+        e.stripe
+            .as_ref()
+            .is_some_and(|s| k.is_some_and(|k| s.member_index >= k))
+    };
+    let parity = entries.iter().filter(|e| is_parity(e)).count();
+    let data = entries.len() - parity;
+    let pools_of = |e: &RecordDirectoryEntry| -> Vec<usize> {
+        e.placements
+            .iter()
+            .map(|p| {
+                bed.pools
+                    .iter()
+                    .position(|d| d.id.as_slice() == p.pool_id)
+                    .expect("a placement names one of the bed's pools")
+            })
+            .collect()
+    };
+    let placements: Vec<Vec<usize>> = entries
+        .iter()
+        .filter(|e| !is_parity(e))
+        .map(pools_of)
+        .collect();
+    let scanned: Vec<usize> = on_pools(bed).await.iter().map(Vec::len).collect();
+    let mut disk = Vec::new();
+    for r in &bed.roots {
+        ec_plain_bytes(&r.0, &mut disk);
+    }
+    let len = body.len();
+    let windows: Vec<usize> = if len >= 32 {
+        vec![0, len / 3, len / 2, 2 * len / 3, len - 16]
+    } else {
+        vec![0]
+    };
+    let by_window: Vec<usize> = windows
+        .iter()
+        .map(|&o| {
+            let w: Vec<u8> = body[o..(o + 16).min(len)]
+                .iter()
+                .map(|b| b ^ xor.unwrap_or(0))
+                .collect();
+            ec_plain_count(&disk, &w)
+        })
+        .collect();
+    let copies = by_window.iter().copied().max().unwrap_or(0);
+    let rows = || {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let get_of = |lost: Vec<usize>| {
+        let engine = engine(bed, rows());
+        if xor.is_some() {
+            assert!(engine.set_record_opener(Arc::new(EcPlainXorOpener)));
+        }
+        async move {
+            read(
+                &engine,
+                &put_req(len as u64, key),
+                None,
+                scopes_without(&bed.pools, &lost),
+            )
+            .await
+        }
+    };
+    let (got, e) = get_of(Vec::new()).await;
+    let get = ec_plain_get(&got, e, body);
+    // the pools holding the first data record: member 0, or the object's first record
+    let holders = entries
+        .iter()
+        .filter(|e| !is_parity(e))
+        .min_by_key(|e| e.stripe.as_ref().map_or(0, |s| s.member_index))
+        .map(pools_of)
+        .unwrap_or_default();
+    let mut sets: Vec<Vec<usize>> = Vec::new();
+    for (i, a) in holders.iter().enumerate() {
+        for b in &holders[i + 1..] {
+            sets.push(vec![*a, *b]);
+        }
+    }
+    if !holders.is_empty() {
+        sets.push(holders.clone());
+    }
+    let mut lost = Vec::new();
+    for set in sets {
+        let (got, e) = get_of(set.clone()).await;
+        lost.push((set, ec_plain_get(&got, e, body)));
+    }
+    Measured {
+        coded,
+        descriptors: descriptors.len(),
+        data,
+        parity,
+        placements,
+        scanned,
+        copies,
+        by_window,
+        get,
+        lost,
+    }
+}
+
+/// Rob q125's ALLOW and GET-LOSS oracle on `m` for an object of `records` records: acknowledged as 3 full copies, never
+/// coded (no descriptor, no parity); every record's entry has 3 placements on 3 distinct pools (the same 3 for every
+/// record, the home pool first); CP-014's scan finds the `records` records on each of those 3 pools and nothing on any
+/// other; 3 copies of the body's bytes on disk; a GET reads it back exactly with every pool open and with every pair of
+/// its 3 pools lost, and is refused with all 3 lost.
+pub(in crate::exec) fn assert_three_copies(m: &Measured, records: usize, what: &str) {
+    assert!(
+        !m.coded && m.descriptors == 0 && m.parity == 0,
+        "{what}: never coded: {m:?}"
+    );
+    assert_eq!(m.data, records, "{what}: its records: {m:?}");
+    let holders = m.placements.first().cloned().unwrap_or_default();
+    assert_eq!(holders.len(), 3, "{what}: 3 placements: {m:?}");
+    assert!(
+        holders[0] != holders[1] && holders[1] != holders[2] && holders[0] != holders[2],
+        "{what}: on 3 distinct pools: {m:?}"
+    );
+    assert!(
+        m.placements.iter().all(|p| *p == holders),
+        "{what}: every record on the same 3 pools: {m:?}"
+    );
+    for (i, n) in m.scanned.iter().enumerate() {
+        let want = if holders.contains(&i) { records } else { 0 };
+        assert_eq!(*n, want, "{what}: CP-014's scan of pool {i}: {m:?}");
+    }
+    assert_eq!(m.copies, 3, "{what}: 3 copies of its bytes on disk: {m:?}");
+    assert!(
+        m.by_window.iter().all(|&c| c == 0 || c == 3),
+        "{what}: every window found 3 times (or spans a record boundary): {m:?}"
+    );
+    assert_eq!(m.get, "ok", "{what}: GET: {m:?}");
+    assert_eq!(m.lost.len(), 4, "{what}: three pairs and all three: {m:?}");
+    for (lost, got) in &m.lost {
+        if lost.len() < 3 {
+            assert_eq!(got, "ok", "{what}: GET with pools {lost:?} lost: {m:?}");
+        } else {
+            assert!(
+                got.starts_with("err("),
+                "{what}: GET with all 3 pools lost is refused: {m:?}"
+            );
+        }
+    }
+}
+
+/// EC-PLAIN-CASE (a), at the product's own record size, on the object-io session layer as `route_put` drives it: a
+/// whole-object PUT of 16 MiB + 1 byte (one byte past k x the 4 MiB record size) under `ec_layout = "4+2"` on six
+/// pools. `exec::ec::limits` asks `ec_limits`, which answers `MultiStripe`, so the stripe is not taken and (Rob q125)
+/// the copy plan is (`route_put`: `set_copies` in place of `set_stripe`). ALLOW and GET-LOSS: 5 records, each 3 full
+/// copies on pools 0, 1 and 2, read back with any 2 of them lost. Before q125 it was 1 copy and failed with its pool
+/// lost (the route itself, at a scaled record size: `put_tests`' `ec_plain_case_a_route_*`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ec_plain_case_a_full_size_session_multistripe() {
+    const BIG: usize = (16 << 20) + 1;
+    let bed = bed("ecp-a-full");
+    let ctx = ctx();
+    let body = body_of(BIG);
+    let key = b"ecp-a-full";
+    let req = put_req(BIG as u64, key);
+    assert_eq!(
+        ec_limits(BIG as u64, 4, &EngineLimits::DEFAULT).map(|_| ()),
+        Err(nv_stx_object_io::pipeline::ec::EcPlain::MultiStripe),
+        "harness: one byte past one stripe"
+    );
+    let limits = EngineLimits::DEFAULT;
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let w = ec_wiring(&bed, &ctx, &scopes, 0, 1, None);
+    assert!(w.coded.is_some(), "harness: six pools take a stripe");
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.set_copies(&ctx, w.copies.expect("six pools take 3 copies"))
+            .unwrap(),
+        "a multi-stripe body under the EC layout is copied"
+    );
+    let mut rids = EcIds(Ids(0xA1, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(ready.ec().is_none() && ready.copies().is_some());
+    let md = publish_ready(&ctx, &req, &ready).await;
+    let m = ec_plain_measure(&bed, &md, key, &body).await;
+    assert_three_copies(&m, 5, "(a-full) 16 MiB + 1");
+}
+
+/// The XOR key of [`EcPlainXorSealer`].
+const EC_PLAIN_XOR: u8 = 0x5A;
+
+/// A stand-in for CP-011's sealer (object-io's own `XorSealer` test double): XORs the record with [`EC_PLAIN_XOR`] and
+/// writes the suite 0x0202 and the three key TLVs `check_sealed` requires, so the measurement needs no KMS. The decision
+/// under test (`PutSession::set_ec` refuses any session with a sealer, `put_ec.rs:105`) reads only that a sealer is set.
+struct EcPlainXorSealer;
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for EcPlainXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv,
+        };
+        buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: vec![0x4B; 40],
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            // nonce and tag (28 bytes), reserved bytes zero (SEAM-04 §3.10)
+            value: [vec![0x33; 28], vec![0; 4]].concat(),
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+/// The pools' representation registry for [`EcPlainXorSealer`]'s records: CP-014's raw baseline and encryption 0x0202
+/// v1, as `cp011::Cp011Repr` registers AES-256-GCM v1 in a `provider-cp-011` build's pool stores.
+struct EcPlainSealedRepr;
+
+impl nv_stx_format::record::ReprRegistry for EcPlainSealedRepr {
+    fn accepts(&self, field: nv_stx_format::record::ReprField, code: u16, version: u16) -> bool {
+        BaselineRepr.accepts(field, code, version)
+            || (field == nv_stx_format::record::ReprField::Encryption
+                && code == 0x0202
+                && version == 1)
+    }
+}
+
+/// [`bed`] whose six stores take [`EcPlainSealedRepr`] (a `provider-cp-011` build's pools take sealed records).
+fn ec_plain_sealed_bed(tag: &str) -> Bed {
+    let Bed { roots, set, pools } = bed(tag);
+    drop(set);
+    let ids = Arc::new(SegIds(AtomicU64::new(1 << 32)));
+    let stores = roots
+        .iter()
+        .zip(&pools)
+        .map(|(r, p)| {
+            let root = std::os::fd::OwnedFd::from(std::fs::File::open(&r.0).unwrap());
+            XfsStore::new(
+                root,
+                XfsStoreConfig {
+                    node: NodeId::from_bytes([8; 16]).unwrap(),
+                    pool_id: p.id,
+                    flush_profile: FlushProfile::XfsBufferedFdatasync,
+                    qualification: Qualification::DevelopmentOnly,
+                    provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+                    record_alignment: 4096,
+                    check_block_size: 4096,
+                    target_size_bytes: 1 << 26,
+                    first_segment_generation: 1,
+                },
+                Arc::clone(&ids) as Arc<dyn SegmentIdSource>,
+                Arc::new(EcPlainSealedRepr),
+            )
+        })
+        .collect();
+    let set = Arc::new(DriveSet::new(stores, DriveConfig::GENERIC).unwrap());
+    for p in &pools {
+        for a in &p.allocations {
+            set.bind_allocation(a.id, p.id).unwrap();
+        }
+    }
+    Bed { roots, set, pools }
+}
+
+/// [`EcPlainXorSealer`]'s opener, injected into the GET engine as storage injects CP-011's.
+struct EcPlainXorOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for EcPlainXorOpener {
+    fn open(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        _header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        buf.iter_mut().for_each(|b| *b ^= EC_PLAIN_XOR);
+        Ok(())
+    }
+}
+
+/// EC-PLAIN-CASE (c), sealed session, on the object-io session layer in `route_put`'s order (in a `provider-cp-011`
+/// build): the encrypted bucket's sealer is built first, then `ec::limits` cuts the one-stripe body (10 MiB + 12345
+/// bytes) into k records, the session is begun sealed, `set_ec` is offered the 4+2 plan and declines it (a sealed
+/// session is written record by record), and (Rob q125) `set_copies` takes the copy plan. The real sealer
+/// (`Cp011Sealer`) needs a live KMS (`cp011_e2e`'s nested nv-stx-kms build), so an XOR sealer and opener stand in
+/// ([`EcPlainXorSealer`]). In a build without `provider-cp-011` (default, generic, dev-gate) the route refuses the PUT
+/// before any byte (`ERR_FEATURE_NOT_INSTALLED`). ALLOW and GET-LOSS: the 4 sealed records are 3 copies of the same
+/// ciphertext on pools 0, 1 and 2 (each sealed once), read back and opened with any 2 of them lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ec_plain_case_c_sealed_session() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ecp-c-sealed");
+    let enc = ctx_for(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+    );
+    let body = body();
+    let key = b"ecp-c-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+        Box::new(EcPlainXorSealer),
+    )
+    .unwrap();
+    assert!(
+        !s.set_ec(&enc, w.coded.unwrap()).unwrap(),
+        "harness: a sealed session is not coded"
+    );
+    assert!(
+        s.set_copies(&enc, w.copies.unwrap()).unwrap(),
+        "a sealed session under the EC layout is copied"
+    );
+    let mut rids = EcIds(Ids(0xC1, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready
+            .receipts()
+            .iter()
+            .all(|r| r.representation.encryption.code == 0x0202),
+        "every record is sealed"
+    );
+    assert!(
+        ready
+            .copies()
+            .unwrap()
+            .extra()
+            .iter()
+            .flatten()
+            .all(|r| r.representation.encryption.code == 0x0202),
+        "every copy is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    let m = ec_plain_measure_with(&bed, &md, key, &body, Some(EC_PLAIN_XOR)).await;
+    assert_three_copies(&m, 4, "(c-session) sealed");
+}
+
+/// A whole-object PUT of `body` at `key` written as 3 copies (Rob q125: `exec::ec::copy_plan` from home pool 0, so on
+/// pools 0, 1 and 2) at `record_size`, published into `md` beside the PUTs before it, at generation
+/// `[generation; 16]`, with record, lease, commit and event IDs tagged `tag`. Returns the request and its record IDs
+/// (the oracle: its own receipts).
+async fn put_copied_into(
+    bed: &Bed,
+    md: &Mem,
+    key: &[u8],
+    body: &[u8],
+    record_size: u64,
+    tag: u8,
+    generation: u8,
+) -> (PutRequest, Vec<RecordId>) {
+    let ctx = ctx();
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let mut req = put_req(body.len() as u64, key);
+    req.generation = InternalGenerationId::from_bytes([generation; 16]).unwrap();
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &EngineLimits {
+            record_size,
+            ..EngineLimits::DEFAULT
+        },
+        StagingLeaseId::from_bytes(id16(0x41, tag)).unwrap(),
+    )
+    .unwrap();
+    let plan = crate::exec::ec::copy_plan(2, &*bed.set, &scopes, 0).unwrap();
+    assert!(s.set_copies(&ctx, plan).unwrap());
+    let mut rids = EcIds(Ids(tag, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let records: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    let sha = *ready.sha256();
+    let commit = CommitId::from_bytes(id16(0x61, tag)).unwrap();
+    let verdict = ready
+        .verdict(commit, [0x5A; 16], body.len() as u64, &sha)
+        .unwrap();
+    publish(
+        md,
+        &PublishRequest {
+            tso_ordered: false,
+            ctx: &ctx,
+            put: &req,
+            verdict: &verdict,
+            commit_id: commit,
+            manifest_id: ManifestId::from_bytes(id16(0x71, tag)).unwrap(),
+            receipts: ready.receipts(),
+            inline: ready.inline(),
+            etag: b"\"e\"".to_vec(),
+            committed_at_ns: i64::from(tag),
+            placement_generation: 1,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes(id16(0xA3, tag)).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes(id16(0x22, tag)).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes(id16(0x23, tag)).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes(id16(0x24, tag)).unwrap()),
+            answered: false,
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            writer: None,
+            quota: None,
+            retention: Default::default(),
+            ec: None,
+            copies: ready.copies(),
+            release: None,
+        },
+    )
+    .await
+    .unwrap();
+    (req, records)
+}
+
+/// Each of `records` is on exactly the pools `on` by CP-014's scan, and on no other.
+fn on_exactly(pools: &[Vec<RecordId>], records: &[RecordId], on: &[usize], what: &str) {
+    for r in records {
+        let holders: Vec<usize> = (0..pools.len()).filter(|i| pools[*i].contains(r)).collect();
+        assert_eq!(holders, on, "{what}: the pools holding {r:?}");
+    }
+}
+
+/// Rob q125 DELETE: a copied object leaves no copy behind. ALLOW: a 2-record object written as 3 copies (pools 0, 1, 2)
+/// is deleted through the exec DELETE arm's commit (`serve::delete_commit`), then the product reclaimer's passes, each
+/// pool swept under its own scopes: every copy of both records is gone from all three pools by CP-014's own scan (the
+/// row is retired once and every pool's segment holding a copy is unlinked). PRESERVE, in the same passes: a live
+/// copied object keeps all three copies of its records and reads back exact, and with any 2 of its pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q125_deleting_a_copied_object_frees_every_copy_and_keeps_a_live_ones() {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed_sized("q125-del", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    // two records of 1.25 MiB, written as one batch: each object's batch fills its own 3 MiB segment on each pool, so
+    // the deleted object's segments hold nothing live
+    let gone_body = body_of(5 << 19);
+    let rs = 5 << 18;
+    let live_body: Vec<u8> = gone_body.iter().rev().copied().collect();
+    let (gone_req, deleted) =
+        put_copied_into(&bed, &md, b"q125-gone", &gone_body, rs, 0xE5, 0x31).await;
+    let (live_req, live) =
+        put_copied_into(&bed, &md, b"q125-live", &live_body, rs, 0xE6, 0x32).await;
+    assert_eq!(
+        (deleted.len(), live.len()),
+        (2, 2),
+        "harness: 2 records each"
+    );
+    let before = on_pools(&bed).await;
+    on_exactly(
+        &before,
+        &deleted,
+        &[0, 1, 2],
+        "harness: the object to delete",
+    );
+    on_exactly(&before, &live, &[0, 1, 2], "harness: the live object");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    let c = ctx();
+    tokio::task::block_in_place(|| {
+        super::super::delete_commit(
+            &md,
+            &tokio::runtime::Handle::current(),
+            None,
+            &reclaim,
+            &sealer,
+            CAP,
+            &DeleteRequest {
+                ctx: &c,
+                bucket: gone_req.bucket,
+                key: &gone_req.key,
+                generation: gone_req.generation,
+                commit_id: CommitId::from_bytes(id16(0x65, 0xD5)).unwrap(),
+                handoff_event_id: OutboxEventId::from_bytes(id16(0x66, 0xD5)).unwrap(),
+                now_ns: 0,
+                removed_event_id: None,
+                versioning: None,
+                marker_generation: None,
+                withdraw: &[],
+                withdraw_ids: &[],
+                withdraw_chunks: &[],
+            },
+        )
+    })
+    .expect("the DELETE commits");
+    let unlinked = reclaim_passes(&bed, &md, &reclaim).await;
+    let after = on_pools(&bed).await;
+    on_exactly(&after, &deleted, &[], "a deleted copied object");
+    on_exactly(&after, &live, &[0, 1, 2], "a live copied object");
+    assert_eq!(
+        unlinked, 3,
+        "the segment of its 2 records on each of its 3 pools, and no other, was unlinked"
+    );
+    let engine = engine(&bed, md);
+    reads_back(
+        &bed,
+        &engine,
+        &live_req,
+        &live_body,
+        "the live copied object",
+    )
+    .await;
+    for lost in [[0, 1], [0, 2], [1, 2]] {
+        let (got, e) = read(&engine, &live_req, None, scopes_without(&bed.pools, &lost)).await;
+        assert!(e.is_none() && got == live_body, "lost {lost:?}: {e:?}");
+    }
+    let (got, e) = read(&engine, &gone_req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(got.is_empty() && e.is_some(), "the deleted object is gone");
+}
+
+/// Rob q125 GET failover on a checksum failure. ALLOW: a one-record object written as 3 copies (pools 0, 1, 2) whose
+/// first copy is corrupt on disk (one flipped byte) reads back exact from the next copy, whole and by a range; with the
+/// first two corrupt, from the third. DENY: with all three corrupt it is refused with the last copy's
+/// answer, CP-014's `PF_CHECKSUM_MISMATCH` (a corrupt one-copy record's answer today), and no byte of it is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q125_a_corrupt_copy_fails_over_to_the_next_and_three_corrupt_release_nothing() {
+    let bed = bed("q125-rot");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body_of((2 << 20) + 777);
+    let (req, records) = put_copied_into(&bed, &md, b"q125-rot", &body, 4 << 20, 0xE7, 0x33).await;
+    assert_eq!(records.len(), 1, "harness: one record");
+    let engine = engine(&bed, md);
+    let at = 65536 + 100;
+    for (n, root) in bed.roots.iter().take(3).enumerate() {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+        assert!(e.is_none() && got == body, "{n} copies corrupt: {e:?}");
+        let (got, e) = read(
+            &engine,
+            &req,
+            Some((at, at + 4096)),
+            scopes_without(&bed.pools, &[]),
+        )
+        .await;
+        assert!(
+            e.is_none() && got == body[at..at + 4096],
+            "{n} copies corrupt, a range: {e:?}"
+        );
+        corrupt(root);
+    }
+    // the last copy's answer, as a corrupt one-copy record's today: CP-014's own block check refuses it
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(got.is_empty(), "{} bytes released", got.len());
+    let e = e.expect("all three copies corrupt: refused");
+    assert!(matches!(e, GetError::Store(_)), "{e:?}");
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH
+    );
 }
