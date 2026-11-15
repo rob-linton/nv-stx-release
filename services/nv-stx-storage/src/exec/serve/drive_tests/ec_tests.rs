@@ -3358,12 +3358,20 @@ async fn s412b_a1_deny_a_multi_stripe_put_without_gather_budget_is_slowdown_and_
     }
 }
 
+/// A3 (dropped GET): a read of this record, once counted, signals the `Notify` and waits for one permit.
+type ReadGate = (
+    RecordId,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Semaphore>,
+);
+
 /// A3: the GET's store, counting every record read (`read_record` and `read_record_for_seal`) and failing reads of the
 /// records in `lost` with `PF_CHECKSUM_MISMATCH` (as a corrupt member's read fails), over the bed's drive set.
 struct CountingStore {
     inner: Arc<DriveSet<XfsStore>>,
     reads: Mutex<Vec<RecordId>>,
     lost: Mutex<Vec<RecordId>>,
+    gate: Mutex<Option<ReadGate>>,
 }
 
 impl CountingStore {
@@ -3401,6 +3409,11 @@ impl EncodedStore for CountingStore {
         buf: &'b mut [u8],
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         self.note(req.record_id)?;
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some((_, hit, release)) = gate.filter(|g| g.0 == req.record_id) {
+            hit.notify_one();
+            let _ = release.acquire().await.map(|p| p.forget());
+        }
         self.inner.read_record(scope, req, buf).await
     }
 
@@ -3452,6 +3465,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
         inner: Arc::clone(&bed.set),
         reads: Mutex::new(Vec::new()),
         lost: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
     });
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
@@ -3536,6 +3550,101 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
             "(3) PRESERVE {what}: a lost member was read: {read:?}"
         );
     }
+}
+
+/// S4.12b A3 follow-up (XO MAJOR, 15 Nov 2026; the A3 PRESERVE failure under load): a GET dropped while one of its
+/// windows rebuilds a stripe issues no member read after the drop. Data member 0 of stripe 1 is lost, so its windows
+/// are rebuilt from members 1, 2, 3 and parity 0, read one after another (`EcStripe::data`). The range spans data members
+/// 0 and 1, so the GET streams its windows through the read stages with readahead (a one-window GET reads in place on
+/// the caller's task instead). The read of member 2 is held at the store; the GET is dropped (its task aborted, so its
+/// session's `live` is cleared); the held read is let go. DENY: no member read reaches the store after the drop (before the fix the rebuild went on to member 3 and the
+/// parity: wasted disk reads and coder work for bytes nobody reads, competing with live GETs). ALLOW: the same GET
+/// not dropped reads back exact, with the same members.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop() {
+    let bed = bed("s412b-a3-drop");
+    let body = body_of(33 << 20);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a3-drop", &body, 0xB6).await;
+    let rs = (33usize << 20).div_ceil(12);
+    let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    let store = Arc::new(CountingStore {
+        inner: Arc::clone(&bed.set),
+        reads: Mutex::new(Vec::new()),
+        lost: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
+    });
+    let slots = nv_stx_kernel::resources::buffers::HostPool::new(
+        nv_stx_kernel::resources::buffers::PoolConfig {
+            slots: 8,
+            slot_bytes: crate::pools::GET_SLOT_BYTES,
+            align: 64,
+        },
+    )
+    .unwrap();
+    let engine = Arc::new(GetEngine::start(
+        Snaps(md),
+        Arc::clone(&store),
+        slots,
+        ReadConfig {
+            read_workers: 2,
+            verify_workers: 2,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    ));
+    assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    let all = || scopes_without(&bed.pools, &[]);
+    // a range across stripe 1's data members 0 (record 4, lost) and 1: more than one window, so it streams
+    let range = (4 * rs + 10, 6 * rs - 10);
+    let id = |r: &RecordId| *r.as_bytes();
+
+    // ALLOW: not dropped, the rebuild reads back exact
+    store.take(&[data[4]]);
+    let (got, e) = read(&engine, &req, Some(range), all()).await;
+    assert!(e.is_none() && got == body[range.0..range.1], "ALLOW: {e:?}");
+    let allowed = store.take(&[data[4]]);
+    assert!(
+        allowed.contains(&id(&data[6])),
+        "ALLOW: the rebuild read member 2: {allowed:?}"
+    );
+
+    // DENY: hold member 2's read, drop the GET while it is held, then let it go
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    *store.gate.lock().unwrap() = Some((data[6], Arc::clone(&hit), Arc::clone(&release)));
+    let get = {
+        let (engine, req, scopes) = (Arc::clone(&engine), req.clone(), all());
+        tokio::spawn(async move {
+            let _ = read(&engine, &req, Some(range), scopes).await;
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), hit.notified())
+        .await
+        .expect("the rebuild reached member 2");
+    get.abort();
+    let joined = tokio::time::timeout(Duration::from_secs(10), get).await;
+    if joined.is_err() {
+        release.add_permits(64);
+        panic!("the GET's task could not be dropped while its member read was held");
+    }
+    let before = store.take(&[data[4]]);
+    assert!(
+        before.contains(&id(&data[6])),
+        "member 2's read was issued before the drop: {before:?}"
+    );
+    *store.gate.lock().unwrap() = None;
+    // every held read goes (a second rebuilding window of the same record may be held at member 2 too)
+    release.add_permits(64);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = store.take(&[data[4]]);
+    assert!(
+        after.is_empty(),
+        "DENY: a dropped GET's rebuild issued member reads after the drop: {:?}",
+        after.iter().map(|i| i[1]).collect::<Vec<_>>()
+    );
 }
 
 // ---- S4.12 B1: multipart parts of one stripe are coded; their parity is reclaimed with them (plan review M-2) -------

@@ -378,7 +378,9 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
             Err(e) => return Err(e),
         }
     }
-    let data = stripe.data(store, index, &win.generation).await?;
+    let data = stripe
+        .data(store, index, &win.generation, &win.live)
+        .await?;
     let bytes = data.frags.get(index).ok_or(GetError::Internal)?;
     serve_rebuilt(pool, win, bytes)
 }
@@ -408,7 +410,9 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
             Err(e) => return Err(e),
         }
     }
-    let data = stripe.data(store, index, &win.generation).await?;
+    let data = stripe
+        .data(store, index, &win.generation, &win.live)
+        .await?;
     let escrow = data
         .escrow
         .as_ref()
@@ -438,12 +442,15 @@ pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
 
 impl EcStripe {
     /// The stripe's `k` data fragments (unpadded): rebuilt once, from any `k` usable members other than `lost`, and
-    /// shared by every window of the stripe.
+    /// shared by every window of the stripe. `live` is the window's GET (`Window::live`): once that GET has failed or
+    /// been dropped, no further member is read (S4.12b A3, 15 November 2026: a refused or dropped GET's in-flight
+    /// window went on reading members for bytes nobody reads, disk reads and coder work competing with live GETs).
     async fn data<S: EncodedStore>(
         &self,
         store: &S,
         lost: usize,
         generation: &InternalGenerationId,
+        live: &std::sync::atomic::AtomicBool,
     ) -> Result<Arc<Rebuilt>, GetError> {
         if let Some(d) = self.rebuilt.lock().map_err(|_| GetError::Internal)?.clone() {
             return Ok(d);
@@ -479,6 +486,10 @@ impl EcStripe {
                 missing.push(i);
                 continue;
             };
+            // as `fetch` does for a window of a gone GET: no read, and the result is discarded at the emitter (R7)
+            if !live.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(GetError::Backpressure);
+            }
             match read_member(store, scope, member, self, i).await {
                 Some((mut b, e)) => {
                     if escrow.is_none() {
