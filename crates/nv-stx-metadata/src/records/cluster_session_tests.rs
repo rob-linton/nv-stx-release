@@ -7,6 +7,7 @@ const T0: u64 = 1_800_000_000_000;
 const HASH: [u8; 32] = [0xA5; 32];
 const SID: [u8; 16] = [0x51; 16];
 const TENANT: [u8; 16] = [0x61; 16];
+const COMMIT: [u8; 16] = [0x3C; 16];
 
 fn session() -> ClusterSessionRecord {
     ClusterSessionRecord {
@@ -35,7 +36,12 @@ fn session() -> ClusterSessionRecord {
             group_id: vec![0x47; 16],
             expires_at_ms: T0 + 3_600_000,
         }],
+        commit_id: COMMIT.to_vec(),
     }
+}
+
+fn commit(b: [u8; 16]) -> CommitId {
+    CommitId::from_bytes(b).unwrap()
 }
 
 fn index() -> CredentialHashIndexRecord {
@@ -126,10 +132,46 @@ fn a_malformed_session_is_refused() {
     r.revoke_reason = 2;
     r.absolute_expires_at_ms = T0 + 24 * 3_600_000;
     assert!(encode_body(&r).is_ok());
-    // R4: an unknown field appended is refused, never stripped
+    // R4: an unknown field appended (25, after commit_id's 24) is refused, never stripped
     let mut extra = encode_body(&session()).unwrap();
-    extra.extend_from_slice(&[0xC0, 0x01, 0x01]);
+    extra.extend_from_slice(&[0xC8, 0x01, 0x01]);
     assert!(decode_body::<ClusterSessionRecord>(&extra).is_err());
+}
+
+/// nv-stx5's ruling (b), field 24. ALLOW: a row naming its 16-byte CommitId round-trips and records exactly that commit.
+/// DENY: a commit identity that is all zero, 15 or 17 bytes is malformed (refused on write and on read); another
+/// CommitId is not recorded. PRESERVE: a row from before the field (no tag 24 on the wire) decodes and checks, as "no
+/// commit identity", and never matches a reconcile.
+#[test]
+fn the_session_commit_identity_is_a_valid_commit_id_or_none() {
+    let s = session();
+    let b = encode_body(&s).unwrap();
+    assert_eq!(decode_body::<ClusterSessionRecord>(&b).unwrap(), s);
+    assert!(s.records_commit(&commit(COMMIT)));
+    assert!(!s.records_commit(&commit([0x3D; 16])));
+
+    for bad_id in [vec![0; 16], vec![0x3C; 15], vec![0x3C; 17]] {
+        let mut r = session();
+        r.commit_id = bad_id.clone();
+        assert!(encode_body(&r).is_err(), "len {}", bad_id.len());
+        // the same body arriving from the store (encoded behind the check's back) is refused on read too
+        let raw = prost::Message::encode_to_vec(&r);
+        assert!(decode_body::<ClusterSessionRecord>(&raw).is_err());
+    }
+
+    let mut old = session();
+    old.commit_id.clear();
+    let b = encode_body(&old).unwrap();
+    // an empty field puts no tag 24 on the wire: the bytes are exactly a pre-field row's (key 0xC2 0x01, length, 16 B)
+    assert_eq!(b.len() + 19, encode_body(&session()).unwrap().len());
+    assert!(
+        encode_body(&session())
+            .unwrap()
+            .ends_with(&[[0xC2, 0x01, 0x10].as_slice(), COMMIT.as_slice()].concat())
+    );
+    let got = decode_body::<ClusterSessionRecord>(&b).unwrap();
+    assert!(got.commit_id.is_empty());
+    assert!(!got.records_commit(&commit(COMMIT)));
 }
 
 /// DENY: an index of another kind or a short hash, and a principal of an unknown kind, an unknown state (0, 4) or state

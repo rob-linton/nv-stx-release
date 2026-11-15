@@ -735,6 +735,7 @@ fn x_deletes(
                 &sealer,
                 [0x5A; 16],
                 &DeleteRequest {
+                    bypass_governance: false,
                     ctx,
                     bucket,
                     key: &key,
@@ -787,7 +788,7 @@ fn x_deletes(
 /// withdrew it.
 #[test]
 fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_restart() {
-    use crate::exec::serve::kept_bucket_gate;
+    use crate::exec::serve::{kept_bucket_gate, kept_versioning_gate};
     for older in [false, true] {
         let mem = Mem::default();
         let scope = live().scope;
@@ -813,6 +814,11 @@ fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_res
         let held = start_window(&map, &locked, scope);
         // (checked last, after the restart's outcome) a DeleteBucket of BUCKET now
         let delete_bucket = kept_bucket_gate(&locked.given_up, tid(BUCKET));
+        // S6.25 slice 1 (review M1) DENY: a PutBucketVersioning while W is kept is refused uncommitted (retryable), so
+        // no later PUT can be published past W under versioning and W's replay never calls it Superseded
+        let e = kept_versioning_gate(&locked.given_up, tid(BUCKET)).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_CONFLICT, "older {older}");
+        assert_eq!(e.effect(), nv_stx_errors::Effect::None, "older {older}");
         // the lock holder's DELETE of k1 on X, answered
         let listed = x_deletes(&mem, &locked.given_up, &reader.ctx, b"k1", head);
         assert_eq!(read_back(&mem, &reader, b"k1"), None, "older {older}");
@@ -845,6 +851,8 @@ fn s623_m4_an_own_delete_after_a_kept_refused_write_stays_deleted_across_the_res
             "older {older}: a DeleteBucket while W was kept would have dropped it"
         );
         assert!(kept_bucket_gate(&locked.given_up, tid(BUCKET)).is_ok());
+        // S6.25 slice 1 ALLOW: nothing kept any more, so the versioning change may commit
+        assert!(kept_versioning_gate(&locked.given_up, tid(BUCKET)).is_ok());
     }
 }
 

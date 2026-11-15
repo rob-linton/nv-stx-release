@@ -605,9 +605,10 @@ fn the_manifest_has_the_approved_shape() {
 /// F1 (EX-D0-04 generic host, SEAM-19 §3.4): cp-023's and authn-reference's releases each pack their account's
 /// `sysusers.d` fragment, the bytes of `packaging/providers/<instance>/sysusers.d/nv-stx-provider.conf` read from the
 /// tree here (not the `include_bytes!` the producer uses), listed 0444 in `files[]` at the path `nv-stx-helper` reads:
-/// `nv_stx_config::core_layout::RELEASE_SYSUSERS`, read from that crate's source because xtask may not link it. cp-020's
-/// release, whose unit the helper never starts, packs none. Which accounts the helper requires, with which groups, is
-/// the helper's own test (`nv-stx-helper` `install_tests`).
+/// `nv_stx_config::core_layout::RELEASE_SYSUSERS`, read from that crate's source because xtask may not link it.
+/// cp-020's release packs none, so an installed older helper (which refuses a cp-020 fragment) still installs it; the
+/// helper creates `nvstx-cp020` at cp-020's Start. Which accounts the helper requires, with which groups, is the
+/// helper's own test (`nv-stx-helper` `release_sysusers_tests`).
 #[test]
 fn the_release_packs_its_sysusers_fragment() {
     let src = std::fs::read_to_string(tree("crates/nv-stx-config/src/core_layout.rs")).unwrap();

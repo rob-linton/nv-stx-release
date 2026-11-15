@@ -591,3 +591,29 @@ fn s627_a_set_refuses_duplicate_or_no_pools_and_joins_on_drop() {
     assert!(DriveSet::<Pool>::new(Vec::new(), DriveConfig::GENERIC).is_err());
     drop(set(&[&fake(B)]));
 }
+
+/// D36 #110 follow-up (measurement only): a job written through a drive records, in the caller's open Dispatch, its
+/// admission wait, its queue wait and its run as one call each (`drive.admit`, `drive.queue`, `drive.run`), and the
+/// write itself is unchanged; a second job folds into the same three lines.
+#[tokio::test]
+async fn d36_a_drive_job_records_its_admit_queue_and_run_lines() {
+    let a = fake(A);
+    let s = set(&[&a]);
+    crate::exec::spans::open();
+    assert!(s.write(A, job(2)).await.receipts.is_ok());
+    assert!(s.write(A, job(1)).await.receipts.is_ok());
+    let lines = crate::exec::spans::close();
+    let mut ops: Vec<(&str, u32, u32)> = lines.iter().map(|c| (c.op, c.calls, c.failed)).collect();
+    ops.sort_unstable();
+    assert_eq!(
+        ops,
+        vec![
+            ("drive.admit", 2, 0),
+            ("drive.queue", 2, 0),
+            ("drive.run", 2, 0)
+        ]
+    );
+    // outside a Dispatch nothing is recorded and the write still succeeds
+    assert!(s.write(A, job(1)).await.receipts.is_ok());
+    assert!(crate::exec::spans::close().is_empty());
+}
