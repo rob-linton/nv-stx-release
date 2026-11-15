@@ -13860,69 +13860,10 @@ mod pre_publish_w5 {
 
 #[cfg(feature = "dev-worker")]
 mod cp007_pre_publish {
-    use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
     use nv_stx_errors::ext;
-    use nv_stx_extension::sandbox::local_dev::{self, CandidateInput, LocalDevWorker};
-    use nv_stx_extension_api::dispatch::{
-        CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
-    };
-    use nv_stx_extension_api::errors::ExtError;
-    use nv_stx_extension_api::hooks::{GateOutcome, HookId};
-    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
-    use nv_stx_types::context::RequestContext;
 
     use super::*;
     use crate::exec::pre_publish::PrePublishGate;
-
-    /// Harness: the real CP-007 worker, launched pinned to its bytes, asked `object.pre-publish` over `nvwk/1` with the
-    /// call `nv-stx-plugin dev --serve` makes for a bed's `[dev_gate] pre_publish` (`LocalDevWorker::pre_publish`).
-    /// It stands in for that development-gate hop, which `nv-stx-plugin`'s `dev_pre_publish` tests cover; storage's
-    /// own worker supervisor (`[dev_worker]`) serves metadata gates only and refuses a candidate gate.
-    struct Cp007(Mutex<LocalDevWorker>);
-
-    impl HookDispatcher for Cp007 {
-        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
-            Ok(PlanRef::Empty)
-        }
-        fn metadata_gate(
-            &self,
-            _: &RequestContext,
-            _: HookId,
-            _: MetadataView<'_>,
-            _: Duration,
-        ) -> Result<GateOutcome, ExtError> {
-            panic!("W5 never asks put.admit")
-        }
-        fn pre_publish(
-            &self,
-            _: &RequestContext,
-            hook: HookId,
-            c: CandidateView<'_>,
-            deadline: Duration,
-        ) -> Result<PrePublishOutcome, ExtError> {
-            let text =
-                |b: &[u8]| String::from_utf8(b.to_vec()).map_err(|_| ExtError::ProviderUnavailable);
-            let mut user_metadata = BTreeMap::new();
-            for (n, v) in c.user_metadata {
-                user_metadata.insert(text(n)?, text(v)?);
-            }
-            let input = CandidateInput {
-                bucket: text(c.bucket)?,
-                key: text(c.key)?,
-                size: c.size,
-                content_type: text(c.content_type)?,
-                user_metadata,
-                source_handle: Vec::new(),
-            };
-            self.0
-                .lock()
-                .map_err(|_| ExtError::ProviderUnavailable)?
-                .pre_publish(hook, input, deadline)
-        }
-    }
 
     /// User metadata as (name, value) bytes.
     type Metadata = Vec<(Vec<u8>, Vec<u8>)>;
@@ -14000,10 +13941,18 @@ mod cp007_pre_publish {
             std::env::temp_dir().join(format!("nvstx-storage-s3-8-pp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir(&scratch).unwrap();
-        let worker = local_dev::launch_pinned(&exe, &scratch, Some(digest))
-            .unwrap_or_else(|e| panic!("harness: CP-007 did not start (NO DATA): {e:?}"));
+        // storage's own `[dev_worker]` route: the supervised gate serve.rs installs for `pre_publish = true`
+        let worker = crate::exec::put_admit::supervised_gate(&crate::config::DevWorkerConfig {
+            exe,
+            scratch: scratch.clone(),
+            release_digest: digest,
+            slot: None,
+            committed: false,
+            pre_publish: true,
+        })
+        .unwrap_or_else(|e| panic!("harness: the launcher thread did not start (NO DATA): {e}"));
         let gate = PrePublishGate {
-            gate: Arc::new(Cp007(Mutex::new(worker))),
+            gate: worker,
             package: digest,
             optional: false,
             receipts: None,

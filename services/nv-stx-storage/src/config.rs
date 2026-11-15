@@ -847,6 +847,10 @@ struct DevWorkerValues {
     /// worker serves `put.admit` only, as before.
     #[serde(default)]
     committed: bool,
+    /// S3.8 slice 3: `true` also runs every PutObject's `object.pre-publish` at W5 on this worker (its proposal
+    /// rechecked and prefixed by storage, receipts minted on the bed's own node). Absent or `false`: no pre-publish.
+    #[serde(default)]
+    pre_publish: bool,
 }
 
 /// The key path of the supervised worker's table.
@@ -867,6 +871,8 @@ pub(crate) struct DevWorkerConfig {
     pub(crate) slot: Option<nv_stx_config::worker_slots::SlotUid>,
     /// S3.4: whether the committed feed delivers `object.committed` to this worker too (`[dev_worker] committed`).
     pub(crate) committed: bool,
+    /// S3.8 slice 3: whether this worker also answers `object.pre-publish` at W5 (`[dev_worker] pre_publish`).
+    pub(crate) pre_publish: bool,
 }
 
 /// The validated `[dev_worker]` table; `gate_set` is whether `[dev_gate]` is present too (refused).
@@ -907,6 +913,7 @@ fn dev_worker(
         release_digest: hex_digest(DEV_WORKER_KEY, &v.release_digest)?,
         slot,
         committed: v.committed,
+        pre_publish: v.pre_publish,
     }))
 }
 
