@@ -1717,6 +1717,158 @@ async fn s43_compaction_after_deletes_returns_a_segments_space_and_survivors_rea
     }
 }
 
+/// S4.4 slice 1 (WP-D3-04 task 3): the CP-017 planner decides whether the reclaimer compacts. The S4.3 bed (five plain
+/// PUTs in one segment of pool 0, three DELETEd through the exec DELETE arm) under the product reclaimer's passes:
+/// - HELD: under a policy whose byte bucket is empty (burst 0), the mostly-dead segment is proposed every pass and
+///   deferred every pass: nothing is relocated, the source's file stays, and the survivors keep their records in it.
+/// - TAKEN: the same reclaimer switched to the default policy compacts it (two live records relocated) and a later
+///   pass reclaims the source (its file is gone) and both survivors read back exact.
+///
+/// Oracles independent of the planner: CP-014's segment scan (the source still holds the survivors while held) and the
+/// source's file on the pool. Falsifier: with the planner ignored, the held passes relocate 2 and unlink the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s44_the_cp017_planner_holds_then_admits_a_mostly_dead_segments_compaction() {
+    use crate::exec::audit_sealer::AuditSealer;
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_cp_017_gc::compaction::CompactionPolicy;
+    use nv_stx_object_io::pipeline::delete::DeleteRequest;
+    let bed = bed("s44-planner");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let bodies: Vec<Vec<u8>> = (0..5u8)
+        .map(|i| {
+            body_of(300_000)
+                .iter()
+                .map(|b| b ^ i.wrapping_mul(0x5B))
+                .collect()
+        })
+        .collect();
+    let mut objects = Vec::new();
+    for (i, b) in bodies.iter().enumerate() {
+        let i = u8::try_from(i).unwrap();
+        let key = format!("s44-{i}");
+        objects.push(put_into(&bed, &md, key.as_bytes(), b, false, 0xC8 + i, 0x38 + i).await);
+    }
+    let ctx = ctx();
+    let pool0 = store_scope_only(&bed.pools[0], &ctx);
+    let all: Vec<RecordId> = objects.iter().flat_map(|(_, r)| r.clone()).collect();
+    let before = bed.set.scan_segments(&pool0).await.unwrap();
+    let source: Vec<_> = before
+        .iter()
+        .filter(|s| s.records.iter().any(|r| all.contains(&r.record_id)))
+        .collect();
+    assert_eq!(source.len(), 1, "harness: the five PUTs share one segment");
+    let source = source[0].segment;
+    let source_file = bed.roots[0]
+        .0
+        .join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &bed.pools[0].allocations[0].id,
+            &source.segment_id,
+        ));
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.set_compaction(CompactionPolicy {
+        burst_bytes: 0,
+        ..CompactionPolicy::default()
+    });
+    let sealer = AuditSealer::new([1; 16], None, None, crate::stamp::tests::ANY);
+    for (n, (req, _)) in objects.iter().take(3).enumerate() {
+        let tag = 0xD8 + u8::try_from(n).unwrap();
+        tokio::task::block_in_place(|| {
+            super::super::delete_commit(
+                &md,
+                &tokio::runtime::Handle::current(),
+                None,
+                &reclaim,
+                &sealer,
+                CAP,
+                &DeleteRequest {
+                    ctx: &ctx,
+                    bucket: req.bucket,
+                    key: &req.key,
+                    generation: req.generation,
+                    commit_id: CommitId::from_bytes(id16(0x65, tag)).unwrap(),
+                    handoff_event_id: OutboxEventId::from_bytes(id16(0x66, tag)).unwrap(),
+                    now_ns: 0,
+                    removed_event_id: None,
+                    versioning: None,
+                    marker_generation: None,
+                    withdraw: &[],
+                    withdraw_ids: &[],
+                    withdraw_chunks: &[],
+                },
+            )
+        })
+        .expect("the DELETE commits");
+    }
+    let passes = |n: usize| {
+        let (reclaim, md, bed) = (&reclaim, &md, &bed);
+        async move {
+            let mut total = crate::exec::reclaim::ReclaimRun::default();
+            for _ in 0..n {
+                let run = reclaim
+                    .run_once(md, &*bed.set, |ctx, cap| {
+                        bed.pools
+                            .iter()
+                            .filter_map(|p| {
+                                Some((
+                                    super::super::store_scope(
+                                        &p.allocations,
+                                        ctx,
+                                        cap,
+                                        StoreOps::READ,
+                                    )?,
+                                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                                ))
+                            })
+                            .collect()
+                    })
+                    .await;
+                total.relocated_records += run.relocated_records;
+                total.unlinked_segments += run.unlinked_segments;
+                total.compact_candidates += run.compact_candidates;
+                total.compact_deferred += run.compact_deferred;
+            }
+            total
+        }
+    };
+    let held = passes(4).await;
+    assert_eq!(held.relocated_records, 0, "HELD: nothing relocated");
+    assert_eq!(held.unlinked_segments, 0, "HELD: nothing unlinked");
+    assert!(
+        held.compact_candidates >= 1 && held.compact_deferred == held.compact_candidates,
+        "HELD: proposed and deferred: {held:?}"
+    );
+    assert!(source_file.exists(), "HELD: the source's file stays");
+    let survivors: Vec<RecordId> = objects
+        .iter()
+        .skip(3)
+        .flat_map(|(_, r)| r.clone())
+        .collect();
+    let still = bed.set.scan_segments(&pool0).await.unwrap();
+    let in_source = still
+        .iter()
+        .find(|s| s.segment == source)
+        .expect("HELD: the source is still scanned");
+    for r in &survivors {
+        assert!(
+            in_source.records.iter().any(|s| s.record_id == *r),
+            "HELD: a survivor's record is still in the source"
+        );
+    }
+    reclaim.set_compaction(CompactionPolicy::default());
+    let taken = passes(4).await;
+    assert_eq!(taken.relocated_records, 2, "TAKEN: the two live records");
+    assert_eq!(
+        taken.unlinked_segments, 1,
+        "TAKEN: the source, and no other"
+    );
+    assert!(!source_file.exists(), "TAKEN: the source's file is gone");
+    let engine = engine(&bed, md);
+    for (i, (req, _)) in objects.iter().enumerate().skip(3) {
+        reads_back(&bed, &engine, req, &bodies[i], "a surviving object").await;
+    }
+}
+
 // ---- EC-PLAIN-CASE (Rob q125): the PUTs under `ec_layout` that are not erasure-coded are m + 1 = 3 full copies ----
 
 /// EC-PLAIN-CASE (local measurement): a pseudo-random body of `len` bytes (xorshift64 from `seed`), so no 16-byte window
