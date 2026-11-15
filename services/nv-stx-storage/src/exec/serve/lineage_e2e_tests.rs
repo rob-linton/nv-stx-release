@@ -537,7 +537,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// One real CP-014 pool over a plain directory under `mount` (`POOL.desc`, `t/`, the namespace's allocation and its
-/// `ALLOC.desc`, as `bed-pool-init` lays them out), opened by CP-014's `bed_plain_dir` lifecycle.
+/// `ALLOC.desc`, as the bed's pool initialiser lays them out), opened by CP-014's `bed_plain_dir` lifecycle.
 async fn open_pool(mount: &Path) -> Result<OpenPool, String> {
     use nv_stx_cp_014_xfs_store::discovery::HostRoots;
     use nv_stx_cp_014_xfs_store::lane::allocation_dir;
