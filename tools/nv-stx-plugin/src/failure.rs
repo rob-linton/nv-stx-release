@@ -19,6 +19,9 @@ use std::path::Path;
 pub(crate) struct Failure {
     pub(crate) kind: ErrorKind,
     pub(crate) detail: String,
+    /// What already happened when it failed: `none` for every command but `core bootstrap|update`, whose failures after
+    /// the install or the deployment exit with that effect's code (SEAM-20 §3.26).
+    pub(crate) effect: Effect,
 }
 
 impl Failure {
@@ -26,6 +29,16 @@ impl Failure {
         Failure {
             kind,
             detail: detail.into(),
+            effect: Effect::None,
+        }
+    }
+
+    /// A failure after a side effect (`core bootstrap|update`): `effect` is `committed` or `unknown`.
+    pub(crate) fn after(kind: ErrorKind, effect: Effect, detail: impl Into<String>) -> Self {
+        Failure {
+            kind,
+            detail: detail.into(),
+            effect,
         }
     }
 
@@ -73,10 +86,10 @@ impl Failure {
         }
     }
 
-    /// The process exit code. Every failure here happens before any visible side effect, so the effect is `none`.
+    /// The process exit code for the kind and the effect (`none` unless built by [`Failure::after`]).
     pub(crate) fn exit(&self) -> u8 {
         // `None` is unreachable: only (cancelled, committed) has no exit (SEAM-20 §3.26); a failure never exits 0
-        exit_code(self.kind, Effect::None).unwrap_or(1)
+        exit_code(self.kind, self.effect).unwrap_or(1)
     }
 }
 
