@@ -1482,10 +1482,13 @@ pub struct ClusterBootstrapGrant {
     commit: crate::id::CommitId,
     minted_by: ServiceInstanceRef,
     deadline: nv_stx_errors::Deadline,
+    tenant: Option<crate::id::TenantId>,
 }
 
 impl ClusterBootstrapGrant {
     /// The kernel's constructor (P9 9b-2); its caller checked that `minted_by` is an admitted storage instance.
+    /// `tenant` is `None` for the latch steps and the latched first tenant for T1's tenant rows (P9 9b-3; nv-stx5's
+    /// SEAM-03 ruling of 13 November 2026: the tenant comes from the scope, never from a row).
     // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
     #[cfg(feature = "mint-context")]
     pub fn mint(
@@ -1494,13 +1497,19 @@ impl ClusterBootstrapGrant {
         commit: crate::id::CommitId,
         minted_by: ServiceInstanceRef,
         deadline: nv_stx_errors::Deadline,
+        tenant: Option<crate::id::TenantId>,
     ) -> Self {
         Self {
             statement_digest,
             commit,
             minted_by,
             deadline,
+            tenant,
         }
+    }
+    /// (P9 9b-3) The latched first tenant T1's tenant rows are written for; `None` for the latch steps.
+    pub fn tenant(&self) -> Option<crate::id::TenantId> {
+        self.tenant
     }
     /// The verified statement's payload digest (nv-stx-identity `payload_digest`) the steps act for.
     pub fn statement_digest(&self) -> [u8; 32] {

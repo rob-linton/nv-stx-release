@@ -12,7 +12,7 @@ use nv_stx_types::generation::{
 };
 use nv_stx_types::id::NodeId;
 
-use super::LocalDevPlacement;
+use super::{HomeBasis, LocalDevPlacement, pick_home};
 
 const GIB: u64 = 1 << 30;
 const NS: OpaqueNamespaceRef = OpaqueNamespaceRef::new([0x0a; 16]);
@@ -234,4 +234,74 @@ fn refuses_empty_or_overflowing_requests_and_relocation() {
         LocalDevPlacement.propose_relocation(&reloc, &inv),
         Err(PlacementError::RelocationUnsupported)
     );
+}
+
+/// A pool of `usable` GiB with `free` GiB free on node 1.
+fn sized(b: u8, usable: u64, free: u64) -> PoolCapacityView {
+    PoolCapacityView {
+        pool: OpaquePoolRef::new([b; 16]),
+        node: node_id(1),
+        state: PoolState::Active,
+        usable_bytes: usable * GIB,
+        free_bytes: free * GIB,
+    }
+}
+
+/// The home index of `pools` (each `None` = unknown) at every cursor `0..4n`, with its basis.
+fn homes(pools: &[Option<PoolCapacityView>]) -> Vec<(usize, HomeBasis)> {
+    (0..4 * pools.len())
+        .map(|c| {
+            let p = pick_home(pools.len(), |i| pools.get(i).copied().flatten(), GIB, c);
+            (p.index, p.basis)
+        })
+        .collect()
+}
+
+#[test]
+fn equal_pools_rotate_exactly_as_the_plain_rotation() {
+    let pools = [
+        Some(sized(1, 100, 60)),
+        Some(sized(2, 100, 60)),
+        Some(sized(3, 100, 60)),
+    ];
+    for (c, (index, basis)) in homes(&pools).into_iter().enumerate() {
+        assert_eq!((index, basis), (c % 3, HomeBasis::Headroom));
+    }
+}
+
+#[test]
+fn unequal_mounts_send_every_home_to_the_pool_with_most_headroom() {
+    // 100 GiB with 90 free (headroom 69 GiB after the 1 GiB write) beside 1 TiB with 900 free (about 694 GiB)
+    let pools = [Some(sized(1, 100, 90)), Some(sized(2, 1024, 900))];
+    assert!(homes(&pools).iter().all(|&h| h == (1, HomeBasis::Headroom)));
+    // within the 10% band both share the rotation again: 71 vs 69 GiB headroom
+    let pools = [Some(sized(1, 100, 90)), Some(sized(2, 100, 92))];
+    let got: Vec<usize> = homes(&pools).into_iter().map(|(i, _)| i).collect();
+    assert_eq!(got, [0, 1, 0, 1, 0, 1, 0, 1]);
+}
+
+#[test]
+fn unknown_inactive_or_full_pools_are_never_room() {
+    // the emptiest pool is unknown, draining or past high-water: the known one with room takes every home
+    let mut draining = sized(1, 1024, 1000);
+    draining.state = PoolState::Draining;
+    let full = sized(1, 100, 20); // 80 GiB used: one more GiB passes high-water
+    for other in [None, Some(draining), Some(full)] {
+        let pools = [other, Some(sized(2, 100, 50))];
+        assert!(
+            homes(&pools).iter().all(|&h| h == (1, HomeBasis::Headroom)),
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn no_known_room_falls_back_to_the_plain_rotation() {
+    let full = sized(1, 100, 20);
+    for pools in [[None, None], [Some(full), None], [Some(full), Some(full)]] {
+        for (c, h) in homes(&pools).into_iter().enumerate() {
+            assert_eq!(h, (c % 2, HomeBasis::RoundRobin), "{pools:?}");
+        }
+    }
+    assert_eq!(pick_home(0, |_| None, GIB, 7).index, 0);
 }

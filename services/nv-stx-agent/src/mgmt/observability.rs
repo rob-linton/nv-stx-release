@@ -219,7 +219,9 @@ pub(crate) fn get_route(target: &str, session: &VerifiedSession, host: &ClaimHos
     };
     // S4.22 S2b-2: the export provider's last report is display data; it never changes the entity tag
     let report = host.cp006_export.get();
-    let (view, tag) = store.view(provider_view(host), report.as_ref());
+    // S4.22 S4: each R2 sink's journalled cursor is display data too; it never changes the entity tag
+    let cursors = host.audit_export.as_deref().map(|a| a.cursor_views());
+    let (view, tag) = store.view_with_r2(provider_view(host), report.as_ref(), cursors.as_ref());
     match serde_json::to_vec(&view) {
         Ok(b) => Answer::Tagged(200, b, tag),
         Err(_) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),

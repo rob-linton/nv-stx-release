@@ -18,7 +18,7 @@ message TenantRecord {
   bytes root_principal = 2;          // 16 B PrincipalId, non-zero: the tenant root (SEAM-14 §3.3 L237-244)
   uint32 state = 3;                  // 1 Active, 2 Suspended, 3 Deleted; 0 or any other value is malformed
   uint64 state_generation = 4;       // non-zero; bumped on every state change and root transfer
-  // 5 = name (TenantName; P9 9b-3, nv-stx2 appends it).
+  string name = 5;                   // SEAM-02 §3.3 TenantName, the canonical bytes (P9 9b-3); refused when outside the rule
   // 6..15 = the SEAM-14 root-transfer fields, when written.
-  reserved 5 to 15;
+  reserved 6 to 15;
 }
