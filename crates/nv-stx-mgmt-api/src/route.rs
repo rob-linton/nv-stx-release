@@ -477,12 +477,13 @@ mod tests {
                 ("policy_id", "bp_01h00000000000000000000000")
             ]
         );
-        // appended, never inserted: the last row of the registry
+        // exactly one row carries the operation (its position follows the registry's merge order)
         assert_eq!(
             crate::generated::routes::ROUTES
-                .last()
-                .map(|r| r.operation.0),
-            Some("namespaces.backup_policies.verify")
+                .iter()
+                .filter(|r| r.operation.0 == "namespaces.backup_policies.verify")
+                .count(),
+            1
         );
         assert!(resolve("GET", "/v1/namespaces/ns_x/backup-policies/bp_x/verify").is_none());
     }
