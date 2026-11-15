@@ -843,6 +843,48 @@ fn path_refusal(root: &Path, path: &str) -> Option<String> {
 /// `.json` that a run record lists as a raw file (`is_listed_raw`) is counted apart and not read as a record. Returns
 /// the findings, the number of records read and the number of listed raw files.
 pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
+    collect_gate(root, path, None)
+}
+
+/// The gates `cargo xtask evidence validate --gate <gate>` applies on top of validation (WP-D4-02 task 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Every run record under the path must be able to stand for a production-gate CT
+    /// (`nv_stx_testkit::evidence::production_gate_errors`).
+    Production,
+}
+
+impl Gate {
+    /// The gate a `--gate` value names, if any.
+    pub fn parse(s: &str) -> Option<Self> {
+        (s == "production").then_some(Self::Production)
+    }
+}
+
+/// WP-D4-02 task 4: applies `gate` to one JSON value; true when it was a run record (the only kind a gate reads).
+pub fn gate_check(at: &str, v: &serde_json::Value, gate: Gate, f: &mut Findings) -> bool {
+    if v.get("schema").and_then(|s| s.as_str()) != Some(RUN_RECORD) {
+        return false;
+    }
+    match (gate, nv_stx_testkit::evidence::parse(v)) {
+        (Gate::Production, Ok(r)) => {
+            for e in nv_stx_testkit::evidence::production_gate_errors(&r) {
+                f.err(format!("{at}: production gate: {e}"));
+            }
+        }
+        (Gate::Production, Err(e)) => f.err(format!("{at}: production gate: {e}")),
+    }
+    true
+}
+
+/// `collect` with an optional gate: every run record is also checked against `gate`, and a gated path that holds
+/// no run record is an error (nothing was gated, never a pass).
+pub fn collect_gate(
+    root: &Path,
+    path: &str,
+    gate: Option<Gate>,
+) -> Result<(Findings, usize, usize)> {
+    let mut gated = 0usize;
     let exemptions = load_exemptions(root)?;
     let mut f = Findings::default();
     let listed = listed_raw_files(root, &exemptions, &mut f)?;
@@ -891,7 +933,12 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
                 }
                 n += 1;
                 match v {
-                    Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                    Ok(v) => {
+                        validate_or_exempt(&at, &v, &data, &exemptions, &mut f);
+                        if let Some(g) = gate {
+                            gated += usize::from(gate_check(&at, &v, g, &mut f));
+                        }
+                    }
                     Err(e) => f.err(format!("{at}: not JSON: {e}")),
                 }
             }
@@ -908,7 +955,12 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
                 if names {
                     n += 1;
                     match v {
-                        Ok(v) => validate_or_exempt(&at, &v, &data, &exemptions, &mut f),
+                        Ok(v) => {
+                            validate_or_exempt(&at, &v, &data, &exemptions, &mut f);
+                            if let Some(g) = gate {
+                                gated += usize::from(gate_check(&at, &v, g, &mut f));
+                            }
+                        }
                         Err(e) => f.err(format!("{at}: not JSON: {e}")),
                     }
                 } else if in_evidence {
@@ -946,12 +998,22 @@ pub fn collect(root: &Path, path: &str) -> Result<(Findings, usize, usize)> {
         n += 1;
         crate::benchmark::validate_file(root, &rel(root, p), &read(p)?, &mut f);
     }
+    if gate.is_some() && gated == 0 {
+        f.err(format!(
+            "{path}: --gate given but no run record found; nothing was gated"
+        ));
+    }
     Ok((f, n, raw))
 }
 
 /// Entry point of `cargo xtask evidence validate <path>`: `collect`, then the summary and the report.
 pub fn run(root: &Path, path: &str) -> Result<bool> {
-    let (f, n, raw) = collect(root, path)?;
+    run_gate(root, path, None)
+}
+
+/// `cargo xtask evidence validate [--gate production] <path>`: `run` with an optional gate (WP-D4-02 task 4).
+pub fn run_gate(root: &Path, path: &str, gate: Option<Gate>) -> Result<bool> {
+    let (f, n, raw) = collect_gate(root, path, gate)?;
     #[allow(clippy::print_stdout)]
     {
         println!("evidence validate: {n} record(s), {raw} listed raw file(s) under {path}");
@@ -975,6 +1037,54 @@ mod tests {
             .join(name);
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
     }
+    /// WP-D4-02 task 4 ALLOW: a production-mode card record passes the production gate; other record kinds are not
+    /// read by it.
+    #[test]
+    fn production_gate_allow_a_production_record() {
+        let mut v = fixture("run-record.valid.json");
+        v["target"]["mode"] = serde_json::json!("production");
+        v["dev_limitations"] = serde_json::json!(["single-card"]);
+        let mut f = Findings::default();
+        assert!(gate_check("x", &v, Gate::Production, &mut f));
+        assert!(f.ok(), "{f:?}");
+        let mut m = Findings::default();
+        assert!(!gate_check(
+            "m",
+            &fixture("verification-manifest.valid.json"),
+            Gate::Production,
+            &mut m
+        ));
+        assert!(m.ok());
+        assert_eq!(Gate::parse("production"), Some(Gate::Production));
+        assert_eq!(Gate::parse("prod"), None);
+    }
+
+    /// WP-D4-02 task 4 DENY: the committed valid fixture (a development-mode fsp01 record with a dev-only DOCA) fails
+    /// the production gate, while plain validation still passes it; a committed run record (no mode recorded) fails
+    /// it through `collect_gate`; and a gated path with no run record is an error, never a pass.
+    #[test]
+    fn production_gate_deny_development_records_and_empty_paths() {
+        let v = fixture("run-record.valid.json");
+        assert!(errs(&v).ok());
+        let mut f = Findings::default();
+        assert!(gate_check("x", &v, Gate::Production, &mut f));
+        assert!(f.has("target mode `development`"), "{f:?}");
+        assert!(f.has("doca-3.5.0098-dev-only"), "{f:?}");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let rec = "evidence/runs/dev0-wp-d0-04-t4-03-enable";
+        let (plain, _, _) = collect(&root, rec).unwrap();
+        let (gated, _, _) = collect_gate(&root, rec, Some(Gate::Production)).unwrap();
+        assert!(gated.has("production gate"), "{gated:?}");
+        assert!(plain.ok() || !gated.ok());
+        let (empty, _, _) = collect_gate(
+            &root,
+            "schemas/evidence/fixtures/verification-manifest.valid.json",
+            Some(Gate::Production),
+        )
+        .unwrap();
+        assert!(empty.has("nothing was gated"), "{empty:?}");
+    }
+
     fn errs(v: &serde_json::Value) -> Findings {
         let mut f = Findings::default();
         validate_value("x", v, &mut f);

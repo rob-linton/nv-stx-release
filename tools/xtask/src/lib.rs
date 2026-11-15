@@ -81,6 +81,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
   evidence validate PATH            validate build records and verification manifests (§3.20)
+  evidence validate --gate production PATH
+                                    also refuse any run record that cannot stand for a production-gate CT (WP-D4-02)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -224,7 +226,19 @@ pub fn run(args: &[String]) -> Result<bool> {
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            // WP-D4-02 task 4: `evidence validate [--gate production] [PATH]`
+            if args.get(2).map(String::as_str) == Some("--gate") {
+                let Some(gate) = args.get(3).and_then(|g| evidence::Gate::parse(g)) else {
+                    bail!("evidence validate --gate needs a gate: production")
+                };
+                evidence::run_gate(
+                    &root,
+                    args.get(4).map_or("evidence", String::as_str),
+                    Some(gate),
+                )
+            } else {
+                evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            }
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {

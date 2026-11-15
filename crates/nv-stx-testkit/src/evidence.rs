@@ -932,9 +932,112 @@ pub fn statistics_eligible(r: &RunRecord) -> bool {
         && validate(r).is_valid()
 }
 
+/// The registered `dev_limitations` that mark development-only evidence (WP-D4-02 task 4): a development-mode card, an
+/// unsigned development or debug build, a development-only DOCA, development KMS custody. A record carrying any of them
+/// never stands for a production-gate CT.
+pub const DEVELOPMENT_ONLY: &[&str] = &[
+    "development-mode",
+    "unsigned-development",
+    "debug-build",
+    "doca-3.0.0058-dev-only",
+    "doca-3.5.0098-dev-only",
+    "kms-custody-colocated-dev",
+];
+
+/// WP-D4-02 task 4 (D24 release gate): why a record may not stand for a production-gate CT; empty when it may. A
+/// production-gate CT needs card evidence (`real-card` or `multi-card`, never generic-host, SEAM-01 §3.22) for a CT
+/// (never a qualification record, INV-WS-48), from a target recorded in `production` mode, with no development-only
+/// dev limitation. A missing mode is unproven, so it is refused (fail closed). This is in addition to `validate` and
+/// `satisfies`, which still decide validity, outcome and the card count.
+pub fn production_gate_errors(r: &RunRecord) -> Vec<String> {
+    let mut e = Vec::new();
+    if !matches!(r.level, Level::RealCard | Level::MultiCard) {
+        e.push(format!(
+            "level {:?}: a production-gate CT needs real-card or multi-card evidence",
+            r.level
+        ));
+    }
+    if r.purpose != Purpose::Ct {
+        e.push("a qualification record never stands for a CT (INV-WS-48)".to_owned());
+    }
+    match r.target.as_ref().and_then(|t| t.mode.as_deref()) {
+        Some("production") => {}
+        Some(m) => e.push(format!("target mode `{m}`, not production")),
+        None => e.push("no target mode recorded: production mode is unproven".to_owned()),
+    }
+    for d in &r.dev_limitations {
+        if DEVELOPMENT_ONLY.contains(&d.as_str()) {
+            e.push(format!(
+                "dev limitation `{d}` marks development-only evidence"
+            ));
+        }
+    }
+    e
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WP-D4-02 task 4 ALLOW: a production-mode card record without a development-only limitation stands for a
+    /// production-gate CT (and the development-only list is registered vocabulary, so no entry is a typo).
+    #[test]
+    fn production_gate_allow_a_production_card_record() {
+        for d in DEVELOPMENT_ONLY {
+            assert!(DEV_LIMITATIONS.contains(d), "{d} is not registered");
+        }
+        let mut r = valid();
+        r["target"]["mode"] = json!("production");
+        r["dev_limitations"] = json!(["single-card"]);
+        assert!(verdict(&r).is_valid(), "{:?}", verdict(&r).errors);
+        assert_eq!(
+            production_gate_errors(&parse(&r).unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// WP-D4-02 task 4 DENY: a development-mode target, a missing mode, each development-only limitation, a
+    /// generic-host record and a qualification record are each refused for a production-gate CT; the committed
+    /// valid fixture (a development-mode fsp01 record) is refused too.
+    #[test]
+    fn production_gate_deny_development_and_unproven_records() {
+        let fixture = parse(&valid()).unwrap();
+        assert!(
+            production_gate_errors(&fixture)
+                .iter()
+                .any(|e| e.contains("target mode `development`")),
+            "{:?}",
+            production_gate_errors(&fixture)
+        );
+        let mut base = valid();
+        base["target"]["mode"] = json!("production");
+        base["dev_limitations"] = json!(["single-card"]);
+        let mut none = base.clone();
+        none["target"].as_object_mut().unwrap().remove("mode");
+        assert!(production_gate_errors(&parse(&none).unwrap())[0].contains("unproven"));
+        for d in DEVELOPMENT_ONLY {
+            let mut r = base.clone();
+            r["dev_limitations"] = json!(["single-card", d]);
+            let e = production_gate_errors(&parse(&r).unwrap());
+            assert!(e.len() == 1 && e[0].contains(d), "{d}: {e:?}");
+        }
+        let mut q = base.clone();
+        q["purpose"] = json!("qualification");
+        q["qualifies"] = json!(["WP-D4-02"]);
+        q["ct_ids"] = json!([]);
+        assert!(
+            production_gate_errors(&parse(&q).unwrap())
+                .iter()
+                .any(|e| e.contains("INV-WS-48"))
+        );
+        let mut g = base.clone();
+        g["level"] = json!("generic-host");
+        assert!(
+            production_gate_errors(&parse(&g).unwrap())
+                .iter()
+                .any(|e| e.contains("real-card or multi-card"))
+        );
+    }
     use serde_json::{Value, json};
     use std::path::Path;
 
