@@ -3,7 +3,8 @@
 //
 // nvkms/1 lease messages (SEAM-15 §3.13 method 0x0010 AcquireLease and its LeaseGrant answer, §3.11.1 grant
 // fields). WP-D3-14 slice 1 (OD-KEY-06 / WP-M0-19 task 2 wire freeze): AcquireLease and LeaseGrant; WP-M0-20 task 4c
-// slice 2a: IssueDekBatch (0x0020) and UnwrapDeks (0x0021) with their answers; the other §3.13 methods add their
+// slice 2a: IssueDekBatch (0x0020) and UnwrapDeks (0x0021) with their answers; S4.3: RewrapEnvelopes (0x0022) and its
+// answer; the other §3.13 methods add their
 // messages here later. Field numbers are append-only and never reused; a retired number goes
 // into `reserved` (SEAM-15 §5).
 //
@@ -109,6 +110,31 @@ message UnwrapDeksResult {
 message UnwrappedDek {
   oneof outcome {
     bytes dek = 1;                        // 32 bytes
+    uint32 status = 2;                    // the item's KeyStatus, never OK
+  }
+}
+
+// Method 0x0022 RewrapEnvelopes (§3.13; SEAM-22 §3.10 "Same-profile rewrap"; S4.3). Safe. Each item's DEK moves from
+// its DecryptOnly source version to version to_version of the same key, inside the KMS: no DEK leaves it. Each item is
+// checked by the KMS against its own records; the codec checks only the sizes, so a malformed envelope is that item's
+// refusal. Answered in Response field 50 with a RewrapEnvelopesResult, never in a SECRET_BODY frame (wrapped DEKs
+// only).
+message RewrapEnvelopes {
+  bytes domain = 1;                       // KeyDomain, 50 bytes; a purpose bound to a security domain (object-record)
+  uint64 to_version = 2;                  // the target version of each item's key, non-zero
+  repeated RewrapItem items = 3;          // 1 .. 64
+}
+message RewrapItem {
+  bytes key_context = 1;                  // KEY_CONTEXT value, 40 bytes (§3.7.1); unchanged by the rewrap
+  bytes wrapped_dek_value = 2;            // WRAPPED_DEK value to rewrap, 1 .. 512 bytes
+}
+message RewrapEnvelopesResult {
+  repeated RewrappedEnvelope items = 1;   // one per request item, in order
+}
+message RewrappedEnvelope {
+  oneof outcome {
+    bytes wrapped_dek_value = 1;          // the new WRAPPED_DEK value under to_version, 1 .. 512 bytes; stored by the
+                                          // client as a SEAM-03 superseding envelope with the unchanged KEY_CONTEXT
     uint32 status = 2;                    // the item's KeyStatus, never OK
   }
 }

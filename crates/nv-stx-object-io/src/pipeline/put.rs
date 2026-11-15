@@ -962,7 +962,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.sealer.is_some()
     }
 
-    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
+    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
+    /// it is erasure-coded (S4.12b A2: its stripes go to each pool's shared lane, `set_ec`).
     pub fn stream(&self) -> Option<StagingLeaseId> {
         self.stream
     }
