@@ -4878,7 +4878,8 @@ impl<S: ExecSource> SessionExec<S> {
     /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
     /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
     /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
-    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    /// stores the state the provider admitted against the record read for update. `default` and `generic` install the
+    /// reference provider (S4.6, 15 November 2026).
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,

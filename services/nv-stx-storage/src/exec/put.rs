@@ -253,7 +253,7 @@ pub(crate) fn public_version_text(generation: InternalGenerationId, versioned: b
 /// versioning module; none otherwise, so only an Unversioned bucket is written (fail closed).
 pub(super) fn version_policy()
 -> Option<&'static dyn nv_stx_object_io::pipeline::versioning::VersionPolicy> {
-    // S4.6 (XO, 15 November 2026): the same gate as the versioning module itself (`exec/mod.rs`), so a release build's
+    // S4.6 (XO, 15 November 2026): the same gate as the versioning module itself (`exec.rs`), so a release build's
     // PUT publishes under the installed provider; a bed-only gate here left an Enabled bucket's PUT 501 in every dist
     // build even with the provider installed
     #[cfg(any(test, feature = "data-path"))]
