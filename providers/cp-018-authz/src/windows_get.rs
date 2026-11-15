@@ -1,13 +1,19 @@
 //! The Windows layer of a GetObject or HeadObject (SEAM-14 §3.10 L3, §3.14; WP-D3-07 S4.7, XO ruling and SEAM-03
 //! owner agreement of 13 November 2026), composed with the product decision (L2) by [`compose`]. Pure: nv-stx-lb reads
 //! the inputs through SEAM-03 `ReadPolicyState` (the nearest explicit ancestor folder's canonical descriptor, the
-//! caller's own IdentityMapping row and its SID row, at one snapshot) and passes trusted time.
+//! caller's own IdentityMapping row and its SID row, and the object owner's two rows, at one snapshot) and passes
+//! trusted time.
 //!
 //! The layer applies iff some candidate folder of the key is Present; nv-stx-lb answers
 //! [`WindowsLayer::NotApplicable`] itself otherwise. When it applies, every step fails closed (a refusal denies):
 //! 1. the nearest folder's canonical bytes parse ([`SecurityDescriptor::from_self_relative`]);
-//! 2. the object's effective descriptor is [`object_descriptor`]`(folder, depth, None, None)`: an object's owner and
-//!    group are not known to this slice, so an inherited deny naming a creator placeholder is an [`InheritFault`];
+//! 2. the object's effective descriptor is [`object_descriptor`]`(folder, depth, owner, None)` (S4.7 task 3,
+//!    "owner-at-GET", the orchestrator's ruling of 15 November 2026): `owner` is the SID the object owner's mapping
+//!    (the `owner_principal` of the version read, as SEAM-03 answers it) confers under exactly the caller's rules
+//!    ([`sid_token`] at both ends of the trusted-time interval: an account SID, its SID row `Active`, valid
+//!    throughout), so `CREATOR OWNER` inherits as that SID. Any other mapping, or none, is an unknown owner: an
+//!    inherited `CREATOR OWNER` allow is dropped, and a deny naming it (or `OWNER RIGHTS`) is an [`InheritFault`].
+//!    The group stays unknown (groups are not held), so a `CREATOR GROUP` deny is an [`InheritFault`] too;
 //! 3. the caller's token is [`sid_token`]`(mapping, &[], t)` at both ends of the trusted-time interval, so the
 //!    mapping is valid throughout it; no mapping, or any refusal at either end, denies;
 //! 4. the group rule (mandatory while groups are not held): the token carries no group SIDs, so a deny ACE naming a
@@ -17,7 +23,7 @@
 //! 6. [`compose`]: a product deny stands first; a Windows deny stands whatever the product allows (INV-AUZ-23).
 use nv_stx_auth::AuthError;
 use nv_stx_auth::decision::DecisionEffect;
-use nv_stx_auth::windows::{DescriptorError, SecurityDescriptor, ace_type, rights};
+use nv_stx_auth::windows::{DescriptorError, SecurityDescriptor, Sid, ace_type, rights};
 
 use crate::access::{SidToken, access_check};
 use crate::compose::{Composed, WindowsLayer, compose};
@@ -77,8 +83,22 @@ fn token(caller: Option<&MappedSid<'_>>, t: TrustedWindow) -> Result<SidToken, W
     Ok(early)
 }
 
+/// (S4.7 task 3) The SID the object owner's mapping confers throughout `t`, by the caller's own rules ([`sid_token`] at
+/// both ends, the same SID at each): an account SID whose SID row is `Active` and whose validity covers the window.
+/// `None` (the owner is unknown) for no mapping, any refusal at either end, or an inverted window.
+fn owner_sid(owner: Option<&MappedSid<'_>>, t: TrustedWindow) -> Option<Sid> {
+    let owner = owner?;
+    if t.lower_ms > t.upper_ms {
+        return None;
+    }
+    // SEAM-14 INV-AUZ-26: the owner's row confers its SID only as a caller's would (Active, in validity, account SID)
+    let early = sid_token(Some(owner), &[], t.lower_ms).ok()?;
+    let late = sid_token(Some(owner), &[], t.upper_ms).ok()?;
+    (early.user == late.user).then_some(early.user)
+}
+
 /// The Windows layer for a GetObject or HeadObject of an object under `folder`, for the caller whose own mapping is
-/// `caller`, at trusted time `t`.
+/// `caller`, of the object whose owner's mapping is `owner` (S4.7 task 3; `None`: unknown), at trusted time `t`.
 ///
 /// # Errors
 ///
@@ -86,13 +106,17 @@ fn token(caller: Option<&MappedSid<'_>>, t: TrustedWindow) -> Result<SidToken, W
 pub fn windows_layer(
     folder: NearestFolder<'_>,
     caller: Option<&MappedSid<'_>>,
+    owner: Option<&MappedSid<'_>>,
     t: TrustedWindow,
 ) -> Result<WindowsLayer, WindowsRefused> {
     // SEAM-14 INV-AUZ-25: the stored bytes parse losslessly or the layer refuses
     let sd = SecurityDescriptor::from_self_relative(folder.canonical)
         .map_err(WindowsRefused::Descriptor)?;
-    let effective =
-        object_descriptor(&sd, folder.depth, None, None).map_err(WindowsRefused::Inherit)?;
+    // SEAM-14 INV-AUZ-24: (S4.7 task 3) CREATOR OWNER resolves only to an owner SID valid throughout the window;
+    // an unknown owner drops the allow and refuses the deny (inherit.rs); CREATOR GROUP stays unresolved
+    let owner = owner_sid(owner, t);
+    let effective = object_descriptor(&sd, folder.depth, owner.as_ref(), None)
+        .map_err(WindowsRefused::Inherit)?;
     let token = token(caller, t)?;
     // SEAM-14 INV-AUZ-24: (fail closed) a deny ACE that may name one of the caller's groups denies
     if let Some(dacl) = effective.dacl() {
@@ -111,21 +135,22 @@ pub fn windows_layer(
 }
 
 /// The composed L2 ∧ L3 answer of a GetObject or HeadObject. `folder` is `None` when no candidate folder of the key is
-/// Present (the layer does not apply); a refused layer is [`Composed::WindowsDenied`] with every requested bit
-/// ungranted, so it renders exactly like the layer's own deny; the refusal's reason is returned beside it for the
-/// caller's log (this function logs nothing).
+/// Present (the layer does not apply); `owner` is the object owner's mapping (S4.7 task 3; `None`: unknown). A refused
+/// layer is [`Composed::WindowsDenied`] with every requested bit ungranted, so it renders exactly like the layer's own
+/// deny; the refusal's reason is returned beside it for the caller's log (this function logs nothing).
 #[must_use]
 pub fn windows_get(
     product: DecisionEffect,
     folder: Option<NearestFolder<'_>>,
     caller: Option<&MappedSid<'_>>,
+    owner: Option<&MappedSid<'_>>,
     t: TrustedWindow,
 ) -> (Composed, Option<WindowsRefused>) {
     let layer = match folder {
         None => WindowsLayer::NotApplicable,
         // SEAM-14 INV-AUZ-23: a product deny is reported first; the layer is not evaluated for it
         Some(_) if !matches!(product, DecisionEffect::Allow) => WindowsLayer::NotApplicable,
-        Some(f) => match windows_layer(f, caller, t) {
+        Some(f) => match windows_layer(f, caller, owner, t) {
             Ok(l) => l,
             Err(why) => {
                 let denied = Composed::WindowsDenied {

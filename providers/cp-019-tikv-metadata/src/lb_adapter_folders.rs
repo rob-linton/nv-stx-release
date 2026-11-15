@@ -8,14 +8,22 @@
 //! - Only when at least one prefix is `Present`: the nearest one's SecurityDescriptor `0x41` and the caller's
 //!   IdentityMapping subject row (`0x07`, kind Principal, the verified credential's principal from its `0x08` record),
 //!   then that row's SID lookup row (`0xFF`). No request field names a principal or a SID; groups are not read.
+//! - (S4.7 task 3, "owner-at-GET", the orchestrator's ruling of 15 November 2026 under the SEAM-03 owner's conditions)
+//!   Under the same condition, after the caller's rows: the object owner's mapping ([`object_owner_mapping`]). The
+//!   version is the one the request's `version_id` names, else the current one: a `Versioned` token is one point read
+//!   of its ObjectVersion `0x11`; the current version (or `Null`) is two, the ObjectHead `0x10` then the version it
+//!   names. Its `owner_principal`'s subject and SID rows follow through [`caller_mapping`] (two more), or none when
+//!   the owner is the caller (the caller's own mapping, already read, is answered). Absent is the only fallback: no
+//!   version, a delete marker, a token naming a null-kind version, no mapping row, or a read error on any of these rows
+//!   answers no owner (logged by code only), never a guess and never a failed answer.
 //!
 //! Every key derives from the endpoint's scope (INV-MD-02), so another namespace's bucket of the same name, its
 //! folders and its mappings are other keys and simply absent here (SEAM-14 INV-AUZ-26).
 use core::num::NonZeroU64;
 
 use nv_stx_metadata::authority::{
-    FolderSecurityKey, IdentityMappingKey, MdError, NamespaceKey as _, S3CredentialByIdKey,
-    S3CredentialKey, SecurityDescriptorKey, SidLookupKey,
+    FolderSecurityKey, IdentityMappingKey, MdError, NamespaceKey as _, ObjectHeadKey,
+    ObjectVersionKey, S3CredentialByIdKey, S3CredentialKey, SecurityDescriptorKey, SidLookupKey,
 };
 use nv_stx_metadata::lb_adapter::{
     CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState,
@@ -25,25 +33,49 @@ use nv_stx_metadata::records::folder_security::{FolderSecurity, SecurityDescript
 use nv_stx_metadata::records::identity_mapping::{
     IdentityMapping, SidLookup, SidState, SubjectKind,
 };
-use nv_stx_metadata::records::policy_state::S3CredentialById;
-use nv_stx_types::id::{BucketId, CredentialId, DescriptorId};
-use nv_stx_types::{FolderPrefix, NamespaceScope};
+use nv_stx_metadata::records::policy_state::{S3CredentialById, Versioning};
+use nv_stx_metadata::records::publication::{
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind,
+};
+use nv_stx_types::id::{BucketId, CredentialId, DescriptorId, InternalGenerationId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::{FolderPrefix, NamespaceScope, PublicVersionId};
 
 use super::{MIXED_VALUE_MAX, PolicySnapshot, Prefetch, malformed, read_record};
 
-/// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping when a folder is
-/// `Present`. The caller has checked the gate.
+/// (S4.7 task 3) The object whose owner [`read_folders`] maps beside a `Present` folder: the request's one key (the
+/// folder chain's), its explicit version (`None`: the current one) and the answered bucket's stored versioning (from
+/// the BucketRecord `read_bucket` already read; it decides a `Null` read of a head written before `null_version`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OwnerAsk<'a> {
+    pub(super) key: &'a [u8],
+    pub(super) version: Option<PublicVersionId>,
+    pub(super) versioning: Option<Versioning>,
+}
+
+/// What [`read_folders`] answers: fields 9, 10 and (S4.7 task 3) 12 of the `PolicyStateAnswer`.
+#[derive(Debug, Default)]
+pub(super) struct FolderReads {
+    pub(super) folders: Vec<FolderAnswer>,
+    pub(super) caller_mapping: Option<CallerSidMapping>,
+    pub(super) object_owner_mapping: Option<CallerSidMapping>,
+}
+
+/// The folder answers for `prefixes` under `bucket`, in request order, and the caller's and (S4.7 task 3) the object
+/// owner's mappings when a folder is `Present`. The caller has checked the gate.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` for a folder whose descriptor row is missing, names another ID or is at another generation (the
-/// answer would be stale or torn), or for any record failing its §3.5 checks; the store's failure class.
+/// answer would be stale or torn), or for any record failing its §3.5 checks; the store's failure class. Never for the
+/// owner's rows, which answer an unknown owner instead.
 pub(super) async fn read_folders<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     bucket: BucketId,
     prefixes: &[FolderPrefix],
     credential: CredentialId,
-) -> Result<(Vec<FolderAnswer>, Option<CallerSidMapping>), MdError> {
+    object: OwnerAsk<'_>,
+) -> Result<FolderReads, MdError> {
     // SEAM-03 INV-MD-34: one point read per requested prefix, one batch round; never a scan
     let mut keys = Vec::with_capacity(prefixes.len());
     for p in prefixes {
@@ -80,8 +112,11 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         .rev()
         .find_map(|(i, r)| r.as_ref().map(|f| (i, f)))
     else {
-        // SEAM-03 INV-MD-34: no folder applies, so no descriptor and no identity row is read
-        return Ok((answers, None));
+        // SEAM-03 INV-MD-34: no folder applies, so no descriptor and no identity row is read (the owner's neither)
+        return Ok(FolderReads {
+            folders: answers,
+            ..FolderReads::default()
+        });
     };
     let descriptor_id = descriptor_of(nearest)?;
     let principal = caller_principal(snap, scope, credential).await?;
@@ -125,7 +160,126 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
         (Some(p), Some(k)) => caller_mapping(snap, scope, p, k).await?,
         _ => None,
     };
-    Ok((answers, caller))
+    // SEAM-03 INV-MD-34: (S4.7 task 3) beside a Present folder only, after every row the answer must have
+    let owner = object_owner_mapping(
+        snap,
+        scope,
+        bucket,
+        object,
+        principal.map(|p| (p, caller.as_ref())),
+    )
+    .await;
+    Ok(FolderReads {
+        folders: answers,
+        caller_mapping: caller,
+        object_owner_mapping: owner,
+    })
+}
+
+/// (S4.7 task 3) The object owner's mapping for [`read_folders`], in its snapshot and scope: the subject and SID rows
+/// of the `owner_principal` of the version `object` names. `caller` is the caller's principal and its mapping as just
+/// read: an owner who is the caller is answered that mapping, with no read. Absent is the only fallback (the SEAM-03
+/// owner's condition 2): an object or mapping that is not there, and a read error on any of the owner's rows, answer
+/// `None` (the owner is unknown, so nv-stx-lb drops a `CREATOR OWNER` allow and refuses a `CREATOR OWNER` deny), never
+/// a failed answer and never a guess.
+async fn object_owner_mapping<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    object: OwnerAsk<'_>,
+    caller: Option<([u8; 16], Option<&CallerSidMapping>)>,
+) -> Option<CallerSidMapping> {
+    match owner_rows(snap, scope, bucket, object, caller).await {
+        Ok(m) => m,
+        Err(e) => {
+            // SEAM-18 INV-TEL-10: the code only; never the key, the owner or a SID (the SEAM-03 owner's condition 3)
+            tracing::warn!(
+                code = ?e.code(),
+                "md.lb_adapter: the object owner's rows could not be read; the owner is answered unknown"
+            );
+            None
+        }
+    }
+}
+
+async fn owner_rows<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    object: OwnerAsk<'_>,
+    caller: Option<([u8; 16], Option<&CallerSidMapping>)>,
+) -> Result<Option<CallerSidMapping>, MdError> {
+    // the chain's key is the request's one object key (1..=1,024 bytes of UTF-8, which the decode held)
+    let key = ObjectKey::from_wire_bytes(object.key).map_err(|_| malformed())?;
+    // SEAM-02 INV-DM-06: a token is a candidate generation, read under this request's own (scope, bucket, exact key),
+    // so a token of another key, bucket or namespace finds no version (1 read). The current and the null version go
+    // through the head (2 reads), exactly as `build_plan` selects them
+    let generation = match object.version {
+        Some(PublicVersionId::Versioned(t)) => t.generation(),
+        None | Some(PublicVersionId::Null) => {
+            let head_key = ObjectHeadKey {
+                bucket,
+                key: key.clone(),
+            }
+            .encode_in(scope)?;
+            let Some(head) = read_record::<ObjectHead, _>(snap, head_key).await? else {
+                return Ok(None);
+            };
+            let selected = if object.version.is_none() {
+                head.current
+            } else if !head.null_version.is_empty() {
+                head.null_version
+            } else if object.versioning == Some(Versioning::Unversioned) {
+                // a head written before `null_version` on a never-versioned bucket: every version is the null one
+                head.current
+            } else {
+                return Ok(None);
+            };
+            let Some(g) = <[u8; 16]>::try_from(selected.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+            else {
+                return Ok(None);
+            };
+            g
+        }
+    };
+    let version_key = ObjectVersionKey {
+        bucket,
+        key,
+        generation,
+    }
+    .encode_in(scope)?;
+    let Some(version) = read_record::<ObjectVersion, _>(snap, version_key).await? else {
+        return Ok(None);
+    };
+    // a delete marker has no object to read, so no owner is resolved for it
+    if EntryKind::try_from(version.kind) != Ok(EntryKind::Object) {
+        return Ok(None);
+    }
+    // SEAM-03 INV-MD-34: a token names a Versioned version only (`build_plan`'s fail-closed rule): a null-kind version
+    // named by a token is concealed there, so its owner is none here
+    if matches!(object.version, Some(PublicVersionId::Versioned(_)))
+        && PublicVersionKind::try_from(version.public_version) != Ok(PublicVersionKind::Versioned)
+    {
+        return Ok(None);
+    }
+    let owner: [u8; 16] = version
+        .owner_principal
+        .as_slice()
+        .try_into()
+        .map_err(|_| malformed())?;
+    if let Some((p, mapping)) = caller
+        && p == owner
+    {
+        return Ok(mapping.cloned());
+    }
+    let subject_key = IdentityMappingKey {
+        kind: SubjectKind::Principal,
+        subject: owner,
+    }
+    .encode_in(scope)?;
+    caller_mapping(snap, scope, owner, subject_key).await
 }
 
 fn present(f: &FolderSecurity) -> Result<FolderRead, MdError> {

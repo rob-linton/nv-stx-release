@@ -43,6 +43,7 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::{
     ActionId, Cbe as _, CredentialRef, NamespaceScope, PolicyGuardKey, PolicyGuardSet,
+    PublicVersionId, PublicVersionSelector,
 };
 
 use super::authn::GrantFacts;
@@ -278,18 +279,71 @@ async fn read(
     })
 }
 
+/// (S4.7) What read #2 asks beside its guard keys: a GetObject's, HeadObject's or copy source's candidate folder chain,
+/// and (S4.7 task 3, "owner-at-GET") the version it reads, whose owner resolves `CREATOR OWNER`. The default asks
+/// nothing (every other read, whose read set is then exactly the one before S4.7).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FolderAsk {
+    /// The key's candidate folder chain (`FolderChain::of`), shortest first; empty when the key has none or too many.
+    pub(crate) chain: FolderChain,
+    /// The explicit `versionId` (`None`: the current version), sent only beside a non-empty chain.
+    pub(crate) version_id: Option<PublicVersionId>,
+    /// Whether the request's version is known: false for a `versionId` CP-021 refuses (the request is refused 400 by
+    /// its normalization later), so its owner mapping is never used (the owner is unknown, never a guess).
+    pub(crate) version_known: bool,
+}
+
+impl FolderAsk {
+    /// The ask of every read that names no folder, shared: a borrowed default held across a read would add the
+    /// value itself to that future (DeleteObjects' per-entry future sits at the `large_futures` bound).
+    pub(crate) fn none() -> &'static FolderAsk {
+        static NONE: std::sync::OnceLock<FolderAsk> = std::sync::OnceLock::new();
+        NONE.get_or_init(FolderAsk::default)
+    }
+
+    /// (S4.7 task 3) The `versionId` SEAM-03 field 8 carries for `selector`: none for the current version.
+    pub(crate) fn version_of(selector: PublicVersionSelector) -> Option<PublicVersionId> {
+        match selector {
+            PublicVersionSelector::Current => None,
+            PublicVersionSelector::Null => Some(PublicVersionId::Null),
+            PublicVersionSelector::Id(t) => Some(PublicVersionId::Versioned(t)),
+        }
+    }
+
+    /// The version field 8 carries: none without a chain (SEAM-03 refuses a version alone, and no owner is read then).
+    fn version_sent(&self) -> Option<PublicVersionId> {
+        self.version_id.filter(|_| !self.chain.is_empty())
+    }
+}
+
+/// (S4.7 task 3) The folder ask of object `key` read at `version` (`Err`: a `versionId` CP-021 refuses), and whether
+/// the key has more candidate folders than one read names (as [`folder_chain_of`]).
+pub(crate) fn folder_ask_of<E>(
+    key: &[u8],
+    version: Result<Option<PublicVersionId>, E>,
+) -> (FolderAsk, bool) {
+    let (chain, too_long) = folder_chain_of(key);
+    let version_known = version.is_ok();
+    let ask = FolderAsk {
+        chain,
+        version_id: version.ok().flatten(),
+        version_known,
+    };
+    (ask, too_long)
+}
+
 /// One attempt: read #1, the stripe, read #2, the comparison. `Ok(None)`: the bucket is absent in this namespace.
-/// `folders` (S4.7): the key's candidate folder chain, sent on read #2 only (a GetObject, a HeadObject or a copy's
-/// source read; empty for every other request, whose read set is then exactly today's).
+/// `folders` (S4.7): the key's candidate folder chain and version, sent on read #2 only (a GetObject, a HeadObject or a
+/// copy's source read; empty for every other request, whose read set is then exactly today's).
 async fn attempt(
     meta: &MetaClient,
     header: &MetaHeader,
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<Option<PolicyStateAnswer>, Failed> {
-    let request = |guard_keys, folder_chain| ReadPolicyState {
+    let request = |guard_keys, folders: &FolderAsk| ReadPolicyState {
         endpoint: ev.endpoint,
         endpoint_generation: ev.endpoint_generation,
         credential: CredentialRef {
@@ -298,12 +352,13 @@ async fn attempt(
         },
         guard_keys,
         bucket: Some(bucket.to_vec()),
-        folder_chain,
+        folder_chain: folders.chain.clone(),
+        version_id: folders.version_sent(),
     };
     let first = read(
         meta,
         header,
-        &request(discovery_keys(ev), FolderChain::default()),
+        &request(discovery_keys(ev), FolderAsk::none()),
         1,
     )
     .await?;
@@ -314,7 +369,7 @@ async fn attempt(
     // Per SEAM-14 §3.12, every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
     // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
     let stripe = key.map_or(0, |k| stripe_of(&found, k));
-    let req2 = request(decision_keys(ev, found, stripe), folders.clone());
+    let req2 = request(decision_keys(ev, found, stripe), folders);
     let second = read(meta, header, &req2, 2).await?;
     let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -340,7 +395,7 @@ pub(crate) async fn read_policy_state(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {
@@ -414,7 +469,7 @@ pub(crate) async fn read_policy_state_hinted(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<PolicyStateAnswer, ErrorCode> {
     let slot = slot_key(ev, bucket);
     let Some(id) = hints.get(&slot) else {
@@ -451,7 +506,7 @@ async fn read_known(
     bucket: &[u8],
     id: BucketId,
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Option<PolicyStateAnswer> {
     let stripe = key.map_or(0, |k| stripe_of(&id, k));
     let req = ReadPolicyState {
@@ -463,7 +518,8 @@ async fn read_known(
         },
         guard_keys: decision_keys(ev, id, stripe),
         bucket: Some(bucket.to_vec()),
-        folder_chain: folders.clone(),
+        folder_chain: folders.chain.clone(),
+        version_id: folders.version_sent(),
     };
     // SEAM-14 INV-AUZ-29: the known ID decides nothing; only an answer naming that bucket is read #2's answer
     read(meta, header, &req, 2)
@@ -826,7 +882,7 @@ fn spawn_refresh(
     let (bucket, key) = (bucket.to_vec(), key.to_vec());
     drop(rt.spawn(async move {
         // (S4.7) no prefixes: the refresh only needs the gate (bucket_has_folders), which every bucketed answer carries
-        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key), &FolderChain::default()).await {
+        match read_known(&meta, &header, &ev, &bucket, r.bucket, Some(&key), FolderAsk::none()).await {
             Some(answer) => {
                 cache.refreshed(r, &answer);
             }
@@ -862,7 +918,7 @@ pub(crate) async fn read_policy_state_via(
     ev: &VerifiedRequestEvidence,
     bucket: &[u8],
     key: Option<&[u8]>,
-    folders: &FolderChain,
+    folders: &FolderAsk,
 ) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
     let fresh = async || match hints {
         Some(h) => read_policy_state_hinted(h, meta, header, ev, bucket, key, folders).await,
@@ -1133,9 +1189,9 @@ pub(crate) fn folder_chain_of(key: &[u8]) -> (FolderChain, bool) {
 /// read #2's answer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WindowsInputs<'a> {
-    /// The key's candidate folder chain, exactly as read #2 sent it (`FolderChain::of(key)`), shortest first; empty
-    /// when `too_long`.
-    pub(crate) chain: &'a FolderChain,
+    /// Exactly what read #2 asked: the key's candidate folder chain (`FolderChain::of(key)`), shortest first, empty
+    /// when `too_long`, and (S4.7 task 3) the version whose owner's mapping the answer carries.
+    pub(crate) ask: &'a FolderAsk,
     /// The key has more candidate folders than one read names (`ChainTooLong`), so read #2 sent none. The request is
     /// refused only when the answered bucket has folders; in a bucket that never had one it is served as before S4.7.
     pub(crate) too_long: bool,
@@ -1174,7 +1230,7 @@ fn windows_layer(
         );
         return Err(auz::AUZ_DENIED);
     }
-    if answer.folders.len() != w.chain.len() {
+    if answer.folders.len() != w.ask.chain.len() {
         tracing::error!("a folder answer does not match the prefixes read #2 sent");
         return Err(err::ERR_INTERNAL);
     }
@@ -1197,7 +1253,7 @@ fn windows_layer(
         return Ok(None);
     };
     let (Some(&prefix_len), Some(descriptor)) = (
-        w.chain.lengths().get(nearest),
+        w.ask.chain.lengths().get(nearest),
         answer
             .folders
             .get(nearest)
@@ -1207,11 +1263,18 @@ fn windows_layer(
         return Err(err::ERR_INTERNAL);
     };
     let depth = depth_below(key, usize::from(prefix_len));
+    // SEAM-03 (the owner's condition 3): (S4.7 task 3) the owner's mapping is used only here, to resolve CREATOR OWNER,
+    // and only for a version the request named validly; never rendered, logged or carried further
+    let owner = answer
+        .object_owner_mapping
+        .as_ref()
+        .filter(|_| w.ask.version_known);
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
         depth,
         answer.caller_mapping.as_ref(),
+        owner,
         w,
     );
     if !stands {
@@ -1230,7 +1293,7 @@ fn windows_layer(
             Some((
                 PolicyGuardKey::Folder {
                     bucket,
-                    prefix: w.chain.prefix(i)?,
+                    prefix: w.ask.chain.prefix(i)?,
                 },
                 core::num::NonZeroU64::new(g)?,
             ))
@@ -1283,32 +1346,40 @@ pub(crate) fn depth_below(key: &[u8], prefix_len: usize) -> u32 {
 
 /// (S4.7) Whether the Windows layer lets the product decision stand (L2 ∧ L3 through CP-018's pure `windows_get`: an
 /// allow both layers grant, or a product deny, which the kernel then refuses); false is the Windows layer's deny.
+/// `owner` (S4.7 task 3) is the object owner's mapping, which CP-018 turns into the `CREATOR OWNER` SID only when it is
+/// valid by the caller's rules; `None`: the owner is unknown.
 #[cfg(feature = "provider-cp-018")]
 fn windows_lets_stand(
     product: nv_stx_auth::decision::DecisionEffect,
     canonical: &[u8],
     depth: u32,
     caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    owner: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
     w: WindowsInputs<'_>,
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
     use nv_stx_cp_018_authz::windows_get::{NearestFolder, TrustedWindow, windows_get};
     use nv_stx_metadata::lb_adapter::SidRowState;
-    let mapped = caller.map(|c| MappedSid {
-        sid: &c.sid,
-        sid_row: match c.sid_row {
-            SidRowState::Active => SidRow::Active,
-            SidRowState::Retired => SidRow::Retired,
-            SidRowState::OtherSubject => SidRow::OtherSubject,
-            SidRowState::Absent => SidRow::Absent,
-        },
-        valid_from_ms: c.valid_from_ms,
-        valid_until_ms: c.valid_until_ms,
-    });
+    fn mapped_of(c: &nv_stx_metadata::lb_adapter::CallerSidMapping) -> MappedSid<'_> {
+        MappedSid {
+            sid: &c.sid,
+            sid_row: match c.sid_row {
+                SidRowState::Active => SidRow::Active,
+                SidRowState::Retired => SidRow::Retired,
+                SidRowState::OtherSubject => SidRow::OtherSubject,
+                SidRowState::Absent => SidRow::Absent,
+            },
+            valid_from_ms: c.valid_from_ms,
+            valid_until_ms: c.valid_until_ms,
+        }
+    }
+    let mapped = caller.map(mapped_of);
+    let owner = owner.map(mapped_of);
     let (composed, refused) = windows_get(
         product,
         Some(NearestFolder { canonical, depth }),
         mapped.as_ref(),
+        owner.as_ref(),
         TrustedWindow {
             lower_ms: w.lower_ms,
             upper_ms: w.upper_ms,
@@ -1333,6 +1404,7 @@ fn windows_lets_stand(
     _canonical: &[u8],
     _depth: u32,
     _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
+    _owner: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
     _w: WindowsInputs<'_>,
 ) -> bool {
     tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");
@@ -1726,6 +1798,7 @@ pub(crate) async fn read_namespace_policy_state(
         guard_keys: namespace_keys(ev),
         bucket: None,
         folder_chain: FolderChain::default(),
+        version_id: None,
     };
     let mut last = err::ERR_INTERNAL;
     for _ in 0..ATTEMPTS {

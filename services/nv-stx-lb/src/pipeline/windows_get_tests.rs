@@ -624,6 +624,12 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
     let mut req = golden.clone();
     req.bucket = Some(vec![b'b'; 63]);
     req.folder_chain = chain;
+    // S4.7 task 3: and a named version (the longest PublicVersionId, a Versioned token)
+    req.version_id = Some(nv_stx_types::PublicVersionId::Versioned(
+        nv_stx_types::VersionToken::of(
+            nv_stx_types::id::InternalGenerationId::from_bytes([0xFF; 16]).unwrap(),
+        ),
+    ));
     let body = wire::encode_read_policy_state(&req).unwrap();
     let envelope = |b: nv_stx_rpc::proto::envelope::Body| {
         nv_stx_rpc::proto::Envelope {
@@ -700,6 +706,8 @@ fn s47_the_worst_case_policy_state_request_and_answer_fit_one_frame() {
         valid_from_ms: u64::MAX - 1,
         valid_until_ms: u64::MAX,
     });
+    // S4.7 task 3: and the object owner's mapping, as large as the caller's
+    answer.object_owner_mapping = answer.caller_mapping.clone();
     // the answer is checked against the worst-case request (one answer per prefix)
     let answered = wire::encode_policy_state_answer(&answer, &req).unwrap();
     let response_frame = nv_stx_rpc::proto::ResponseEnvelope {
@@ -862,4 +870,181 @@ fn s47_timing_a_get_on_a_bucket_with_no_folder() {
     for l in lines {
         let _ = writeln!(err, "{l}");
     }
+}
+
+// --- S4.7 task 3 ("owner-at-GET", the orchestrator's ruling of 15 November 2026): CREATOR OWNER --------------------
+
+/// `S-1-3-0` (CREATOR OWNER).
+fn creator_owner() -> Vec<u8> {
+    vec![1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0]
+}
+
+/// The bucket `own` (owned by OWNER) with folder `dir/` whose only ACE is `CREATOR OWNER: FILE_READ_DATA`,
+/// object-inheritable; OWNER mapped to [`user`] and OTHER to `S-1-5-21-111-222-333-2002`; CP-018 selected with a
+/// bucket policy granting OTHER `s3:GetObject` and `s3:GetObjectVersion`, so the product layer allows both callers and
+/// only the Windows layer tells them apart. `owners` are the versions' `owner_principal`s: the double holds no version
+/// rows (its storage takes no real PUT), so each is seeded as CP-019 would read it from the PUT caller's
+/// ObjectVersion (`publication.rs` sets `owner_principal` to the PUT caller).
+fn creator_owner_world(owners: Vec<double::OwnerRow>) -> Double {
+    assert!(authz::admit_cp018(double::cp018_release()));
+    let other = nv_stx_types::id::PrincipalId::from_bytes(OTHER)
+        .unwrap()
+        .to_text();
+    let mut d = folder_world(sd(&[(ALLOW, OI, READ, creator_owner())]), true);
+    d.mappings.push((
+        A,
+        OTHER,
+        acct(2002),
+        nv_stx_metadata::lb_adapter::SidRowState::Active,
+    ));
+    d.selection = Sel::Cp018;
+    d.policy_document = Some(
+        format!(
+            r#"{{"version":"nv-stx-bucket-policy/1","statements":[{{"effect":"allow","principals":[{{"principal":"{other}"}}],"actions":["s3:GetObject","s3:GetObjectVersion"],"resources":[{{"prefix":""}}]}}]}}"#
+        )
+        .into_bytes(),
+    );
+    d.object_owners = owners;
+    d
+}
+
+/// `dir/k`'s version `version` (`None`: the current one) put by `by`.
+fn put_by(version: Option<nv_stx_types::PublicVersionId>, by: [u8; 16]) -> double::OwnerRow {
+    (A, b"own".to_vec(), b"dir/k".to_vec(), version, by)
+}
+
+fn as_other(method: &'static str, query: &str) -> Vec<u8> {
+    signed_query_at(
+        method,
+        NAME,
+        "/own/dir/k",
+        query,
+        &[],
+        OTHER_KEY,
+        OTHER_SECRET,
+        0,
+    )
+}
+
+fn as_owner(method: &'static str, query: &str) -> Vec<u8> {
+    signed_query_at(method, NAME, "/own/dir/k", query, &[], OWNER_KEY, SECRET, 0)
+}
+
+/// Each `ReadPolicyState` with a folder chain sent `version`, and each without one sent none (SEAM-03 field 8 rides
+/// beside the chain only).
+fn assert_versions_sent(d: &Double, version: Option<nv_stx_types::PublicVersionId>) {
+    let chains = d.folder_requests.lock().unwrap().clone();
+    let versions = d.version_requests.lock().unwrap().clone();
+    assert_eq!(chains.len(), versions.len());
+    assert!(
+        chains.iter().any(|c| !c.is_empty()),
+        "a read #2 named the chain"
+    );
+    for (c, v) in chains.iter().zip(&versions) {
+        let want = if c.is_empty() { None } else { version };
+        assert_eq!(*v, want, "the version beside chain {c:?}");
+    }
+}
+
+/// Through the real pipeline (SigV4, both policy reads, the product decision, the Windows layer, the relay), a folder
+/// whose only ACE is `CREATOR OWNER: FILE_READ_DATA` with OBJECT_INHERIT:
+/// - ALLOW: the object put by OWNER (A): A's GET is authorized and A's HEAD served;
+/// - DENY: B (OTHER, mapped, granted by the bucket policy, not the owner) is refused 403 AccessDenied on both;
+/// - PRESERVE: the same B is authorized once the bucket has no folder (so the deny is the Windows layer's alone);
+/// - the owner is the object's, not the bucket's or the caller's: the object put by B serves B and refuses A, the
+///   bucket's own owner;
+/// - DENY: an object whose owner is unknown (no version row answered) refuses both, A included.
+#[test]
+fn s47_creator_owner_a_get_by_the_owner_is_allowed_and_by_another_subject_denied() {
+    let (a, d) = answers(
+        "p-s47co-a",
+        creator_owner_world(vec![put_by(None, OWNER)]),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, as_owner("GET", "")),
+            (NAME, as_owner("HEAD", "")),
+            (NAME, as_other("GET", "")),
+            (NAME, as_other("HEAD", "")),
+        ],
+    );
+    assert_authorized(&a[0], "the owner's GET under CREATOR OWNER");
+    assert_head_served(&a[1], "the owner's HEAD under CREATOR OWNER");
+    assert_refused(&a[2], 403, "AccessDenied", "another subject's GET");
+    assert_eq!(a[2].code.error(), Some(auz::AUZ_DENIED));
+    assert_head_denied(&a[3], "another subject's HEAD");
+    assert_versions_sent(&d, None);
+    // PRESERVE: the product layer grants B; without a folder the same GET is authorized
+    let mut no_folder = creator_owner_world(vec![put_by(None, OWNER)]);
+    no_folder.folders_ever.clear();
+    let (b, _) = one("p-s47co-nofolder", no_folder, as_other("GET", ""));
+    assert_authorized(&b, "B's GET in a bucket without folders");
+    // the object put by B: B is served, A (the bucket's owner) is refused
+    let (a, _) = answers(
+        "p-s47co-b",
+        creator_owner_world(vec![put_by(None, OTHER)]),
+        directory(NAME),
+        true,
+        vec![(NAME, as_other("GET", "")), (NAME, as_owner("GET", ""))],
+    );
+    assert_authorized(&a[0], "B's GET of the object B put");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the bucket owner's GET of B's object",
+    );
+    // the owner unknown: CREATOR OWNER grants nobody
+    let (a, _) = answers(
+        "p-s47co-unknown",
+        creator_owner_world(Vec::new()),
+        directory(NAME),
+        true,
+        vec![(NAME, as_owner("GET", "")), (NAME, as_other("GET", ""))],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "A's GET with the owner unknown");
+    assert_refused(&a[1], 403, "AccessDenied", "B's GET with the owner unknown");
+}
+
+/// A GET naming a version (`?versionId=`) resolves CREATOR OWNER to that version's owner, never the current one's:
+/// read #2 carries the version beside the chain (SEAM-03 field 8). The current version put by B, an older version put
+/// by A: ALLOW A's GET of the older version and B's GET of the current one; DENY B's GET of the older version and A's
+/// GET of the current one.
+#[test]
+fn s47_creator_owner_an_explicit_version_resolves_its_own_owner() {
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let older = PublicVersionId::Versioned(VersionToken::of(
+        nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap(),
+    ));
+    let q = format!("versionId={older}");
+    let world = || {
+        let mut d = creator_owner_world(vec![put_by(None, OTHER), put_by(Some(older), OWNER)]);
+        d.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+        d
+    };
+    let (a, d) = answers(
+        "p-s47co-v",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, as_owner("GET", &q)), (NAME, as_other("GET", &q))],
+    );
+    assert_authorized(&a[0], "A's GET of the version A put");
+    assert_refused(&a[1], 403, "AccessDenied", "B's GET of the version A put");
+    assert_versions_sent(&d, Some(older));
+    let (a, d) = answers(
+        "p-s47co-cur",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, as_other("GET", "")), (NAME, as_owner("GET", ""))],
+    );
+    assert_authorized(&a[0], "B's GET of the current version B put");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "A's GET of the current version B put",
+    );
+    assert_versions_sent(&d, None);
 }

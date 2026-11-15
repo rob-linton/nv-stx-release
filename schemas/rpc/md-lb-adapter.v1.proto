@@ -81,6 +81,11 @@ message ReadPolicyStateRequest {
   // on the read #2 of a GetObject, a HeadObject or a copy's source read only.
   bytes folder_key = 6;
   repeated uint32 folder_lengths = 7; // packed; each in 1..=1,024 (u16 range)
+  // S4.7 task 3 ("owner-at-GET", the orchestrator's ruling of 15 November 2026, agreed with the SEAM-03 owner): the
+  // GET's, HEAD's or lineage source's explicit versionId, PublicVersionId DM-CBE (Null or Versioned); absent: the
+  // current version. Only beside a non-empty folder_lengths (refused otherwise): it names the version whose
+  // owner_principal answers object_owner_mapping.
+  optional bytes version_id = 8;
 }
 
 // S4.7: one requested folder prefix's FolderSecurity 0x40 row, positionally (answer i is request prefix i).
@@ -133,6 +138,12 @@ message PolicyStateAnswer {
   // snapshot and fenced by NsPolicy / BucketPolicy(b). At most 32; more, a revoked or a malformed body is refused. A
   // namespace whose 0x43 family is over the read bound (256) answers none: refused, never truncated.
   repeated bytes role_bindings = 11;
+  // S4.7 task 3: the IdentityMapping subject row (0x07) and SID row (0xFF) of the object's owner (the owner_principal
+  // of the version version_id names, or of the current version), in this snapshot and the endpoint's namespace. Read
+  // only when at least one folder is present, under the rules of caller_mapping; absent: the owner is unknown (no
+  // version, a delete marker, a null-kind version named by a token, no mapping row, or a read error on those rows).
+  // nv-stx-lb uses it only to resolve CREATOR OWNER in the Windows layer.
+  CallerSidMapping object_owner_mapping = 12;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

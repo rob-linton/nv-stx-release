@@ -1417,12 +1417,24 @@ where
             // SEAM-03 INV-MD-34: (S4.7) the gate: folders and identity rows are read only for an answered bucket whose
             // record says it has had a folder, and only when the request names prefixes; otherwise the read set is
             // exactly the one before S4.7
-            let (folders, caller_mapping) = match (&bucket, folders_ever) {
+            // (S4.7 task 3) and the object owner's mapping beside a Present folder, for the version the request names
+            let folders::FolderReads {
+                folders,
+                caller_mapping,
+                object_owner_mapping,
+            } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
-                    folders::read_folders(&mut snap, &scope, ctx.bucket, &prefixes, credential)
-                        .await?
+                    let object = folders::OwnerAsk {
+                        key: req.folder_chain.key(),
+                        version: req.version_id,
+                        versioning: bucket_versioning,
+                    };
+                    folders::read_folders(
+                        &mut snap, &scope, ctx.bucket, &prefixes, credential, object,
+                    )
+                    .await?
                 }
-                _ => (Vec::new(), None),
+                _ => folders::FolderReads::default(),
             };
             let bucket_has_folders = bucket.is_some() && folders_ever;
             // SEAM-14 INV-AUZ-16: (S4.7 slice 3, §3.9) a non-owner caller's own namespace role bindings, in this snapshot
@@ -1445,6 +1457,7 @@ where
                 folders,
                 caller_mapping,
                 role_bindings,
+                object_owner_mapping,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent

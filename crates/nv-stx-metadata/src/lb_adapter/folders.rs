@@ -20,6 +20,11 @@
 //! - **Caller** (field 10, `caller_mapping`): the verified principal's IdentityMapping subject row (`0x07`) and its SID
 //!   lookup row (`0xFF`), read only when at least one prefix is `Present`; no request field names a principal or SID.
 //!   Groups are not held.
+//! - **Owner** (S4.7 task 3, "owner-at-GET", the orchestrator's ruling of 15 November 2026 agreed with the SEAM-03
+//!   owner; request field 8 `version_id`, answer field 12 `object_owner_mapping`): the same two rows for the object's
+//!   owner, the `owner_principal` of the version `version_id` names (absent: the current version), read under the
+//!   caller mapping's conditions (a `Present` folder, the same snapshot and namespace). A request names a version only
+//!   beside a non-empty chain. Absent is the only fallback: the owner is then unknown, never guessed.
 use core::num::NonZeroU64;
 
 use nv_stx_types::FolderPrefix;
@@ -293,16 +298,55 @@ impl CallerSidMapping {
     /// The subject row's rules (identity-mapping body `check`): a binary SID, `valid_from_ms` ≥ 1 and an end of 0 or
     /// after it.
     pub(crate) fn check_shape(&self) -> Result<(), ShapeReject> {
+        self.check_rows(
+            "caller_mapping sid is not a binary SID",
+            "caller_mapping validity is not an interval",
+        )
+    }
+
+    /// The same rules, refused under the field's own name (`caller_mapping`, or `object_owner_mapping` since S4.7
+    /// task 3).
+    fn check_rows(
+        &self,
+        not_sid: &'static str,
+        not_interval: &'static str,
+    ) -> Result<(), ShapeReject> {
         if !is_binary_sid(&self.sid) {
-            return Err(reject("caller_mapping sid is not a binary SID"));
+            return Err(reject(not_sid));
         }
         if self.valid_from_ms == 0
             || (self.valid_until_ms != 0 && self.valid_until_ms <= self.valid_from_ms)
         {
-            return Err(reject("caller_mapping validity is not an interval"));
+            return Err(reject(not_interval));
         }
         Ok(())
     }
+}
+
+/// (S4.7 task 3) The owner mapping's rules against its answer: like the caller's, read only behind an open gate and
+/// beside a `Present` folder, and a well-formed subject row. [`check_folders`] has already held the folder rules.
+pub(crate) fn check_owner_mapping(
+    bucket_has_folders: bool,
+    folders: &[FolderAnswer],
+    owner: Option<&CallerSidMapping>,
+) -> Result<(), ShapeReject> {
+    let Some(o) = owner else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-34: identity rows are read only when a folder applies, the owner's as the caller's
+    if !bucket_has_folders {
+        return Err(reject("an owner mapping behind a closed gate"));
+    }
+    if !folders
+        .iter()
+        .any(|f| matches!(f.read, FolderRead::Present { .. }))
+    {
+        return Err(reject("an owner mapping with no present folder"));
+    }
+    o.check_rows(
+        "object_owner_mapping sid is not a binary SID",
+        "object_owner_mapping validity is not an interval",
+    )
 }
 
 /// The folder rules of an answer against its request (module docs): the gate, one answer per requested prefix in

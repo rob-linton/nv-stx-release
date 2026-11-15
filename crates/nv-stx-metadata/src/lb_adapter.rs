@@ -1511,6 +1511,10 @@ pub struct ReadPolicyState {
     /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a read #2 under the folder layer (a GetObject's,
     /// HeadObject's or copy source's).
     pub folder_chain: FolderChain,
+    /// (S4.7 task 3, wire field 8) The read's explicit `versionId` (`Null` or `Versioned`); `None`: the current
+    /// version. Only beside a non-empty `folder_chain`: it names the version whose owner the answer's
+    /// `object_owner_mapping` maps.
+    pub version_id: Option<PublicVersionId>,
 }
 
 impl core::fmt::Debug for ReadPolicyState {
@@ -1523,6 +1527,7 @@ impl core::fmt::Debug for ReadPolicyState {
             .field("guard_keys", &self.guard_keys)
             .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
             .field("folder_chain", &self.folder_chain)
+            .field("version_id", &self.version_id.is_some())
             .finish()
     }
 }
@@ -1553,6 +1558,14 @@ impl ReadPolicyState {
         // (`FolderChain::from_wire`)
         if !self.folder_chain.is_empty() && self.bucket.is_none() {
             return Err(ShapeReject::shape(OP, "folder prefixes without a bucket"));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 task 3) a version names the object whose owner is read beside a folder; with no
+        // folder prefix nothing would read it, so a version alone is malformed, never ignored
+        if self.version_id.is_some() && self.folder_chain.is_empty() {
+            return Err(ShapeReject::shape(
+                OP,
+                "a version_id without folder prefixes",
+            ));
         }
         Ok(())
     }
@@ -1814,6 +1827,11 @@ pub struct PolicyStateAnswer {
     /// `NsPolicy` (every stripe) or `BucketPolicy(b)`. At most [`ROLE_BINDINGS_ANSWERED_MAX`]; a namespace over the
     /// read bound answers none (refused, never truncated), so only ownership decides there.
     pub role_bindings: Vec<crate::records::role_binding::NamespaceRoleBinding>,
+    /// (S4.7 task 3, wire field 12) The IdentityMapping subject row of the object's owner (the `owner_principal` of
+    /// the version the request's `version_id` names, or of the current version), read only when a folder is
+    /// `Present`, in the same snapshot and namespace as `caller_mapping`; `None`: the owner is unknown. Used only to
+    /// resolve `CREATOR OWNER` inside nv-stx-lb's Windows layer; never rendered (its `Debug` redacts the SID).
+    pub object_owner_mapping: Option<CallerSidMapping>,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1884,6 +1902,13 @@ impl PolicyStateAnswer {
             &self.folders,
             self.caller_mapping.as_ref(),
             request.folder_chain.len(),
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 task 3) the owner's mapping under exactly the caller mapping's rules: behind an open
+        // gate and beside a Present folder only, and a well-formed subject row
+        folders::check_owner_mapping(
+            self.bucket_has_folders,
+            &self.folders,
+            self.object_owner_mapping.as_ref(),
         )
     }
 

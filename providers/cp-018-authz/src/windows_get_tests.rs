@@ -7,23 +7,44 @@ use nv_stx_auth::windows::{
     Ace, Acl, SecurityDescriptor, Sid, ace_flags, ace_type, control, rights, well_known,
 };
 
-use super::{GET_RIGHTS, NearestFolder, TrustedWindow, WindowsRefused, windows_layer};
+use super::{GET_RIGHTS, NearestFolder, TrustedWindow, WindowsRefused};
 use crate::access::AccessOutcome;
 use crate::compose::{Composed, WindowsLayer};
 use crate::inherit::InheritFault;
 use crate::sid_token::{MappedSid, SidRow, SidTokenRefused};
 
-/// The composed answer; a refusal's reason is present exactly when the layer refused (checked on every call).
+/// The composed answer with the object's owner unknown (every test before S4.7 task 3).
 fn windows_get(
     product: DecisionEffect,
     folder: Option<NearestFolder<'_>>,
     caller: Option<&MappedSid<'_>>,
     t: TrustedWindow,
 ) -> Composed {
-    let (composed, why) = super::windows_get(product, folder, caller, t);
+    windows_get_owned(product, folder, caller, None, t)
+}
+
+/// The layer with the object's owner unknown (every test before S4.7 task 3).
+fn windows_layer(
+    folder: NearestFolder<'_>,
+    caller: Option<&MappedSid<'_>>,
+    t: TrustedWindow,
+) -> Result<WindowsLayer, WindowsRefused> {
+    super::windows_layer(folder, caller, None, t)
+}
+
+/// The composed answer for an object whose owner's mapping is `owner`; a refusal's reason is present exactly when the
+/// layer refused (checked on every call).
+fn windows_get_owned(
+    product: DecisionEffect,
+    folder: Option<NearestFolder<'_>>,
+    caller: Option<&MappedSid<'_>>,
+    owner: Option<&MappedSid<'_>>,
+    t: TrustedWindow,
+) -> Composed {
+    let (composed, why) = super::windows_get(product, folder, caller, owner, t);
     let refused = folder.is_some()
         && matches!(product, DecisionEffect::Allow)
-        && windows_layer(folder.unwrap(), caller, t).is_err();
+        && super::windows_layer(folder.unwrap(), caller, owner, t).is_err();
     assert_eq!(
         why.is_some(),
         refused,
@@ -319,5 +340,184 @@ fn an_unparseable_descriptor_or_an_unresolvable_inherited_deny_denies() {
     assert_eq!(
         windows_get(DecisionEffect::Allow, at(&good, 0), Some(&mapped(&user)), T),
         Composed::Allowed
+    );
+}
+
+// --- S4.7 task 3 ("owner-at-GET"): CREATOR OWNER resolved to the object's owner -------------------------------------
+
+/// A folder whose only ACE is `CREATOR OWNER: FILE_READ_DATA`, object-inheritable.
+fn creator_owner_reads() -> Vec<u8> {
+    canonical(vec![ace(
+        ace_type::ACCESS_ALLOWED,
+        OI,
+        well_known::CREATOR_OWNER,
+    )])
+}
+
+/// DENY:
+/// - a `CREATOR OWNER` deny with the object's owner unknown is refused (an `InheritFault`), though Everyone may read:
+///   no owner mapping, and owner mappings that confer nothing (a Retired or absent SID row, one naming another
+///   subject, one ending inside the trusted window, a non-account SID) all leave the owner unknown;
+/// - a caller who is not the owner gets no `CREATOR OWNER` allow (denied when nothing else allows), and neither does
+///   any caller while the owner is unknown, the owner's own SID included.
+#[test]
+fn s47_creator_owner_deny_with_the_owner_unknown_is_refused_and_a_non_owner_gets_no_allow() {
+    let user = bytes(&acct(1001));
+    let other = bytes(&acct(2002));
+    let deny = canonical(vec![
+        ace(ace_type::ACCESS_DENIED, OI, well_known::CREATOR_OWNER),
+        ace(ace_type::ACCESS_ALLOWED, OI, well_known::EVERYONE),
+    ]);
+    let unknown_owners = [
+        None,
+        Some(MappedSid {
+            sid_row: SidRow::Retired,
+            ..mapped(&other)
+        }),
+        Some(MappedSid {
+            sid_row: SidRow::Absent,
+            ..mapped(&other)
+        }),
+        Some(MappedSid {
+            sid_row: SidRow::OtherSubject,
+            ..mapped(&other)
+        }),
+        Some(MappedSid {
+            valid_until_ms: T.lower_ms + 1,
+            ..mapped(&other)
+        }),
+    ];
+    let everyone = bytes(&well_known::EVERYONE);
+    let not_account = Some(mapped(&everyone));
+    for owner in unknown_owners.iter().chain([&not_account]) {
+        assert_eq!(
+            super::windows_layer(
+                at(&deny, 0).unwrap(),
+                Some(&mapped(&user)),
+                owner.as_ref(),
+                T
+            ),
+            Err(WindowsRefused::Inherit(InheritFault::UnresolvedDeny)),
+            "{owner:?}"
+        );
+        assert_eq!(
+            windows_get_owned(
+                DecisionEffect::Allow,
+                at(&deny, 0),
+                Some(&mapped(&user)),
+                owner.as_ref(),
+                T
+            ),
+            DENIED
+        );
+    }
+    // a caller who is not the owner: the CREATOR OWNER allow names the owner's SID, never the caller's
+    let allow = creator_owner_reads();
+    assert_eq!(
+        windows_get_owned(
+            DecisionEffect::Allow,
+            at(&allow, 0),
+            Some(&mapped(&user)),
+            Some(&mapped(&other)),
+            T
+        ),
+        Composed::WindowsDenied { ungranted: READ }
+    );
+    // the owner unknown: the allow is dropped for everyone, the owner's own SID too (the Retired row names the user)
+    for owner in [
+        None,
+        Some(MappedSid {
+            sid_row: SidRow::Retired,
+            ..mapped(&user)
+        }),
+        Some(MappedSid {
+            valid_from_ms: T.upper_ms,
+            ..mapped(&user)
+        }),
+    ] {
+        assert_eq!(
+            super::windows_layer(
+                at(&allow, 0).unwrap(),
+                Some(&mapped(&user)),
+                owner.as_ref(),
+                T
+            ),
+            Ok(WindowsLayer::Checked(AccessOutcome::Denied {
+                ungranted: READ
+            })),
+            "{owner:?}"
+        );
+    }
+    // a known owner's CREATOR OWNER deny names the owner: the owner is denied by the check, another caller by the
+    // foreign-account rule (the deny may name a group the caller is in)
+    assert_eq!(
+        windows_get_owned(
+            DecisionEffect::Allow,
+            at(&deny, 0),
+            Some(&mapped(&user)),
+            Some(&mapped(&user)),
+            T
+        ),
+        Composed::WindowsDenied { ungranted: READ }
+    );
+    assert_eq!(
+        super::windows_layer(
+            at(&deny, 0).unwrap(),
+            Some(&mapped(&user)),
+            Some(&mapped(&other)),
+            T
+        ),
+        Err(WindowsRefused::ForeignAccountDeny)
+    );
+}
+
+/// ALLOW: the owner (its mapping valid throughout the window, its SID the caller's) gets the `CREATOR OWNER` allow,
+/// whether SEAM-03 answered the owner of the current version or of the version a `versionId` names (CP-019 selects
+/// the version; here both answers are the caller's own mapping, with its own bounded validity for the named one), as
+/// a direct child and through implicit folders. PRESERVE: a product deny still stands first.
+#[test]
+fn s47_creator_owner_the_owner_gets_the_creator_owner_allow() {
+    let user = bytes(&acct(1001));
+    let allow = creator_owner_reads();
+    let current_versions_owner = mapped(&user);
+    let named_versions_owner = MappedSid {
+        valid_until_ms: T.upper_ms + 1,
+        ..mapped(&user)
+    };
+    for owner in [&current_versions_owner, &named_versions_owner] {
+        for depth in [0, 3] {
+            assert_eq!(
+                windows_get_owned(
+                    DecisionEffect::Allow,
+                    at(&allow, depth),
+                    Some(&mapped(&user)),
+                    Some(owner),
+                    T
+                ),
+                Composed::Allowed,
+                "{owner:?} at depth {depth}"
+            );
+        }
+    }
+    let reason = DenyReason::ActionNotPermitted;
+    assert_eq!(
+        windows_get_owned(
+            DecisionEffect::Deny(reason),
+            at(&allow, 0),
+            Some(&mapped(&user)),
+            Some(&current_versions_owner),
+            T
+        ),
+        Composed::ProductDenied(reason)
+    );
+    // and the owner never stands in for the caller: an owner mapping with no caller mapping builds no token
+    assert_eq!(
+        super::windows_layer(
+            at(&allow, 0).unwrap(),
+            None,
+            Some(&current_versions_owner),
+            T
+        ),
+        Err(WindowsRefused::Token(SidTokenRefused::Unmapped))
     );
 }

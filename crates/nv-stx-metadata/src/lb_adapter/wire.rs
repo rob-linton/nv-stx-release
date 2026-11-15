@@ -143,6 +143,9 @@ pub mod pb {
         /// S4.7 (ruling (B)): each ancestor's length in `folder_key`, shortest first (packed).
         #[prost(uint32, repeated, tag = "7")]
         pub folder_lengths: Vec<u32>,
+        /// S4.7 task 3: the read's explicit versionId, `PublicVersionId` DM-CBE; absent: the current version.
+        #[prost(bytes = "vec", optional, tag = "8")]
+        pub version_id: Option<Vec<u8>>,
     }
 
     /// `FolderAnswer` (S4.7): one requested prefix's FolderSecurity row, positionally.
@@ -246,6 +249,9 @@ pub mod pb {
         /// S4.7 slice 3: the caller's active NamespaceRoleBinding bodies (schema 0x0E01), each verbatim.
         #[prost(bytes = "vec", repeated, tag = "11")]
         pub role_bindings: Vec<Vec<u8>>,
+        /// S4.7 task 3: the object owner's mapping, read only beside a present folder.
+        #[prost(message, optional, tag = "12")]
+        pub object_owner_mapping: Option<CallerSidMapping>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -1035,6 +1041,7 @@ pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeRej
             .iter()
             .map(|l| u32::from(*l))
             .collect(),
+        version_id: r.version_id.as_ref().map(Cbe::to_cbe_vec),
     }))
 }
 
@@ -1076,6 +1083,12 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
             .collect::<Result<_, _>>()?,
         bucket: w.bucket,
         folder_chain,
+        // SEAM-03 INV-MD-34: (S4.7 task 3) exactly one PublicVersionId, consumed whole, or refused
+        version_id: w
+            .version_id
+            .as_ref()
+            .map(|b| cbe::<PublicVersionId>(b, OP_POLICY, "version_id is not a PublicVersionId"))
+            .transpose()?,
     };
     r.check_shape()?;
     Ok(r)
@@ -1174,6 +1187,17 @@ fn caller_from_pb(c: &pb::CallerSidMapping) -> Result<CallerSidMapping, ShapeRej
     Ok(m)
 }
 
+/// (S4.7 task 3) Field 12: the caller mapping's message; its row rules are held, under the field's own name, by the
+/// answer check that follows every decode (`folders::check_owner_mapping`).
+fn owner_from_pb(c: &pb::CallerSidMapping) -> Result<CallerSidMapping, ShapeReject> {
+    Ok(CallerSidMapping {
+        sid: c.sid.clone(),
+        sid_row: SidRowState::from_code(c.sid_row)?,
+        valid_from_ms: c.valid_from_ms,
+        valid_until_ms: c.valid_until_ms,
+    })
+}
+
 fn guard_to_pb((k, g): &(PolicyGuardKey, GuardRead)) -> pb::GuardAnswer {
     let (state, generation) = match g {
         GuardRead::Present(n) => (GUARD_PRESENT, n.get()),
@@ -1232,6 +1256,7 @@ pub fn encode_policy_state_answer(
                     .map_err(|_| ShapeReject::shape(OP_POLICY, "a role binding breaks its rules"))
             })
             .collect::<Result<_, _>>()?,
+        object_owner_mapping: a.object_owner_mapping.as_ref().map(caller_to_pb),
     }))
 }
 
@@ -1415,6 +1440,11 @@ pub fn decode_policy_state_answer(
                 })
                 .collect::<Result<_, _>>()?
         },
+        object_owner_mapping: w
+            .object_owner_mapping
+            .as_ref()
+            .map(owner_from_pb)
+            .transpose()?,
     };
     a.check_against(request)?;
     Ok(a)

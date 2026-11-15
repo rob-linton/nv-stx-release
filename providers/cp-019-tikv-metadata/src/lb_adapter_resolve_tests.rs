@@ -1804,6 +1804,7 @@ fn deny_m9_a_named_namespace_stripe_with_no_record_is_malformed_as_read_policy_s
             guard_keys: vec![PolicyGuardKey::NsPolicy { stripe }],
             bucket: None,
             folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+            version_id: None,
         })
         .unwrap();
         run(ad.read_policy_state(&lb(), &bytes))

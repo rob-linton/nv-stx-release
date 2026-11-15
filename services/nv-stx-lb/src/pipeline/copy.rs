@@ -28,7 +28,7 @@ use nv_stx_kernel::authority::{
 };
 use nv_stx_kernel::ids;
 use nv_stx_locks::time::{MonotonicClock, QualifiedNow};
-use nv_stx_metadata::lb_adapter::{FolderChain, LbReadPlan};
+use nv_stx_metadata::lb_adapter::LbReadPlan;
 use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
@@ -150,10 +150,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         // under the same fail-closed rules; a Windows deny refuses the whole copy before anything is read or written.
         // The destination write (PutObject, UploadPart) has no Windows layer
         let read_side = op == S3OperationId::GetObject;
+        // S4.7 task 3: the source read reads the source key's current version (`copy_read`), so its owner is that one's
         let (chain, too_long) = if read_side {
-            authz::folder_chain_of(key)
+            authz::folder_ask_of(key, Ok::<_, core::convert::Infallible>(None))
         } else {
-            (FolderChain::default(), false)
+            (authz::FolderAsk::default(), false)
         };
         let parts = authz::DecideParts {
             endpoint: c.endpoint,
@@ -166,7 +167,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             version_selected: false,
             bypass_requested: false,
             windows: read_side.then_some(authz::WindowsInputs {
-                chain: &chain,
+                ask: &chain,
                 too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(c.now.lower().as_millis()).unwrap_or(0),

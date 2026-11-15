@@ -208,10 +208,25 @@ pub(crate) struct Double {
     pub(crate) mappings: Vec<MappingRow>,
     /// (S4.7) Every `ReadPolicyState`'s folder prefixes, in order.
     pub(crate) folder_requests: Mutex<Vec<Vec<Vec<u8>>>>,
+    /// (S4.7 task 3) The object versions' `owner_principal`s `ReadPolicyState` answers the owner's mapping from, as
+    /// CP-019 reads them (the double holds no version rows of its own, so a test seeds the PUT caller here).
+    pub(crate) object_owners: Vec<OwnerRow>,
+    /// (S4.7 task 3) Every `ReadPolicyState`'s `version_id`, in order.
+    pub(crate) version_requests: Mutex<Vec<Option<nv_stx_types::PublicVersionId>>>,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
 pub(crate) type MappingRow = ([u8; 16], [u8; 16], Vec<u8>, SidRowState);
+
+/// (S4.7 task 3) One object version's owner: (namespace, bucket name, key, the version as a request names it (`None`:
+/// the current version), its `owner_principal`).
+pub(crate) type OwnerRow = (
+    [u8; 16],
+    Vec<u8>,
+    Vec<u8>,
+    Option<nv_stx_types::PublicVersionId>,
+    [u8; 16],
+);
 
 /// (S4.7) One FolderSecurity `0x40` row with its SecurityDescriptor `0x41` row.
 #[derive(Clone, Debug)]
@@ -574,6 +589,8 @@ impl Double {
             folders_from: 0,
             mappings: Vec::new(),
             folder_requests: Mutex::new(Vec::new()),
+            object_owners: Vec::new(),
+            version_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -1084,7 +1101,9 @@ impl Double {
     /// (S4.7) The folder half of `a`, as CP-019's `read_folders` answers it: the gate is the answered bucket's
     /// `folders_ever` in the envelope's namespace; with it open, one answer per requested prefix in request order, the
     /// nearest Present one carrying its descriptor, and the caller's own mapping (by the verified credential's principal)
-    /// only when some folder is Present. Another namespace's rows are never answered.
+    /// only when some folder is Present. Another namespace's rows are never answered. (S4.7 task 3) Beside the
+    /// caller's, the object owner's mapping: the seeded owner ([`Double::object_owners`]) of the request's key at its
+    /// `version_id`, mapped in the same namespace, else none.
     fn answer_folders(
         &self,
         a: &mut PolicyStateAnswer,
@@ -1101,6 +1120,7 @@ impl Double {
             })
             .collect();
         self.folder_requests.lock().unwrap().push(prefixes.clone());
+        self.version_requests.lock().unwrap().push(req.version_id);
         let name = req.bucket.clone().unwrap_or_default();
         let gate = index >= self.folders_from
             && a.bucket.is_some()
@@ -1111,6 +1131,7 @@ impl Double {
         a.bucket_has_folders = gate;
         a.folders = Vec::new();
         a.caller_mapping = None;
+        a.object_owner_mapping = None;
         if !gate {
             return;
         }
@@ -1159,7 +1180,7 @@ impl Double {
                     && c.namespace.as_slice() == namespace
             })
             .map(|c| c.principal);
-        a.caller_mapping = principal.and_then(|p| {
+        let mapping_of = |p: [u8; 16]| {
             self.mappings
                 .iter()
                 .find(|m| m.0.as_slice() == namespace && m.1 == p)
@@ -1169,7 +1190,20 @@ impl Double {
                     valid_from_ms: 1_000,
                     valid_until_ms: 0,
                 })
-        });
+        };
+        a.caller_mapping = principal.and_then(mapping_of);
+        // (S4.7 task 3) the owner of the request's key at the version it names, in this namespace only
+        let owner = self
+            .object_owners
+            .iter()
+            .find(|(ns, b, k, v, _)| {
+                ns.as_slice() == namespace
+                    && *b == name
+                    && k.as_slice() == req.folder_chain.key()
+                    && *v == req.version_id
+            })
+            .map(|r| r.4);
+        a.object_owner_mapping = owner.and_then(mapping_of);
     }
 }
 

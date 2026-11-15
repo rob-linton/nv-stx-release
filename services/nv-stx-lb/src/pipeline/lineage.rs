@@ -139,7 +139,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         caller: Caller<'_>,
         source: &LineageSource,
     ) -> Result<(), ErrorCode> {
-        let (chain, too_long) = authz::folder_chain_of(&source.key);
+        // S4.7 task 3: the source's own version (its public version ID, `None` for the current one) names its owner
+        let (chain, too_long) = authz::folder_ask_of(
+            &source.key,
+            Ok::<_, core::convert::Infallible>(source.version_id),
+        );
         let parts = authz::DecideParts {
             endpoint: caller.endpoint,
             cluster: self.cluster,
@@ -152,7 +156,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             version_selected: source.version_id.is_some(),
             bypass_requested: false,
             windows: Some(authz::WindowsInputs {
-                chain: &chain,
+                ask: &chain,
                 too_long,
                 lower_ms: caller.lower_ms,
                 upper_ms: caller.upper_ms,

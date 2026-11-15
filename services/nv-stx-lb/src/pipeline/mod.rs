@@ -1288,13 +1288,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         // the answered bucket has folders (`authz::windows_layer`), never decided on a truncated chain; in a bucket that
         // never had a folder it is served exactly as before (pilot M1)
         let windows_op = matches!(p.op(), S3OperationId::GetObject | S3OperationId::HeadObject);
+        // S4.7 task 3 ("owner-at-GET"): beside the chain, the version the GET or HEAD names (CP-021's own parse, the
+        // one its normalization makes), whose owner resolves CREATOR OWNER; a versionId it refuses leaves the owner
+        // unknown
         let (folder_chain, too_long) = match key {
-            Some(k) if windows_op => authz::folder_chain_of(k),
-            _ => (nv_stx_metadata::lb_adapter::FolderChain::default(), false),
+            Some(k) if windows_op => authz::folder_ask_of(
+                k,
+                nv_stx_cp_021_s3::adapter::version_selector(p.raw_query())
+                    .map(authz::FolderAsk::version_of),
+            ),
+            _ => (authz::FolderAsk::default(), false),
         };
         let parts = authz::DecideParts {
             windows: windows_op.then_some(authz::WindowsInputs {
-                chain: &folder_chain,
+                ask: &folder_chain,
                 too_long,
                 // a pre-epoch bound (never on a qualified clock) is 0, so no mapping is ever valid at it
                 lower_ms: u64::try_from(now.lower().as_millis()).unwrap_or(0),
@@ -1953,9 +1960,9 @@ impl<C: MonotonicClock> Pipeline<C> {
     ) -> Result<relay::Relayed, (S3Error, Stage)> {
         let ev = a.ev;
         let authz_fail = |code| (S3Error::code(code), Stage::Authz);
-        // never through the cache: this is the fresh read (S4.7: with the same folder prefixes the decision names)
-        let none = nv_stx_metadata::lb_adapter::FolderChain::default();
-        let folders = a.parts.windows.map_or(&none, |w| w.chain);
+        // never through the cache: this is the fresh read (S4.7: with the same folder prefixes, and the same version,
+        // as the decision names)
+        let folders = a.parts.windows.map_or(authz::FolderAsk::none(), |w| w.ask);
         let answer =
             authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key(), folders)
                 .await

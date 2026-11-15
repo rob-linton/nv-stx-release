@@ -228,6 +228,7 @@ fn policy_state(guard_keys: Vec<PolicyGuardKey>) -> Vec<u8> {
         guard_keys,
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     })
     .unwrap()
 }

@@ -305,18 +305,22 @@ impl<C: MonotonicClock> Pipeline<C> {
         // bucket hint, so the first entry's read #1 names the bucket and every later entry makes one read, of exactly
         // read #2's keys at its own stripe; the hint decides nothing (authz::read_policy_state_hinted)
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
-        let answer = authz::read_policy_state_hinted(
-            &self.bucket_hints,
-            &self.meta,
-            &header,
-            b.ev,
-            bucket,
-            Some(key),
-            &nv_stx_metadata::lb_adapter::FolderChain::default(),
-        )
-        .await
-        .map_err(refused)?;
-        let decided = authz::decide(&parts, &answer).map_err(refused)?;
+        // (S4.7 task 3) the answer lives only until the decision: held across the relay below it took the entry's
+        // future past the `large_futures` bound once it carried the owner's mapping
+        let decided = {
+            let answer = authz::read_policy_state_hinted(
+                &self.bucket_hints,
+                &self.meta,
+                &header,
+                b.ev,
+                bucket,
+                Some(key),
+                authz::FolderAsk::none(),
+            )
+            .await
+            .map_err(refused)?;
+            authz::decide(&parts, &answer).map_err(refused)?
+        };
         #[cfg(test)]
         self.probe
             .accepted
