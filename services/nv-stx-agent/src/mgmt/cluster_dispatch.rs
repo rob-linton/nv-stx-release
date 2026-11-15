@@ -13,7 +13,8 @@
 //!   (a)-(e) of 14 November 2026) The registry row decides what is read: `If-Match` only on an `IfMatchRequired` row,
 //!   `Idempotency-Key` only on a row whose rule is not `NotApplicable`, never the HTTP method. A `{tenant_id}` row's
 //!   chain is `[tenant]`, built only when the path's tenant is the session's home tenant: a foreign, unparseable or
-//!   missing one is `AUZ_DENIED`, the same answer.
+//!   missing one is `AUZ_DENIED`, the same answer. (S5.8 slice 1 part H) The cluster's System rows take the chain
+//!   `[System(cluster)]` instead, for system principals only, after storage's evaluate allowed them ([`system`]).
 //! - **Inner hop.** The handler's nested request must carry fields 4, 9 and 14 byte for byte as this `DISPATCH`
 //!   carried them (and the same request ID, and no field 3): anything else is a protocol violation, the session is
 //!   closed and nothing is forwarded (the coordinator's ruling (2), nv-stx7's ruling D). A match is relayed byte for
@@ -157,6 +158,9 @@ pub(crate) struct RouteInput<'a> {
     pub(crate) idempotency_key: Result<Option<&'a str>, ()>,
     /// The body.
     pub(crate) body: &'a [u8],
+    /// (S5.8 slice 1 part H) The request target's query string, without its `?`; read only by a System row
+    /// ([`system`]), whose query schema checks it.
+    pub(crate) query: Option<&'a str>,
 }
 
 /// Why the route refused before anything was dispatched, or how its dispatch failed.
@@ -168,6 +172,10 @@ pub(crate) enum Refused {
     Status(ErrorCode, u16),
     /// `ERR_OUTCOME_UNKNOWN`, reconciled by this key fingerprint.
     Unknown([u8; 8]),
+    /// (S5.8 slice 1 part H) `MGT_FIELD_INVALID` naming this field (never the value).
+    Field(&'static str),
+    /// (S5.8 slice 1 part H) A re-resolve that refused the session, or a second `STALE`: the 401 of this code.
+    Unauthenticated(ErrorCode),
 }
 
 /// The routed answer.
@@ -190,21 +198,33 @@ impl ClusterDispatch {
         Self { handler, storage }
     }
 
-    /// Runs `input` for the verified `session` as request `request` (module docs). Blocking.
+    /// Runs `input` for the verified `session` as request `request` (module docs); a System row ([`system`]) is
+    /// authorized by storage's evaluate first, and `reresolve` verifies the session again after a `STALE` answer.
+    /// Blocking.
     ///
     /// # Errors
     /// [`Refused`].
     pub(crate) fn run(
         &self,
         session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        if system::is_system_row(input.row) {
+            return self.run_system(session, reresolve, input, request);
+        }
         let outer = outer_request(session, input, request)?;
+        self.send(input.row, &outer)
+    }
+
+    /// Sends the checked `outer` dispatch of `row` to the product handler, relaying its nested requests under the
+    /// inner-hop check, and reads the answer (module docs).
+    fn send(&self, row: &'static RouteSpec, outer: &DispatchRequest) -> Result<Routed, Refused> {
         // SEAM-17 INV-MGT-12: the registry's keyed rows are its mutations (a ProductDispatch POST, PUT, PATCH or DELETE
         // needs idempotency required, a GET not_applicable: the generator's method rule, the XO's ruling of 15 November
         // 2026); each needs its key and its audit row. An audited GET (a read audit) is a read: no key, no audit_ref
-        let mutating = input.row.idempotency == IdempotencyRule::Required;
+        let mutating = row.idempotency == IdempotencyRule::Required;
         let fingerprint = outer
             .idempotency
             .as_ref()
@@ -259,7 +279,7 @@ impl ClusterDispatch {
                 Err(SccFailure::Unknown) => NestedAnswer::Respond(Err("ERR_OUTCOME_UNKNOWN")),
             }
         };
-        match self.handler.dispatch(&outer, &mut relay) {
+        match self.handler.dispatch(outer, &mut relay) {
             Ok(r) if (200..300).contains(&r.status) => {
                 // SEAM-17 INV-MGT-12: a committed mutation carries its audit reference, or it is not a success
                 if let (true, Some(fp)) = (r.audit_ref.is_empty(), fingerprint.filter(|_| mutating))
@@ -449,11 +469,15 @@ pub(crate) fn outer_request(
         // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         principal_state_generation: session.principal_state_generation.get(),
-        // S5.8 slice 1: no tenant or namespace row has a path parameter beyond its scopes, or a query (part H fills them)
+        // S5.8 slice 1: no tenant or namespace row has a path parameter beyond its scopes, or a query (only a System row
+        // fills them, in [`system`])
         path_params: Vec::new(),
         query: Vec::new(),
     })
 }
+
+#[path = "cluster_dispatch_system.rs"]
+pub(crate) mod system;
 
 #[cfg(test)]
 #[path = "cluster_dispatch_tests.rs"]

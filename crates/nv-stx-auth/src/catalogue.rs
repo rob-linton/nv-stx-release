@@ -145,8 +145,8 @@ pub const ROLE_NAMESPACE_KEY_ADMIN: [u8; 16] =
 pub const ROLE_NAMESPACE_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
 
 /// (S5.8 slice 1, SEAM-14 part I) The reserved RoleId of the built-in `system.infrastructure-admin`: fourteen zero
-/// bytes, then `01 03` (row 3 of the SEAM-14 §3.9 role table, as `namespace.admin` is row 11 and `namespace.key-admin`
-/// row 13; the row's slot was free).
+/// bytes, then `01 03`, the 3rd role of the SEAM-14 §3.9 table (the ordinal convention of `0x010B` = 11th,
+/// `namespace.admin`, and `0x010D` = 13th, `namespace.key-admin`).
 pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
 
