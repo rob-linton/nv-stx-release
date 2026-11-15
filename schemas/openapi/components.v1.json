@@ -1743,6 +1743,14 @@
           "channel_enabled": { "type": "boolean", "description": "Default true" }
         }
       },
+      "RenewConsoleCredentialRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The console renew (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4): a re-authorization of the binding at its console",
+        "properties": {
+          "recovery": { "type": "boolean", "description": "True exactly when the credential names another MK than the card's (after an MK recovery rotation, SEAM-13 §3.5); absent means false" }
+        }
+      },
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,

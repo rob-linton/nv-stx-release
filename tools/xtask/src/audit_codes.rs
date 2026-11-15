@@ -104,6 +104,12 @@ pub const CODES: &[(u32, &str)] = &[
     (101, "namespaces.limits.update"),
     // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
+    // S5.5 slice 2: the XO's number register, 15 November 2026
+    (103, "local.identity.rotate_mk"),
+    // S5.5 slice 2, the console renew (the XO's number, 15 November 2026)
+    (104, "system.console_bindings.credentials_renew"),
+    // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
+    (105, "local.development.requalify"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
