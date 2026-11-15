@@ -397,8 +397,10 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "Stores the export-sink document declaratively: reads it first; nothing is sent when it is unchanged \
          (result.changed false); else a PUT with If-Match = the generation read (an explicit --if-match wins) and an \
-         Idempotency-Key (the caller's or generated, echoed). A sink endpoint is never served, so a document with one \
-         is always written (result.unverifiable). --dry-run: no write; the RFC 6902 diff and the node's validation \
+         Idempotency-Key (the caller's or generated, echoed). A sink endpoint is never served, so a document with any \
+         sink is always written: re-applying an unchanged one is a write (new generation), not a no-op, and \
+         result.unverifiable lists the endpoint paths, never their values. --dry-run: no write; the RFC 6902 \
+         diff and the node's validation \
          (validated_by server, or none when the route gave no answer). --output json|table without --dry-run: the \
          single PUT, as before.",
     )
