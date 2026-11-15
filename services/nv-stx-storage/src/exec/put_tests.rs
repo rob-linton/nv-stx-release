@@ -6953,17 +6953,127 @@ mod bed_rerun {
                 );
             }
 
-            /// EC-PLAIN-CASE (d) plan None, through the REAL `route_put_with` on six real CP-014 pools (so the start's
-            /// `parse_layout` accepts 4+2: six pool roots) of which pool 5's allocation of the namespace has no valid
-            /// placement (`WriteGate::not_placed`, as a pool at high-water or not placed for it): `write_scopes` gives
-            /// five, so `exec::ec::plan` answers `None`. A 1000-byte body at the record path, the same body `s412_m1`
-            /// codes 4+2 on six. ALLOW and GET-LOSS (Rob q125): 3 full copies on pools 0, 1 and 2, read back with any 2
-            /// of them lost. Before q125 it was 1 copy and failed with its pool lost.
-            #[test]
-            fn ec_plain_case_d_route_five_write_pools() {
+            /// S4.12 D1 oracle of an object `body` (1000 bytes) the route acknowledged on `bed`, `n` of whose pools (0..n)
+            /// took the namespace's writes: coded as ONE `k' + 2` stripe with `k' = n - 2`, never copied. The decoded
+            /// StripeDescriptor (`0x25`) carries k' and m 2 over the whole body; one directory entry per member with one
+            /// placement, member `i` on pool `i`; CP-014's own scan finds member `i`'s record on pool `i` and nothing on
+            /// the refused pools; the stored spans are `len + 2 x ceil(len / k')`. A GET reads it back exact with every
+            /// pool open and with EVERY pair of the `n` write pools lost. DENY: three of them lost is refused
+            /// `IO_INTEGRITY_FAILURE` and releases no byte.
+            fn d1_assert_route_coded(
+                rt: &tokio::runtime::Runtime,
+                bed: &crate::exec::serve::drive_tests::ec_tests::Bed,
+                mem: &crate::exec::audit_sealer::run_tests::Mem,
+                body: &[u8],
+                n: usize,
+            ) {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    not_placed_for_writes, route_wiring_any,
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let len = body.len() as u64;
+                let k = u8::try_from(n - 2).unwrap();
+                let descriptors = mem.rows_of::<StripeDescriptorBody>();
+                assert_eq!(descriptors.len(), 1, "one StripeDescriptor (0x25) row");
+                let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+                assert_eq!(
+                    (d.coding_scheme, d.k, d.m),
+                    (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2),
+                    "k' = n - m, m kept"
+                );
+                assert_eq!(d.stripe_data_length, len, "the stripe is the whole body");
+                let rs = len.div_ceil(u64::from(k));
+                assert_eq!(d.fragment_length, rs);
+                assert_eq!(d.members.len(), n);
+                let spans: u64 = d.members.iter().map(|m| u64::from(m.span)).sum();
+                assert_eq!(spans, len + 2 * rs, "k' data members and m parity of rs");
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    n,
+                    "k' data and m parity records, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    assert_eq!(e.record_id, d.members[i].record_id.to_vec(), "member {i}");
+                    assert_eq!(e.placements.len(), 1, "member {i}: one placement");
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: member i's record on pool i, nothing on a refused pool
+                let scanned = rt.block_on(on_pools(bed));
+                for (p, held) in scanned.iter().enumerate() {
+                    if p < n {
+                        assert_eq!(held.len(), 1, "pool {p} holds one record: {scanned:?}");
+                        assert_eq!(held[0].as_bytes(), &d.members[p].record_id, "pool {p}");
+                    } else {
+                        assert!(
+                            held.is_empty(),
+                            "refused pool {p} took a write: {scanned:?}"
+                        );
+                    }
+                }
+                let m = rt.block_on(ec_plain_measure(bed, mem, KEY, body));
+                assert!(
+                    m.coded && m.descriptors == 1 && m.data == n - 2 && m.parity == 2,
+                    "coded k'+2, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..n {
+                    for b in a + 1..n {
+                        let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [n - 3, n - 2, n - 1], [0, 2, n - 1]] {
+                    let (got, e) = rt.block_on(read_back(bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
+            /// EC-PLAIN-CASE (d), CONVERTED by S4.12 D1 (operator q127, XO 15 November 2026; it asserted the interim
+            /// 3 copies for five write pools): through the REAL `route_put_with` on six real CP-014 pools (so the
+            /// start's `parse_layout` accepts 4+2: six pool roots) of which pool 5 is past its 80 % high-water (the
+            /// placement tests' `Disk` fake, refused `PF_NO_CAPACITY`): `write_scopes` gives five, and `exec::ec::plan`
+            /// answers a narrower 3+2 stripe. A 1000-byte body at the record path, the same body `s412_m1` codes 4+2
+            /// on six. ALLOW and GET-LOSS: coded 3+2 on pools 0..5 (CP-014's scan: pool 5 holds nothing), read back
+            /// with any 2 of the 5 lost; DENY: 3 of them lost releases nothing ([`d1_assert_route_coded`]).
+            #[test]
+            fn ec_plain_case_d_route_five_write_pools_code_3_plus_2() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, past_high_water, route_wiring_any,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(4)
@@ -6972,7 +7082,76 @@ mod bed_rerun {
                     .unwrap();
                 let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00D1);
                 let mut bed = six_pools("ecp-d-route");
-                not_placed_for_writes(&mut bed, 5);
+                let _free = past_high_water(&mut bed, 5);
+                let mut wiring = (0, false);
+                let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe, n) =
+                        route_wiring_any(&bed, &a.ctx, a.placement, None);
+                    wiring = (n, wiring_coded(&ec));
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                assert_eq!(wiring, (5, true), "harness: five write pools, a stripe");
+                r.expect("acknowledged");
+                d1_assert_route_coded(&rt, &bed, &md.mem, &body, 5);
+            }
+
+            /// S4.12 D1, through the REAL `route_put_with`: pools 4 and 5 past high-water, so four write pools. ALLOW
+            /// and GET-LOSS: the 1000-byte body is coded 2+2 on pools 0..4 (k' = 4 - 2), read back with any 2 of the 4
+            /// lost; DENY: 3 of them lost releases nothing ([`d1_assert_route_coded`]).
+            #[test]
+            fn s412_d1_route_four_write_pools_code_2_plus_2() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, past_high_water, route_wiring_any,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00D4);
+                let mut bed = six_pools("d1-route-four");
+                let _f4 = past_high_water(&mut bed, 4);
+                let _f5 = past_high_water(&mut bed, 5);
+                let mut wiring = (0, false);
+                let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
+                    let (store, scope, ec, stripe, n) =
+                        route_wiring_any(&bed, &a.ctx, a.placement, None);
+                    wiring = (n, wiring_coded(&ec));
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
+                assert_eq!(wiring, (4, true), "harness: four write pools, a stripe");
+                r.expect("acknowledged");
+                d1_assert_route_coded(&rt, &bed, &md.mem, &body, 4);
+            }
+
+            /// S4.12 D1, PRESERVE (the #2413 path, unchanged: k' = 3 - 2 = 1 is never a stripe), through the REAL
+            /// `route_put_with`: pools 3, 4 and 5 past high-water, so three write pools (= m + 1): the EC wiring builds
+            /// no stripe, and the 1000-byte body is acknowledged as 3 full copies on pools 0, 1 and 2 (no descriptor,
+            /// no parity), read back with any 2 of them lost and refused with all 3.
+            #[test]
+            fn s412_d1_route_three_write_pools_are_three_copies() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
+                    past_high_water, route_wiring_any,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00D3);
+                let mut bed = six_pools("d1-route-three");
+                let _f: Vec<_> = (3..6).map(|i| past_high_water(&mut bed, i)).collect();
                 let mut wiring = (0, true);
                 let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
                     let (store, scope, ec, stripe, n) =
@@ -6985,21 +7164,31 @@ mod bed_rerun {
                         ec,
                     }
                 });
-                assert_eq!(wiring, (5, false), "harness: five write pools, no stripe");
+                assert_eq!(wiring, (3, false), "harness: three write pools, no stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 1, "(d) five write pools");
+                assert_three_copies(&m, 1, "three write pools");
             }
 
             /// Rob q125 DENY: under `ec_layout = "4+2"` on six pool roots of which only 2 take the namespace's writes
             /// (pools 2..5 not placed), fewer than m + 1 = 3, a 1000-byte PutObject through the REAL `route_put_with`
             /// is refused FAILED `IO_ADMISSION_REJECTED`, which renders S3 `503 SlowDown`, before any byte: nothing is
-            /// on any pool by CP-014's own scan and no version row exists. Never written with fewer copies.
+            /// on any pool by CP-014's own scan and no version row exists. Never written with fewer copies. S4.12 D1
+            /// adds the same DENY with pools 2..5 past their 80 % high-water (the `Disk` fake, `PF_NO_CAPACITY`), the
+            /// runtime state D1 narrows the stripe on: two write pools are never a stripe (k' = 0) and never copies.
             #[test]
             fn q125_deny_fewer_than_m_plus_1_write_pools_is_refused_slowdown_and_writes_nothing() {
+                for past in [false, true] {
+                    q125_deny_two_write_pools(past);
+                }
+            }
+
+            /// [`q125_deny_fewer_than_m_plus_1_write_pools_is_refused_slowdown_and_writes_nothing`] with pools 2..5
+            /// refused as not placed, or (`past`) past high-water.
+            fn q125_deny_two_write_pools(past: bool) {
                 use crate::exec::serve::drive_tests::ec_tests::{
                     bed as six_pools, ec_plain_body, not_placed_for_writes, on_pools,
-                    route_wiring_any,
+                    past_high_water, route_wiring_any,
                 };
                 use nv_stx_errors::map::s3::{S3Resource, to_s3};
                 use nv_stx_metadata::records::record_directory::RecordDirectoryEntry;
@@ -7009,9 +7198,14 @@ mod bed_rerun {
                     .build()
                     .unwrap();
                 let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00E1);
-                let mut bed = six_pools("q125-deny");
+                let mut bed = six_pools(if past { "d1-deny" } else { "q125-deny" });
+                let mut knobs = Vec::new();
                 for i in 2..6 {
-                    not_placed_for_writes(&mut bed, i);
+                    if past {
+                        knobs.push(past_high_water(&mut bed, i));
+                    } else {
+                        not_placed_for_writes(&mut bed, i);
+                    }
                 }
                 let mut n = 0;
                 let (r, md) = ec_plain_route_put(&rt, &body, RECORD_PATH, |a| {
@@ -7119,16 +7313,38 @@ mod bed_rerun {
                 }
             }
 
-            /// EC-PLAIN-CASE (b) NotWholeObject, through the REAL `route_put_with` (`exec::ec::limits`): an UploadPart
-            /// of 1000 bytes (the body `s412_m1` codes 4+2 as a PutObject) at the record path, on six real CP-014 pools
+            /// S4.12 B1 harness (EC-PLAIN-CASE (b)'s setup, which asserted the interim m + 1 copies of every part): an
+            /// UploadPart of 1000 bytes (the admission vectors' token range is [0, 1024)) under `ec_layout = "4+2"`
+            /// through the REAL `route_put_with` (`exec::ec::limits`) at `limits`, on six real CP-014 pools (`tag`)
             /// with the PUT arm's own wiring (`route_wiring`, EC wiring and stripe plan built, as serve.rs builds them
             /// for PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher`
             /// over the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`, which
-            /// references the part's manifest and its records' entries). ALLOW and GET-LOSS (Rob q125): the part is
-            /// staged as 3 full copies on pools 0, 1 and 2, every entry with 3 placements, and the completed object
-            /// reads back with any 2 of them lost. Before q125 it was 1 copy and failed with its pool lost.
-            #[test]
-            fn ec_plain_case_b_route_upload_part() {
+            /// references the part's manifest unchanged). Returns the pools, the metadata rows and the part's body.
+            fn b1_route_part_and_complete(
+                tag: &str,
+                limits: EngineLimits,
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
+                b1_route_part_and_complete_on(tag, limits, &[])
+            }
+
+            /// [`b1_route_part_and_complete`] with the pools `refused` past their 80 % high-water (S4.12 D1: the
+            /// placement tests' `Disk` fake, `PF_NO_CAPACITY`), so `write_scopes` gives the other pools only and the
+            /// arm's EC wiring plans a narrower `k' = n - m` stripe.
+            fn b1_route_part_and_complete_on(
+                tag: &str,
+                limits: EngineLimits,
+                refused: &[usize],
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -7145,8 +7361,7 @@ mod bed_rerun {
 
                 use crate::exec::audit_sealer::run_tests::{Mem, ctx};
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    route_wiring,
+                    bed as six_pools, ec_plain_body, past_high_water, route_wiring_any,
                 };
                 use crate::exec::tests::bed_view;
 
@@ -7217,7 +7432,10 @@ mod bed_rerun {
                     },
                 ))
                 .expect("harness: the upload is Initiated");
-                let bed = six_pools("ecp-b-part");
+                let mut bed = six_pools(tag);
+                for i in refused {
+                    let _knob = past_high_water(&mut bed, *i);
+                }
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
                 let mut fx = Fx::from(spec());
@@ -7225,7 +7443,16 @@ mod bed_rerun {
                 let env = part_with(A, "token-part-stage-a", Some(LEN as u64), g);
                 let a = admitted(fx.admit(&env, fx.at(1)));
                 let placement = a.placement;
-                let (set, home, ec, stripe) = route_wiring(&bed, &a.ctx, placement, true);
+                let (set, home, ec, stripe, n) = route_wiring_any(&bed, &a.ctx, placement, None);
+                assert_eq!(
+                    n,
+                    6 - refused.len(),
+                    "harness: the pools that take the writes"
+                );
+                assert!(
+                    ec.as_ref().is_some_and(|w| w.coded.is_some()),
+                    "harness: the arm built the stripe"
+                );
                 let mut p = permit(LEN as u64, sha, vec![0x3D; 16], Vec::new());
                 p.target = Some(px::PermitTarget {
                     kind: Some(px::permit_target::Kind::Part(px::PermitPart {
@@ -7272,7 +7499,7 @@ mod bed_rerun {
                             keys: &KeyProviderHandle::Absent,
                             meters: &meters,
                             live: None,
-                            limits: RECORD_PATH,
+                            limits,
                             quota_ceilings: &QuotaCeilingCache::default(),
                             bench: None,
                             stamp: crate::stamp::tests::ANY,
@@ -7330,8 +7557,186 @@ mod bed_rerun {
                     completed.expect("Complete commits").logical_length,
                     LEN as u64
                 );
+                (bed, mem, body, rt)
+            }
+
+            /// S4.12 B1 test (1), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at the record path,
+            /// `inline_max = 0`, 4 MiB records). ALLOW: an UploadPart of 1000 bytes under `ec_layout = "4+2"` (at most
+            /// one stripe, k x the record size) takes the coded plan, not copies: acknowledged `PartStaged` with its
+            /// stripe committed by the part commit (one StripeDescriptor `0x25` row, scheme 0x8001, k 4, m 2, covering
+            /// the part's 1000 bytes), four 250-byte data records on four distinct pools and two parity records on the
+            /// other two, one record and one placement each, member `i` on pool `i` (CP-014's scan finds one record
+            /// on each of the six pools; the oracle is the scan and the decoded descriptor, not the rows alone). After
+            /// CompleteMultipartUpload (which references the part manifest unchanged), the object reads back exact
+            /// with every pool open and with EVERY pair of the six pools lost. DENY: with three pools lost (beyond m)
+            /// the GET is refused `IO_INTEGRITY_FAILURE` and no byte is released. Before B1 this part was 3 copies.
+            #[test]
+            fn s412_b1_a_coded_part_is_4_plus_2_and_reads_back_after_complete_with_any_two_pools_lost()
+             {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-coded", RECORD_PATH);
+                let len = body.len() as u64;
+                let descriptors = mem.rows_of::<StripeDescriptorBody>();
+                assert_eq!(descriptors.len(), 1, "one StripeDescriptor (0x25) row");
+                let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+                assert_eq!(
+                    (d.coding_scheme, d.k, d.m),
+                    (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2)
+                );
+                assert_eq!(d.stripe_data_length, len, "the stripe is the whole part");
+                assert_eq!(d.fragment_length, 250);
+                assert_eq!(d.members.len(), 6);
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    6,
+                    "4 data and 2 parity records, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    assert_eq!(s.stripe_id, d.stripe_id.to_vec(), "member {i}: the stripe");
+                    assert_eq!(
+                        e.record_id,
+                        d.members[i].record_id.to_vec(),
+                        "the descriptor names member {i}'s record"
+                    );
+                    assert_eq!(e.placements.len(), 1, "member {i}: one placement");
+                    // member i on pool i: data 0..4 on four distinct pools, parity on pools 4 and 5
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: one record on each of the six pools, the descriptor's member there
+                let scanned = rt.block_on(on_pools(&bed));
+                for (i, held) in scanned.iter().enumerate() {
+                    assert_eq!(held.len(), 1, "pool {i} holds one record");
+                    assert_eq!(
+                        held[0].as_bytes(),
+                        &d.members[i].record_id,
+                        "pool {i} holds member {i}"
+                    );
+                }
                 let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 1, "(b) an UploadPart, completed");
+                assert!(
+                    m.coded && m.descriptors == 1 && m.data == 4 && m.parity == 2,
+                    "coded 4+2, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..6 {
+                    for b in a + 1..6 {
+                        let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [3, 4, 5], [0, 2, 5]] {
+                    let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
+            /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
+            /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
+            /// bytes, larger than one stripe (`ec_limits` answers `MultiStripe`), is never coded and never one copy:
+            /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
+            /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
+            #[test]
+            fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, ec_plain_measure,
+                };
+
+                let limits = EngineLimits {
+                    record_size: 128,
+                    ..RECORD_PATH
+                };
+                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
+                // over one stripe (k x the record size) on its own
+                assert!(
+                    1000 > 4 * limits.record_size,
+                    "harness: the part is over one stripe"
+                );
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                assert_three_copies(&m, 8, "a part over one stripe, completed");
+            }
+
+            /// S4.12 D1 x B1, through the REAL `route_put_with` ([`b1_route_part_and_complete_on`] at the record path,
+            /// pool 5 past high-water, so five write pools). ALLOW: an UploadPart of 1000 bytes, which fits one k' = 3
+            /// stripe (`ec_limits` with the plan's k: 3 records of 334 bytes), is coded 3+2 by its part commit on pools
+            /// 0..5 (CP-014's scan: nothing on pool 5); after CompleteMultipartUpload the object reads back with any 2
+            /// of the 5 lost; DENY: 3 of them lost releases nothing ([`d1_assert_route_coded`]).
+            #[test]
+            fn s412_d1_a_part_on_five_write_pools_that_fits_k_prime_records_is_coded_3_plus_2() {
+                let (bed, mem, body, rt) =
+                    b1_route_part_and_complete_on("d1-part-coded", RECORD_PATH, &[5]);
+                d1_assert_route_coded(&rt, &bed, &mem, &body, 5);
+            }
+
+            /// S4.12 D1 x B1, PRESERVE (the part-size rule takes the stripe's own k'), through the REAL
+            /// `route_put_with` at 300-byte records with pool 5 past high-water: the 1000-byte part fits one 4+2 stripe
+            /// (4 x 300 >= 1000, coded on six pools) but not one 3+2 stripe (3 x 300 < 1000: `ec_limits` with k' = 3
+            /// answers `MultiStripe`), so it is never coded short of its own stripe and never one copy: 3 full copies on
+            /// pools 0, 1 and 2 (4 records, each with 3 placements, no descriptor or parity), read back after Complete
+            /// with any 2 of them lost and refused with all 3.
+            #[test]
+            fn s412_d1_a_part_on_five_write_pools_over_k_prime_records_is_three_copies() {
+                use nv_stx_object_io::pipeline::ec::ec_limits;
+
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, ec_plain_measure,
+                };
+
+                let limits = EngineLimits {
+                    record_size: 300,
+                    ..RECORD_PATH
+                };
+                assert!(
+                    ec_limits(1000, 4, &limits).is_ok(),
+                    "harness: the part fits one 4+2 stripe"
+                );
+                // S4.12b A1 merge: `exec::ec::limits` copies a part over one stripe of the plan's k' records
+                assert!(
+                    1000 > 3 * limits.record_size,
+                    "harness: the part is over one 3+2 stripe"
+                );
+                let (bed, mem, body, rt) =
+                    b1_route_part_and_complete_on("d1-part-over", limits, &[5]);
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                assert_three_copies(&m, 4, "a part over k' records on five write pools");
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
