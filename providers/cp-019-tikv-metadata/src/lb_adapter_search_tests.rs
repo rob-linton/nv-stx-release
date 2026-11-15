@@ -1785,6 +1785,85 @@ fn an_unknown_facet_field_is_refused_before_any_read() {
     assert_eq!(stranger, owner);
 }
 
+// --- SEAM-14 §3.16: a derived output's product decision, `read_job_facts`' product layer (search's `product_decide`) ---
+
+/// `read_job_facts`' product answer for an output under `.nvstx-derived/` in A's `photos` (0x42) invoked by `who`, with
+/// `providers` admitted.
+fn job_product(
+    fx: &LbAdapterFixture,
+    m: &MemPolicyStore,
+    providers: Option<&crate::lb_adapter::AuthzProviders>,
+    who: Option<u8>,
+) -> crate::lb_adapter::exec_reads::JobProduct {
+    let key: &[u8] = b".nvstx-derived/photos/1.jpg.txt";
+    run(crate::lb_adapter::exec_reads::read_job_facts(
+        m,
+        &fx,
+        providers,
+        &a(),
+        BucketId::from_bytes([0x42; 16]).unwrap(),
+        Some((key, who.map(|w| [w; 16]))),
+    ))
+    .unwrap()
+    .2
+}
+
+/// SEAM-14 §3.16 (CP-019's half of a derived output's product leg): the invoking principal's `s3:PutObject` on the
+/// output key, decided in the job's snapshot as search and nv-stx-lb decide it. ALLOW: the bucket's owner, bound to NsPolicy
+/// stripe 0 (4) and the bucket's policy generation (9), owner-only and under an admitted provider. DENY: an Active
+/// member who does not own the bucket (owner-only, and a provider whose policy lets members read only), a principal
+/// with no membership, no invoker, and a namespace selecting a provider this host has not admitted (never decided
+/// owner-only). PRESERVE: no output decides nothing and reads exactly `read_exec_facts`' facts.
+#[test]
+fn job_facts_product_deny_and_allow_put_object_for_the_invoking_principal() {
+    use crate::lb_adapter::exec_reads::{JobProduct, read_exec_facts, read_job_facts};
+    let allowed = JobProduct::Allowed {
+        policy_generation: 4,
+        bucket_policy_generation: 9,
+    };
+    let fx = fixture();
+    let m = store();
+    assert_eq!(job_product(&fx, &m, None, Some(OWNER)), allowed);
+    assert_eq!(
+        job_product(&fx, &m, None, Some(OTHER)),
+        JobProduct::Denied("product_put_denied")
+    );
+    assert_eq!(
+        job_product(&fx, &m, None, Some(STRANGER)),
+        JobProduct::Denied("product_not_member")
+    );
+    assert_eq!(
+        job_product(&fx, &m, None, None),
+        JobProduct::Denied("product_no_invoker")
+    );
+    // a selected provider: refused while not admitted, then its decision
+    let pfx = policy_fixture();
+    let pm = policy_store(false);
+    assert_eq!(
+        job_product(&pfx, &pm, None, Some(OWNER)),
+        JobProduct::Denied("product_evaluator_unavailable")
+    );
+    let providers: crate::lb_adapter::AuthzProviders = Arc::new(|_| {
+        Some(Arc::new(PolicyEvaluator) as Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>)
+    });
+    assert_eq!(
+        job_product(&pfx, &pm, Some(&providers), Some(OWNER)),
+        allowed
+    );
+    assert_eq!(
+        job_product(&pfx, &pm, Some(&providers), Some(READER)),
+        JobProduct::Denied("product_put_denied")
+    );
+    // PRESERVE
+    let bucket = BucketId::from_bytes([0x42; 16]).unwrap();
+    let (facts, _, product) = run(read_job_facts(&m, &&fx, None, &a(), bucket, None)).unwrap();
+    assert_eq!(product, JobProduct::NotAsked);
+    assert_eq!(
+        facts,
+        run(read_exec_facts(&m, &&fx, &a(), Some(bucket))).unwrap()
+    );
+}
+
 fn fixture_parts() -> FixtureParts {
     FixtureParts {
         endpoints: vec![],

@@ -3527,7 +3527,25 @@ mod bed_view {
 
     /// [`fixture`] with namespace A's read-audit policy `read_audit`.
     fn fixture_with(read_audit: ReadAudit) -> LbAdapterFixture {
-        LbAdapterFixture::for_test(FixtureParts {
+        LbAdapterFixture::for_test(parts(read_audit)).unwrap()
+    }
+
+    /// (SEAM-14 §3.16) [`fixture`] with namespace A's tenant mirror at generation 6, which a derived output's product
+    /// decision binds (the owner-only evaluator denies a decision without it), and A selecting `selection`.
+    #[cfg(feature = "dev-gate")]
+    pub(super) fn job_fixture(
+        selection: Selection<nv_stx_types::profile::ProviderRef>,
+    ) -> LbAdapterFixture {
+        let mut parts = parts(ReadAudit::NotRequired);
+        parts.tenant_mirrors = vec![(ns(A), 6)];
+        for (_, a) in &mut parts.namespace_authorities {
+            a.authz_selection = selection.clone();
+        }
+        LbAdapterFixture::for_test(parts).unwrap()
+    }
+
+    fn parts(read_audit: ReadAudit) -> FixtureParts {
+        FixtureParts {
             endpoints: vec![(endpoint().endpoint, endpoint().generation, ns(A))],
             assignments: vec![],
             credentials: vec![],
@@ -3554,8 +3572,7 @@ mod bed_view {
             token_root_active: None,
             cluster: ClusterId::from_bytes(raw(0xC1)).unwrap(),
             holders: vec![],
-        })
-        .unwrap()
+        }
     }
 
     /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.

@@ -33,8 +33,8 @@ use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, MetadataScope, MultipartUploadKey, NamespaceKey, ObjectHeadKey,
-    PolicyStripeKey, StripeScope, WriterLockKey,
+    BucketPolicyDocumentKey, BucketRecordKey, MdError, MetadataScope, MultipartUploadKey,
+    NamespaceKey, ObjectHeadKey, PolicyStripeKey, PrincipalMirrorKey, StripeScope, WriterLockKey,
 };
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
@@ -47,7 +47,7 @@ use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
 use nv_stx_types::id::InternalGenerationId;
 use nv_stx_types::id::UploadId;
-use nv_stx_types::id::{BucketId, EndpointId};
+use nv_stx_types::id::{BucketId, EndpointId, PrincipalId};
 use nv_stx_types::name::ObjectKey;
 
 /// What one snapshot says about one scope and one bucket. Every field is for the asked scope only.
@@ -128,45 +128,180 @@ pub struct JobFolders {
     pub caller_mapping: Option<nv_stx_metadata::lb_adapter::CallerSidMapping>,
 }
 
-/// (S4.7, SEAM-14 §3.16) A derived output's fresh read: [`read_exec_facts`] of `scope` and `bucket` (the same keys in
-/// the same rounds) and, in the same snapshot, the folder layer's inputs for creating `output`'s key on behalf of its
-/// invoking principal: `ReadPolicyState`'s own folder read (`read_folders`, the same code over the same rows), with the
-/// principal named by storage instead of a credential and no owner rows (a creation has no owner yet).
+/// (SEAM-14 §3.16) The product layer of creating a derived output: the decision of `s3:PutObject` on the output's key for
+/// its invoking principal, made in the job's fresh snapshot exactly as a PutObject of that key by that principal is
+/// decided (the namespace's selected evaluator, the bucket's owner and policy, the principal's Active membership).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum JobProduct {
+    /// No output was asked about: nothing was decided (never an allow).
+    #[default]
+    NotAsked,
+    /// Denied, with a diagnostic reason (never a principal, key or ID): no invoking principal, not an Active member of
+    /// the namespace, no answered bucket, no admitted evaluator, or the evaluator's deny.
+    Denied(&'static str),
+    /// Allowed, with the generations the decision bound, which the publication pins: NsPolicy stripe 0 and the bucket's
+    /// `BucketRecord.bucket_policy_generation` (the `BucketPolicy(b)` guard), as a PUT's in-transaction re-run does.
+    Allowed {
+        /// NsPolicy stripe 0's generation.
+        policy_generation: u64,
+        /// The bucket's policy generation.
+        bucket_policy_generation: u64,
+    },
+}
+
+/// (S4.7, SEAM-14 §3.16) A derived output's fresh read: [`read_exec_facts`] of `scope` and `bucket` and, in the same
+/// snapshot, its invoking principal's rights to create `output`'s key:
+/// - the product layer ([`JobProduct`]): `s3:PutObject` on the key, decided as search's admission and nv-stx-lb decide
+///   (`product_decide` over `ReadPolicyState`'s own bucket read, `read_bucket_by_id`), the evaluator resolved through
+///   `providers` (the host's admitted authorization providers; `None` admits none, so a namespace that selects one is
+///   denied, never decided owner-only). Its keys (the principal's mirror row, the bucket's stripe 0 and policy
+///   document) join the facts' first round; the bucket's name catalog entry is one more.
+/// - the folder layer: `ReadPolicyState`'s own folder read (`read_folders`, the same code over the same rows), with the
+///   principal named by storage instead of a credential and no owner rows (a creation has no owner yet). The gate is
+///   `ReadPolicyState`'s: only an answered bucket whose BucketRecord says `folders_ever` (re-read from the facts'
+///   cache, no round trip) reads anything more, and only for a key with candidate folders.
 ///
-/// The gate is `ReadPolicyState`'s: only an answered bucket whose BucketRecord says `folders_ever` (re-read from the
-/// facts' cache, no round trip) reads anything more, and only for a key with candidate folders; `output` `None` reads
-/// exactly what [`read_exec_facts`] reads.
+/// `output` `None` reads exactly what [`read_exec_facts`] reads and decides nothing.
 ///
 /// # Errors
-/// As [`read_exec_facts`], and `read_folders`' own (`MD_VALUE_MALFORMED` for a torn or stale descriptor row).
+/// As [`read_exec_facts`], `read_bucket_by_id`'s (`MD_VALUE_MALFORMED` for a catalog entry or stripe that disagrees
+/// with the record) and `read_folders`' own (`MD_VALUE_MALFORMED` for a torn or stale descriptor row).
 pub async fn read_job_facts<S: PolicyStateStore, G: GuardStandIns>(
     store: &S,
     stand_ins: &G,
+    providers: Option<&super::AuthzProviders>,
     scope: &NamespaceScope,
     bucket: BucketId,
     output: Option<(&[u8], Option<[u8; 16]>)>,
-) -> Result<(ExecFacts, JobFolders), MdError> {
+) -> Result<(ExecFacts, JobFolders, JobProduct), MdError> {
     let mut snap = store.snapshot().await?;
     let mut snap = Prefetch::new(&mut snap);
     let bucket_key = BucketRecordKey { bucket }.encode_in(scope)?;
+    let invoker = output
+        .and_then(|(_, p)| p)
+        .and_then(|p| PrincipalId::from_bytes(p).ok());
+    let mut first = vec![bucket_key.clone()];
+    if let Some(p) = invoker {
+        // the product layer's keys known before any read, in the facts' first round (no round trip of their own)
+        first.push(PrincipalMirrorKey { principal: p }.encode_in(scope)?);
+        first.push(
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bucket),
+                stripe: 0,
+            }
+            .encode_in(scope)?,
+        );
+        first.push(BucketPolicyDocumentKey { bucket }.encode_in(scope)?);
+    }
     prime_view(
         &mut snap,
         scope,
-        vec![bucket_key.clone()],
+        first,
         stand_ins.namespace_authority(scope).is_some(),
         &[],
     )
     .await?;
     let facts = facts_in(&mut snap, stand_ins, scope, Some(bucket)).await?;
     let Some((key, principal)) = output else {
-        return Ok((facts, JobFolders::default()));
+        return Ok((facts, JobFolders::default(), JobProduct::NotAsked));
     };
     if facts.bucket.is_none() {
-        return Ok((facts, JobFolders::default()));
+        return Ok((
+            facts,
+            JobFolders::default(),
+            JobProduct::Denied("product_no_bucket"),
+        ));
     }
+    let product = job_product(
+        &mut snap, stand_ins, providers, scope, &facts, bucket, key, invoker,
+    )
+    .await?;
+    let (facts, folders) =
+        job_folders(&mut snap, scope, facts, bucket, bucket_key, key, principal).await?;
+    Ok((facts, folders, product))
+}
+
+/// [`read_job_facts`]'s product layer, in its snapshot. Fail closed: anything but the evaluator's allow is a deny.
+#[allow(clippy::too_many_arguments)]
+async fn job_product<P: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut P,
+    stand_ins: &G,
+    providers: Option<&super::AuthzProviders>,
+    scope: &NamespaceScope,
+    facts: &ExecFacts,
+    bucket: BucketId,
+    key: &[u8],
+    invoker: Option<PrincipalId>,
+) -> Result<JobProduct, MdError> {
+    use nv_stx_auth::decision::{AuthzTarget, DecisionEffect};
+    // SEAM-14 §3.16: an event whose source version named no principal has no rights to intersect
+    let Some(principal) = invoker else {
+        return Ok(JobProduct::Denied("product_no_invoker"));
+    };
+    let (Some(ns), Some(authority)) = (&facts.namespace, stand_ins.namespace_authority(scope))
+    else {
+        return Ok(JobProduct::Denied("product_no_namespace"));
+    };
+    let Some(stripe0) = NonZeroU64::new(ns.policy_generation.get()) else {
+        return Err(malformed());
+    };
+    // SEAM-14 INV-AUZ-13: the invoker acts only as an Active member of the namespace, homed in its tenant
+    let Some(member) =
+        super::search::active_member(&mut *snap, scope, &principal, stand_ins).await?
+    else {
+        return Ok(JobProduct::Denied("product_not_member"));
+    };
+    // SEAM-03 INV-MD-38: the bucket as ReadPolicyState answers it (catalog and record agree on the owner; the record's
+    // policy generation is its stripes')
+    let Some((assembled, policy, _)) = super::read_bucket_by_id(&mut *snap, scope, bucket).await?
+    else {
+        return Ok(JobProduct::Denied("product_no_bucket"));
+    };
+    let Ok(object) = ObjectKey::from_wire_bytes(key) else {
+        return Ok(JobProduct::Denied("product_bad_key"));
+    };
+    let bucket_policy_generation = policy.generation.get();
+    let decided = super::search::product_decide(
+        providers,
+        stand_ins,
+        &authority,
+        super::search::ProductAsk {
+            scope,
+            principal: &principal,
+            facts: &member,
+            stripe0,
+            bucket,
+            owner: assembled.owner,
+            policy,
+            action: "s3:PutObject",
+            target: AuthzTarget::Object(bucket, object),
+        },
+    );
+    Ok(match decided {
+        Ok(d) if d.effect == DecisionEffect::Allow => JobProduct::Allowed {
+            policy_generation: stripe0.get(),
+            bucket_policy_generation,
+        },
+        Ok(_) => JobProduct::Denied("product_put_denied"),
+        Err(e) if e.code() == md::MD_VALUE_MALFORMED => return Err(malformed()),
+        // SEAM-14 INV-AUZ-62: no admitted evaluator (or none that decides) denies; never owner-only, never an allow
+        Err(_) => JobProduct::Denied("product_evaluator_unavailable"),
+    })
+}
+
+/// [`read_job_facts`]'s folder layer, in its snapshot, for an answered bucket.
+async fn job_folders<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    facts: ExecFacts,
+    bucket: BucketId,
+    bucket_key: Vec<u8>,
+    key: &[u8],
+    principal: Option<[u8; 16]>,
+) -> Result<(ExecFacts, JobFolders), MdError> {
     // SEAM-03 INV-MD-34: (S4.7) the gate, from the BucketRecord the facts read (primed: no round trip); a bucket that
     // never had a folder reads nothing more
-    let folders_ever = read_record::<BucketRecord, _>(&mut snap, bucket_key)
+    let folders_ever = read_record::<BucketRecord, _>(&mut *snap, bucket_key)
         .await?
         .is_some_and(|r| r.folders_ever);
     if !folders_ever {
@@ -190,7 +325,7 @@ pub async fn read_job_facts<S: PolicyStateStore, G: GuardStandIns>(
         return Ok((facts, out));
     }
     let reads = super::folders::read_folders(
-        &mut snap,
+        snap,
         scope,
         bucket,
         &prefixes,

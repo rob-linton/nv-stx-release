@@ -1469,6 +1469,12 @@ async fn start_and_serve(
                     // `[dev_gate] output_grant` names (slice D)
                     // (S4.7) a folder bucket's output is decided at the sampler's qualified time; none, unqualified
                     let time = bed_time.clone();
+                    // SEAM-14 §3.16 INV-AUZ-62: the invoking principal's product decision resolves the evaluator through
+                    // the release this storage admits for its broker search (`authz.cp018_provider`), and nothing else
+                    #[cfg(feature = "provider-cp-018")]
+                    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                    #[cfg(not(feature = "provider-cp-018"))]
+                    let authz = None;
                     let sink = host.derived_sink(
                         cfg.dev_gate_output_grant,
                         crate::exec::derived::ExtensionRef {
@@ -1480,6 +1486,7 @@ async fn start_and_serve(
                             let (q, _) = time.as_ref()?.now().ok()?;
                             Some(crate::exec::derived::window_of(&q))
                         }),
+                        authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),

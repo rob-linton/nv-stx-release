@@ -558,26 +558,7 @@ where
         else {
             return Err(concealed());
         };
-        // SEAM-14 INV-AUZ-13: the session's principal acts in a namespace only as an Active member of it, homed in its
-        // tenant (the stored OD-MD-24 (a) mirror row first, then the stand-in, as LookupCredential reads it)
-        let facts = match stored_facts(snap, scope, principal).await {
-            Ok(Some(f)) => Some(f),
-            Ok(None) => self.ports.guards.principal_facts(scope, principal),
-            Err(e)
-                if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH =>
-            {
-                tracing::warn!(code = ?e.code(), "md.broker: principal mirror row refused; search concealed");
-                None
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(facts) = facts.filter(|f| {
-            f.facts.membership == MembershipFact::Active
-                && match f.facts.home {
-                    PrincipalHome::Tenant(t) => t == scope.tenant,
-                    PrincipalHome::System => true,
-                }
-        }) else {
+        let Some(facts) = active_member(snap, scope, principal, &self.ports.guards).await? else {
             return Err(concealed());
         };
         // SEAM-03 INV-MD-05: a name or an ID of another namespace is not under this namespace's key; the same answer as
@@ -596,75 +577,27 @@ where
             return Err(concealed());
         };
         let bucket_id = bucket.context.bucket;
-        let target = AuthzTarget::Bucket(bucket_id);
-        let choice = choose_evaluator(Some(&authority.authz_selection.to_cbe_vec()))
-            .map_err(|_| error(md::MD_VALUE_MALFORMED))?;
-        // SEAM-14 INV-AUZ-62: a selected provider with no admitted instance on this host denies (503), never owner-only;
-        // the host attaches its admitted providers with `with_authz_providers` (storage's bed host: the linked CP-018,
-        // for its configured `authz.cp018_provider` release only)
-        let evaluator = resolve_evaluator(&choice, |p| {
-            self.authz_providers
-                .as_ref()
-                .and_then(|admitted| admitted(p))
-        })
-        .map_err(|_| {
-            tracing::warn!(
-                "md.broker: the namespace's authorization provider is not admitted here"
-            );
-            error(auz::AUZ_EVALUATOR_UNAVAILABLE)
-        })?;
-        let action = ActionId::from_str(action).map_err(|_| error(err::ERR_INTERNAL))?;
-        let policy_generation = nv_stx_types::generation::PolicyGeneration::new(stripe0.get())
-            .ok_or_else(|| error(md::MD_VALUE_MALFORMED))?;
-        let snapshot = AuthzSnapshot {
-            // S4.7 slice 3: role bindings grant only the bucket limits so far, never a search's ListBucket
-            role_grants: None,
-            scope: *scope,
-            bucket: Some(bucket_id),
-            policy_generation,
-            bucket_owner: Some(bucket.owner),
-            namespace_owner: self.ports.guards.namespace_owner(scope),
-            bucket_policy: Some((policy.generation.get(), policy.document.unwrap_or_default())),
-            // SEAM-14 INV-AUZ-62: membership only for this principal, confirmed in this snapshot
-            namespace_member: Some(*principal),
-            // SEAM-14 INV-AUZ-62: the guards the evaluator consumes, as read in this snapshot; an absent
-            // tenant mirror leaves the set incomplete, and the evaluator then denies (never a guess)
-            guards: PolicyGuardSet::new(
-                [
-                    Some((PolicyGuardKey::NsPolicy { stripe: 0 }, stripe0)),
-                    Some((
-                        PolicyGuardKey::PrincipalMirror {
-                            principal: *principal,
-                        },
-                        facts.mirror_generation,
-                    )),
-                    self.ports
-                        .guards
-                        .tenant_mirror(scope)
-                        .map(|g| (PolicyGuardKey::TenantMirror, g)),
-                    Some((
-                        PolicyGuardKey::BucketPolicy { bucket: bucket_id },
-                        policy.generation,
-                    )),
-                ]
-                .into_iter()
-                .flatten()
-                .collect(),
-            )
-            .map_err(|_| error(err::ERR_INTERNAL))?,
-        };
-        let decision = evaluator
-            .evaluate(
-                &AuthzRequest {
-                    scope: *scope,
-                    principal: *principal,
-                    action,
-                    target,
-                },
-                &snapshot,
-            )
-            .map_err(|_| error(auz::AUZ_EVALUATOR_UNAVAILABLE))?;
-        match decision.effect {
+        let ProductDecided {
+            effect,
+            evaluator,
+            snapshot,
+        } = product_decide(
+            self.authz_providers.as_ref(),
+            &self.ports.guards,
+            authority,
+            ProductAsk {
+                scope,
+                principal,
+                facts: &facts,
+                stripe0,
+                bucket: bucket_id,
+                owner: bucket.owner,
+                policy,
+                action,
+                target: AuthzTarget::Bucket(bucket_id),
+            },
+        )?;
+        match effect {
             DecisionEffect::Allow => Ok(Admitted {
                 bucket: bucket_id,
                 policy_generation: stripe0,
@@ -766,6 +699,151 @@ struct ScanLimits<'a> {
     authz: &'a HitAuthz,
     scope: &'a NamespaceScope,
     bucket: BucketId,
+}
+
+/// SEAM-14 INV-AUZ-13: `principal`'s facts when it is an Active member of `scope`'s namespace, homed in its tenant (or a
+/// system home), read in this snapshot: the stored OD-MD-24 (a) mirror row first, then the stand-in, as
+/// `LookupCredential` reads it. `None` for anything else, including a mirror row that fails its decode or §3.5 owner
+/// check (logged). Search's admission and a derived output's product decision ([`super::exec_reads::read_job_facts`]).
+///
+/// # Errors
+/// The store's failure class.
+pub(super) async fn active_member<Q: PolicySnapshot, G: GuardStandIns>(
+    snap: &mut Q,
+    scope: &NamespaceScope,
+    principal: &PrincipalId,
+    guards: &G,
+) -> Result<Option<super::FencedFacts>, MdError> {
+    let facts = match stored_facts(snap, scope, principal).await {
+        Ok(Some(f)) => Some(f),
+        Ok(None) => guards.principal_facts(scope, principal),
+        Err(e) if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH => {
+            tracing::warn!(code = ?e.code(), "md.broker: principal mirror row refused; not a member here");
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(facts.filter(|f| {
+        f.facts.membership == MembershipFact::Active
+            && match f.facts.home {
+                PrincipalHome::Tenant(t) => t == scope.tenant,
+                PrincipalHome::System => true,
+            }
+    }))
+}
+
+/// One product-layer question, over what one snapshot read: an [`active_member`]'s facts, NsPolicy stripe 0, and the
+/// bucket's owner and policy state as `ReadPolicyState` reads them.
+pub(super) struct ProductAsk<'a> {
+    pub(super) scope: &'a NamespaceScope,
+    pub(super) principal: &'a PrincipalId,
+    pub(super) facts: &'a super::FencedFacts,
+    pub(super) stripe0: NonZeroU64,
+    pub(super) bucket: BucketId,
+    pub(super) owner: PrincipalId,
+    pub(super) policy: super::BucketPolicyState,
+    pub(super) action: &'static str,
+    pub(super) target: AuthzTarget,
+}
+
+/// The product layer's answer, with the evaluator and the snapshot it decided on (search rechecks its hits on them).
+pub(super) struct ProductDecided {
+    pub(super) effect: DecisionEffect,
+    pub(super) evaluator: Arc<dyn AuthorizationEvaluator>,
+    pub(super) snapshot: AuthzSnapshot,
+}
+
+/// SEAM-14 §3.11 (L2): the namespace's selected evaluator's decision of `ask`, on the guard set nv-stx-lb binds for an
+/// owner-only bucket decision (NsPolicy stripe 0, the principal's mirror, the tenant mirror, the bucket's policy).
+/// Search's admission and a derived output's product decision share it, so both decide as nv-stx-lb would.
+///
+/// Role bindings are not served (`role_grants: None`): S4.7 slice 3's bindings grant only bucket-limit actions on a
+/// bucket target (`nv_stx_auth::decision::role_allows`), never a search's `s3:ListBucket` or an object's `s3:PutObject`.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` (a stored selection or stripe that does not decode); `AUZ_EVALUATOR_UNAVAILABLE` (the selected
+/// provider is not admitted on this host, or failed to decide); `ERR_INTERNAL`.
+pub(super) fn product_decide<G: GuardStandIns>(
+    providers: Option<&super::AuthzProviders>,
+    guards: &G,
+    authority: &super::NamespaceAuthorityStandIn,
+    ask: ProductAsk<'_>,
+) -> Result<ProductDecided, NvStxError> {
+    let ProductAsk {
+        scope,
+        principal,
+        facts,
+        stripe0,
+        bucket,
+        owner,
+        policy,
+        action,
+        target,
+    } = ask;
+    let choice = choose_evaluator(Some(&authority.authz_selection.to_cbe_vec()))
+        .map_err(|_| error(md::MD_VALUE_MALFORMED))?;
+    // SEAM-14 INV-AUZ-62: a selected provider with no admitted instance on this host denies (503), never owner-only;
+    // the host attaches its admitted providers with `with_authz_providers` (storage's bed host: the linked CP-018,
+    // for its configured `authz.cp018_provider` release only)
+    let evaluator = resolve_evaluator(&choice, |p| providers.and_then(|admitted| admitted(p)))
+        .map_err(|_| {
+            tracing::warn!(
+                "md.broker: the namespace's authorization provider is not admitted here"
+            );
+            error(auz::AUZ_EVALUATOR_UNAVAILABLE)
+        })?;
+    let action = ActionId::from_str(action).map_err(|_| error(err::ERR_INTERNAL))?;
+    let policy_generation = nv_stx_types::generation::PolicyGeneration::new(stripe0.get())
+        .ok_or_else(|| error(md::MD_VALUE_MALFORMED))?;
+    let snapshot = AuthzSnapshot {
+        // SEAM-14 §3.9: role bindings grant only the bucket limits so far (see above)
+        role_grants: None,
+        scope: *scope,
+        bucket: Some(bucket),
+        policy_generation,
+        bucket_owner: Some(owner),
+        namespace_owner: guards.namespace_owner(scope),
+        bucket_policy: Some((policy.generation.get(), policy.document.unwrap_or_default())),
+        // SEAM-14 INV-AUZ-62: membership only for this principal, confirmed in this snapshot
+        namespace_member: Some(*principal),
+        // SEAM-14 INV-AUZ-62: the guards the evaluator consumes, as read in this snapshot; an absent
+        // tenant mirror leaves the set incomplete, and the evaluator then denies (never a guess)
+        guards: PolicyGuardSet::new(
+            [
+                Some((PolicyGuardKey::NsPolicy { stripe: 0 }, stripe0)),
+                Some((
+                    PolicyGuardKey::PrincipalMirror {
+                        principal: *principal,
+                    },
+                    facts.mirror_generation,
+                )),
+                guards
+                    .tenant_mirror(scope)
+                    .map(|g| (PolicyGuardKey::TenantMirror, g)),
+                Some((PolicyGuardKey::BucketPolicy { bucket }, policy.generation)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+        .map_err(|_| error(err::ERR_INTERNAL))?,
+    };
+    let decision = evaluator
+        .evaluate(
+            &AuthzRequest {
+                scope: *scope,
+                principal: *principal,
+                action,
+                target,
+            },
+            &snapshot,
+        )
+        .map_err(|_| error(auz::AUZ_EVALUATOR_UNAVAILABLE))?;
+    Ok(ProductDecided {
+        effect: decision.effect,
+        evaluator,
+        snapshot,
+    })
 }
 
 fn internal() -> MdError {
