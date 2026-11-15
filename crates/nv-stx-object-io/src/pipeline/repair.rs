@@ -19,7 +19,7 @@
 //! Parity members (R1b), copies (R1c) and a lost pool with no spare (R1d) are not repaired here.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nv_stx_encoded_store::store::{
     EncodedStore, ReadRequest, Representation, RewriteRecord, StoreScope,
@@ -34,6 +34,7 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_metadata::records::record_directory::{ProtectionState, RecordDirectoryEntry};
+use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, EcGroupId, RecordId, SecurityDomainId, StagingLeaseId};
 use nv_stx_types::name::ObjectKey;
 
@@ -48,8 +49,11 @@ pub const REPAIR_QUEUE_CAP: usize = 8;
 /// One data member to repair, as a degraded GET found and rebuilt it.
 #[derive(Clone, Debug)]
 pub struct RepairIntent {
-    pub tenant: [u8; 16],
-    pub namespace: [u8; 16],
+    /// The context of the GET that found the member lost (its tenant and namespace checked against the stripe): the
+    /// host lends it the namespace only, for the repair's maintenance scope, as the start's replay does (never an actor).
+    pub ctx: Arc<RequestContext>,
+    /// The scoped capability of the lost member's READ scope, under which the host mints the repair's store scopes.
+    pub capability: [u8; 16],
     pub bucket: BucketId,
     pub key: ObjectKey,
     pub stripe: EcGroupId,
@@ -105,21 +109,13 @@ impl RepairQueue {
         true
     }
 
-    /// Takes every queued intent of the namespace `(tenant, namespace)` whose lost copy is in `allocation`.
-    pub fn take_for(
-        &self,
-        tenant: [u8; 16],
-        namespace: [u8; 16],
-        allocation: [u8; 16],
-    ) -> Vec<RepairIntent> {
-        let Ok(mut q) = self.q.lock() else {
-            return Vec::new();
-        };
-        let (take, keep): (VecDeque<_>, VecDeque<_>) = q.drain(..).partition(|x| {
-            x.tenant == tenant && x.namespace == namespace && x.replaces.allocation_id == allocation
-        });
-        *q = keep;
-        take.into()
+    /// Takes every queued intent, whatever its namespace (XO MAJOR, 16 November 2026: a namespace that only serves GETs
+    /// is never noted by the host's pass, so an intent held for it would wedge the queue for good).
+    pub fn take_all(&self) -> Vec<RepairIntent> {
+        self.q
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
     }
 
     /// The intents queued.

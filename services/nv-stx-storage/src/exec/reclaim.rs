@@ -454,6 +454,38 @@ impl Reclaimer {
         for space in &spaces {
             run.trimmed += self.trim(md, &space.ctx, now_ns).await;
         }
+        // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
+        // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
+        // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
+        // with no such scope now (no current placement gate, no open pool) is dropped with a warn, never held, and the
+        // member's next degraded GET offers it again
+        if let Some(queue) = self.repair.get() {
+            for i in queue.take_all() {
+                let allocation = i.replaces.allocation_id;
+                let Some(rc) = scopes_of(&i.ctx, i.capability)
+                    .into_iter()
+                    .map(|(_, rc)| rc)
+                    .find(|rc| {
+                        *rc.allocation.as_bytes() == allocation && rc.ops.contains(COMPACTION_OPS)
+                    })
+                else {
+                    tracing::warn!(
+                        stripe = ?i.stripe,
+                        member = i.member_index,
+                        "exec: a queued data-member repair has no relocation scope now (no current placement gate or open pool); dropped"
+                    );
+                    continue;
+                };
+                let scope = MetadataScope::for_maintenance(&i.ctx, deadline());
+                match repair_member(md, store, &scope, &rc, &i, &mut mint).await {
+                    Ok(Repaired::Switched) => run.repaired_members += 1,
+                    Ok(Repaired::NotSwitched) => {}
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
+                    }
+                }
+            }
+        }
         for Space {
             ctx,
             capability: cap,
@@ -482,19 +514,6 @@ impl Reclaimer {
                 let scope = MetadataScope::for_maintenance(&ctx, deadline());
                 // S4.3 slice 2: compaction only under a scope the kernel minted with the relocation ops
                 let compact = rc.ops.contains(COMPACTION_OPS);
-                // S4.12b R1a: this allocation's queued data-member repairs, under the same relocation scope
-                if compact && let Some(queue) = self.repair.get() {
-                    for i in queue.take_for(ns.0, ns.1, *rc.allocation.as_bytes()) {
-                        let scope = MetadataScope::for_maintenance(&ctx, deadline());
-                        match repair_member(md, store, &scope, &rc, &i, &mut mint).await {
-                            Ok(Repaired::Switched) => run.repaired_members += 1,
-                            Ok(Repaired::NotSwitched) => {}
-                            Err(e) => {
-                                tracing::warn!(code = %e.code(), "exec: a lost data member was not repaired")
-                            }
-                        }
-                    }
-                }
                 let plan = match plan_pass(
                     md,
                     store,

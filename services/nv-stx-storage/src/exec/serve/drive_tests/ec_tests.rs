@@ -4223,12 +4223,9 @@ async fn s412b_r1a_a_corrupt_data_member_is_repaired_on_its_own_pool_and_survive
         rc.ops.contains(COMPACTION_OPS),
         "harness: a writable allocation"
     );
-    let mut taken = queue.take_for(
-        *c.scope().tenant.as_bytes(),
-        *c.scope().namespace.as_bytes(),
-        old.allocation_id,
-    );
+    let mut taken = queue.take_all();
     assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].replaces.allocation_id, old.allocation_id);
     let good = taken.pop().unwrap();
     let mut bad = good.clone();
     bad.payload[7] ^= 1;
@@ -4276,6 +4273,67 @@ async fn s412b_r1a_a_corrupt_data_member_is_repaired_on_its_own_pool_and_survive
         "the placement generation is kept (INV-IO-35 reading)"
     );
     // members 0 and 2 lost as well: only the repaired member 1, member 3 and the parity are left
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1a (XO MAJOR, 16 November 2026). After a restart the reclaimer has noted no namespace, and a namespace that
+/// only serves GETs is never noted. A degraded GET of such a namespace queues its lost data member, and the reclaimer's
+/// next pass still repairs it, under the relocation scope minted for the intent's own context and capability: the
+/// queue never waits on a namespace the pass did not see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1a_b_after_a_restart_a_get_only_namespace_member_is_still_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1a-restart");
+    let body = body();
+    let (md, req) = put(&bed, b"r1a-restart", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+
+    // the restarted process: a fresh queue and a fresh reclaimer that has noted nothing (no PUT since the start)
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
     let get = engine(&bed, copy(&md));
     reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
 }

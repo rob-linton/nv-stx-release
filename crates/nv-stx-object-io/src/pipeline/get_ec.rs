@@ -70,6 +70,10 @@ pub(super) struct EcStripe {
     repair: Option<Arc<RepairQueue>>,
     /// S4.12b R1a: a verified data member's non-physical header fields, kept by the rebuild for a repair of another.
     sibling: Mutex<Option<Sibling>>,
+    /// S4.12b R1a (XO MAJOR): the context of the GET that bound the stripe (its tenant and namespace checked at bind):
+    /// a repair intent lends it the namespace only, as the start's replay does, so a namespace that only serves GETs is
+    /// repaired too.
+    origin: OnceLock<Arc<RequestContext>>,
 }
 
 /// A verified data member's kind, representation, staging lease and TLVs (one PUT wrote every data member with them).
@@ -261,6 +265,7 @@ async fn read_stripe<Sn: ReadSnapshot>(
         key: req.key.clone(),
         repair: repair.cloned(),
         sibling: Mutex::new(None),
+        origin: OnceLock::new(),
     })))
 }
 
@@ -273,7 +278,7 @@ async fn read_stripe<Sn: ReadSnapshot>(
 /// rebuild a record this GET must rebuild; [`GetError::NotLocal`] when a record this GET must rebuild belongs to a stripe
 /// none of whose members is on this node (another node's stripe).
 pub(super) fn bind_stripes(
-    ctx: &RequestContext,
+    ctx: &Arc<RequestContext>,
     scopes: &[Arc<StoreScope>],
     local_pools: &[[u8; 16]],
     reads: &[PlannedRead],
@@ -299,6 +304,7 @@ pub(super) fn bind_stripes(
                 ),
             ));
         }
+        let _ = stripe.origin.set(Arc::clone(ctx));
         let bound = stripe.scopes.get_or_init(|| {
             stripe
                 .members
@@ -405,6 +411,17 @@ impl EcStripe {
         else {
             return;
         };
+        // the lost member's own READ scope names the capability the host mints the repair's scopes under
+        let (Some(ctx), Some(capability)) = (
+            self.origin.get(),
+            self.scopes
+                .get()
+                .and_then(|s| s.get(index))
+                .and_then(|s| s.as_ref())
+                .map(|s| *s.capability.as_bytes()),
+        ) else {
+            return;
+        };
         let Some(s) = self.sibling.lock().ok().and_then(|s| s.clone()) else {
             tracing::warn!(
                 stripe = ?self.stripe_id,
@@ -414,8 +431,8 @@ impl EcStripe {
             return;
         };
         let offered = queue.offer(RepairIntent {
-            tenant: self.tenant,
-            namespace: self.namespace,
+            ctx: Arc::clone(ctx),
+            capability,
             bucket: self.bucket,
             key: self.key.clone(),
             stripe: self.stripe_id,
