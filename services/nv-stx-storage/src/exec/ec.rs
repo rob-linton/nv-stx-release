@@ -95,7 +95,7 @@ pub(crate) struct EcWiring<'a> {
 }
 
 /// The [`EcWiring`] of one PUT on `scopes` with home `h`: [`plan`], [`copy_plan`] and each copy pool's RECLAIM scope
-/// from `reclaim`.
+/// from `reclaim`; (S4.12b C2b-2) `auth` the host's stripe-descriptor authenticator.
 pub(crate) fn wiring<'a>(
     setup: &crate::ec::EcSetup,
     drives: &'a dyn DynDriveIo,
@@ -103,6 +103,7 @@ pub(crate) fn wiring<'a>(
     h: usize,
     placement_generation: u64,
     reclaim: impl Fn(&DriveId) -> Option<StoreScope>,
+    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> EcWiring<'a> {
     let copies = copy_plan(setup.layout.m, drives, scopes, h);
     let copy_reclaim = copies
@@ -115,7 +116,7 @@ pub(crate) fn wiring<'a>(
         copy_reclaim,
         m: setup.layout.m,
         replicas: Arc::clone(&setup.replicas),
-        auth: None,
+        auth,
     }
 }
 

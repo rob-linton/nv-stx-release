@@ -3731,12 +3731,16 @@ impl<S: ExecSource> SessionExec<S> {
         // `ec_layout`, the k + m pools of a one-stripe PUT, from the same rotation; Rob q125: and the m + 1 copy pools
         // (home first) of a PUT it does not code, with each copy pool's RECLAIM scope
         let ec = self.host.ec.as_ref().map(|e| {
-            let mut w = super::ec::wiring(e, &*data.drives, &scopes, h, a.placement, |pool| {
-                data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM)
-            });
             // S4.12b C2b-2: a sealed stripe's descriptor is tagged by the host's authenticator
-            w.auth = self.host.descriptor_auth.clone();
-            w
+            super::ec::wiring(
+                e,
+                &*data.drives,
+                &scopes,
+                h,
+                a.placement,
+                |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
+                self.host.descriptor_auth.clone(),
+            )
         });
         let stripe = data
             .drive_writers
