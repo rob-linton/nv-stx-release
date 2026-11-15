@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, StoreScope};
 use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::decode_locator;
+use nv_stx_format::record::RecordKind;
 use nv_stx_format::stripe::decode_stripe_descriptor;
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey};
@@ -466,6 +467,21 @@ impl EcStripe {
     }
 }
 
+/// Whether a member read is the member its descriptor names: a kind-1 record (never kind-3 parity, S4.12b C0) with
+/// the member's record ID, span and descriptor CRC32C.
+fn member_matches(
+    h: &nv_stx_format::record::RecordHeaderV1,
+    record_id: &[u8; 16],
+    span: usize,
+    crc: u32,
+    payload: &[u8],
+) -> bool {
+    h.kind != RecordKind::EcFragment
+        && h.record_id == *record_id
+        && payload.len() == span
+        && crc32c(payload) == crc
+}
+
 /// One member read whole under its own scope, checked against its identity, span and descriptor CRC32C; `None`
 /// (logged) when it is unusable.
 async fn read_member<S: EncodedStore>(
@@ -476,10 +492,22 @@ async fn read_member<S: EncodedStore>(
     let mut buf = vec![0u8; member.span];
     match store.read_record(scope, member.req, &mut buf).await {
         Ok(rec) => {
-            if rec.header.record_id != *member.req.record_id.as_bytes()
-                || rec.payload.len() != member.span
-                || crc32c(rec.payload) != member.crc
-            {
+            // S4.12b C0: a kind-3 parity record (a sealed stripe's, StorageFormatVersion 2) is read only by the sealed-EC
+            // path (C1); this build refuses it as a member, so a stripe holding one is rebuilt from the others or fails
+            if rec.header.kind == RecordKind::EcFragment {
+                tracing::warn!(
+                    record = ?member.req.record_id,
+                    "io.get: a stripe member is a kind-3 parity record, read only by the sealed-EC path; it is not used"
+                );
+                return None;
+            }
+            if !member_matches(
+                &rec.header,
+                member.req.record_id.as_bytes(),
+                member.span,
+                member.crc,
+                rec.payload,
+            ) {
                 tracing::warn!(
                     record = ?member.req.record_id,
                     "io.get: a stripe member failed its descriptor check; it is not used"
@@ -623,4 +651,86 @@ fn serve_rebuilt_piece(pool: &HostPool, win: Window, bytes: &[u8]) -> Result<Ser
         GetError::Internal
     })?;
     Ok(Served { lease, wire: None })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use nv_stx_format::record::{RecordHeaderV1, RecordKind};
+
+    use super::{crc32c, member_matches};
+
+    fn header(kind: RecordKind) -> RecordHeaderV1 {
+        RecordHeaderV1 {
+            required_features: 0,
+            optional_features: 0,
+            kind,
+            representation_version: 1,
+            chunking_code: 0x0301,
+            chunking_version: 1,
+            checksum_code: 1,
+            compression_code: 0x0101,
+            compression_version: 1,
+            encryption_code: 0x0201,
+            encryption_version: 1,
+            tenant: [1; 16],
+            namespace: [2; 16],
+            security_domain: [3; 16],
+            record_id: [4; 16],
+            allocation_id: [5; 16],
+            allocation_generation: 1,
+            segment_generation: 1,
+            logical_length: 8,
+            stored_length: 8,
+            check_block_size: 4096,
+            record_sequence: 1,
+            staging_lease_id: [6; 16],
+            tlvs: Vec::new(),
+        }
+    }
+
+    /// S4.12b C0. ALLOW: a kind-1 member with its descriptor's record ID, span and CRC is used. DENY: the same bytes in
+    /// a kind-3 parity record are never used as a member by this build (the sealed-EC path, C1, reads those), nor is a
+    /// member whose ID, span or CRC differs.
+    #[test]
+    fn a_kind_3_parity_record_is_never_a_member_here() {
+        let p = [7u8; 8];
+        let crc = crc32c(&p);
+        assert!(member_matches(
+            &header(RecordKind::DataChunk),
+            &[4; 16],
+            8,
+            crc,
+            &p
+        ));
+        assert!(!member_matches(
+            &header(RecordKind::EcFragment),
+            &[4; 16],
+            8,
+            crc,
+            &p
+        ));
+        assert!(!member_matches(
+            &header(RecordKind::DataChunk),
+            &[9; 16],
+            8,
+            crc,
+            &p
+        ));
+        assert!(!member_matches(
+            &header(RecordKind::DataChunk),
+            &[4; 16],
+            9,
+            crc,
+            &p
+        ));
+        assert!(!member_matches(
+            &header(RecordKind::DataChunk),
+            &[4; 16],
+            8,
+            crc ^ 1,
+            &p
+        ));
+    }
 }

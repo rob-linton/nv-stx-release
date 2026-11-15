@@ -233,6 +233,16 @@ pub enum ScopePurpose {
     PrincipalAdmin    = 11, // (S1.14 task 3, #993) CP-019's CreatePrincipal: principal, its mirror and first S3 credential (MetadataScope::for_principal_admin)
     OutboxScan        = 12, // (S6.25 (F), #1745) a storage instance's read-only scan of one namespace's outbox under its OutboxScanGrant (MetadataScope::for_outbox_scan)
     FeedDelivery      = 13, // (S6.25 (F), #1745) the delivery step of one page under that grant (MetadataScope::for_feed_delivery)
+    ClusterBootstrap  = 14, // (P9 9b-1) the first-tenant bootstrap's system-scope step: the ClusterBootstrap 0x2B latch only; no tenant or namespace
+    IdentityAdmin     = 15, // (S4.7, WP-D3-07 task 2) namespace SID-realm administration: IdentityMapping 0x07 and the NsPolicy guard bump (MetadataScope::for_identity_admin)
+    FolderSecurityAdmin = 16, // (S4.7, WP-D3-07) folder security: 0x40 and 0x41, the nearest explicit ancestor's 0x40 or BucketPolicy guard bump, NsPolicy bump (MetadataScope::for_folder_security_admin)
+    NamespaceProfileAdmin = 17, // (KMS slice 2e (ii-a1)) one forwarded NamespaceSecurityProfile update under a NamespaceProfileGrant: own 0xC0 rows (get, scan, insert-if-absent only), the actor's own Idempotency 0x0B (get, put), OutboxEvent 0x70 put and OutboxPartitionHead 0x71 get/put on partition 0, and the owner check's exact-key gets of its own TenantRecord 0x01 and actor Principal 0x04 (MetadataScope::for_namespace_profile; scope_gate.rs)
+    ClusterSessionRead = 18, // (S1.18 step 3) one internal.auz.session_resolve lookup under a ClusterSessionReadGrant: exact-key gets of 0x29, 0x28 and 0x04 only (MetadataScope::for_cluster_session_read)
+    // Reserved, not on main (15 November 2026): each number is held for the named work and is never reused; it becomes
+    // a variant when its code merges. Held by open branches: LimitsAdmin = 19 (S4.19b /limits), AdminAudit = 20 and
+    // AdminAuditSeal = 21 (T2 administrative audit), InstallationAdmin = 22 and BindingAdmin = 27 (S2.7 installation
+    // and binding create), RoleBindingAdmin = 26 (S4.7 slice 5, role-binding create/revoke). No code yet:
+    // BackupPolicyAdmin = 23, TenantCreate = 24, RoleBindingRead = 25.
 }
 ```
 

@@ -8697,6 +8697,7 @@ mod bed_rerun {
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
+                            bypass_governance: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -8817,6 +8818,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9014,6 +9016,7 @@ mod bed_rerun {
                         removed_event_id: Some(tid(0x68)),
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9250,6 +9253,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],

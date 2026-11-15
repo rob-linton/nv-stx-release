@@ -1299,6 +1299,12 @@ fn header_for(
     if chained {
         required_features |= nv_stx_format::record::REQ_CHAINED;
     }
+    // SEAM-04 INV-PF-25: S4.12b C0, a kind-3 parity record carries REQ_EC_FRAGMENT, derived from its kind (the codec
+    // refuses any disagreement, and refuses kind 3 itself without `ec-provisional`). Only object-io's sealed-EC writer,
+    // gated by the namespace's StorageFormatVersion 2, asks for one
+    if r.kind == nv_stx_format::record::RecordKind::EcFragment {
+        required_features |= nv_stx_format::record::REQ_EC_FRAGMENT;
+    }
     Ok(RecordHeaderV1 {
         required_features,
         optional_features: 0,
