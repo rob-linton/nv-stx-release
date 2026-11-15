@@ -67,6 +67,8 @@
 //!   sees no other non-departed row in a namespace, this node publishes no `seen` there (it still creates its row when
 //!   the snapshot lacks it, and still leases from a snapshot holding it; a newcomer's first listing then waits at most
 //!   `LEASE + MARGIN`, 1 s, once), and a drained bucket lingers listed for [`ALONE_LINGER`] instead of being dropped.
+//!   Its ticks skip the periodic rewrite ([`ROW_PERIOD`], [`ROW_HEARTBEAT`]) unless the listed set must change (arm C,
+//!   [`NodeWindows::tick`]); the first refresh that sees a peer's row rewrites it.
 //!
 //! Limits (stated): the granularity is the bucket, not the key; a listing check waits for a row write in flight (at
 //! most one per [`ROW_PERIOD`] per namespace); a row that cannot be rewritten stays as it is (fail closed: its buckets
@@ -210,7 +212,7 @@ struct Row {
     /// q90 Q4: listed buckets whose handshake finished while they stayed listed.
     confirmed: BTreeSet<BucketId>,
     /// S6.23 M1: the window-clock reading at which each listed bucket was last seen holding a pending place (at a row
-    /// write), for [`ALONE_LINGER`].
+    /// write, or at a tick that skipped its rewrite alone), for [`ALONE_LINGER`].
     busy_at: HashMap<BucketId, Duration>,
 }
 
@@ -269,6 +271,16 @@ struct Stats {
     refresh_hold_us: AtomicU64,
     refresh_hold_max_us: AtomicU64,
     tick_hold_us: AtomicU64,
+    /// S6.23 M1 arm C: the row writes by why they were made: a tick due by [`ROW_PERIOD`] (a publication finished), a
+    /// tick due by [`ROW_HEARTBEAT`], a tick alone whose listed set must change (a drop past [`ALONE_LINGER`], an owed
+    /// bucket); a listing's are `list_writes`. Plus the refreshes that read the rows, the refreshes that wrote this
+    /// node's row, and the due ticks that skipped their rewrite alone.
+    row_writes_period: AtomicU64,
+    row_writes_heartbeat: AtomicU64,
+    row_writes_drop: AtomicU64,
+    refreshes: AtomicU64,
+    refresh_writes: AtomicU64,
+    tick_skips_alone: AtomicU64,
 }
 
 /// How often the tick thread logs [`Stats`] (only when a counter moved).
@@ -756,6 +768,7 @@ impl NodeWindows {
             self.refresh_failed();
             return;
         };
+        self.stats.refreshes.fetch_add(1, Ordering::Relaxed);
         let own = self.node.as_bytes().as_slice();
         // F2: a lease only from a snapshot that already holds this node's row, so a writer re-reading the rows at or
         // after its L′ sees this node
@@ -809,6 +822,7 @@ impl NodeWindows {
             let row = rows.entry(*ns).or_default();
             let ok = self.load(ns, row).is_ok() && {
                 let all = row.listed.clone();
+                self.stats.refresh_writes.fetch_add(1, Ordering::Relaxed);
                 self.write(ns, row, all, pending, true, Some(c)).is_ok()
             };
             let st = &self.stats;
@@ -846,6 +860,41 @@ impl NodeWindows {
     /// S6.23 M1: whether the last refresh of `ns` saw no other non-departed row.
     fn alone(&self, ns: &NamespaceScope) -> bool {
         self.cache().get(ns).is_some_and(|c| c.alone)
+    }
+
+    /// S6.23 M1 arm C: [`Self::alone`], and the lease that alone snapshot gave is still live, so the refreshes are
+    /// still reading the rows (a refresh that fails leaves `alone` as it was; the lease then lapses within [`LEASE`]).
+    fn alone_live(&self, ns: &NamespaceScope) -> bool {
+        let now = self.clock.now();
+        self.cache()
+            .get(ns)
+            .is_some_and(|c| c.alone && c.lease_until.is_some_and(|u| now < u))
+    }
+
+    /// S6.23 M1 arm C: whether a lone node's due rewrite of `row` must change its listed set: an owed bucket, or a
+    /// listed one that holds no pending place and has been idle [`ALONE_LINGER`] (the drop `write` would make). Notes
+    /// every busy bucket as seen busy now, as a write would, so a steadily busy bucket keeps lingering without one.
+    fn alone_set_changes(
+        &self,
+        ns: &NamespaceScope,
+        row: &mut Row,
+        pending: &dyn PendingPlaces,
+    ) -> bool {
+        if !row.owed.is_empty() {
+            return true;
+        }
+        let (busy, _) = self.busy_in(ns, pending, &row.listed);
+        let now = self.clock.now();
+        for b in &busy {
+            row.busy_at.insert(*b, now);
+        }
+        row.listed.iter().any(|b| {
+            !busy.contains(b)
+                && row
+                    .busy_at
+                    .get(b)
+                    .is_none_or(|t| now.saturating_sub(*t) >= ALONE_LINGER)
+        })
     }
 
     fn refresh_failed(&self) {
@@ -919,6 +968,13 @@ impl NodeWindows {
             refresh_hold_us = refresh,
             refresh_hold_max_us = get(&st.refresh_hold_max_us),
             tick_hold_us = get(&st.tick_hold_us),
+            row_writes_period = get(&st.row_writes_period),
+            row_writes_heartbeat = get(&st.row_writes_heartbeat),
+            row_writes_listing = get(&st.list_writes),
+            row_writes_drop = get(&st.row_writes_drop),
+            refreshes = get(&st.refreshes),
+            refresh_writes = get(&st.refresh_writes),
+            tick_skips_alone = get(&st.tick_skips_alone),
             "q90 window stats"
         );
     }
@@ -933,6 +989,7 @@ impl NodeWindows {
         let mut rows = self.lock();
         let held = Instant::now();
         let mut retry = false;
+        let st = &self.stats;
         for (ns, row) in rows.iter_mut() {
             // a row whose last read or write failed is re-read first (review HIGH-2, MED-1)
             if self.load(ns, row).is_err() {
@@ -945,18 +1002,38 @@ impl NodeWindows {
             let since = row
                 .written
                 .map_or(ROW_HEARTBEAT, |w| now.saturating_duration_since(w));
-            let due = since >= ROW_HEARTBEAT || (dirty && since >= ROW_PERIOD);
+            let heartbeat = since >= ROW_HEARTBEAT;
+            let due = heartbeat || (dirty && since >= ROW_PERIOD);
             if !due {
                 // not yet: the finished publication still has to be reflected
                 retry |= dirty;
                 continue;
             }
+            // S6.23 M1 arm C: while this node is alone in `ns` (its last refresh saw no other non-departed row, under a
+            // live lease), the periodic rewrite (ROW_PERIOD and ROW_HEARTBEAT) is skipped unless the listed set must
+            // change. While alone no reader uses the mark: every bed node keeps a row of its own (M1), and the moment a
+            // refresh sees a peer's row it rewrites this row itself and the normal rule applies again from this tick
+            // on. A newcomer's reads of a listed bucket then wait at most until that rewrite (latency only; its barrier
+            // never passes on the stale, lower mark). Every write that does happen keeps the H4 mark rule (`write`): a
+            // drop past ALONE_LINGER and a new listing (`list`, a separate path) still write.
+            let kind = if self.alone_live(ns) {
+                if !self.alone_set_changes(ns, row, pending) {
+                    st.tick_skips_alone.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                &st.row_writes_drop
+            } else if heartbeat {
+                &st.row_writes_heartbeat
+            } else {
+                &st.row_writes_period
+            };
+            kind.fetch_add(1, Ordering::Relaxed);
             let all = row.listed.clone();
             if self.write(ns, row, all, pending, true, None).is_err() {
                 retry = true;
             }
         }
-        add_us(&self.stats.tick_hold_us, None, held.elapsed());
+        add_us(&st.tick_hold_us, None, held.elapsed());
         drop(rows);
         if retry {
             self.dirty.store(true, Ordering::Release);
