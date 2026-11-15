@@ -72,6 +72,17 @@ mod pipeline;
 #[cfg(feature = "provider-cp-021")]
 mod supervise;
 
+// S6.23 M5a: the routing view of the ClusterMembership record (CP-021 builds; only a bed start reads the record)
+#[cfg(feature = "provider-cp-021")]
+#[cfg_attr(
+    not(feature = "bed-file-identity"),
+    allow(
+        dead_code,
+        reason = "only a bed start reads the record; a product start routes as before"
+    )
+)]
+mod membership;
+
 /// SEAM-19 L553 exit codes. A clean stop.
 const EXIT_OK: u8 = 0;
 /// Usage error (no `--config`, an extra argument): never restarted.
@@ -913,7 +924,16 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                 stop_one(stop_rx.clone()),
                 own_stop(&mut stoppers),
             );
-            let mut members = vec![(0, pipeline::exec::ExecClient::new(client.clone(), exec))];
+            // S6.23 M5a: a bed lb routes by the ClusterMembership record (read below); a product start has no view and
+            // routes every configured target as before
+            #[cfg(feature = "bed-file-identity")]
+            let membership = Some(std::sync::Arc::new(membership::MembershipView::default()));
+            #[cfg(not(feature = "bed-file-identity"))]
+            let membership: Option<std::sync::Arc<membership::MembershipView>> = None;
+            let exec_client = |c, e| {
+                pipeline::exec::ExecClient::new(c, e).with_membership(membership.clone())
+            };
+            let mut members = vec![(0, exec_client(client.clone(), exec))];
             // D503: each META place with its storage target, so a call lost before any answer is retried on another node
             let mut metas = vec![(0, client)];
             // E4b: each session task's target, so a lost session is re-established on its own node
@@ -924,7 +944,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             for (target, r) in more {
                 let (c, e, t) =
                     session::serve_exec(r, stop_one(stop_rx.clone()), own_stop(&mut stoppers));
-                members.push((target, pipeline::exec::ExecClient::new(c.clone(), e)));
+                members.push((target, exec_client(c.clone(), e)));
                 metas.push((target, c));
                 tasks.push(tokio::spawn(t));
                 task_target.push(target);
@@ -934,7 +954,9 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             };
             // S6.29-AIS-L1 option C: a PutObject prefers the lb's own node only when the config turns it on (default
             // off); either way a node that declines a namespace is cached and passed over
-            let pool = pool.with_put_local_preference(cfg.put_local_preference);
+            let pool = pool
+                .with_put_local_preference(cfg.put_local_preference)
+                .with_membership(membership.clone(), pipeline::exec::membership_node);
             tracing::info!(sessions = pool.len(), targets = pool.targets(), "exec pool serving");
             // META calls are spread over the META-only sessions in turn (over every session when there are none):
             // storage answers them one at a time per session
@@ -958,6 +980,19 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             // the pipeline's pool and META client share their places with these clones, so a lost session is replaced
             // in place while lb.s3 keeps serving
             let (pool_places, meta_places) = (pool.clone(), meta_client.clone());
+            // S6.23 M5a: the bed's membership poller, beside the agent poll below (never inside the META client): every
+            // 2 s and on a session loss, through C2 `ReadClusterMembership` on the META sessions
+            #[cfg(feature = "bed-file-identity")]
+            if let (Some(view), Some(generation)) = (
+                membership.clone(),
+                core::num::NonZeroU64::new(cfg.generation),
+            ) {
+                let meta = meta_client.clone();
+                tokio::spawn(membership::poll(view, move || {
+                    let meta = meta.clone();
+                    async move { membership::read_through(&meta, generation).await }
+                }));
+            }
             let front = std::sync::Arc::new(front.into_pipeline(meta_client, pool));
             // WP-D3-20 task 1: held here so the orderly end below seals `final` (SEAM-25 §3.9 rule 3)
             let metering = front.metering.clone();
@@ -1056,7 +1091,11 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
                         // SEAM-13 INV-ID-09: make-before-break: every new dispatch goes to the new session; the one
                         // it replaces takes none from here on
                         if let Some(x) = exec_at {
-                            pool_places.replace(x, pipeline::exec::ExecClient::new(c.clone(), e));
+                            pool_places.replace(
+                                x,
+                                pipeline::exec::ExecClient::new(c.clone(), e)
+                                    .with_membership(membership.clone()),
+                            );
                         }
                         if let Some(m) = meta_at {
                             meta_places.replace(m, c);

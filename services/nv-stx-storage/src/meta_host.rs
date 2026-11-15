@@ -400,6 +400,8 @@ pub(crate) async fn build(
     // (S1.17: the product start's step is the same, `product_meta::serve`)
     #[cfg(feature = "provider-cp-018")]
     let host = host.with_configured_cp018(cfg);
+    // S6.23 M5a: the lb routes by the ClusterMembership record it reads through this host (C2 method 14)
+    host.set_membership(Arc::clone(&meta.0));
     let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,

@@ -604,6 +604,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             return Ok((pool.pick_put(ns, eh).await.map_err(exec_err)?, None));
         }
+        // S6.23 M5a (C2): a new upload only on a node that takes new writes; the steps of an upload created before
+        // (UploadPart, UploadPartCopy, Complete, Abort) route below as before, to the node that holds it
+        if matches!(op, S3OperationId::CreateMultipartUpload) {
+            let picked = pool.pick_create().ok_or_else(|| {
+                exec_err(super::exec::not_routed(
+                    "S6.23 M5a: no storage node the membership routes takes a new upload",
+                ))
+            })?;
+            return Ok((picked, None));
+        }
         if pool.targets() <= 1 {
             return Ok((pool.pick(), None));
         }

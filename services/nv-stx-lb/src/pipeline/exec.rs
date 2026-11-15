@@ -39,6 +39,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use zeroize::Zeroizing;
 
 use super::multipart::CompletePlan;
+use crate::membership::{MembershipView, Route};
 use crate::meta::MetaHeader;
 use crate::session::relay::{self, Fenced, Relay, StreamSlots};
 use crate::session::streams::{
@@ -364,6 +365,12 @@ fn placed_declined() -> ExecFail {
     )
 }
 
+/// S6.23 M5a: the membership routes this request to no session (no node takes new writes, or the session's node is
+/// not routed): the retryable 503 `DEP_NOT_READY`, nothing sent.
+pub(crate) fn not_routed(rule: &'static str) -> ExecFail {
+    fail(nv_stx_errors::dep::DEP_NOT_READY, rule)
+}
+
 fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
 }
@@ -664,6 +671,8 @@ pub(crate) struct ExecClient {
     /// S6.29-AIS-L1 option C: the routes of the PutObjects [`ExecPool::pick_put`] placed on this session, by request ID,
     /// at most [`PLACED_MAX`].
     placed: std::sync::Mutex<VecDeque<([u8; 16], RouteTry)>>,
+    /// S6.23 M5a: the membership this session's node is routed by (`None`: no filter, every product start).
+    membership: Option<std::sync::Arc<MembershipView>>,
 }
 
 impl core::fmt::Debug for ExecClient {
@@ -691,6 +700,24 @@ pub(crate) struct ExecPool<T = ExecClient> {
     /// S6.29-AIS-L1 option C: the (namespace, node) pairs a PUT probe reservation was granted on (their PUTs are not
     /// probed), shared and dropped like `ineligible`.
     eligible: std::sync::Arc<EligibleCache>,
+    /// S6.23 M5a: the membership the places are routed by, and each member's storage node; `None` (every product
+    /// start, and before the bed wires it): every place is routed as before.
+    membership: Option<PoolMembership<T>>,
+}
+
+/// S6.23 M5a: a pool's membership view and how a member names its storage node.
+type PoolMembership<T> = (std::sync::Arc<MembershipView>, fn(&T) -> [u8; 16]);
+
+/// S6.23 M5a: what a pick needs of a place's membership route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// Any routed node (Active, Draining): reads, deletes, an existing upload's steps.
+    Routed,
+    /// A node that takes new writes (Active): a new PutObject or CreateMultipartUpload (C2).
+    NewWrite,
+    /// No membership filter: the last resort of [`ExecPool::pick`] when no place is routed (its session then refuses
+    /// to send, [`ExecClient::envelope_at`]).
+    Unrouted,
 }
 
 /// S6.29-AIS-L1 option C: a PutObject's session and why it was chosen. `probe`: the picked session's node when its
@@ -736,6 +763,7 @@ impl<T> Clone for ExecPool<T> {
             put_local: self.put_local,
             ineligible: std::sync::Arc::clone(&self.ineligible),
             eligible: std::sync::Arc::clone(&self.eligible),
+            membership: self.membership.clone(),
         }
     }
 }
@@ -801,6 +829,7 @@ impl<T> ExecPool<T> {
             put_local: false,
             ineligible: std::sync::Arc::default(),
             eligible: std::sync::Arc::default(),
+            membership: None,
         })
     }
 
@@ -808,6 +837,50 @@ impl<T> ExecPool<T> {
     pub(crate) fn with_put_local_preference(mut self, on: bool) -> Self {
         self.put_local = on;
         self
+    }
+
+    /// S6.23 M5a: the pool routed by `view`, `node(m)` naming member `m`'s storage node; `None`: no filter (every
+    /// product start).
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<MembershipView>>,
+        node: fn(&T) -> [u8; 16],
+    ) -> Self {
+        self.membership = view.map(|v| (v, node));
+        self
+    }
+
+    /// S6.23 M5a: whether member `m`'s node meets `need` (always, with no membership).
+    fn meets(&self, m: &T, need: Need) -> bool {
+        let Some((view, node)) = &self.membership else {
+            return true;
+        };
+        match (need, view.route(&node(m))) {
+            (Need::Unrouted, _)
+            | (Need::Routed, Route::All | Route::NoNewWrites)
+            | (Need::NewWrite, Route::All) => true,
+            (_, Route::Nothing) | (Need::NewWrite, Route::NoNewWrites) => false,
+        }
+    }
+
+    /// S6.23 M5a: whether some place takes a new write (C2), lost or not (with no membership, always).
+    pub(crate) fn any_writable(&self) -> bool {
+        self.membership.is_none()
+            || self
+                .members
+                .iter()
+                .any(|m| self.meets(&m.current(), Need::NewWrite))
+    }
+
+    /// S6.23 M5a: the session a new CreateMultipartUpload runs on, routed only to a node that takes new writes (C2):
+    /// on several targets target 0's (an upload's later steps stay on target 0 until it names its node, E4b-2), else
+    /// any. `None`: no such place (the caller's retryable 503), never a place whose later steps could not follow it.
+    pub(crate) fn pick_create(&self) -> Option<Picked<'_, T>> {
+        if self.targets > 1 && self.members.iter().any(|m| m.target == 0) {
+            self.pick_need(|m| m.target == 0, Need::NewWrite)
+        } else {
+            self.pick_need(|_| true, Need::NewWrite)
+        }
     }
 
     /// E4b: how many storage targets the pool spans (1 on a single-node bed, where nothing routes by holder).
@@ -851,6 +924,10 @@ impl<T> ExecPool<T> {
         member
             .lost
             .store(true, std::sync::atomic::Ordering::Release);
+        // S6.23 M5a: a lost session reads the membership at once
+        if let Some((view, _)) = &self.membership {
+            view.wake();
+        }
         true
     }
 
@@ -917,10 +994,14 @@ impl<T> ExecPool<T> {
     /// The member with the fewest relays in flight, counted as one more until the returned [`Picked`] drops. A place
     /// whose session is lost is passed over while any other place is live (#830 review MED-2: the gap's requests go to
     /// the live sessions, never a 503 from the lost one); only when every place is lost is one picked, and its relay
-    /// fails (the 503 a request then deserves).
+    /// fails (the 503 a request then deserves). S6.23 M5a: only places the membership routes, unless it routes none:
+    /// then any place, whose session refuses to send ([`ExecClient::envelope_at`]: the same 503).
     pub(crate) fn pick(&self) -> Picked<'_, T> {
         loop {
-            if let Some(p) = self.pick_among(|_| true) {
+            if let Some(p) = self
+                .pick_among(|_| true)
+                .or_else(|| self.pick_need(|_| true, Need::Unrouted))
+            {
                 return p;
             }
         }
@@ -981,8 +1062,12 @@ impl<T> ExecPool<T> {
         now: Instant,
     ) -> Placed<'_, T> {
         use std::sync::atomic::Ordering;
+        // S6.23 M5a: a new PutObject only on a node the membership lets take new writes (C2); the caller refuses the PUT
+        // when there is none ([`ExecPool::any_writable`]), so the last resort here is only a race with a membership read
         let any = |reason| Placed {
-            picked: self.pick(),
+            picked: self
+                .pick_need(|_| true, Need::NewWrite)
+                .unwrap_or_else(|| self.pick()),
             reason,
             probe: None,
         };
@@ -991,9 +1076,10 @@ impl<T> ExecPool<T> {
         }
         if !self.put_local {
             // eligibility without locality: pass over the nodes that declined the namespace, probe an unknown pair
-            let Some(picked) = self.pick_among(|m| {
-                node(&m.current()).is_none_or(|n| !self.ineligible.hit(namespace, n, now))
-            }) else {
+            let Some(picked) = self.pick_need(
+                |m| node(&m.current()).is_none_or(|n| !self.ineligible.hit(namespace, n, now)),
+                Need::NewWrite,
+            ) else {
                 return any(PutReason::OffAllIneligible);
             };
             let probe = node(&picked).filter(|n| !self.eligible.hit(namespace, *n, now));
@@ -1009,7 +1095,7 @@ impl<T> ExecPool<T> {
         }
         let (mut mine, mut own_all_busy, mut other_idle) = (None, true, false);
         for m in self.members.iter() {
-            if m.lost.load(Ordering::Acquire) {
+            if m.lost.load(Ordering::Acquire) || !self.meets(&m.current(), Need::NewWrite) {
                 continue;
             }
             let busy = m.load.load(Ordering::Acquire) >= 1;
@@ -1026,7 +1112,8 @@ impl<T> ExecPool<T> {
         };
         let remote = |reason| Placed {
             picked: self
-                .pick_among(|m| own(&m.current()).is_none())
+                .pick_need(|m| own(&m.current()).is_none(), Need::NewWrite)
+                .or_else(|| self.pick_need(|_| true, Need::NewWrite))
                 .unwrap_or_else(|| self.pick()),
             reason,
             probe: None,
@@ -1037,7 +1124,7 @@ impl<T> ExecPool<T> {
         if own_all_busy && other_idle {
             return remote(PutReason::RemoteSaturated);
         }
-        match self.pick_among(|m| own(&m.current()).is_some()) {
+        match self.pick_need(|m| own(&m.current()).is_some(), Need::NewWrite) {
             Some(picked) => Placed {
                 picked,
                 reason: PutReason::Local,
@@ -1106,10 +1193,13 @@ impl<T> ExecPool<T> {
                 });
                 // SEAM-08 INV-RPC-08: after a decline at most one alternate is tried, on another node not known to
                 // have declined the namespace
-                let alt = self.pick_among(|m| {
-                    node(&m.current())
-                        .is_some_and(|n| n != probed && !self.ineligible.hit(namespace, n, now))
-                });
+                let alt = self.pick_need(
+                    |m| {
+                        node(&m.current())
+                            .is_some_and(|n| n != probed && !self.ineligible.hit(namespace, n, now))
+                    },
+                    Need::NewWrite,
+                );
                 if alt.is_none() {
                     tracing::warn!(
                         "lb: the PUT's node declined it as ineligible and no session of another node can take it; \
@@ -1134,9 +1224,19 @@ impl<T> ExecPool<T> {
     }
 
     /// The least-loaded eligible place (lost ones passed over while an eligible one is live), claimed; `None` when no
-    /// place is eligible.
+    /// place is eligible. S6.23 M5a: only places whose node the membership routes.
     fn pick_among(&self, eligible: impl Fn(&Member<T>) -> bool) -> Option<Picked<'_, T>> {
+        self.pick_need(eligible, Need::Routed)
+    }
+
+    /// [`ExecPool::pick_among`] among the places whose node meets `need` (S6.23 M5a).
+    fn pick_need(
+        &self,
+        eligible: impl Fn(&Member<T>) -> bool,
+        need: Need,
+    ) -> Option<Picked<'_, T>> {
         use std::sync::atomic::Ordering;
+        let eligible = |m: &Member<T>| eligible(m) && self.meets(&m.current(), need);
         let n = self.members.len();
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         loop {
@@ -1248,6 +1348,12 @@ impl ExecPool<ExecClient> {
         namespace: [u8; 16],
         header: impl FnOnce() -> MetaHeader,
     ) -> Result<Picked<'_, ExecClient>, ExecFail> {
+        // S6.23 M5a (C2): no node takes a new PutObject (each is Draining, or not routed): retryable, nothing sent
+        if !self.any_writable() {
+            return Err(not_routed(
+                "S6.23 M5a: no storage node the membership routes takes new writes",
+            ));
+        }
         // D37 item C: the placement is a child span of the PUT (bed_spans); its reason is the counts line's
         let timer = crate::spans::Timer::start();
         let mut request = None;
@@ -1290,6 +1396,11 @@ fn session_node(c: &ExecClient) -> Option<[u8; 16]> {
     Some(*c.peer.storage.node_id.as_bytes())
 }
 
+/// S6.23 M5a: `c`'s storage node, the key the membership routes its session by.
+pub(crate) fn membership_node(c: &ExecClient) -> [u8; 16] {
+    *c.peer.storage.node_id.as_bytes()
+}
+
 impl ExecClient {
     /// The client over `session`, with the exec part of the same session.
     pub(crate) fn new(session: Client, peer: ExecPeer) -> ExecClient {
@@ -1298,7 +1409,18 @@ impl ExecClient {
             peer,
             one: ExecSlot::default(),
             placed: std::sync::Mutex::default(),
+            membership: None,
         }
+    }
+
+    /// S6.23 M5a: the client whose new operations its node's membership route must allow
+    /// ([`ExecClient::envelope_at`]); `None`: no filter (every product start).
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<MembershipView>>,
+    ) -> ExecClient {
+        self.membership = view;
+        self
     }
 
     /// S6.29-AIS-L1 option C: the PutObject of request `id` on this session runs under `route` ([`ExecPool::pick_put`]
@@ -1381,6 +1503,17 @@ impl ExecClient {
         stream: bool,
         attempt: u32,
     ) -> Result<(Zeroizing<Vec<u8>>, Duration), ExecFail> {
+        // S6.23 M5a (C3): no new operation (a reservation or a dispatch) goes to a node the membership routes nothing
+        // to, however this session was picked (the pool's last resort when it routes no place); a Reconcile of an
+        // operation already sent still goes
+        if matches!(m, method::RESERVE_CREDITS | method::DISPATCH)
+            && let Some(view) = &self.membership
+            && view.route(&membership_node(self)) == Route::Nothing
+        {
+            return Err(not_routed(
+                "S6.23 M5a: the membership routes nothing to this session's storage node",
+            ));
+        }
         let negotiated = self.session.features();
         let now = Instant::now();
         // SEAM-20 INV-ERR-19: the forwarded budget is what is left of the request's deadline after this hop's reserve.
@@ -4087,6 +4220,188 @@ mod pool_tests {
         assert!([20, 21].contains(&*pool.pick_where(|m| *m >= 20).unwrap()));
         assert!(pool.replace(1, 22));
         assert_eq!(pool.places_where(|m| *m >= 20), (1, 2));
+    }
+}
+
+/// S6.23 M5a: the pool routed by the ClusterMembership view (nv-stx's conditions C1-C3), over the functions
+/// `Pipeline::route` calls: `pick_put`'s `place_put` (a PutObject), `pick_create` (CreateMultipartUpload),
+/// `pick_target(0)` (an existing upload's UploadPart / Complete / Abort), `pick_where` (a GET's holder, `pick_holder`)
+/// and `pick` (everything else).
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test harness")]
+mod membership_pool_tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
+
+    use super::ExecPool;
+    use crate::membership::MembershipView;
+
+    /// Places 10, 11 are node 1 on target 0; places 20, 21 are node 2 on target 1.
+    fn node(m: &u32) -> [u8; 16] {
+        [u8::try_from(*m / 10).unwrap_or(u8::MAX); 16]
+    }
+
+    fn pool(view: &Arc<MembershipView>) -> ExecPool<u32> {
+        ExecPool::with_targets(vec![(0, 10_u32), (0, 11), (1, 20), (1, 21)])
+            .unwrap()
+            .with_membership(Some(Arc::clone(view)), node)
+    }
+
+    fn apply(view: &MembershipView, members: &[(u8, MemberState, u64)]) {
+        let members = members
+            .iter()
+            .map(|(n, state, generation)| Member {
+                node: vec![*n; 16],
+                state: *state as i32,
+                instance_generation: *generation,
+                protocol: 1,
+                fenced_at_generation: if *state == MemberState::Fenced {
+                    *generation
+                } else {
+                    0
+                },
+            })
+            .collect();
+        view.apply(
+            Ok(Some(ClusterMembership {
+                cluster_epoch: 1,
+                protocol_floor: 1,
+                created_on_empty: false,
+                members,
+            })),
+            Instant::now(),
+        );
+    }
+
+    /// The places four concurrent PutObjects are placed on (each held while the next is placed).
+    fn puts(p: &ExecPool<u32>) -> BTreeSet<u32> {
+        let held: Vec<_> = (0..4)
+            .map(|_| {
+                p.place_put([7; 16], |_| None, |m| Some(node(m)), Instant::now())
+                    .picked
+            })
+            .collect();
+        held.iter().map(|h| **h).collect()
+    }
+
+    /// C1: a record that does not exist routes PUT and GET to every configured target, as before.
+    #[test]
+    fn s623_m5a_c1_an_absent_record_routes_put_and_get_to_every_target() {
+        let view = Arc::new(MembershipView::default());
+        view.apply(Ok(None), Instant::now());
+        let p = pool(&view);
+        assert!(p.any_writable());
+        assert_eq!(puts(&p), BTreeSet::from([10, 11, 20, 21]));
+        assert!(
+            [20, 21].contains(&*p.pick_where(|m| *m >= 20).unwrap()),
+            "GET on node 2"
+        );
+        assert!(
+            [10, 11].contains(&*p.pick_where(|m| *m < 20).unwrap()),
+            "GET on node 1"
+        );
+        assert!([10, 11].contains(&*p.pick_create().unwrap()));
+    }
+
+    /// Active-only PUT routing; C2: Draining takes no new PutObject or CreateMultipartUpload, but an upload created
+    /// before it keeps its steps on its node, and its GETs still route.
+    #[test]
+    fn s623_m5a_c2_draining_takes_no_new_writes_but_its_upload_completes_and_gets_route() {
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 1), (2, MemberState::Draining, 1)],
+        );
+        assert_eq!(
+            puts(&p),
+            BTreeSet::from([10, 11]),
+            "PUTs on the Active node only"
+        );
+        assert!(
+            [20, 21].contains(&*p.pick_where(|m| *m >= 20).unwrap()),
+            "GET on the Draining node"
+        );
+        // an upload created on target 0 (node 1) while it is Active ...
+        let created = *p.pick_create().unwrap();
+        assert!([10, 11].contains(&created));
+        // ... then node 1 drains: a new upload is refused (none takes it on target 0), the existing upload's steps
+        // (UploadPart, Complete, Abort: `pick_target(0)`) and its GETs still reach node 1, and PUTs go to node 2
+        apply(
+            &view,
+            &[(1, MemberState::Draining, 1), (2, MemberState::Active, 1)],
+        );
+        assert!(
+            p.pick_create().is_none(),
+            "no new upload on a Draining node"
+        );
+        assert!(
+            [10, 11].contains(&*p.pick_target(0).unwrap()),
+            "the upload completes"
+        );
+        assert!(
+            [10, 11].contains(&*p.pick_where(|m| *m < 20).unwrap()),
+            "GET still routes"
+        );
+        assert_eq!(puts(&p), BTreeSet::from([20, 21]));
+        // every node Draining: no new PUT anywhere (pick_put refuses 503), reads still route
+        apply(
+            &view,
+            &[(1, MemberState::Draining, 1), (2, MemberState::Draining, 1)],
+        );
+        assert!(!p.any_writable());
+        assert!([10, 11, 20, 21].contains(&*p.pick()));
+    }
+
+    /// C3: a Fenced node's sessions are not routed (a GET naming it as holder finds none: the caller's 503), a stale map
+    /// does not revive them, a new instance generation does; a node the record does not name is not routed; with no
+    /// routed place `pick` still returns (its session then refuses to send) instead of spinning.
+    #[test]
+    fn s623_m5a_c3_fenced_and_unknown_nodes_are_not_routed_until_a_new_generation() {
+        let view = Arc::new(MembershipView::default());
+        let p = pool(&view);
+        apply(
+            &view,
+            &[(1, MemberState::Active, 4), (2, MemberState::Fenced, 4)],
+        );
+        for _ in 0..8 {
+            assert!([10, 11].contains(&*p.pick()), "never the fenced node");
+        }
+        assert!(
+            p.pick_where(|m| *m >= 20).is_none(),
+            "a fenced holder is never chosen"
+        );
+        assert_eq!(puts(&p), BTreeSet::from([10, 11]));
+        apply(
+            &view,
+            &[(1, MemberState::Active, 4), (2, MemberState::Active, 4)],
+        );
+        assert!(
+            p.pick_where(|m| *m >= 20).is_none(),
+            "a stale map revives nothing"
+        );
+        apply(
+            &view,
+            &[(1, MemberState::Active, 4), (2, MemberState::Active, 5)],
+        );
+        assert!(
+            p.pick_where(|m| *m >= 20).is_some(),
+            "the new instance is routed"
+        );
+        // node 2 is not in the record
+        apply(&view, &[(1, MemberState::Active, 4)]);
+        assert!(
+            p.pick_where(|m| *m >= 20).is_none(),
+            "an unknown node is not routed"
+        );
+        // no node is in the record: nothing is routed, nothing writable, and pick still answers (no spin)
+        apply(&view, &[(3, MemberState::Active, 1)]);
+        assert!(!p.any_writable());
+        assert!(p.pick_create().is_none());
+        assert!([10, 11, 20, 21].contains(&*p.pick()));
     }
 }
 

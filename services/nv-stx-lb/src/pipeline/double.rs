@@ -702,6 +702,12 @@ impl Double {
 
     /// The `ResponseEnvelope` for one META request: `method`, the envelope's `namespace`, the SEAM-03 `body`.
     pub(crate) fn respond(&self, method: u32, namespace: &[u8], body: &[u8]) -> Vec<u8> {
+        // S6.23 M5a: a bed lb's membership poller reads the ClusterMembership record (C2 method 14) from its first
+        // session on; the double holds none, so it answers as a bed storage with no record yet (the lb then routes
+        // every configured target, C1). Not recorded in `seen`: it is no request of the test's.
+        if method == nv_stx_rpc::meta::method::READ_CLUSTER_MEMBERSHIP {
+            return ok(proto::response_envelope::Body::ClusterMembership(Vec::new()));
+        }
         let policy_index = {
             let mut s = self.seen.lock().unwrap();
             s.push((method, namespace.to_vec()));

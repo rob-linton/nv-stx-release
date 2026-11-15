@@ -31,6 +31,9 @@ use nv_stx_metadata::lb_adapter::{
     ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
     PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, cluster_membership_key, decode_cluster_membership,
+};
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::meta::{self as rpc_meta, method};
@@ -868,6 +871,42 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
+    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
+    /// scope (an infrastructure read); `h.scope` is not sent.
+    ///
+    /// # Errors
+    /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).
+    pub(crate) async fn read_cluster_membership(
+        &self,
+        h: &MetaHeader,
+    ) -> Result<Option<ClusterMembership>, MetaError> {
+        let key = cluster_membership_key().map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ClusterMembership key does not encode",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::READ_CLUSTER_MEMBERSHIP,
+                proto::envelope::Body::ReadClusterMembership(key.clone()),
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_cluster_membership(&key, &bytes)
+            .map(|(record, _revision)| Some(record))
+            .map_err(|_| {
+                fail(
+                    method::READ_CLUSTER_MEMBERSHIP,
+                    malformed("the ClusterMembership value is outside its SEAM-03 shape"),
+                )
+            })
+    }
+
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
     /// 2-4).
     async fn call(
@@ -966,7 +1005,8 @@ impl MetaClient {
                 delegation_depth: 1,
                 commit_id: Vec::new(),
             }),
-            scope: Some(h.scope.clone()),
+            // S6.23 M5a: the membership read binds no namespace, so it carries no scope
+            scope: (method != method::READ_CLUSTER_MEMBERSHIP).then(|| h.scope.clone()),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),
