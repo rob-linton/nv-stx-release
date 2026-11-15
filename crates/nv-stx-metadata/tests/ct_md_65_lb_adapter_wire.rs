@@ -575,6 +575,11 @@ fn request_for(name: &str) -> ReadPolicyState {
             version_id: Some(PublicVersionId::Null),
             ..read_policy_state(true)
         },
+        // S4.7 folder ACL slice C: the listed prefix `photos/2026/`'s container chain, itself included (field 9)
+        "read-policy-state-container" => ReadPolicyState {
+            folder_chain: FolderChain::container_of(b"photos/2026/").unwrap(),
+            ..read_policy_state(true)
+        },
         other => panic!("no request {other}"),
     }
 }
@@ -803,6 +808,28 @@ fn run(c: &Case) -> Result<(), String> {
                     evaluated_selection: Some(EvaluatedSelection::NoVersion),
                     ..policy_answer(Some(bucket_context(false)))
                 },
+                // S4.7 folder ACL slice C: the listed prefix's own row (0x5D) is the nearest, over its ancestor (0x5C);
+                // the caller's mapping, and no owner or selection (fields 12-14 are never answered for a container)
+                "policy-state-answer-container" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    bucket_has_folders: true,
+                    folders: vec![
+                        present_folder(0x5C, 1, 4, false),
+                        present_folder(0x5D, 2, 5, true),
+                    ],
+                    caller_mapping: Some(CallerSidMapping {
+                        sid: caller_sid(),
+                        sid_row: SidRowState::Active,
+                        valid_from_ms: 1_700_000_000_000,
+                        valid_until_ms: 0,
+                    }),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 "policy-state-answer-folders-closed" => PolicyStateAnswer {
                     bucket_policy: Some(BucketPolicyState {
                         generation: NonZeroU64::new(12).unwrap(),
@@ -936,7 +963,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // S4.7 task 3, the existence-oracle fix (the oneofs: answer field 14 evaluated_none, request field 9 expected_none)
     // adds two ok cases (a no-object answer, a ResolveRead pinned to nothing) and five rejects (pa-evalnone-*,
     // rr-expected-none-*)
-    assert_eq!((ok.len(), bad.len()), (49, 218), "case set changed");
+    // S4.7 folder ACL slice C (request field 9 container) adds two ok cases (a container request, its answer) and seven
+    // rejects (rp-container-*, pa-container-*)
+    assert_eq!((ok.len(), bad.len()), (51, 225), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1376,6 +1405,133 @@ fn ct_md_65_s47_the_broker_refuses_every_chain_outside_the_length_rules() {
     assert!(!ok(&key, &[]), "a key without lengths");
     assert!(!ok(b"", &[7]), "lengths without a key");
     assert!(!ok(b"\xff/x", &[2]), "a key that is not UTF-8");
+}
+
+/// S4.7 folder ACL slice C (request field 9 `container`, the SEAM-03 owner's ruling of 16 November 2026), against the
+/// independent reference.
+/// - ALLOW: the container request is exactly the object-path request of the same bytes followed by field 9 (`48 01`),
+///   so field 9 moved no earlier byte; its chain includes the listed prefix itself.
+/// - DENY (`MD_KEY_MALFORMED`, `ShapeReject::is_key_malformed`): a container with a version_id, a listed prefix not
+///   ending in '/' or empty, and a chain missing the prefix itself or an ancestor; with field 9 cleared, the reject
+///   that differs only in it decodes (no other rule refused it), except the version one, a valid object ask then.
+/// - DENY: an owner or a selection answered for a container (fields 12-14 are never answered for it); without field
+///   12/13 the same answer decodes.
+/// - PRESERVE: the object path still excludes the key itself (`FolderChain::of`), and a writer refuses a container with
+///   a version_id as the decoder does.
+#[test]
+fn s47_folder_list_container_rejects_are_md_key_malformed_and_objects_exclude_the_key() {
+    use nv_stx_metadata::lb_adapter::wire::pb;
+    use prost::Message as _;
+    let all = cases();
+    let by = |name: &str| {
+        all.iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name}: missing"))
+    };
+    // field 9 is appended after every other field the request carries
+    let container = by("read-policy-state-container");
+    let mut w = pb::ReadPolicyStateRequest::decode(container.bytes.as_slice()).unwrap();
+    assert!(w.container, "field 9 set");
+    w.container = false;
+    assert_eq!(
+        [w.encode_to_vec(), vec![0x48, 0x01]].concat(),
+        container.bytes,
+        "field 9 moved no earlier byte"
+    );
+    let v = decode_read_policy_state(&container.bytes).unwrap();
+    assert!(v.folder_chain.is_container());
+    let prefixes: Vec<Vec<u8>> = v
+        .folder_chain
+        .prefixes()
+        .iter()
+        .map(|p| p.as_bytes().to_vec())
+        .collect();
+    assert_eq!(
+        prefixes,
+        [b"photos/".to_vec(), b"photos/2026/".to_vec()],
+        "the listed prefix's own chain, itself included"
+    );
+    // DENY: each container request reject is MD_KEY_MALFORMED's own rule
+    for (name, why) in [
+        ("rp-container-version", "a container ask with a version_id"),
+        (
+            "rp-container-no-slash",
+            "a container prefix not ending in '/'",
+        ),
+        ("rp-container-empty", "a container prefix not ending in '/'"),
+        (
+            "rp-container-missing-self",
+            "a container chain that is not the listed prefix's own prefixes",
+        ),
+        (
+            "rp-container-partial",
+            "a container chain that is not the listed prefix's own prefixes",
+        ),
+    ] {
+        let c = by(name);
+        let e = decode_read_policy_state(&c.bytes).unwrap_err();
+        assert!(
+            e.is_key_malformed() && e.why == why,
+            "{name}: refused for another reason: {}",
+            e.why
+        );
+        // the same bytes without field 9 are a valid object ask (or no ask): only field 9's rules were broken
+        let mut w = pb::ReadPolicyStateRequest::decode(c.bytes.as_slice()).unwrap();
+        w.container = false;
+        assert!(
+            decode_read_policy_state(&w.encode_to_vec()).is_ok(),
+            "{name}: refused for another rule"
+        );
+    }
+    // DENY: no owner and no selection for a container ask; without fields 12-14 the same answer decodes
+    let req = request_for("read-policy-state-container");
+    for name in ["pa-container-owner", "pa-container-evalgen"] {
+        let c = by(name);
+        let e = decode_policy_state_answer(&c.bytes, &req).unwrap_err();
+        assert_eq!(
+            e.why, "an owner or a selection answered for a container ask",
+            "{name}"
+        );
+        let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
+        (w.caller_is_owner, w.evaluated) = (None, None);
+        assert!(
+            decode_policy_state_answer(&w.encode_to_vec(), &req).is_ok(),
+            "{name}: refused for another rule"
+        );
+    }
+    // a writer refuses a container with a version_id, as the decoder does
+    let mut bad = req.clone();
+    bad.version_id = Some(PublicVersionId::Null);
+    assert!(
+        encode_read_policy_state(&bad)
+            .unwrap_err()
+            .is_key_malformed()
+    );
+    // container_of: the prefix itself included; never for a prefix that is no container, nor past the bounds
+    let c = FolderChain::container_of(b"a/").unwrap();
+    assert_eq!((c.key(), c.lengths()), (&b"a/"[..], &[2_u16][..]));
+    assert!(c.is_container());
+    for no in [&b""[..], b"a", b"a/b", b"\xff/"] {
+        assert_eq!(
+            FolderChain::container_of(no),
+            Err(nv_stx_metadata::lb_adapter::ChainTooLong),
+            "{no:?}"
+        );
+    }
+    let deep = b"a/".repeat(129);
+    assert_eq!(
+        FolderChain::container_of(&deep),
+        Err(nv_stx_metadata::lb_adapter::ChainTooLong),
+        "129 separators"
+    );
+    assert_eq!(
+        FolderChain::container_of(&b"a/".repeat(128)).unwrap().len(),
+        128
+    );
+    // PRESERVE: the object path still excludes the key itself (a directory-marker key `a/b/` has only `a/`)
+    let o = FolderChain::of(b"a/b/").unwrap();
+    assert_eq!((o.lengths(), o.is_container()), (&[2_u16][..], false));
+    assert_eq!(FolderChain::of(b"a/").unwrap(), FolderChain::default());
 }
 
 /// S4.7 task 3 non-vacuity, against the independent reference: every `rp-version-*` and `pa-objowner-*` reject is

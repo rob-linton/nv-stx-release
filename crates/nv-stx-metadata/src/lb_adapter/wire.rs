@@ -146,6 +146,9 @@ pub mod pb {
         /// S4.7 task 3: the read's explicit versionId, `PublicVersionId` DM-CBE; absent: the current version.
         #[prost(bytes = "vec", optional, tag = "8")]
         pub version_id: Option<Vec<u8>>,
+        /// S4.7 folder ACL slice C: `folder_key` is a listed prefix and the chain its own, the prefix included.
+        #[prost(bool, tag = "9")]
+        pub container: bool,
     }
 
     /// `FolderAnswer` (S4.7): one requested prefix's FolderSecurity row, positionally.
@@ -1077,6 +1080,7 @@ pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeRej
             .map(|l| u32::from(*l))
             .collect(),
         version_id: r.version_id.as_ref().map(Cbe::to_cbe_vec),
+        container: r.folder_chain.is_container(),
     }))
 }
 
@@ -1090,9 +1094,22 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
     if w.guard_keys.len() > super::POLICY_GUARD_KEYS_MAX {
         return Err(reject(OP_POLICY, "more than 32 guard keys"));
     }
+    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask names no version: one
+    // that does is refused MD_KEY_MALFORMED first, whatever else it carries
+    if w.container && w.version_id.is_some() {
+        return Err(super::ShapeReject::key(
+            OP_POLICY,
+            "a container ask with a version_id",
+        ));
+    }
     // SEAM-03 INV-MD-34: (S4.7) the chain's rules hold before any guard key is decoded (`FolderChain::from_wire`:
-    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes)
-    let folder_chain = super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?;
+    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes); (slice C) a
+    // container's chain is exactly its listed prefix's own, the prefix included
+    let folder_chain = if w.container {
+        super::FolderChain::container_from_wire(w.folder_key, &w.folder_lengths)?
+    } else {
+        super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?
+    };
     let r = ReadPolicyState {
         endpoint: id(
             &w.endpoint,

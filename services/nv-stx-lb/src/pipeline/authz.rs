@@ -26,7 +26,7 @@ use nv_stx_auth::decision::{
     PolicySnapshot, RoleGrants, choose_evaluator, resolve_evaluator,
 };
 use nv_stx_auth::rbac;
-use nv_stx_errors::{ErrorCode, auz, dep, err, md};
+use nv_stx_errors::{ErrorCode, auz, dep, err, md, s3 as s3_codes};
 use nv_stx_kernel::authority::{
     AcceptRefusal, AcceptedDecision, AuthorityRefusal, CheckedPolicyFacts, CredentialFacts,
     EndpointFacts, PolicyViewParts, S3AuthorityInput, S3EvidenceFacts, accept_decision,
@@ -370,7 +370,15 @@ async fn attempt(
     // Per SEAM-14 §3.12, every NsPolicy stripe carries the one generation; only a publication needs its key's stripe (its
     // write set conflicts there), so a bucket operation (LIST, no key, no write set) binds stripe 0, the one CP-019 reads
     let stripe = key.map_or(0, |k| stripe_of(&found, k));
-    let req2 = request(decision_keys(ev, found, stripe), folders);
+    // (S4.7 folder ACL slice C) a listing's container ask goes only to a bucket read #1 answered with folders: a bucket
+    // that never had one is read exactly as before slice C (no chain, no field 9)
+    let container = folders.chain.is_container();
+    let ask = if container && !first.bucket_has_folders {
+        FolderAsk::none()
+    } else {
+        folders
+    };
+    let req2 = request(decision_keys(ev, found, stripe), ask);
     let second = read(meta, header, &req2, 2).await?;
     let Some(answered) = second.bucket.as_ref().map(|b| b.bucket) else {
         return Ok(None);
@@ -379,6 +387,12 @@ async fn attempt(
     // view changed between the reads is re-read once (never 412), and a second change refuses
     if answered != found || second.namespace_authority != first.namespace_authority {
         tracing::debug!("the bucket or the namespace authority changed between the policy reads");
+        return Err(Failed::Retry(auz::AUZ_POLICY_CHANGED));
+    }
+    // SEAM-14 INV-AUZ-29: (S4.7 folder ACL slice C) a bucket's first folder created between the reads: read #2 went
+    // without the container ask it now needs, so the pair is re-read once, never decided without it
+    if container && second.bucket_has_folders != first.bucket_has_folders {
+        tracing::debug!("the bucket's folder gate changed between the policy reads of a listing");
         return Err(Failed::Retry(auz::AUZ_POLICY_CHANGED));
     }
     Ok(Some(second))
@@ -1179,7 +1193,8 @@ pub(crate) struct DecideParts<'a> {
     /// every other request.
     pub(crate) bypass_requested: bool,
     /// (S4.7) A GetObject's, HeadObject's or copy source read's Windows-layer inputs, and (S4.7 folder ACL slice A) a
-    /// DeleteObject's (a DeleteObjects entry's included); `None` for every other request (no layer applies).
+    /// DeleteObject's (a DeleteObjects entry's included), and (S4.7 folder ACL slice C) a ListObjects', ListObjectsV2's
+    /// or ListObjectVersions' ([`WindowsAccess::List`]); `None` for every other request (no layer applies).
     pub(crate) windows: Option<WindowsInputs<'a>>,
 }
 
@@ -1226,6 +1241,48 @@ pub(crate) enum WindowsAccess {
     /// on the object's descriptor, inherited with that version's owner. A selection the read cannot pin (no answer, or
     /// bit 24 not negotiated) is no decision: the layer denies (fail closed, never decided unpinned).
     Put,
+    /// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) A ListObjects, ListObjectsV2 or ListObjectVersions.
+    /// In a bucket whose `BucketRecord.folders_ever` is set (the coarse rule, no scan) and once the product layer
+    /// allowed it: a delimiter `/` listing of a prefix ending in `/` checks `FILE_LIST_DIRECTORY` on that prefix's own
+    /// container descriptor (SEAM-03 field 9's container ask); one of the empty prefix (the bucket root, where no
+    /// FolderSecurity record can exist) has no Windows layer; every other listing (`recursive`) is refused
+    /// `S3_FOLDER_LIST_UNSUPPORTED` until per-entry filtering (slice D, OD-AUZ-11), fail closed.
+    List {
+        /// No delimiter, a delimiter other than `/`, or a prefix that does not end in `/` (and is not empty).
+        recursive: bool,
+    },
+}
+
+/// (S4.7 folder ACL slice C) Whether a listing of `prefix` with `delimiter` is one container's: delimiter `/` and a
+/// prefix that is empty (the bucket root) or ends in `/`. Anything else lists across folders, which a folder bucket
+/// refuses until slice D.
+pub(crate) fn container_listing(prefix: &[u8], delimiter: &[u8]) -> bool {
+    delimiter == b"/" && (prefix.is_empty() || prefix.ends_with(b"/"))
+}
+
+/// (S4.7 folder ACL slice C) The Windows access and read #2's folder ask of a listing of `prefix` with `delimiter`, and
+/// whether the prefix has more candidate folders than one read names. A container listing of a non-empty prefix asks
+/// its own container chain (SEAM-03 field 9: the prefix itself included), sent only to a bucket read #1 found with
+/// folders ([`attempt`]); the root and a recursive listing ask nothing.
+pub(crate) fn list_ask_of(prefix: &[u8], delimiter: &[u8]) -> (WindowsAccess, FolderAsk, bool) {
+    let container = container_listing(prefix, delimiter);
+    let access = WindowsAccess::List {
+        recursive: !container,
+    };
+    if !container || prefix.is_empty() {
+        return (access, FolderAsk::default(), false);
+    }
+    match FolderChain::container_of(prefix) {
+        Ok(chain) => (
+            access,
+            FolderAsk {
+                chain,
+                ..FolderAsk::default()
+            },
+            false,
+        ),
+        Err(nv_stx_metadata::lb_adapter::ChainTooLong) => (access, FolderAsk::default(), true),
+    }
 }
 
 /// (S4.7) The Windows layer of one GetObject, HeadObject or copy source read, applied to the product `decision` over `snapshot` (the
@@ -1289,7 +1346,13 @@ fn windows_layer(
         tracing::error!("the nearest Present folder carries no descriptor");
         return Err(err::ERR_INTERNAL);
     };
-    let depth = depth_below(key, usize::from(prefix_len));
+    // (S4.7 folder ACL slice C) a listed container's level counts its own trailing '/'; an object's does not
+    let depth = match w.access {
+        WindowsAccess::List { .. } => container_level(key, usize::from(prefix_len)),
+        WindowsAccess::Read | WindowsAccess::Delete | WindowsAccess::Put => {
+            depth_below(key, usize::from(prefix_len))
+        }
+    };
     // SEAM-03 (the owner's condition 3): (S4.7 task 3) whether the caller owns the object is used only here, to resolve
     // CREATOR OWNER, and only for a version the request named validly and the read can pin (otherwise the owner is
     // unknown); never rendered, logged or carried further
@@ -1358,6 +1421,59 @@ fn windows_layer(
             Err(auz::AUZ_DENIED)
         }
     }
+}
+
+/// (S4.7 folder ACL slice C, SEAM-14 §3.10 L1500 [PROPOSED]) The folder ACL layer of a ListObjects, ListObjectsV2 or
+/// ListObjectVersions (`w.access` is [`WindowsAccess::List`]). It changes nothing in a bucket that never had a folder
+/// (`bucket_has_folders` false: the read set and the answer are today's) and for a product deny, which stands first
+/// (the kernel refuses it). Otherwise:
+/// - a recursive listing (no delimiter `/`, or a prefix not ending in `/`) is refused `S3_FOLDER_LIST_UNSUPPORTED`
+///   (400 InvalidRequest with its registered message), fail closed until per-entry filtering (slice D, OD-AUZ-11);
+/// - the root (an empty prefix) has no Windows layer: no FolderSecurity record can exist at the empty prefix (a
+///   `FolderPrefix` is 1..=1,024 bytes), so only the product layer decides it;
+/// - a prefix ending in `/` is decided by [`windows_layer`] over its container ask: `FILE_LIST_DIRECTORY` on the
+///   prefix's own container descriptor, binding every Present folder of the chain as a GET does.
+///
+/// # Errors
+/// `S3_FOLDER_LIST_UNSUPPORTED`, or [`windows_layer`]'s.
+fn list_layer(
+    w: WindowsInputs<'_>,
+    answer: &PolicyStateAnswer,
+    snapshot: &PolicyGuardSet,
+    decision: &nv_stx_auth::decision::AuthzDecision,
+) -> Result<Option<(PolicyGuardSet, nv_stx_auth::decision::AuthzDecision)>, ErrorCode> {
+    let WindowsAccess::List { recursive } = w.access else {
+        tracing::error!("an object request's Windows layer without its key");
+        return Err(err::ERR_INTERNAL);
+    };
+    // (SEAM-14 §3.10) bucket_has_folders false is WindowsLayer::NotApplicable: a bucket that never had a folder lists
+    // exactly as before; SEAM-14 INV-AUZ-23: a product deny stands first, the kernel refuses it
+    if !answer.bucket_has_folders || decision.effect != nv_stx_auth::decision::DecisionEffect::Allow
+    {
+        return Ok(None);
+    }
+    if recursive {
+        // SEAM-07 INV-S3-22: an unsupported combination is refused explicitly, never served unfiltered (OD-AUZ-11)
+        tracing::debug!(
+            code = ?s3_codes::S3_FOLDER_LIST_UNSUPPORTED,
+            "authz: a recursive listing in a bucket with folder security; refused"
+        );
+        return Err(s3_codes::S3_FOLDER_LIST_UNSUPPORTED);
+    }
+    if w.ask.chain.is_empty() && !w.too_long {
+        // the bucket root: no folder record can exist at the empty prefix, so no Windows layer applies
+        return Ok(None);
+    }
+    windows_layer(w, w.ask.chain.key(), answer, snapshot, decision)
+}
+
+/// (S4.7 folder ACL slice C) The level of listed container `prefix` (ending in `/`) below the folder whose prefix is its
+/// first `prefix_len` bytes: every separator after the folder's prefix, the container's own trailing one included
+/// (`a/` under `a/` is 0, the folder itself; `a/b/c/` under `a/` is 2). `inherit::container_descriptor` reads 0 as the
+/// folder's own ACEs.
+pub(crate) fn container_level(prefix: &[u8], prefix_len: usize) -> u32 {
+    let below = prefix.get(prefix_len..).unwrap_or_default();
+    u32::try_from(below.iter().filter(|b| **b == b'/').count()).unwrap_or(u32::MAX)
 }
 
 /// (S4.7, SEAM-14 §3.14) The depth of object `key` below the folder whose prefix is its first `prefix_len` bytes: the
@@ -1430,6 +1546,9 @@ fn windows_lets_stand(
             WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::GET_RIGHTS)
         }
         (WindowsAccess::Delete, _) => WindowsRequest::Delete,
+        // SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) FILE_LIST_DIRECTORY on the listed container (a recursive
+        // listing never reaches the layer: `list_layer` refused it)
+        (WindowsAccess::List { .. }, _) => WindowsRequest::List,
         // SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one (a delete
         // marker's key included) is overwritten under its own descriptor and current owner
         (WindowsAccess::Put, Some(EvaluatedSelection::NoVersion)) => WindowsRequest::AddFile,
@@ -1605,17 +1724,18 @@ pub(crate) fn decide_marked(
     // S4.7 (SEAM-14 §3.10 L3): a GetObject's, HeadObject's or (slice A) DeleteObject's folder ACL layer, composed with
     // the product decision; an allow under a Present folder binds its guards (every other request, and a bucket with no
     // folder, is unchanged)
-    let windowed = match (parts.windows, parts.key) {
-        (Some(w), Some(k)) => {
-            windows_layer(w, k, answer, &snap.guards, &decision).map_err(|code| Refused {
-                code,
-                // only a deny of what the product allowed is the layer's own (never a product deny, nor a fault)
-                windows: code == auz::AUZ_DENIED
-                    && decision.effect == nv_stx_auth::decision::DecisionEffect::Allow,
-            })?
-        }
-        _ => None,
+    // (S4.7 folder ACL slice C) a listing's: its listed prefix's container, or its refusal in a folder bucket
+    let layered = match (parts.windows, parts.key) {
+        (Some(w), Some(k)) => windows_layer(w, k, answer, &snap.guards, &decision),
+        (Some(w), None) => list_layer(w, answer, &snap.guards, &decision),
+        _ => Ok(None),
     };
+    let windowed = layered.map_err(|code| Refused {
+        code,
+        // only a deny of what the product allowed is the layer's own (never a product deny, nor a fault)
+        windows: code == auz::AUZ_DENIED
+            && decision.effect == nv_stx_auth::decision::DecisionEffect::Allow,
+    })?;
     let (accept_guards, accept_of) = windowed
         .as_ref()
         .map_or((&snap.guards, &decision), |(g, d)| (g, d));

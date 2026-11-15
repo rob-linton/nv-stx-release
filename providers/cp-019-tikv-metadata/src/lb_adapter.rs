@@ -1302,9 +1302,19 @@ where
         request: &[u8],
     ) -> Result<Vec<u8>, NvStxError> {
         let (store, stand_ins) = (&self.ports.store, &self.ports.guards);
-        // SEAM-03 INV-MD-34: the fixed shape is checked before any read
-        let req = wire::decode_read_policy_state(request)
-            .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
+        // SEAM-03 INV-MD-34: the fixed shape is checked before any read; (S4.7 folder ACL slice C, the SEAM-03 owner's
+        // ruling) a container ask outside its own rules is MD_KEY_MALFORMED, also before any read
+        let req = wire::decode_read_policy_state(request).map_err(|e| {
+            if e.is_key_malformed() {
+                tracing::debug!(
+                    code = ?md::MD_KEY_MALFORMED,
+                    "md.lb_adapter: a container ask outside its rules; nothing read"
+                );
+                error(md::MD_KEY_MALFORMED)
+            } else {
+                error(err::ERR_MALFORMED_MESSAGE)
+            }
+        })?;
         // SEAM-03 INV-MD-61: the acceptance rule of skeleton item (c), with its one uniform answer
         if peer.role != ServiceRole::Lb {
             return Err(not_assigned());
@@ -1426,11 +1436,13 @@ where
                 evaluated_selection,
             } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
-                    let object = folders::OwnerAsk {
+                    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a listing's container
+                    // ask reads no owner and no version
+                    let object = (!req.folder_chain.is_container()).then(|| folders::OwnerAsk {
                         key: req.folder_chain.key(),
                         version: req.version_id,
                         versioning: bucket_versioning,
-                    };
+                    });
                     folders::read_folders(
                         &mut snap, &scope, ctx.bucket, &prefixes, credential, object,
                     )

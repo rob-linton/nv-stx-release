@@ -86,6 +86,13 @@ message ReadPolicyStateRequest {
   // current version. Only beside a non-empty folder_lengths (refused otherwise): it names the version whose
   // owner_principal answers caller_is_owner.
   optional bytes version_id = 8;
+  // S4.7 folder ACL slice C (the SEAM-03 owner's ruling of 16 November 2026): a delimiter listing's container ask.
+  // folder_key is the listed prefix P, ending in '/', and folder_lengths are exactly every prefix of P ending in '/',
+  // P itself INCLUDED (the object path's self-exclusion is lifted on this path only). The same one-batch point reads
+  // and the nearest present folder's descriptor and caller mapping are answered; no owner and no version is read, so
+  // fields 12, 13 and 14 are never answered. A container with a version_id, a P not ending in '/' (an empty P
+  // included), or lengths that are not exactly P's own, is refused MD_KEY_MALFORMED and nothing is read.
+  bool container = 9;
 }
 
 // S4.7: one requested folder prefix's FolderSecurity 0x40 row, positionally (answer i is request prefix i).

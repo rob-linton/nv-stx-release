@@ -62,6 +62,7 @@ pub struct ShapeReject {
     pub op: &'static str,
     pub why: &'static str,
     evidence: bool,
+    key: bool,
 }
 
 impl ShapeReject {
@@ -70,11 +71,28 @@ impl ShapeReject {
             op,
             why,
             evidence: false,
+            key: false,
+        }
+    }
+    /// (S4.7 folder ACL slice C) A container request's own rules (`ReadPolicyState` field 9), which the broker answers
+    /// `MD_KEY_MALFORMED`.
+    const fn key(op: &'static str, why: &'static str) -> Self {
+        Self {
+            op,
+            why,
+            evidence: false,
+            key: true,
         }
     }
     /// True for the meter-checkpoint evidence rules, which SEAM-25 reports as `BIL_EVIDENCE_REJECTED` (§3.16).
     pub fn is_evidence_rejection(&self) -> bool {
         self.evidence
+    }
+    /// (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) True for a container `ReadPolicyState` outside its rules
+    /// (a `version_id` beside it, or a listed prefix that is not one container prefix ending in `/` with its whole
+    /// chain): the broker refuses it `MD_KEY_MALFORMED`, before any read.
+    pub fn is_key_malformed(&self) -> bool {
+        self.key
     }
 }
 
@@ -171,6 +189,7 @@ impl AppendMeterCheckpoint {
                 op: OP,
                 why: "producer_kind is not LbRelay (1)",
                 evidence: true,
+                key: false,
             });
         }
         // SEAM-03 INV-MD-61: the single write is bounded (≤ 52 × 16 KiB fits one ≤ 1 MiB transaction, §3.8)
@@ -1544,7 +1563,9 @@ pub struct ReadPolicyState {
     pub bucket: Option<Vec<u8>>,
     /// (S4.7, wire fields 6 and 7) One object key's candidate ancestors under `bucket` ([`FolderChain::of`]), at most
     /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a read #2 under the folder layer (a GetObject's,
-    /// HeadObject's or copy source's).
+    /// HeadObject's or copy source's). (S4.7 folder ACL slice C, wire field 9 `container`) Or a listed prefix's own
+    /// container chain ([`FolderChain::container_of`]: the prefix itself included), for a delimiter listing, which
+    /// reads no owner and no version.
     pub folder_chain: FolderChain,
     /// (S4.7 task 3, wire field 8) The read's explicit `versionId` (`Null` or `Versioned`); `None`: the current
     /// version. Only beside a non-empty `folder_chain`: it names the version whose owner the answer's
@@ -1601,6 +1622,11 @@ impl ReadPolicyState {
                 OP,
                 "a version_id without folder prefixes",
             ));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask reads no owner and
+        // no version, so naming one is malformed (MD_KEY_MALFORMED), never ignored
+        if self.folder_chain.is_container() && self.version_id.is_some() {
+            return Err(ShapeReject::key(OP, "a container ask with a version_id"));
         }
         Ok(())
     }
@@ -1948,6 +1974,16 @@ impl PolicyStateAnswer {
             self.caller_mapping.as_ref(),
             request.folder_chain.len(),
         )?;
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask is answered no owner
+        // and no selection: fields 12-14 are never read for it
+        if request.folder_chain.is_container()
+            && (self.caller_is_owner.is_some() || self.evaluated_selection.is_some())
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "an owner or a selection answered for a container ask",
+            ));
+        }
         // SEAM-03 INV-MD-34: (S4.7 task 3) the owner comparison under the caller mapping's gate: behind an open gate
         // and beside a Present folder only
         folders::check_caller_is_owner(

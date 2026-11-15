@@ -1294,6 +1294,18 @@ impl<C: MonotonicClock> Pipeline<C> {
         // (S4.7 folder ACL slice A) a DeleteObject, of the current version or a named one, too: DELETE on the object
         // OR FILE_DELETE_CHILD on its parent (SEAM-14 §3.10 L1504 [PROPOSED]); its owner is the version it names, and
         // a current-version DELETE's ResolveRead carries the M1 pin (`Decided::evaluated_selection`)
+        // (S4.7 folder ACL slice C) a ListObjects, ListObjectsV2 or ListObjectVersions, by its prefix and delimiter as
+        // CP-021 parsed them before any lookup: a delimiter "/" listing of a prefix ending in "/" asks its own container
+        // (FILE_LIST_DIRECTORY, SEAM-14 §3.10 L1500 [PROPOSED]); any other is refused in a folder bucket (slice D)
+        let list_ask = list_args
+            .as_ref()
+            .map(|a| (a.prefix.as_slice(), a.delimiter.as_slice()))
+            .or_else(|| {
+                versions_args
+                    .as_deref()
+                    .map(|a| (a.prefix.as_slice(), a.delimiter.as_slice()))
+            })
+            .map(|(prefix, delimiter)| authz::list_ask_of(prefix, delimiter));
         let windows_access = match p.op() {
             S3OperationId::GetObject | S3OperationId::HeadObject => {
                 Some(authz::WindowsAccess::Read)
@@ -1309,7 +1321,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::PutObject
             | S3OperationId::CreateMultipartUpload
             | S3OperationId::CompleteMultipartUpload => Some(authz::WindowsAccess::Put),
-            _ => None,
+            _ => list_ask.as_ref().map(|(access, _, _)| *access),
         };
         let windows_op = windows_access.is_some();
         // S4.7 task 3 ("owner-at-GET"): beside the chain, the version the GET or HEAD names (CP-021's own parse, the
@@ -1325,6 +1337,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 nv_stx_cp_021_s3::adapter::version_selector(p.raw_query())
                     .map(authz::FolderAsk::version_of),
             ),
+            // (S4.7 folder ACL slice C) a listing's container ask, sent only to a bucket with folders
+            None => list_ask
+                .map(|(_, ask, too_long)| (ask, too_long))
+                .unwrap_or_default(),
             _ => (authz::FolderAsk::default(), false),
         };
         let parts = authz::DecideParts {

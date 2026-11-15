@@ -203,15 +203,19 @@ def f_packed(field, values):
     return b"" if not values else f_bytes(field, b"".join(varint(v) for v in values))
 
 
-def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, folder_key=b"", lengths=(), version=None):
+def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, folder_key=b"", lengths=(), version=None,
+                      container=False):
     """S4.7, shape (B): `folder_key` is field 6 (`bytes`, the object key once) and `lengths` field 7 (packed
     `repeated uint32 folder_lengths`), each ancestor being folder_key[:length], shortest first.
-    S4.7 task 3: `version` is field 8 (`optional bytes version_id`, a PublicVersionId's DM-CBE), written when not None."""
+    S4.7 task 3: `version` is field 8 (`optional bytes version_id`, a PublicVersionId's DM-CBE), written when not None.
+    S4.7 folder ACL slice C: `container` is field 9 (`bool`, omitted when false): folder_key is a listed prefix and
+    the lengths its own prefixes, the listed prefix itself included."""
     keys = POLICY_KEYS if keys is None else keys
     b = b"" if bucket is None else f_present(5, bucket)
     v = b"" if version is None else f_present(8, version)
+    c = f_varint(9, 1 if container else 0)
     return (f_bytes(1, endpoint) + f_varint(2, gen) + f_bytes(3, cred_ref()) + f_repeated(4, keys) + b
-            + f_bytes(6, folder_key) + f_packed(7, list(lengths)) + v)
+            + f_bytes(6, folder_key) + f_packed(7, list(lengths)) + v + c)
 
 
 
@@ -219,6 +223,10 @@ def read_policy_state(keys=None, bucket=b"photos", endpoint=ENDPOINT, gen=7, fol
 FOLDER_KEY = b"photos/2026/cat.jpg"
 FOLDER_LENGTHS = [7, 12]
 assert [FOLDER_KEY[:n] for n in FOLDER_LENGTHS] == [b"photos/", b"photos/2026/"]
+# S4.7 folder ACL slice C: the listed prefix `photos/2026/` and its own container chain, `photos/` and itself.
+CONTAINER_KEY = b"photos/2026/"
+CONTAINER_LENGTHS = [7, 12]
+assert [CONTAINER_KEY[:n] for n in CONTAINER_LENGTHS] == [b"photos/", CONTAINER_KEY]
 DESCRIPTOR = ident(0x5D)
 # S4.7 task 3 (the M1 pin): the InternalGenerationId the owner comparison used (answer field 13, ResolveRead field 8).
 EVAL_GEN = ident(0x4E)
@@ -570,6 +578,9 @@ def cases():
         ("policy-state-answer-folders-owner-none", PA, "read-policy-state-folders", "no object: field 12 false and field 14 evaluated_none, the head selected nothing (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True)),
         ("resolve-read-pinned-none", RR, "-", "the current version pinned to nothing: field 9 expected_none (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=True)),
         ("resolve-read-pinned-null", RR, "-", "the null version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(version=sel_null(), expected=EVAL_GEN)),
+        # S4.7 folder ACL slice C: request field 9 (container), the listed prefix's own chain including itself
+        ("read-policy-state-container", RP, "-", "a listed prefix's container chain, the prefix itself included: field 9 (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=CONTAINER_LENGTHS, container=True)),
+        ("policy-state-answer-container", PA, "read-policy-state-container", "both present: the listed prefix's own row is the nearest, with its descriptor and the caller's mapping; no owner (S4.7 slice C)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_answer(did=ident(0x5C), dgen=1, ggen=4), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping())),
         # ListBuckets (C2 method 11)
         ("list-buckets", LB, "-", "the verified context", list_buckets()),
         ("list-buckets-answer", LBA, "-", "two buckets in name order, names with '-' and '.'", list_buckets_answer()),
@@ -642,6 +653,14 @@ def cases():
         ("rp-version-without-chain", RP, "-", "a version_id with no folder chain (S4.7 task 3)", read_policy_state(version=public_version_versioned())),
         ("rp-version-selector-form", RP, "-", "a version_id in the PublicVersionSelector form, code 0x0003 (S4.7 task 3)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS, version=u16(0x0003) + GEN)),
         ("rp-version-trailing", RP, "-", "a version_id with a trailing byte (S4.7 task 3)", read_policy_state(folder_key=FOLDER_KEY, lengths=FOLDER_LENGTHS, version=public_version_versioned() + b"\x00")),
+        # S4.7 folder ACL slice C: field 9's own rules (the request ones refused MD_KEY_MALFORMED), and no owner answered
+        ("rp-container-version", RP, "-", "a container ask with a version_id (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=CONTAINER_LENGTHS, version=public_version_null(), container=True)),
+        ("rp-container-no-slash", RP, "-", "a container whose listed prefix does not end in '/' (S4.7 slice C)", read_policy_state(folder_key=b"photos/2026", lengths=[7], container=True)),
+        ("rp-container-empty", RP, "-", "a container with no listed prefix, the bucket root (S4.7 slice C)", read_policy_state(container=True)),
+        ("rp-container-missing-self", RP, "-", "a container chain without the listed prefix itself (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=[7], container=True)),
+        ("rp-container-partial", RP, "-", "a container chain missing an ancestor of the listed prefix (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=[12], container=True)),
+        ("pa-container-owner", PA, "read-policy-state-container", "caller_is_owner answered for a container ask (S4.7 slice C)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False)),
+        ("pa-container-evalgen", PA, "read-policy-state-container", "caller_is_owner and evaluated_generation answered for a container ask (S4.7 slice C)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN)),
         ("pa-objowner-true-behind-closed-gate", PA, "read-policy-state-folders-version", "caller_is_owner true with bucket_has_folders false (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), is_owner=True)),
         ("pa-objowner-false-behind-closed-gate", PA, "read-policy-state-folders-version", "caller_is_owner false (written) with bucket_has_folders false (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), is_owner=False)),
         ("pa-objowner-true-without-present-folder", PA, "read-policy-state-folders-version", "caller_is_owner true with no present folder (S4.7 task 3)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_absent()], is_owner=True)),

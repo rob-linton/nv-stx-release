@@ -1186,3 +1186,131 @@ fn s47_folder_put_refusals_deny() {
     assert_eq!(composed, ADD_DENIED);
     assert_eq!(refused, Some(WindowsRefused::ForeignAccountDeny));
 }
+
+// --- S4.7 folder ACL slice C: a delimiter listing (SEAM-14 §3.10 L1500 [PROPOSED]) ----------------------------------
+
+const LIST: u32 = super::FILE_LIST_DIRECTORY;
+const LIST_DENIED: Composed = Composed::WindowsDenied { ungranted: LIST };
+
+/// The composed delimiter listing of the container `depth` levels below folder `c` (0: the folder is the listed
+/// prefix's own), by the user RID 1001 (`mapped`: whether the user has a mapping).
+fn list(
+    product: DecisionEffect,
+    c: &[u8],
+    depth: u32,
+    mapped_user: bool,
+) -> (Composed, Option<WindowsRefused>) {
+    let user = bytes(&acct(1001));
+    let caller = mapped(&user);
+    super::windows_decide(
+        product,
+        at(c, depth),
+        mapped_user.then_some(&caller),
+        // a container's owner is unknown; the request never reads it
+        ObjectOwner::Unknown,
+        T,
+        super::WindowsRequest::List,
+    )
+}
+
+/// The right is the MS-DTYP value: `FILE_LIST_DIRECTORY` is the bit of `FILE_READ_DATA` (0x1).
+#[test]
+fn s47_folder_list_the_right_is_file_list_directory() {
+    assert_eq!(LIST, 0x0000_0001);
+    assert_eq!(LIST, READ);
+    assert_eq!(super::WindowsRequest::List.rights(), LIST);
+}
+
+/// DENY: a folder whose descriptor denies `FILE_LIST_DIRECTORY` to the caller (beside a grant), one that grants nothing
+/// that reaches a container (an object-inheritable-only grant), the folder's own non-inheritable grant one level below
+/// it, a `NO_PROPAGATE` grant two levels below, a container's `CREATOR OWNER` grant (a container has no known owner),
+/// and a caller with no mapping (refused, its reason beside it). ALLOW: the folder's own grant at level 0 (the listed
+/// prefix is the folder), a container-inheritable grant at levels 0-2, and `NO_PROPAGATE` at level 1. A product deny
+/// stands first, the layer not evaluated.
+#[test]
+fn s47_folder_list_a_descriptor_denying_file_list_directory_denies_and_a_grant_allows() {
+    let own = canonical(vec![masked(ace_type::ACCESS_ALLOWED, 0, LIST, acct(1001))]);
+    assert_eq!(
+        list(DecisionEffect::Allow, &own, 0, true),
+        (Composed::Allowed, None),
+        "ALLOW: the listed prefix's own folder grants it"
+    );
+    assert_eq!(
+        list(DecisionEffect::Allow, &own, 1, true),
+        (LIST_DENIED, None),
+        "DENY: a non-inheritable grant stops at the folder"
+    );
+    let ci = canonical(vec![masked(ace_type::ACCESS_ALLOWED, CI, LIST, acct(1001))]);
+    for depth in [0, 1, 2] {
+        assert_eq!(
+            list(DecisionEffect::Allow, &ci, depth, true),
+            (Composed::Allowed, None),
+            "ALLOW a CI grant at level {depth}"
+        );
+    }
+    let denied = canonical(vec![
+        masked(ace_type::ACCESS_DENIED, CI, LIST, acct(1001)),
+        masked(ace_type::ACCESS_ALLOWED, CI, LIST, acct(1001)),
+    ]);
+    for depth in [0, 1] {
+        assert_eq!(
+            list(DecisionEffect::Allow, &denied, depth, true),
+            (LIST_DENIED, None),
+            "DENY: the deny ACE at level {depth}"
+        );
+    }
+    let oi = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        OI | IO,
+        LIST,
+        acct(1001),
+    )]);
+    assert_eq!(
+        list(DecisionEffect::Allow, &oi, 0, true),
+        (LIST_DENIED, None),
+        "DENY: an OI-only grant never reaches a container"
+    );
+    let np = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI | NP,
+        LIST,
+        acct(1001),
+    )]);
+    assert_eq!(
+        list(DecisionEffect::Allow, &np, 1, true),
+        (Composed::Allowed, None),
+        "ALLOW NO_PROPAGATE at level 1"
+    );
+    assert_eq!(
+        list(DecisionEffect::Allow, &np, 2, true),
+        (LIST_DENIED, None),
+        "DENY NO_PROPAGATE at level 2"
+    );
+    let co = canonical(vec![masked(
+        ace_type::ACCESS_ALLOWED,
+        CI,
+        LIST,
+        well_known::CREATOR_OWNER,
+    )]);
+    assert_eq!(
+        list(DecisionEffect::Allow, &co, 0, true),
+        (LIST_DENIED, None),
+        "DENY: a container's CREATOR OWNER grants nobody"
+    );
+    let (composed, refused) = list(DecisionEffect::Allow, &ci, 0, false);
+    assert_eq!(composed, LIST_DENIED, "DENY: no mapping, no token");
+    assert!(refused.is_some(), "the refusal's reason beside it");
+    assert_eq!(
+        list(
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted),
+            &ci,
+            0,
+            true
+        ),
+        (
+            Composed::ProductDenied(DenyReason::ActionNotPermitted),
+            None
+        ),
+        "DENY: the product deny first"
+    );
+}
