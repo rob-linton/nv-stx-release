@@ -1331,11 +1331,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             // UploadPartCopy only stage
             // (S4.7 folder ACL, the SEAM-14 owner's ListParts ruling) a ListParts of a key shows an upload's part sizes,
             // ETags and Initiator: it takes the decision a PutObject of that key gets (whoever may complete the upload
-            // may see its parts); it publishes nothing, so its pin is unused
+            // may see its parts); it publishes nothing, so its pin is unused. An UploadPart and an AbortMultipartUpload
+            // likewise (the same ruling; #2666 review L3): a caller refused the key's write never stages a part into
+            // another's upload (a part the owner's Complete would publish) nor aborts it; neither publishes, so neither
+            // is pinned (UploadPartCopy's part write: `copy::copy_side`)
             S3OperationId::PutObject
             | S3OperationId::CreateMultipartUpload
             | S3OperationId::CompleteMultipartUpload
-            | S3OperationId::ListParts => Some(authz::WindowsAccess::Put),
+            | S3OperationId::ListParts
+            | S3OperationId::UploadPart
+            | S3OperationId::AbortMultipartUpload => Some(authz::WindowsAccess::Put),
             _ => list_ask.as_ref().map(|(access, _, _)| *access),
         };
         let windows_op = windows_access.is_some();
