@@ -1,5 +1,6 @@
 //! S4.12 slice 1 (cargo feature `ec-provisional`): the rows an erasure-coded PUT's publication writes for its stripe,
 //! in the one version transaction (SEAM-05 INV-IO-04: m + 1 more keys, bounded by the layout, never by the object).
+//! S4.12 B1: a coded multipart part writes the same rows in its part commit (`super::super::multipart::commit_part`).
 //!
 //! - every data record's RecordDirectory `0x22` entry names the stripe (`stripe = {stripe_id, member_index}`);
 //! - each parity record gets its own RecordDirectory entry (its receipt's placement, member `k + j`) and its RecordOwner
@@ -14,9 +15,10 @@ use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
-/// The stripe's rows agree with the publication before any transaction: a whole-object PUT of exactly its `k` data
-/// records (no chunks, not inline), the descriptor decodes, belongs to the request's tenant and namespace, and names
-/// the data receipts in order and then the parity receipts.
+/// The stripe's rows agree with the publication before any transaction: a whole-object PUT or (S4.12 B1) a multipart
+/// part of exactly its `k` data records (no chunks, not inline), the descriptor decodes, belongs to the request's
+/// tenant and namespace, covers the PUT's or part's length and digest, and names the data receipts in order and then
+/// the parity receipts.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).
