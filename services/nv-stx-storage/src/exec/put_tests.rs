@@ -5841,6 +5841,85 @@ mod bed_rerun {
                 assert_eq!(*events[0].1.as_bytes(), carried.request_id);
             }
 
+            /// S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 5, the owner's condition 3): `io.w7.after_ack` armed over the
+            /// supervisor channel (`FaultArm` into the registry the PUT arm fires) for the PUT's namespace, bucket and
+            /// key prefix holds a real one-sync PUT's publication after its answer (ALLOW: armed and matching); armed
+            /// for ANOTHER bucket of the same namespace and prefix, the same PUT is answered and published as normal
+            /// (DENY: never another bucket's write); after the disarm the matching PUT is published again.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn s213_an_scc_armed_after_ack_point_holds_only_its_selectors_put() {
+                use crate::exec::failpoint::{DevFaults, Failpoints};
+                use nv_stx_mgmt_api::scc::{
+                    FaultArm, FaultDisarm, FaultSelector, FaultState, fault_id,
+                };
+
+                let arm_for = |seq: u32, bucket: [u8; 16]| FaultArm {
+                    id: fault_id([0x5A; 16], seq).to_vec(),
+                    failpoint: "io.w7.after_ack".into(),
+                    selector: Some(FaultSelector {
+                        namespace_id: raw(A).to_vec(),
+                        bucket_id: bucket.to_vec(),
+                        key_prefix: KEY.to_vec(),
+                    }),
+                    max_hits: 10,
+                    expires_ms: 60_000,
+                    request_id: vec![0x61; 16],
+                };
+                let run = |fp: &Arc<Failpoints>| {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut b = bench(&ack, &held, None, &rt);
+                    b.failpoints = Arc::clone(fp);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c =
+                        serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                    let answered = committed_put(&c).clone();
+                    let taken = fp.take_held();
+                    let published = taken.is_empty() && ack.wait_bucket(tid(BUCKET), READ_BARRIER);
+                    (answered, taken.len(), published, held.seen().len())
+                };
+                let reg = Arc::new(DevFaults::default());
+                let fp = Arc::new(Failpoints::with_dev(Arc::clone(&reg)));
+                // DENY: armed for another bucket of the same namespace and prefix
+                let other = arm_for(1, raw(BUCKET + 1));
+                let r = reg.arm(&other, std::time::Instant::now());
+                assert_eq!(r.state, FaultState::Armed as i32, "harness: armed");
+                let (_, held_n, published, seen) = run(&fp);
+                assert_eq!(
+                    (held_n, published, seen),
+                    (0, true, 1),
+                    "another bucket's point fired"
+                );
+                // ALLOW: armed for the PUT's own namespace, bucket and prefix
+                let own = arm_for(2, raw(BUCKET));
+                reg.arm(&own, std::time::Instant::now());
+                let (answered, held_n, _, seen) = run(&fp);
+                assert!(!answered.commit_id.is_empty(), "the PUT is answered");
+                assert_eq!(
+                    (held_n, seen),
+                    (1, 0),
+                    "the armed point did not hold the publication"
+                );
+                // after the disarm the same PUT is published again
+                let d = reg.disarm(
+                    &FaultDisarm {
+                        id: own.id.clone(),
+                        all: false,
+                        request_id: Vec::new(),
+                    },
+                    std::time::Instant::now(),
+                );
+                assert_eq!((d.state, d.hits), (FaultState::Disarmed as i32, 1));
+                let (_, held_n, published, seen) = run(&fp);
+                assert_eq!((held_n, published, seen), (0, true, 1));
+            }
+
             /// The replay's metadata port for E3: the REAL publication ([`crate::exec::route_put::MdPublisher`], so
             /// object-io's `publication::publish` and its E11 row from `published_audit::draft`) over the storage tests'
             /// in-memory `MetadataAuthority` ([`crate::exec::audit_sealer::run_tests::Mem`]), which keeps every

@@ -330,6 +330,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_POLICY_CREATED, &MGT_MEMBER),
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -439,6 +440,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakPolicyCreated(_) => kinds::BAK_POLICY_CREATED,
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
+        Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -956,6 +958,49 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// `mgt.dev.fault`'s fields after the common block: an arm or disarm names one storage fault (an arm also its lifetime
+/// and hit bound, a disarm neither), a disarm-all only the count storage removed.
+fn mgt_dev_fault_ok(m: &proto::MgtDevFault) -> Result<(), AuditCodecError> {
+    match m.action {
+        1 | 2 => {
+            ensure(id16(&m.session_id), "details.session_id")?;
+            ensure(m.seq >= 1, "details.seq")?;
+            ensure(failpoint_name(&m.failpoint), "details.failpoint")?;
+            ensure(id16(&m.namespace_id), "details.namespace_id")?;
+            ensure(id16(&m.bucket_id), "details.bucket_id")?;
+            ensure(
+                (1..=1024).contains(&m.key_prefix_len),
+                "details.key_prefix_len",
+            )?;
+            ensure(id16(&m.request_id), "details.request_id")?;
+            ensure(m.removed == 0, "details.removed")?;
+            if m.action == 1 {
+                ensure(
+                    (1..=3_600_000).contains(&m.expires_ms),
+                    "details.expires_ms",
+                )?;
+                ensure((1..=1_000_000).contains(&m.max_hits), "details.max_hits")
+            } else {
+                ensure(m.expires_ms == 0, "details.expires_ms")?;
+                ensure(m.max_hits == 0, "details.max_hits")
+            }
+        }
+        3 => {
+            ensure(m.session_id.is_empty(), "details.session_id")?;
+            ensure(m.seq == 0, "details.seq")?;
+            ensure(m.failpoint.is_empty(), "details.failpoint")?;
+            ensure(m.namespace_id.is_empty(), "details.namespace_id")?;
+            ensure(m.bucket_id.is_empty(), "details.bucket_id")?;
+            ensure(m.key_prefix_len == 0, "details.key_prefix_len")?;
+            ensure(m.expires_ms == 0, "details.expires_ms")?;
+            ensure(m.max_hits == 0, "details.max_hits")?;
+            ensure(m.request_id.is_empty(), "details.request_id")?;
+            ensure(m.removed >= 1, "details.removed")
+        }
+        _ => Err(AuditCodecError::Invalid("details.action")),
+    }
+}
+
 /// The fields `dep.upgrade.planned` and `dep.upgrade.started` share: the common block, the 16-byte `OperationId` and
 /// the two 32-byte digests (`from_digest` all zero is the bootstrap's unknown loaded core).
 fn upgrade_ok(
@@ -1120,6 +1165,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             )?;
             // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
             ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
+        }
+        Details::MgtDevFault(m) => {
+            common_ok(m.common.as_ref())?;
+            mgt_dev_fault_ok(m)
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

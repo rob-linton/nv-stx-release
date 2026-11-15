@@ -201,11 +201,29 @@ impl SccLaunch {
             loaded_artifact_digest: self.digest.to_vec(),
             release_version: env!("CARGO_PKG_VERSION").to_owned(),
             // (S1.18 step 4) the Authorization role answers `internal.auz.session_resolve` (`scc_session`)
-            capabilities: vec![
-                HandlerRole::Metadata.capability(),
-                HandlerRole::Authorization.capability(),
-            ],
+            capabilities: capabilities(),
         }
+    }
+}
+
+/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata`, and `dev.faults.v1` only in a
+/// `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a build without it never
+/// offers the capability).
+fn capabilities() -> Vec<String> {
+    #[cfg(feature = "dev-failpoints")]
+    {
+        vec![
+            HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
+            scc::CAP_DEV_FAULTS_V1.to_owned(),
+        ]
+    }
+    #[cfg(not(feature = "dev-failpoints"))]
+    {
+        vec![
+            HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
+        ]
     }
 }
 
@@ -224,6 +242,9 @@ pub(crate) struct Session<'a, H: MetadataHandler + ?Sized> {
     handler: &'a H,
     opened: bool,
     parts: DispatchAssembler,
+    /// S2.13 PR-3: the SCC-armed failpoint registry (the process's; a test may hand its own).
+    #[cfg(feature = "dev-failpoints")]
+    faults: Arc<crate::exec::failpoint::DevFaults>,
 }
 
 impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
@@ -233,13 +254,34 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             handler,
             opened: false,
             parts: DispatchAssembler::new(dispatch::MAX_REQUEST_ENCODED_BYTES),
+            #[cfg(feature = "dev-failpoints")]
+            faults: crate::exec::failpoint::DevFaults::process(),
         }
+    }
+
+    /// The session over `faults` instead of the process's registry (tests).
+    #[cfg(all(test, feature = "dev-failpoints"))]
+    pub(crate) fn with_faults(mut self, faults: Arc<crate::exec::failpoint::DevFaults>) -> Self {
+        self.faults = faults;
+        self
     }
 
     /// Takes one received packet.
     pub(crate) fn on_packet(&mut self, packet: &[u8]) -> Next {
         let body = match scc::decode_packet(packet) {
             Ok(b) => b,
+            // the SEAM-17/19 owner's ruling, condition 2: a body this build does not know (an unknown tag; a build
+            // without dev-failpoints sees FaultArm and FaultDisarm so) on an open session is answered with a typed
+            // refusal, changes nothing and leaves the session open: never a silent no-op
+            Err(scc::SccRefusal::EmptyEnvelope) if self.opened => {
+                tracing::warn!(
+                    "SCC message of a kind this build does not know refused (ERR_UNSUPPORTED)"
+                );
+                return Next::Answer(vec![ScBody::FaultResult(scc::FaultResult::refused(
+                    Vec::new(),
+                    unsupported_name(),
+                ))]);
+            }
             Err(e) => {
                 tracing::warn!(refusal = %e, "SCC packet refused; supervisor connection closed");
                 return Next::Close("undecodable packet");
@@ -287,6 +329,15 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                     }
                 }
             }
+            // S2.13 PR-3 (dev-failpoints only): the agent decided; storage re-checks the form and its own compiled set
+            #[cfg(feature = "dev-failpoints")]
+            (true, ScBody::FaultArm(a)) => Next::Answer(vec![ScBody::FaultResult(
+                self.faults.arm(&a, std::time::Instant::now()),
+            )]),
+            #[cfg(feature = "dev-failpoints")]
+            (true, ScBody::FaultDisarm(d)) => Next::Answer(vec![ScBody::FaultResult(
+                self.faults.disarm(&d, std::time::Instant::now()),
+            )]),
             (true, _) => Next::Close("a message the role does not accept"),
         }
     }
@@ -384,6 +435,11 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             None => Next::Close("a refusal that renders no problem document"),
         }
     }
+}
+
+/// `ERR_UNSUPPORTED`'s SEAM-20 name, for the typed refusal of an unknown body.
+fn unsupported_name() -> &'static str {
+    nv_stx_errors::registry::lookup(err::ERR_UNSUPPORTED).map_or("ERR_UNSUPPORTED", |e| e.name())
 }
 
 /// The registered code answering a refused part (§3.2.1: limits are `limit_exceeded`, too many open

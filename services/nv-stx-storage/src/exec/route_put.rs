@@ -274,7 +274,9 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         req: &PublishRequest<'_>,
         deadline: Option<nv_stx_errors::Deadline>,
     ) -> Result<PublishOutcome, NvStxError> {
-        let fp = self.2.and_then(|f| f.at(&req.put.key));
+        let fp = self
+            .2
+            .and_then(|f| f.at(req.ctx, req.put.bucket, &req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
