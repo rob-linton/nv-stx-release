@@ -7093,13 +7093,8 @@ mod bed_rerun {
                         storage_format: STORAGE_FORMAT_V2,
                     }),
                     |a| {
-                        let (store, scope, ec, stripe) = route_wiring_auth(
-                            &bed,
-                            &a.ctx,
-                            a.placement,
-                            true,
-                            Some(Arc::clone(&auth)),
-                        );
+                        let (store, scope, ec, stripe) =
+                            route_wiring_auth(&bed, &a.ctx, a.placement, true, Some(&auth));
                         Wiring {
                             store,
                             scope,

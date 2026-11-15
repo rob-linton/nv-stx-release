@@ -405,7 +405,7 @@ fn engine(md: Mem, set: &Arc<DriveSet<XfsStore>>) -> GetEngine<Snaps> {
     )
     .unwrap();
     GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(set),
         slots,
         ReadConfig {

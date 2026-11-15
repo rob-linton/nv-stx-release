@@ -90,8 +90,9 @@ pub(crate) struct EcWiring<'a> {
     /// PD's `max-replicas` ([`crate::ec::PdReplicas`]), read only for an inline-sized body.
     pub(crate) replicas: Arc<dyn crate::ec::PdReplicas>,
     /// S4.12b C2b-2: the manifest-auth authenticator a sealed stripe's descriptor is tagged with; `None` refuses a
-    /// sealed coded PUT at its finish (nothing published).
-    pub(crate) auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    /// sealed coded PUT at its finish (nothing published). (S4.12b C3) Borrowed from the host: a PUT clones it only
+    /// when it is sealed and coded ([`super::route_put::descriptor_auth_for`]).
+    pub(crate) auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 }
 
 /// The [`EcWiring`] of one PUT on `scopes` with home `h`: [`plan`], [`copy_plan`] and each copy pool's RECLAIM scope
@@ -103,7 +104,7 @@ pub(crate) fn wiring<'a>(
     h: usize,
     placement_generation: u64,
     reclaim: impl Fn(&DriveId) -> Option<StoreScope>,
-    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> EcWiring<'a> {
     let copies = copy_plan(setup.layout.m, drives, scopes, h);
     let copy_reclaim = copies
