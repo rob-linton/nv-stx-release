@@ -1,9 +1,9 @@
 //! S4.12 slice 1: one PUT's EC plan over the node's pools (`ec_layout`, [`crate::ec`]), and the record sizing that cuts a
-//! one-stripe body into exactly `k` records.
+//! body of `n` stripes within one page into exactly `n × k` records (S4.12b A1, `ec_limits`' even cut).
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
-//! (more than one stripe, a multipart part, a sealed session of a namespace below StorageFormatVersion 2 (S4.12b C1),
-//! a stream-lane session, one that cuts into fewer than `k` records,
+//! (more stripes than one page holds, a multipart part, a sealed session of a namespace below StorageFormatVersion 2
+//! (S4.12b C1), a stream-lane session, one that cuts into fewer than `k` records,
 //! an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `k + m` pools take the
 //! namespace's writes) is written as `m + 1` full copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer
 //! than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written
@@ -129,9 +129,10 @@ pub(crate) struct EcChoice<'a> {
     pub(crate) copies: Option<Copies<'a>>,
 }
 
-/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of one stripe keeps its plan and takes
-/// records of `ceil(len / k)` bytes. Every other PUT under the layout keeps `limits` and is copied (Rob q125): a part
-/// (`NotWholeObject`), a body over one stripe (`MultiStripe`), one that cuts into fewer than `k` records (`TooSmall`)
+/// The choice and the engine limits a PUT is accepted with. A whole-object PUT of `n` stripes within one page keeps its
+/// plan and takes records of `ceil(len / (n × k))` bytes (S4.12b A1). Every other PUT under the layout keeps `limits`
+/// and is copied (Rob q125): a part (`NotWholeObject`), a body over one page of stripes (`MultiStripe`, the stream lane:
+/// S4.12b A2), one that cuts into fewer than `k` records (`TooSmall`)
 /// or a node without the stripe's pools. An inline-sized body stays inline only when PD keeps at least `m + 1` replicas
 /// ([`crate::ec::PdReplicas`], read here); otherwise it is accepted with `inline_max = 0` and copied. The bench start's
 /// one-sync hold is not taken under the layout (`route_put`), so a coded or copied PUT is never held.

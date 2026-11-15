@@ -1,10 +1,12 @@
-//! S4.12 slice 1 (cargo feature `ec-provisional`): the rows an erasure-coded PUT's publication writes for its stripe,
-//! in the one version transaction (SEAM-05 INV-IO-04: m + 1 more keys, bounded by the layout, never by the object).
+//! S4.12 slice 1 (cargo feature `ec-provisional`): the rows an erasure-coded PUT's publication writes for its stripes,
+//! in the one version transaction (SEAM-05 INV-IO-04: per stripe m + 1 more keys plus its parity owners; S4.12b A1: at
+//! most one page of data records, so at most 16 / k stripes, bounded by the page, never by the object).
 //!
-//! - every data record's RecordDirectory `0x22` entry names the stripe (`stripe = {stripe_id, member_index}`);
-//! - each parity record gets its own RecordDirectory entry (its receipt's placement, member `k + j`) and its RecordOwner
-//!   `0x2B` intent, as a data record does, so the segment sweep finds it through its object;
-//! - the StripeDescriptor `0x25` row holds the SEAM-04 §3.12 descriptor bytes verbatim.
+//! - every data record's RecordDirectory `0x22` entry names its stripe (`stripe = {stripe_id, member_index}`): data
+//!   record `i` is member `i mod k` of stripe `i / k`;
+//! - each parity record gets its own RecordDirectory entry (its receipt's placement, member `k + j` of its stripe) and
+//!   its RecordOwner `0x2B` intent, as a data record does, so the segment sweep finds it through its object;
+//! - each stripe's StripeDescriptor `0x25` row holds its SEAM-04 §3.12 descriptor bytes verbatim.
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::stripe::decode_stripe_descriptor;
@@ -15,13 +17,15 @@ use super::super::put::RAW;
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
-/// The stripe's rows agree with the publication before any transaction: a whole-object PUT of exactly its `k` data
-/// records (no chunks, not inline), the descriptor decodes, belongs to the request's tenant and namespace, and names
-/// the data receipts in order and then the parity receipts.
+/// The stripes' rows agree with the publication before any transaction: a whole-object PUT of exactly `n × k` data
+/// records (no chunks, not inline), every descriptor decodes, belongs to the request's tenant and namespace, and names
+/// its own `k` data receipts in order and then its `m` parity receipts; the stripes are distinct and their data lengths
+/// add up to the body. Group digests (SEAM-04 owner ruling 1(c)): a one-stripe body's is the body's own digest (the
+/// verdict's); a stripe of a body of several stripes has its own, never zero and never the whole object's.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).
-pub(super) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
+pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     let Some(ec) = req.ec else {
         return Ok(());
     };
@@ -29,29 +33,51 @@ pub(super) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     if req.inline.is_some() || !req.chunks.is_empty() || req.job.is_some() {
         return Err(bad());
     }
-    let d = decode_stripe_descriptor(&ec.descriptor).map_err(|_| bad())?;
-    let scope = req.ctx.scope();
-    let (k, m) = (usize::from(d.k), usize::from(d.m));
-    // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
-    if d.k != ec.k
-        || d.m != ec.m
-        || d.stripe_id != *ec.stripe_id.as_bytes()
-        || d.tenant_id != *scope.tenant.as_bytes()
-        || d.namespace_id != *scope.namespace.as_bytes()
-        || d.stripe_data_length != req.put.len
-        || req.receipts.len() != k
-        || ec.parity.len() != m
-        || d.group_sha256 != *req.verdict.digest()
-    {
+    let (k, m) = (usize::from(ec.k), usize::from(ec.m));
+    let n = ec.stripes.len();
+    if k == 0 || m == 0 || n == 0 || req.receipts.len() != n.checked_mul(k).ok_or_else(bad)? {
         return Err(bad());
     }
-    for (member, r) in d.members.iter().zip(req.receipts.iter().chain(&ec.parity)) {
-        if member.record_id != *r.record_id.as_bytes()
-            || u64::from(member.span) != r.stored_length
-            || r.security_domain.as_bytes() != &d.security_domain_id
+    let scope = req.ctx.scope();
+    let mut total = 0u64;
+    for (j, (s, data)) in ec.stripes.iter().zip(req.receipts.chunks(k)).enumerate() {
+        let d = decode_stripe_descriptor(&s.descriptor).map_err(|_| bad())?;
+        // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
+        if d.k != ec.k
+            || d.m != ec.m
+            || d.stripe_id != *s.stripe_id.as_bytes()
+            || d.tenant_id != *scope.tenant.as_bytes()
+            || d.namespace_id != *scope.namespace.as_bytes()
+            || s.parity.len() != m
+            || ec
+                .stripes
+                .iter()
+                .take(j)
+                .any(|o| o.stripe_id == s.stripe_id)
         {
             return Err(bad());
         }
+        let group_ok = if n == 1 {
+            d.group_sha256 == *req.verdict.digest()
+        } else {
+            // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused
+            d.group_sha256 != [0u8; 32] && d.group_sha256 != *req.verdict.digest()
+        };
+        if !group_ok {
+            return Err(bad());
+        }
+        total = total.checked_add(d.stripe_data_length).ok_or_else(bad)?;
+        for (member, r) in d.members.iter().zip(data.iter().chain(&s.parity)) {
+            if member.record_id != *r.record_id.as_bytes()
+                || u64::from(member.span) != r.stored_length
+                || r.security_domain.as_bytes() != &d.security_domain_id
+            {
+                return Err(bad());
+            }
+        }
+    }
+    if total != req.put.len {
+        return Err(bad());
     }
     // S4.12b C1 (SEAM-04 owner's q125 condition 4): the data members carry one representation (the bucket's suite, or
     // raw), and parity is always raw: it is computed over the members' stored bytes and needs no key (INV-PF-05)
@@ -67,12 +93,13 @@ pub(super) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     Ok(())
 }
 
-/// Stamps the stripe on a PUT's staged manifest: the data entries name it, and the parity records' directory entries and
-/// RecordOwner intents join the ones the transaction writes. Nothing without a stripe.
+/// Stamps the stripes on a PUT's staged manifest: data entry `i` names stripe `i / k` at member `i mod k`, and each
+/// stripe's parity records' directory entries and RecordOwner intents join the ones the transaction writes. Nothing
+/// without a stripe.
 ///
 /// # Errors
-/// `ERR_INTERNAL` when the staged entries are not the stripe's data records, or a parity entry cannot be built.
-pub(super) fn stamp(
+/// `ERR_INTERNAL` when the staged entries are not the stripes' data records, or a parity entry cannot be built.
+pub(crate) fn stamp(
     req: &PublishRequest<'_>,
     staged: &mut StagedManifest,
 ) -> Result<(), NvStxError> {
@@ -80,51 +107,62 @@ pub(super) fn stamp(
         return Ok(());
     };
     let k = usize::from(ec.k);
-    if staged.directory.len() != k {
+    if k == 0 || Some(staged.directory.len()) != ec.stripes.len().checked_mul(k) {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    let stripe_id = ec.stripe_id.as_bytes().to_vec();
+    let index = |i: usize| u32::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL));
     for (i, (_, entry)) in staged.directory.iter_mut().enumerate() {
+        let s = ec
+            .stripes
+            .get(i / k)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
         entry.stripe = Some(StripeRef {
-            stripe_id: stripe_id.clone(),
-            member_index: u32::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?,
+            stripe_id: s.stripe_id.as_bytes().to_vec(),
+            member_index: index(i % k)?,
         });
     }
-    for (j, p) in ec.parity.iter().enumerate() {
-        let mut entry = directory_entry(p, &[], req.placement_generation)?;
-        entry.stripe = Some(StripeRef {
-            stripe_id: stripe_id.clone(),
-            member_index: u32::try_from(k.saturating_add(j))
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
-        });
-        // D37 K2: the parity entry sits in its object's group, beside the data entries
-        staged.directory.push((
-            RecordDirectoryKey {
-                bucket: req.put.bucket,
-                key: req.put.key.clone(),
-                record: p.record_id,
-            },
-            entry,
-        ));
-        staged.owners.push(owner_row(req, p));
+    for s in &ec.stripes {
+        for (j, p) in s.parity.iter().enumerate() {
+            let mut entry = directory_entry(p, &[], req.placement_generation)?;
+            entry.stripe = Some(StripeRef {
+                stripe_id: s.stripe_id.as_bytes().to_vec(),
+                member_index: index(k.saturating_add(j))?,
+            });
+            // D37 K2: the parity entry sits in its object's group, beside the data entries
+            staged.directory.push((
+                RecordDirectoryKey {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
+                    record: p.record_id,
+                },
+                entry,
+            ));
+            staged.owners.push(owner_row(req, p));
+        }
     }
     Ok(())
 }
 
-/// The StripeDescriptor `0x25` row of an erasure-coded PUT; `None` for every other publication.
+/// The StripeDescriptor `0x25` rows of an erasure-coded PUT, one per stripe in object order; none for every other
+/// publication.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` from the body's bound check (never for a descriptor [`check`] accepted).
-pub(super) fn descriptor_row(
+pub(crate) fn descriptor_rows(
     req: &PublishRequest<'_>,
-) -> Result<Option<(StripeDescriptorKey, StripeDescriptorBody)>, NvStxError> {
+) -> Result<Vec<(StripeDescriptorKey, StripeDescriptorBody)>, NvStxError> {
     let Some(ec) = req.ec else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    Ok(Some((
-        StripeDescriptorKey {
-            stripe: ec.stripe_id,
-        },
-        StripeDescriptorBody::new(ec.descriptor.clone())?,
-    )))
+    ec.stripes
+        .iter()
+        .map(|s| {
+            Ok((
+                StripeDescriptorKey {
+                    stripe: s.stripe_id,
+                },
+                StripeDescriptorBody::new(s.descriptor.clone())?,
+            ))
+        })
+        .collect()
 }

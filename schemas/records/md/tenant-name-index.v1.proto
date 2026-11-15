@@ -1,0 +1,19 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.4.6 administrative TenantNameIndex `0x02` body (P9 9b-3; pilot schema_id 0x0339 allocated by nv-stx,
+// SEAM-03's owner, 13 November 2026). The system-scope row that makes a tenant name unique across the cluster.
+//
+// Key: administrative, AdminScope System, family 0x02, tuple `name:esc`: `01 20 00 02 ‖ esc(name)`, the name being the
+// canonical SEAM-02 §3.3 TenantName bytes (lowercase only, never folded, so byte equality is name equality).
+// `schema_id` 0x0339, `schema_version` 1. Written insert-if-absent in the same transaction as the tenant's
+// TenantRecord 0x01 (0x0332): held by another tenant refuses the create with nothing written; the same tenant is
+// idempotent. A tenant's delete keeps the row: a name is never silently reused. Decoded strictly (R4 canonical).
+syntax = "proto3";
+
+package nvstx.md.tenant.v1;
+
+message TenantNameIndex {
+  bytes tenant_id = 1;               // 16 B TenantId, non-zero: the tenant whose TenantRecord field 5 is this name
+  reserved 2 to 15;
+}
