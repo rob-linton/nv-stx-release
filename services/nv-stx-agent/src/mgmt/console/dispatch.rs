@@ -371,7 +371,8 @@ fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
         Answer::Refused(Refusal::Close) => code(err::ERR_MALFORMED_MESSAGE),
         Answer::Throttled(_) => code(auz::AUZ_RATE_LIMITED),
         Answer::Unauthenticated(c) => code(c),
-        // GET /v1/events is not channel-delegable, so no channel request reaches one; fail closed if one ever does
-        Answer::Stream(_) => code(err::ERR_INTERNAL),
+        // GET /v1/events and the racks stream are not channel-delegable, so no channel request reaches one; fail closed
+        // if one ever does
+        Answer::Stream(_) | Answer::RacksStream(_) => code(err::ERR_INTERNAL),
     }
 }

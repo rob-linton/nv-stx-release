@@ -45,13 +45,19 @@ const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
 /// §3.21.3 the KMS relay hop): their OpenAPI `security` is `serviceClient`.
 const SERVICE_CLIENT: [(&str, &str); 1] = [("POST", "/v1/system/kms/admin-requests")];
 /// Rows whose action is another row's (operation, the operation whose `mgmt:` action it takes): one permission for two
-/// views of the same data (the mechanism of #2551, which adds the racks stream row). S4.21 tasks 3-4: a fast-session
-/// ticket is authorized by the snapshot's read action, so a role that may read the snapshot may open the fast view and
-/// no second grant can split them (SEAM-18 §3.22). Mirrored in `nv-stx-mgmt-api`'s `route` test.
-pub(crate) const SHARED_ACTIONS: [(&str, &str); 1] = [(
-    "namespaces.observability.racks.sessions.create",
-    "namespaces.observability.racks.read",
-)];
+/// views of the same data. S4.21: the racks SSE stream (#2551, SEAM-18 §3.21) and the racks fast-session ticket (tasks
+/// 3-4, SEAM-18 §3.22) are authorized by the snapshot's read action, so a role that may read the snapshot may follow it
+/// and open the fast view, and no second grant can split them. Mirrored in `nv-stx-mgmt-api`'s `route` test.
+pub(crate) const SHARED_ACTIONS: [(&str, &str); 2] = [
+    (
+        "namespaces.observability.racks.stream",
+        "namespaces.observability.racks.read",
+    ),
+    (
+        "namespaces.observability.racks.sessions.create",
+        "namespaces.observability.racks.read",
+    ),
+];
 /// The recovery family (SEAM-17 §3.19): exactly the `recovery` class's paths.
 const RECOVERY_PREFIX: &str = "/v1/recovery";
 /// The recovery socket's two pre-authentication `POST`s.
@@ -1285,20 +1291,29 @@ mod tests {
     }
 
     /// S4.21 DENY: a shared-action row must take exactly the listed operation's action, never its own or a third.
-    /// ALLOW: the listed one.
+    /// ALLOW: the listed one. Every row of the table: the racks stream (#2551) and the racks fast-session ticket.
     #[test]
     fn a_shared_action_row_takes_only_the_listed_action() {
-        let (op, shared) = SHARED_ACTIONS[0];
-        let base = row("me.get", "GET", "/v1/me").replace("me.get", op);
-        let e = errs(std::slice::from_ref(&base));
-        assert!(
-            e.contains(&format!("action mgmt:{op} is not mgmt:{shared}")),
-            "{e}"
+        let ops: Vec<&str> = SHARED_ACTIONS.iter().map(|(o, _)| *o).collect();
+        assert_eq!(
+            ops,
+            [
+                "namespaces.observability.racks.stream",
+                "namespaces.observability.racks.sessions.create"
+            ]
         );
-        let e = errs(&[base.replace(&format!("mgmt:{op}"), "mgmt:me.put")]);
-        assert!(e.contains(&format!("is not mgmt:{shared}")), "{e}");
-        let e = errs(&[base.replace(&format!("mgmt:{op}"), &format!("mgmt:{shared}"))]);
-        assert!(!e.contains("action mgmt:"), "{e}");
+        for (op, shared) in SHARED_ACTIONS {
+            let base = row("me.get", "GET", "/v1/me").replace("me.get", op);
+            let e = errs(std::slice::from_ref(&base));
+            assert!(
+                e.contains(&format!("action mgmt:{op} is not mgmt:{shared}")),
+                "{e}"
+            );
+            let e = errs(&[base.replace(&format!("mgmt:{op}"), "mgmt:me.put")]);
+            assert!(e.contains(&format!("is not mgmt:{shared}")), "{e}");
+            let e = errs(&[base.replace(&format!("mgmt:{op}"), &format!("mgmt:{shared}"))]);
+            assert!(!e.contains("action mgmt:"), "{e}");
+        }
     }
 
     /// WP-M0-07 task 7. DENY: a role the host does not know, and a role listed twice. PRESERVE: no role at all.

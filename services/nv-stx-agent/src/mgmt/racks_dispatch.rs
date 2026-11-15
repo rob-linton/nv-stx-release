@@ -13,6 +13,8 @@
 //!   idempotency binding (a read). CP-020 has no host methods: a nested request is a protocol violation.
 //! - **Answer.** CP-020's 200 body is the snapshot as it is (a read: no `audit_ref`, no ETag). A dispatch that never
 //!   left, or left and got no answer (nothing is changed by a read), is 503 `EXT_PROVIDER_UNAVAILABLE`.
+//! - **The stream** (`.../racks/stream`, [`STREAM_OPERATION`]) takes the same authorization ([`RacksDispatch::authorize`],
+//!   the snapshot's read action), once per connection, and then sends one dispatch per tick ([`super::racks_stream`]).
 
 use std::sync::Arc;
 
@@ -35,8 +37,12 @@ use super::cluster_dispatch::{
 use super::cluster_session::StorageScc;
 use super::cluster_session::evaluate::{self, PathTarget};
 
-/// The route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
+/// The snapshot route's operation (the registry row's, and CP-020's `RACKS_SNAPSHOT_OPERATION`).
 pub(crate) const OPERATION: &str = "namespaces.observability.racks.read";
+
+/// The stream route's operation (the registry row's, and CP-020's `RACKS_STREAM_OPERATION`;
+/// [`super::racks_stream`]).
+pub(crate) const STREAM_OPERATION: &str = "namespaces.observability.racks.stream";
 
 /// S4.21 tasks 3-4: `POST /v1/namespaces/{namespace_id}/observability/racks/sessions` (CP-020's
 /// `fast::SESSIONS_OPERATION`). Authorized exactly as the snapshot (the row takes the snapshot's action); then the
@@ -47,10 +53,12 @@ pub(crate) const SESSIONS_OPERATION: &str = "namespaces.observability.racks.sess
 /// The sessions row's body bound (the registry's `max_bytes`).
 const SESSIONS_BODY_MAX: usize = 1_024;
 
-/// The agent's side of the racks routes: CP-020's management session and storage's SCC.
+/// The agent's side of the racks routes: CP-020's management session and storage's SCC, the open streams and the
+/// ticket issuer key.
 pub(crate) struct RacksDispatch {
     handler: Arc<dyn RouteHandler>,
     storage: Arc<dyn StorageScc>,
+    pub(crate) streams: super::racks_stream::RacksStreams,
     /// The per-start ticket issuer key (XO ruling 1), in memory only; `None` if the CSPRNG failed at start.
     ticket_key: Option<super::racks_ticket::TicketKey>,
 }
@@ -67,8 +75,18 @@ impl RacksDispatch {
         Self {
             handler,
             storage,
+            streams: super::racks_stream::RacksStreams::new(
+                super::racks_stream::RacksTiming::PRODUCTION,
+            ),
             ticket_key,
         }
+    }
+
+    /// The same, with the stream's clocks `timing` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_timing(mut self, timing: super::racks_stream::RacksTiming) -> Self {
+        self.streams = super::racks_stream::RacksStreams::new(timing);
+        self
     }
 
     /// Runs `input` for the verified `session` as request `request` (module docs); `reresolve` verifies the session
@@ -84,10 +102,71 @@ impl RacksDispatch {
         input: &RouteInput<'_>,
         request: &RequestId,
     ) -> Result<Routed, Refused> {
+        // SEAM-17 INV-MGT-34: the stream is answered by `racks_stream::open`, never as a one-shot read
+        let op = input.row.operation.0;
+        if op != OPERATION && op != SESSIONS_OPERATION {
+            return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+        }
+        let (mut outer, tenant, namespace) =
+            self.authorize_scope(session, reresolve, input, request)?;
+        if op != SESSIONS_OPERATION {
+            return self.send(&outer);
+        }
+        // S4.21: the sessions row's body, checked only after the ALLOW; the snapshot reads none
+        let req = parse_sessions_body(input.body)?;
+        let Some(key) = &self.ticket_key else {
+            return Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE));
+        };
+        outer.body = serde_json::json!({"issuer_key": super::racks_ticket::hex(&key.public())})
+            .to_string()
+            .into_bytes();
+        match self.send(&outer)? {
+            Routed::Ok(_, body, _) => {
+                let grant = Ticketing {
+                    principal: session.principal_id,
+                    tenant,
+                    namespace,
+                };
+                grant
+                    .issue(key, &req, &body)
+                    .map(|b| Routed::Ok(200, b, None))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// The authorization half of [`Self::run`] for every racks row: the evaluate on [home tenant, path namespace],
+    /// and on its explicit ALLOW the `DispatchRequest` to send (no body). Blocking.
+    ///
+    /// # Errors
+    /// As [`Self::run`], less `EXT_PROVIDER_UNAVAILABLE` (nothing is sent).
+    pub(crate) fn authorize(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<DispatchRequest, Refused> {
+        self.authorize_scope(session, reresolve, input, request)
+            .map(|(outer, _, _)| outer)
+    }
+
+    /// [`Self::authorize`], also returning the authorized [tenant, namespace] (the sessions row signs its ticket for
+    /// them).
+    fn authorize_scope(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<(DispatchRequest, nv_stx_types::id::TenantId, NamespaceId), Refused> {
         let row = input.row;
-        // SEAM-17 INV-MGT-34: the snapshot and the fast-session ticket are the racks rows served; another is planned
-        // (501), never a no-op
-        if row.operation.0 != OPERATION && row.operation.0 != SESSIONS_OPERATION {
+        // SEAM-17 INV-MGT-34: the snapshot, the stream and the fast-session ticket are the racks rows served; another
+        // is planned (501), never a no-op
+        if row.operation.0 != OPERATION
+            && row.operation.0 != STREAM_OPERATION
+            && row.operation.0 != SESSIONS_OPERATION
+        {
             return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
         }
         let Audience::ClusterMgmt(cluster) = session.audience else {
@@ -138,24 +217,6 @@ impl RacksDispatch {
             },
             authority,
         };
-        // S4.21: the sessions row's body, checked only after the ALLOW; the snapshot reads none
-        let sessions = if row.operation.0 == SESSIONS_OPERATION {
-            let req = parse_sessions_body(input.body)?;
-            let Some(key) = &self.ticket_key else {
-                return Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE));
-            };
-            Some((req, key))
-        } else {
-            None
-        };
-        let body = match &sessions {
-            Some((_, key)) => {
-                serde_json::json!({"issuer_key": super::racks_ticket::hex(&key.public())})
-                    .to_string()
-                    .into_bytes()
-            }
-            None => Vec::new(),
-        };
         let outer = DispatchRequest {
             request_id: request.as_bytes().to_vec(),
             operation: row.operation.0.to_owned(),
@@ -173,30 +234,26 @@ impl RacksDispatch {
             principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
             if_match: None,
             idempotency: None,
-            body,
+            body: Vec::new(),
             // the agent has no wall clock (XO ruling TT-A1): CP-020's session deadline bounds it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             principal_state_generation: permit.principal_state_generation(),
         };
+        Ok((outer, tenant, namespace))
+    }
+
+    /// Sends one authorized `outer` to CP-020's management session and maps its answer. Blocking.
+    ///
+    /// # Errors
+    /// `EXT_PROVIDER_UNAVAILABLE` when no answer came; CP-020's refusal code.
+    pub(crate) fn send(&self, outer: &DispatchRequest) -> Result<Routed, Refused> {
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!("racks route: CP-020 sent a nested request; session closed");
             NestedAnswer::Violation("CP-020 has no host methods")
         };
-        match self.handler.dispatch(&outer, &mut no_relay) {
-            Ok(r) if r.status == 200 => match sessions {
-                None => Ok(Routed::Ok(200, r.body, None)),
-                Some((req, key)) => {
-                    let grant = Ticketing {
-                        principal: session.principal_id,
-                        tenant,
-                        namespace,
-                    };
-                    grant
-                        .issue(key, &req, &r.body)
-                        .map(|b| Routed::Ok(200, b, None))
-                }
-            },
+        match self.handler.dispatch(outer, &mut no_relay) {
+            Ok(r) if r.status == 200 => Ok(Routed::Ok(200, r.body, None)),
             Ok(r) => Ok(Routed::Problem(
                 u16::try_from(r.status).unwrap_or(500),
                 r.body,
