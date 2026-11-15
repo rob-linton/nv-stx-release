@@ -96,7 +96,11 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
-    // 97-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
+    // 97 is held by another lane and 98/99 by the backup PR: absent here on purpose
+    // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
+    (100, "tenants.limits.update"),
+    (101, "namespaces.limits.update"),
+    // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
     // S2.7 task 3 slice 1 (106 free on main and every open PR head on 15 November 2026; 105 is nv-stx7's
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)

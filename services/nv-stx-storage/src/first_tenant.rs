@@ -18,6 +18,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use nv_stx_auth::local::{LoginName, PhcString, canonical_login};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::first_tenant::{
     BootstrapLatch, FrontRefusal, StartOutcome, StartStatement, check_front, first_tenant_start,
@@ -32,18 +33,20 @@ use nv_stx_kernel::bootstrap::{
 };
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MdError, MetadataAuthority, MetadataScope, ProductRealmKey, TenantRecordKey,
-    TxnOptions,
+    GuardedTxn, LocalCredentialKey, LoginNameKey, MdError, MetadataAuthority, MetadataScope,
+    ProductRealmKey, TenantRecordKey, TxnOptions,
 };
-use nv_stx_metadata::records::local_account::{ProductRealmBody, REALM_ACTIVE};
+use nv_stx_metadata::records::local_account::{
+    CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry, ProductRealmBody, REALM_ACTIVE,
+};
 use nv_stx_metadata::records::tenant_create::{TenantCreate, tenant_create_rows};
 use nv_stx_metadata::records::tenant_record::TenantRecord;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::{AdmissionRef, BucketContext};
 use nv_stx_types::generation::{AdmissionGeneration, EndpointGeneration};
 use nv_stx_types::id::{
-    AdmissionId, BucketId, CommitId, CommitKind, EndpointId, IdEntropy, NamespaceId, PrincipalId,
-    PrincipalKind, TenantId,
+    AdmissionId, BucketId, CommitId, CommitKind, CredentialId, CredentialKind, EndpointId,
+    IdEntropy, NamespaceId, PrincipalId, PrincipalKind, RealmId, TenantId,
 };
 use nv_stx_types::name::TenantName;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
@@ -283,14 +286,18 @@ pub(crate) async fn run<A: MetadataAuthority>(
     deadline: Deadline,
 ) -> Result<StartOutcome, StartRefused> {
     let digest = checked.digest();
-    // P9 9b-3: the first tenant's name is checked before the latch, so an invalid name writes nothing (SEAM-02 §3.3)
+    // P9 9b-3: the first tenant's name is checked before the latch, so an invalid name writes nothing (SEAM-02 §3.3);
+    // (P9 root login) so are the root's login name (SEAM-14 §3.3, the one normaliser) and verifier (§3.4's floor and
+    // ceiling): a statement that would store an account no login can use latches nothing
     let name = match checked {
         Checked::Current(v) => {
-            Some(TenantName::parse(&v.statement().tenant_name).map_err(|_| {
+            let s = v.statement();
+            let name = TenantName::parse(&s.tenant_name).map_err(|_| {
                 StartRefused::Config(
                     "first-tenant name is outside the SEAM-02 TenantName rule".to_owned(),
                 )
-            })?)
+            })?;
+            Some((name, root_account(&s.root_login, &s.root_password_phc)?))
         }
         Checked::Expired(_) => None,
     };
@@ -348,7 +355,7 @@ pub(crate) async fn run<A: MetadataAuthority>(
         "first-tenant latched"
     );
     // P9 9b-3: T1's tenant rows, for a current statement (an expired one only re-reads its latch)
-    if let Some(name) = name {
+    if let Some((name, account)) = name {
         let rows = write_tenant_rows(
             authority,
             live,
@@ -356,6 +363,7 @@ pub(crate) async fn run<A: MetadataAuthority>(
             digest,
             tenant,
             &name,
+            &account,
             &mut *entropy,
             deadline,
         )
@@ -389,6 +397,7 @@ async fn write_tenant_rows<A: MetadataAuthority>(
     digest: [u8; 32],
     tenant: TenantId,
     name: &TenantName,
+    account: &RootAccount,
     entropy: &mut impl IdEntropy,
     deadline: Deadline,
 ) -> Result<TenantInsert, StartRefused> {
@@ -429,8 +438,17 @@ async fn write_tenant_rows<A: MetadataAuthority>(
     match insert_tenant(&mut txn, &scope, &rows).await {
         Ok(done) => {
             // (P9 9b-3b) the first ProductRealm 0x03 in the same transaction: an equal row continues, a different one
-            // refuses; a resume whose tenant rows predate 9b-3b still gets it
+            // refuses; a resume whose tenant rows predate 9b-3b still gets it. (P9 root login) Then the root's local
+            // account, 0x05 and 0x25, by the same rule
             let wrote = match first_realm(&mut txn, digest).await {
+                Ok((realm, realm_wrote)) => {
+                    root_account_rows(&mut txn, realm, tenant, root, account, &mut *entropy)
+                        .await
+                        .map(|account_wrote| realm_wrote || account_wrote)
+                }
+                Err(e) => Err(e),
+            };
+            let wrote = match wrote {
                 Ok(w) => w,
                 Err(e) => {
                     let _ = txn.rollback().await;
@@ -465,13 +483,16 @@ async fn write_tenant_rows<A: MetadataAuthority>(
 
 /// (P9 9b-3b) The first ProductRealm `0x03` (SEAM-14 `realm.v1` minimal subset, Active) in T1's rows transaction, its
 /// id `nv_stx_identity::bootstrap::bootstrap_realm_id` of the latched statement's digest: the one derivation the agent's
-/// realm read (nv-stx8's ProductLogin) uses too. Insert-if-absent: `Ok(true)` when written, `Ok(false)` when an equal
-/// row is there (a resume).
+/// realm read (nv-stx8's ProductLogin) uses too. Insert-if-absent: the realm, with `true` when written and `false`
+/// when an equal row is there (a resume).
 ///
 /// # Errors
 /// [`StartRefused::Config`]: a row under that realm id with other content (an operator removes it; no restart changes
 /// it). [`StartRefused::Internal`]: the derivation or the store.
-async fn first_realm<T: GuardedTxn>(txn: &mut T, digest: [u8; 32]) -> Result<bool, StartRefused> {
+async fn first_realm<T: GuardedTxn>(
+    txn: &mut T,
+    digest: [u8; 32],
+) -> Result<(RealmId, bool), StartRefused> {
     let internal = |e: MdError| StartRefused::Internal(format!("first realm row: {}", e.code()));
     let realm = nv_stx_identity::bootstrap::bootstrap_realm_id(&digest)
         .map_err(|e| StartRefused::Internal(format!("first realm id not derived: {e:?}")))?;
@@ -489,13 +510,126 @@ async fn first_realm<T: GuardedTxn>(txn: &mut T, digest: [u8; 32]) -> Result<boo
     {
         None => {
             txn.put_if_revision(&key, &body, None).map_err(internal)?;
-            Ok(true)
+            Ok((realm, true))
         }
-        Some(held) if held.record == body => Ok(false),
+        Some(held) if held.record == body => Ok((realm, false)),
         Some(_) => Err(StartRefused::Config(
             "first realm row exists with other content".to_owned(),
         )),
     }
+}
+
+/// (P9 root login) The root's local account as the statement gives it: its login name through SEAM-14's one normaliser
+/// and its Argon2id verifier, checked against §3.4's floor and ceiling. Neither is ever printed.
+pub(crate) struct RootAccount {
+    login: LoginName,
+    verifier: PhcString,
+}
+
+/// Checks a current statement's root login and verifier before the latch.
+///
+/// # Errors
+/// [`StartRefused::Config`] (no restart changes the statement): a login outside the §3.3 grammar, or a verifier that is
+/// not an Argon2id v1.3 PHC string within the floor and the ceiling. The error names no byte of either.
+pub(crate) fn root_account(login: &str, verifier: &str) -> Result<RootAccount, StartRefused> {
+    let login = canonical_login(login).map_err(|_| {
+        StartRefused::Config("first-tenant root login is outside the SEAM-14 rule".to_owned())
+    })?;
+    let verifier = PhcString::from_stored(verifier.to_owned());
+    if !verifier.is_policy_verifier() {
+        return Err(StartRefused::Config(
+            "first-tenant root verifier is not an Argon2id PHC within the policy bounds".to_owned(),
+        ));
+    }
+    Ok(RootAccount { login, verifier })
+}
+
+/// (P9 root login; nv-stx5's SEAM-03 ruling and the XO's of 13 November 2026) The root's PrincipalByLoginName `0x05`
+/// (System, `realm ‖ login`) and LocalCredential `0x25` (`Tenant(t)`, `root ‖ credential`) in T1's rows transaction,
+/// insert-if-absent. A resume reads `0x05` first and reuses the CredentialId it names, so a re-run never mints a
+/// second credential. The credential is Active, generation 1, no forced change (the offline signer chose it).
+/// `Ok(true)` when anything was written, `Ok(false)` when both rows are there as given.
+///
+/// # Errors
+/// [`StartRefused::Config`]: a `0x05` for this login naming another principal, home or credential, or a `0x25` with
+/// other content (a second bootstrap never overwrites an account). [`StartRefused::Internal`]: the draw or the store.
+async fn root_account_rows<T: GuardedTxn>(
+    txn: &mut T,
+    realm: RealmId,
+    tenant: TenantId,
+    root: PrincipalId,
+    account: &RootAccount,
+    entropy: &mut impl IdEntropy,
+) -> Result<bool, StartRefused> {
+    let internal = |e: MdError| StartRefused::Internal(format!("first root account: {}", e.code()));
+    let conflict =
+        || StartRefused::Config("first root account exists with other content".to_owned());
+    let login_key = LoginNameKey {
+        realm_id: *realm.as_bytes(),
+        login: account.login.as_str().as_bytes().to_vec(),
+    };
+    let held = txn
+        .get_for_update::<LoginNameEntry>(&login_key)
+        .await
+        .map_err(internal)?;
+    let (credential, mut wrote) = match held {
+        Some(h) => {
+            let c = <[u8; 16]>::try_from(h.record.credential_id.as_slice())
+                .ok()
+                .and_then(|b| CredentialId::from_bytes(b).ok())
+                .ok_or_else(conflict)?;
+            let want = LoginNameEntry {
+                principal_id: root.as_bytes().to_vec(),
+                credential_id: c.as_bytes().to_vec(),
+                home_tenant_id: tenant.as_bytes().to_vec(),
+            };
+            if h.record != want {
+                return Err(conflict());
+            }
+            (c, false)
+        }
+        None => {
+            let c = ids::mint::<Storage, CredentialKind>(entropy).map_err(|e| {
+                StartRefused::Internal(format!("first root CredentialId not drawn: {e:?}"))
+            })?;
+            let entry = LoginNameEntry {
+                principal_id: root.as_bytes().to_vec(),
+                credential_id: c.as_bytes().to_vec(),
+                home_tenant_id: tenant.as_bytes().to_vec(),
+            };
+            txn.put_if_revision(&login_key, &entry, None)
+                .map_err(internal)?;
+            (c, true)
+        }
+    };
+    let cred_key = LocalCredentialKey {
+        home: Some(tenant),
+        principal: root,
+        credential,
+    };
+    let body = LocalCredentialBody {
+        credential_id: credential.as_bytes().to_vec(),
+        principal_id: root.as_bytes().to_vec(),
+        realm_id: realm.as_bytes().to_vec(),
+        verifier: account.verifier.as_str().to_owned(),
+        generation: 1,
+        must_change: false,
+        state: CREDENTIAL_ACTIVE,
+    };
+    match txn
+        .get_for_update::<LocalCredentialBody>(&cred_key)
+        .await
+        .map_err(internal)?
+    {
+        None => {
+            txn.put_if_revision(&cred_key, &body, None)
+                .map_err(internal)?;
+            wrote = true;
+        }
+        Some(held) if held.record == body => {}
+        Some(_) => return Err(conflict()),
+    }
+    Ok(wrote)
 }
 
 /// The `check-front` subcommand (XO ruling of 10 November 2026, option (a); nv-stx8's #1834 phase-2 contract): before

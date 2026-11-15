@@ -98,6 +98,35 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
         ),
+        // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
+        // change; a tenant's change is not served (no transactional tenant audit stream yet)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_UPDATE,
+        ),
+        // S4.19 slice (c): the namespace usage read (SEAM-21 owner ruling (B), 14 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_USAGE_GET,
+        ),
+        // ... and the tenant's, the sum of its namespaces' (condition 4)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_USAGE_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -1334,6 +1363,12 @@ impl MetadataHandler for ProductHandler {
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
+                self.limits_get(&id, request)
+            }
+            limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
+            limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
+            limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1451,6 +1486,8 @@ mod plugin_binding;
 mod tenant_installation;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
+// WP-D3-19 task 2: the tenant and namespace limits operations
+mod limits;
 
 #[cfg(test)]
 mod tests;
