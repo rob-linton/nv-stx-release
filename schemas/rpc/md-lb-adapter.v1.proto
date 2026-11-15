@@ -163,6 +163,11 @@ message PolicyStateAnswer {
     bytes evaluated_generation = 13; // the version selected (an object or a delete marker), exactly 16 bytes, never all zero
     bool evaluated_none = 14;        // the head selected nothing; true only (false is refused), beside caller_is_owner false only
   }
+  // S4.7 folder ACL (the SEAM-14 owner's ruling, XO MAJOR): the version field 13 names is a delete marker, so the key
+  // does not visibly exist and nv-stx-lb decides a PUT over it as a creation (FILE_ADD_FILE on the parent, no owner)
+  // while still pinning field 13. True only beside field 13 (refused beside field 14 or without field 13); false (or
+  // absent: an older broker) is an object version. An older nv-stx-lb ignores it.
+  bool evaluated_delete_marker = 15;
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

@@ -247,6 +247,10 @@ pub(crate) struct Double {
     /// (S4.7 task 3, the lineage pin) Answer field 12 without field 13 (a storage that compared an owner and named no
     /// generation): the lb must not decide on that owner.
     pub(crate) omit_evaluated: bool,
+    /// (S4.7 folder ACL, the SEAM-14 owner's ruling) The key's current version, as seeded (the golden generation, its
+    /// writer the seeded owner), is a delete marker until an overwrite lands: a head-selected policy read answers
+    /// SEAM-03 field 15 beside field 13.
+    pub(crate) head_marker: bool,
 }
 
 /// (S4.7) One IdentityMapping subject row: (namespace, principal, SID, its SID row's state).
@@ -653,6 +657,7 @@ impl Double {
             no_put_pin: false,
             key_heads: Vec::new(),
             omit_evaluated: false,
+            head_marker: false,
         }
     }
 
@@ -1228,6 +1233,7 @@ impl Double {
         a.caller_mapping = None;
         a.caller_is_owner = None;
         a.evaluated_selection = None;
+        a.evaluated_delete_marker = false;
         if !gate {
             return;
         }
@@ -1350,6 +1356,14 @@ impl Double {
                 .filter(|_| !self.omit_evaluated)
                 .map(|_| selected),
         };
+        // (S4.7 folder ACL, the SEAM-14 owner's ruling) field 15 beside the pinned version it describes: the key's
+        // seeded current version is a delete marker until an overwrite lands
+        a.evaluated_delete_marker = self.head_marker
+            && overwritten_by.is_none()
+            && matches!(
+                a.evaluated_selection,
+                Some(nv_stx_metadata::lb_adapter::EvaluatedSelection::Version(_))
+            );
     }
 
     /// (S4.7 task 3, the M1 pin) The generation the key's head selects now, and the principal whose overwrite put it

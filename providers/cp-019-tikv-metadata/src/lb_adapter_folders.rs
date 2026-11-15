@@ -28,7 +28,9 @@
 //!   token, which names its generation itself. nv-stx-lb pins it into `ResolveRead` (`expected_selection`,
 //!   `lb_adapter_resolve`), whose own snapshot may select something else if a writer moved the head in between
 //!   (including a key created or deleted): that read is then refused `MD_SELECTION_MOVED` and serves nothing, so a
-//!   `CREATOR OWNER` decision on one selection never serves another.
+//!   `CREATOR OWNER` decision on one selection never serves another. (S4.7 folder ACL, the SEAM-14 owner's ruling)
+//!   Beside a selected version, whether it is a delete marker ([`FolderReads::evaluated_delete_marker`], answer field
+//!   15): nv-stx-lb then decides a PUT of the key as a creation, still pinned to the marker's generation.
 //!
 //! - (S4.7 folder ACL slice C, the SEAM-03 owner's ruling of 16 November 2026) A listing's container ask (request
 //!   field 9) names its listed prefix's own chain, the prefix included: the same one-batch point reads, the nearest
@@ -52,7 +54,9 @@ use nv_stx_metadata::records::identity_mapping::{
     IdentityMapping, SidLookup, SidState, SubjectKind,
 };
 use nv_stx_metadata::records::policy_state::{S3CredentialById, Versioning};
-use nv_stx_metadata::records::publication::{ObjectHead, ObjectVersion, PublicVersionKind};
+use nv_stx_metadata::records::publication::{
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind,
+};
 use nv_stx_types::id::{BucketId, CredentialId, DescriptorId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::{FolderPrefix, NamespaceScope, PublicVersionId};
@@ -90,11 +94,15 @@ pub(super) struct FolderReads {
     /// (S4.7 task 3, the M1 pin) What the head selected for `caller_is_owner`'s comparison; `None` beside a token and
     /// whenever `caller_is_owner` is.
     pub(super) evaluated_selection: Option<EvaluatedSelection>,
+    /// (S4.7 folder ACL, the SEAM-14 owner's ruling; answer field 15) The version `evaluated_selection` names is a
+    /// delete marker; false beside anything but `Some(Version(_))`.
+    pub(super) evaluated_delete_marker: bool,
 }
 
-/// (S4.7 task 3) An answered owner comparison: whether the caller owns the version, and what the head selected for it
-/// (`None` for a token, which names its own).
-type Owner = (bool, Option<EvaluatedSelection>);
+/// (S4.7 task 3) An answered owner comparison: whether the caller owns the version, what the head selected for it
+/// (`None` for a token, which names its own) and (S4.7 folder ACL) whether that head-selected version is a delete
+/// marker (false for a token and for no object).
+type Owner = (bool, Option<EvaluatedSelection>, bool);
 
 /// The folder answers for `prefixes` under `bucket`, in request order, and the caller's mapping and (S4.7 task 3)
 /// whether the caller owns the object, when a folder is `Present`. The caller has checked the gate. `object` `None`
@@ -217,9 +225,12 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     Ok(FolderReads {
         folders: answers,
         caller_mapping: caller,
-        caller_is_owner: owner.map(|(is, _)| is),
+        caller_is_owner: owner.map(|(is, _, _)| is),
         // SEAM-03 INV-MD-34: (the M1 pin) only beside an answered owner, and only for a head selection
-        evaluated_selection: owner.and_then(|(_, g)| g),
+        evaluated_selection: owner.and_then(|(_, g, _)| g),
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL, the SEAM-14 owner's ruling) only beside the version it describes
+        evaluated_delete_marker: owner
+            .is_some_and(|(_, g, m)| m && matches!(g, Some(EvaluatedSelection::Version(_)))),
     })
 }
 
@@ -284,8 +295,8 @@ async fn owner_rows<P: PolicySnapshot>(
 ) -> Result<Option<Owner>, MdError> {
     // SEAM-03 INV-MD-34: (the SEAM-14 rule, the existence-oracle fix) no object is "Other", decided exactly as another
     // principal's object, so a missing key answers as an existing one does; through the head, `NoVersion` is pinned
-    const NO_OBJECT_BY_HEAD: Owner = (false, Some(EvaluatedSelection::NoVersion));
-    const NO_OBJECT_BY_TOKEN: Owner = (false, None);
+    const NO_OBJECT_BY_HEAD: Owner = (false, Some(EvaluatedSelection::NoVersion), false);
+    const NO_OBJECT_BY_TOKEN: Owner = (false, None, false);
     // the chain's key is the request's one object key (1..=1,024 bytes of UTF-8, which the decode held)
     let key = ObjectKey::from_wire_bytes(object.key).map_err(|_| malformed())?;
     let by_head = !matches!(object.version, Some(PublicVersionId::Versioned(_)));
@@ -354,7 +365,11 @@ async fn owner_rows<P: PolicySnapshot>(
         .map_err(|_| malformed())?;
     // SEAM-03 INV-MD-34: (the M1 pin) a token's generation is the request's own, so only a head selection is answered
     let selected = by_head.then_some(EvaluatedSelection::Version(generation));
-    Ok(Some((owner == caller, selected)))
+    // SEAM-03 INV-MD-34: (S4.7 folder ACL, the SEAM-14 owner's ruling) a head selecting a delete marker selects a key
+    // that does not visibly exist: answered beside the pin (field 15), so nv-stx-lb decides a PUT over it as a creation
+    // while the marker's generation stays pinned. A token's version is never flagged (field 15 rides field 13 only)
+    let delete_marker = by_head && version.kind == EntryKind::DeleteMarker as i32;
+    Ok(Some((owner == caller, selected, delete_marker)))
 }
 
 fn present(f: &FolderSecurity) -> Result<FolderRead, MdError> {

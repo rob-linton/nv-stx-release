@@ -278,6 +278,7 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         role_bindings: Vec::new(),
         caller_is_owner: None,
         evaluated_selection: None,
+        evaluated_delete_marker: false,
     }
 }
 
@@ -335,6 +336,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         role_bindings: Vec::new(),
         caller_is_owner: None,
         evaluated_selection: None,
+        evaluated_delete_marker: false,
     }
 }
 
@@ -767,9 +769,12 @@ fn run(c: &Case) -> Result<(), String> {
                     },
                     ..policy_answer(Some(bucket_context(false)))
                 },
-                // S4.7 task 3, the M1 pin: field 12 and field 13 for the current (true) and the null version (false)
+                // S4.7 task 3, the M1 pin: field 12 and field 13 for the current (true) and the null version (false);
+                // (S4.7 folder ACL, the SEAM-14 owner's ruling) and field 15 for a current version that is a delete
+                // marker (true)
                 "policy-state-answer-folders-owner-pinned"
-                | "policy-state-answer-folders-owner-pinned-null" => PolicyStateAnswer {
+                | "policy-state-answer-folders-owner-pinned-null"
+                | "policy-state-answer-folders-owner-pinned-marker" => PolicyStateAnswer {
                     bucket_policy: Some(BucketPolicyState {
                         generation: NonZeroU64::new(12).unwrap(),
                         document: Some(
@@ -784,8 +789,12 @@ fn run(c: &Case) -> Result<(), String> {
                         valid_from_ms: 1_700_000_000_000,
                         valid_until_ms: 0,
                     }),
-                    caller_is_owner: Some(c.name == "policy-state-answer-folders-owner-pinned"),
+                    caller_is_owner: Some(
+                        c.name != "policy-state-answer-folders-owner-pinned-null",
+                    ),
                     evaluated_selection: Some(EvaluatedSelection::Version(eval_gen())),
+                    evaluated_delete_marker: c.name
+                        == "policy-state-answer-folders-owner-pinned-marker",
                     ..policy_answer(Some(bucket_context(false)))
                 },
                 // S4.7 task 3, the existence-oracle fix: no object is field 12 false beside field 14
@@ -965,7 +974,9 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // rr-expected-none-*)
     // S4.7 folder ACL slice C (request field 9 container) adds two ok cases (a container request, its answer) and seven
     // rejects (rp-container-*, pa-container-*)
-    assert_eq!((ok.len(), bad.len()), (51, 225), "case set changed");
+    // S4.7 folder ACL, the SEAM-14 owner's ruling (answer field 15 evaluated_delete_marker) adds one ok case (a pinned
+    // delete marker) and two rejects (pa-delmarker-*)
+    assert_eq!((ok.len(), bad.len()), (52, 227), "case set changed");
     let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
     assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
@@ -1839,6 +1850,69 @@ fn s47_creator_owner_pin_rejects_are_refused_for_their_own_fields() {
             "a pin beside the owner for {current_or_null}"
         );
     }
+}
+
+/// (S4.7 folder ACL, the SEAM-14 owner's ruling) Answer field 15 `evaluated_delete_marker` describes the version field
+/// 13 names, so the decoder refuses it true without field 13 and beside field 14, each for field 15's own reason (with
+/// field 15 taken out, the same bytes decode); the writer refuses what the reader refuses; and beside field 13 it
+/// decodes to the marker flag.
+#[test]
+fn ct_md_65_s47_evaluated_delete_marker_is_refused_without_field_13() {
+    use nv_stx_metadata::lb_adapter::wire::pb;
+    use prost::Message as _;
+    let cases = cases();
+    let rp = request_for("read-policy-state-folders");
+    for name in [
+        "pa-delmarker-without-evalgen",
+        "pa-delmarker-beside-evalnone",
+    ] {
+        let c = cases.iter().find(|c| c.name == name).unwrap();
+        assert!(!c.ok, "{name}: a reject");
+        let e = decode_policy_state_answer(&c.bytes, &rp).unwrap_err();
+        assert_eq!(
+            e.why, "evaluated_delete_marker without evaluated_generation",
+            "{name}"
+        );
+        let mut w = pb::PolicyStateAnswer::decode(c.bytes.as_slice()).unwrap();
+        assert!(w.evaluated_delete_marker, "{name}: field 15 is written");
+        assert!(
+            !matches!(w.evaluated, Some(pb::Evaluated::EvaluatedGeneration(_))),
+            "{name}: no field 13"
+        );
+        w.evaluated_delete_marker = false;
+        assert!(
+            decode_policy_state_answer(&w.encode_to_vec(), &rp).is_ok(),
+            "{name}: refused for another rule"
+        );
+    }
+    // beside field 13 it is the marker flag
+    let c = cases
+        .iter()
+        .find(|c| c.name == "policy-state-answer-folders-owner-pinned-marker")
+        .unwrap();
+    let a = decode_policy_state_answer(&c.bytes, &rp).unwrap();
+    assert!(a.evaluated_delete_marker);
+    assert_eq!(
+        a.evaluated_selection,
+        Some(EvaluatedSelection::Version(eval_gen()))
+    );
+    // writers refuse what readers refuse: alone, and beside NoVersion
+    let mut a = policy_answer(Some(bucket_context(false)));
+    a.bucket_has_folders = true;
+    a.folders = vec![absent_folder(), present_folder(0x5D, 2, 5, true)];
+    a.caller_is_owner = Some(false);
+    a.evaluated_delete_marker = true;
+    assert!(encode_policy_state_answer(&a, &rp).is_err(), "alone");
+    a.evaluated_selection = Some(EvaluatedSelection::NoVersion);
+    assert!(
+        encode_policy_state_answer(&a, &rp).is_err(),
+        "beside NoVersion"
+    );
+    a.evaluated_selection = Some(EvaluatedSelection::Version(eval_gen()));
+    assert!(
+        encode_policy_state_answer(&a, &rp).is_ok(),
+        "beside a version"
+    );
 }
 
 #[test]

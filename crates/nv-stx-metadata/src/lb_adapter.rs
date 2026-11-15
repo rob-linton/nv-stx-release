@@ -1903,6 +1903,11 @@ pub struct PolicyStateAnswer {
     /// beside a `Versioned` token (already pinned) and whenever `caller_is_owner` is `None`. nv-stx-lb pins it into
     /// `ResolveRead` (`expected_selection`), so what is served is what the owner was compared on, or nothing.
     pub evaluated_selection: Option<EvaluatedSelection>,
+    /// (S4.7 folder ACL, the SEAM-14 owner's ruling; wire field 15 `evaluated_delete_marker`) The version
+    /// `evaluated_selection` names is a delete marker: the key does not visibly exist, so nv-stx-lb decides a PUT over
+    /// it as a creation (`FILE_ADD_FILE` on the parent, no owner) while still pinning that generation. True only beside
+    /// `Some(EvaluatedSelection::Version(_))`; false for an object version and from a broker before the field.
+    pub evaluated_delete_marker: bool,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1998,7 +2003,22 @@ impl PolicyStateAnswer {
             self.caller_is_owner,
             self.evaluated_selection,
             request.version_id,
-        )
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL, the SEAM-14 owner's ruling) field 15 describes the version field 13
+        // names, so it is true only beside field 13 (never beside field 14, never alone); field 13's own rules above
+        // already hold it to a head selection under an open gate
+        if self.evaluated_delete_marker
+            && !matches!(
+                self.evaluated_selection,
+                Some(EvaluatedSelection::Version(_))
+            )
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "evaluated_delete_marker without evaluated_generation",
+            ));
+        }
+        Ok(())
     }
 
     /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered

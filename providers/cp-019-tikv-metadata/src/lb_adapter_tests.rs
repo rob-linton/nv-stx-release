@@ -3456,33 +3456,38 @@ mod policy_state {
                 },
             )
             .unwrap();
-            (a.caller_is_owner, a.evaluated_selection)
+            // (S4.7 folder ACL, the SEAM-14 owner's ruling) and field 15, whether the pinned version is a marker
+            (
+                a.caller_is_owner,
+                a.evaluated_selection,
+                a.evaluated_delete_marker,
+            )
         };
         assert_eq!(
             ask(&m, None),
-            (Some(true), Some(Version(s47_gen(0x71)))),
-            "the current version: the head's current generation"
+            (Some(true), Some(Version(s47_gen(0x71))), false),
+            "the current version: the head's current generation, a live object"
         );
         assert_eq!(
             ask(&m, Some(nv_stx_types::PublicVersionId::Null)),
-            (Some(false), Some(Version(s47_gen(0x72)))),
+            (Some(false), Some(Version(s47_gen(0x72))), false),
             "the null version: the head's null generation"
         );
         assert_eq!(
             ask(&m, s47_versioned(0x71)),
-            (Some(true), None),
+            (Some(true), None, false),
             "a token pins itself: no oneof"
         );
         // no head: no object, so "Other" and NoVersion, never unknown
         let kept = m.map.remove(&head).unwrap();
         assert_eq!(
             ask(&m, None),
-            (Some(false), Some(NoVersion)),
+            (Some(false), Some(NoVersion), false),
             "a missing head, the current version"
         );
         assert_eq!(
             ask(&m, Some(nv_stx_types::PublicVersionId::Null)),
-            (Some(false), Some(NoVersion)),
+            (Some(false), Some(NoVersion), false),
             "a missing head, the null version"
         );
         m.map.insert(head, kept);
@@ -3500,8 +3505,14 @@ mod policy_state {
         );
         assert_eq!(
             ask(&m, None),
-            (Some(true), Some(Version(s47_gen(0x73)))),
-            "a delete marker: its own owner, its generation"
+            (Some(true), Some(Version(s47_gen(0x73))), true),
+            "a delete marker: its own owner, its generation, and field 15 (a PUT over it is a creation)"
+        );
+        // a token naming the marker pins itself: no field 13, so never field 15
+        assert_eq!(
+            ask(&m, s47_versioned(0x73)),
+            (Some(true), None, false),
+            "a token naming a delete marker: neither field 13 nor field 15"
         );
     }
 

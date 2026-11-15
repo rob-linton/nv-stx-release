@@ -631,6 +631,7 @@ impl MetaClient {
             );
             answer.caller_is_owner = None;
             answer.evaluated_selection = None;
+            answer.evaluated_delete_marker = false;
         }
         Ok(answer)
     }

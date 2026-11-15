@@ -1358,12 +1358,16 @@ fn windows_layer(
     // unknown); never rendered, logged or carried further
     // (S4.7 folder ACL slice B) a PUT's request is chosen by what the head selected, the selection the PUT is pinned to
     let (caller_is_owner, selection) = owner_pin(w.ask, answer);
+    // SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) SEAM-03 field 15, read only beside the pinned version it
+    // describes
+    let delete_marker =
+        matches!(selection, Some(EvaluatedSelection::Version(_))) && answer.evaluated_delete_marker;
     let stands = windows_lets_stand(
         decision.effect,
         &descriptor.canonical,
         depth,
         answer.caller_mapping.as_ref(),
-        (caller_is_owner, selection),
+        (caller_is_owner, selection, delete_marker),
         w,
     );
     if !stands {
@@ -1514,14 +1518,15 @@ pub(crate) fn owner_pin(
 /// allow both layers grant, or a product deny, which the kernel then refuses); false is the Windows layer's deny.
 /// `caller_is_owner` (S4.7 task 3) is SEAM-03's comparison of the version's `owner_principal` with the caller's
 /// principal; CP-018 resolves `CREATOR OWNER` to the caller's own SID on `true`, leaves its ACEs out on `false`, and
-/// treats `None` as an unknown owner.
+/// treats `None` as an unknown owner. `delete_marker` (SEAM-03 field 15) is true only beside a pinned `Version`: that
+/// version is a delete marker, so a PUT over it is a creation.
 #[cfg(feature = "provider-cp-018")]
 fn windows_lets_stand(
     product: nv_stx_auth::decision::DecisionEffect,
     canonical: &[u8],
     depth: u32,
     caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    (caller_is_owner, selection): (Option<bool>, Option<EvaluatedSelection>),
+    (caller_is_owner, selection, delete_marker): (Option<bool>, Option<EvaluatedSelection>, bool),
     w: WindowsInputs<'_>,
 ) -> bool {
     use nv_stx_cp_018_authz::sid_token::{MappedSid, SidRow};
@@ -1549,9 +1554,14 @@ fn windows_lets_stand(
         // SEAM-14 §3.10 L1500: (S4.7 folder ACL slice C) FILE_LIST_DIRECTORY on the listed container (a recursive
         // listing never reaches the layer: `list_layer` refused it)
         (WindowsAccess::List { .. }, _) => WindowsRequest::List,
-        // SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one (a delete
-        // marker's key included) is overwritten under its own descriptor and current owner
+        // SEAM-14 §3.10 L1501: (S4.7 folder ACL slice B) a new key is created in its parent; an existing one is
+        // overwritten under its own descriptor and current owner. (The SEAM-14 owner's ruling, XO MAJOR) A key whose
+        // head is a delete marker does not visibly exist: its PUT is a creation (FILE_ADD_FILE on the parent, no owner),
+        // still pinned to the marker's generation, so the marker's creator gains nothing from having left it
         (WindowsAccess::Put, Some(EvaluatedSelection::NoVersion)) => WindowsRequest::AddFile,
+        (WindowsAccess::Put, Some(EvaluatedSelection::Version(_))) if delete_marker => {
+            WindowsRequest::AddFile
+        }
         (WindowsAccess::Put, Some(EvaluatedSelection::Version(_))) => {
             WindowsRequest::Object(nv_stx_cp_018_authz::windows_get::PUT_OVERWRITE_RIGHTS)
         }
@@ -1568,11 +1578,18 @@ fn windows_lets_stand(
             return false;
         }
     };
+    // SEAM-14 §3.10 L1501: (the SEAM-14 owner's ruling) a creation over a delete marker has no owner: the marker's
+    // owner never resolves CREATOR OWNER for it
+    let owner = if delete_marker && matches!(w.access, WindowsAccess::Put) {
+        ObjectOwner::Unknown
+    } else {
+        ObjectOwner::from(caller_is_owner)
+    };
     let (composed, refused) = windows_decide(
         product,
         Some(NearestFolder { canonical, depth }),
         mapped.as_ref(),
-        ObjectOwner::from(caller_is_owner),
+        owner,
         TrustedWindow {
             lower_ms: w.lower_ms,
             upper_ms: w.upper_ms,
@@ -1598,7 +1615,7 @@ fn windows_lets_stand(
     _canonical: &[u8],
     _depth: u32,
     _caller: Option<&nv_stx_metadata::lb_adapter::CallerSidMapping>,
-    _owner: (Option<bool>, Option<EvaluatedSelection>),
+    _owner: (Option<bool>, Option<EvaluatedSelection>, bool),
     _w: WindowsInputs<'_>,
 ) -> bool {
     tracing::warn!("authz: a read under a folder ACL with no Windows layer linked; denied");

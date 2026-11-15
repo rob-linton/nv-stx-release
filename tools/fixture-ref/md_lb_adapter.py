@@ -299,7 +299,7 @@ def ns_authority(profile=PROFILE, pv=2, tc=1, pg=11, epoch=3, sfv=1, sel=AUTO, r
 
 def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, ns_owner=None, view=AUTO,
                         versioning=AUTO, has_folders=False, folders=(), caller=None, is_owner=None, evaluated=None,
-                        evaluated_none=None):
+                        evaluated_none=None, delete_marker=None):
     """`policy` AUTO: a valid BucketPolicyState (generation 12, the BucketPolicy guard of GOOD_ANSWERS) exactly when
     a bucket context is answered; None: no field 3; bytes: that message body.
     `owner` (SEAM-03 0.18, field 4) AUTO: BUCKET_OWNER exactly when a bucket context is answered; None: no field 4;
@@ -314,7 +314,10 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     S4.7 task 3 (the M1 pin): `evaluated` is field 13 (`optional bytes evaluated_generation`, an InternalGenerationId):
     None: no field 13; bytes: those bytes (16 when valid). `evaluated_none` is field 14 (`bool evaluated_none`, the
     other member of the same `oneof evaluated`): None: no field 14; True or False: that value, written even when False
-    (a set oneof member is written whatever its value; the decoder refuses False)."""
+    (a set oneof member is written whatever its value; the decoder refuses False).
+    S4.7 folder ACL (the SEAM-14 owner's ruling): `delete_marker` is field 15 (`bool evaluated_delete_marker`, the
+    version field 13 names is a delete marker): None: no field 15; True or False: that value (proto3 omits a false
+    bool, so False writes nothing)."""
     guards = GOOD_ANSWERS if guards is None else guards
     b = b"" if bucket_ctx is None else f_present(2, bucket_ctx)
     if policy is AUTO:
@@ -336,7 +339,8 @@ def policy_state_answer(guards=None, bucket_ctx=None, policy=AUTO, owner=AUTO, n
     om = b"" if is_owner is None else key(12, 0) + varint(1 if is_owner else 0)
     eg = b"" if evaluated is None else f_present(13, evaluated)
     en = b"" if evaluated_none is None else key(14, 0) + varint(1 if evaluated_none else 0)
-    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en
+    dm = b"" if delete_marker is None else f_varint(15, 1 if delete_marker else 0)
+    return f_repeated(1, [guard_answer(*g) for g in guards]) + b + p + o + n + v + w + hf + fs + c + om + eg + en + dm
 
 
 CTX_GUARDS = [(gk_ns(3), 11), (gk_bucket(), 12), (gk_cred(), 3)]
@@ -577,6 +581,7 @@ def cases():
         ("resolve-read-pinned", RR, "-", "the current version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN)),
         ("policy-state-answer-folders-owner-none", PA, "read-policy-state-folders", "no object: field 12 false and field 14 evaluated_none, the head selected nothing (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True)),
         ("resolve-read-pinned-none", RR, "-", "the current version pinned to nothing: field 9 expected_none (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=True)),
+        ("policy-state-answer-folders-owner-pinned-marker", PA, "read-policy-state-folders", "the current version is a delete marker: field 12 true, field 13 and field 15 evaluated_delete_marker (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated=EVAL_GEN, delete_marker=True)),
         ("resolve-read-pinned-null", RR, "-", "the null version pinned to the evaluated generation: field 8 (S4.7 task 3 pin)", resolve_read(version=sel_null(), expected=EVAL_GEN)),
         # S4.7 folder ACL slice C: request field 9 (container), the listed prefix's own chain including itself
         ("read-policy-state-container", RP, "-", "a listed prefix's container chain, the prefix itself included: field 9 (S4.7 slice C)", read_policy_state(folder_key=CONTAINER_KEY, lengths=CONTAINER_LENGTHS, container=True)),
@@ -676,6 +681,8 @@ def cases():
         ("pa-evalnone-false", PA, "read-policy-state-folders", "evaluated_none written false (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=False)),
         ("pa-evalnone-owner-true", PA, "read-policy-state-folders", "evaluated_none beside caller_is_owner true: no object has no owner (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, evaluated_none=True)),
         ("pa-evalnone-without-owner", PA, "read-policy-state-folders", "evaluated_none with no caller_is_owner beside it (S4.7 task 3, the existence-oracle fix)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), evaluated_none=True)),
+        ("pa-delmarker-without-evalgen", PA, "read-policy-state-folders", "evaluated_delete_marker with no field 13 beside it (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=True, delete_marker=True)),
+        ("pa-delmarker-beside-evalnone", PA, "read-policy-state-folders", "evaluated_delete_marker beside field 14 evaluated_none (S4.7 folder ACL, the SEAM-14 owner's ruling)", policy_state_answer(bucket_ctx=bucket_context(), has_folders=True, folders=[folder_absent(), folder_answer(descriptor=folder_descriptor())], caller=caller_mapping(), is_owner=False, evaluated_none=True, delete_marker=True)),
         ("rr-expected-none-false", RR, "-", "expected_none written false (S4.7 task 3, the existence-oracle fix)", resolve_read(expected_none=False)),
         ("rr-expected-none-with-id", RR, "-", "expected_none beside a named version (S4.7 task 3, the existence-oracle fix)", resolve_read(version=sel_id(), expected_none=True)),
         ("rr-expected-15", RR, "-", "expected_generation of 15 bytes (S4.7 task 3 pin)", resolve_read(expected=EVAL_GEN[:15])),

@@ -2547,6 +2547,141 @@ fn s47_folder_put_create_multipart_upload_is_refused_early() {
     assert_authorized(&a[1], "A's Create");
 }
 
+/// `d` whose key `own/dir/k` has a delete marker as its current version (SEAM-03 field 15 beside field 13), put by the
+/// seeded owner, until an overwrite lands.
+fn marker_head(mut d: Double) -> Double {
+    d.head_marker = true;
+    d
+}
+
+/// (The SEAM-14 owner's ruling, XO MAJOR) A key whose head is a delete marker does not visibly exist, so its PUT is a
+/// creation (`FILE_ADD_FILE` on the parent, no owner), never an overwrite under the marker's owner. Under a folder whose
+/// only write grant is `CREATOR OWNER: FILE_WRITE_DATA`, object-inheritable (what an overwrite by the owner needs):
+/// - DENY: A, who left the marker, puts the key: 403 `AccessDenied`, no PutObject reaches storage;
+/// - DENY: A's CreateMultipartUpload of the key is 403 at the decision (the same `Put` branch);
+/// - PRESERVE: the same world with a live object of A's as the head: A's overwrite is still dispatched (so it is the
+///   marker, and nothing else, that turns the decision into a creation).
+#[test]
+fn s47_folder_put_over_own_delete_marker_without_file_add_file_is_403() {
+    let world = || {
+        put_world(
+            sd(&[(ALLOW, OI, WRITE, creator_owner())]),
+            vec![put_by(None, OWNER)],
+        )
+    };
+    let (a, seen, d) = put_run(
+        "p-s47put-marker-deny",
+        marker_head(world()),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "A's PUT over A's own delete marker without FILE_ADD_FILE",
+    );
+    assert_eq!(a[0].code.error(), Some(auz::AUZ_DENIED));
+    assert!(seen.is_empty(), "no PutObject Dispatch: {seen:?}");
+    assert!(
+        d.folder_requests
+            .lock()
+            .unwrap()
+            .contains(&vec![b"dir/".to_vec()]),
+        "read #2 named the key's chain"
+    );
+    let cmu = signed_query_at(
+        "POST",
+        NAME,
+        "/own/dir/k",
+        "uploads",
+        &[],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, _) = answers(
+        "p-s47put-marker-cmu",
+        marker_head(world()),
+        directory(NAME),
+        true,
+        vec![(NAME, cmu)],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "A's Create over A's marker");
+    assert_eq!(a[0].stage, Stage::Authz);
+    // DENY: a direct FILE_WRITE_DATA for A on objects only (object-inheritable, so not on the parent), no CREATOR
+    // OWNER: an overwrite would be granted, a creation is not
+    let (a, seen, _) = put_run(
+        "p-s47put-marker-deny-direct",
+        marker_head(put_world(
+            sd(&[(ALLOW, OI | 0x08, WRITE, user())]),
+            vec![put_by(None, OWNER)],
+        )),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "A's PUT over a marker with object-only FILE_WRITE_DATA",
+    );
+    assert!(seen.is_empty(), "no PutObject Dispatch: {seen:?}");
+    let (a, seen, _) = put_run(
+        "p-s47put-marker-live",
+        world(),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_put_dispatched(&a[0], "PRESERVE: A's overwrite of A's live object");
+    assert_eq!(seen.len(), 1);
+}
+
+/// (The SEAM-14 owner's ruling, XO MAJOR) The other side: under a folder granting A `FILE_ADD_FILE`
+/// (container-inheritable, so on the parent and not on any object), with B's delete marker as the key's head:
+/// - ALLOW: A's PUT is a creation and is dispatched, its PutTarget pinned to the marker's generation (`expected_head`),
+///   so an object recreated between decision and commit still moves the selection;
+/// - DENY: B, who left the marker and holds no `FILE_ADD_FILE`, is refused 403 with no Dispatch;
+/// - PRESERVE: with a live object of B's as the head, A's PUT is an overwrite and `FILE_ADD_FILE` alone does not
+///   grant it (it still needs `FILE_WRITE_DATA` on the object).
+#[test]
+fn s47_folder_put_over_a_delete_marker_with_file_add_file_is_served_and_pinned() {
+    let world = || put_world(sd(&[(ALLOW, CI, WRITE, user())]), vec![put_by(None, OTHER)]);
+    let (a, seen, _) = put_run(
+        "p-s47put-marker-allow",
+        marker_head(world()),
+        Vec::new(),
+        vec![put_owner(), put_other()],
+    );
+    assert_put_dispatched(&a[0], "A's PUT over B's delete marker under FILE_ADD_FILE");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "B's PUT over B's own marker without FILE_ADD_FILE",
+    );
+    assert_eq!(a[1].code.error(), Some(auz::AUZ_DENIED));
+    assert_eq!(seen.len(), 1, "one Dispatch, A's: {seen:?}");
+    assert_eq!(
+        seen[0].expected_head,
+        pin_version(double::golden_generation()),
+        "pinned to the marker's generation"
+    );
+    let (a, seen, _) = put_run(
+        "p-s47put-marker-allow-live",
+        world(),
+        Vec::new(),
+        vec![put_owner()],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "PRESERVE: an overwrite of B's live object with FILE_ADD_FILE only",
+    );
+    assert!(seen.is_empty(), "no Dispatch");
+}
+
 /// DENY, no oracle: a caller denied a PUT gets the same status, code and error document (request IDs aside) whether
 /// the key exists or not, and no Dispatch either way:
 /// - by the Windows layer (`CREATOR OWNER: FILE_WRITE_DATA`; B is "Other" to A's version and to no version);

@@ -1434,6 +1434,7 @@ where
                 caller_mapping,
                 caller_is_owner,
                 evaluated_selection,
+                evaluated_delete_marker,
             } = match (&bucket, folders_ever) {
                 (Some(ctx), true) if !prefixes.is_empty() => {
                     // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a listing's container
@@ -1478,6 +1479,7 @@ where
                 role_bindings,
                 caller_is_owner,
                 evaluated_selection,
+                evaluated_delete_marker,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent

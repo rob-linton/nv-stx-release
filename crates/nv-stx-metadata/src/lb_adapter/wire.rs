@@ -260,6 +260,10 @@ pub mod pb {
         /// field 13 `evaluated_generation` and field 14 `evaluated_none`.
         #[prost(oneof = "Evaluated", tags = "13, 14")]
         pub evaluated: Option<Evaluated>,
+        /// S4.7 folder ACL (the SEAM-14 owner's ruling): the version field 13 names is a delete marker; true only
+        /// beside field 13.
+        #[prost(bool, tag = "15")]
+        pub evaluated_delete_marker: bool,
     }
 
     /// S4.7 task 3 (the M1 pin): `PolicyStateAnswer`'s `oneof evaluated`. A generation is not secret; `Debug` shows it.
@@ -1304,6 +1308,7 @@ pub fn encode_policy_state_answer(
             }
             EvaluatedSelection::NoVersion => pb::Evaluated::EvaluatedNone(true),
         }),
+        evaluated_delete_marker: a.evaluated_delete_marker,
     }))
 }
 
@@ -1504,6 +1509,9 @@ pub fn decode_policy_state_answer(
                 return Err(reject(OP_POLICY, "evaluated_none is false"));
             }
         },
+        // SEAM-03 INV-MD-38: (S4.7 folder ACL, the SEAM-14 owner's ruling) true only beside field 13, which
+        // `check_against` holds; absent (an older broker) is false, an object version
+        evaluated_delete_marker: w.evaluated_delete_marker,
     };
     a.check_against(request)?;
     Ok(a)
