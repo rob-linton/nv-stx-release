@@ -11,7 +11,7 @@
 //!    for the kernel's `TenantInstallationGrant`;
 //! 4. `nv_stx_cp_019_tikv_metadata::tenant_installation::create_tenant_installation` under
 //!    `MetadataScope::for_installation_admin`: the tenant-root check, the replay, the installation, its T2 audit event
-//!    (`ext.tenant_installation.created`, action 98) and its idempotency record in one transaction.
+//!    (`ext.tenant_installation.created`, action 106) and its idempotency record in one transaction.
 //!
 //! A commit or a replay answers 201 `{"installation_id","generation":"1"}` with ETag 1 and the T2 event's `AuditRef`.
 //! The `InstallationId` (0x0042) of a TENANT installation is minted here, by the storage kernel alone (nv-stx's
@@ -32,7 +32,7 @@ pub(crate) const OP_INSTALLATION_CREATE: &str = "metadata.tenant_plugin_installa
 const INSTALLATION_OPERATION: &str = "tenants.plugin_installations.create";
 
 /// The route's registry `audit_code` (SEAM-17; the event's `action`; nv-stx3's allocation).
-const INSTALLATION_ACTION: u32 = 98;
+const INSTALLATION_ACTION: u32 = 106;
 
 /// The T2 stream's partition (`audit_t2::T2_PARTITION`), as the stream's partition bytes.
 const T2_PARTITION_BYTES: [u8; 2] = 0u16.to_be_bytes();

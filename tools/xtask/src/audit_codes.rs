@@ -96,9 +96,9 @@ pub const CODES: &[(u32, &str)] = &[
     (94, "dev.faults.disarm_all_at_start"),
     (95, "namespaces.role_bindings.create"),
     (96, "namespaces.role_bindings.revoke"),
-    // S2.7 task 3 slice 1 (the next free codes after #2382's 95 and 96, renumbered at the merge from 95 and 96)
-    (97, "namespaces.buckets.plugin_bindings.create"),
-    (98, "tenants.plugin_installations.create"),
+    // S2.7 task 3 slice 1 (first codes free on main and every open PR head on 15 November 2026; 97-101 are others')
+    (105, "namespaces.buckets.plugin_bindings.create"),
+    (106, "tenants.plugin_installations.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

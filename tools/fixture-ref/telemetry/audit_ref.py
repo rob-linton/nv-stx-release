@@ -941,10 +941,10 @@ K_NS_PROFILE_UPDATED, NAMESPACE_PROFILE_UPDATE = 0x00070011, 93
 K_RB_CREATED, ROLE_BINDINGS_CREATE = 0x00070012, 95
 K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 # S2.7 task 3 slice 1 (renumbered at the merge of #2382, which holds actions 95 and 96): a bucket owner's plugin binding create (T1,
-# namespace stream, action 97) and a tenant root's tenant installation create (T2, administrative stream, action 98);
+# namespace stream, action 105) and a tenant root's tenant installation create (T2, administrative stream, action 106);
 # 94 is dev.faults.disarm_all_at_start's on main
-K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 97
-K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 98
+K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 105
+K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
@@ -1554,7 +1554,7 @@ def goldens():
         g[name] = ev
     # S2.7 task 3: CP-019 commits a bucket's plugin binding (generation 1, Active: its release staged here) for POST
     # /v1/namespaces/{namespace_id}/buckets/{bucket_id}/plugin-bindings, its T1 record in outbox partition 0; actor the
-    # bucket owner, target the bucket, action 97; IDs, the digest and the state code only
+    # bucket owner, target the bucket, action 105; IDs, the digest and the state code only
     ev = base(83, K_BINDING_CREATED)
     ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
               source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -1566,7 +1566,7 @@ def goldens():
     g["kind-ext-binding-created"] = ev
     # S2.7 task 3: CP-019 commits a tenant installation (0x07) for POST /v1/tenants/{tenant_id}/plugin-installations,
     # its T2 record on the tenant's administrative stream (append_admin_audit, partition 0); actor the tenant root,
-    # target the installation, action 98; allowed hooks put.admit (1) and object.committed (8), a configless release
+    # target the installation, action 106; allowed hooks put.admit (1) and object.committed (8), a configless release
     tenant_scope = {"kind": 3, "tenant_id": TENANT}
     ev = base(84, K_TENANT_INSTALLATION_CREATED)
     ev.update(stream={"scope": dict(tenant_scope), "stream_kind": 2, "partition": b"\x00\x00"},
