@@ -49,7 +49,7 @@ struct Held {
 pub(crate) struct KmsDescriptorAuth {
     provider: Arc<KmsProvider>,
     clock: BoottimeClock,
-    held: Mutex<Vec<Held>>,
+    held: Mutex<Vec<Arc<Held>>>,
 }
 
 /// Which key a call needs.
@@ -68,7 +68,8 @@ fn internal() -> NvStxError {
     NvStxError::builder(err::ERR_INTERNAL).build()
 }
 
-/// The scope and security domain `d` names (its owner, as the descriptor says; the reader checked it against the GET).
+/// The scope and security domain `d` names (its owner, as the descriptor says: the GET compares it with the request only
+/// after the tag check, so a tampered row may make this lease another domain's key; the read is still refused).
 fn owner(d: &StripeDescriptorV1) -> Result<(NamespaceScope, SecurityDomainId), NvStxError> {
     let scope = NamespaceScope {
         tenant: TenantId::from_bytes(d.tenant_id).map_err(|_| internal())?,
@@ -120,6 +121,20 @@ impl KeyImportSink for Check<'_> {
     }
 }
 
+/// The host's authenticator for `keys` (the one [`crate::exec::serve::ExecHost::with_keys`] holds and injects into the
+/// GET engine and each coded PUT): over a `Present` provider, none without one.
+pub(crate) fn for_keys(
+    keys: &nv_stx_kms_client::KeyProviderHandle,
+) -> Option<Arc<dyn DescriptorAuth>> {
+    match keys {
+        nv_stx_kms_client::KeyProviderHandle::Present(p) => {
+            let auth: Arc<dyn DescriptorAuth> = Arc::new(KmsDescriptorAuth::new(Arc::clone(p)));
+            Some(auth)
+        }
+        _ => None,
+    }
+}
+
 impl KmsDescriptorAuth {
     /// The authenticator of `provider`'s data-KMS.
     pub(crate) fn new(provider: Arc<KmsProvider>) -> Self {
@@ -130,7 +145,9 @@ impl KmsDescriptorAuth {
         }
     }
 
-    /// Runs `f` with the live lease `want` names for `d`'s domain, leasing it first if none is held.
+    /// Runs `f` with the live lease `want` names for `d`'s domain, leasing it first if none is held. The cache lock
+    /// covers only the lookup and the insert: `f` (the HMAC) runs on a shared handle, and a miss's KMS round trip runs
+    /// with no lock held, so one domain's lease never stalls another's tags or checks.
     ///
     /// # Errors
     /// The KMS's refusal or unavailability (`Err(Some(status))` for a refusal with its `KeyStatus`, `Err(None)` for
@@ -142,19 +159,23 @@ impl KmsDescriptorAuth {
         f: impl FnOnce(&Held) -> R,
     ) -> Result<Result<R, Option<KeyStatus>>, NvStxError> {
         let (scope, sd) = owner(d)?;
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        // SEAM-15 INV-KEY-07: a lease past its local deadline is dropped (its key zeroized), never used or extended
-        held.retain(|h| h.lease.check_live_on(&self.clock).is_ok());
-        let found = held.iter().position(|h| {
+        let matches = |h: &Held| {
             h.scope == scope
                 && h.security_domain == sd
                 && match want {
                     Want::Current => h.current,
                     Want::Exact(id, v) => h.key_id == id && h.version == v,
                 }
-        });
-        if let Some(i) = found {
-            return Ok(Ok(f(&held[i])));
+        };
+        let found = {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            // SEAM-15 INV-KEY-07: a lease past its local deadline is dropped (its key zeroized once no call still
+            // holds it), never used or extended
+            held.retain(|h| h.lease.check_live_on(&self.clock).is_ok());
+            held.iter().find(|h| matches(h)).map(Arc::clone)
+        };
+        if let Some(h) = found {
+            return Ok(Ok(f(&h)));
         }
         let domain =
             KeyDomain::new(scope, Some(sd), KeyPurpose::ManifestAuth).map_err(|_| internal())?;
@@ -195,10 +216,7 @@ impl KmsDescriptorAuth {
         {
             return Ok(Err(None));
         }
-        if held.len() >= MAX_HELD {
-            held.remove(0);
-        }
-        held.push(Held {
+        let h = Arc::new(Held {
             scope,
             security_domain: sd,
             key_id,
@@ -207,8 +225,16 @@ impl KmsDescriptorAuth {
             lease,
             key,
         });
-        let h = held.last().ok_or_else(internal)?;
-        Ok(Ok(f(h)))
+        {
+            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            // a concurrent miss may have leased the same key: the newer lease replaces it
+            held.retain(|o| !matches(o));
+            if held.len() >= MAX_HELD {
+                held.remove(0);
+            }
+            held.push(Arc::clone(&h));
+        }
+        Ok(Ok(f(&h)))
     }
 
     /// The key ID and version of a [`StripeAuthKey`].
