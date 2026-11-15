@@ -959,7 +959,8 @@ where
         None
     };
     let write_scope = a.scope.clone();
-    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`); Rob
+    // S4.12 slice 1: a whole-object PUT of n stripes within one page is cut into exactly n x k records (S4.12b A1,
+    // `super::ec::limits`); Rob
     // q125: any other PUT under the EC layout is written as m + 1 copies, or refused with fewer pools
     let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let ec_layout = ec_choice.copies.is_some();
