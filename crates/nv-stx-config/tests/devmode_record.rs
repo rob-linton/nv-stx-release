@@ -3,13 +3,15 @@
 //! record built in Rust and the rule checks of `encode`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
-use nv_stx_config::devmode::NodeMode;
+use nv_stx_config::devmode::{FreshAdmission, NodeMode, Requalification};
 use nv_stx_config::devmode_record::{
-    DevelopmentModeRecord, PAYLOAD_VERSION, RECORD_TYPE, RecordError, TTY_MAX_BYTES, decode, encode,
+    DevelopmentModeRecord, PAYLOAD_VERSION, PAYLOAD_VERSION_REQUALIFY, RECORD_TYPE, RecordError,
+    TTY_MAX_BYTES, decode, encode,
 };
-use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::generation::{DevelopmentEpoch, KeyEpoch};
 
 const VECTORS: &str = include_str!("vectors/devmode-record-v1.txt");
+const VECTORS_V2: &str = include_str!("vectors/devmode-record-v2.txt");
 
 fn hex(s: &str) -> Vec<u8> {
     assert!(s.len().is_multiple_of(2), "odd hex length in {s}");
@@ -46,8 +48,15 @@ struct Vector {
 }
 
 fn vectors() -> Vec<Vector> {
-    VECTORS
-        .lines()
+    parse(VECTORS)
+}
+
+fn vectors_v2() -> Vec<Vector> {
+    parse(VECTORS_V2)
+}
+
+fn parse(text: &str) -> Vec<Vector> {
+    text.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
@@ -68,6 +77,29 @@ fn sample() -> DevelopmentModeRecord {
         development_epoch: DevelopmentEpoch::new(2).unwrap(),
         actor_uid: 0,
         actor_tty: Some("pts/0".to_owned()),
+        requalification: None,
+    }
+}
+
+/// The requalification of the v2 reference's `rec2()`: production at the disable's epoch 3, key epoch 4.
+fn sample_v2() -> DevelopmentModeRecord {
+    DevelopmentModeRecord {
+        mode: NodeMode::Production,
+        development_epoch: DevelopmentEpoch::new(3).unwrap(),
+        actor_uid: 0,
+        actor_tty: Some("pts/0".to_owned()),
+        requalification: Some(Requalification {
+            dev_artifacts_removed: true,
+            verified_core_restored: true,
+            verified_providers_and_config_restored: true,
+            state_sanitized_or_reprovisioned: true,
+            rotated_key_epoch: KeyEpoch::new(4).unwrap(),
+            fresh_admission: Some(FreshAdmission {
+                admission_id: [0x5a; 16],
+                issued_at_ms: 1_793_491_200_001,
+                decision_sha256: [0xa5; 32],
+            }),
+        }),
     }
 }
 
@@ -76,6 +108,7 @@ fn the_record_type_is_0x8050_and_critical() {
     assert_eq!(RECORD_TYPE, 0x8050);
     assert_eq!(RECORD_TYPE & 0x8000, 0x8000, "SEAM-19 §3.20: critical");
     assert_eq!(PAYLOAD_VERSION, 1);
+    assert_eq!(PAYLOAD_VERSION_REQUALIFY, 2);
     assert_eq!(TTY_MAX_BYTES, 64);
 }
 
@@ -97,6 +130,7 @@ fn accept_vectors_decode_and_re_encode_byte_identically() {
             "{}: re-encoding differs",
             v.label
         );
+        assert_eq!(rec.payload_version(), PAYLOAD_VERSION, "{}", v.label);
         n += 1;
     }
     assert_eq!(n, 15, "accept vectors read");
@@ -170,4 +204,116 @@ fn encode_refuses_what_decode_refuses() {
         ..sample()
     };
     assert!(encode(&r).is_ok());
+}
+
+// ALLOW: every v2 accept vector decodes under payload_version 2, re-encodes byte for byte and is written as v2.
+#[test]
+fn v2_accept_vectors_decode_and_re_encode_byte_identically() {
+    let mut n = 0;
+    for v in vectors_v2().iter().filter(|v| v.kind == "accept") {
+        let rec = decode(&v.bytes, PAYLOAD_VERSION_REQUALIFY)
+            .unwrap_or_else(|e| unreachable!("{}: refused as {e}", v.label));
+        assert_eq!(
+            u64::from(rec.mode.code()),
+            v.arg.parse::<u64>().unwrap(),
+            "{}: mode",
+            v.label
+        );
+        assert!(rec.requalification.is_some(), "{}", v.label);
+        assert_eq!(
+            rec.payload_version(),
+            PAYLOAD_VERSION_REQUALIFY,
+            "{}",
+            v.label
+        );
+        assert_eq!(
+            encode(&rec).unwrap(),
+            v.bytes,
+            "{}: re-encoding differs",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 9, "v2 accept vectors read");
+}
+
+// DENY: every v2 refuse vector (no key 5, a false or missing flag, key 5 off the production step, unknown keys at
+// either level, bad admission fields, non-canonical bytes) is refused under payload_version 2 with its class.
+#[test]
+fn v2_refuse_vectors_are_refused_with_their_class() {
+    let mut n = 0;
+    for v in vectors_v2().iter().filter(|v| v.kind == "refuse") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION_REQUALIFY);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        n += 1;
+    }
+    assert_eq!(n, 56, "v2 refuse vectors read");
+}
+
+// DENY (forward-only): a v2 record under payload_version 1 is refused, key 5 never read as v1.
+#[test]
+fn a_v2_record_is_refused_under_v1() {
+    let mut n = 0;
+    for v in vectors_v2().iter().filter(|v| v.kind == "refuse-v1") {
+        let got = decode(&v.bytes, PAYLOAD_VERSION);
+        let class = got.as_ref().map_err(RecordError::class);
+        assert_eq!(class, Err(v.arg.as_str()), "{}: got {got:?}", v.label);
+        // ALLOW: the same bytes are a v2 record
+        assert!(
+            decode(&v.bytes, PAYLOAD_VERSION_REQUALIFY).is_ok(),
+            "{}",
+            v.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn a_requalification_round_trips_as_v2() {
+    let rec = sample_v2();
+    assert_eq!(rec.payload_version(), PAYLOAD_VERSION_REQUALIFY);
+    let bytes = encode(&rec).unwrap();
+    assert_eq!(decode(&bytes, PAYLOAD_VERSION_REQUALIFY).unwrap(), rec);
+    assert_eq!(
+        decode(&bytes, PAYLOAD_VERSION),
+        Err(RecordError::UnknownKey)
+    );
+}
+
+// DENY: encode refuses an incomplete requalification and one on any step but the one to production.
+#[test]
+fn encode_refuses_an_incomplete_or_misplaced_requalification() {
+    type Edit = fn(&mut Requalification);
+    let edits: [Edit; 5] = [
+        |r| r.dev_artifacts_removed = false,
+        |r| r.verified_core_restored = false,
+        |r| r.verified_providers_and_config_restored = false,
+        |r| r.state_sanitized_or_reprovisioned = false,
+        |r| r.fresh_admission = None,
+    ];
+    for edit in edits {
+        let mut rec = sample_v2();
+        edit(rec.requalification.as_mut().unwrap());
+        assert!(
+            matches!(encode(&rec), Err(RecordError::Rule(_))),
+            "encoded {rec:?}"
+        );
+    }
+    for mode in NodeMode::ALL
+        .into_iter()
+        .filter(|m| *m != NodeMode::Production)
+    {
+        let rec = DevelopmentModeRecord {
+            mode,
+            ..sample_v2()
+        };
+        assert!(
+            matches!(encode(&rec), Err(RecordError::Rule(_))),
+            "encoded {mode:?}"
+        );
+    }
+    // PRESERVE: the complete record encodes
+    assert!(encode(&sample_v2()).is_ok());
 }

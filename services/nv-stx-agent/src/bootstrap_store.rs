@@ -47,6 +47,7 @@ use nv_stx_auth::node::journal::{
     NODE_ADMIN_ROLE, NodeActivationRecord, PAYLOAD_VERSION,
 };
 use nv_stx_journal::frame::Frame;
+use nv_stx_journal::tombstone::Tombstone;
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
@@ -56,7 +57,7 @@ use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 
 use crate::journal::store::{
     AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, RebuildError, RebuildPlan,
-    RebuildRefusal, Rebuilt, Store, Teardown,
+    RebuildRefusal, Rebuilt, RecoveryAction, Store, Teardown,
 };
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
@@ -65,6 +66,11 @@ pub(crate) trait Journal: Send {
     fn append_batch(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError>;
     /// The committed frames, in seq order.
     fn frames(&self) -> &[Frame];
+    /// The newest snapshot's tombstone runs (SEAM-19 §3.20): what compaction dropped, which [`Journal::frames`] does
+    /// not show. A test double without compaction has none.
+    fn tombstones(&self) -> &[Tombstone] {
+        &[]
+    }
     /// Whether the journal refuses appends (damaged at open, or after an I/O failure).
     fn read_only(&self) -> bool;
     /// The state (journal) share as `(used, budget)` bytes, or `None` when the journal cannot say (a test double).
@@ -96,6 +102,15 @@ pub(crate) trait Journal: Send {
     /// `fdatasync`: the agent's [`Store`] gives it `BatchClass::Recovery` (both audit floors pass, the whole reserve);
     /// a test double appends it as an ordinary batch. SEAM-13 §3.3 item 8 maps the console unregister here.
     fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        self.append_batch(records)
+    }
+    /// Appends one recovery action (SEAM-13 §3.3 item 8, a named non-route writer: the `MK` recovery rotation's
+    /// `0x8010`, `0x8013` and audit record) as one batch, acknowledged after its `fdatasync`: the agent's [`Store`]
+    /// gives it `BatchClass::Recovery` through `RecoveryAction`; a test double appends it as an ordinary batch.
+    fn append_recovery_action(
+        &mut self,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, PersistError> {
         self.append_batch(records)
     }
     /// The `0x0100` frames compaction moved to `audit-` files, in seq order (SEAM-19 §3.20 layout): the agent's
@@ -139,8 +154,17 @@ impl Journal for Store {
     fn append_teardown(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         Store::append::<Teardown>(self, records)
     }
+    fn append_recovery_action(
+        &mut self,
+        records: &[(u16, u16, Vec<u8>)],
+    ) -> Result<u64, PersistError> {
+        Store::append::<RecoveryAction>(self, records)
+    }
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(Store::node_id(self))
+    }
+    fn tombstones(&self) -> &[Tombstone] {
+        Store::tombstones(self)
     }
     fn audit_tier(&self) -> Option<nv_stx_telemetry::audit::proto::ReserveTier> {
         Some(Store::audit_tier(self))

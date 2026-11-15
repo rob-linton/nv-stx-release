@@ -433,6 +433,28 @@ impl BucketAdminTxn for MemTxn<'_> {
         }
         Ok(Some(body))
     }
+
+    // the TikvTxn read's shape: this scope's own 0x1B range, paged and bounded by the shared page rule, read from the
+    // committed rows as they stand now (a fresh snapshot)
+    async fn node_windows_fresh(&mut self) -> Result<ScanPairs, MdError> {
+        self.mem.pages.fetch_add(1, Ordering::SeqCst);
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let r = crate::bucket_admin::node_window_bounds(&self.scope, after.as_deref())?;
+            let page: ScanPairs = self
+                .mem
+                .snapshot()
+                .range(r.start..r.end)
+                .take(usize::try_from(crate::authority::NODE_WINDOW_PAGE).unwrap())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match crate::bucket_admin::window_page_into(page, &mut out)? {
+                Some(next) => after = Some(next),
+                None => return Ok(out),
+            }
+        }
+    }
 }
 
 impl MetadataAuthority for Mem {
@@ -969,7 +991,8 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
         code(block_on(delete_bucket_fenced(
             &mem,
             &delete(&d, 0x30, 0x60),
-            &[absent, x]
+            &[absent, x],
+            None
         ))),
         md::MD_BUCKET_NOT_EMPTY
     );
@@ -983,6 +1006,7 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
         &mem,
         &delete(&d, 0x30, 0x61),
         &[absent, x],
+        None,
     ))
     .unwrap();
     let rec = mem
@@ -994,6 +1018,157 @@ fn q90_delete_bucket_refuses_while_another_nodes_window_lists_the_bucket() {
         )
         .unwrap();
     assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
+/// A NodeWindow row of `node` in `s`'s namespace listing `buckets`, as CP-019 stores it.
+fn window_row(
+    s: &MetadataScope,
+    node: nv_stx_types::id::NodeId,
+    buckets: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
+    use nv_stx_metadata::authority::NodeWindowKey;
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    let key = NodeWindowKey { node }.encode(s).unwrap();
+    let row = NodeWindow {
+        node: node.as_bytes().to_vec(),
+        s: 200,
+        mark: 150,
+        buckets: buckets.iter().map(|b| vec![*b; 16]).collect(),
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    let owner = nv_stx_types::NamespaceScope {
+        tenant: s.tenant_id().unwrap(),
+        namespace: s.namespace_id().unwrap(),
+    };
+    let bytes = crate::record_value::encode_owned(&owner, &key, &row).unwrap();
+    (key, bytes)
+}
+
+/// S6.23 J1b (membership-independent), nodes `me` (deleting) and J, a joiner the bed's holders do not name, so it is
+/// never in `others`. DENY: J's row lists the bucket: the fenced DeleteBucket with `own = me` refuses
+/// `MD_BUCKET_NOT_EMPTY` and writes nothing (with no `own`, today's `others`-only fence, it would delete the bucket under
+/// J's answered PUT). ALLOW: after J's row drains (lists another bucket only), the same DeleteBucket commits `Deleting`;
+/// this node's own row listing the bucket never blocks it (its own pending PUTs are its local gate's). The scan reads the
+/// rows as committed now, not at the transaction's start: a row frozen out of the start view still refuses.
+#[test]
+fn s623_j1b_delete_bucket_scans_every_window_row_but_its_own() {
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let j = NodeId::from_bytes([0x4A; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    // this node's own row lists the bucket: never a refusal by itself
+    let (km, vm) = window_row(&d, me, &[0x30]);
+    mem.rows.lock().unwrap().insert(km, vm);
+    // the start view is frozen BEFORE J's listing commits; the J1b scan must still see it (a fresh read)
+    mem.freeze();
+    let (kj, vj) = window_row(&d, j, &[0x30]);
+    mem.rows.lock().unwrap().insert(kj.clone(), vj);
+    let before = mem.snapshot();
+    // DENY: J lists the bucket
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            &[],
+            Some(me)
+        ))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    assert_eq!(mem.snapshot(), before, "a refused delete wrote something");
+    mem.thaw();
+    // the oracle of the refusal: without the scan (no `own`) the same request would have deleted the bucket
+    let probe = Mem::default();
+    *probe.rows.lock().unwrap() = mem.snapshot();
+    block_on(delete_bucket_fenced(
+        &probe,
+        &delete(&d, 0x30, 0x62),
+        &[],
+        None,
+    ))
+    .unwrap();
+    // ALLOW: J's row drains (another bucket only); this node's own row still lists the bucket
+    let (kj, vj) = window_row(&d, j, &[0x31]);
+    mem.rows.lock().unwrap().insert(kj, vj);
+    block_on(delete_bucket_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x61),
+        &[],
+        Some(me),
+    ))
+    .unwrap();
+    let rec = mem
+        .get::<BucketRecord>(
+            &d,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.state, BucketState::Deleting as i32);
+}
+
+/// S6.23 J1b: the scan is bounded. DENY: more than `NODE_WINDOW_MAX` rows in the namespace is `MD_BOUND_EXCEEDED`
+/// (never a short scan taken as the whole namespace) and nothing is written. ALLOW: exactly `NODE_WINDOW_MAX` rows, none
+/// listing the bucket, pass (a full page continues to the next).
+#[test]
+fn s623_j1b_the_window_scan_is_bounded_and_never_short() {
+    use crate::authority::NODE_WINDOW_MAX;
+    use nv_stx_types::id::NodeId;
+    let me = NodeId::from_bytes([0x4D; 16]).unwrap();
+    let mem = Mem::default();
+    let c = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    let d = scope(A, OWNER, Some(OP_DELETE_BUCKET));
+    block_on(create_bucket(&mem, &create(&c, 0x30, b"photos", 0x50))).unwrap();
+    let node = |i: usize| {
+        let mut id = [0x01u8; 16];
+        id[0] = u8::try_from(i >> 8).unwrap().wrapping_add(1);
+        id[1] = u8::try_from(i & 0xFF).unwrap();
+        NodeId::from_bytes(id).unwrap()
+    };
+    for i in 0..NODE_WINDOW_MAX {
+        let (k, v) = window_row(&d, node(i), &[0x31]);
+        mem.rows.lock().unwrap().insert(k, v);
+    }
+    // the last row lists the bucket: a scan that stopped short would miss it
+    let (k, v) = window_row(&d, node(NODE_WINDOW_MAX - 1), &[0x30]);
+    mem.rows.lock().unwrap().insert(k, v);
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x60),
+            &[],
+            Some(me)
+        ))),
+        md::MD_BUCKET_NOT_EMPTY
+    );
+    let (k, v) = window_row(&d, node(NODE_WINDOW_MAX - 1), &[0x31]);
+    mem.rows.lock().unwrap().insert(k, v);
+    let (k, v) = window_row(&d, node(NODE_WINDOW_MAX), &[0x31]);
+    mem.rows.lock().unwrap().insert(k.clone(), v);
+    let before = mem.snapshot();
+    assert_eq!(
+        code(block_on(delete_bucket_fenced(
+            &mem,
+            &delete(&d, 0x30, 0x61),
+            &[],
+            Some(me)
+        ))),
+        md::MD_BOUND_EXCEEDED
+    );
+    assert_eq!(mem.snapshot(), before);
+    mem.rows.lock().unwrap().remove(&k);
+    block_on(delete_bucket_fenced(
+        &mem,
+        &delete(&d, 0x30, 0x62),
+        &[],
+        Some(me),
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -2032,6 +2207,11 @@ mod encryption;
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
+
+// S4.18 B4: the backup-policy create (0xB0 kind 0x01 + 0x0E under the grant scope); reuses the profile tests' owner rows
+#[cfg(test)]
+#[path = "backup_policy_tests.rs"]
+mod backup_policy;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]
