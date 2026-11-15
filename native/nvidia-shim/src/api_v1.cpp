@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "api_internal.hpp"
+#include "cuobj.hpp"
 #include "engine.hpp"
 #include "fault.hpp"
 #include "guard.hpp"
@@ -508,13 +509,21 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "unknown engine kind");
     if (!backend().engine_implemented(engine_kind))
       return fail(d, NVSTX_E_UNSUPPORTED, msg::kEngineNotImplemented, "engine not implemented in this build");
-    st = check_header(cfg ? &cfg->hdr : nullptr, sizeof(nvstx_engine_config_t), 0, d);
+    // §3.3: a 1.0 caller (32 bytes) is still accepted; the ABI 1.1 fields are read only when struct_size covers them.
+    st = check_header(cfg ? &cfg->hdr : nullptr, NVSTX_ENGINE_CONFIG_SIZE_V1_0, 0, d);
     if (st != NVSTX_OK) return st;
     if (cfg->flags != 0) return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "no engine flags in v1.0");
     if (cfg->backend_id != 0)  // backend_id selects a NIXL backend only (§3.6)
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kInvalidOp, "backend_id is for NIXL only");
     if (cfg->max_outstanding == 0 || cfg->completion_ring != cfg->max_outstanding)
       return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kConfigLimit, "max_outstanding/completion_ring");
+    const bool has_endpoint = cfg->hdr.struct_size >= sizeof(nvstx_engine_config_t);
+    if (has_endpoint && cfg->reserved1 != 0)
+      return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kReservedNonZero, "reserved engine config field non-zero");
+    // ABI 1.1: CUOBJ_SERVER needs the endpoint its cuObjServer binds to; every other engine ignores it.
+    if (engine_kind == NVSTX_ENGINE_CUOBJ_SERVER &&
+        (!has_endpoint || !cuobj::endpoint_valid(cfg->endpoint_family, cfg->endpoint_port, cfg->endpoint_addr)))
+      return fail(d, NVSTX_E_INVALID_ARGUMENT, msg::kCuobjEndpoint, "CUOBJ_SERVER needs a valid ABI 1.1 endpoint");
     fault::throw_if_requested(fault::hit(fault::Point::EngineOpen));
     nvstx_engine_caps_t caps[kEngineKinds];
     backend().capabilities(dev->index, caps);
@@ -525,6 +534,11 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
     // Clamped to the engine's limit (§3.6). Task 2b-ii: a limit of 0 is "unavailable" (§3.12; DOCA reports none
     // before a context exists), not zero tasks; the backend's own setup then enforces what the device accepts.
     eng->max_outstanding = (limit != 0 && limit < cfg->max_outstanding) ? limit : cfg->max_outstanding;
+    if (engine_kind == NVSTX_ENGINE_CUOBJ_SERVER) {  // validated above
+      eng->endpoint_family = cfg->endpoint_family;
+      eng->endpoint_port = cfg->endpoint_port;
+      std::memcpy(eng->endpoint_addr, cfg->endpoint_addr, sizeof eng->endpoint_addr);
+    }
     // SEAM-10 INV-FFI-27: shim file descriptors are O_CLOEXEC.
     eng->efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (eng->efd < 0) return detail_fill(d, NVSTX_E_RESOURCE_EXHAUSTED, NVSTX_VC_LIBC, msg::kNone, "eventfd failed");
@@ -536,7 +550,8 @@ static nvstx_status_t api_engine_open(nvstx_handle_t dev_h, uint32_t engine_kind
     const nvstx_status_t bs = backend().engine_open(*eng);  // task 2b-ii: the device context (DOCA)
     if (bs != NVSTX_OK) {
       ::close(eng->efd);
-      return fail(d, bs, msg::kBackendOpenFailed, "backend engine setup failed");
+      return detail_fill(d, bs, eng->open_why != nullptr ? eng->open_component : NVSTX_VC_SHIM, msg::kBackendOpenFailed,
+                         eng->open_why != nullptr ? eng->open_why : "backend engine setup failed");
     }
     const HandleResult c = ctx->engines.create(eng, out_engine);
     if (c.status != NVSTX_OK) {
