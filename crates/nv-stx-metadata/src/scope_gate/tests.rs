@@ -1234,7 +1234,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 25] = [
+const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1255,6 +1255,8 @@ const EVERY_PURPOSE: [ScopePurpose; 25] = [
     ScopePurpose::ClusterSessionRead,
     ScopePurpose::ClusterAccountLookup,
     ScopePurpose::ClusterSessionIssue,
+    ScopePurpose::AdminAudit,
+    ScopePurpose::AdminAuditSeal,
     ScopePurpose::RoleBindingAdmin,
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
@@ -1283,6 +1285,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::ClusterSessionRead
         | ScopePurpose::ClusterAccountLookup
         | ScopePurpose::ClusterSessionIssue
+        | ScopePurpose::AdminAudit
+        | ScopePurpose::AdminAuditSeal
         | ScopePurpose::RoleBindingAdmin
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
@@ -1316,9 +1320,10 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // ClusterSessionRead refuses both of this test's operations (the 0xC0 range read and the unchecked op), so the two
     // answer alike for it too (nv-stx5's rider 5); 18 since S4.7 slice 5: RoleBindingAdmin refuses both as well; 19 with
     // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
-    // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since S5.8
-    // slice 1: RoleBindingRead and IngressGroups refuse both too
-    assert_eq!(same, 24);
+    // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
+    // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 26 since S5.8 slice 1: RoleBindingRead and
+    // IngressGroups refuse both too
+    assert_eq!(same, 26);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1649,6 +1654,10 @@ mod cluster_session;
 // (S1.18 issuer) the ClusterAccountLookup and ClusterSessionIssue tables and their exact-key rule
 #[path = "tests_cluster_issue.rs"]
 mod cluster_issue;
+
+// (S1.18 (C) slice 1) the AdminAudit and AdminAuditSeal tables, their exact-key and bounded-range rules
+#[path = "tests_admin_audit.rs"]
+mod admin_audit;
 
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]

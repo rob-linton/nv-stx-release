@@ -59,6 +59,8 @@ pub enum KeyStoreError {
     Crypto,
     /// A filesystem operation failed.
     Io(io::Error),
+    /// The store does not perform this operation.
+    Unsupported,
 }
 
 impl fmt::Display for KeyStoreError {
@@ -71,6 +73,9 @@ impl fmt::Display for KeyStoreError {
             KeyStoreError::Malformed => f.write_str("key file is not a P-256 PKCS#8 key"),
             KeyStoreError::Crypto => f.write_str("cryptographic operation failed"),
             KeyStoreError::Io(e) => write!(f, "key store I/O: {e}"),
+            KeyStoreError::Unsupported => {
+                f.write_str("the key store does not perform this operation")
+            }
         }
     }
 }
@@ -95,6 +100,20 @@ pub trait ServiceKeyStore {
     /// 32 bytes of HKDF-SHA256 (salt [`DERIVE_SALT_V1`], input keying material the key's PKCS#8 document, `info`),
     /// zeroized on drop. Deterministic per key and `info` (SEAM-13 §3.5 baseline item 3).
     fn derive_secret(&self, name: &str, info: &[u8]) -> Result<Zeroizing<[u8; 32]>, KeyStoreError>;
+    /// Moves key `from` over key `to` in one atomic step, destroying the key `to` held (SEAM-13 §3.5 `MK` rotation:
+    /// the new `MK`, generated under a staging name, replaces the old one only after the rotation batch is durable).
+    /// `from` must be a key the store reads; afterwards `from` no longer exists. A store that cannot replace keys
+    /// refuses with [`KeyStoreError::Unsupported`] and changes nothing.
+    fn replace(&self, from: &str, to: &str) -> Result<(), KeyStoreError> {
+        let _ = (from, to);
+        Err(KeyStoreError::Unsupported)
+    }
+    /// Removes key `name` (an orphan staging key a crashed rotation left). A missing key is
+    /// [`KeyStoreError::NotFound`]. A store that cannot remove keys refuses with [`KeyStoreError::Unsupported`].
+    fn destroy(&self, name: &str) -> Result<(), KeyStoreError> {
+        let _ = name;
+        Err(KeyStoreError::Unsupported)
+    }
 }
 
 /// The file-backed baseline: one 0600 PKCS#8 file per key in a directory private to the process uid.
@@ -451,6 +470,27 @@ impl ServiceKeyStore for FileKeyStore {
         let mut out = Zeroizing::new([0u8; 32]);
         okm.fill(&mut out[..]).map_err(|_| KeyStoreError::Crypto)?;
         Ok(out)
+    }
+
+    fn replace(&self, from: &str, to: &str) -> Result<(), KeyStoreError> {
+        check_name(to)?;
+        if from == to {
+            return Err(KeyStoreError::BadName);
+        }
+        // SEAM-13 INV-ID-14: only a key the store would read (private, owned, P-256 PKCS#8) ever becomes `to`
+        drop(self.load(from)?);
+        // rename(2) replaces `to` atomically: a crash leaves the old key or the new one, never neither
+        fs::rename(self.path(from), self.path(to))?;
+        self.sync_dir()
+    }
+
+    fn destroy(&self, name: &str) -> Result<(), KeyStoreError> {
+        check_name(name)?;
+        match fs::remove_file(self.path(name)) {
+            Ok(()) => self.sync_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(KeyStoreError::NotFound),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 

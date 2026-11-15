@@ -22,6 +22,9 @@ pub mod writer_lock;
 pub mod outbox;
 // The AuditBatch 0x90 body, SEAM-18's batch stored verbatim (WP-D0-11 (e) slice 2c).
 pub mod audit_batch;
+// The T2 administrative audit bodies: AuditEvent 0x20 (verbatim), AuditHead 0x21 and AuditBatch 0x22 (verbatim), S1.18
+// (C) slice 1 (SEAM-18 schemas 0x1202, 0x1203 and 0x1201).
+pub mod admin_audit;
 // The principal mirror, PolicyStripe 0x05 scope_kind 0x03 (OD-MD-24 (a); S1.14 task 3).
 pub mod principal_mirror;
 // PluginBinding 0x80: one binding generation and the bucket's binding-set head row (§3.6.11 R22, R23; WP-D1-07 task 3).
