@@ -72,6 +72,8 @@ pub mod local_account;
 mod schema_ids_tests;
 // Slice 1 of SEAM-21: a bucket's configured limits, BucketConfigDocument 0x0A config_kind 0x0100 (pilot schema 0x1501).
 pub mod bucket_limits;
+// WP-D3-19 task 2: a tenant's or namespace's configured limits, LimitsConfig admin 0x09 (pilot schema 0x1504).
+pub mod limits_config;
 // Slice 2 of SEAM-21: QuotaReservation 0x60 and UsageCounterShard 0x61 (pilot schemas 0x1502, 0x1503).
 pub mod quota;
 // The SEAM-14 §3.14 namespace SID realm: IdentityMapping 0x07 subject and SID lookup rows (S4.7; pilot 0x0328/0x0329).
