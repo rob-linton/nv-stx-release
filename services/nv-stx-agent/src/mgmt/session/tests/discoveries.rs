@@ -241,9 +241,8 @@ fn storage_discoveries_is_503_without_a_storage_answer() {
         Some(r)
     });
     cases.push(("65 entries", Some(storage(too_many).0)));
-    for (i, (what, scc)) in cases.into_iter().enumerate() {
-        let n = 90 + u8::try_from(i).unwrap();
-        let j = journal(&d.0.join(format!("{i}")), n);
+    for ((what, scc), n) in cases.into_iter().zip(90u8..) {
+        let j = journal(&d.0.join(format!("{n}")), n);
         let g = gated(&j, &|| host(&j, n, scc.clone()));
         let (status, _, body) = ask(
             &g.h,

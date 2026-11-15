@@ -120,7 +120,6 @@ struct Storage {
     ack: HelloAck,
     answer: Box<dyn FnMut(u64) -> Option<ScBody>>,
     out: VecDeque<Vec<u8>>,
-    queries: usize,
 }
 
 impl SccTransport for Storage {
@@ -130,7 +129,6 @@ impl SccTransport for Storage {
                 .out
                 .push_back(encode_packet(ScBody::HelloAck(self.ack.clone())).unwrap()),
             ScBody::StorageDiscoveryQuery(q) => {
-                self.queries += 1;
                 if let Some(b) = (self.answer)(q.request_id) {
                     self.out.push_back(encode_packet(b).unwrap());
                 }
@@ -158,7 +156,6 @@ fn storage(role: Role, answer: impl FnMut(u64) -> Option<ScBody> + 'static) -> S
         },
         answer: Box::new(answer),
         out: VecDeque::new(),
-        queries: 0,
     }
 }
 
