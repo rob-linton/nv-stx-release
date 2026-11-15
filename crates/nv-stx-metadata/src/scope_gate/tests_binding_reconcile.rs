@@ -460,3 +460,35 @@ fn s36_no_other_restricted_purpose_writes_the_reconcile_edge() {
     )
     .unwrap();
 }
+
+/// nv-stx5's addition (a), 15 November 2026: the BucketRecord 0x03 range read stays inside the scope's own namespace.
+/// The gate admits the family only; the bounds come from the codec under the transaction's scope (INV-MD-07), so a
+/// caller cannot name another namespace's range. DENY: the same bucket's 0x03 key under another namespace (a lower and
+/// a higher namespace id) falls outside the range built for this scope. ALLOW: this namespace's key is inside.
+#[test]
+fn s36_the_0x03_range_read_never_leaves_the_scope_namespace() {
+    use crate::authority::{BucketRecordKey, ScopedRange};
+    use crate::records::policy_state::BucketRecord;
+    let s = reconcile(2);
+    let r = ScopedRange::<BucketRecord>::family().bounds(&s).unwrap();
+    let inside = |k: &[u8]| r.start.as_slice() <= k && k < r.end.as_slice();
+    let key = |n: u8| {
+        BucketRecordKey { bucket: bucket() }
+            .encode(&reconcile(n))
+            .unwrap()
+    };
+    assert!(
+        inside(&key(2)),
+        "this namespace's bucket row is in its range"
+    );
+    for other in [1u8, 3, 0xFE] {
+        assert!(
+            !inside(&key(other)),
+            "namespace {other}'s bucket row is outside namespace 2's 0x03 range"
+        );
+    }
+    // the gate admits the 0x03 range read (family only; never a point read or a write, see the test above)
+    let g = ScopeGate::new(&s).unwrap();
+    g.scan(0x03).unwrap();
+    g.scan_of::<BucketRecord>().unwrap();
+}
