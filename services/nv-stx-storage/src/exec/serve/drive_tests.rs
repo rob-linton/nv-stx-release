@@ -543,6 +543,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             writer: None,
             quota: None,
             ec: None,
+            copies: None,
             release: None,
         },
     )
