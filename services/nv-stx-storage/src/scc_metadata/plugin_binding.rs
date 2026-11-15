@@ -15,7 +15,7 @@
 //!    the kernel's `BucketBindingGrant` (unknown namespace or another tenant's: `ERR_CONCEALED_NOT_FOUND`);
 //! 4. `nv_stx_cp_019_tikv_metadata::plugin_binding::create_binding` under `MetadataScope::for_binding_admin`: the owner
 //!    check, the replay, the pin and the one transaction with the binding, its events, its T1 audit row
-//!    (`ext.binding.created`, action 105) and its idempotency record.
+//!    (`ext.binding.created`, action 107) and its idempotency record.
 //!
 //! A commit or a replay answers 201 `{"binding_id","generation":"1"}` with ETag 1 and the T1 row's `AuditRef`.
 
@@ -31,7 +31,7 @@ pub(crate) const OP_BINDING_CREATE: &str = "metadata.plugin_bindings.create";
 const BINDING_OPERATION: &str = "namespaces.buckets.plugin_bindings.create";
 
 /// The route's registry `audit_code` (SEAM-17; the event's `action`; nv-stx3's allocation, 94 being taken on main).
-const BINDING_ACTION: u32 = 105;
+const BINDING_ACTION: u32 = 107;
 
 /// The route's JSON body (`components.v1.json` `PluginBindingCreate`).
 #[derive(serde::Deserialize)]

@@ -98,9 +98,10 @@ pub const CODES: &[(u32, &str)] = &[
     (96, "namespaces.role_bindings.revoke"),
     // 97-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
-    // S2.7 task 3 slice 1 (first codes free on main and every open PR head on 15 November 2026; 97-101 are others')
-    (105, "namespaces.buckets.plugin_bindings.create"),
+    // S2.7 task 3 slice 1 (106 free on main and every open PR head on 15 November 2026; 105 is nv-stx7's
+    // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
+    (107, "namespaces.buckets.plugin_bindings.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

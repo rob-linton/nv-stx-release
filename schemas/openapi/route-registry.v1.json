@@ -2147,7 +2147,7 @@
       "channel_group": null,
       "page_bounds": null,
       "dev_only": false,
-      "audit_code": 105,
+      "audit_code": 107,
       "request_schema": "PluginBindingCreate",
       "response_schema": "PluginBindingCreated",
       "openapi": {
