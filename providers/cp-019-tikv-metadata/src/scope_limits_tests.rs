@@ -146,6 +146,7 @@ pub(crate) fn owner_rows(
         root_principal: root.as_bytes().to_vec(),
         state,
         state_generation: 4,
+        name: "acme".into(),
     };
     let key = TenantRecordKey { tenant: tenant() }.encode(&s).unwrap();
     plant_admin(mem, key, &t);

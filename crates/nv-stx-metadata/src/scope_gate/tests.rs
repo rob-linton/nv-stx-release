@@ -582,10 +582,12 @@ fn wp_d1_07_feed_delivery_reads_its_own_bindings_and_writes_none() {
     scope_violation(gs.scan(0x80), "0x80 range read under OutboxScan");
 }
 
-/// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1) The ClusterBootstrap gate, against a hand-written oracle: get and put of
-/// the system-scope administrative ClusterBootstrap `0x2B` latch only. DENY: every other family, domain and op; a
-/// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header. ALLOW: get and
-/// put of `01 20 00 2B`.
+/// (P9 9b-1; nv-stx5's SEAM-03 ruling Q1; 9b-3, nv-stx5's ruling of 13 November 2026) The ClusterBootstrap gate,
+/// against a hand-written oracle: get and put of the administrative ClusterBootstrap `0x2B` latch and of T1's
+/// TenantRecord `0x01`, TenantNameIndex `0x02`, Principal `0x04` and (9b-3b) ProductRealm `0x03` only (their headers
+/// and insert-if-absent are the per-key checks, [`p9_9b3_bootstrap_tenant_rows_headers_and_inserts`]). DENY: every other family, domain and op; a
+/// delete, scan, marker or unchecked op; the latch family under a tenant-scope administrative header; a tenant row
+/// under the latch scope, which carries no tenant. ALLOW: get and put of `01 20 00 2B`.
 #[test]
 fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
     use crate::authority::ClusterBootstrapKey;
@@ -602,7 +604,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         for family in 0..=u8::MAX {
             for op in OPS {
                 let want = domain == DomainClass::Administrative
-                    && family == 0x2B
+                    && matches!(family, 0x2B | 0x01 | 0x02 | 0x03 | 0x04)
                     && matches!(op, Get | Put);
                 assert_eq!(
                     family_admitted(ScopePurpose::ClusterBootstrap, domain, family, op),
@@ -613,7 +615,7 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
             }
         }
     }
-    assert_eq!(admitted, 2);
+    assert_eq!(admitted, 10);
 
     let principal = PrincipalContext {
         principal: PrincipalId::from_bytes([0x61; 16]).unwrap(),
@@ -654,6 +656,210 @@ fn p9_cluster_bootstrap_gate_admits_only_the_latch() {
         "the latch family under a tenant header",
     );
     scope_violation(refuse_grant_scope(&s), "a restricted purpose");
+    // (9b-3) the latch scope carries no tenant: no tenant row is reachable, whatever header it is forged under
+    let t01 = KeyBuf::administrative(AdminScope::Tenant([0x0A; 16]), 0x01)
+        .unwrap()
+        .finish()
+        .unwrap();
+    scope_violation(
+        g.get::<crate::records::tenant_record::TenantRecord>(&t01),
+        "a tenant 0x01 under the latch scope",
+    );
+    // (9b-3b) nor the realm row: 0x03 is reachable under a latched-tenant grant only
+    let r03 = crate::authority::ProductRealmKey {
+        realm_id: [0xB4; 16],
+    }
+    .key_bytes()
+    .unwrap();
+    scope_violation(
+        g.get::<crate::records::local_account::ProductRealmBody>(&r03),
+        "a 0x03 under the latch scope",
+    );
+}
+
+/// (P9 9b-3; nv-stx5's SEAM-03 ruling of 13 November 2026) The tenant-rows bootstrap scope (latched tenant `t`): its
+/// key encoders take the tenant from the scope, and the gate pins each family to its one header and to
+/// insert-if-absent. ALLOW: get and insert of `t`'s 0x01 and of a 0x04 homed `Tenant(t)` under `01 20 01 ‖ t`, of a
+/// 0x02 and (9b-3b) a 0x03 under `01 20 00`, and the latch re-read. DENY, per family: a forged header (another tenant,
+/// or the other scope), an overwrite or a compare-and-set put, a delete; and the encoders refuse another tenant's key.
+#[test]
+fn p9_9b3_bootstrap_tenant_rows_headers_and_inserts() {
+    use crate::authority::{
+        ClusterBootstrapKey, PrincipalKey, ProductRealmKey, TenantNameIndexKey, TenantRecordKey,
+    };
+    use crate::key::{AdminScope, KeyBuf};
+    use crate::records::cluster_bootstrap::ClusterBootstrap;
+    use crate::records::cluster_session::PrincipalRecord;
+    use crate::records::local_account::{ProductRealmBody, REALM_ACTIVE};
+    use crate::records::tenant_name_index::TenantNameIndex;
+    use crate::records::tenant_record::TenantRecord;
+    use nv_stx_types::generation::CredentialGeneration;
+    use nv_stx_types::id::{ClusterId, CommitId, CredentialId, PrincipalId, TenantId};
+    use nv_stx_types::name::TenantName;
+    use nv_stx_types::principal::{
+        AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+    };
+
+    let t = TenantId::from_bytes([0x0A; 16]).unwrap();
+    let u = TenantId::from_bytes([0x0C; 16]).unwrap();
+    let root = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    let principal = PrincipalContext {
+        principal: root,
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(t),
+        credential: CredentialRef {
+            id: CredentialId::from_bytes([7; 16]).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        authority: AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap()),
+    };
+    let s = MetadataScope::for_test_cluster_bootstrap_tenant(
+        principal,
+        deadline(),
+        CommitId::from_bytes([0xC1; 16]).unwrap(),
+        t,
+    );
+    let mut g = ScopeGate::new(&s).unwrap();
+    let name = TenantName::parse("acme").unwrap();
+    let k01 = TenantRecordKey { tenant: t }.encode(&s).unwrap();
+    let k02 = TenantNameIndexKey { name: name.clone() }
+        .encode(&s)
+        .unwrap();
+    let k04 = PrincipalKey {
+        home: Some(t),
+        principal: root,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want01 = vec![0x01, 0x20, 0x01];
+    want01.extend([0x0A; 16]);
+    want01.push(0x01);
+    assert_eq!(k01, want01);
+    assert!(k02.starts_with(&[0x01, 0x20, 0x00, 0x02]));
+    let rec = TenantRecord {
+        tenant_id: vec![0x0A; 16],
+        root_principal: vec![0x61; 16],
+        state: 1,
+        state_generation: 1,
+        name: "acme".into(),
+    };
+    let idx = TenantNameIndex {
+        tenant_id: vec![0x0A; 16],
+    };
+    let pr = PrincipalRecord {
+        principal_id: vec![0x61; 16],
+        kind: 1,
+        home_tenant_id: vec![0x0A; 16],
+        state: 1,
+        state_generation: 1,
+    };
+    // ALLOW
+    g.get::<ClusterBootstrap>(&ClusterBootstrapKey.encode(&s).unwrap())
+        .unwrap();
+    g.get::<TenantRecord>(&k01).unwrap();
+    g.get::<TenantNameIndex>(&k02).unwrap();
+    g.get::<PrincipalRecord>(&k04).unwrap();
+    g.put(&k01, &rec, Some(None)).unwrap();
+    g.put(&k02, &idx, Some(None)).unwrap();
+    g.put(&k04, &pr, Some(None)).unwrap();
+    // DENY: overwrite, compare-and-set and delete, per family
+    for exp in [None, Some(Some(3))] {
+        scope_violation(g.put(&k01, &rec, exp), "a 0x01 overwrite");
+        scope_violation(g.put(&k02, &idx, exp), "a 0x02 overwrite");
+        scope_violation(g.put(&k04, &pr, exp), "a 0x04 overwrite");
+    }
+    scope_violation(g.delete::<TenantRecord>(&k01), "a 0x01 delete");
+    scope_violation(g.delete::<TenantNameIndex>(&k02), "a 0x02 delete");
+    scope_violation(g.delete::<PrincipalRecord>(&k04), "a 0x04 delete");
+    // DENY: forged headers, per family
+    let forged = |scope: AdminScope, family: u8, tail: &[u8]| {
+        let mut k = KeyBuf::administrative(scope, family)
+            .unwrap()
+            .finish()
+            .unwrap();
+        k.extend_from_slice(tail);
+        k
+    };
+    let k01u = forged(AdminScope::Tenant(*u.as_bytes()), 0x01, &[]);
+    let k01s = forged(AdminScope::System, 0x01, &[]);
+    let k04u = forged(AdminScope::Tenant(*u.as_bytes()), 0x04, &[0x61; 16]);
+    let k04s = forged(AdminScope::System, 0x04, &[0x61; 16]);
+    let k02t = {
+        let mut k = KeyBuf::administrative(AdminScope::Tenant(*t.as_bytes()), 0x02).unwrap();
+        k.esc(b"acme");
+        k.finish().unwrap()
+    };
+    scope_violation(g.get::<TenantRecord>(&k01u), "0x01 under another tenant");
+    scope_violation(
+        g.put(&k01u, &rec, Some(None)),
+        "0x01 put under another tenant",
+    );
+    scope_violation(g.get::<TenantRecord>(&k01s), "0x01 under the system header");
+    scope_violation(g.get::<PrincipalRecord>(&k04u), "0x04 under another tenant");
+    scope_violation(
+        g.put(&k04s, &pr, Some(None)),
+        "0x04 under the system header",
+    );
+    scope_violation(
+        g.get::<TenantNameIndex>(&k02t),
+        "0x02 under a tenant header",
+    );
+    scope_violation(
+        g.put(&k02t, &idx, Some(None)),
+        "0x02 put under a tenant header",
+    );
+    // (9b-3b) ProductRealm 0x03: ALLOW get and insert under `01 20 00 03 ‖ realm`; DENY overwrite, compare-and-set,
+    // delete, and the realm under a tenant header
+    let k03 = ProductRealmKey {
+        realm_id: [0xB4; 16],
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want03 = vec![0x01, 0x20, 0x00, 0x03];
+    want03.extend([0xB4; 16]);
+    assert_eq!(k03, want03);
+    let realm = ProductRealmBody {
+        realm_id: vec![0xB4; 16],
+        state: REALM_ACTIVE,
+    };
+    g.get::<ProductRealmBody>(&k03).unwrap();
+    g.put(&k03, &realm, Some(None)).unwrap();
+    for exp in [None, Some(Some(3))] {
+        scope_violation(g.put(&k03, &realm, exp), "a 0x03 overwrite");
+    }
+    scope_violation(g.delete::<ProductRealmBody>(&k03), "a 0x03 delete");
+    let k03t = forged(AdminScope::Tenant(*t.as_bytes()), 0x03, &[0xB4; 16]);
+    scope_violation(
+        g.get::<ProductRealmBody>(&k03t),
+        "0x03 under a tenant header",
+    );
+    scope_violation(
+        g.put(&k03t, &realm, Some(None)),
+        "0x03 put under a tenant header",
+    );
+    // DENY: the encoders take the tenant from the scope, never from the key
+    scope_violation(
+        TenantRecordKey { tenant: u }.encode(&s).map(|_| ()),
+        "another tenant's 0x01 key",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: Some(u),
+            principal: root,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "a 0x04 homed in another tenant",
+    );
+    scope_violation(
+        PrincipalKey {
+            home: None,
+            principal: root,
+        }
+        .encode(&s)
+        .map(|_| ()),
+        "a System-homed 0x04",
+    );
 }
 
 /// (WP-D3-19 task 2) The LimitsAdmin gate, against a hand-written oracle: get and put of the administrative
