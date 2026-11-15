@@ -98,7 +98,11 @@ pub const CODES: &[(u32, &str)] = &[
     (96, "namespaces.role_bindings.revoke"),
     // S1.6 part 3 (nv-stx3, SEAM-17 owner): POST /v1/system/config/apply
     (97, "system.config.apply"),
-    // 98-101 are taken by PRs not yet on main (the lane ledger of 14 November 2026); S4.21 takes 102
+    // 98/99 are held by the backup PR: absent here on purpose
+    // WP-D3-19 task 2 (S4.19 slice (b)): the tenant and namespace /limits PATCH routes
+    (100, "tenants.limits.update"),
+    (101, "namespaces.limits.update"),
+    // S4.21 takes 102
     (102, "namespaces.observability.racks.read"),
 ];
 

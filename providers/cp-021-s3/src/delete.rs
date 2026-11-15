@@ -16,17 +16,23 @@
 //!   `S3_MISSING_CONTENT_LENGTH`; an empty one `S3_MISSING_BODY`; one over [`BODY_MAX`] (the §3.3 8 MiB envelope)
 //!   `S3_CONTROL_TOO_LARGE`. Neither `Content-MD5` nor one `x-amz-checksum-{crc32,crc32c,crc64nvme,sha256}` (§3.14: one is
 //!   required), a malformed value, or more than one of them: `S3_DIGEST_MALFORMED` (`400 InvalidDigest`). Another
-//!   checksum algorithm, `x-amz-bypass-governance-retention` (no Object Lock is served), `x-amz-mfa`, a conditional or
-//!   an any-operation refusal: `S3_HEADER_UNSUPPORTED` (`501`), never ignored (INV-S3-22).
+//!   checksum algorithm, `x-amz-mfa`, a conditional or an any-operation refusal: `S3_HEADER_UNSUPPORTED` (`501`),
+//!   never ignored (INV-S3-22). `x-amz-bypass-governance-retention` is accepted (S4.6): the lb reads it once and it acts
+//!   only on entries naming a version, as on `DELETE ?versionId=`.
 //! - **The digest** ([`check_digest`]), over the whole body before it is parsed: `S3_CONTENT_MD5_MISMATCH` or
 //!   `S3_CHECKSUM_MISMATCH` (both `400 BadDigest`).
 //! - **The document** ([`parse_delete`]): `S3_XML_MALFORMED` for a DTD, comment, CDATA section, processing instruction
 //!   (INV-S3-08), an unknown element or attribute, no `Object`, more than [`KEYS_MAX`] (INV-S3-15), an empty `Key`, a
 //!   key over 1,024 bytes, not UTF-8 or holding a control character (so every key parsed is a SEAM-02 `ObjectKey`), `Quiet` other than `true`/`false`, or bytes after the root.
-//!   A `VersionId` is `S3_HEADER_UNSUPPORTED` (`501`): version deletes are not served yet, so one is refused, never
-//!   dropped to a current-version delete.
+//!   A second `VersionId` in one `Object`, or one over [`VERSION_ID_MAX`] bytes, is malformed too.
 //!
-//! A key named twice is deleted once and reported once (§3.14).
+//! An entry's `VersionId` (S4.6) names the version to remove permanently, exactly as `DELETE /{bucket}/{key}?versionId=`
+//! does (§3.12): its text is kept as sent and checked per entry ([`normalize_entry`]), so a version ID that is not
+//! `null` or SEAM-02's canonical versioned text is that entry's `<Error>` (`DM_INVALID_ID`, `400 InvalidArgument`),
+//! never a current-version delete. Its result echoes the `VersionId`; a removed or created delete marker adds
+//! `DeleteMarker` and `DeleteMarkerVersionId` (from the entry's own DELETE answer, [`KeyOutcome::marker`]).
+//!
+//! An entry (key and `VersionId`) named twice is deleted once and reported once (§3.14).
 
 use md5::{Digest as _, Md5};
 use nv_stx_errors::map::s3::S3Resource;
@@ -52,6 +58,8 @@ pub const BODY_MAX: u64 = 8_388_608;
 pub const KEYS_MAX: usize = 1_000;
 /// The longest key, in bytes (SEAM-07 INV-S3-10).
 pub const KEY_MAX: usize = 1_024;
+/// The longest `VersionId` text read (SEAM-02's canonical forms are far shorter; a longer one is malformed).
+pub const VERSION_ID_MAX: usize = 128;
 
 /// The digest the request names over its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,8 +84,17 @@ pub struct DeleteArgs {
 pub struct DeleteRequest {
     /// `Quiet`: only errors are reported.
     pub quiet: bool,
-    /// The keys, byte-exact, in document order, each once.
-    pub keys: Vec<Vec<u8>>,
+    /// The entries, in document order, each (key, version) once.
+    pub entries: Vec<DeleteEntry>,
+}
+
+/// One `<Object>`: its key, byte-exact, and the `VersionId` it names, as sent (checked by [`normalize_entry`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DeleteEntry {
+    /// The key.
+    pub key: Vec<u8>,
+    /// `None`: the current version; `Some`: the `VersionId` text.
+    pub version: Option<Vec<u8>>,
 }
 
 fn fail(code: nv_stx_errors::ErrorCode) -> S3Error {
@@ -99,11 +116,7 @@ pub fn delete_objects_args(req: &ParsedRequest<'_>) -> Result<DeleteArgs, S3Erro
     }
     for &(name, _) in req.headers() {
         // SEAM-07 INV-S3-22: a header this version cannot honour is refused, never ignored
-        if conditional(name)
-            || refused_on_any_op(name)
-            || name.eq_ignore_ascii_case(b"x-amz-bypass-governance-retention")
-            || name.eq_ignore_ascii_case(b"x-amz-mfa")
-        {
+        if conditional(name) || refused_on_any_op(name) || name.eq_ignore_ascii_case(b"x-amz-mfa") {
             return Err(fail(codes::S3_HEADER_UNSUPPORTED));
         }
     }
@@ -187,7 +200,7 @@ pub fn parse_delete(body: &[u8]) -> Result<DeleteRequest, S3Error> {
     c.prolog()?;
     c.open("Delete", true)?;
     let mut quiet: Option<bool> = None;
-    let mut keys: Vec<Vec<u8>> = Vec::new();
+    let mut entries: Vec<DeleteEntry> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut objects = 0usize;
     loop {
@@ -205,10 +218,11 @@ pub fn parse_delete(body: &[u8]) -> Result<DeleteRequest, S3Error> {
                 if objects > KEYS_MAX {
                     return Err(malformed());
                 }
-                let key = object(&mut c)?;
-                // SEAM-07 INV-S3-15: (§3.14) a duplicate entry is processed once and reported once
-                if seen.insert(key.clone()) {
-                    keys.push(key);
+                let entry = object(&mut c)?;
+                // SEAM-07 INV-S3-15: (§3.14) a duplicate entry (the same key and version) is processed once and
+                // reported once; the same key with another version is another entry
+                if seen.insert(entry.clone()) {
+                    entries.push(entry);
                 }
             }
             b"Quiet" if quiet.is_none() => {
@@ -223,18 +237,19 @@ pub fn parse_delete(body: &[u8]) -> Result<DeleteRequest, S3Error> {
         }
     }
     c.ws();
-    if !c.at_end() || keys.is_empty() {
+    if !c.at_end() || entries.is_empty() {
         return Err(malformed());
     }
     Ok(DeleteRequest {
         quiet: quiet.unwrap_or(false),
-        keys,
+        entries,
     })
 }
 
-/// The content of one `<Object>` after its open tag, through `</Object>`: its key.
-fn object(c: &mut Cursor<'_>) -> Result<Vec<u8>, S3Error> {
+/// The content of one `<Object>` after its open tag, through `</Object>`: its key and the `VersionId` it names.
+fn object(c: &mut Cursor<'_>) -> Result<DeleteEntry, S3Error> {
     let mut key: Option<Vec<u8>> = None;
+    let mut version: Option<Vec<u8>> = None;
     loop {
         c.ws();
         if c.at(b"</") {
@@ -257,25 +272,49 @@ fn object(c: &mut Cursor<'_>) -> Result<Vec<u8>, S3Error> {
                 key = Some(k);
                 c.close("Key")?;
             }
-            // SEAM-07 INV-S3-22: a version delete is not served yet; refused, never taken as a current-version delete
-            b"VersionId" => return Err(fail(codes::S3_HEADER_UNSUPPORTED)),
+            // S4.6: the version this entry removes, kept as sent; its form is checked per entry (normalize_entry), so a
+            // bad one is that entry's error, never a current-version delete
+            b"VersionId" if version.is_none() => {
+                version = Some(c.text(VERSION_ID_MAX)?);
+                c.close("VersionId")?;
+            }
             _ => return Err(malformed()),
         }
     }
-    key.ok_or_else(malformed)
+    Ok(DeleteEntry {
+        key: key.ok_or_else(malformed)?,
+        version,
+    })
 }
 
-/// The key DELETE one entry stands for (§3.9 `NormalizedOperation`, `DeleteObject` of the current version, no body),
-/// so nv-stx-lb relays each entry exactly as it relays `DELETE /{bucket}/{key}`. `request_id` is the entry's own: the
-/// storage worker deduplicates dispatches by request, and each entry is its own execution (SEAM-08 §3.9).
+/// The version an entry's `VersionId` names (S4.6): `None` is the current version; `null` the null version; otherwise
+/// SEAM-02's canonical versioned text, exactly as `?versionId=` is read (§3.12). Anything else (empty, not UTF-8, not
+/// decodable, not canonical) is `DM_INVALID_ID` (`400 InvalidArgument`), that entry's error, never the current version.
 ///
 /// # Errors
-/// `S3_KEY_TOO_LONG` or `S3_KEY_INVALID` for a key SEAM-02 refuses (an entry's `<Error>`); `DM_INVALID_NAME` for the
-/// request's bucket.
+/// `DM_INVALID_ID` as above.
+pub fn entry_version(version: Option<&[u8]>) -> Result<PublicVersionSelector, S3Error> {
+    let Some(v) = version else {
+        return Ok(PublicVersionSelector::Current);
+    };
+    let text = core::str::from_utf8(v).map_err(|_| fail(dm::DM_INVALID_ID))?;
+    // SEAM-07 INV-S3-32: the selector is SEAM-02's; nv-stx-lb resolves it to a generation before any capability exists
+    PublicVersionSelector::from_version_id_param(Some(text)).map_err(|_| fail(dm::DM_INVALID_ID))
+}
+
+/// The DELETE one entry stands for (§3.9 `NormalizedOperation`, `DeleteObject` of the current version or, with a
+/// `VersionId`, of that version; no body), so nv-stx-lb relays each entry exactly as it relays `DELETE /{bucket}/{key}`
+/// or `DELETE /{bucket}/{key}?versionId=`. `request_id` is the entry's own: the storage worker deduplicates dispatches by
+/// request, and each entry is its own execution (SEAM-08 §3.9).
+///
+/// # Errors
+/// `S3_KEY_TOO_LONG` or `S3_KEY_INVALID` for a key SEAM-02 refuses and `DM_INVALID_ID` for a bad `VersionId`
+/// ([`entry_version`]) (an entry's `<Error>`); `DM_INVALID_NAME` for the request's bucket.
 pub fn normalize_entry(
     req: &ParsedRequest<'_>,
     ev: &VerifiedRequestEvidence,
     key: &[u8],
+    version: Option<&[u8]>,
     request_id: RequestId,
 ) -> Result<NormalizedOperation, S3Error> {
     let bucket = req
@@ -287,13 +326,14 @@ pub fn normalize_entry(
         DomainError::KeyTooLong => fail(codes::S3_KEY_TOO_LONG),
         _ => fail(codes::S3_KEY_INVALID),
     })?;
+    let version = entry_version(version)?;
     Ok(NormalizedOperation {
         op: S3OperationId::DeleteObject,
         request_id,
         evidence: ev.clone(),
         bucket,
         key,
-        version: PublicVersionSelector::Current,
+        version,
         args: OperationArgs::DeleteObject,
         body: BodyPlan::None,
         required_capabilities: Vec::new(),
@@ -301,17 +341,24 @@ pub fn normalize_entry(
     })
 }
 
-/// One key's outcome, in request order.
+/// One entry's outcome, in request order.
 #[derive(Debug)]
 pub struct KeyOutcome<'a> {
     /// The key, as the request named it.
     pub key: &'a [u8],
+    /// The `VersionId` the entry named, as sent; echoed in its result.
+    pub version: Option<&'a [u8]>,
     /// `None`: deleted (an absent key included, §3.14); `Some`: why not.
     pub error: Option<&'a NvStxError>,
+    /// A deleted entry whose DELETE created a delete marker or removed one: that marker's version ID, as its own DELETE
+    /// answered it (`x-amz-delete-marker: true` with `x-amz-version-id`). `None` otherwise.
+    pub marker: Option<&'a str>,
 }
 
-/// The `DeleteResult` document: a `Deleted` per deleted key (none when `quiet`), an `Error` with `Code` and `Message`
-/// per refused key. An internal refusal renders `InternalError` with no detail, as an error document would (SEAM-20
+/// The `DeleteResult` document: a `Deleted` per deleted entry (none when `quiet`), with the `VersionId` it named and,
+/// for a delete marker created or removed, `DeleteMarker` and `DeleteMarkerVersionId`; an `Error` with `Code` and
+/// `Message` (and the `VersionId` it named) per refused entry, a version entry's absence rendered as a version's
+/// (`NoSuchVersion`). An internal refusal renders `InternalError` with no detail, as an error document would (SEAM-20
 /// INV-ERR-05). A key that is not UTF-8 is rendered with U+FFFD for its invalid bytes (the parser accepted it from an
 /// XML document, so it is UTF-8 there in practice).
 pub fn delete_result_document(quiet: bool, outcomes: &[KeyOutcome<'_>]) -> Vec<u8> {
@@ -322,18 +369,41 @@ pub fn delete_result_document(quiet: bool, outcomes: &[KeyOutcome<'_>]) -> Vec<u
     );
     for o in outcomes {
         let key = String::from_utf8_lossy(o.key);
+        let version = o.version.map(String::from_utf8_lossy);
+        let push_version = |s: &mut String| {
+            if let Some(v) = &version {
+                s.push_str("<VersionId>");
+                xml_text(v.as_ref(), s);
+                s.push_str("</VersionId>");
+            }
+        };
         match o.error {
             None if quiet => {}
             None => {
                 s.push_str("<Deleted><Key>");
                 xml_text(&key, &mut s);
-                s.push_str("</Key></Deleted>");
+                s.push_str("</Key>");
+                push_version(&mut s);
+                if let Some(m) = o.marker {
+                    s.push_str("<DeleteMarker>true</DeleteMarker><DeleteMarkerVersionId>");
+                    xml_text(m, &mut s);
+                    s.push_str("</DeleteMarkerVersionId>");
+                }
+                s.push_str("</Deleted>");
             }
             Some(e) => {
-                let (code, message) = error_mapping(e, S3Resource::Object);
+                // S4.6 (SEAM-07 §3.12): a named version that is not there is NoSuchVersion, as for `?versionId=`
+                let resource = if o.version.is_some() {
+                    S3Resource::Version
+                } else {
+                    S3Resource::Object
+                };
+                let (code, message) = error_mapping(e, resource);
                 s.push_str("<Error><Key>");
                 xml_text(&key, &mut s);
-                s.push_str("</Key><Code>");
+                s.push_str("</Key>");
+                push_version(&mut s);
+                s.push_str("<Code>");
                 xml_text(code, &mut s);
                 s.push_str("</Code><Message>");
                 xml_text(message, &mut s);

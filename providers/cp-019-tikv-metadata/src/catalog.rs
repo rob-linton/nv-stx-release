@@ -313,6 +313,16 @@ impl ProductStandIns {
     pub fn cluster(&self) -> Option<ClusterId> {
         self.catalog().map(Catalog::cluster)
     }
+
+    /// (S4.19 slice (c), tenant `/usage`) The verified catalog's namespaces of `tenant`; `None` without a catalog, and
+    /// a tenant usage read then fails closed rather than summing nothing.
+    #[must_use]
+    pub fn tenant_namespaces(
+        &self,
+        tenant: &nv_stx_types::id::TenantId,
+    ) -> Option<Vec<nv_stx_types::id::NamespaceId>> {
+        self.catalog().map(|c| c.tenant_namespaces(tenant))
+    }
 }
 
 impl EndpointDirectory for ProductStandIns {

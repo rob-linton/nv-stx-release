@@ -15,8 +15,17 @@
 //! - `encryption_code` is `0x0201` (explicit none) or `0x0203` (`aes-256-gcm-seg-v1`); `0x0000`, another family or
 //!   an unknown code is refused, never read as none (INV-BAK-09). `flags` bit 0 is set exactly when the code is not
 //!   `0x0201`, and TLV `0x0001` (`backup_dek_envelope`) is present exactly when it is set.
-//! - `flags` bit 1 (signed trailer): its trailer layout arrives with the manifest (§3.11), so until then a container
-//!   carrying it is refused, never decoded without its signature. Every other flag bit is zero.
+//! - `flags` bit 1 (signed trailer) is required on kind 2 (manifest, §3.11 "with signed trailer") and kind 8 (seal, "signed
+//!   by the storage service identity"), and allowed on any other kind. Every other flag bit is zero.
+//!
+//! **The signed trailer** (layout defined here by the SEAM-24 owner, S4.18; the seam row follows in the docs PR). With
+//! bit 1 the stored bytes are `header ‖ body ‖ trailer ‖ object_sha256`, and the trailer is
+//! `sig_alg` u16 (1 = ECDSA P-256 with SHA-256, ASN.1 DER: SEAM-13's service-leaf ES256; OD-BAK-04 (a)) ‖
+//! `signer_spki_sha256` [32] (SHA-256 of the signer's DER SubjectPublicKeyInfo) ‖ `sig_len` u16 (1..=[`SIGNATURE_MAX`]) ‖
+//! `signature` ‖ `trailer_len` u32 (the trailer's own length, last, so a reader finds it from the end). The signature
+//! is over [`signing_input`]: [`SIGNING_CONTEXT`] ‖ the header bytes (bit 1 set, CRC included) ‖ the body. This crate
+//! never verifies it (no crypto dependency): the caller checks the signer against an operator-supplied trust anchor and
+//! verifies the signature (SEAM-24 §3.14.1: never trust on first use). `object_sha256` also covers the trailer.
 //! - `required_caps`: no capability is registered yet, so any listed capability is unknown and refused
 //!   (INV-BAK-09, [ARCH] MVP §4 L333).
 //! - TLVs are strictly ascending by type (one encoding, no duplicate). Known types: `0x0001` `backup_dek_envelope`
@@ -42,8 +51,16 @@ pub const HEADER_LEN_MIN: usize = 80;
 pub const HEADER_LEN_MAX: usize = 4096;
 /// `flags` bit 0: the body is AEAD ciphertext.
 pub const FLAG_BODY_ENCRYPTED: u16 = 1 << 0;
-/// `flags` bit 1: the object carries a signed trailer (layout with §3.11's manifest; refused until then).
+/// `flags` bit 1: the object carries a signed trailer (module doc), required on kinds 2 and 8.
 pub const FLAG_SIGNED_TRAILER: u16 = 1 << 1;
+/// Trailer `sig_alg` 1: ECDSA P-256 with SHA-256, ASN.1 DER signature (ES256, SEAM-13's service leaf).
+pub const SIG_ALG_ECDSA_P256_SHA256: u16 = 1;
+/// The longest signature a trailer carries.
+pub const SIGNATURE_MAX: usize = 256;
+/// The domain separation prefix of a trailer's signing input.
+pub const SIGNING_CONTEXT: &[u8] = b"nv-stx/bak/nxbk-trailer/v1\0";
+/// A trailer's bytes other than the signature: `sig_alg`, the signer digest, `sig_len` and `trailer_len`.
+const TRAILER_FIXED: usize = 2 + 32 + 2 + 4;
 /// SEAM-02 §3.11 encryption family: explicit `none`.
 pub const ENCRYPTION_NONE: u16 = 0x0201;
 /// SEAM-02 §3.11 encryption family: `aes-256-gcm-seg-v1`.
@@ -142,13 +159,26 @@ pub struct ContainerHeader {
     pub ext: Vec<Tlv>,
 }
 
-/// A whole `NXBK` object: its header and its (opaque) body.
+/// A signed trailer (module doc). Decoding checks its shape only; the caller verifies the signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedTrailer {
+    /// `sig_alg`: [`SIG_ALG_ECDSA_P256_SHA256`].
+    pub alg: u16,
+    /// SHA-256 of the signer's DER SubjectPublicKeyInfo.
+    pub signer_spki_sha256: [u8; 32],
+    /// The signature over [`signing_input`].
+    pub signature: Vec<u8>,
+}
+
+/// A whole `NXBK` object: its header, its (opaque) body and, with `flags` bit 1, its signed trailer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Container {
     /// The header.
     pub header: ContainerHeader,
     /// The body bytes, stored as given (ciphertext when bit 0 is set).
     pub body: Vec<u8>,
+    /// The signed trailer: present exactly when `flags` bit 1 is set.
+    pub trailer: Option<SignedTrailer>,
 }
 
 /// Why a container was not encoded or decoded. Nothing is returned that the caller may use.
@@ -165,8 +195,14 @@ pub enum ContainerError {
     UnsupportedFormat { major: u8, minor: u16 },
     /// `header_len` is outside 80..=4,096 or is not the header's exact length.
     BadHeaderLen(usize),
-    /// A flag bit other than 0 is set (bit 1's trailer is refused until §3.11), or bit 0 disagrees with the code.
+    /// A flag bit other than 0 and 1 is set, or bit 0 disagrees with the code.
     BadFlags(u16),
+    /// A kind that must be signed (2, 8) does not set bit 1, or bit 1 and the trailer disagree.
+    TrailerRequired,
+    /// The trailer's lengths do not add up or its signature length is outside 1..=256.
+    BadTrailer,
+    /// The trailer names a signature algorithm this build does not verify.
+    UnknownSignatureAlg(u16),
     /// A tenant, namespace or repository (export) ID is zero.
     ZeroId,
     /// `encryption_code` is not `0x0201` or `0x0203`.
@@ -198,10 +234,14 @@ impl std::error::Error for ContainerError {}
 
 // SEAM-24 INV-BAK-09: the code, the encryption bit and the DEK envelope agree, and nothing unknown reads as none
 fn check_header(h: &ContainerHeader) -> Result<(), ContainerError> {
-    if h.flags & !(FLAG_BODY_ENCRYPTED | FLAG_SIGNED_TRAILER) != 0
-        || h.flags & FLAG_SIGNED_TRAILER != 0
-    {
+    if h.flags & !(FLAG_BODY_ENCRYPTED | FLAG_SIGNED_TRAILER) != 0 {
         return Err(ContainerError::BadFlags(h.flags));
+    }
+    // SEAM-24 INV-BAK-09: a manifest (and a seal) is never accepted unsigned (§3.11)
+    if matches!(h.kind, ObjectKind::Manifest | ObjectKind::Seal)
+        && h.flags & FLAG_SIGNED_TRAILER == 0
+    {
+        return Err(ContainerError::TrailerRequired);
     }
     let encrypted = match h.encryption_code {
         ENCRYPTION_NONE => false,
@@ -252,7 +292,54 @@ pub fn encode(
     c: &Container,
     sha256: &dyn Fn(&[u8]) -> [u8; 32],
 ) -> Result<Vec<u8>, ContainerError> {
-    let h = &c.header;
+    let mut out = header_bytes(&c.header)?;
+    let signed = c.header.flags & FLAG_SIGNED_TRAILER != 0;
+    if signed != c.trailer.is_some() {
+        return Err(ContainerError::TrailerRequired);
+    }
+    out.extend_from_slice(&c.body);
+    if let Some(t) = &c.trailer {
+        check_trailer(t.alg, t.signature.len())?;
+        out.extend_from_slice(&t.alg.to_be_bytes());
+        out.extend_from_slice(&t.signer_spki_sha256);
+        let len = u16::try_from(t.signature.len()).map_err(|_| ContainerError::BadTrailer)?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&t.signature);
+        let total = u32::try_from(TRAILER_FIXED + t.signature.len())
+            .map_err(|_| ContainerError::BadTrailer)?;
+        out.extend_from_slice(&total.to_be_bytes());
+    }
+    let digest = sha256(&out);
+    out.extend_from_slice(&digest);
+    Ok(out)
+}
+
+/// What a signed trailer's signature covers: [`SIGNING_CONTEXT`] ‖ the header bytes `encode` writes for `h` (its CRC
+/// included) ‖ `body`. The same bytes on the signer and on the verifier, because the header has one encoding.
+///
+/// # Errors
+/// As [`encode`] for the header.
+pub fn signing_input(h: &ContainerHeader, body: &[u8]) -> Result<Vec<u8>, ContainerError> {
+    let header = header_bytes(h)?;
+    let mut out = Vec::with_capacity(SIGNING_CONTEXT.len() + header.len() + body.len());
+    out.extend_from_slice(SIGNING_CONTEXT);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn check_trailer(alg: u16, sig_len: usize) -> Result<(), ContainerError> {
+    if alg != SIG_ALG_ECDSA_P256_SHA256 {
+        return Err(ContainerError::UnknownSignatureAlg(alg));
+    }
+    if sig_len == 0 || sig_len > SIGNATURE_MAX {
+        return Err(ContainerError::BadTrailer);
+    }
+    Ok(())
+}
+
+/// The header bytes of `h`, its CRC32C last, after every header rule.
+fn header_bytes(h: &ContainerHeader) -> Result<Vec<u8>, ContainerError> {
     check_header(h)?;
     let ext_len: usize = h.ext.iter().map(|t| 4 + t.value.len()).sum();
     let header_len = FIXED + 2 * h.required_caps.len() + 4 + ext_len + 4;
@@ -266,7 +353,7 @@ pub fn encode(
     ) else {
         return Err(ContainerError::TooLarge);
     };
-    let mut out = Vec::with_capacity(header_len + c.body.len() + 32);
+    let mut out = Vec::with_capacity(header_len);
     out.extend_from_slice(&NXBK_MAGIC);
     out.push(h.kind as u8);
     out.push(FORMAT_MAJOR);
@@ -291,9 +378,6 @@ pub fn encode(
     }
     let crc = crc32c(&out);
     out.extend_from_slice(&crc.to_be_bytes());
-    out.extend_from_slice(&c.body);
-    let digest = sha256(&out);
-    out.extend_from_slice(&digest);
     Ok(out)
 }
 
@@ -407,9 +491,48 @@ pub fn decode(
         ext,
     };
     check_header(&h)?;
+    let rest = &stored[header_len..];
+    if h.flags & FLAG_SIGNED_TRAILER == 0 {
+        return Ok(Container {
+            header: h,
+            body: rest.to_vec(),
+            trailer: None,
+        });
+    }
+    // the trailer, found from its own length at the end of the stored bytes
+    if rest.len() < TRAILER_FIXED {
+        return Err(ContainerError::BadTrailer);
+    }
+    let tail = rest.len() - 4;
+    let trailer_len = usize::try_from(u32::from_be_bytes([
+        rest[tail],
+        rest[tail + 1],
+        rest[tail + 2],
+        rest[tail + 3],
+    ]))
+    .map_err(|_| ContainerError::BadTrailer)?;
+    if !(TRAILER_FIXED..=TRAILER_FIXED + SIGNATURE_MAX).contains(&trailer_len)
+        || trailer_len > rest.len()
+    {
+        return Err(ContainerError::BadTrailer);
+    }
+    let (body, t) = rest.split_at(rest.len() - trailer_len);
+    let alg = be16(t, 0);
+    let mut signer_spki_sha256 = [0u8; 32];
+    signer_spki_sha256.copy_from_slice(&t[2..34]);
+    let sig_len = usize::from(be16(t, 34));
+    if TRAILER_FIXED + sig_len != trailer_len {
+        return Err(ContainerError::BadTrailer);
+    }
+    check_trailer(alg, sig_len)?;
     Ok(Container {
         header: h,
-        body: stored[header_len..].to_vec(),
+        body: body.to_vec(),
+        trailer: Some(SignedTrailer {
+            alg,
+            signer_spki_sha256,
+            signature: t[36..36 + sig_len].to_vec(),
+        }),
     })
 }
 
