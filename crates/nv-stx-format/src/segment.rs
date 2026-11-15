@@ -575,6 +575,9 @@ pub fn verify_seal(
     for e in &ix.entries {
         match e.kind {
             1 | 2 => {}
+            // S4.12b C0: a kind-3 parity record sits in an ordinary data lane beside the stripe's data members; a build
+            // that reads EC_FRAGMENT accepts it in the seal index too (the record itself is decoded by the codec)
+            3 if cfg!(feature = "ec-provisional") => {}
             3 | 4 => {
                 return Err(FormatError::Unsupported(
                     "EC record kinds are not supported by this reader",

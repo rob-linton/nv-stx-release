@@ -3721,3 +3721,63 @@ fn ct_auz_68_object_lock_configuration_issues_only_on_its_bucket() {
         assert!(!t.token().is_empty());
     }
 }
+
+/// S4.6 (SEAM-06 §3.14.2), security-relevant. ALLOW: a DELETE naming `Id(t)` or `null`, with the accepted second
+/// decision, issues an `ObjectDelete` of `DELETE | RETENTION_BYPASS` that verifies at the holder for a DELETE request
+/// (storage reads the bit from the verified body); a plain DELETE token never holds it. DENY: those ops without the
+/// second decision, the bypass bit alone, and a key DELETE (`Current`) even with the decision.
+#[test]
+fn ct_auz_68_a_version_delete_carries_the_bypass_only_with_the_second_decision() {
+    let g = guards();
+    let bypass = CapOps::DELETE.with(CapOps::RETENTION_BYPASS);
+    let with = |ctx, ops, generation| IssueRequest {
+        read_generation: Some(generation),
+        ..request(ctx, &g, CapKind::ObjectDelete, ops, range(0, 0), None)
+    };
+    let at = |token: &[u8], bound: InternalGenerationId| {
+        at_holder(
+            token,
+            &session_key(),
+            3,
+            &object(NS),
+            bound,
+            range(0, 0),
+            op::DELETE_OBJECT,
+            CapOps::DELETE,
+        )
+    };
+    let named = Spec::delete_version().unresolved();
+    let null = Spec::delete_null().unresolved();
+    for (ctx, bound) in [(&named, generation()), (&null, tid(5))] {
+        let b = issue_governance_bypass(
+            &with(ctx, bypass, bound),
+            &bypass_decision(ctx, &g),
+            tid(99),
+            &session_key(),
+        )
+        .unwrap();
+        assert_eq!(at(b.token(), bound).unwrap().body().ops, bypass);
+        let plain = issued(&with(ctx, CapOps::DELETE, bound));
+        assert_eq!(at(plain.token(), bound).unwrap().body().ops, CapOps::DELETE);
+        refused(
+            &with(ctx, bypass, bound),
+            "DELETE | RETENTION_BYPASS without the second decision",
+        );
+        refused(
+            &with(ctx, CapOps::RETENTION_BYPASS, bound),
+            "the bypass bit alone",
+        );
+    }
+    let key = Spec::delete().unresolved();
+    assert_eq!(
+        issue_governance_bypass(
+            &with(&key, bypass, generation()),
+            &bypass_decision(&key, &g),
+            tid(99),
+            &session_key(),
+        )
+        .unwrap_err(),
+        AuthError::CapabilityInvalid,
+        "a key DELETE never carries the bypass"
+    );
+}

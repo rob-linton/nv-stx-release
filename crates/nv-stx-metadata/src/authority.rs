@@ -16,7 +16,8 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterBootstrapGrant, ClusterSessionReadGrant, NamespaceAdminOp, NamespaceProfileGrant,
+    ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
+    ClusterSessionReadGrant, NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant,
     OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
@@ -290,6 +291,21 @@ pub enum ScopePurpose {
     /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     ClusterSessionRead = 18,
+    // 19 is held for nv-stx7's purpose (nv-stx5's numbering, 13 November 2026); never take it here
+    /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
+    /// `ClusterSessionRead`) One `internal.auz.account_lookup` dispatch's read-only lookup under a kernel-minted
+    /// [`ClusterAccountLookupGrant`] ([`MetadataScope::for_cluster_account_lookup`]): exact-key point gets of the
+    /// administrative ProductRealm `0x03` and PrincipalByLoginName `0x05` rows (system scope) and the Principal `0x04`
+    /// and LocalCredential `0x25` rows (the principal's home) only; every range read, write, delete, marker, other family
+    /// or namespace key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Never cached.
+    ClusterAccountLookup = 20,
+    /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q3 of 13 November 2026) One `internal.auz.session_issue`
+    /// dispatch's write under a kernel-minted [`ClusterSessionIssueGrant`]
+    /// ([`MetadataScope::for_cluster_session_issue`]): point reads of the LocalCredential `0x25` and Principal `0x04`
+    /// rows (CP-019 reads them for update) and insert-if-absent writes of the Session `0x28` and CredentialHashIndex
+    /// `0x29` rows (system scope) only; every range read, overwrite, delete, marker, other family or namespace key is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Its commit is self-marked with the dispatch's CommitId.
+    ClusterSessionIssue = 21,
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026, purpose 26) One forwarded NamespaceRoleBinding
     /// create or revoke under a kernel-minted [`NamespaceProfileGrant`] ([`MetadataScope::for_role_binding_admin`]):
     /// its own namespace's `0x43` rows (point get, range read, insert-if-absent, and a compare-and-set of exactly
@@ -297,6 +313,14 @@ pub enum ScopePurpose {
     /// outbox partition 0, and exact point gets of its tenant's `0x01`, its actor's `0x04` and its subject's `0x04`;
     /// every delete, overwrite and other family is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     RoleBindingAdmin = 26,
+    /// (S4.21 `internal.auz.evaluate`; nv-stx5's SEAM-03 ruling of 14 November 2026, items 1-6; 19-27 are allocated,
+    /// 25 `RoleBindingRead` stays the admin `0x06` read) One evaluate dispatch's read-only namespace authorization read
+    /// under a kernel-minted [`NamespaceAuthzReadGrant`] ([`MetadataScope::for_namespace_authz_read`]): its own
+    /// namespace's NamespaceRoleBinding `0x43` rows (point get and one bounded range read), that namespace's NsPolicy
+    /// stripe 0, and exact point gets of its subject's Principal `0x04` row under the scope's tenant or the system
+    /// home; every write, delete, other family, other namespace, other principal or staging key is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
+    NamespaceAuthzRead = 28,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -831,6 +855,62 @@ impl MetadataScope {
         Self::cluster_session_read(grant.deadline())
     }
 
+    /// (S1.18 issuer) A test `ClusterAccountLookup` scope that no kernel minted, as
+    /// [`MetadataScope::for_cluster_account_lookup`] builds one from a grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_account_lookup(deadline: Deadline) -> Self {
+        Self::cluster_admin(ScopePurpose::ClusterAccountLookup, deadline, None)
+    }
+
+    /// (S1.18 issuer) A test `ClusterSessionIssue` scope that no kernel minted, self-marked with `commit`, as
+    /// [`MetadataScope::for_cluster_session_issue`] builds one from a grant. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_cluster_session_issue(deadline: Deadline, commit: CommitId) -> Self {
+        Self::cluster_admin(ScopePurpose::ClusterSessionIssue, deadline, Some(commit))
+    }
+
+    /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026) The read-only
+    /// `ClusterAccountLookup` scope of a kernel-minted [`ClusterAccountLookupGrant`] (consumed: one grant, one dispatch):
+    /// administrative, no tenant, namespace or principal (the actor is the grant's storage instance), the grant's
+    /// deadline, not self-marked (it writes nothing). The store admits under it only exact-key point gets of the
+    /// ProductRealm `0x03`, PrincipalByLoginName `0x05`, Principal `0x04` and LocalCredential `0x25` rows
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_account_lookup(grant: ClusterAccountLookupGrant) -> Self {
+        Self::cluster_admin(ScopePurpose::ClusterAccountLookup, grant.deadline(), None)
+    }
+
+    /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q3 of 13 November 2026) The `ClusterSessionIssue` scope
+    /// of a kernel-minted [`ClusterSessionIssueGrant`] (consumed: one grant, one dispatch): administrative, no tenant,
+    /// namespace or principal, the grant's deadline, and `commit` (storage-minted for the dispatch) as its reconcile
+    /// identity. The commit is self-marked, as the bootstrap scope's: a standalone PublicationMarker `0x16` is keyed
+    /// under a namespace header, which an administrative system scope does not have. The store admits under it only point
+    /// reads of `0x25` and `0x04` and insert-if-absent writes of `0x28` and `0x29` ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_cluster_session_issue(grant: ClusterSessionIssueGrant, commit: CommitId) -> Self {
+        Self::cluster_admin(
+            ScopePurpose::ClusterSessionIssue,
+            grant.deadline(),
+            Some(commit),
+        )
+    }
+
+    /// An administrative system-level scope of one of the S1.18 cluster purposes: no tenant, namespace or principal.
+    fn cluster_admin(purpose: ScopePurpose, deadline: Deadline, commit: Option<CommitId>) -> Self {
+        Self {
+            self_marked: commit,
+            ..Self::cluster_session_read(deadline)
+        }
+        .with_purpose(purpose)
+    }
+
+    fn with_purpose(mut self, purpose: ScopePurpose) -> Self {
+        self.purpose = purpose;
+        self
+    }
+
     fn cluster_session_read(deadline: Deadline) -> Self {
         Self {
             domain: DomainClass::Administrative,
@@ -968,6 +1048,59 @@ impl MetadataScope {
         s.purpose = ScopePurpose::RoleBindingAdmin;
         s.binding_subject = subject;
         s
+    }
+
+    /// (S4.21 evaluate; nv-stx5's SEAM-03 ruling of 14 November 2026, item 1) The read-only `NamespaceAuthzRead` scope
+    /// of a kernel-minted [`NamespaceAuthzReadGrant`] (consumed: one grant, one dispatch): the grant's namespace, its
+    /// subject as the one principal whose rows it reaches, the grant's deadline, not self-marked (it writes nothing).
+    /// The store admits under it only what [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_namespace_authz_read(grant: NamespaceAuthzReadGrant) -> Self {
+        let scope = grant.scope();
+        Self::namespace_authz_read(
+            scope.tenant,
+            scope.namespace,
+            grant.subject(),
+            grant.deadline(),
+        )
+    }
+
+    /// (S4.21) A test `NamespaceAuthzRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_namespace_authz_read`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_namespace_authz_read(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        subject: PrincipalId,
+        deadline: Deadline,
+    ) -> Self {
+        Self::namespace_authz_read(tenant, namespace, subject, deadline)
+    }
+
+    fn namespace_authz_read(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        subject: PrincipalId,
+        deadline: Deadline,
+    ) -> Self {
+        Self {
+            domain: DomainClass::Namespace,
+            tenant: Some(tenant),
+            namespace: Some(namespace),
+            principal: None,
+            delivery_consumer: None,
+            authority: AuthorityKind::Kernel,
+            purpose: ScopePurpose::NamespaceAuthzRead,
+            policy_generation: PolicyGeneration::FIRST,
+            namespace_epoch: NamespaceEpoch::FIRST,
+            budget: OBJECT_IO_BUDGET,
+            deadline,
+            operation: None,
+            self_marked: None,
+            profile_actor: None,
+            binding_subject: Some(subject),
+        }
     }
 
     fn from_parts(p: ScopeParts, purpose: ScopePurpose) -> Result<Self, MdError> {
@@ -2407,6 +2540,15 @@ impl Record for crate::records::tenant_record::TenantRecord {
     }
 }
 
+/// Whether `scope` is an administrative system-level scope (no tenant, no namespace) of one of `purposes`: the S1.18
+/// cluster scopes, built only from their kernel-minted grants.
+fn cluster_admin_of(scope: &MetadataScope, purposes: &[ScopePurpose]) -> bool {
+    purposes.contains(&scope.purpose)
+        && scope.domain == DomainClass::Administrative
+        && scope.tenant.is_none()
+        && scope.namespace.is_none()
+}
+
 /// (P9 9b-3) The administrative TenantNameIndex family tag (§3.4.6 row `0x02`, tuple `name:esc`, system scope).
 pub const FAMILY_TENANT_NAME_INDEX: u8 = 0x02;
 
@@ -2451,19 +2593,27 @@ impl Record for crate::records::tenant_name_index::TenantNameIndex {
     }
 }
 
-/// Only the `ClusterSessionRead` scope (administrative, no tenant or namespace) builds a cluster session key. The
-/// cluster session issuer's own purpose widens this when it lands.
+/// Only the `ClusterSessionRead` scope and (S1.18 issuer, nv-stx5's ruling Q3) the `ClusterSessionIssue` scope, both
+/// administrative with no tenant or namespace, build a cluster session key.
 fn cluster_session_scope(scope: &MetadataScope) -> Result<(), MdError> {
-    // SEAM-03 INV-MD-02: (nv-stx5's ruling, condition 3) the read-only verifier scope alone names these rows; a namespace
-    // scope never builds an administrative key
-    if scope.purpose != ScopePurpose::ClusterSessionRead
-        || scope.domain != DomainClass::Administrative
-        || scope.tenant.is_some()
-        || scope.namespace.is_some()
-    {
+    // SEAM-03 INV-MD-02: (nv-stx5's ruling, condition 3) the read-only verifier scope and the issuer's write scope alone
+    // name these rows; a namespace scope never builds an administrative key
+    if !cluster_admin_of(
+        scope,
+        &[
+            ScopePurpose::ClusterSessionRead,
+            ScopePurpose::ClusterSessionIssue,
+        ],
+    ) {
         return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
     }
     Ok(())
+}
+
+/// (S1.18 issuer, nv-stx5's rulings Q1-Q3) The scopes that name a product-realm account row beyond the bootstrap's
+/// tenant-rows scope: the account lookup (all four rows) and, for the `0x25` row only, the session issue.
+fn account_lookup_scope(scope: &MetadataScope) -> bool {
+    cluster_admin_of(scope, &[ScopePurpose::ClusterAccountLookup])
 }
 
 /// A 16-byte ID field of a cluster session body.
@@ -2529,7 +2679,15 @@ impl RecordKey for PrincipalKey {
         // SEAM-03 INV-MD-02: (P9 9b-3) the bootstrap scope names a Principal homed in its latched tenant only (the root
         // is homed Tenant(t), nv-stx8, 13 November 2026)
         let bootstrap_root = self.home.is_some() && bootstrap_tenant(scope) == self.home.as_ref();
-        if !own_actor && !bootstrap_root {
+        // SEAM-03 INV-MD-02: (S4.21, nv-stx5's ruling of 14 November 2026, item 3) a NamespaceAuthzRead scope names
+        // exactly its subject's row, under its own tenant or the system home: one exact key, never another principal
+        let authz_subject = scope.purpose == ScopePurpose::NamespaceAuthzRead
+            && scope.domain == DomainClass::Namespace
+            && scope.binding_subject() == Some(&self.principal)
+            && (self.home.is_none() || self.home == scope.tenant);
+        // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
+        // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
+        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) && !authz_subject {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {
@@ -2633,7 +2791,8 @@ pub const FAMILY_LOCAL_CREDENTIAL: u8 = 0x25;
 /// The latched tenant of a `ClusterBootstrap` scope whose grant carries one (P9 9b-3's tenant-rows scope): the one
 /// scope that builds a local account key in this slice. nv-stx5's SEAM-03 ruling Q1 and the XO's of 13 November 2026:
 /// 9b-3 writes the root's `0x03` and `0x05` at System and its `0x25` at `Tenant(t)`, `t` the latched tenant. The S1.18
-/// account lookup and session issue purposes widen this when they land.
+/// account lookup and session issue purposes reach these keys through their own checks (`account_lookup_scope`,
+/// `cluster_admin_of`), never through this one.
 fn account_rows_tenant(scope: &MetadataScope) -> Option<&TenantId> {
     // (P9 9b-3b) one rule with the tenant rows' key encoders: 9b-3's `bootstrap_tenant`
     bootstrap_tenant(scope)
@@ -2659,8 +2818,9 @@ impl ProductRealmKey {
 
 impl RecordKey for ProductRealmKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1) only the tenant-rows bootstrap scope names a realm row here
-        if account_rows_tenant(scope).is_none() {
+        // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1) only the tenant-rows bootstrap scope and (Q2) the account
+        // lookup's scope name a realm row here
+        if account_rows_tenant(scope).is_none() && !account_lookup_scope(scope) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
@@ -2730,8 +2890,8 @@ impl LoginNameKey {
 impl RecordKey for LoginNameKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
         // SEAM-03 INV-MD-02: (S1.18, nv-stx5's ruling Q1: 9b-3 writes 0x05 at System) only the tenant-rows bootstrap
-        // scope names a login-name row here
-        if account_rows_tenant(scope).is_none() {
+        // scope and (Q2) the account lookup's scope name a login-name row here
+        if account_rows_tenant(scope).is_none() && !account_lookup_scope(scope) {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
@@ -2766,9 +2926,19 @@ impl LocalCredentialKey {
 
 impl RecordKey for LocalCredentialKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        // SEAM-03 INV-MD-02: (S1.18; the XO's ruling: the root's 0x25 at Tenant(t)) only the tenant-rows bootstrap
-        // scope names a credential row, and only under its own latched tenant, taken from the scope
-        if account_rows_tenant(scope).is_none_or(|t| self.home.as_ref() != Some(t)) {
+        // SEAM-03 INV-MD-02: (S1.18; the XO's ruling: the root's 0x25 at Tenant(t)) the tenant-rows bootstrap scope
+        // names a credential row only under its own latched tenant, taken from the scope. (nv-stx5's rulings Q2 and Q3)
+        // the account lookup and the session issue name it under the home the System 0x05 entry names; the gate pins
+        // each read to one exact key, and CP-019 binds the row to that entry (principal, credential, realm)
+        let bootstrap = account_rows_tenant(scope).is_some_and(|t| self.home.as_ref() == Some(t));
+        let issuer = cluster_admin_of(
+            scope,
+            &[
+                ScopePurpose::ClusterAccountLookup,
+                ScopePurpose::ClusterSessionIssue,
+            ],
+        );
+        if !bootstrap && !issuer {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         self.key_bytes()
