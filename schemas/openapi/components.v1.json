@@ -295,10 +295,10 @@
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["access_token", "refresh_token", "session"],
+        "required": ["access_token", "session"],
         "properties": {
           "access_token": { "type": "string", "description": "`nvx1a_...`, returned once" },
-          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once" },
+          "refresh_token": { "type": "string", "description": "`nvx1r_...`, returned once; absent for an access-only session (a cluster login)" },
           "session": { "$ref": "#/components/schemas/SessionView" }
         }
       },
@@ -2111,6 +2111,33 @@
             }
           },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "RacksSnapshot": {
+        "type": "object",
+        "description": "A namespace's reliable rack view (S4.21; SEAM-18 §3.21 racks-snapshot.v1, [PROPOSED] shape), built by CP-020 from its baseline: schema nvstx.racks.snapshot.v1; scope the path's namespace and the caller's home tenant; baseline_epoch 16 hex digits; cursor the reliable cursor after the newest closed interval; retained the ring's actual range (null while it holds none); view the newest closed interval (null while none). generated_at is null and clock unavailable while CP-020 holds no qualified wall clock. topology, dictionary, assignment, placement and publishers are {state: unavailable, reason} until their sources exist, never an empty list",
+        "required": ["schema", "scope", "baseline_epoch", "cursor", "generated_at", "clock", "retained", "view", "topology", "dictionary", "assignment", "placement", "publishers"],
+        "properties": {
+          "schema": { "type": "string", "enum": ["nvstx.racks.snapshot.v1"] },
+          "scope": {
+            "type": "object",
+            "required": ["tenant_id", "namespace_id"],
+            "properties": {
+              "tenant_id": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" },
+              "namespace_id": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" }
+            }
+          },
+          "baseline_epoch": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "cursor": { "type": ["string", "null"] },
+          "generated_at": { "type": ["string", "null"] },
+          "clock": { "type": "object", "required": ["state"], "properties": { "state": { "type": "string" } } },
+          "retained": { "type": ["object", "null"] },
+          "view": { "type": ["object", "null"] },
+          "topology": { "type": "object" },
+          "dictionary": { "type": "object" },
+          "assignment": { "type": "object" },
+          "placement": { "type": "object" },
+          "publishers": { "type": "object" }
         }
       }
     },

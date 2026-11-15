@@ -22,7 +22,9 @@ x-nv-stx-seam-version: 1.0
 ;   `KmsApprovalId` (0x0074), member_id a `KmsMemberId` (0x0070), tenant and namespace a `TenantId` and `NamespaceId`.
 ; - [PROPOSED] roles are the SEAM-14 §3.9 built-in role names as text (`namespace.key-admin`, `system.kms-admin`,
 ;   `node.kms-officer`, `system.security-admin`, ...), 1 to 16 of them, strictly ascending by their UTF-8 bytes (so
-;   the array has one encoding and no duplicate), each 1 to 64 bytes of [a-z0-9._-].
+;   the array has one encoding and no duplicate), each 1 to 64 bytes of [a-z0-9._-]. `namespace.key-domain-registrar`
+;   (WP-M0-20 task 4c slice 2c, XO ruling of 13 Nov 2026) names the CP-023 service principal under a namespace
+;   key-policy grant and authorizes SEAM-22 op 0x0201 only (namespace scope, a storage-leaf signer).
 ; - [PROPOSED] authority is SEAM-02 §3.6 `AuthorityScope` as [wire value, ID]: 1 node (NodeId), 2 cluster
 ;   (ClusterId). Wire value 3 (console) is refused: no console authority mints a KMS assertion (§3.20.1 "Minted by").
 ; - [PROPOSED] audience is the SEAM-17 text form `kms:<authority_id>` (SEAM-17 §3.21.3), with the `KeyAuthorityId`

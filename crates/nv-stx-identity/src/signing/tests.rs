@@ -309,7 +309,11 @@ fn ct_id_52_deny_a_chain_outside_the_current_svc_issuing_cas() {
 #[test]
 fn ct_id_52_deny_an_expired_or_not_yet_valid_leaf() {
     let fx = Fx::new();
-    for (nb, na) in [(NOW_S - 2 * DAY, NOW_S - 1), (NOW_S + 60, NOW_S + DAY)] {
+    // expired: ID_CERT_EXPIRED; not yet valid (this clock behind): ID_TIME_UNTRUSTED (XO ruling, 14 November 2026)
+    for (nb, na, want) in [
+        (NOW_S - 2 * DAY, NOW_S - 1, IdCode::CertExpired),
+        (NOW_S + 60, NOW_S + DAY, IdCode::TimeUntrusted),
+    ] {
         let l = leaf(
             &fx.ca,
             &LeafSpec {
@@ -320,7 +324,7 @@ fn ct_id_52_deny_an_expired_or_not_yet_valid_leaf() {
         );
         assert_eq!(
             refused(&assertion(&l, &fx.ca), &fx.env()),
-            SignerRefusal::Id(IdCode::CertExpired)
+            SignerRefusal::Id(want)
         );
     }
 }
@@ -548,10 +552,14 @@ fn ct_id_52_deny_an_expired_or_not_yet_valid_issuing_ca_still_in_the_bundle() {
     let fx = fx_with_ca(NOW_S - 365 * DAY, NOW_S - 1);
     let b = assertion(&fx.storage(), &fx.ca);
     assert_eq!(refused(&b, &fx.env()), expired);
-    // DENY: the CA is valid only from a minute from now
+    // DENY: the CA is valid only from a minute from now: this clock is behind, ID_TIME_UNTRUSTED (XO ruling, 14
+    // November 2026)
     let fx = fx_with_ca(NOW_S + 60, NOW_S + 365 * DAY);
     let b = assertion(&fx.storage(), &fx.ca);
-    assert_eq!(refused(&b, &fx.env()), expired);
+    assert_eq!(
+        refused(&b, &fx.env()),
+        SignerRefusal::Id(IdCode::TimeUntrusted)
+    );
     // PRESERVE: the CA's window edges are inclusive, as webpki's are for the leaf
     for (nb, na) in [(NOW_S, NOW_S + 365 * DAY), (NOW_S - DAY, NOW_S)] {
         let fx = fx_with_ca(nb, na);
