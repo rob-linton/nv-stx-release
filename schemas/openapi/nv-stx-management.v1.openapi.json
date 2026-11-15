@@ -963,6 +963,53 @@
         ],
         "type": "object"
       },
+      "NodePlatformBaseline": {
+        "description": "GET /v1/system/nodes/{node_id}/platform-baseline (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.10, §3.26; view v1, S1.6 task 5, SEAM-26 owner ruling of 16 November 2026): nv-stx-mgmt-api `platform_baseline::NodePlatformBaselineView`. source is preset: preset_baseline is the admitted resource preset's budget.platform_baseline (SEAM-19 §3.8), held from the agent's start, and preset_id is that preset's <name>@<revision>. The preset baseline carries no revision and no ETag. declaration and coexistence_report are always present and null in v1. memory_bytes is a decimal string; reserved_cpus is the a-b,c CPU list and is absent when the preset names none; measurement is absent when the preset has none, and its evidence is the reference the preset holds (an ID or digest), never inline content. A response view: clients ignore members they do not know",
+        "properties": {
+          "coexistence_report": {
+            "description": "The last coexistence report (SEAM-26 §3.10); always null in view v1",
+            "type": ["object", "null"]
+          },
+          "declaration": {
+            "description": "An operator declaration (SEAM-26 §3.10); always null in view v1",
+            "type": ["object", "null"]
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "preset_baseline": {
+            "properties": {
+              "measurement": {
+                "properties": {
+                  "cpu_millicores_idle": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+                  "evidence": { "maxLength": 256, "minLength": 1, "type": "string" },
+                  "method": { "maxLength": 256, "minLength": 1, "type": "string" }
+                },
+                "required": ["cpu_millicores_idle", "method", "evidence"],
+                "type": "object"
+              },
+              "memory_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+              "reserved_cpus": { "maxLength": 256, "type": "string" },
+              "services": {
+                "items": { "maxLength": 64, "minLength": 1, "type": "string" },
+                "maxItems": 64,
+                "type": "array"
+              }
+            },
+            "required": ["memory_bytes", "services"],
+            "type": "object"
+          },
+          "preset_id": { "maxLength": 128, "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "type": "string" },
+          "source": { "enum": ["preset"], "type": "string" }
+        },
+        "required": [
+          "node_id",
+          "source",
+          "preset_id",
+          "declaration",
+          "preset_baseline",
+          "coexistence_report"
+        ],
+        "type": "object"
+      },
       "NodeReservations": {
         "description": "GET /v1/system/nodes/{node_id}/reservations (SEAM-17 §3.12 node routes, self only; view v1): nv-stx-mgmt-api `reservations::NodeReservationsView`. staging.budget_bytes is the staging budget the agent enforces (resource-policy's enforced.staging_budget_bytes); staging.reserved_bytes is the sum of total_size over the upload sessions the reserve check counts (the same sum it enforces), staging.sessions how many sessions that is. Byte counts are decimal strings. Node-wide: no upload ID, principal or name. A response view: clients ignore members they do not know",
         "properties": {
@@ -4605,6 +4652,43 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/platform-baseline": {
+      "get": {
+        "operationId": "system.nodes.platform_baseline.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodePlatformBaseline" } }
+            },
+            "description": "The node's platform baseline"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's platform baseline (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.10, §3.26 view v1; S1.6 task 5): source preset, the admitted resource preset's ID (<name>@<revision>) and its budget.platform_baseline as the agent admitted it at start (memory_bytes as a decimal string, reserved_cpus as an a-b,c list when the preset names any, the baseline service names, and the recorded measurement with its evidence reference when the preset has one); declaration and coexistence_report are null in v1. The preset baseline has no revision and no ETag. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no admitted preset, or one without a platform_baseline, is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty 200",
+        "x-nv-stx-action": "mgmt:system.nodes.platform_baseline.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
