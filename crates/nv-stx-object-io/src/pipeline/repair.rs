@@ -543,7 +543,8 @@ pub enum Marked {
 /// descriptor's member list) that are `UnderProtected` after the mark.
 ///
 /// # Errors
-/// The metadata store's; a descriptor that does not decode is `ERR_INTERNAL`.
+/// `MD_SCOPE_VIOLATION` under a scrub context's scope ([`super::reclaim::refuse_scrub`]); the metadata store's; a
+/// descriptor that does not decode is `ERR_INTERNAL`.
 pub async fn mark_under_protected<M: MetadataAuthority>(
     md: &M,
     scope: &MetadataScope,
@@ -554,6 +555,9 @@ pub async fn mark_under_protected<M: MetadataAuthority>(
     use nv_stx_metadata::authority::{RecordDirectoryKey, StripeDescriptorKey};
     use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
 
+    // SEAM-03 INV-MD-02: (S4.12b R1d-2, the SEAM-14 rule of #2670, nv-stx7) a GC writer refuses the scrub scope at entry;
+    // the mark is the reclaimer's, under GcPlanning only (SEAM-03 ruling (c))
+    super::reclaim::refuse_scrub(scope)?;
     let old = encode_locator(&i.replaces).map_err(|_| refuse(err::ERR_INTERNAL))?;
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))

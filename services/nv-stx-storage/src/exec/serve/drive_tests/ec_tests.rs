@@ -5165,6 +5165,7 @@ async fn s412b_r1d2_an_under_protected_member_is_retired_with_its_version() {
 /// the object-io mark, under the reclaimer's GcPlanning scope), and data member 1's pool is lost too: a 4+2 stripe with
 /// three members lost can no longer be rebuilt. The pass still marks member 1, and counts it apart as unrecoverable
 /// (logged at ERROR), never hidden among the under-protected. PRESERVE: the first two marks (2 lost, m = 2) are not.
+/// DENY: the same mark under the kernel's scrub context is MD_SCOPE_VIOLATION and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s412b_r1d2_more_lost_members_than_parity_is_counted_unrecoverable() {
     use crate::exec::reclaim::Reclaimer;
@@ -5207,6 +5208,23 @@ async fn s412b_r1d2_more_lost_members_than_parity_is_counted_unrecoverable() {
             .unwrap();
         assert_eq!(got, Marked::Marked { lost: n + 1, m: 2 }, "member {member}");
     }
+    // DENY (the SEAM-14 rule of #2670): the mark under the kernel's own scrub context is refused at entry, nothing
+    // written
+    let marked_before = stripe_rows(&md, None);
+    let scrub = MetadataScope::for_maintenance(&scrub_ctx(), deadline());
+    let e = mark_under_protected(&md, &scrub, &one, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION,
+        "a scrub scope never marks"
+    );
+    assert_eq!(
+        stripe_rows(&md, None),
+        marked_before,
+        "nothing written under the scrub scope"
+    );
     assert!(queue.offer(one), "member 1 queued again");
     let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
     assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
