@@ -809,8 +809,9 @@ fn create_plugin(p: &Arc<PackageHost>, a: &PluginAsk<'_>, kind: Option<ArtifactK
 ///    provider is `MGT_FIELD_INVALID` on `target_instance`, any other kind on the release, [`kind_refusal`]);
 /// 6. the revocation floor of its package name (a plugin has no instance scope): `DEP_ROLLBACK_REFUSED` below it;
 /// 7. one batch: the version-5 `installed` record (generation 1, no key 8), the `plugin_installation` operation
-///    (`running` until `InstallRelease` answers) and the create's audit record (the row's `audit_code`; SEAM-17
-///    INV-MGT-07: the `201` only after its `fdatasync`; SEAM-19 INV-DEP-09).
+///    (`running` until `InstallRelease` answers) and the create's `ext.installation.installed` audit record (the row's
+///    `audit_code`; never the provider create's `activating`; SEAM-17 INV-MGT-07: the `201` only after its
+///    `fdatasync`; SEAM-19 INV-DEP-09).
 fn accept_plugin(
     p: &PackageHost,
     t: InstallTxn<'_>,
@@ -941,11 +942,12 @@ fn accept_plugin(
         action: a.action,
         origin_flags: origin_flags(a.origin),
     };
-    // the create row's existing audit (its audit_code and the create's event kind; no new code)
+    // nv-stx3's SEAM-18 allocation (16 November 2026): the create row's audit_code with its own kind,
+    // ext.installation.installed (a plugin is never activating), in this batch with the record it audits
     let batch = vec![
         record_entry(&record)?,
         op_entry(&op)?,
-        audit_entry(&started, t.now_unix_ms, Change::Activating)?,
+        audit_entry(&started, t.now_unix_ms, Change::Installed)?,
     ];
     // SEAM-17 INV-MGT-07: the 201 is answered only after this batch's fdatasync
     // SEAM-19 INV-DEP-09: one change is one batch, so the record, the operation and the audit land together
@@ -1588,10 +1590,10 @@ pub(crate) fn view(
     }
 }
 
-/// The audit details' code of an installation state (the `0x8032` key 5 table, one for one), or `None` for state 6
-/// `installed`, which SEAM-18's `InstallStateCode` does not hold yet (S2.7 3e B1): an audit record that would need it
-/// is never written ([`audit_entry`] fails closed), which is why a plugin installation's removal and revoke are refused
-/// for now.
+/// The audit details' code of an installation state (the `0x8032` key 5 table, one for one; state 6 `installed` is
+/// SEAM-18's `InstallStateCode` 6 since nv-stx3's allocation of 16 November 2026). A plugin installation's removal and
+/// revoke stay refused before they reach an audit record (a later slice wires them). `None` is kept for a state with
+/// no code, so [`audit_entry`] fails closed.
 const fn state_code(s: InstallationState) -> Option<proto::InstallStateCode> {
     match s {
         InstallationState::Activating => Some(proto::InstallStateCode::Activating),
@@ -1599,7 +1601,7 @@ const fn state_code(s: InstallationState) -> Option<proto::InstallStateCode> {
         InstallationState::Failed => Some(proto::InstallStateCode::Failed),
         InstallationState::Removed => Some(proto::InstallStateCode::Removed),
         InstallationState::Revoked => Some(proto::InstallStateCode::Revoked),
-        InstallationState::Installed => None,
+        InstallationState::Installed => Some(proto::InstallStateCode::Installed),
     }
 }
 
@@ -1964,8 +1966,9 @@ fn remove(p: &PackageHost, t: InstallTxn<'_>, a: &RemoveAsk<'_>) -> Result<Remov
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // S2.7 3e B1: a plugin installation's removal (the version-3 record from prior state 6) needs SEAM-18's
-    // ext.installation.removed prior_state to hold 6, which it does not yet: unsupported_feature, nothing journalled
+    // S2.7 3e B1: a plugin installation's removal (the version-3 record from prior state 6) is a later slice
+    // (SEAM-18's ext.installation.removed prior_state holds 6 now; nothing writes it yet): unsupported_feature, nothing
+    // journalled
     if latest.instance.is_plugin() {
         return Err(err::ERR_UNSUPPORTED);
     }
@@ -2472,6 +2475,9 @@ fn op_entry(op: &OperationRecord) -> Result<Entry, ErrorCode> {
 enum Change<'a> {
     Activating,
     Activated,
+    /// S2.7 3e B1: a plugin create journalled the version-5 `installed` record (`ext.installation.installed`; a
+    /// plugin is never `activating`).
+    Installed,
     /// With its registered SEAM-20 code name.
     Failed(&'a str),
     /// S2.2 task 5b: the update recorded `desired` at revision `old_revision + 1` (`ext.installation.disabled` or
@@ -2526,6 +2532,11 @@ fn audit_event(
             kinds::EXT_INSTALLATION_ACTIVATED,
             AuditOutcome::Succeeded(proto::Succeeded {}),
             Details::ExtInstallationActivated(change("")),
+        ),
+        Change::Installed => (
+            kinds::EXT_INSTALLATION_INSTALLED,
+            AuditOutcome::Succeeded(proto::Succeeded {}),
+            Details::ExtInstallationInstalled(change("")),
         ),
         Change::Failed(code) => (
             kinds::EXT_INSTALLATION_FAILED,

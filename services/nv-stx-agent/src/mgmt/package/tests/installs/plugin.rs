@@ -3,8 +3,9 @@
 //!
 //! - ALLOW: a staged `plugin` release with no `target_instance` is `201` with state `installed`, no
 //!   `target_instance` and the installation's path as `Location`; it journals one `0x8032` version-5 `installed`
-//!   record, queues the helper's `InstallRelease` of that release only, and its operation succeeds; the view reads
-//!   state `installed` with no `target_instance`; the same key and body replay the `201`.
+//!   record with its `ext.installation.installed` audit record in the same batch (never `.activating`, which the
+//!   provider create keeps), queues the helper's `InstallRelease` of that release only, and its operation succeeds;
+//!   the view reads state `installed` with no `target_instance`; the same key and body replay the `201`.
 //! - DENY: a plugin never reaches `ActivateGeneration` and never gets a provider unit (`UnitControl`); a plugin named
 //!   with a `target_instance` and a provider named without one are each 422 `validation_failed` naming
 //!   `target_instance`, nothing journalled or queued; a plugin expecting any generation but 0 is
@@ -37,6 +38,62 @@ fn verbs_settled(helper: &FakeHelper, n: usize, wait: Duration) -> Vec<&'static 
         "a request was queued after the first {n}"
     );
     v
+}
+
+/// One `ExtInstallationChange` audit record of the journal (`ext.installation.activating`, `.activated`, `.failed` or
+/// `.installed`).
+#[derive(Debug, PartialEq, Eq)]
+struct ChangeAudit {
+    /// The audit frame's journal seq.
+    seq: u64,
+    kind: u32,
+    action: u32,
+    succeeded: bool,
+    /// The target's resource ID (the installation's 16 bytes).
+    target: Vec<u8>,
+    instance: String,
+    artifact: Vec<u8>,
+    generation: u64,
+    code: String,
+}
+
+/// The journal's `ExtInstallationChange` audit records, in order.
+fn change_audits(h: &Arc<ClaimHost>) -> Vec<ChangeAudit> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .filter_map(|f| {
+            let ev = nv_stx_telemetry::audit::decode(&f.payload).unwrap();
+            let e = ev.event();
+            let c = match e.details.as_ref().and_then(|d| d.details.as_ref()) {
+                Some(
+                    Details::ExtInstallationActivating(c)
+                    | Details::ExtInstallationActivated(c)
+                    | Details::ExtInstallationFailed(c)
+                    | Details::ExtInstallationInstalled(c),
+                ) => c,
+                _ => return None,
+            };
+            Some(ChangeAudit {
+                seq: f.seq,
+                kind: e.kind_code,
+                action: e.action,
+                succeeded: matches!(
+                    e.outcome.as_ref().and_then(|o| o.outcome.as_ref()),
+                    Some(nv_stx_telemetry::audit::proto::audit_outcome::Outcome::Succeeded(_))
+                ),
+                target: e
+                    .target
+                    .as_ref()
+                    .map(|t| t.resource_id.clone())
+                    .unwrap_or_default(),
+                instance: c.instance.clone(),
+                artifact: c.artifact.clone(),
+                generation: c.generation,
+                code: c.code.clone(),
+            })
+        })
+        .collect()
 }
 
 /// A 422 `validation_failed` `MGT_FIELD_INVALID` naming `target_instance`.
@@ -105,6 +162,30 @@ fn a_plugin_create_is_201_installed_and_only_installs_its_release() {
             DesiredState::Enabled
         )
     );
+    // nv-stx3's SEAM-18 allocation: the create's audit is ext.installation.installed (new state INSTALLED, the
+    // record's state 6), never the provider create's ext.installation.activating, with the create row's action 73,
+    // the plugin instance, this release and generation 1; it is the frame after the record and its operation, the
+    // create's own batch
+    let record_seq = journal_frames(&h)
+        .iter()
+        .find(|f| f.record_type == irec::RECORD_TYPE)
+        .unwrap()
+        .seq;
+    assert_eq!(
+        change_audits(&h),
+        [ChangeAudit {
+            seq: record_seq + 2,
+            kind: kinds::EXT_INSTALLATION_INSTALLED,
+            action: 73,
+            succeeded: true,
+            target: recs[0].installation_id.as_bytes().to_vec(),
+            instance: "plugin".to_owned(),
+            artifact: plugin().0.to_vec(),
+            generation: 1,
+            code: String::new(),
+        }]
+    );
+    assert_eq!(kinds::EXT_INSTALLATION_INSTALLED, 0x0008_0011);
     // the view: installed, no target_instance
     let (s, _, r) = super::updates::view(&h, &admin, &inst);
     assert_eq!(s, 200, "{r}");
@@ -211,6 +292,20 @@ fn target_instance_is_required_for_a_provider_and_refused_for_a_plugin() {
                 Instance::Hosted("cp-023".parse().unwrap()),
                 InstallationState::Active
             ),
+        ]
+    );
+    // PRESERVE: the provider create still writes ext.installation.activating (then .activated); only the plugin's is
+    // ext.installation.installed
+    let audits: Vec<_> = change_audits(&h)
+        .into_iter()
+        .map(|a| (a.kind, a.instance, a.generation))
+        .collect();
+    assert_eq!(
+        audits,
+        [
+            (kinds::EXT_INSTALLATION_INSTALLED, "plugin".to_owned(), 1),
+            (kinds::EXT_INSTALLATION_ACTIVATING, "cp-023".to_owned(), 1),
+            (kinds::EXT_INSTALLATION_ACTIVATED, "cp-023".to_owned(), 1),
         ]
     );
 }
