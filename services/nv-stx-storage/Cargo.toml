@@ -40,7 +40,7 @@ first-tenant = ["provider-cp-019", "nv-stx-kernel/bootstrap-mint"]
 # XO ruling TT-A1 (14 November 2026): it also enables nv-stx-net's `nts`, so the product start runs the same T2 time
 # sampler as the bed (`time_sampler`), whose qualified time `internal.auz.session_resolve` carries to the agent; with
 # no TimePolicy row the sampler dials nothing and time stays unqualified (503 `AUZ_TIME_UNTRUSTED`).
-data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
+data-path = ["provider-cp-014", "provider-cp-019", "nv-stx-kernel/recovery-mint", "nv-stx-object-io/object-meta", "nv-stx-format/object-meta", "nv-stx-cp-014-xfs-store?/object-meta", "nv-stx-object-io/ec-provisional", "nv-stx-cp-014-xfs-store?/ec-provisional", "nv-stx-extension/cabi-prototype", "nv-stx-net/nts"]
 # WP-M0-20 task 4c slice 2b (zero-plugin core): CP-011 crypto at rest. The PUT seals and the GET opens an encrypted
 # bucket's records with CP-011's software AES-256-GCM engine under DEKs from the configured data-KMS (SEAM-15 §3.8,
 # SEAM-04 §3.10-§3.11; `src/cp011.rs`). In neither `default` nor `generic`: a build without it refuses every PUT to an
