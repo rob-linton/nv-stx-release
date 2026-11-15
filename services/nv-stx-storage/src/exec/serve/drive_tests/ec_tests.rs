@@ -4,7 +4,10 @@
 //! lost by leaving it out of the GET's scopes and open pools (as a pool not open on this node is), or by corrupting its
 //! segment file on disk. The key-off control writes plain on the same pools.
 
-use nv_stx_format::stripe::{CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor};
+use nv_stx_format::stripe::{
+    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+    decode_stripe_descriptor_authenticated,
+};
 use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, StripeDescriptorBody};
 use nv_stx_object_io::pipeline::ec::ec_limits;
 use nv_stx_object_io::pipeline::get::Integrity;
@@ -430,7 +433,53 @@ fn engine_with(
         },
     );
     assert!(engine.set_parity_coder(coder));
+    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
+    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     engine
+}
+
+/// S4.12b C2: a test-only manifest-auth authenticator (this module is `cfg(test)`, never a product build):
+/// HMAC-SHA-384 under a fixed key per key version, standing in for the lease-backed one storage injects (C2b-2).
+struct TestDescriptorAuth;
+
+impl TestDescriptorAuth {
+    fn key(version: u32) -> aws_lc_rs::hmac::Key {
+        let mut k = [0x40u8; 48];
+        k[0] = u8::try_from(version).unwrap_or(u8::MAX);
+        aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA384, &k)
+    }
+}
+
+impl nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth for TestDescriptorAuth {
+    fn signing_key(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+    ) -> Result<nv_stx_format::stripe::StripeAuthKey, nv_stx_errors::NvStxError> {
+        Ok(nv_stx_format::stripe::StripeAuthKey {
+            key_id: [0x7E; 16],
+            key_version: 1,
+        })
+    }
+    fn mac(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+        k: &nv_stx_format::stripe::StripeAuthKey,
+        input: &[u8],
+    ) -> Result<[u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN], nv_stx_errors::NvStxError> {
+        let t = aws_lc_rs::hmac::sign(&Self::key(k.key_version), input);
+        let mut out = [0u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN];
+        out.copy_from_slice(t.as_ref());
+        Ok(out)
+    }
+    fn verify(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+        k: &nv_stx_format::stripe::StripeAuthKey,
+        input: &[u8],
+        tag: &[u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN],
+    ) -> Result<bool, nv_stx_errors::NvStxError> {
+        Ok(aws_lc_rs::hmac::verify(&Self::key(k.key_version), input, tag).is_ok())
+    }
 }
 
 /// The GET's READ scopes and open pools without the pools `lost` (a pool not open on this node).
@@ -2614,6 +2663,8 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
         s.set_ec(&enc, w.coded.unwrap()).unwrap(),
         "a sealed session of a StorageFormatVersion 2 namespace is coded"
     );
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     let mut rids = EcIds(Ids(0xC7, 0));
     for w in body.chunks(1 << 20) {
         s.write(w, &mut rids).await.unwrap();
@@ -2636,8 +2687,10 @@ async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses
     // reads), never the body's plaintext digest
     let descriptors = md.rows_of::<StripeDescriptorBody>();
     assert_eq!(descriptors.len(), 1);
-    let group = decode_stripe_descriptor(descriptors[0].as_bytes())
+    // S4.12b C2: a sealed stripe's descriptor is v2 (tagged)
+    let group = decode_stripe_descriptor_authenticated(descriptors[0].as_bytes())
         .unwrap()
+        .0
         .group_sha256;
     assert_eq!(group, ciphertext_groups(&bed, &ready, 1).await[0]);
     assert_ne!(group, sha256_of(&body), "never the plaintext digest");
@@ -2716,6 +2769,7 @@ async fn s412b_c1_a_sealed_two_stripe_put_reads_with_every_pair_of_pools_lost() 
     )
     .unwrap();
     assert!(tokio::task::block_in_place(|| s.set_ec(&enc, ec_plan_of(&bed, &enc))).unwrap());
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     let ready = feed(s, &body, 0xC2).await;
     assert!(
         ready
@@ -3094,7 +3148,10 @@ async fn assert_striped(
             vec![pool(4), pool(5)],
             "stripe {j}'s parity"
         );
-        let d = decode_stripe_descriptor(s.descriptor()).unwrap();
+        // S4.12b C2: v1 for a raw stripe, v2 (tagged) for a sealed one
+        let d = decode_stripe_descriptor_authenticated(s.descriptor())
+            .unwrap()
+            .0;
         assert_eq!(
             (d.coding_scheme, d.k, d.m, d.members.len()),
             (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2, 6),
