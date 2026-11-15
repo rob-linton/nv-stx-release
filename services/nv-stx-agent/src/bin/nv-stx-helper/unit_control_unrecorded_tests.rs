@@ -1625,13 +1625,15 @@ fn passwd_uid(b: &Bed, name: &str) -> u32 {
         .uid
 }
 
-/// CP-020's service drop-in, written out here: the base lines, then the agent uid, both sockets and the management
-/// socket's ordering.
+/// CP-020's service drop-in, written out here: the base lines, the fast-listener address (the bed's node.toml
+/// `[management] bind` IP 10.9.1.2 with SEAM-12 §3.3 row 0x0013's port 7446, S4.21), then the agent uid, both sockets
+/// and the management socket's ordering.
 fn cp020_service_dropin(host_uid: u32, agent_uid: u32) -> String {
     format!(
         "[Service]\nExecStart=/var/lib/nv-stx/releases/{D}/bin/nv-stx-cp-020-rack-telemetry\n\
          User=nvstx-cp020\nGroup=nvstx-cp020\n\
          Environment=NVSTX_PROVIDER_RELEASE_DIGEST={D}\nEnvironment=NVSTX_PROVIDER_HOST_UID={host_uid}\n\
+         Environment=NVSTX_CP020_FAST_ADDR=10.9.1.2:7446\n\
          Environment=NVSTX_PROVIDER_AGENT_UID={agent_uid}\n\
          Sockets=nv-stx-provider@cp-020.socket nv-stx-provider-mgmt@cp-020.socket\n\
          [Unit]\nRequires=nv-stx-provider-mgmt@cp-020.socket\nAfter=nv-stx-provider-mgmt@cp-020.socket\n"
@@ -1946,6 +1948,9 @@ fn a_start_of_a_row_without_a_mgmt_socket_writes_and_starts_none() {
         no_mgmt_unit(&b);
         let text = std::fs::read_to_string(dropin(&b, row.service)).unwrap();
         assert!(!text.contains("NVSTX_PROVIDER_AGENT_UID"), "{text}");
+        // S4.21: a row without a fast listener gets no fast address, though the bed's node.toml has a usable bind
+        assert!(row.fast_listener.is_none(), "{}", row.instance);
+        assert!(!text.contains("NVSTX_CP020_FAST_ADDR"), "{text}");
         assert!(!text.contains("Sockets="), "{text}");
         assert!(!text.contains("provider-mgmt"), "{text}");
     }
@@ -2001,7 +2006,9 @@ fn cp020_stop_stops_both_sockets_then_the_service() {
 fn cp020_rendered_drop_in_composes_with_the_template() {
     const TEMPLATE: &str =
         include_str!("../../../../../packaging/core/systemd/nv-stx-provider@.service");
-    let text = CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020");
+    let fast: std::net::SocketAddr = "10.9.1.2:7446".parse().unwrap();
+    let text =
+        CP020.rendered_service_dropin(D, 4242, 4243, "nvstx-cp020", "nvstx-cp020", Some(fast));
     let pairs: Vec<(String, String)> = text
         .lines()
         .filter(|l| !l.is_empty() && !l.starts_with('['))
@@ -2031,6 +2038,8 @@ fn cp020_rendered_drop_in_composes_with_the_template() {
         .collect();
     assert!(env.contains(&"NVSTX_PROVIDER_HOST_UID=4242"));
     assert!(env.contains(&"NVSTX_PROVIDER_AGENT_UID=4243"));
+    // S4.21: the fast address is a [Service] environment line (checked below: none after [Unit])
+    assert!(env.contains(&"NVSTX_CP020_FAST_ADDR=10.9.1.2:7446"));
     // the [Unit] lines come after every [Service] line
     let unit_at = text.find("[Unit]\n").unwrap();
     assert!(text[..unit_at].starts_with("[Service]\n"));
