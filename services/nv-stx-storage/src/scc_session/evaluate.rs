@@ -104,9 +104,8 @@ fn result_body<D: SessionResolveDeps>(
     if !allowed(origin, &request.operation) {
         return Err(auz::AUZ_DENIED);
     }
-    // SEAM-14 INV-AUZ-15: (nv-stx3's SEAM-17 ruling of 16 November 2026) the evaluate's target is the body's
-    // [tenant, namespace] alone; a path or query parameter (fields 6 and 7) is never an evaluate input, so one sent is
-    // refused, not read
+    // (S5.8 slice 1; nv-stx3's SEAM-17 ruling of 16 November 2026) the evaluate's target is its body's, never a path
+    // or query parameter of the dispatch
     if !request.path_params.is_empty() || !request.query.is_empty() {
         return Err(err::ERR_MALFORMED_MESSAGE);
     }

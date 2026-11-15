@@ -174,8 +174,8 @@ pub fn route(
     let request = match dispatch::decode_request(body) {
         Ok(r) => r,
         Err(e) => {
-            // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a PathParam bound (field 6 or 7) breached at this inner hop is an
-            // agent defect: the field and the bound's name, never a value, and the malformed answer (no 422 here)
+            // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect: the
+            // field and the bound's name, never a value, and the malformed answer (no 422 here)
             if matches!(e, dispatch::DispatchRefusal::PathParams)
                 && let Ok(raw) = <DispatchRequest as prost::Message>::decode(body)
                 && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)

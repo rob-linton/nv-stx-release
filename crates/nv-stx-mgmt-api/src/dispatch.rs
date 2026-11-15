@@ -7,11 +7,16 @@
 //!   CT-MGT-80 row is owed to the daily docs PR).
 //! - **Fields.** Numbers follow §3.2.1's struct order. Declared: request 1-11 and response 1-3, 6 (KMS 2e (ii-a2)
 //!   added request 3 authority, 4 principal, 9 idempotency and response 6 audit_ref, shapes ruled by nv-stx, 13 November
-//!   2026; S4.18 B3a added request 6 path_params as [`PathParam`]; S2.7 task 3 added request 7 query, the same
-//!   [`PathParam`] message, nv-stx3's SEAM-17 rulings of 16 November 2026, main's names kept; S4.18 B4 step 7 added
-//!   request 13 `development_epoch`, the agent's own mode, 0 = production). The others (request 12 trace; response 4
-//!   location, 5 operation_id, 7 warnings) are defined by the slice that first fills each, at that number; prost skips
-//!   them.
+//!   2026). S4.18 B4 step 7 adds request 13 `development_epoch` (the agent's own mode, 0 = production); S4.18 B3a
+//!   fills request 6 `path_params`; S5.8 slice 1 adds request 7 `query` (nv-stx3's ruling of 15 November 2026). The
+//!   others (request 12 trace; response 4 location, 5 operation_id, 7 warnings) are defined by the slice that first
+//!   fills each, at that number; prost skips them.
+//! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
+//!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
+//!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
+//!   and 14 and leaves 3 unset; the agent forwards the body byte for byte only after checking that 4 and 9 are present,
+//!   non-empty and byte-equal to its own record of the open dispatch, and 14 equal to it (0 = 0 included); anything else
+//!   is a protocol violation and nothing is forwarded ([`inner_hop_fields`]).
 //! - **Target chain and path parameters.** `target_chain` is the authorization resource chain (SEAM-14 INV-AUZ-15):
 //!   `[tenant]`, `[tenant, namespace]` or `[tenant, namespace, bucket]`, never deeper. A sub-resource of the bucket (a
 //!   plugin binding) is not a scope: its ID travels in `path_params` as the path's canonical text, which the handler
@@ -23,12 +28,6 @@
 //!   ([`params_breach`] names the field and the bound). At an inner hop it is an agent defect, refused as
 //!   `ERR_MALFORMED_MESSAGE` with a warn naming the field and the bound, never a value; only the agent's pre-send check
 //!   answers `MGT_FIELD_INVALID` naming the field, never the value (nv-stx3's SEAM-17 rulings).
-//! - **Who fills 3, 4, 9 and 14.** The agent, on the route's dispatch to its handler (14, `principal_state_generation`,
-//!   only from a verified cluster session; 0 = absent). On an inner hop (a handler's `metadata.dispatch` REQUEST that
-//!   the agent forwards to CP-019; the ruling of nv-stx6, nv-stx and the XO, 13 November 2026) the handler writes 4, 9
-//!   and 14 and leaves 3 unset; the agent forwards the body byte for byte only after checking that 4 and 9 are present,
-//!   non-empty and byte-equal to its own record of the open dispatch, and 14 equal to it (0 = 0 included); anything else
-//!   is a protocol violation and nothing is forwarded ([`inner_hop_fields`]).
 //! - **Checks.** [`decode_request`] and [`decode_response`] refuse an oversize encoding before decoding, then every
 //!   field rule of the schema header. A refusal fails that one dispatch.
 //!
@@ -50,11 +49,11 @@ pub const MAX_REQUEST_ENCODED_BYTES: usize = (1 << 20) + (64 << 10);
 pub const MAX_RESPONSE_ENCODED_BYTES: usize = (4 << 20) + (64 << 10);
 /// Longest `target_chain`.
 pub const MAX_TARGET_CHAIN: usize = 8;
-/// (S2.7 task 3; nv-stx3's SEAM-17 rulings of 16 November 2026) Most entries in `query` (request field 7).
+/// (S5.8 slice 1) Most entries in `query`.
 pub const MAX_PARAMS: usize = 16;
-/// (S2.7 task 3) Longest `query` `name`, in bytes (at least 1).
+/// (S5.8 slice 1) Longest `query` `name`, in bytes (at least 1).
 pub const MAX_PARAM_NAME_BYTES: usize = 64;
-/// (S2.7 task 3) Longest `query` `value`, in bytes.
+/// (S5.8 slice 1) Longest `query` `value`, in bytes.
 pub const MAX_PARAM_VALUE_BYTES: usize = 1024;
 /// Longest encoded `audit_ref` (SEAM-18 `AuditRef`: the bytes of SEAM-08 `AuditEvidence.persisted`, at most 128).
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
@@ -124,9 +123,9 @@ pub struct DispatchRequest {
     /// matched, never parsed by the agent. Filled by the agent only; an inner hop carries none unless its method says so.
     #[prost(message, repeated, tag = "6")]
     pub path_params: Vec<PathParam>,
-    /// (S2.7 task 3; nv-stx3's SEAM-17 rulings of 16 November 2026) The route's query parameters, validated by the
-    /// agent against the row's query schema, in request order; at most [`MAX_PARAMS`]. The same [`PathParam`] message
-    /// carries the query pairs too. The handler re-validates each value it reads; never an evaluate input.
+    /// (S5.8 slice 1, nv-stx3's SEAM-17 ruling of 15 November 2026) The route's query parameters, validated by the
+    /// agent against the row's query schema, in request order; at most [`MAX_PARAMS`], each per [`check_params`]. The
+    /// handler re-validates each value it reads.
     #[prost(message, repeated, tag = "7")]
     pub query: Vec<PathParam>,
     /// The request's `If-Match` revision, when it carried one.
@@ -181,7 +180,8 @@ impl fmt::Debug for DispatchRequest {
     }
 }
 
-/// One path parameter outside the target chain (`nvstx.mgmt.dispatch.v1.PathParam`; S4.18 B3a).
+/// One path parameter outside the target chain (`nvstx.mgmt.dispatch.v1.PathParam`; S4.18 B3a), and (S5.8 slice 1) one
+/// query parameter of field 7, under that field's bounds ([`check_params`]).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct PathParam {
     /// The template's parameter name (`snake_case`, 1 to [`MAX_PATH_PARAM_NAME_BYTES`] bytes).
@@ -493,9 +493,7 @@ pub enum DispatchRefusal {
     /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
     AuditRef,
     /// (S4.18 B3a) `path_params` holds more than [`MAX_PATH_PARAMS`] entries, a repeated name, or an entry breaking
-    /// field 6's rules. (S2.7 task 3; nv-stx3's SEAM-17 rulings of 16 November 2026) It covers fields 6 and 7: a
-    /// `query` breaking its bounds is this same refusal ([`check_params`]; [`ParamsField`] names which field, for the
-    /// `MGT_FIELD_INVALID` rendering).
+    /// field 6's rules; (S5.8 slice 1) or `query` breaks field 7's ([`check_params`]; [`ParamsField`] names which).
     PathParams,
 }
 
@@ -514,7 +512,7 @@ impl fmt::Display for DispatchRefusal {
             Self::Principal => f.write_str("dispatch principal is malformed"),
             Self::Idempotency => f.write_str("dispatch idempotency binding is malformed"),
             Self::AuditRef => write!(f, "dispatch audit_ref exceeds {MAX_AUDIT_REF_BYTES} bytes"),
-            Self::PathParams => f.write_str("dispatch path_params or query are malformed"),
+            Self::PathParams => f.write_str("dispatch path_params are malformed"),
         }
     }
 }
@@ -539,7 +537,7 @@ fn id_ok(id: &[u8]) -> bool {
     id.len() == REQUEST_ID_LEN && id.iter().any(|b| *b != 0)
 }
 
-/// (S2.7 task 3) Which parameter field broke a bound of [`check_params`].
+/// (S5.8 slice 1) Which parameter field broke a bound of [`check_params`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamsField {
     /// Request field 6.
@@ -559,8 +557,7 @@ impl ParamsField {
     }
 }
 
-/// Which [`PathParam`] bound a request broke: the field and a fixed bound name (never the value), for the inner hops'
-/// warn.
+/// Which Param bound a request broke: the field and a fixed bound name (never the value), for the inner hops' warn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamsBreach {
     /// The field (6 or 7).
@@ -569,8 +566,7 @@ pub struct ParamsBreach {
     pub bound: &'static str,
 }
 
-/// (S2.7 task 3, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7, the one
-/// validator [`check_request`] runs for both (S4.18 B3a's field 6 check folded in).
+/// (S5.8 slice 1, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7.
 ///
 /// - **`path_params`:** at most [`MAX_PATH_PARAMS`] entries; names unique and matching `[a-z][a-z0-9_]{0,63}`; values
 ///   1..=[`MAX_PATH_PARAM_VALUE_BYTES`] bytes of visible ASCII (0x21..=0x7E: no space) with no `/`.
@@ -578,7 +574,7 @@ pub struct ParamsBreach {
 ///   [`MAX_PARAM_VALUE_BYTES`] bytes.
 ///
 /// The agent renders a refusal as `MGT_FIELD_INVALID` naming [`ParamsField::path`], never the value; a handler that
-/// decodes a body breaking them refuses it as [`DispatchRefusal::PathParams`].
+/// decodes a body breaking them refuses it as [`DispatchRefusal::PathParams`] (one refusal for both fields).
 ///
 /// # Errors
 /// The first field that breaks a bound, `path_params` before `query`.
@@ -688,8 +684,8 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     {
         return Err(DispatchRefusal::TargetChain);
     }
-    // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched. (S2.7 task 3;
-    // nv-stx3's SEAM-17 rulings of 16 November 2026) Field 7's bounds too, one refusal for either field.
+    // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched; S5.8 slice 1: the
+    // query bounds. One rule set for both fields (check_params)
     if check_params(&r.path_params, &r.query).is_err() {
         return Err(DispatchRefusal::PathParams);
     }

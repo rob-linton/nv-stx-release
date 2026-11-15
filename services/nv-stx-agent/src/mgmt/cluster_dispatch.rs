@@ -710,8 +710,6 @@ pub(crate) fn outer_request(
         operation: row.operation.0.to_owned(),
         target_chain,
         path_params,
-        // no cluster route served here takes a query yet (SEAM-17 INV-MGT-34)
-        query: Vec::new(),
         authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
         principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
         if_match,
@@ -721,6 +719,8 @@ pub(crate) fn outer_request(
         deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
         development_epoch,
         principal_state_generation: session.principal_state_generation.get(),
+        // S5.8 slice 1: no tenant or namespace row takes a query (only a System row fills one, in [`system`])
+        query: Vec::new(),
     })
 }
 

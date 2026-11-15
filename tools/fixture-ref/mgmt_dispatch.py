@@ -83,12 +83,6 @@ def scope(kind, sid):
     return f_msg(5, f_varint(1, kind) + f_bytes(2, sid))
 
 
-def query_param(name, value):
-    """One field-7 entry (S2.7 task 3, nv-stx3's SEAM-17 rulings of 16 November 2026): the same PathParam message as
-    field 6."""
-    return f_msg(7, f_bytes(1, name) + f_bytes(2, value))
-
-
 def authority_body(kind=AUTH_CLUSTER, aid=CLUSTER):
     """An AuthorityScope's fields: 1 kind (enum), 2 id."""
     return f_varint(1, kind) + f_bytes(2, aid)
@@ -107,23 +101,29 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
     return f_bytes(1, fp) + f_bytes(2, digest) + f_bytes(3, akd)
 
 
+def param(field, name, value):
+    """A Param entry of field 6 (path_params) or 7 (query): 1 name, 2 value (proto3 strings, omitted when empty)."""
+    return f_msg(field, f_bytes(1, name) + f_bytes(2, value))
+
+
 def path_param(name, value):
     """A PathParam entry (field 6, S4.18 B3a): 1 name, 2 value."""
-    return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
+    return param(6, name, value)
 
 
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
             body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0,
-            params=(), query=()):
+            path=(), query=(), params=()):
     """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
-    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6
-    `(name, value)` path parameters (S4.18 B3a); `query` field 7's, in order (S2.7 task 3)."""
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` (S4.18 B3a) and
+    `path` (S5.8 slice 1) are field 6 `(name, value)` path parameters, `params` first; `query` is field 7 (S5.8
+    slice 1), in order."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
             + extra + b"".join(scope(k, i) for k, i in chain)
-            + b"".join(path_param(n, v) for n, v in params)
-            + b"".join(query_param(n, v) for n, v in query)
+            + b"".join(path_param(n, v) for n, v in tuple(params) + tuple(path))
+            + b"".join(param(7, n, v) for n, v in query)
             + f_opt_varint(8, if_match)
             + (b"" if idem is None else f_msg(9, idem))
             + f_bytes(10, body) + f_varint(11, deadline)
@@ -245,47 +245,20 @@ CASES = [
     ("resp-600", "response", "reject", "status 600", response(status=600)),
     ("resp-truncated", "response", "reject", "body's length prefix 9 with 2 bytes left: malformed",
      f_varint(1, 200) + key(2, 2) + varint(9) + b"{}"),
-    # S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026), appended after S4.18 B3a's cases: field 6's bounds
-    # (8 entries, [a-z][a-z0-9_]{0,63} names, 1-128-byte values in 0x21..=0x7E without '/': R1, space refused) beyond
-    # the four B3a cases above (repeated, name-upper, value-slash, empty-value)
+    # S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026), appended after S4.18 B3a's and S5.8 slice 1's
+    # cases, only what neither covers: the binding enable/disable routes' field 6 entry, an empty name, the R1 range
+    # (a space and 0x7F refused) and field 7's free form
     ("req-path-param", "request", "ok",
      "req-update plus one path parameter (field 6): plugin_binding_id, a 29-byte bd_ text",
      request(params=((b"plugin_binding_id", BD_TEXT),))),
-    ("req-path-params-8", "request", "ok", "8 path parameters, names p0..p7 (the limit)",
-     request(params=tuple((b"p%d" % i, b"v") for i in range(8)))),
-    ("req-path-param-bounds", "request", "ok", "a 64-byte name and a 128-byte value (the limits)",
-     request(params=((b"a" * 64, b"~" * 128),))),
-    ("req-path-params-9", "request", "reject", "9 path parameters",
-     request(params=tuple((b"p%d" % i, b"v") for i in range(9)))),
     ("req-path-param-name-empty", "request", "reject", "an empty name", request(params=((b"", b"v"),))),
-    ("req-path-param-name-digit", "request", "reject", "a name starting with a digit",
-     request(params=((b"1a", b"v"),))),
-    ("req-path-param-name-65", "request", "reject", "a 65-byte name", request(params=((b"a" * 65, b"v"),))),
     ("req-path-param-value-space", "request", "reject", "a value with a space",
      request(params=((b"a", b"bd x"),))),
-    ("req-path-param-value-129", "request", "reject", "a 129-byte value", request(params=((b"a", b"~" * 129),))),
-    # field 7 (nv-stx3's SEAM-17 ruling, 16 November 2026): S5.8's bounds, 16 entries, 1-64-byte names, values of at
-    # most 1024 bytes, no charset and no uniqueness rule
-    ("req-query", "request", "ok", "req-update plus one query parameter (field 7): frontend=fe1",
-     request(query=((b"frontend", b"fe1"),))),
-    ("req-query-16", "request", "ok", "16 query parameters, names q0..q15 (the limit)",
-     request(query=tuple((b"q%d" % i, b"v") for i in range(16)))),
-    ("req-query-bounds", "request", "ok", "a 64-byte query name and a 1024-byte value (the limits)",
-     request(query=((b"a" * 64, b"~" * 1024),))),
+    ("req-path-param-value-del", "request", "reject", "a path parameter value with 0x7F (above the range)",
+     request(params=((b"a", b"bd\x7f"),))),
     ("req-query-free-form", "request", "ok",
      "field 6's charset, non-empty and uniqueness rules are not field 7's: an empty value, a repeated name, '/' and ' '",
      request(query=((b"Q-1", b""), (b"Q-1", b"a b/c")))),
-    ("req-query-17", "request", "reject", "17 query parameters",
-     request(query=tuple((b"q%d" % i, b"v") for i in range(17)))),
-    ("req-query-name-empty", "request", "reject", "an empty query name", request(query=((b"", b"v"),))),
-    ("req-query-name-65", "request", "reject", "a 65-byte query name", request(query=((b"a" * 65, b"v"),))),
-    ("req-query-value-1025", "request", "reject", "a 1025-byte query value",
-     request(query=((b"q", b"~" * 1025),))),
-    ("req-path-param-value-range-ends", "request", "ok",
-     "a path parameter value of the range's two ends, 0x21 and 0x7E (nv-stx3's R1)",
-     request(params=((b"a", b"!~"),))),
-    ("req-path-param-value-del", "request", "reject", "a path parameter value with 0x7F (above the range)",
-     request(params=((b"a", b"bd\x7f"),))),
 ]
 
 

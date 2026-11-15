@@ -198,30 +198,6 @@ fn expected_request(name: &str) -> DispatchRequest {
             path_params: vec![param("plugin_binding_id", BD_TEXT)],
             ..update()
         },
-        "req-path-params-8" => DispatchRequest {
-            path_params: (0..8).map(|i| param(&format!("p{i}"), "v")).collect(),
-            ..update()
-        },
-        "req-path-param-bounds" => DispatchRequest {
-            path_params: vec![param(&"a".repeat(64), &"~".repeat(128))],
-            ..update()
-        },
-        "req-path-param-value-range-ends" => DispatchRequest {
-            path_params: vec![param("a", "!~")],
-            ..update()
-        },
-        "req-query" => DispatchRequest {
-            query: vec![param("frontend", "fe1")],
-            ..update()
-        },
-        "req-query-16" => DispatchRequest {
-            query: (0..16).map(|i| param(&format!("q{i}"), "v")).collect(),
-            ..update()
-        },
-        "req-query-bounds" => DispatchRequest {
-            query: vec![param(&"a".repeat(64), &"~".repeat(1024))],
-            ..update()
-        },
         "req-query-free-form" => DispatchRequest {
             query: vec![param("Q-1", ""), param("Q-1", "a b/c")],
             ..update()
@@ -248,19 +224,10 @@ fn expected_request_refusal(name: &str) -> DispatchRefusal {
         | "req-path-param-name-upper"
         | "req-path-param-value-slash"
         | "req-path-param-empty-value" => DispatchRefusal::PathParams,
-        // S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026): field 6's other bounds (R1: no space, no 0x7F)
-        // and field 7's, the one refusal for both fields
-        "req-path-params-9"
-        | "req-path-param-name-empty"
-        | "req-path-param-name-digit"
-        | "req-path-param-name-65"
-        | "req-path-param-value-space"
-        | "req-path-param-value-del"
-        | "req-path-param-value-129"
-        | "req-query-17"
-        | "req-query-name-empty"
-        | "req-query-name-65"
-        | "req-query-value-1025" => DispatchRefusal::PathParams,
+        // S2.7 task 3 (nv-stx3's SEAM-17 rulings, 16 November 2026): an empty name and the R1 range (no space, no 0x7F)
+        "req-path-param-name-empty" | "req-path-param-value-space" | "req-path-param-value-del" => {
+            DispatchRefusal::PathParams
+        }
         "req-authority-kind-0" | "req-authority-kind-4" | "req-authority-id-zero" => {
             DispatchRefusal::Authority
         }
@@ -337,8 +304,9 @@ fn ct_mgt_80_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder sees accepted and refused inputs.
-    assert_eq!(count("request", true), 19);
-    assert_eq!(count("request", false), 48);
+    // (S2.7 task 3: + 2 accepted and 3 refused cases of fields 6 and 7)
+    assert_eq!(count("request", true), 13);
+    assert_eq!(count("request", false), 40);
     assert_eq!(count("response", true), 7);
     assert_eq!(count("response", false), 5);
     for c in &all {
@@ -622,84 +590,6 @@ fn ct_mgt_80_params_one_refusal_for_both_fields() {
     // Debug never prints a query value
     let d = format!("{:?}", with_query(vec![param("q", secret)]));
     assert!(!d.contains(secret) && d.contains("<1 parameters>"), "{d}");
-}
-
-/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling, the inner hops' warn): `params_breach` names the field and the bound each
-/// case breaks, one of exactly `count`, `name`, `duplicate_name`, `value_length` and `value_charset`, and agrees with
-/// `check_params` on the field. PRESERVE: a request at every bound breaches nothing; `path_params` is judged before
-/// `query`.
-#[test]
-fn s58_params_breach_names_the_bound() {
-    use nv_stx_mgmt_api::dispatch::{
-        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
-        MAX_PATH_PARAMS, ParamsBreach, ParamsField, PathParam, check_params, params_breach,
-    };
-    let p = |n: &str, v: &str| PathParam {
-        name: n.into(),
-        value: v.into(),
-    };
-    let nine: Vec<PathParam> = (0..=MAX_PATH_PARAMS)
-        .map(|i| p(&format!("p{i}"), "v"))
-        .collect();
-    let path_cases: Vec<(Vec<PathParam>, &str)> = vec![
-        (nine, "count"),
-        (vec![p("Ingress", "v")], "name"),
-        (vec![p("1a", "v")], "name"),
-        (vec![p("", "v")], "name"),
-        (vec![p(&"a".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
-        (vec![p("a", "v"), p("a", "w")], "duplicate_name"),
-        (vec![p("a", "")], "value_length"),
-        (
-            vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
-            "value_length",
-        ),
-        (vec![p("a", "ig_x/y")], "value_charset"),
-        (vec![p("a", "ig\tx")], "value_charset"),
-        (vec![p("a", "ig\u{7f}")], "value_charset"),
-    ];
-    for (path_params, bound) in path_cases {
-        let want = ParamsBreach {
-            field: ParamsField::PathParams,
-            bound,
-        };
-        assert_eq!(params_breach(&path_params, &[]), Err(want), "{bound}");
-        assert_eq!(
-            check_params(&path_params, &[]),
-            Err(ParamsField::PathParams)
-        );
-        // path_params is judged first, whatever query holds
-        assert_eq!(
-            params_breach(&path_params, &[p("", "")]),
-            Err(want),
-            "{bound}"
-        );
-    }
-    let query_cases: Vec<(Vec<PathParam>, &str)> = vec![
-        (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
-        (vec![p("", "v")], "name"),
-        (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
-        (
-            vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
-            "value_length",
-        ),
-    ];
-    for (query, bound) in query_cases {
-        assert_eq!(
-            params_breach(&[], &query),
-            Err(ParamsBreach {
-                field: ParamsField::Query,
-                bound
-            }),
-            "{bound}"
-        );
-        assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
-    }
-    // PRESERVE: at every bound, nothing is breached
-    let path_at: Vec<PathParam> = (0..MAX_PATH_PARAMS)
-        .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
-        .collect();
-    let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
-    assert_eq!(params_breach(&path_at, &query_at), Ok(()));
 }
 
 /// nv-stx3's R1 (SEAM-17, 16 November 2026; XO "main wins on names"): a `path_params` value is 1-128 bytes in
@@ -1084,6 +974,85 @@ fn kms2e_ii_a2_inner_hop_fields_reads_exactly_the_compared_fields() {
         inner_hop_fields(&enc[..enc.len() - 1]),
         Err(DispatchRefusal::Malformed)
     );
+}
+
+/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling, the inner hops' warn): `params_breach` names the field and the bound each
+/// case breaks, one of exactly `count`, `name`, `duplicate_name`, `value_length` and `value_charset`, and agrees with
+/// `check_params` on the field. PRESERVE: a request at every bound breaches nothing; `path_params` is judged before
+/// `query`.
+#[test]
+fn s58_params_breach_names_the_bound() {
+    use nv_stx_mgmt_api::dispatch::{
+        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
+        MAX_PATH_PARAMS, ParamsBreach, ParamsField, PathParam, check_params, params_breach,
+    };
+    let p = |n: &str, v: &str| PathParam {
+        name: n.into(),
+        value: v.into(),
+    };
+    let nine: Vec<PathParam> = (0..=MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), "v"))
+        .collect();
+    let path_cases: Vec<(Vec<PathParam>, &str)> = vec![
+        (nine, "count"),
+        (vec![p("Ingress", "v")], "name"),
+        (vec![p("1a", "v")], "name"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"a".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (vec![p("a", "v"), p("a", "w")], "duplicate_name"),
+        (vec![p("a", "")], "value_length"),
+        (
+            vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+        (vec![p("a", "ig_x/y")], "value_charset"),
+        (vec![p("a", "ig x")], "value_charset"),
+        (vec![p("a", "ig\tx")], "value_charset"),
+        (vec![p("a", "ig\u{7f}")], "value_charset"),
+    ];
+    for (path_params, bound) in path_cases {
+        let want = ParamsBreach {
+            field: ParamsField::PathParams,
+            bound,
+        };
+        assert_eq!(params_breach(&path_params, &[]), Err(want), "{bound}");
+        assert_eq!(
+            check_params(&path_params, &[]),
+            Err(ParamsField::PathParams)
+        );
+        // path_params is judged first, whatever query holds
+        assert_eq!(
+            params_breach(&path_params, &[p("", "")]),
+            Err(want),
+            "{bound}"
+        );
+    }
+    let query_cases: Vec<(Vec<PathParam>, &str)> = vec![
+        (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (
+            vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+    ];
+    for (query, bound) in query_cases {
+        assert_eq!(
+            params_breach(&[], &query),
+            Err(ParamsBreach {
+                field: ParamsField::Query,
+                bound
+            }),
+            "{bound}"
+        );
+        assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
+    }
+    // PRESERVE: at every bound, nothing is breached
+    let path_at: Vec<PathParam> = (0..MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
+        .collect();
+    let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
+    assert_eq!(params_breach(&path_at, &query_at), Ok(()));
 }
 
 /// S4.18 B3a (the inner-hop ruling for `repository.get`): `target_chain_fields` returns every field 5 entry's raw

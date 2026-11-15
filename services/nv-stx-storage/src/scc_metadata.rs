@@ -404,8 +404,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
-                // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a PathParam bound (field 6 or 7) breached at this inner hop is
-                // an agent defect: the field and the bound's name, never a value, and the malformed answer (no 422 here)
+                // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect:
+                // the field and the bound's name, never a value, and the malformed answer (no 422 here)
                 if matches!(e, DispatchRefusal::PathParams)
                     && let Ok(raw) =
                         <DispatchRequest as prost::Message>::decode(a.encoded.as_slice())
