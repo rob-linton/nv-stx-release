@@ -20,6 +20,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+/// S1.18 (C) slice 1: the T2 administrative audit append in the caller's transaction, with the SEAM-18 §3.9 head-lag
+/// bound.
+pub mod audit_t2;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
