@@ -950,7 +950,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 21] = [
+const EVERY_PURPOSE: [ScopePurpose; 23] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
