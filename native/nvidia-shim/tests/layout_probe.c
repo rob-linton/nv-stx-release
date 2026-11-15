@@ -29,6 +29,8 @@ static const nvstx_layout_entry kEntries[] = {
  O(nvstx_ctx_config_t, fault_seed),
  S(nvstx_engine_config_t),  O(nvstx_engine_config_t, hdr),  O(nvstx_engine_config_t, max_outstanding),
  O(nvstx_engine_config_t, completion_ring),  O(nvstx_engine_config_t, backend_id),  O(nvstx_engine_config_t, flags),
+ O(nvstx_engine_config_t, endpoint_family),  O(nvstx_engine_config_t, endpoint_port),
+ O(nvstx_engine_config_t, reserved1),  O(nvstx_engine_config_t, endpoint_addr),
  S(nvstx_fence_result_t),  O(nvstx_fence_result_t, hdr),  O(nvstx_fence_result_t, outcome),
  O(nvstx_fence_result_t, tasks_synthesized),  O(nvstx_fence_result_t, quarantined_bytes),
  O(nvstx_fence_result_t, reserved),
