@@ -11,8 +11,8 @@
 //! calls one metadata gate on its worker under the local-development sandbox plan (WP-D1-07 slice 1, `dev.rs`; local
 //! development, never isolation evidence). `dev --callback config.options` asks the worker's `#[callback]` for one page
 //! of choices the same way, and `dev --callback config.validate` for its verdict on a candidate (WP-D2-02 task 3).
-//! `core recover --inspect` inspects a development card's core over SSH, read-only, inside the session's
-//! `ssh_recovery` scope with the host key pinned (S2.12, WP-D1-12 tasks 1-3, `recover.rs`).
+//! `core recover --inspect|--restart` inspects (read-only) or restarts a development card's core over SSH, inside
+//! the session's `ssh_recovery` scope with the host key pinned (S2.12, WP-D1-12 tasks 1-4, `recover.rs`).
 //! A non-run failure exits with its SEAM-20 §3.26 code through `failure.rs` (task 8); `test` exits with a run outcome.
 #![forbid(unsafe_code)]
 
@@ -57,7 +57,7 @@ nv-stx-plugin dev --callback config.options --field <id> [--dir <project> | --wo
 nv-stx-plugin dev --callback config.validate --field <id> --value <json> [--field <id> --value <json>]... \
 [--dir <project> | --worker <exe>] [--config <file.json>] [--dep <field>=<json>]...\n       \
 nv-stx-plugin dev --serve <socket> [--dir <project> | --worker <exe>] [--config <file.json>]\n       \
-nv-stx-plugin core recover --session <ds_…> --card <nd_…> --inspect --ssh-host <host[:port]> \
+nv-stx-plugin core recover --session <ds_…> --card <nd_…> (--inspect | --restart) --ssh-host <host[:port]> \
 --ssh-key-file <0600 path> [--profile <nv-stxctl profile>] [--nv-stxctl <path>] [--json]";
 
 /// Parsed `pack` arguments.
@@ -532,7 +532,7 @@ fn main() -> ExitCode {
                 Err(f) => fail("dev", f),
             }
         }
-        // S2.12 (WP-D1-12 tasks 1-3): read-only SSH/OS inspection inside the session's ssh_recovery scope
+        // S2.12 (WP-D1-12 tasks 1-4): SSH/OS inspection or restart inside the session's ssh_recovery scope
         Some((verb, rest)) if verb == "core" && rest.first().is_some_and(|w| w == "recover") => {
             // the workstation clock only pre-checks the session's expiry; the console decides liveness itself when
             // the inspection is recorded, so this is not SEAM-06 trusted time
@@ -566,7 +566,7 @@ fn main() -> ExitCode {
             "",
             Failure::usage(
                 "the verbs are `new`, `pack`, `test`, `dev --invoke`/`dev --callback`/`dev --serve` and \
-                 `core recover --inspect`",
+                 `core recover --inspect|--restart`",
             ),
         ),
     }

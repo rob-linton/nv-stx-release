@@ -1,4 +1,4 @@
-//! `core recover --inspect` against a recording runner: every refusal (DENY) happens before ssh runs, and the allowed
+//! `core recover --inspect|--restart` against a recording runner: every refusal (DENY) happens before ssh runs, and the allowed
 //! case (ALLOW) runs exactly the read-only commands with the hardened ssh options.
 
 use super::*;
@@ -45,12 +45,15 @@ fn ran(code: i32, out: &str) -> Ran {
 }
 
 /// A recording runner: nv-stxctl answers `session`, ssh-keyscan offers two keys, ssh-keygen fingerprints the pinned
-/// key as `pinned_fp`, ssh answers `state` for the state file and a line for the rest.
+/// key as `pinned_fp`, ssh answers `state` for the state file, `restart` for the restart, `active` for the
+/// after-check and a line for the rest.
 struct Fake {
     calls: Vec<(String, Vec<String>)>,
     session: Value,
     pinned_fp: String,
     state: Ran,
+    restart: Ran,
+    active: Ran,
     /// The known_hosts file's content at the first ssh call.
     known_hosts: Option<String>,
 }
@@ -67,6 +70,8 @@ impl Fake {
                 "management_key_fingerprint": "nvfp1:abc"})
                 .to_string(),
             ),
+            restart: ran(0, ""),
+            active: ran(0, "active\n"),
             known_hosts: None,
         }
     }
@@ -122,10 +127,11 @@ impl Runner for Fake {
                         .unwrap();
                     self.known_hosts = Some(std::fs::read_to_string(kh).unwrap());
                 }
-                if args.last().is_some_and(|c| c == CAT_STATE) {
-                    self.state.clone()
-                } else {
-                    ran(0, "output\n")
+                match args.last().map(String::as_str) {
+                    Some(CAT_STATE) => self.state.clone(),
+                    Some(RESTART) => self.restart.clone(),
+                    Some(IS_ACTIVE) => self.active.clone(),
+                    _ => ran(0, "output\n"),
                 }
             }
             other => panic!("unexpected program {other}"),
@@ -149,6 +155,7 @@ fn key_file(name: &str, mode: u32) -> PathBuf {
 
 fn args(name: &str) -> RecoverArgs {
     RecoverArgs {
+        action: OsAction::Inspect,
         session: ds(),
         card: card(),
         host: "bf3".to_owned(),
@@ -509,7 +516,21 @@ fn parse_takes_the_documented_flags_only() {
         "/k",
     ];
     let a = parse_recover(&v(&base)).unwrap();
-    assert_eq!((a.host.as_str(), a.port, a.profile), ("bf3", 2222, None));
+    assert_eq!(
+        (a.action, a.host.as_str(), a.port, a.profile),
+        (OsAction::Inspect, "bf3", 2222, None)
+    );
+    let restart: Vec<String> = v(&base)
+        .into_iter()
+        .map(|w| {
+            if w == "--inspect" {
+                "--restart".to_owned()
+            } else {
+                w
+            }
+        })
+        .collect();
+    assert_eq!(parse_recover(&restart).unwrap().action, OsAction::Restart);
     let mut j = v(&base);
     j.extend(v(&["--json", "--profile", "pdk"]));
     assert_eq!(parse_recover(&j).unwrap().profile.as_deref(), Some("pdk"));
@@ -527,9 +548,14 @@ fn parse_takes_the_documented_flags_only() {
                 "/k",
             ]),
         ),
-        ("--restart", {
+        ("both --inspect and --restart", {
             let mut x = v(&base);
             x.push("--restart".into());
+            x
+        }),
+        ("--inspect twice", {
+            let mut x = v(&base);
+            x.push("--inspect".into());
             x
         }),
         (
@@ -616,4 +642,128 @@ fn parse_takes_the_documented_flags_only() {
     );
     assert_eq!(host_port("192.0.2.7"), Some(("192.0.2.7".to_owned(), 22)));
     assert_eq!(host_port("bf3 x"), None);
+}
+
+/// A session whose scope allows `actions`.
+fn session_allowing(actions: &[&str]) -> Value {
+    let mut s = session();
+    s["ssh_recovery"]["actions"] = json!(actions);
+    s
+}
+
+/// `args` for a restart.
+fn restart_args(name: &str) -> RecoverArgs {
+    RecoverArgs {
+        action: OsAction::Restart,
+        ..args(name)
+    }
+}
+
+/// The `os-actions report` call's `--action` value, if one was made.
+fn recorded_action(f: &Fake) -> Option<String> {
+    f.calls
+        .iter()
+        .find(|(p, a)| p == "nv-stxctl" && a.iter().any(|w| w == "report"))
+        .and_then(|(_, a)| {
+            a.iter()
+                .position(|w| w == "--action")
+                .and_then(|i| a.get(i + 1).cloned())
+        })
+}
+
+/// ALLOW (task 4): a scope allowing restart, on a card whose supervision state verifies, runs exactly the state read,
+/// a status, the profile's restart and an is-active check, records `restart`, and reports the volatile context lost.
+#[test]
+fn allow_restart_runs_only_the_profiles_restart_and_records_it() {
+    let a = restart_args("restart-ok");
+    let mut f = Fake::new(session_allowing(&["restart"]));
+    let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+    cleanup(&a);
+    assert!(out.failure.is_none(), "{:?}", out.failure);
+    assert_eq!(f.remote_commands(), [CAT_STATE, STATUS, RESTART, IS_ACTIVE]);
+    assert_eq!(recorded_action(&f).as_deref(), Some("restart"));
+    assert_eq!(out.report["action"], "restart");
+    assert_eq!(out.report["node_verified"], true);
+    assert_eq!(out.report["after"]["active_state"], "active");
+    assert!(
+        out.report["volatile_context"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("lost")),
+        "{}",
+        out.report
+    );
+    assert_eq!(out.report["os_action"]["recorded"], true);
+}
+
+/// DENY (task 4): a scope that allows inspect only refuses a restart before ssh runs.
+#[test]
+fn deny_restart_when_the_scope_allows_inspect_only() {
+    let a = restart_args("restart-scope");
+    let mut f = Fake::new(session());
+    let e = run_recover(&a, &mut f, NOW_MS).unwrap_err();
+    cleanup(&a);
+    assert_eq!(e.kind, ErrorKind::PermissionDenied, "{e}");
+    assert!(e.detail.contains("does not allow restart"), "{e}");
+    assert!(f.ssh_calls().is_empty(), "{:?}", f.calls);
+}
+
+/// DENY (task 4): a card whose identity is unproven (no state file) or does not match (another management key) is
+/// never restarted, and nothing is recorded.
+#[test]
+fn deny_restart_on_an_unproven_or_mismatched_card() {
+    for (what, state, want) in [
+        ("no state file", ran(1, ""), vec![CAT_STATE, LIST_UNITS]),
+        (
+            "another management key",
+            ran(
+                0,
+                &json!({"node_id": card(), "mode": "development", "development_epoch": "3",
+                    "management_key_fingerprint": "nvfp1:zzz"})
+                .to_string(),
+            ),
+            vec![CAT_STATE],
+        ),
+    ] {
+        let a = restart_args("restart-unproven");
+        let mut f = Fake::new(session_allowing(&["inspect", "restart"]));
+        f.state = state;
+        let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+        cleanup(&a);
+        assert_eq!(
+            out.failure.as_ref().map(|x| x.kind),
+            Some(ErrorKind::PermissionDenied),
+            "{what}"
+        );
+        assert_eq!(f.remote_commands(), want, "{what}");
+        assert_eq!(recorded_action(&f), None, "{what}");
+        assert_eq!(out.report["os_action"]["recorded"], false, "{what}");
+    }
+}
+
+/// A restart that fails (sudo wants a password) or leaves the unit inactive is a failure, and the attempt is still
+/// recorded: it reached the card.
+#[test]
+fn a_failed_restart_is_reported_and_still_recorded() {
+    for (what, restart, active) in [
+        ("sudo refused", ran(1, ""), ran(3, "inactive\n")),
+        ("unit not active", ran(0, ""), ran(3, "activating\n")),
+    ] {
+        let a = restart_args("restart-fail");
+        let mut f = Fake::new(session_allowing(&["restart"]));
+        f.restart = restart;
+        f.active = active;
+        let out = run_recover(&a, &mut f, NOW_MS).unwrap();
+        cleanup(&a);
+        assert_eq!(
+            out.failure.as_ref().map(|x| x.kind),
+            Some(ErrorKind::DependencyUnavailable),
+            "{what}"
+        );
+        assert_eq!(
+            f.remote_commands(),
+            [CAT_STATE, STATUS, RESTART, IS_ACTIVE],
+            "{what}"
+        );
+        assert_eq!(recorded_action(&f).as_deref(), Some("restart"), "{what}");
+    }
 }
