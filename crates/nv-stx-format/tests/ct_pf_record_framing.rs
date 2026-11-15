@@ -856,3 +856,309 @@ mod chunk_link {
         }
     }
 }
+
+/// S4.12b C0 (SEAM-04 §3.12; the SEAM-04 owner's q125 and format-advance rulings, 15 November 2026): kind-3 parity
+/// records with `EC_FRAGMENT` (0x0004) and `EC_ESCROW` (0x000B).
+mod ec_fragment {
+    use super::*;
+
+    fn tlv(typ: u16, flags: u16, value: Vec<u8>) -> Tlv {
+        Tlv { typ, flags, value }
+    }
+
+    /// Without `ec-provisional` a kind-3 header cannot be encoded: its `EC_FRAGMENT` is unsupported.
+    #[cfg(not(feature = "ec-provisional"))]
+    #[test]
+    fn without_the_feature_a_parity_record_is_unsupported() {
+        let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+            .unwrap();
+        let mut h = d.header.clone();
+        h.required_features |= REQ_EC_FRAGMENT;
+        h.tlvs
+            .push(tlv(TLV_EC_FRAGMENT, TLV_CRITICAL, vec![0x11; 56]));
+        let e = encode_record_prefix(&h, &d.block_crcs, &V1Codes).unwrap_err();
+        assert_eq!(e.code(), "PF_FORMAT_UNSUPPORTED");
+    }
+
+    #[cfg(feature = "ec-provisional")]
+    mod with_feature {
+        use super::*;
+        use nv_stx_format::ec_fragment::{
+            EcFragment, EscrowEntry, STORAGE_FORMAT_V2, decode_escrow, encode_escrow,
+        };
+        use nv_stx_format::stripe::{
+            CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+        };
+
+        const FRAG: u64 = 8192;
+
+        fn frag(k: u8, m: u8, index: u8) -> EcFragment {
+            EcFragment {
+                stripe_id: [0x5A; 16],
+                coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
+                coding_matrix_version: CODING_MATRIX_VERSION_1,
+                k,
+                m,
+                fragment_index: index,
+                stripe_data_length: FRAG * u64::from(k) - 100,
+                fragment_length: FRAG,
+                stripe_generation: 1,
+                topology_generation: 1,
+            }
+        }
+
+        /// One sealed data member's escrow: its ID, an AES-GCM code and the four sealing TLVs in CP-011's order.
+        fn member(tag: u8) -> EscrowEntry {
+            EscrowEntry {
+                record_id: [tag; 16],
+                encryption_code: 0x0202,
+                encryption_version: 1,
+                tlvs: vec![
+                    tlv(
+                        TLV_PROFILE_CONTEXT,
+                        TLV_CRITICAL | TLV_IN_AAD,
+                        vec![tag; 40],
+                    ),
+                    tlv(TLV_KEY_CONTEXT, TLV_CRITICAL | TLV_IN_AAD, vec![tag; 40]),
+                    tlv(TLV_AEAD_PARAMS, TLV_CRITICAL, vec![tag; 32]),
+                    tlv(TLV_WRAPPED_DEK, TLV_CRITICAL, vec![tag; 76]),
+                ],
+            }
+        }
+
+        fn members(k: u8) -> Vec<EscrowEntry> {
+            (1..=k).map(member).collect()
+        }
+
+        /// A raw parity record (fragment 4 of a 4+2 stripe), optionally with an escrow value, and its block table.
+        fn parity(escrow: Option<Vec<u8>>) -> (RecordHeaderV1, Vec<u32>) {
+            let d = decode_record_prefix(&valid_prefix().bytes, &V1Codes, DecodeOptions::default())
+                .unwrap();
+            let mut h = d.header.clone();
+            h.kind = RecordKind::EcFragment;
+            h.required_features = REQ_EC_FRAGMENT;
+            h.encryption_code = ENCRYPTION_NONE;
+            h.compression_code = COMPRESSION_NONE;
+            h.tlvs.retain(|t| t.typ == TLV_PROFILE_CONTEXT);
+            h.tlvs.push(tlv(
+                TLV_EC_FRAGMENT,
+                TLV_CRITICAL,
+                frag(4, 2, 4).encode().unwrap(),
+            ));
+            if let Some(e) = escrow {
+                h.tlvs.push(tlv(TLV_EC_ESCROW, TLV_CRITICAL, e));
+            }
+            h.stored_length = FRAG;
+            h.logical_length = FRAG;
+            let crcs = block_crcs(&vec![0u8; FRAG as usize], h.check_block_size).unwrap();
+            (h, crcs)
+        }
+
+        fn code(h: &RecordHeaderV1, crcs: &[u32]) -> Option<&'static str> {
+            encode_record_prefix(h, crcs, &V1Codes)
+                .err()
+                .map(|e| e.code())
+        }
+
+        /// ALLOW: a raw parity record round-trips with and without the escrow of its four sealed members, CRC-covered,
+        /// and the escrow decodes back to the members in order. The constant is the owner's `StorageFormatVersion` 2.
+        #[test]
+        fn a_parity_record_round_trips_with_and_without_the_escrow() {
+            assert_eq!(STORAGE_FORMAT_V2, 2);
+            let escrow = encode_escrow(&members(4)).unwrap();
+            assert_eq!(decode_escrow(&escrow).unwrap(), members(4));
+            for e in [None, Some(escrow)] {
+                let (h, crcs) = parity(e);
+                let (bytes, _) = encode_record_prefix(&h, &crcs, &V1Codes).unwrap();
+                let d = decode_record_prefix(&bytes, &V1Codes, DecodeOptions::default()).unwrap();
+                assert_eq!(d.header, h);
+                assert_eq!(d.header.kind.code(), 3);
+                let ec = d
+                    .header
+                    .tlvs
+                    .iter()
+                    .find(|t| t.typ == TLV_EC_FRAGMENT)
+                    .unwrap();
+                assert_eq!(EcFragment::decode(&ec.value).unwrap(), frag(4, 2, 4));
+            }
+        }
+
+        /// DENY (`PF_FORMAT_UNSUPPORTED`): every placement or shape rule of kind 3, `EC_FRAGMENT` and `EC_ESCROW`,
+        /// including the owner's DENY that 0x000B on a kind-1 record is unsupported.
+        #[test]
+        fn every_misplaced_or_malformed_ec_record_is_refused() {
+            let escrow = || encode_escrow(&members(4)).unwrap();
+            let ok = || parity(Some(escrow()));
+            let mut cases: Vec<(&str, RecordHeaderV1, Vec<u32>)> = Vec::new();
+            let mut add = |why: &'static str, f: &dyn Fn(&mut RecordHeaderV1)| {
+                let (mut h, c) = ok();
+                f(&mut h);
+                cases.push((why, h, c));
+            };
+            add("kind 3 without the EC_FRAGMENT bit", &|h| {
+                h.required_features = 0
+            });
+            add("kind 3 without EC_FRAGMENT", &|h| {
+                h.tlvs
+                    .retain(|t| t.typ != TLV_EC_FRAGMENT && t.typ != TLV_EC_ESCROW)
+            });
+            add("EC_FRAGMENT and its bit on kind 1", &|h| {
+                h.kind = RecordKind::DataChunk
+            });
+            add("EC_ESCROW on kind 1", &|h| {
+                h.kind = RecordKind::DataChunk;
+                h.required_features = 0;
+                h.tlvs.retain(|t| t.typ != TLV_EC_FRAGMENT);
+            });
+            add("EC_FRAGMENT not critical", &|h| {
+                h.tlvs
+                    .iter_mut()
+                    .find(|t| t.typ == TLV_EC_FRAGMENT)
+                    .unwrap()
+                    .flags = 0
+            });
+            add("EC_ESCROW in the AAD", &|h| {
+                h.tlvs
+                    .iter_mut()
+                    .find(|t| t.typ == TLV_EC_ESCROW)
+                    .unwrap()
+                    .flags = TLV_CRITICAL | TLV_IN_AAD
+            });
+            add("EC_FRAGMENT twice", &|h| {
+                let t = h
+                    .tlvs
+                    .iter()
+                    .find(|t| t.typ == TLV_EC_FRAGMENT)
+                    .unwrap()
+                    .clone();
+                h.tlvs.push(t);
+            });
+            add("a data fragment index on kind 3", &|h| {
+                h.tlvs
+                    .iter_mut()
+                    .find(|t| t.typ == TLV_EC_FRAGMENT)
+                    .unwrap()
+                    .value[22] = 0 // fragment_index 0: a data index, which the encoder never writes
+            });
+            add("an unknown coding scheme", &|h| {
+                let t = h
+                    .tlvs
+                    .iter_mut()
+                    .find(|t| t.typ == TLV_EC_FRAGMENT)
+                    .unwrap();
+                t.value[16] = 0x02;
+            });
+            add("a length other than fragment_length", &|h| {
+                h.stored_length = FRAG - 8;
+                h.logical_length = FRAG - 8;
+            });
+            add("an escrow of three members for k = 4", &|h| {
+                h.tlvs
+                    .iter_mut()
+                    .find(|t| t.typ == TLV_EC_ESCROW)
+                    .unwrap()
+                    .value = encode_escrow(&members(3)).unwrap()
+            });
+            add("compressed parity", &|h| {
+                h.compression_code = 0x0102;
+                h.required_features |= REQ_COMPRESSED;
+            });
+            for (why, h, crcs) in &cases {
+                let crcs = if h.stored_length == FRAG {
+                    crcs.clone()
+                } else {
+                    block_crcs(&vec![0u8; h.stored_length as usize], h.check_block_size).unwrap()
+                };
+                assert_eq!(code(h, &crcs), Some("PF_FORMAT_UNSUPPORTED"), "{why}");
+            }
+            // sealed parity: the suite, its bit and the key TLVs present, still refused
+            let (mut h, crcs) = ok();
+            h.encryption_code = 0x0202;
+            h.required_features |= REQ_ENCRYPTED;
+            for t in member(9).tlvs.into_iter().skip(1) {
+                h.tlvs.push(t);
+            }
+            assert_eq!(
+                code(&h, &crcs),
+                Some("PF_FORMAT_UNSUPPORTED"),
+                "sealed parity"
+            );
+        }
+
+        /// DENY: every malformed escrow value is refused by the codec, and an encoder never writes one.
+        #[test]
+        fn every_malformed_escrow_value_is_refused() {
+            let good = encode_escrow(&members(2)).unwrap();
+            let unsupported = |v: &[u8]| {
+                decode_escrow(v).map(|_| ()).map_err(|e| e.code()) == Err("PF_FORMAT_UNSUPPORTED")
+            };
+            let mut version = good.clone();
+            version[0] = 2;
+            let mut none = good.clone();
+            none[1] = 0;
+            let mut reserved = good.clone();
+            reserved[3] = 1;
+            let mut trailing = good.clone();
+            trailing.extend_from_slice(&[0; 8]);
+            let truncated = good[..good.len() - 8].to_vec();
+            for (why, v) in [
+                ("unknown version", version),
+                ("no member", none),
+                ("reserved byte", reserved),
+                ("bytes after the last member", trailing),
+                ("truncated", truncated),
+            ] {
+                assert!(unsupported(&v), "{why}");
+            }
+            let mut zero = members(2);
+            zero[0].record_id = [0; 16];
+            let mut repeated = members(2);
+            repeated[1].record_id = repeated[0].record_id;
+            let mut raw = members(2);
+            raw[0].encryption_code = ENCRYPTION_NONE;
+            let mut no_dek = members(2);
+            no_dek[0].tlvs.retain(|t| t.typ != TLV_WRAPPED_DEK);
+            let mut two_aead = members(2);
+            let a = two_aead[0].tlvs[2].clone();
+            two_aead[0].tlvs.push(a);
+            let mut physical = members(2);
+            physical[0]
+                .tlvs
+                .push(tlv(TLV_SEGMENT_BINDING, TLV_CRITICAL, vec![1; 16]));
+            let mut not_in_aad = members(2);
+            not_in_aad[0]
+                .tlvs
+                .push(tlv(0x0123, TLV_CRITICAL, vec![1; 8]));
+            let mut nested = members(2);
+            nested[0]
+                .tlvs
+                .push(tlv(TLV_EC_ESCROW, TLV_CRITICAL | TLV_IN_AAD, vec![1; 8]));
+            let mut wrong_flags = members(2);
+            wrong_flags[0].tlvs[3].flags = TLV_CRITICAL | TLV_IN_AAD;
+            for (why, m) in [
+                ("zero record ID", zero),
+                ("repeated record ID", repeated),
+                ("an unencrypted member", raw),
+                ("no WRAPPED_DEK", no_dek),
+                ("AEAD_PARAMS twice", two_aead),
+                ("a physical TLV", physical),
+                ("a TLV outside the AAD", not_in_aad),
+                ("a nested escrow", nested),
+                ("WRAPPED_DEK in the AAD", wrong_flags),
+            ] {
+                assert_eq!(
+                    encode_escrow(&m).map(|_| ()).map_err(|e| e.code()),
+                    Err("PF_FORMAT_UNSUPPORTED"),
+                    "{why}"
+                );
+            }
+            // ALLOW: an extra IN_AAD TLV (one the member's AAD needs) is escrowed in header order
+            let mut extra = members(2);
+            extra[0]
+                .tlvs
+                .insert(2, tlv(0x0123, TLV_CRITICAL | TLV_IN_AAD, vec![7; 12]));
+            let v = encode_escrow(&extra).unwrap();
+            assert_eq!(decode_escrow(&v).unwrap(), extra);
+        }
+    }
+}
