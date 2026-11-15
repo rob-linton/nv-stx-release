@@ -3088,12 +3088,23 @@ async fn assert_striped(
     stripes: usize,
     sealed_groups: Option<&[[u8; 32]]>,
 ) {
-    assert_stripes(bed, md, ready, body, stripes, 4, &EngineLimits::DEFAULT).await;
+    assert_stripes(
+        bed,
+        md,
+        ready,
+        body,
+        stripes,
+        4,
+        &EngineLimits::DEFAULT,
+        sealed_groups,
+    )
+    .await;
 }
 
 /// [`assert_striped`] for a layout `k + m` with `m` = the bed's pools beyond `k` (data record `i` on pool `i mod k`,
 /// parity `i` on pool `k + i`), cut from engine `limits`; bytes stored `(k + m) / k` of the body by the receipts and by
 /// the non-zero bytes on disk (and, at the product's record size, by the files' lengths as A1 measured).
+#[allow(clippy::too_many_arguments)]
 async fn assert_stripes(
     bed: &Bed,
     md: &Mem,
@@ -3102,6 +3113,7 @@ async fn assert_stripes(
     stripes: usize,
     k8: u8,
     limits: &EngineLimits,
+    sealed_groups: Option<&[[u8; 32]]>,
 ) {
     let k = usize::from(k8);
     let n = bed.pools.len();
@@ -3773,7 +3785,7 @@ async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with
         (20, 10),
         "20 data and 10 parity records"
     );
-    assert_striped(&bed, &md, &ready, &body, 5).await;
+    assert_striped(&bed, &md, &ready, &body, 5, None).await;
     assert_chunked(&md, 20, 2);
     reads_striped(&bed, md, &req, &body, 5).await;
 }
@@ -3860,7 +3872,7 @@ async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_
     let body = body_of((10 << 20) + 7);
     let (md, req, ready) = put_coded(&bed, b"s412b-a2-5p2", &body, 0xC3, 5, &limits).await;
     assert_eq!(ready.receipts().len(), 45);
-    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits).await;
+    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits, None).await;
     assert_chunked(&md, 45, 3);
     let engine3 = engine(&bed, rows_copy(&md));
     reads_stripes(&bed, md, &req, &body, 9, 5).await;
