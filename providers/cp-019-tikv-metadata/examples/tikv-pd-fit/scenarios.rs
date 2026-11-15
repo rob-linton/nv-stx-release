@@ -70,6 +70,9 @@
 //!   with the same builders: `MD_INDEX_NOT_READY` until `Ready`; inclusive bounds in (size, key) order; paging inside
 //!   one size; DENY + ALLOW of hits, count and facet; an overwritten version's old size and a deleted object's stored
 //!   entry are never hits; the consumer's removal deletes the entry.
+//! - S42 (S6.23 J1; bed + test-doubles builds): a window listing committed inside a DeleteBucket transaction (after its
+//!   start, before its reads) makes it refuse or conflict, never commit `Deleting`; drained, it commits; a listing of
+//!   the `Deleting` bucket is refused.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -192,6 +195,15 @@ fn ids<T>(r: Result<T, impl std::fmt::Debug>, what: &str) -> Result<T, String> {
 }
 
 fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
+    scope_for(tenant, namespace, None)
+}
+
+/// [`scope`] as a `BucketAdmin` scope of operation `op` when it is given (`MetadataScope::for_test`).
+fn scope_for(
+    tenant: u8,
+    namespace: u8,
+    bucket_admin: Option<nv_stx_types::context::OperationCode>,
+) -> Result<MetadataScope, String> {
     let t = ids(TenantId::from_bytes([tenant; 16]), "tenant")?;
     Ok(MetadataScope::for_test(TestScopeParts {
         tenant: t,
@@ -209,7 +221,7 @@ fn scope(tenant: u8, namespace: u8) -> Result<MetadataScope, String> {
         policy_generation: PolicyGeneration::new(4).ok_or("policy generation")?,
         namespace_epoch: NamespaceEpoch::new(2).ok_or("namespace epoch")?,
         deadline: Deadline::after(Instant::now(), Duration::from_secs(60)),
-        bucket_admin: None,
+        bucket_admin,
     }))
 }
 
@@ -3229,6 +3241,12 @@ pub(crate) async fn run(
         "s32_bed_replay_reads",
         s32_bed_replay_reads(auth, raw, bucket, &g1).await,
     ));
+    // S42 (S6.23 J1): a joiner's window listing against DeleteBucket, the listing committed inside its transaction
+    #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+    out.push((
+        "s42_listing_vs_delete_bucket",
+        Box::pin(s42_listing_vs_delete_bucket(auth, raw)).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
@@ -3996,6 +4014,162 @@ async fn s31_crashed_publication_locks(
     Ok(())
 }
 
+/// S42 (S6.23 J1, nv-stx3's SEAM-11 condition 4 by conflict): a window listing by a node the bed's holders do not name
+/// (a joiner, J) against a DeleteBucket by node M, in the run's own namespace `0x42` with a bucket, a name and node IDs
+/// drawn for the run.
+/// - DENY (the exact interleaving): M's DeleteBucket transaction begins (start timestamp taken); J's listing then adds
+///   the bucket (CP-019 `bed_put_node_window`: the bucket record read for update, a Lock write, J1a) and commits; then
+///   the DeleteBucket runs and must refuse (`MD_BUCKET_NOT_EMPTY`, J1b's scan after its bucket lock) or conflict
+///   (`MD_CONFLICT`), and never commits `Deleting`.
+/// - ALLOW: J's row drained (lists nothing), the same DeleteBucket commits, which also proves the DENY left the bucket
+///   `Active` (a `Deleting` bucket is `ERR_CONCEALED_NOT_FOUND`).
+/// - DENY: a listing of the `Deleting` bucket afterwards is refused (`ERR_CONCEALED_NOT_FOUND`) and writes nothing.
+///
+/// J's row is removed at the end.
+#[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
+async fn s42_listing_vs_delete_bucket(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::bucket_admin::{
+        CreateBucketRequest, DeleteBucketRequest, create_bucket, delete_bucket_fenced,
+        delete_bucket_fenced_racing,
+    };
+    use nv_stx_metadata::authority::{
+        NamespaceKey, NodeWindowKey, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
+    };
+    use nv_stx_metadata::records::node_window::NodeWindow;
+    use nv_stx_types::id::{BucketEncryptionProfileId, NodeId, SecurityDomainId};
+    let code = |e: &MdError| format!("{:?}", e.code());
+    let c = scope_for(1, 0x42, Some(OP_CREATE_BUCKET))?;
+    let d = scope_for(1, 0x42, Some(OP_DELETE_BUCKET))?;
+    let ns = nv_stx_types::NamespaceScope {
+        tenant: d.tenant_id().ok_or("tenant")?,
+        namespace: d.namespace_id().ok_or("namespace")?,
+    };
+    let me = ids(NodeId::from_bytes(run_bytes(0x4D)?), "node M")?;
+    let j = ids(NodeId::from_bytes(run_bytes(0x4A)?), "node J")?;
+    let b = ids(BucketId::from_bytes(run_bytes(0x42)?), "bucket")?;
+    let name: String = b
+        .as_bytes()
+        .iter()
+        .skip(2)
+        .take(6)
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let name = format!("s42-{name}");
+    step_ok(
+        Box::pin(create_bucket(
+            auth,
+            &CreateBucketRequest {
+                scope: &c,
+                bucket: b,
+                name: name.as_bytes(),
+                encryption_profile: ids(
+                    BucketEncryptionProfileId::from_bytes([0x40; 16]),
+                    "profile",
+                )?,
+                security_domain: ids(SecurityDomainId::from_bytes([0x41; 16]), "domain")?,
+                created_at_ns: 1_700_000_000_000_000_000,
+                commit_id: ids(CommitId::from_bytes(run_bytes(0xC1)?), "commit")?,
+                object_lock: None,
+            },
+        ))
+        .await,
+        "create",
+    )?;
+    let row = |buckets: Vec<Vec<u8>>, s: u64| NodeWindow {
+        node: j.as_bytes().to_vec(),
+        s,
+        mark: 1,
+        buckets,
+        epoch: 1,
+        seen: 0,
+        features: 0,
+    };
+    let del = |cid: [u8; 16]| -> Result<DeleteBucketRequest<'_>, String> {
+        Ok(DeleteBucketRequest {
+            scope: &d,
+            bucket: b,
+            commit_id: ids(CommitId::from_bytes(cid), "commit")?,
+        })
+    };
+    let jkey = NodeWindowKey { node: j }
+        .encode_in(&ns)
+        .map_err(|e| format!("key: {}", code(&e)))?;
+    let result: Result<(), String> = async {
+        // DENY: the listing commits after the DeleteBucket began and before it reads or commits anything
+        let listed = std::sync::Mutex::new(None);
+        let racer = async {
+            let r = auth
+                .bed_put_node_window(&ns, &row(vec![b.as_bytes().to_vec()], 10), None)
+                .await;
+            *listed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+        };
+        let first = del(run_bytes(0xD1)?)?;
+        let got = Box::pin(delete_bucket_fenced_racing(
+            auth,
+            &first,
+            &[],
+            Some(me),
+            racer,
+        ))
+        .await;
+        let rev = match listed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(Ok(rev)) => rev,
+            Some(Err(e)) => return Err(format!("the racing listing did not commit: {}", code(&e))),
+            None => return Err("the racing listing never ran".into()),
+        };
+        match got {
+            Err(e) if e.code() == md::MD_BUCKET_NOT_EMPTY || e.code() == md::MD_CONFLICT => {}
+            Err(e) => {
+                return Err(format!(
+                    "DeleteBucket after the racing listing: {}",
+                    code(&e)
+                ));
+            }
+            Ok(_) => {
+                return Err(
+                    "DeleteBucket committed Deleting under a listing committed inside it".into(),
+                );
+            }
+        }
+        // ALLOW: J's row drained, the DeleteBucket commits (so the DENY left the bucket Active)
+        let rev = auth
+            .bed_put_node_window(&ns, &row(Vec::new(), 11), Some(rev))
+            .await
+            .map_err(|e| format!("drain: {}", code(&e)))?;
+        let second = del(run_bytes(0xD2)?)?;
+        step_ok(
+            Box::pin(delete_bucket_fenced(auth, &second, &[], Some(me))).await,
+            "DeleteBucket after the drain",
+        )?;
+        // DENY: a listing of the Deleting bucket is refused and writes nothing
+        expect_code(
+            auth.bed_put_node_window(&ns, &row(vec![b.as_bytes().to_vec()], 12), Some(rev))
+                .await,
+            err::ERR_CONCEALED_NOT_FOUND,
+        )?;
+        let after = auth
+            .bed_node_window(&ns, j)
+            .await
+            .map_err(|e| format!("read J: {}", code(&e)))?;
+        match after {
+            Some((w, r)) if r == rev && w.buckets.is_empty() => Ok(()),
+            other => Err(format!("a refused listing wrote: {other:?}")),
+        }
+    }
+    .await;
+    raw_write(raw, jkey, None).await?;
+    result
+}
+
 /// S32 (the bench (A) crash replay, XO 9 November 2026), storage's crash-replay reads on real TiKV:
 /// - (A) `head_generations`: one batched read at one timestamp answers a published head's own generation and
 ///   `None` for an absent head (ALLOW); another namespace asking for the same bucket and key gets `None` (DENY);
@@ -4587,6 +4761,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
+            "s42_listing_vs_delete_bucket",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
