@@ -30,6 +30,9 @@ use crate::mgmt::cluster_session::{
     ClusterVerifier, Monotonic, OP_SESSION_RESOLVE, SupervisorStorageScc,
 };
 
+// S1.18 issuer (P4): the cluster realm's login, end to end on this module's stand-in storage
+mod login;
+
 const MINUTE_MS: u64 = 60_000;
 /// The session's authentication time, Unix ms.
 const T0: u64 = 1_800_000_000_000;
@@ -766,7 +769,7 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     let ask = |want: u16, n: usize| {
         for _ in 0..n {
             let (status, _, body) =
-                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                     patch_as(&h, Some(&bearer))
                 });
             assert_eq!(status, want, "{body}");
@@ -785,7 +788,7 @@ fn untrusted_time_warns_once_per_state_and_names_the_cause() {
     let passed = |n: usize| {
         for _ in 0..n {
             let (status, _, body) =
-                tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+                tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                     patch_as(&h, Some(&bearer))
                 });
             assert_reached_route(status, &body);
@@ -916,6 +919,46 @@ fn a_suspended_principal_and_a_moved_generation_answer_like_an_unknown_token() {
 /// Every event's level, target, message and fields as text (all levels).
 struct Capture(Arc<Mutex<String>>);
 
+impl Capture {
+    /// A capture into `log`, with [`interest_everywhere`] in force.
+    fn on(log: Arc<Mutex<String>>) -> Self {
+        interest_everywhere();
+        Self(log)
+    }
+}
+
+/// Harness: tracing caches each callsite's interest process-wide, computed for the dispatchers live when a thread
+/// first reaches it. A parallel test that reaches a callsite with no subscriber can cache it as never, so a scoped
+/// [`Capture`] later misses its event (seen once on the builder: the success `info!` absent from the log test's capture
+/// in a parallel run, present when the test ran alone; nv-stx-storage `exec::tests::Capture` records the same race).
+/// A process-wide default that keeps every callsite's interest on, and discards what no scoped subscriber takes, closes
+/// it; the scoped capture still sees exactly its own threads' events (the blocking pool inherits it per request).
+fn interest_everywhere() {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(Discard);
+    });
+    // a callsite cached before the default existed is recomputed with it
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// The process-wide default of [`interest_everywhere`]: interested in everything, keeps nothing.
+struct Discard;
+
+impl tracing::Subscriber for Discard {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 struct Fields<'a>(&'a mut String);
 impl tracing::field::Visit for Fields<'_> {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -994,7 +1037,7 @@ fn the_token_and_its_hash_never_reach_a_log() {
         let d = tmp("cluster-logs");
         let (h, _) = cluster_host(&d.0, 51, 0, LAUNCH, answer);
         let (status, _, body) =
-            tracing::subscriber::with_default(Capture(Arc::clone(&log)), || {
+            tracing::subscriber::with_default(Capture::on(Arc::clone(&log)), || {
                 patch_as(&h, Some(&bearer))
             });
         if want == 0 {

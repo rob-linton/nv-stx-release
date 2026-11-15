@@ -453,7 +453,8 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "data-path"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch
+        // boxed: clippy::large_futures measured this future at 16 KiB on the S4.21 branch, and first_tenant's realm
+        // start grows it further (train-20261114T234830Z)
         match Box::pin(start_and_serve(cfg, read)).await {
             Ok(()) => 0,
             Err(e) => {
@@ -997,6 +998,11 @@ pub(crate) async fn product_prestart(
                     service,
                     e.s1_boot(),
                     time,
+                    // S1.18 wiring: the realm confirm's realm ID derives only from this verified statement
+                    start
+                        .bootstrap
+                        .as_ref()
+                        .map(crate::product_start::Checked::digest),
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());

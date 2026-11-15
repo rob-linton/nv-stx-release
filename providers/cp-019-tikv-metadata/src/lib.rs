@@ -36,6 +36,9 @@ pub mod bucket_limits;
 /// (S1.23 P6) The metadata catalog: the one parser of the v1 stand-in document, and its root-signed product door.
 pub mod catalog;
 pub mod client;
+/// S1.18 cluster session issuer: the account lookup (`0x03` → `0x05` → `0x04` + `0x25`, one snapshot) and the session
+/// issue (`0x25` and `0x04` for update, then the `0x28` and `0x29` inserts, one transaction).
+pub mod cluster_issue;
 /// S1.18 cluster session verifier, step 3: the read-only `0x29` → `0x28` → `0x04` lookup of one access-token hash and
 /// its conversion to nv-stx-auth's cluster types.
 pub mod cluster_session;
@@ -48,6 +51,8 @@ pub mod first_tenant;
 pub mod gc_safepoint;
 /// S4.7 (WP-D3-07 task 2): the namespace SID realm, IdentityMapping `0x07`, owner-only (XO ruling (d)).
 pub mod identity_admin;
+/// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
+pub mod tenant_create;
 
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;

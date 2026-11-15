@@ -473,8 +473,9 @@ pub(crate) fn reresolve_id(request: &RequestId) -> [u8; 16] {
     }
 }
 
-/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time).
-fn storage_untrusted(answer: &DispatchResponse) -> bool {
+/// Whether `answer` is storage's own 503 `AUZ_TIME_UNTRUSTED` (it has no qualified time). The cluster login's lookup
+/// and issue read it too ([`super::cluster_login`]).
+pub(crate) fn storage_untrusted(answer: &DispatchResponse) -> bool {
     #[derive(serde::Deserialize)]
     struct P {
         detail_code: Option<String>,

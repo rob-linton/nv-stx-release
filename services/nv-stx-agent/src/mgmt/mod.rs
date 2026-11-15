@@ -13,6 +13,9 @@ pub(crate) mod claim_audit;
 // KMS 2e (ii-a2) pieces 4 and 5: a verified cluster session's ProductDispatch route to CP-023, and the relay of its
 // 0x0101 metadata.dispatch to storage
 pub(crate) mod cluster_dispatch;
+// S1.18 issuer (P4): agent.mgmt.cluster's password login, verified here and issued by storage over the SCC; attached
+// by the start-time realm confirm below
+pub(crate) mod cluster_login;
 // S1.18 step 5: agent.mgmt.cluster's cluster bearer check over storage's internal.auz.session_resolve (SCC)
 pub(crate) mod cluster_session;
 pub(crate) mod console;
@@ -56,11 +59,15 @@ pub(crate) mod metrics_read;
 pub(crate) mod observability;
 // S4.22 S1: the stored export-sink configuration, its 0x80B0 record and PUT/GET /v1/system/observability/config
 pub(crate) mod observability_store;
+// S4.22 S4: R2 audit delivery, the host's side: J1 batches for CP-006 and the 0x80B1 R2 cursor
+pub(crate) mod audit_export;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
 // S1.18 slice 1: the CP-023 provider supervisor behind the services list
 pub(crate) mod providers;
+// S1.18 wiring: the start-time product realm confirm that attaches cluster_login's ProductLogin
+pub(crate) mod realm_confirm;
 pub(crate) mod search;
 pub(crate) mod session;
 pub(crate) mod session_audit;
