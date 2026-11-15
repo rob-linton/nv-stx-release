@@ -471,6 +471,7 @@ mod keys;
 mod local;
 mod outcome;
 mod password;
+mod reauth;
 mod registry;
 mod release_keys;
 mod restart;
