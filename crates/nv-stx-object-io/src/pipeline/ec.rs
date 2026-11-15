@@ -13,11 +13,16 @@
 //! it reaches the engine as a [`ParityCoder`] the host injects. The one coding scheme is 0x8001, software Cauchy over
 //! GF(2^8)/0x11D, `OD-PF-14 provisional`: generic-host only, written and read only with the key on, replaceable at M2.
 //!
-//! Rob q125 (14 November 2026): anything this slice does not code (a body larger than `k` records of the record size,
-//! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed or
-//! stream-lane session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one
-//! copy: it is written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug
-//! with its [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
+//! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256`
+//! ([`ec_limits`]' even cut, [`EcRows::stripes`]). S4.12b A2: so is a body over one page (the stream lane, published in
+//! chunks of 16 records): each stripe's rows commit in the transaction of the chunk that holds its last data record.
+//!
+//! Rob q125 (14 November 2026): anything this slice does not code (a body of more records than its publication holds,
+//! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed
+//! session, a multipart part over one stripe, a node without `k + m` write pools) is never written as one copy: it is
+//! written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug with its
+//! [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
 //!
 //! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is; its stripe rows (the data entries' stripe, the
 //! parity entries and owners, the StripeDescriptor `0x25`) commit with its part (`super::multipart::commit_part`), and
@@ -31,7 +36,7 @@ use nv_stx_errors::NvStxError;
 use nv_stx_types::id::EcGroupId;
 
 use super::drive_io::{DriveId, DynDriveIo};
-use super::engine::EngineLimits;
+use super::engine::{EngineLimits, MAX_CHUNKED_RECORDS, MAX_INLINE_RECORDS};
 
 /// Buffers a PUT or GET lends to one [`ParityCoder`] call and gets back with its result: the fragments the coder reads
 /// (`inputs`) and the ones it writes (`outputs`), each its own allocation. Lent, never borrowed, so a coder behind the
@@ -120,8 +125,9 @@ pub enum EcPlain {
     TooSmall,
     /// The body is carried inline in its version (B4).
     Inline,
-    /// `ceil(len / k)` exceeds the record size (the GET slot) or SEAM-04's record payload bound: more than one stripe,
-    /// which is the next slice.
+    /// The body's stripes take more records than its publication can hold: more than one page under a configuration
+    /// narrower than the full page width (which never chunks), or more than [`MAX_CHUNKED_RECORDS`]. A body of several
+    /// stripes within one page (S4.12b A1), or over one page in chunks (A2, the stream lane), is coded ([`ec_limits`]).
     MultiStripe,
     /// The session is not a fresh whole-object body written as records on the shared lane (held, striped, a stream
     /// lane, already fed).
@@ -133,8 +139,25 @@ pub enum EcPlain {
     Pools,
 }
 
-/// The engine limits of a PUT of `len` bytes written as one stripe of `k` data records: record size
-/// `rs = ceil(len / k)`, so the body cuts into exactly `k` records; or why it is written plain under `limits`.
+/// The engine limits of a PUT of `len` bytes written as `n` stripes of `k` data records each (S4.12b A1), or why it is
+/// written plain under `limits`.
+///
+/// The cut rule (the even cut): with `slot` = the record size (the GET slot, at most SEAM-04's record payload bound),
+/// `n = ceil(len / (k × slot))` stripes and `n × k` records of one size `rs = ceil(len / (n × k))`, so `rs <= slot`. The
+/// engine cuts every record `rs` long but the last (one record size per object, [`super::engine::PutPlan`]), so each
+/// stripe's `k` members are non-empty, all `rs` long but the object's last record, which is the last member of the
+/// last stripe: exactly SEAM-04 §3.12's group cut (`stripe.rs`: every data member but the last is one whole fragment,
+/// the last is 1..=fragment_length). A tail is never left as a stripe of fewer than `k` bytes (review M-1: 16 MiB + 1
+/// at k = 4 cut as 4 MiB records leaves a 1-byte fifth record): every stripe is rebalanced to the same fragment length.
+/// Examples at k = 4 and 4 MiB records: 16 MiB + 1 is 2 stripes of 8 records of 2 MiB + 1 (the last 2 MiB - 6); 20 MiB
+/// is 2 stripes of 8 records of 2.5 MiB; 64 MiB is 4 stripes of 16 records of 4 MiB. With `n = 1` this is the one-stripe
+/// rule `rs = ceil(len / k)` unchanged.
+///
+/// S4.12b A2: the cut is the same across pages. A body of more records than one page holds (64 MiB + 1 at k = 4: 5
+/// stripes, 20 records of 3355444 bytes) takes the stream lane and is published in chunks of 16 records; each stripe's
+/// rows commit in the chunk of its last data record, so a stripe of a `k` that does not divide 16 spans two chunks
+/// (1 GiB at k = 5: 52 stripes, 260 records). Only the full page width chunks, and one ASSEMBLY root holds at most
+/// [`MAX_CHUNKED_RECORDS`] records: past either, [`EcPlain::MultiStripe`].
 ///
 /// # Errors
 /// The [`EcPlain`] reason.
@@ -146,12 +169,32 @@ pub fn ec_limits(len: u64, k: u8, limits: &EngineLimits) -> Result<EngineLimits,
     if len <= limits.inline_max {
         return Err(EcPlain::Inline);
     }
-    let rs = len.div_ceil(k64);
-    if rs > limits.record_size || rs > nv_stx_format::record::MAX_RECORD_PAYLOAD {
+    if u32::from(k) > limits.max_inline_records {
+        return Err(EcPlain::TooSmall);
+    }
+    // SEAM-05 INV-IO-40: checked u64 arithmetic throughout
+    let slot = limits
+        .record_size
+        .min(nv_stx_format::record::MAX_RECORD_PAYLOAD);
+    let stripe_bytes = k64.checked_mul(slot).ok_or(EcPlain::MultiStripe)?;
+    if stripe_bytes == 0 {
+        return Err(EcPlain::TooSmall);
+    }
+    let records = len
+        .div_ceil(stripe_bytes)
+        .checked_mul(k64)
+        .ok_or(EcPlain::MultiStripe)?;
+    // S4.12b A2: more records than one manifest page holds are published in chunks of MAX_INLINE_RECORDS (the stream
+    // lane), each stripe's rows in the chunk of its last data record; only the full page width chunks (`plan_put`), and
+    // one ASSEMBLY root holds at most MAX_CHUNKED_RECORDS
+    if records > u64::from(limits.max_inline_records)
+        && (limits.max_inline_records != MAX_INLINE_RECORDS || records > MAX_CHUNKED_RECORDS)
+    {
         return Err(EcPlain::MultiStripe);
     }
-    // the records `rs` cuts the body into: k exactly, or the body is too small for k fragments (e.g. 5 bytes in 4)
-    if len.div_ceil(rs) != k64 || u32::from(k) > limits.max_inline_records {
+    let rs = len.div_ceil(records);
+    // the records `rs` cuts the body into: n x k exactly, or the body is too small for its fragments (5 bytes in 4)
+    if len.div_ceil(rs) != records {
         return Err(EcPlain::TooSmall);
     }
     Ok(EngineLimits {
@@ -162,19 +205,34 @@ pub fn ec_limits(len: u64, k: u8, limits: &EngineLimits) -> Result<EngineLimits,
     })
 }
 
-/// What a finished EC PUT publishes beside its data records ([`super::put::PutReady::ec`]): the stripe's ID, its shape,
-/// the SEAM-04 §3.12 descriptor bytes and the parity records' receipts. Built only by the session that wrote them.
+/// What a finished EC PUT publishes beside its data records ([`super::put::PutReady::ec`]): its shape and its stripes
+/// in object order (S4.12b A1: one per `k` data records, data records `j × k..(j + 1) × k` in stripe `j`). Built only by
+/// the session that wrote them.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "ec-provisional"), allow(dead_code))]
 pub struct EcRows {
-    pub(crate) stripe_id: EcGroupId,
     pub(crate) k: u8,
     pub(crate) m: u8,
+    pub(crate) stripes: Vec<EcStripeRows>,
+}
+
+impl EcRows {
+    /// The stripes, in object order (never empty).
+    pub fn stripes(&self) -> &[EcStripeRows] {
+        &self.stripes
+    }
+}
+
+/// One stripe of an EC PUT: its ID, the SEAM-04 §3.12 descriptor bytes and its parity records' receipts.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(feature = "ec-provisional"), allow(dead_code))]
+pub struct EcStripeRows {
+    pub(crate) stripe_id: EcGroupId,
     pub(crate) descriptor: Vec<u8>,
     pub(crate) parity: Vec<DurabilityReceipt>,
 }
 
-impl EcRows {
+impl EcStripeRows {
     /// The stripe's ID (SEAM-02 `EcGroupId`).
     pub fn stripe_id(&self) -> EcGroupId {
         self.stripe_id
@@ -259,11 +317,81 @@ mod tests {
         assert_eq!(got.max_inline_records, l.max_inline_records);
         assert_eq!(ec_limits(0, 4, &l), Err(EcPlain::TooSmall));
         assert_eq!(ec_limits(1000, 4, &l), Err(EcPlain::Inline));
-        assert_eq!(ec_limits((16 << 20) + 1, 4, &l), Err(EcPlain::MultiStripe));
         assert!(ec_limits(16 << 20, 4, &l).is_ok());
+        // S4.12b A2: more than one page of stripes (20 records at k = 4, 20 at k = 5) is coded in chunks
+        assert_eq!(
+            ec_limits((64 << 20) + 1, 4, &l).unwrap().record_size,
+            ((64u64 << 20) + 1).div_ceil(20)
+        );
+        assert!(ec_limits(60 << 20, 5, &l).is_ok());
+        assert_eq!(
+            ec_limits((60 << 20) + 1, 5, &l).unwrap().record_size,
+            ((60u64 << 20) + 1).div_ceil(20)
+        );
+        // 1 GiB at k = 5 (5 does not divide 16): 52 stripes, 260 records of 4129777, the last one short
+        let g = ec_limits(1 << 30, 5, &l).unwrap().record_size;
+        assert_eq!((g, (1u64 << 30).div_ceil(g)), (4_129_777, 260));
+        // ... but only at the full page width (a narrower page never chunks), and within one ASSEMBLY root
+        let narrow = EngineLimits {
+            max_inline_records: 8,
+            ..l
+        };
+        assert!(ec_limits(32 << 20, 4, &narrow).is_ok());
+        assert_eq!(
+            ec_limits((32 << 20) + 1, 4, &narrow),
+            Err(EcPlain::MultiStripe)
+        );
+        let tiny_records = EngineLimits {
+            record_size: 1,
+            inline_max: 0,
+            ..l
+        };
+        assert!(ec_limits(MAX_CHUNKED_RECORDS, 4, &tiny_records).is_ok());
+        assert_eq!(
+            ec_limits(MAX_CHUNKED_RECORDS + 1, 4, &tiny_records),
+            Err(EcPlain::MultiStripe)
+        );
         // 5 bytes in 4 records of 2: only 3 records, not a stripe of 4
         let tiny = EngineLimits { inline_max: 0, ..l };
         assert_eq!(ec_limits(5, 4, &tiny), Err(EcPlain::TooSmall));
         assert_eq!(ec_limits(8, 4, &tiny).unwrap().record_size, 2);
+    }
+
+    /// S4.12b A1, the even cut (review M-1): a body of several stripes within one page cuts into `n × k` records of
+    /// one size, every stripe's `k` members non-empty and whole but the object's last; a tail is never a stripe of
+    /// fewer than `k` bytes. Checked against SEAM-04 §3.12's member rules for every stripe of each length.
+    #[test]
+    fn ec_limits_cut_several_stripes_evenly_with_no_short_stripe() {
+        let l = EngineLimits::DEFAULT;
+        let mib = 1u64 << 20;
+        for (len, stripes, rs) in [
+            (16 * mib + 1, 2u64, 2 * mib + 1),
+            (20 * mib, 2, 5 * mib / 2),
+            (32 * mib, 2, 4 * mib),
+            (33 * mib, 3, (33 * mib).div_ceil(12)),
+            (64 * mib - 1, 4, 4 * mib),
+            (64 * mib, 4, 4 * mib),
+            // S4.12b A2: over one page, the same cut (published in chunks of 16 records)
+            (64 * mib + 1, 5, (64 * mib + 1).div_ceil(20)),
+            (96 * mib + 1, 7, (96 * mib + 1).div_ceil(28)),
+            (1024 * mib, 64, 4 * mib),
+        ] {
+            let got = ec_limits(len, 4, &l).unwrap();
+            assert_eq!(got.record_size, rs, "{len}");
+            let records = len.div_ceil(rs);
+            assert_eq!(records, stripes * 4, "{len}: n x k records");
+            let last = len - (records - 1) * rs;
+            // per stripe (SEAM-04 §3.12): members 0..k-1 whole, the last 1..=rs; only the object's last record is short
+            assert!(last >= 1 && last <= rs, "{len}: last record {last}");
+            for j in 0..stripes {
+                let data: u64 = (0..4)
+                    .map(|i| if j * 4 + i + 1 == records { last } else { rs })
+                    .sum();
+                assert!(
+                    data > 3 * rs && data <= 4 * rs,
+                    "{len}: stripe {j} holds {data}"
+                );
+            }
+        }
     }
 }

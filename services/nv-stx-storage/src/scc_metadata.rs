@@ -5,8 +5,10 @@
 //!
 //! - **Socket**: `/run/nv-stx/supervisor/storage/supervisor.sock`, `AF_UNIX` `SOCK_SEQPACKET`, bound through the SEAM-12
 //!   `Binder` (registry row 0x0005, role `storage`) with group `nvstx-agent`; the release's `tmpfiles.d` creates
-//!   `supervisor/storage/` (0750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
-//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory.
+//!   `supervisor/storage/` (2750 `nvstx-storage:nvstx-agent`), and the `Binder` re-checks every directory from the
+//!   runtime directory down (SEAM-12 INV-NET-05). Nothing here creates a directory. The setgid bit makes the socket
+//!   born with group `nvstx-agent`, so the `Binder`'s chown to it needs no membership: `nvstx-storage` is no member of
+//!   `nvstx-agent`, and a 0750 directory made that chown `EPERM` (`SocketGroupDenied`, S1.18 B2).
 //! - **Peer**: after `accept`, the `SO_PEERCRED` uid must be the `nvstx-agent` account's (`/etc/passwd`, read once at
 //!   start), judged before any byte is read; a refused connection is closed unread. The origin a dispatch carries is
 //!   trusted only because this peer is the agent.
@@ -86,6 +88,55 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             role_binding::OP_ROLE_BINDING_REVOKE,
         ),
+        // (S4.18 B4) the backup-policy create, relayed by CP-005 only
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            backup_policy::CP_005,
+            backup_policy::OP_BACKUP_POLICY_CREATE,
+        ),
+        // (S4.18 B3a; nv-stx's verify-ids ruling (A)) the policy's IDs, read-only and owner-checked, relayed by CP-005
+        // only (the agent relays it only inside an open verify)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            policy_get::CP_005,
+            dispatch::OPERATION_BACKUP_POLICY_GET,
+        ),
+        // (S4.18 B3a) the repository read, relayed by CP-005 only inside an open verify; a dev-gate build only
+        #[cfg(feature = "dev-gate")]
+        (
+            nv_stx_mgmt_api::scc::HOST_METHOD_REPOSITORY_GET,
+            repository_get::CP_005,
+            dispatch::OPERATION_REPOSITORY_GET,
+        ),
+        // WP-D3-19 task 2 (XO ruling R, 14 November 2026): the tenant and namespace limits reads and the namespace
+        // change; a tenant's change is not served (no transactional tenant audit stream yet)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_LIMITS_UPDATE,
+        ),
+        // S4.19 slice (c): the namespace usage read (SEAM-21 owner ruling (B), 14 November 2026)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_NAMESPACE_USAGE_GET,
+        ),
+        // ... and the tenant's, the sum of its namespaces' (condition 4)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            limits::OP_TENANT_USAGE_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -164,11 +215,29 @@ impl SccLaunch {
             loaded_artifact_digest: self.digest.to_vec(),
             release_version: env!("CARGO_PKG_VERSION").to_owned(),
             // (S1.18 step 4) the Authorization role answers `internal.auz.session_resolve` (`scc_session`)
-            capabilities: vec![
-                HandlerRole::Metadata.capability(),
-                HandlerRole::Authorization.capability(),
-            ],
+            capabilities: capabilities(),
         }
+    }
+}
+
+/// What this build offers in `HelloAck.capabilities`: `mgmt-handler.v1:metadata`, and `dev.faults.v1` only in a
+/// `dev-failpoints` build (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2: a build without it never
+/// offers the capability).
+fn capabilities() -> Vec<String> {
+    #[cfg(feature = "dev-failpoints")]
+    {
+        vec![
+            HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
+            scc::CAP_DEV_FAULTS_V1.to_owned(),
+        ]
+    }
+    #[cfg(not(feature = "dev-failpoints"))]
+    {
+        vec![
+            HandlerRole::Metadata.capability(),
+            HandlerRole::Authorization.capability(),
+        ]
     }
 }
 
@@ -187,6 +256,9 @@ pub(crate) struct Session<'a, H: MetadataHandler + ?Sized> {
     handler: &'a H,
     opened: bool,
     parts: DispatchAssembler,
+    /// S2.13 PR-3: the SCC-armed failpoint registry (the process's; a test may hand its own).
+    #[cfg(feature = "dev-failpoints")]
+    faults: Arc<crate::exec::failpoint::DevFaults>,
 }
 
 impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
@@ -196,13 +268,34 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             handler,
             opened: false,
             parts: DispatchAssembler::new(dispatch::MAX_REQUEST_ENCODED_BYTES),
+            #[cfg(feature = "dev-failpoints")]
+            faults: crate::exec::failpoint::DevFaults::process(),
         }
+    }
+
+    /// The session over `faults` instead of the process's registry (tests).
+    #[cfg(all(test, feature = "dev-failpoints"))]
+    pub(crate) fn with_faults(mut self, faults: Arc<crate::exec::failpoint::DevFaults>) -> Self {
+        self.faults = faults;
+        self
     }
 
     /// Takes one received packet.
     pub(crate) fn on_packet(&mut self, packet: &[u8]) -> Next {
         let body = match scc::decode_packet(packet) {
             Ok(b) => b,
+            // the SEAM-17/19 owner's ruling, condition 2: a body this build does not know (an unknown tag; a build
+            // without dev-failpoints sees FaultArm and FaultDisarm so) on an open session is answered with a typed
+            // refusal, changes nothing and leaves the session open: never a silent no-op
+            Err(scc::SccRefusal::EmptyEnvelope) if self.opened => {
+                tracing::warn!(
+                    "SCC message of a kind this build does not know refused (ERR_UNSUPPORTED)"
+                );
+                return Next::Answer(vec![ScBody::FaultResult(scc::FaultResult::refused(
+                    Vec::new(),
+                    unsupported_name(),
+                ))]);
+            }
             Err(e) => {
                 tracing::warn!(refusal = %e, "SCC packet refused; supervisor connection closed");
                 return Next::Close("undecodable packet");
@@ -250,6 +343,15 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                     }
                 }
             }
+            // S2.13 PR-3 (dev-failpoints only): the agent decided; storage re-checks the form and its own compiled set
+            #[cfg(feature = "dev-failpoints")]
+            (true, ScBody::FaultArm(a)) => Next::Answer(vec![ScBody::FaultResult(
+                self.faults.arm(&a, std::time::Instant::now()),
+            )]),
+            #[cfg(feature = "dev-failpoints")]
+            (true, ScBody::FaultDisarm(d)) => Next::Answer(vec![ScBody::FaultResult(
+                self.faults.disarm(&d, std::time::Instant::now()),
+            )]),
             (true, _) => Next::Close("a message the role does not accept"),
         }
     }
@@ -298,7 +400,8 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             );
             return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
         }
-        // (S1.18 step 4) the Authorization role serves `internal.auz.session_resolve` alone; any other operation of the
+        // (S1.18 step 4; S4.21) the Authorization role serves `internal.auz.session_resolve` and `internal.auz.evaluate`
+        // alone; any other operation of the
         // role is unsupported, never a silent no-op, whatever its origin
         if handler_role == HandlerRole::Authorization
             && !crate::scc_session::served(&request.operation)
@@ -346,6 +449,11 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             None => Next::Close("a refusal that renders no problem document"),
         }
     }
+}
+
+/// `ERR_UNSUPPORTED`'s SEAM-20 name, for the typed refusal of an unknown body.
+fn unsupported_name() -> &'static str {
+    nv_stx_errors::registry::lookup(err::ERR_UNSUPPORTED).map_or("ERR_UNSUPPORTED", |e| e.name())
 }
 
 /// The registered code answering a refused part (§3.2.1: limits are `limit_exceeded`, too many open
@@ -566,6 +674,15 @@ pub(crate) struct ProductHandler {
     /// Storage's time evaluator, fed by the product start's sampler (XO ruling TT-A1): `internal.auz.session_resolve`'s
     /// qualified time.
     time: crate::time_sampler::TimeHandle,
+    /// (S4.18 B4) Storage's own local development switch for a `DevelopmentLoopback` backup destination
+    /// ([`backup_policy::backup_development`]); never a request field.
+    backup_development: bool,
+    /// (S4.18 B3a) The exec server's repository read; `None` serves no `repository.get` (refused).
+    #[cfg(feature = "dev-gate")]
+    repository: Option<Arc<dyn repository_get::RepositoryRead>>,
+    /// (S4.18 B3a) The host's admitted authorization providers for the repository read's decision.
+    #[cfg(feature = "dev-gate")]
+    authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     /// (S1.18 wiring) The payload digest of the bootstrap statement the product start verified
     /// (`product_start::Checked::digest`), the only source of `internal.auz.realm_confirm`'s realm ID; `None`: no
     /// statement, and every realm confirm is refused.
@@ -992,8 +1109,33 @@ impl ProductHandler {
             rt,
             boot_epoch,
             time,
+            backup_development: false,
+            #[cfg(feature = "dev-gate")]
+            repository: None,
+            #[cfg(feature = "dev-gate")]
+            authz: None,
             statement_digest: None,
         }
+    }
+
+    /// (S4.18 B3a) This handler serving `repository.get` through `reader`, deciding with `authz`.
+    #[cfg(feature = "dev-gate")]
+    #[must_use]
+    pub(crate) fn with_repository_reader(
+        mut self,
+        reader: Arc<dyn repository_get::RepositoryRead>,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
+    ) -> Self {
+        self.repository = Some(reader);
+        self.authz = authz;
+        self
+    }
+
+    /// (S4.18 B4) This handler with storage's own development switch for a backup destination set to `on`.
+    #[must_use]
+    pub(crate) fn with_backup_development(mut self, on: bool) -> Self {
+        self.backup_development = on;
+        self
     }
 
     /// (S1.18 wiring) The verified bootstrap statement's payload digest, the realm confirm's only realm source.
@@ -1223,6 +1365,14 @@ impl crate::scc_session::SessionResolveDeps for ProductHandler {
     fn live(&self) -> Result<Self::Live, ErrorCode> {
         Ok(session_live(&self.own, self.local))
     }
+    fn namespace_known(&self, scope: &nv_stx_types::NamespaceScope) -> bool {
+        use nv_stx_cp_019_tikv_metadata::lb_adapter::GuardStandIns as _;
+        // SEAM-03 OD-MD-29: the verified catalog answers only for the asked [tenant, namespace], as for #2308's grant
+        // SEAM-03 INV-MD-61 OD-MD-36: namespace-to-tenant comes from the stand-in until NamespaceOwnership has a body
+        // and a writer (nv-stx5's ruling, 15 Nov 2026); no stand-in or a namespace newer than the catalog is concealed,
+        // never an allow and never generation 0
+        self.stand_ins.namespace_authority(scope).is_some()
+    }
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
     }
@@ -1279,6 +1429,16 @@ impl MetadataHandler for ProductHandler {
             OP_PROFILE_UPDATE => self.update(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),
+            backup_policy::OP_BACKUP_POLICY_CREATE => self.create_backup_policy(&id, request),
+            dispatch::OPERATION_BACKUP_POLICY_GET => self.backup_policy_get(&id, request),
+            #[cfg(feature = "dev-gate")]
+            dispatch::OPERATION_REPOSITORY_GET => self.repository_get(&id, request),
+            limits::OP_TENANT_LIMITS_GET | limits::OP_NAMESPACE_LIMITS_GET => {
+                self.limits_get(&id, request)
+            }
+            limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
+            limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
+            limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1293,6 +1453,10 @@ impl MetadataHandler for ProductHandler {
             // (S1.18 wiring) the agent's start-time realm confirm, admitted the same way
             crate::scc_session::OP_REALM_CONFIRM => {
                 crate::scc_issue::answer_realm_confirm(self, origin, &id, request)
+            }
+            // (S4.21) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
+            crate::scc_session::OP_EVALUATE => {
+                crate::scc_session::evaluate::answer(self, origin, &id, request)
             }
             // the allowlists name nothing else; a new entry needs its own arm here
             _ => {
@@ -1310,6 +1474,10 @@ impl MetadataHandler for ProductHandler {
 /// Binds storage's supervisor socket and serves the metadata dispatch for the life of the process (the one start line
 /// in `serve.rs`). A launch without `NVSTX_INSTANCE_TOKEN` (no agent manages this process, as on a bench bed) or a
 /// socket the `Binder` refuses serves no SCC; the start continues and the agent's dispatch finds no role session.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a backup destination switch (S4.18 B4) and the bootstrap statement digest (S1.18) are both start-time inputs of the one handler"
+)]
 pub(crate) fn start(
     authority: &crate::meta_serve::SharedAuthority,
     catalog: &nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns,
@@ -1317,14 +1485,16 @@ pub(crate) fn start(
     local: nv_stx_kernel::authority::LocalService,
     boot_epoch: Option<u32>,
     time: crate::time_sampler::TimeHandle,
+    backup_development: bool,
     statement_digest: Option<[u8; 32]>,
+    configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
         tracing::warn!(
             "SCC profile update: no audit boot epoch (the S1 spool did not open); every update will be refused"
         );
     }
-    spawn(
+    spawn(configure(
         ProductHandler::new(
             authority.clone(),
             catalog.clone(),
@@ -1334,8 +1504,9 @@ pub(crate) fn start(
             boot_epoch,
             time,
         )
+        .with_backup_development(backup_development)
         .with_statement_digest(statement_digest),
-    );
+    ));
 }
 
 /// [`start`]'s body over an already built handler.
@@ -1374,8 +1545,14 @@ fn spawn(handler: ProductHandler) {
     }
 }
 
+pub(crate) mod backup_policy;
+pub(crate) mod policy_get;
+#[cfg(feature = "dev-gate")]
+pub(crate) mod repository_get;
 // S4.7 slice 5: the role-binding create and revoke
 mod role_binding;
+// WP-D3-19 task 2: the tenant and namespace limits operations
+mod limits;
 
 #[cfg(test)]
 mod tests;

@@ -614,6 +614,15 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S2.13 PR-3 (dev-failpoints only): storage failpoints are relayed over storage's supervisor socket. Like the KMS
+    // relay's, the end holds no launch token until the role supervisor launches nv-stx-storage (WP-D3-14 task 0), so
+    // until then nothing is dialled and a storage arm answers ERR_DEPENDENCY_UNAVAILABLE
+    #[cfg(feature = "dev-failpoints")]
+    if let Some(dm) = devmode.as_ref() {
+        dm.attach_storage_faults(std::sync::Arc::new(mgmt::kms_relay::SupervisorScc::new(
+            runtime_dir.join("supervisor/storage/supervisor.sock"),
+        )));
+    }
     // S1.18 slice 1, WP-D3-21 slice 3: one provider supervisor per hosted instance (CP-023 on its nvpv.sock, CP-020's
     // management session on its mgmt.sock), each on its own thread, only when node.toml's interim [providers] names
     // it; nothing hosted never touches the instance's socket path. A bed's provider account is the owner of its state
@@ -731,7 +740,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         );
     }
     // S4.22 S2a: CP-006 on its nvpv.sock, like CP-023; its state feeds /services and the observability view
-    let [cp023_status, cp020_status, cp006_status] = provider_set.statuses();
+    // S4.18 B4: CP-005's management session is supervised for the backup routes; /services does not list it yet
+    let [cp023_status, cp020_status, cp006_status, _cp005_status] = provider_set.statuses();
     // WP-D3-07 slice 4d (SEAM-19 §3.6): the helper's UnitControl requests of this start, one at a time on their own
     // thread: Start for each hosted provider whose admitted release resolves, Stop for each one not hosted that is
     // installed. Under the persisted development epoch; nothing without the mode state (fail closed). The merged rule
@@ -820,6 +830,18 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // READY=1 means local startup is done and agent.mgmt is bound (SEAM-19 §3.5, §3.12)
     if let Err(e) = notifier.ready() {
         return terminal(Some(&notifier), exit::INTERNAL, None, &e);
+    }
+    // S2.12, per SEAM-19 §3.22: the supervision state file in the agent's state directory, at READY and then after every
+    // durable mode transition, so SSH/OS recovery can prove the card even after this process has crashed. Without the
+    // mode state (fail closed above) a file left by an earlier run is removed, never left to name a stale state
+    let publisher = crate::supervision_state::Publisher::new(
+        root.clone(),
+        node.node_id.to_text(),
+        node.fingerprint.display(),
+    );
+    match devmode.as_ref() {
+        Some(dm) => dm.publish_supervision_state(publisher, "ready"),
+        None => publisher.withdraw_logged("ready without the mode state"),
     }
     // WP-D0-04 task 7: management and data readiness, kept apart per role (INV-DEP-31). No role runs under the agent
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
@@ -998,6 +1020,14 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         })
         .map(std::sync::Arc::new)
     };
+    // S5.5 (WP-D4-05): a requalification reads the package host's signature facts and the attester's verified device
+    // decision, live; without them every fact is unknown and the node stays production_ineligible
+    if let Some(dev) = devmode.as_deref() {
+        dev.set_requalification_facts(std::sync::Arc::new(crate::devmode::LiveFacts {
+            packages: claim_host.packages.clone(),
+            attester: attester.clone(),
+        }));
+    }
     // WP-D3-17 L2a: the hosted roles' service decisions, requested with that device decision under the agent's `agent`
     // identity (Development only) and served over agent.svcadmit.local; never fails the start (crate::attest::service)
     let service_decisions = attester.as_ref().and_then(|a| {
@@ -1058,10 +1088,27 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             .with_product_login_slot(product_login)
             // KMS 2e (ii-a2): the verified session's ProductDispatch routes, to CP-023's supervised session, its
             // nested metadata.dispatch relayed over the same storage SCC
-            .with_cluster_dispatch(Some(std::sync::Arc::new(
+            // S4.18 B4 step 7: field 13 states this node's development epoch from its own mode state (0 in production)
+            .with_cluster_dispatch(Some(std::sync::Arc::new({
+                let mode = devmode.clone();
                 mgmt::cluster_dispatch::ClusterDispatch::new(
                     std::sync::Arc::clone(&provider_set)
                         as std::sync::Arc<dyn mgmt::cluster_dispatch::RouteHandler>,
+                    std::sync::Arc::clone(&storage_scc)
+                        as std::sync::Arc<dyn mgmt::cluster_session::StorageScc>,
+                )
+                .with_development(std::sync::Arc::new(move || {
+                    let s = mode.as_deref()?.state();
+                    (s.mode == nv_stx_config::devmode::NodeMode::Development).then_some(s.epoch)
+                }))
+            })))
+            // S4.21: the racks routes: storage's internal.auz.evaluate over the same SCC first, then CP-020's
+            // supervised management session, only on its explicit ALLOW
+            .with_racks_dispatch(Some(std::sync::Arc::new(
+                mgmt::racks_dispatch::RacksDispatch::new(
+                    std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(
+                        std::sync::Arc::clone(&provider_set),
+                    )),
                     storage_scc,
                 ),
             )))

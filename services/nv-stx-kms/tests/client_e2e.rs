@@ -51,12 +51,13 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
-use nv_stx_kms_client::pool::{DekBatch, UnwrapRequest, WriteKey};
+use nv_stx_kms_client::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, WriteKey};
 use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
 use nv_stx_kms_client::secret::{KeyImportSink, WorkingKey};
 use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
-use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek};
+use nv_stx_kms_core::hierarchy::key_wrap_v1_wrap;
+use nv_stx_kms_proto::envelope::{KeyContext, WrappedDek, derive_wrap_context};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::lease_types::KeySelector;
 use nv_stx_kms_proto::messages::{
@@ -74,7 +75,8 @@ use rustls::{CertificateError, Error as TlsError};
 
 use test_fixtures::{
     AdmissionFixture, DEV, Fixture, Genesis, ManifestAuthFixture, POOL_ENTRIES, POOL_SUITE,
-    PoolFixture, Scratch, genesis, manifest_auth_entries, pem, random16, write_file,
+    PoolFixture, ROTATED_ENTRIES, Scratch, genesis, manifest_auth_entries, pem, random16,
+    write_file,
 };
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
@@ -87,8 +89,13 @@ const POLICY_MAX_TTL_MS: u32 = 900_000;
 /// to add version 2 and revoke version 1).
 fn genesis_entries(g: Genesis) -> u64 {
     let base = if g.revoke_v1 { 10 } else { 8 };
-    let base = if g.pool { base + POOL_ENTRIES } else { base };
-    base + manifest_auth_entries(g.manifest_auth, g.revoke_v1)
+    let pool = if g.pool { base + POOL_ENTRIES } else { base };
+    let rotated = if g.rotated {
+        pool + ROTATED_ENTRIES
+    } else {
+        pool
+    };
+    rotated + manifest_auth_entries(g.manifest_auth, g.revoke_v1)
 }
 /// The development genesis in `local-software` custody with pool DEKs: the domain's BEP and a second namespace B
 /// (`src/test_fixtures.rs` `PoolFixture`).
@@ -96,6 +103,12 @@ const POOL: Genesis = Genesis {
     software: true,
     pool: true,
     ..DEV
+};
+/// (S4.3) A pool genesis whose key was rotated: version 1 `DecryptOnly` (its KEK bytes known to the test), version 2
+/// `Active`.
+const ROTATED: Genesis = Genesis {
+    rotated: true,
+    ..POOL
 };
 /// The store's revocation sequence after genesis: one revocation with `revoke_v1`, none without.
 fn genesis_revocation_seq(g: Genesis) -> u64 {
@@ -1493,5 +1506,179 @@ fn e2e_no_working_key_leaves_serve_when_policy_or_state_refuses() {
             &c
         )),
         KeyStatus::KeyUnavailable
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Same-profile rewrap (S4.3; SEAM-15 §3.13 `RewrapEnvelopes`, SEAM-22 §3.10 "Same-profile rewrap"): storage's real
+// provider against the real `serve` in `local-software` custody, after the domain's key was rotated (version 1
+// `DecryptOnly`, version 2 `Active`).
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+impl Bed {
+    /// A record envelope under version 1, made by the test itself from version 1's KEK bytes (the independent half of
+    /// the oracle): the digest of the DEK it wraps, and the envelope.
+    fn v1_envelope(&self, dek: &[u8; 32]) -> ([u8; 32], RewrapRequest) {
+        let f = &self.fixture;
+        let pool = self.pool();
+        let kc = KeyContext {
+            purpose: KeyPurpose::ObjectRecord,
+            key_provider: self.authority(),
+            bep: pool.bep,
+        };
+        let mut wd = WrappedDek {
+            wrap_alg: WrapAlg::Aes256KwpCtxV1,
+            key_id: f.key_id,
+            key_version: KeyVersion::new(1).unwrap(),
+            wrapped: vec![0; 40],
+            release_mode: ReleaseMode::PrewrappedPool,
+            sig_alg: None,
+            release_transport: None,
+        };
+        let ctx = derive_wrap_context(
+            f.scope,
+            f.domain.security_domain(),
+            POOL_SUITE.0,
+            POOL_SUITE.1,
+            &kc,
+            &wd,
+        )
+        .unwrap();
+        let kek = pool.v1_kek.expect("harness: a rotated genesis");
+        wd.wrapped = key_wrap_v1_wrap(&kek, &ctx, dek).unwrap().to_vec();
+        (
+            sha256(dek),
+            RewrapRequest {
+                key_context: kc.to_bytes(),
+                wrapped_dek_value: wd.to_bytes().unwrap(),
+            },
+        )
+    }
+
+    /// The `UnwrapDeks` item of an envelope of the domain's BEP.
+    fn unwrap_item(&self, r: &RewrapRequest, wrapped_dek_value: Vec<u8>) -> UnwrapRequest {
+        UnwrapRequest {
+            bep: self.pool().bep,
+            key_context: r.key_context,
+            wrapped_dek_value,
+            record_id: RecordId::from_bytes(random16()).unwrap(),
+        }
+    }
+}
+
+fn rewrapped(
+    keys: &KeyProviderHandle,
+    domain: KeyDomain,
+    to: u64,
+    items: &[RewrapRequest],
+) -> Vec<Rewrapped> {
+    keys.rewrap_envelopes(domain, KeyVersion::new(to).unwrap(), items, [1u8; 32])
+        .unwrap()
+}
+
+/// ALLOW (S4.3; SEAM-22 §3.10 "Same-profile rewrap", INV-KMS-03; SEAM-15 INV-KEY-14, INV-KEY-32). After rotation, an
+/// envelope under the `DecryptOnly` version 1 (wrapped by the test from version 1's own KEK bytes) still unwraps.
+/// `RewrapEnvelopes` to version 2 returns a new WRAPPED_DEK: same key ID, version 2, `aes256-kwp-ctx-v1`, release mode
+/// pool, no `KEY_RECORD_SIG_ALG` or `RELEASE_TRANSPORT`, another wrap; the client receives no DEK. `UnwrapDeks` of
+/// the new envelope (the record's KEY_CONTEXT unchanged) returns a DEK with the bytes the test chose (compared by
+/// digest), so the DEK moved inside the KMS unchanged; and a pool batch now is under version 2.
+#[test]
+fn e2e_rewrap_moves_a_decrypt_only_envelope_to_the_active_version() {
+    let b = bed("e2e-rewrap-allow", ROTATED);
+    let f = &b.fixture;
+    let keys = b.storage_provider();
+    let (digest, item) = b.v1_envelope(&[0x5a; 32]);
+    let old = WrappedDek::from_bytes(&item.wrapped_dek_value).unwrap();
+    assert_eq!(
+        unwrapped_digests(
+            &keys,
+            f.domain,
+            &[b.unwrap_item(&item, item.wrapped_dek_value.clone())]
+        ),
+        vec![Ok(digest)],
+        "a DecryptOnly version still opens"
+    );
+
+    let out = rewrapped(&keys, f.domain, 2, std::slice::from_ref(&item));
+    assert_eq!(out.len(), 1);
+    let value = out[0].clone().expect("the rewrap is granted");
+    let new = WrappedDek::from_bytes(&value).unwrap();
+    assert_eq!((new.key_id, new.key_version.get()), (f.key_id, 2));
+    assert_eq!(new.wrap_alg, WrapAlg::Aes256KwpCtxV1);
+    assert_eq!(new.release_mode, ReleaseMode::PrewrappedPool);
+    assert_eq!((new.sig_alg, new.release_transport), (None, None));
+    assert_eq!(new.wrapped.len(), 40);
+    assert_ne!(new.wrapped, old.wrapped);
+
+    assert_eq!(
+        unwrapped_digests(&keys, f.domain, &[b.unwrap_item(&item, value)]),
+        vec![Ok(digest)],
+        "the version 2 envelope opens to the same DEK"
+    );
+    let batch = b.issue(&keys, 1, &clock());
+    assert_eq!(
+        batch.lease().key().version().get(),
+        2,
+        "version 2 is Active"
+    );
+}
+
+/// DENY (S4.3; SEAM-22 §3.10 "Same-profile rewrap" (e), (g)-(i), row 13; SEAM-15 INV-KEY-10, INV-KEY-38). Each refused
+/// item is a status and no envelope, and the others in the request proceed:
+/// - `to` not later than the source (a version 2 envelope to version 2): `PROTOCOL_VIOLATION`;
+/// - a target that is not `Active` (version 3 does not exist): `KEY_UNAVAILABLE`; a source that is not `DecryptOnly`
+///   (the `Active` version 2 envelope to version 3): `KEY_UNAVAILABLE`;
+/// - a tampered source wrap (it does not authenticate under version 1): `ENVELOPE_INVALID`;
+/// - namespace B's session presenting namespace A's envelope: `NAMESPACE_MISMATCH` (A's BEP is not B's).
+///
+/// PRESERVE: the untampered version 1 envelope in the same request as the first two refusals is rewrapped, and its new
+/// envelope opens to the DEK the test chose.
+#[test]
+fn e2e_rewrap_refuses_anything_but_a_forward_move_to_an_active_version() {
+    let b = bed("e2e-rewrap-deny", ROTATED);
+    let f = &b.fixture;
+    let keys = b.storage_provider();
+    let (digest, v1) = b.v1_envelope(&[0x5b; 32]);
+    let c = clock();
+    let mut batch = b.issue(&keys, 1, &c);
+    let (_, v2_item) = seal(batch.next_write_key(&c).unwrap().unwrap());
+    let v2 = RewrapRequest {
+        key_context: v2_item.key_context,
+        wrapped_dek_value: v2_item.wrapped_dek_value,
+    };
+    let mut tampered = v1.clone();
+    let mut wd = WrappedDek::from_bytes(&tampered.wrapped_dek_value).unwrap();
+    wd.wrapped[39] ^= 0x01;
+    tampered.wrapped_dek_value = wd.to_bytes().unwrap();
+
+    let out = rewrapped(&keys, f.domain, 2, &[v2.clone(), tampered, v1.clone()]);
+    assert_eq!(out[0], Err(KeyStatus::ProtocolViolation), "not forward");
+    assert_eq!(out[1], Err(KeyStatus::EnvelopeInvalid), "tampered");
+    // PRESERVE
+    let value = out[2].clone().expect("the honest item is rewrapped");
+    assert_eq!(
+        unwrapped_digests(&keys, f.domain, &[b.unwrap_item(&v1, value)]),
+        vec![Ok(digest)]
+    );
+
+    assert_eq!(
+        rewrapped(&keys, f.domain, 3, &[v1.clone(), v2]),
+        vec![
+            Err(KeyStatus::KeyUnavailable),
+            Err(KeyStatus::KeyUnavailable)
+        ],
+        "no Active target, and an Active source"
+    );
+    let pool = b.pool();
+    assert_eq!(
+        rewrapped(&keys, pool.other_domain, 2, &[v1]),
+        vec![Err(KeyStatus::NamespaceMismatch)],
+        "namespace B rewraps nothing of namespace A"
     );
 }

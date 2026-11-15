@@ -967,6 +967,7 @@ fn b0_role_start_binding_through_the_production_journal_reader() {
         development_epoch: DevelopmentEpoch::new(EPOCH).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     })
     .unwrap();
     let segment = [
@@ -1210,6 +1211,83 @@ fn storage_token_allow_matching_release_and_token_launches_with_the_dropin() {
         assert_eq!(warns.len(), 1, "{logs}");
         assert!(warns[0].contains(" role=storage"), "{logs}");
         assert!(!logs.contains(&hex), "the token reached a log");
+    }
+}
+
+/// S1.18 (#224), through the helper's real subscriber (`log_sink::LogSubscriber` with `svc` `helper`, the one `main`
+/// installs; a file sink here so the test reads the line back, stderr in the process, which the built binary's
+/// `tests/helper_log.rs` checks):
+/// - ALLOW: a storage launch's interim warn is exactly one `nvstx.log.v1` line, `sev` `WARN`, `svc` `helper`, scope
+///   `system`, no `node`, with the SEAM-19 §3.6 message;
+/// - DENY/PRESERVE: the line's fields are exactly the warn's own (target, svc, instance, origin, role, activation,
+///   `f.unit`, `f.op`): no request or response body field reaches it, so neither the instance token nor the node id,
+///   request id or release digest does.
+#[test]
+fn storage_launch_interim_warn_is_one_nvstx_log_line_without_request_fields() {
+    static SINK: crate::log_sink::LogSink = crate::log_sink::LogSink::new(1 << 20);
+    let b = storage_bed();
+    let logs = b.dir.join("helper-log");
+    SINK.attach(&logs).unwrap();
+    let hex = InstanceToken::generate().unwrap().env_value();
+    put(&b, &s_launch(OP1, "start", Some(&hex)));
+    let mut r = s_rec(&b);
+    let sub = crate::log_sink::LogSubscriber::for_svc(&SINK, "helper");
+    let out = tracing::subscriber::with_default(sub, || {
+        drain_queue(&b.host, &mut r, &mut Journal(Vec::new()))
+    });
+    assert_eq!(out.unwrap(), Done::Executed);
+    let text = std::fs::read_to_string(
+        logs.join(crate::log_sink::LOG_SUBDIR)
+            .join(crate::log_sink::LOG_FILE),
+    )
+    .unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let warns: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| {
+            r["msg"]
+                == "drain-queue: role launch without a journalled activation (SEAM-19 §3.6 interim)"
+        })
+        .collect();
+    assert_eq!(warns.len(), 1, "{text}");
+    let w = warns[0];
+    assert_eq!(w["schema"], "nvstx.log.v1", "{w}");
+    assert_eq!(w["sev"], "WARN", "{w}");
+    assert_eq!(w["svc"], "helper", "{w}");
+    assert_eq!(w["scope"], "system", "{w}");
+    assert!(w.get("node").is_none(), "{w}");
+    assert_eq!(w["f"]["role"], "storage", "{w}");
+    assert_eq!(w["f"]["activation"], "not journalled (interim)", "{w}");
+    assert_eq!(w["f"]["f.unit"], STORAGE, "{w}");
+    let mut keys: Vec<&str> = w["f"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "activation",
+            "f.op",
+            "f.unit",
+            "instance",
+            "origin",
+            "role",
+            "svc",
+            "target"
+        ],
+        "{w}"
+    );
+    for body_value in [hex.as_str(), ND, OP1, D] {
+        assert!(
+            !text.contains(body_value),
+            "a request field reached the log: {text}"
+        );
     }
 }
 

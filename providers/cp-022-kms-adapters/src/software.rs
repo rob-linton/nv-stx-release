@@ -329,6 +329,44 @@ impl SoftwareSession {
             secret,
         })
     }
+
+    /// One pool DEK moved from the source KEK to the target KEK (SEAM-22 §3.10 "Same-profile rewrap" row 13): opened
+    /// under the source with `source_ctx` into a slot of this session's arena, wrapped under the target with
+    /// `target_ctx`, and wiped when the slot drops on return.
+    fn rewrap_pool_dek(
+        &self,
+        source: &PoolKek<'_>,
+        source_ctx: &WrapContext,
+        wrapped: &[u8],
+        target: &PoolKek<'_>,
+        target_ctx: &WrapContext,
+    ) -> Result<ProviderResult, CustodyError> {
+        // SEAM-22 INV-KMS-03: (and SEAM-15 INV-KEY-12) the DEK exists only in a locked slot of this session for the
+        // call; no intermediate is returned or exported, only the target wrap
+        let ProviderResult::Unwrapped { secret: dek, .. } =
+            self.unwrap_pool_dek(source, source_ctx, wrapped)?
+        else {
+            return Err(CustodyError::ResultMismatch);
+        };
+        let kek = self.open_pool_kek(target)?;
+        // SEAM-15 OD-KEY-23: the KWP key schedule derived from the target KEK lives in aws-lc's memory for the call
+        let out = kek
+            .expose(|kk| {
+                let kk =
+                    <&[u8; KEY_LEN]>::try_from(kk).map_err(|_| CustodyError::BadSecretLength)?;
+                dek.expose(|d| {
+                    let d =
+                        <&[u8; KEY_LEN]>::try_from(d).map_err(|_| CustodyError::BadSecretLength)?;
+                    key_wrap_v1_wrap(kk, target_ctx, d).map_err(|_| CustodyError::Crypto)
+                })
+                .ok_or(CustodyError::BadSecretLength)?
+            })
+            .ok_or(CustodyError::BadSecretLength)??;
+        Ok(ProviderResult::PoolRewrapped {
+            kek: target.kek,
+            wrapped: out,
+        })
+    }
 }
 
 /// Runs `f` on the KEK's 32 bytes, read in place from its locked slot.
@@ -375,6 +413,13 @@ impl ProviderSession for SoftwareSession {
             ProviderOperation::UnwrapWorkingKey(k, ctx, blob) => {
                 self.unwrap_working_key(&k, &ctx, blob)
             }
+            ProviderOperation::RewrapPoolDek {
+                source,
+                source_ctx,
+                wrapped,
+                target,
+                target_ctx,
+            } => self.rewrap_pool_dek(&source, &source_ctx, wrapped, &target, &target_ctx),
             _ => Err(CustodyError::Unsupported),
         }
     }

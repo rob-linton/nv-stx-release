@@ -59,7 +59,10 @@
 //!   whose only capability is `tenant-bootstrap`. `bootstrap` signs the first-tenant statement (tenant, namespace,
 //!   root principal and bucket names; the bundle's trust domain and cluster; a fresh nonce; `--ttl-s`, at most one
 //!   hour) with it, checks it with `verify_bootstrap` under the bundle, and writes it to `--out-file`: storage's
-//!   `identity.store.bootstrap_statement`.
+//!   `identity.store.bootstrap_statement`. (P9 root login) `--root-login` names the root's local account and
+//!   `--root-password-file` a 0600 file holding its password (one line, trailing newline dropped): the tool puts only
+//!   an Argon2id v1.3 PHC of it in the statement (SEAM-14 §3.4 default parameters m = 65,536 KiB, t = 3, p = 1, a fresh
+//!   16-byte salt, 32-byte output), never the password, and prints neither.
 //! - Times are arguments; the tool reads no clock. Files are created 0600 and never overwrite an existing path. Exit 0 on
 //!   success, 2 on a usage error, 1 on any other failure (the message names the file, never key bytes).
 //! - Built with `bed-files` only for the raw decision signer (`decision::sign_decision`, INV-ID-02). The decisions it
@@ -137,7 +140,8 @@ fn usage(msg: &str) -> ExitCode {
          --out-file <file> --now-ms <ms> [--key-name <name>] [--ring-key-name <name>] [--key-id <n>] [--ttl-s <n>] \
          [--key-file <0600 file of 64 hex>]\n       \
          provision-identity bootstrap --pki <dir> --tenant <name> --namespace <name> --principal <name> \
-         --bucket <name> --out-file <file> --now-ms <ms> [--ttl-s <n>]\n       \
+         --bucket <name> --root-login <login> --root-password-file <0600 file> --out-file <file> --now-ms <ms> \
+         [--ttl-s <n>]\n       \
          provision-identity endpoint-ca --ca <dir> --now-ms <ms>\n       \
          provision-identity endpoint --ca <dir> --alias <dns> --key-store <dir> --out <dir> --now-ms <ms> \
          [--key-name <name>] [--ttl-s <n>]\n       \
@@ -883,6 +887,36 @@ fn ring(f: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
+/// (P9 root login) The Argon2id v1.3 PHC of the password in `file` (0600, owned by this user; one line, a trailing
+/// newline dropped), at SEAM-14 §3.4's default parameters with a fresh 16-byte salt and a 32-byte output: the form
+/// nv-stx-auth's `PasswordPolicy::hash` writes, which storage checks before its latch. The password is never printed
+/// and is zeroized after use; the error names the file only.
+fn root_phc(file: &Path) -> Result<String, String> {
+    use argon2::{Algorithm, Argon2, Params, PasswordHasher, Version};
+    use std::os::unix::fs::MetadataExt;
+    let what = || format!("{}: root password file", file.display());
+    let meta = fs::metadata(file).map_err(|_| what())?;
+    if meta.mode() & 0o077 != 0 {
+        return Err(format!("{}: not 0600", what()));
+    }
+    let mut pw = zeroize::Zeroizing::new(read(file)?);
+    if pw.last() == Some(&b'\n') {
+        pw.pop();
+    }
+    if pw.len() < 15 {
+        return Err(format!("{}: shorter than 15 bytes", what()));
+    }
+    let mut salt = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| "randomness".to_owned())?;
+    let params = Params::new(65_536, 3, 1, Some(32)).map_err(|_| "argon2 parameters".to_owned())?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_with_salt(&pw[..], &salt)
+        .map(|h| h.to_string())
+        .map_err(|_| "argon2 hash".to_owned())
+}
+
 /// S1.23 P9: signs the first-tenant statement with `bootstrap.p8` (the bundle's tenant-bootstrap member, `init
 /// --tenant-bootstrap-member`) for the bundle's trust domain and cluster, valid from `--now-ms` for `--ttl-s` (at most
 /// the statement's one hour), and checks it with `verify_bootstrap` under the verified bundle before writing it.
@@ -918,6 +952,8 @@ fn bootstrap(f: &[(String, String)]) -> Result<(), String> {
         namespace_name: get(f, "--namespace")?.to_owned(),
         principal_name: get(f, "--principal")?.to_owned(),
         bucket_name: get(f, "--bucket")?.to_owned(),
+        root_login: get(f, "--root-login")?.to_owned(),
+        root_password_phc: root_phc(Path::new(get(f, "--root-password-file")?))?,
         nonce,
         issued_at_ms: now_ms,
         not_after_ms: now_ms.saturating_add(ttl_ms),
@@ -1256,6 +1292,17 @@ mod tests {
             }
             flags(&v).unwrap()
         };
+        let pw = dir.join("root-password");
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pw)
+                .unwrap();
+            std::io::Write::write_all(&mut f, b"correct-horse-battery-staple\n").unwrap();
+        }
         let boot_args = |pki: &Path, out: &Path| {
             s(&[
                 "--pki",
@@ -1268,6 +1315,10 @@ mod tests {
                 "acme-root",
                 "--bucket",
                 "acme-data",
+                "--root-login",
+                "acme-admin",
+                "--root-password-file",
+                pw.to_str().unwrap(),
                 "--out-file",
                 out.to_str().unwrap(),
                 "--now-ms",
@@ -1287,6 +1338,18 @@ mod tests {
         let v = nv_stx_identity::bootstrap::verify_bootstrap(&bytes, &bundle, 1_800_000_000_000)
             .unwrap();
         assert_eq!(v.statement().bucket_name, "acme-data");
+        // (P9 root login) the statement carries the login and an Argon2id PHC of the password, never the password
+        assert_eq!(v.statement().root_login, "acme-admin");
+        let phc = &v.statement().root_password_phc;
+        assert!(phc.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"), "{phc}");
+        assert!(!phc.contains("correct-horse"));
+        let parsed = argon2::password_hash::phc::PasswordHash::new(phc).unwrap();
+        argon2::PasswordVerifier::verify_password(
+            &argon2::Argon2::default(),
+            b"correct-horse-battery-staple",
+            &parsed,
+        )
+        .unwrap();
         let boot_member = bundle
             .content()
             .members

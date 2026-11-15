@@ -104,3 +104,49 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
         .unwrap();
     assert_eq!(json_key_admin["never_combined_with"][0], "namespace.admin");
 }
+
+/// (S4.21; nv-stx7's SEAM-14 owner ruling of 15 November 2026) the racks snapshot read: its row as ruled, in both
+/// files; held by `namespace.admin` alone (ALLOW), never by `namespace.key-admin` or any other built-in role (DENY).
+#[test]
+fn the_racks_read_row_is_as_ruled_and_only_namespace_admin_holds_it() {
+    const RACKS: &str = "mgmt:namespaces.observability.racks.read";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == RACKS)
+        .expect("the racks read is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["system_only"], false);
+    assert_eq!(row["requires_reason"], false);
+    assert_eq!(row["min_assurance"], 1);
+    assert_eq!(row["separation_of_duties"], false);
+    assert_eq!(row["data_access"], false);
+    let rust = catalogue::action(RACKS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_RACKS_READ);
+    assert_eq!(rust.scope_kind.as_str(), "namespace");
+    assert!(
+        !rust.system_only
+            && !rust.requires_reason
+            && !rust.separation_of_duties
+            && !rust.data_access
+    );
+    assert_eq!(rust.min_assurance, 1);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(RACKS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == RACKS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.admin"]);
+}

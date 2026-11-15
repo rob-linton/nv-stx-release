@@ -6,14 +6,17 @@
 //!   themselves: only a reaped `QUIESCED` completion does.
 //! SEAM-10 INV-FFI-07: `Completion::Ok` only for status 0, `QUIESCED` and the expected `bytes_out`.
 //! SEAM-10 INV-FFI-10: exactly one completion per accepted submit; anything else is `ProtocolViolation`.
+//! S0.9 task 3: the cuObject server engine (`EngineKind::CuObjServer`, opened with `Engine::open_cuobj_server`).
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use nv_stx_nvidia_sys::bindings_v1::{
-    nvstx_engine_config_t, nvstx_handle_t, nvstx_hdr_t, nvstx_op_params_t, nvstx_op_t,
-    nvstx_params_compress_t, nvstx_params_ec_t, nvstx_range_t,
+    NVSTX_ENDPOINT_IPV4, NVSTX_ENDPOINT_IPV6, nvstx_engine_config_t, nvstx_handle_t, nvstx_hdr_t,
+    nvstx_op_params_t, nvstx_op_t, nvstx_params_compress_t, nvstx_params_cuobj_t,
+    nvstx_params_ec_t, nvstx_range_t,
 };
 
 use crate::context::NativeError;
@@ -29,6 +32,155 @@ pub enum EngineKind {
     Ec = 1,
     Decompress = 2,
     Dma = 4,
+    /// S0.9 task 3: the cuObject server (`CUOBJ_PULL`, `CUOBJ_PUSH`); open it with [`Engine::open_cuobj_server`].
+    CuObjServer = 7,
+}
+
+/// SEAM-10 INV-FFI-20: the cuObject server's per-call limits (vendor-pins.toml `CUOBJ_SERVER`, documented for server
+/// 2.0.0; qualify-in-M0 for 2.0.0.109). A larger task is refused, never split; segmentation lives above the shim.
+pub const CUOBJ_MAX_TASK_BYTES: u64 = 1 << 30;
+/// The most local ranges (scatter-gather entries) one cuObject task takes.
+pub const CUOBJ_MAX_SGE: usize = 10;
+/// The shim's cap on a token's length (SEAM-10 §3.7 rule 8; no vendor discovery call).
+pub const CUOBJ_MAX_TOKEN_LEN: usize = 4096;
+/// The shim ABI minor that carries the cuObject endpoint in `nvstx_engine_config_t` (ABI 1.1).
+pub const CUOBJ_ABI_MINOR: u16 = 1;
+
+/// The P-5 cuObject RDMA descriptor's length (WP-M0-09 vendor facts P-5).
+const DESCRIPTOR_LEN: usize = 81;
+
+fn hex_field(s: &[u8]) -> Option<u64> {
+    if s.is_empty() || s.len() > 16 {
+        return None;
+    }
+    s.iter().try_fold(0u64, |v, &c| {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        Some((v << 4) | u64::from(d))
+    })
+}
+
+/// A client's cuObject RDMA descriptor (the `x-amz-rdma-token` bytes): a bearer capability naming the client's
+/// registered region. Visible only to CP-015 (SEAM-10 INV-FFI-15: only native providers depend on this crate); never
+/// logged ([`std::fmt::Debug`] shows its region size only).
+///
+/// Built only from a P-5 descriptor (81 ASCII characters: 16 hex base address, 8 hex region size, 8 hex rkey, 4 hex
+/// LID, 6 hex DCT number, a `0`/`1` GID flag and 32 hex GID, colon-separated), with the same strictness as the shim:
+/// SEAM-10 §3.7 rule 8 needs the descriptor's range to check the window, so an opaque token is refused (fail closed).
+#[derive(Clone, PartialEq, Eq)]
+pub struct CuObjToken {
+    bytes: Vec<u8>,
+    region_size: u32,
+}
+
+impl std::fmt::Debug for CuObjToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CuObjToken")
+            .field("region_size", &self.region_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CuObjToken {
+    /// Parses `bytes` as a P-5 descriptor. Refused: an empty or over-long token (`CUOBJ_MAX_TOKEN_LEN`), another
+    /// length or field width, a non-hex digit, a flag other than `0`/`1`, a zero size, rkey or DCT number, a GID flag
+    /// of `0` with a non-zero GID, and a region whose end overflows 64 bits.
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, NativeError> {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return Err(NativeError::InvalidOp("missing token"));
+        }
+        if bytes.len() > CUOBJ_MAX_TOKEN_LEN {
+            return Err(NativeError::LimitExceeded(
+                "token longer than max_token_len",
+            ));
+        }
+        let region_size = parse_descriptor(&bytes).ok_or(NativeError::InvalidOp(
+            "token is not a cuObject RDMA descriptor",
+        ))?;
+        Ok(Self { bytes, region_size })
+    }
+
+    /// The size of the client region the descriptor names.
+    pub fn region_size(&self) -> u32 {
+        self.region_size
+    }
+}
+
+/// The P-5 parse; returns the region size. Mirrors `native/nvidia-shim/src/cuobj.cpp` `parse_descriptor`.
+fn parse_descriptor(text: &[u8]) -> Option<u32> {
+    if text.len() != DESCRIPTOR_LEN {
+        return None;
+    }
+    let fields: Vec<&[u8]> = text.split(|&c| c == b':').collect();
+    let widths = [16, 8, 8, 4, 6, 1, 32];
+    if fields.len() != widths.len() || fields.iter().zip(widths).any(|(f, w)| f.len() != w) {
+        return None;
+    }
+    let addr = hex_field(fields[0])?;
+    let size = u32::try_from(hex_field(fields[1])?).ok()?;
+    let rkey = hex_field(fields[2])?;
+    hex_field(fields[3])?;
+    let dctn = hex_field(fields[4])?;
+    let present = match fields[5] {
+        b"0" => false,
+        b"1" => true,
+        _ => return None,
+    };
+    let mut gid_zero = true;
+    for pair in fields[6].chunks(2) {
+        gid_zero &= hex_field(pair)? == 0;
+    }
+    if size == 0 || rkey == 0 || dctn == 0 || (!present && !gid_zero) {
+        return None;
+    }
+    addr.checked_add(u64::from(size))?;
+    Some(size)
+}
+
+/// SEAM-10 §3.7 rule 8 and INV-FFI-20, checked in Rust before the shim checks them again: 1..=`CUOBJ_MAX_SGE` local
+/// ranges, `length <= CUOBJ_MAX_TASK_BYTES` (both `LimitExceeded`, never split), the window
+/// `[remote_offset, remote_offset + length)` inside the descriptor's region, and `length` equal to the local ranges'
+/// total (overflow-checked). Pure, so every rule is unit-tested without a shim.
+pub fn check_cuobj(
+    token: &CuObjToken,
+    remote_offset: u64,
+    length: u64,
+    local_lens: &[u64],
+) -> Result<(), NativeError> {
+    if local_lens.is_empty() {
+        return Err(NativeError::InvalidOp("missing ranges"));
+    }
+    if local_lens.len() > CUOBJ_MAX_SGE {
+        return Err(NativeError::LimitExceeded("more ranges than max_sge"));
+    }
+    if length > CUOBJ_MAX_TASK_BYTES {
+        return Err(NativeError::LimitExceeded(
+            "task larger than max_task_bytes",
+        ));
+    }
+    let inside = remote_offset
+        .checked_add(length)
+        .is_some_and(|end| end <= u64::from(token.region_size));
+    if length == 0 || !inside {
+        return Err(NativeError::InvalidOp(
+            "window outside the descriptor's region",
+        ));
+    }
+    let total = local_lens
+        .iter()
+        .try_fold(0u64, |s, &l| s.checked_add(l))
+        .ok_or(NativeError::LimitExceeded("local ranges overflow"))?;
+    if total != length {
+        return Err(NativeError::InvalidOp(
+            "length differs from the local ranges' total",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +220,23 @@ pub enum Op<'r> {
         src: RangeRef<'r>,
         dst: RangeRef<'r>,
         expected_out: u64,
+    },
+    /// S0.9 task 3, client to server (PUT, upload-part): the vendor reads `length` bytes of the client's window at
+    /// `remote_offset` into `local` (handlePutObject, an RDMA READ). At most one outstanding task per token on an
+    /// engine: a second is refused by the shim with BUSY (INV-FFI-32).
+    CuObjPull {
+        token: &'r CuObjToken,
+        remote_offset: u64,
+        length: u64,
+        local: Vec<RangeRef<'r>>,
+    },
+    /// S0.9 task 3, server to client (GET, range): the vendor writes `local` into the client's window at
+    /// `remote_offset` (handleGetObject, an RDMA WRITE).
+    CuObjPush {
+        token: &'r CuObjToken,
+        remote_offset: u64,
+        length: u64,
+        local: Vec<RangeRef<'r>>,
     },
 }
 
@@ -176,7 +345,60 @@ fn count(n: usize) -> Result<u32, NativeError> {
     u32::try_from(n).map_err(|_| NativeError::InvalidOp("too many ranges"))
 }
 
+/// The cuObject ops (S0.9 task 3): local ranges on one side only (the sources of a PUSH, the destinations of a PULL).
+/// The token pointer in the returned params borrows `token`, which outlives the submit call that uses it.
+fn build_cuobj(kind: EngineKind, op: &Op<'_>) -> Result<Option<Built>, NativeError> {
+    let (push, token, remote_offset, length, local) = match op {
+        Op::CuObjPull {
+            token,
+            remote_offset,
+            length,
+            local,
+        } => (false, *token, *remote_offset, *length, local),
+        Op::CuObjPush {
+            token,
+            remote_offset,
+            length,
+            local,
+        } => (true, *token, *remote_offset, *length, local),
+        _ => return Ok(None),
+    };
+    if kind != EngineKind::CuObjServer {
+        return Err(NativeError::InvalidOp("op not for this engine kind"));
+    }
+    let lens: Vec<u64> = local.iter().map(RangeRef::len).collect();
+    check_cuobj(token, remote_offset, length, &lens)?;
+    let token_len = u32::try_from(token.bytes.len())
+        .map_err(|_| NativeError::LimitExceeded("token longer than max_token_len"))?;
+    // Zeroed first: the union's bytes past the cuObject block are reserved and must be zero (the shim checks).
+    let mut params = nvstx_op_params_t { raw: [0; 192] };
+    params.cuobj = nvstx_params_cuobj_t {
+        token: token.bytes.as_ptr(),
+        token_len,
+        reserved: 0,
+        remote_offset,
+        length,
+    };
+    let raw: Vec<nvstx_range_t> = local.iter().map(RangeRef::raw).collect();
+    let (src, dst) = if push {
+        (raw, Vec::new())
+    } else {
+        (Vec::new(), raw)
+    };
+    Ok(Some(Built {
+        kind: if push { 0x0702 } else { 0x0701 },
+        src,
+        dst,
+        params,
+        expected: length,
+        holders: holders(local),
+    }))
+}
+
 fn build(kind: EngineKind, op: &Op<'_>) -> Result<Built, NativeError> {
+    if let Some(b) = build_cuobj(kind, op)? {
+        return Ok(b);
+    }
     let mut params = nvstx_op_params_t { raw: [0; 192] };
     let (want, op_kind, src, dst, expected) = match op {
         Op::DmaCopy { src, dst } => {
@@ -260,6 +482,11 @@ fn build(kind: EngineKind, op: &Op<'_>) -> Result<Built, NativeError> {
                 *expected_out,
             )
         }
+        Op::CuObjPull { .. } | Op::CuObjPush { .. } => {
+            return Err(NativeError::InvalidOp(
+                "cuObject op not built by build_cuobj",
+            ));
+        }
     };
     if want != kind {
         return Err(NativeError::InvalidOp("op not for this engine kind"));
@@ -287,6 +514,50 @@ impl Engine {
         kind: EngineKind,
         cfg: EngineConfig,
     ) -> Result<Self, NativeError> {
+        if kind == EngineKind::CuObjServer {
+            return Err(NativeError::InvalidOp(
+                "CUOBJ_SERVER needs an endpoint: Engine::open_cuobj_server",
+            ));
+        }
+        Self::open_with(dev, kind, cfg, None)
+    }
+
+    /// S0.9 task 3: opens the cuObject server engine bound to `endpoint` (the IP address and port of the RDMA
+    /// interface its cuObjServer serves; ABI 1.1). Refused in Rust, as in the shim: a port of 0, the unspecified
+    /// address, or a shim older than ABI 1.1 (which has no endpoint field).
+    pub fn open_cuobj_server(
+        dev: &Arc<Device>,
+        cfg: EngineConfig,
+        endpoint: SocketAddr,
+    ) -> Result<Self, NativeError> {
+        if endpoint.port() == 0 || endpoint.ip().is_unspecified() {
+            return Err(NativeError::InvalidOp(
+                "cuObject endpoint needs an address and a port",
+            ));
+        }
+        if dev.ctx.lib.build_info().abi_minor < CUOBJ_ABI_MINOR {
+            return Err(NativeError::InvalidOp(
+                "the shim predates ABI 1.1: no cuObject endpoint",
+            ));
+        }
+        Self::open_with(dev, EngineKind::CuObjServer, cfg, Some(endpoint))
+    }
+
+    fn open_with(
+        dev: &Arc<Device>,
+        kind: EngineKind,
+        cfg: EngineConfig,
+        endpoint: Option<SocketAddr>,
+    ) -> Result<Self, NativeError> {
+        let (family, port, addr) = match endpoint {
+            None => (0, 0, [0u8; 16]),
+            Some(SocketAddr::V4(a)) => {
+                let mut b = [0u8; 16];
+                b[..4].copy_from_slice(&a.ip().octets());
+                (NVSTX_ENDPOINT_IPV4 as u16, a.port(), b)
+            }
+            Some(SocketAddr::V6(a)) => (NVSTX_ENDPOINT_IPV6 as u16, a.port(), a.ip().octets()),
+        };
         let c = nvstx_engine_config_t {
             hdr: nvstx_hdr_t {
                 struct_size: core::mem::size_of::<nvstx_engine_config_t>() as u32,
@@ -297,6 +568,10 @@ impl Engine {
             completion_ring: cfg.completion_ring,
             backend_id: 0,
             flags: 0,
+            endpoint_family: family,
+            endpoint_port: port,
+            reserved1: 0,
+            endpoint_addr: addr,
         };
         let handle = ffi::engine_open(dev.ctx.table(), dev.handle, kind as u32, &c)
             .map_err(call("engine_open"))?;
@@ -494,6 +769,115 @@ mod tests {
             vendor_component: 0,
             message: String::new(),
         })
+    }
+
+    /// A P-5 descriptor: base address, region size, rkey, LID 0, DCT number, GID flag and GID.
+    fn p5(addr: u64, size: u32, rkey: u32, dctn: u32, flag: char, gid: &str) -> String {
+        format!("{addr:016x}:{size:08x}:{rkey:08x}:0000:{dctn:06x}:{flag}:{gid}")
+    }
+    const NO_GID: &str = "00000000000000000000000000000000";
+
+    fn token(size: u32) -> CuObjToken {
+        CuObjToken::new(p5(0x7f00_0000_0000, size, 0xabcd, 0xc0de, '0', NO_GID)).expect("valid P-5")
+    }
+
+    // S0.9 task 3: the token is a P-5 descriptor, parsed with the shim's strictness (src/cuobj.cpp), and never shown.
+    #[test]
+    fn cuobj_token_is_a_p5_descriptor() {
+        // Positives: lower case, upper case with a GID (RoCE).
+        let t = token(8192);
+        assert_eq!(t.region_size(), 8192);
+        let roce = p5(
+            0xABCD_EF00_0000,
+            0x1000,
+            0xBEEF,
+            0x1234,
+            '1',
+            "FE800000000000000000000000000001",
+        );
+        assert!(CuObjToken::new(roce.to_uppercase()).is_ok());
+        // The bearer bytes never reach Debug output.
+        let shown = format!("{t:?}");
+        assert!(shown.contains("8192") && !shown.contains("abcd") && !shown.contains("7f00"));
+        // Refusals: empty, over-long (a limit), other lengths and widths, non-hex, flag, zero fields, stray GID,
+        // overflowing region.
+        assert_eq!(
+            CuObjToken::new(Vec::new()),
+            Err(NativeError::InvalidOp("missing token"))
+        );
+        assert!(matches!(
+            CuObjToken::new(vec![b'a'; CUOBJ_MAX_TOKEN_LEN + 1]),
+            Err(NativeError::LimitExceeded(_))
+        ));
+        let good = p5(0x1000, 4096, 1, 1, '0', NO_GID);
+        let refused = |s: &str| matches!(CuObjToken::new(s), Err(NativeError::InvalidOp(_)));
+        assert!(!refused(&good)); // the paired positive of every mutation below
+        assert!(refused(&good[..80]));
+        assert!(refused(&format!("{good}0")));
+        assert!(refused(&good.replacen(':', "-", 1)));
+        assert!(refused(&good.replacen('0', "g", 1)));
+        assert!(refused(&p5(0x1000, 4096, 1, 1, '2', NO_GID)));
+        assert!(refused(&p5(0x1000, 0, 1, 1, '0', NO_GID)));
+        assert!(refused(&p5(0x1000, 4096, 0, 1, '0', NO_GID)));
+        assert!(refused(&p5(0x1000, 4096, 1, 0, '0', NO_GID)));
+        assert!(refused(&p5(
+            0x1000,
+            4096,
+            1,
+            1,
+            '0',
+            "000000000000000000000000000000ff"
+        )));
+        assert!(refused(&p5(u64::MAX - 0xfff, 0x2000, 1, 1, '0', NO_GID)));
+        assert!(refused(&"a".repeat(80)));
+    }
+
+    // CT-FFI-21 (Rust half, SIMULATED-free: pure): 1 GiB - 1 over 10 ranges passes; 1 GiB + 1 and 11 ranges are
+    // LIMIT_EXCEEDED in Rust before any native call (INV-FFI-20: refused, never split). The shim half is
+    // native/nvidia-shim/tests/backend_tests.cpp test_cuobj_limits_and_token.
+    #[test]
+    fn ct_ffi_21_cuobj_limits_rust_half() {
+        let t = token(0x5000_0000);
+        let gib = CUOBJ_MAX_TASK_BYTES;
+        let part = (gib - 1) / 10;
+        let mut ten = vec![part; 9];
+        ten.push(gib - 1 - 9 * part);
+        assert_eq!(check_cuobj(&t, 0, gib - 1, &ten), Ok(()));
+        *ten.last_mut().expect("ten") += 1;
+        assert_eq!(check_cuobj(&t, 0, gib, &ten), Ok(())); // the limit is inclusive
+        *ten.last_mut().expect("ten") += 1;
+        assert!(matches!(
+            check_cuobj(&t, 0, gib + 1, &ten),
+            Err(NativeError::LimitExceeded(_))
+        ));
+        let eleven = vec![4096u64; 11];
+        assert!(matches!(
+            check_cuobj(&t, 0, 11 * 4096, &eleven),
+            Err(NativeError::LimitExceeded(_))
+        ));
+        assert_eq!(check_cuobj(&t, 0, 10 * 4096, &eleven[..10]), Ok(()));
+        // Rule 8: the window lies inside the descriptor's region, overflow-checked; length equals the local total.
+        let small = token(8192);
+        assert_eq!(check_cuobj(&small, 4096, 4096, &[4096]), Ok(()));
+        for (off, len, lens) in [
+            (4097u64, 4096u64, vec![4096u64]),
+            (u64::MAX, 4096, vec![4096]),
+            (0, 0, vec![1]),
+            (0, 4095, vec![4096]),
+            (0, 4096, vec![]),
+        ] {
+            assert!(
+                matches!(
+                    check_cuobj(&small, off, len, &lens),
+                    Err(NativeError::InvalidOp(_))
+                ),
+                "{off} {len} {lens:?}"
+            );
+        }
+        assert!(matches!(
+            check_cuobj(&t, 0, 4096, &[u64::MAX, 2]),
+            Err(NativeError::LimitExceeded(_))
+        ));
     }
 
     // CT-FFI-09 (SEAM-10 0.3, S26): the fence results the shim reports, each mapped once.
