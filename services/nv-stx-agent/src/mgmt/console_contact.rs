@@ -17,7 +17,7 @@
 //!   straight into a [`DeviceCode`] (zeroized, `Debug` redacted).
 //!
 //! Refusals (owner ruling G3): a TLS anchor, SPKI or chain failure is `ID_CERT_CHAIN_INVALID`, an expired leaf
-//! `ID_CERT_EXPIRED`, a SAN or 201 identity mismatch `CON_WRONG_CONSOLE`, a 201 whose `binding_generation` is not the
+//! `ID_CERT_EXPIRED`, a leaf not yet valid at the card's clock `ID_TIME_UNTRUSTED` (CT-CON-42), a SAN or 201 identity mismatch `CON_WRONG_CONSOLE`, a 201 whose `binding_generation` is not the
 //! card's g `CON_OWNER_CONFLICT`, a `verification_uri` off `console_url`'s https origin `CON_WRONG_CONSOLE`. A console
 //! problem passes through only for the [`PASSTHROUGH`] codes; anything else is `ERR_DEPENDENCY_UNAVAILABLE`.
 
@@ -103,8 +103,18 @@ impl<'de> Deserialize<'de> for DeviceCode {
     }
 }
 
-/// The create request the card sends (SEAM-23 §3.4.2 fields; `device_hint`, `agent`, `prior_binding` and the optional
-/// grants are absent in slice 2a: a `console_pairing` claim carries no prior binding).
+/// The established binding a re-authorization names (SEAM-23 §3.4.2 `prior_binding`; the SEAM-23 owner's wire of
+/// 15 November 2026: an object of these three members, from the binding's own record).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PriorBinding {
+    pub(crate) console_id: ConsoleId,
+    pub(crate) console_identity: String,
+    pub(crate) binding_generation: u64,
+}
+
+/// The create request the card sends (SEAM-23 §3.4.2 fields; `device_hint`, `agent` and the optional grants are
+/// absent: a `console_pairing` claim carries no prior binding, a `reauthorization` (S5.5 slice 2, `console renew`)
+/// carries `prior_binding` and, after an MK recovery rotation, `recovery: true`).
 pub(crate) struct CreateRequest {
     pub(crate) request_id: RequestId,
     pub(crate) node_id: NodeId,
@@ -117,11 +127,15 @@ pub(crate) struct CreateRequest {
     pub(crate) expected_console_identity: String,
     pub(crate) requested_actions: Vec<&'static str>,
     pub(crate) claim_ref: EnrollmentClaimId,
+    /// A re-authorization's established binding; `None` for a pairing.
+    pub(crate) prior_binding: Option<PriorBinding>,
+    /// SEAM-23 §3.6.4: a recovery re-authorization (the CSR's key is a rotated MK); sent only when true.
+    pub(crate) recovery: bool,
 }
 
 impl CreateRequest {
     fn body(&self) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
-        let v = serde_json::json!({
+        let mut v = serde_json::json!({
             "schema": CREATE_SCHEMA,
             "request_id": self.request_id.to_text(),
             "node_id": self.node_id.to_text(),
@@ -134,6 +148,17 @@ impl CreateRequest {
             "requested_actions": self.requested_actions,
             "claim_ref": self.claim_ref.to_text(),
         });
+        if let Some(p) = &self.prior_binding {
+            v["prior_binding"] = serde_json::json!({
+                "console_id": p.console_id.to_text(),
+                "console_identity": p.console_identity,
+                "binding_generation": p.binding_generation,
+            });
+        }
+        // the SEAM-23 owner's wire: absent means false, so only true is sent
+        if self.recovery {
+            v["recovery"] = serde_json::Value::Bool(true);
+        }
         serde_json::to_vec(&v)
             .map(Zeroizing::new)
             .map_err(|_| err::ERR_INTERNAL)
@@ -344,11 +369,19 @@ pub(crate) fn host_header(o: &Origin) -> String {
     }
 }
 
-/// The G3 code of a refused handshake.
+/// The G3 code of a refused handshake. A time-validity failure is never `ID_CERT_CHAIN_INVALID` (SEAM-13 §3.15 check 2,
+/// CT-CON-42; bench evidence #2385 run 3): a leaf not yet valid at the card's clock is `ID_TIME_UNTRUSTED` (the card's
+/// clock is behind its issuer's, SEAM-12 INV-NET-32), an expired one `ID_CERT_EXPIRED`.
 pub(crate) fn handshake_refusal(e: &std::io::Error) -> ErrorCode {
     let code = match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
         // SEAM-13 INV-ID-15: the console pin is checked before any pairing byte is sent
-        Some(TlsError::InvalidCertificate(CertificateError::Expired)) => id::ID_CERT_EXPIRED,
+        Some(TlsError::InvalidCertificate(
+            CertificateError::Expired | CertificateError::ExpiredContext { .. },
+        )) => id::ID_CERT_EXPIRED,
+        // SEAM-12 INV-NET-32: validity against a clock behind the issuer's is an untrusted time, not a bad chain
+        Some(TlsError::InvalidCertificate(
+            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. },
+        )) => id::ID_TIME_UNTRUSTED,
         Some(TlsError::InvalidCertificate(CertificateError::NotValidForName)) => {
             con::CON_WRONG_CONSOLE
         }

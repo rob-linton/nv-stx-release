@@ -258,7 +258,11 @@ pub fn verify_authz_assertion(
     let (ca_not_before, ca_not_after) =
         validity_window_s(ca).ok_or(id(IdCode::CertChainInvalid))?;
     let now_s = now_ms / 1000;
-    if now_s < ca_not_before || now_s > ca_not_after {
+    // a CA not yet valid means this clock is behind: ID_TIME_UNTRUSTED, as for the leaf (XO ruling, 14 November 2026)
+    if now_s < ca_not_before {
+        return Err(id(IdCode::TimeUntrusted));
+    }
+    if now_s > ca_not_after {
         return Err(id(IdCode::CertExpired));
     }
     let (_, leaf_not_after) = validity_window_s(leaf).ok_or(id(IdCode::CertChainInvalid))?;

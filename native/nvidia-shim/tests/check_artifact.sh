@@ -7,7 +7,9 @@
 #   4. a GNU build-id, a PT_GNU_RELRO segment and BIND_NOW.
 #   Task 2a: with BACKEND=doca, DT_NEEDED must also contain exactly the five DOCA sonames the DOCA backend links
 #   (pinned in vendor-pins.toml [profile.dev-bf3-b3220-doca-3_5_0098.libs]): each present, nothing else added.
-# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND: null (default) | doca]
+#   S0.9 task 3: BACKEND=doca-cuobj is the DOCA library with the cuObject server engine: the five DOCA sonames plus
+#   libcuobjserver.so.2, each present, nothing else added. The null build links neither.
+# Usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND: null (default) | doca | doca-cuobj]
 set -euo pipefail
 
 so=${1:?usage: check_artifact.sh LIB.so MAX_GLIBC|none [SANITIZER] [BACKEND]}
@@ -15,7 +17,11 @@ max_glibc=${2:?missing MAX_GLIBC}
 sanitizer=${3:-}
 backend=${4:-null}
 doca_sonames='libdoca_common.so.2 libdoca_erasure_coding.so.2 libdoca_compress.so.2 libdoca_aes_gcm.so.2 libdoca_dma.so.2'
-case "$backend" in null|doca) ;; *) echo "NO DATA: unknown BACKEND '$backend'"; exit 2;; esac
+vendor_what="the five DOCA sonames"
+case "$backend" in null|doca) ;;
+  doca-cuobj) doca_sonames="$doca_sonames libcuobjserver.so.2"; vendor_what="$vendor_what and libcuobjserver.so.2"
+              backend=doca ;;
+  *) echo "NO DATA: unknown BACKEND '$backend'"; exit 2;; esac
 checks=0
 failed=0
 ok()   { checks=$((checks + 1)); echo "PASS $*"; }
@@ -51,8 +57,9 @@ if [ "$backend" = doca ]; then
   # #635: no `writer | grep -q` under pipefail. grep -q exits at its first match, a writer still writing takes
   # SIGPIPE, and pipefail turns that 141 into a false result. Search a here-string instead (as #637 did for #633).
   for s in $doca_sonames; do grep -qxF "$s" <<<"$needed" || missing="$missing $s"; done
-  if [ -z "$missing" ]; then ok "NEEDED has the five DOCA sonames"; else bad "NEEDED lacks DOCA sonames:$missing"; fi
+  if [ -z "$missing" ]; then ok "NEEDED has $vendor_what"; else bad "NEEDED lacks DOCA sonames:$missing"; fi
 else
+  # libcuobjserver in a null build fails the allowed-set check above (it is outside the null set).
   if grep -q '^libdoca_' <<<"$needed"; then bad "null build links a DOCA library"; else ok "null build links no DOCA library"; fi
 fi
 

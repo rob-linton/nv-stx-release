@@ -20,6 +20,7 @@
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
+mod backup;
 mod console;
 mod core;
 mod core_update;
@@ -71,7 +72,7 @@ fn main() -> ExitCode {
     if let Some(argv) = argv.as_deref().filter(|a| explain::is_explain(a)) {
         return ExitCode::from(explain::cli(argv, &mut stdout, &mut stderr));
     }
-    // S1.8 task 2: `development enable|disable|status`, the local sockets only
+    // S1.8 task 2: `development enable|disable|status` (S5.5: `requalify`), the local sockets only
     if let Some(argv) = argv.as_deref().filter(|a| development::is_development(a)) {
         return match development::parse_argv(argv) {
             Ok(d) => ExitCode::from(development::run(&d, &mut stdout, &mut stderr)),
@@ -103,6 +104,10 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // S4.18 (SEAM-24 §3.10.2): `backup verify-object`, offline over one object file (no management API, no profile)
+    if let Some(argv) = argv.as_deref().filter(|a| backup::is_backup_verify(a)) {
+        return ExitCode::from(backup::cli(argv, &mut stdout, &mut stderr));
     }
     // WP-D2-05 task 2: `grant create|revoke`, an S3 request to the bucket's endpoint (no management API, no profile)
     if let Some(argv) = argv.as_deref().filter(|a| s3::is_grant(a)) {

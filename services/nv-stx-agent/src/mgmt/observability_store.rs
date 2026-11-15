@@ -16,6 +16,7 @@
 //!   is written. Replays are kept in memory by (principal, `Idempotency-Key`), as the trust PUT keeps them (a restart
 //!   forgets them).
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -25,7 +26,7 @@ use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_mgmt_api::observability::{
     AuditCopy, EXPORT_STATE_BACKING_OFF, EXPORT_STATE_OK, ObservabilityConfigView, ProviderView,
-    SinkConfigView, SinkExportView, UPDATE_OPERATION,
+    R2CursorView, SinkConfigView, SinkExportView, UPDATE_OPERATION,
 };
 use nv_stx_telemetry::export::channel::{self as export_channel, SinkStatus};
 use nv_stx_telemetry::export::sink::{Plane, SinkSet};
@@ -117,17 +118,29 @@ fn fold_frames<'a>(
 /// state, read by the route from its supervisor). Never an endpoint (class S3, SEAM-18 §3.2), and never an export
 /// report: this is the view a `PUT` answers and replays.
 pub(crate) fn view_of(stored: Option<&Stored>, provider: ProviderView) -> ObservabilityConfigView {
-    view_with_export(stored, provider, None)
+    view_with_export(stored, provider, None, None)
 }
 
 /// [`view_of`], with each sink's `export` member from `report` (S4.22 S2b-2) when the report is for the stored
-/// generation. `GET` only.
+/// generation, and (S4.22 S4) each R2 audit sink's `r2` cursor from `cursors` (`"0"` while it has none). `GET` only.
 fn view_with_export(
     stored: Option<&Stored>,
     provider: ProviderView,
     report: Option<&ExportReport>,
+    cursors: Option<&BTreeMap<String, R2CursorView>>,
 ) -> ObservabilityConfigView {
     let (generation, mut sinks) = stored_view(stored);
+    if let (Some(s), Some(c)) = (stored, cursors) {
+        // SEAM-18 INV-TEL-06: only a sink holding an AuditSinkGrant has an R2 cursor
+        let r2: Vec<&str> = s.set.audit_grants().map(|g| g.name()).collect();
+        for v in sinks.iter_mut().filter(|v| r2.contains(&v.name.as_str())) {
+            v.r2 = Some(
+                c.get(&v.name)
+                    .cloned()
+                    .unwrap_or_else(|| super::audit_export::cursor_view(None)),
+            );
+        }
+    }
     // SEAM-18 INV-TEL-36: a report for another generation describes another configuration, so it is not shown
     if let (Some(s), Some(r)) = (stored, report)
         && r.generation == s.generation
@@ -195,6 +208,7 @@ fn stored_view(stored: Option<&Stored>) -> (String, Vec<SinkConfigView>) {
                 .contains(Plane::Audit)
                 .then_some(AuditCopy::Unavailable),
             export: None,
+            r2: None,
         })
         .collect();
     (s.generation.to_string(), sinks)
@@ -300,21 +314,41 @@ impl ObservabilityHost {
     /// The stored configuration's view, with `provider` and, for the stored generation, the export provider's
     /// `report` (S4.22 S2b-2), and its entity tag (the stored generation only: neither the provider's state nor its
     /// report is part of the revision).
+    #[cfg(test)]
     pub(crate) fn view(
         &self,
         provider: ProviderView,
         report: Option<&ExportReport>,
     ) -> (ObservabilityConfigView, String) {
+        self.view_with_r2(provider, report, None)
+    }
+
+    /// [`Self::view`], with (S4.22 S4) each R2 audit sink's cursor from `cursors`; neither is part of the revision.
+    pub(crate) fn view_with_r2(
+        &self,
+        provider: ProviderView,
+        report: Option<&ExportReport>,
+        cursors: Option<&BTreeMap<String, R2CursorView>>,
+    ) -> (ObservabilityConfigView, String) {
         let st = self.state();
         let g = st.current.as_ref().map_or(0, |c| c.generation);
         (
-            view_with_export(st.current.as_ref(), provider, report),
+            view_with_export(st.current.as_ref(), provider, report, cursors),
             format!("\"{g}\""),
         )
     }
 
+    /// The names of the stored configuration's R2 audit sinks (its `AuditSinkGrant`s), in document order (S4.22 S4).
+    pub(crate) fn audit_sink_names(&self) -> Vec<String> {
+        let st = self.state();
+        st.current.as_ref().map_or_else(Vec::new, |c| {
+            c.set.audit_grants().map(|g| g.name().to_owned()).collect()
+        })
+    }
+
     /// The stored configuration as the export provider's `CONFIG_APPLY` carries it (S4.22 S2b-2): its generation and
-    /// its export sinks ([`export_channel::encode_config`]; audit sinks never cross). `None` while nothing is stored.
+    /// its export sinks and (S4.22 S4) its `AuditSinkGrant`s' sinks apart ([`export_channel::encode_config`]). `None`
+    /// while nothing is stored.
     pub(crate) fn export_config(&self) -> Option<(u64, Vec<u8>)> {
         let st = self.state();
         st.current
@@ -798,6 +832,62 @@ mod tests {
         assert_eq!(
             nv_stx_mgmt_api::observability::MAX_CONFIG_BYTES,
             rec::MAX_DOCUMENT
+        );
+    }
+
+    /// S4.22 S4: `GET`'s view carries `r2` on each R2 audit sink only (`"0"` while it has no durable batch, the
+    /// journalled cursor once it has one), `audit_copy` stays `unavailable`, and neither the view of a `PUT` nor the
+    /// entity tag carries it; the stored set's `AuditSinkGrant`s are the sinks the host serves.
+    #[test]
+    fn the_get_view_reports_each_r2_sink_cursor() {
+        let doc = br#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"siem","kind":"siem","endpoint":"https://siem.example/r2","planes":["audit"],"audit_ack":"durable"},{"name":"otel","kind":"otlp","endpoint":"https://otel.example","planes":["metrics"],"audit_ack":"none"}]}"#;
+        let stored = Stored {
+            generation: 2,
+            set: check(doc).unwrap(),
+        };
+        let provider = || ProviderView {
+            instance: "cp-006".into(),
+            state: "running".into(),
+        };
+        let none = view_with_export(Some(&stored), provider(), None, Some(&BTreeMap::new()));
+        let r2 = none.sinks[0].r2.as_ref().unwrap();
+        assert_eq!(
+            (
+                r2.batch_seq.as_str(),
+                r2.batch_digest.as_ref(),
+                r2.last_success.as_ref()
+            ),
+            ("0", None, None)
+        );
+        assert_eq!(none.sinks[0].audit_copy, Some(AuditCopy::Unavailable));
+        assert!(none.sinks[1].r2.is_none(), "an otlp sink has no R2 cursor");
+        let cursor = super::super::audit_export::cursor_view(Some(
+            &nv_stx_config::audit_export_cursor_record::AuditExportCursorRecord {
+                sink: "siem".into(),
+                stream_kind: 4,
+                batch_seq: 5,
+                batch_digest: [0xab; 32],
+                last_audit_seq: 9,
+                last_position: 30,
+                acked_unix_ms: 1_762_604_800_000,
+            },
+        ));
+        let at = BTreeMap::from([("siem".to_owned(), cursor)]);
+        let v = view_with_export(Some(&stored), provider(), None, Some(&at));
+        let text = serde_json::to_string(&v).unwrap();
+        assert!(
+            text.contains(&format!(
+                r#""audit_copy":"unavailable","r2":{{"batch_seq":"5","batch_digest":"{}","last_success":"2025-11-08T12:26:40.000Z"}}"#,
+                "ab".repeat(32)
+            )),
+            "{text}"
+        );
+        // a PUT's view never carries it
+        assert!(
+            view_of(Some(&stored), provider())
+                .sinks
+                .iter()
+                .all(|s| s.r2.is_none())
         );
     }
 }

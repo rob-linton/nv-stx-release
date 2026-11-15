@@ -138,3 +138,70 @@ fn bounds_and_subset() {
     let v: Value = serde_json::from_str(r#""a\"b\\c""#).expect("json");
     assert_eq!(canonical(&v).expect("ascii"), br#""a\"b\\c""#.to_vec());
 }
+
+#[test]
+fn render_reproduces_the_independent_writer_byte_for_byte() {
+    // The oracle is tools/fixture-ref/effective_config_ref.py's output, never this crate's own reader: every valid
+    // golden file, taken apart and rendered again, must come back as the same bytes.
+    let mut checked = 0;
+    for line in CASES
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let [name, body, "ok"] = cols[..] else {
+            continue;
+        };
+        let bytes = hex(body);
+        let c = EffectiveConfig::<Value>::parse(&bytes, "lb").expect(name);
+        let again = render(
+            &c.role,
+            c.generation,
+            &c.release,
+            &c.preset,
+            c.values,
+            &c.provenance,
+        )
+        .expect(name);
+        assert_eq!(again, bytes, "{name}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
+#[test]
+fn render_refuses_what_the_reader_refuses() {
+    let p = std::collections::BTreeMap::new();
+    let v = serde_json::json!({"a": 7, "net": {"name": "x-1"}});
+    let r = "ab".repeat(32);
+    assert_eq!(
+        render("lb", 0, &r, "p1", v.clone(), &p),
+        Err(ConfigError::Envelope("generation"))
+    );
+    assert_eq!(
+        render("lb", 1, &"AB".repeat(32), "p1", v.clone(), &p),
+        Err(ConfigError::Envelope("release"))
+    );
+    assert_eq!(
+        render("lb", 1, &r, "", v.clone(), &p),
+        Err(ConfigError::Envelope("preset"))
+    );
+    assert_eq!(
+        render("", 1, &r, "p1", v.clone(), &p),
+        Err(ConfigError::Envelope("role"))
+    );
+    assert!(matches!(
+        render("lb", 1, &r, "p1", serde_json::json!({"a": 1.5}), &p),
+        Err(ConfigError::Malformed(_))
+    ));
+    // and what it accepts parses back, provenance included
+    let mut prov = std::collections::BTreeMap::new();
+    prov.insert("net.name".to_owned(), "bootstrap".to_owned());
+    let b = render("lb", u64::MAX, &r, "p1", v, &prov).expect("valid");
+    let c = EffectiveConfig::<Values>::parse(&b, "lb").expect("parses");
+    assert_eq!((c.generation, c.provenance), (u64::MAX, prov));
+    assert!(matches!(
+        EffectiveConfig::<Values>::parse(&b, "storage"),
+        Err(ConfigError::Role)
+    ));
+}

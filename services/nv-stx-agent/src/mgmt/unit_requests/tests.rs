@@ -274,6 +274,60 @@ fn only_admitted_releases_are_planned() {
     assert!(plan_for(&b, &[]).is_empty());
 }
 
+/// cp-020 (its management socket's row): node.toml hosting it, with its admitted release, plans its Start of
+/// `nv-stx-provider@cp-020.socket` (the helper starts its management socket with it); not hosted but installed, a Stop;
+/// hosted without an admitted release, nothing. The management socket is never a planned unit.
+#[test]
+fn a_hosted_cp020_is_planned_like_cp023() {
+    let b = bed("cp020", false);
+    let exe = b.0.join(format!("releases/{D}/bin/{}", CP020.release.1));
+    std::fs::write(&exe, b"exe").unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ops = |hosted: &'static [&'static str]| -> Vec<(&'static str, &'static str, &'static str)> {
+        plan_for(&b, hosted)
+            .iter()
+            .map(|(u, op, _)| (u.instance, u.socket, op.as_str()))
+            .collect()
+    };
+    // hosted, no admitted release yet: nothing for cp-020
+    assert_eq!(
+        ops(&["cp-023", "cp-020"]),
+        [("cp-023", "nv-stx-provider@cp-023.socket", "start")]
+    );
+    std::fs::create_dir_all(b.0.join("installations/cp-020")).unwrap();
+    std::os::unix::fs::symlink(
+        format!("../../releases/{D}"),
+        b.0.join("installations/cp-020/active"),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        b.0.join("installations/cp-020"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert_eq!(
+        ops(&["cp-020"]),
+        [
+            ("cp-023", "nv-stx-provider@cp-023.socket", "stop"),
+            ("cp-020", "nv-stx-provider@cp-020.socket", "start"),
+        ]
+    );
+    let p = plan_for(&b, &["cp-020"]);
+    assert_eq!(p[1].2.to_string(), format!("sha256:{D}"));
+    assert_eq!(
+        ops(&[]),
+        [
+            ("cp-023", "nv-stx-provider@cp-023.socket", "stop"),
+            ("cp-020", "nv-stx-provider@cp-020.socket", "stop"),
+        ]
+    );
+    assert!(
+        plan_for(&b, &["cp-020"])
+            .iter()
+            .all(|(u, _, _)| !u.socket.contains("provider-mgmt"))
+    );
+}
+
 /// The drop-in of `service`, from the values of the shipped `dev-combined-bf3-b3220@2` preset's cp-023 budget.
 fn dropins_for(services: &[&str]) -> PresetDropins {
     let d = PresetDropIn {

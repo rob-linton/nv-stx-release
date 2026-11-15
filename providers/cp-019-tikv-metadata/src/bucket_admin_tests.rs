@@ -88,9 +88,28 @@ pub(crate) struct Mem {
     read_log: Mutex<Vec<(Vec<u8>, bool)>>,
     /// (KMS 2e (ii-a2)) Guards a transaction asked to bind (every one is refused here).
     guards: AtomicUsize,
+    /// (S4.7 slice 5) When set, what an unlocked read (`get`, `scan`) sees: a start-timestamp snapshot taken before
+    /// another transaction committed, as TiKV's; a locking read (`get_for_update`) still sees the latest rows.
+    frozen: Mutex<Option<BTreeMap<Vec<u8>, Vec<u8>>>>,
 }
 
 impl Mem {
+    /// (S4.7 slice 5) Freezes what unlocked reads see at the rows as they are now, until [`Mem::thaw`].
+    pub(crate) fn freeze(&self) {
+        *self.frozen.lock().unwrap() = Some(self.snapshot());
+    }
+    /// Unlocked reads see the latest rows again.
+    pub(crate) fn thaw(&self) {
+        *self.frozen.lock().unwrap() = None;
+    }
+    /// The rows an unlocked read sees.
+    fn visible(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        self.frozen
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.snapshot())
+    }
     pub(crate) fn snapshot(&self) -> BTreeMap<Vec<u8>, Vec<u8>> {
         self.rows.lock().unwrap().clone()
     }
@@ -195,7 +214,11 @@ impl MemTxn<'_> {
             .lock()
             .unwrap()
             .push((key.clone(), locked));
-        let bytes = self.mem.rows.lock().unwrap().get(&key).cloned();
+        let bytes = if locked {
+            self.mem.rows.lock().unwrap().get(&key).cloned()
+        } else {
+            self.mem.visible().get(&key).cloned()
+        };
         bytes
             .map(|b| crate::authority::decode_record::<R>(&key, &b))
             .transpose()
@@ -223,8 +246,12 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
-        // CP-019's header_of: a system-scope administrative value's owner is all-zero
-        let owner = |id: Option<[u8; 16]>| id.unwrap_or([0; 16]);
+        // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
+        // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
+        // limits scope's 0x09 document)
+        let system = nv_stx_metadata::scope_gate::system_owned(self.scope.purpose(), R::FAMILY);
+        let owner = |id: Option<[u8; 16]>| id.filter(|_| !system).unwrap_or([0; 16]);
+        let admin = R::DOMAIN == nv_stx_metadata::key::DomainClass::Administrative;
         let put = match v {
             Some(v) => {
                 let mut body = Vec::new();
@@ -237,7 +264,12 @@ impl MemTxn<'_> {
                     schema_version: R::SCHEMA_VERSION,
                     flags: 0,
                     owner_tenant: owner(self.scope.tenant_id().map(|t| *t.as_bytes())),
-                    owner_namespace: owner(self.scope.namespace_id().map(|n| *n.as_bytes())),
+                    owner_namespace: owner(
+                        self.scope
+                            .namespace_id()
+                            .filter(|_| !admin)
+                            .map(|n| *n.as_bytes()),
+                    ),
                     record_revision: 0,
                     required_caps: Vec::new(),
                     ext: Vec::new(),
@@ -269,7 +301,7 @@ impl GuardedTxn for MemTxn<'_> {
     {
         use nv_stx_metadata::authority::ScanKey as _;
         let b = r.bounds(&self.scope)?;
-        let rows = self.mem.rows.lock().unwrap().clone();
+        let rows = self.mem.visible();
         rows.range(b.start..b.end)
             .take(usize::try_from(limit).unwrap())
             .map(|(k, v)| {
@@ -1598,6 +1630,11 @@ mod principal_admin;
 #[path = "first_tenant_tests.rs"]
 mod first_tenant;
 
+// The shared tenant-create write's unit half reuses it too (P9 9b-3)
+#[cfg(test)]
+#[path = "tenant_create_tests.rs"]
+mod tenant_create;
+
 /// S4.6 Object Lock slice 2 (owner ruling D3 (ii)): the store's backstop on a BucketRecord rewrite. DENY: a lock-enabled
 /// record (field 64 present) rewritten without it is MD_VALUE_MALFORMED. ALLOW: the same attachment rewritten, a new
 /// one in its place (a new default rule), and an unlocked record made lock-enabled.
@@ -1995,6 +2032,11 @@ mod encryption;
 #[cfg(test)]
 #[path = "namespace_profile_tests.rs"]
 mod namespace_profile;
+
+// S4.18 B4: the backup-policy create (0xB0 kind 0x01 + 0x0E under the grant scope); reuses the profile tests' owner rows
+#[cfg(test)]
+#[path = "backup_policy_tests.rs"]
+mod backup_policy;
 
 // The folder-security unit half reuses it too (S4.7, WP-D3-07)
 #[cfg(test)]

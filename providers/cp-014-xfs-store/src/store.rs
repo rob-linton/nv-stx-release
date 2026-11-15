@@ -121,8 +121,9 @@ struct LaneKey {
     profile: Vec<u8>,
     /// (0.14) `Some` for a stream lane: the stream's own segments (§3.7 "Stream lanes").
     stream: Option<[u8; 16]>,
-    /// D36 lane fan-out: which of the key's [`XfsStore::with_small_record_lanes`] lanes; always 0 for a stream lane,
-    /// for a batch with a record over [`FANOUT_MAX_PAYLOAD`], and with one lane (the default).
+    /// D36 lane fan-out: which of the key's [`XfsStore::with_small_record_lanes`] lanes (a small-record batch) or
+    /// [`XfsStore::with_large_record_lanes`] lanes (a batch with a record over [`FANOUT_MAX_PAYLOAD`]); always 0 for a
+    /// stream lane, and with one lane of the batch's class (the default).
     slot: u8,
 }
 
@@ -135,6 +136,9 @@ pub const FANOUT_MAX_PAYLOAD: usize = 1 << 20;
 
 /// The most lanes per key [`XfsStore::with_small_record_lanes`] takes.
 pub const MAX_SMALL_RECORD_LANES: u8 = 8;
+
+/// The most lanes per key [`XfsStore::with_large_record_lanes`] takes.
+pub const MAX_LARGE_RECORD_LANES: u8 = 8;
 
 /// D36 (XO ruling, 7 Nov 2026; booking #46: +7 % obj/s and −33 % p99 over 2 lanes at 64 KiB PUT c32 on EC2 gp3): the
 /// lanes per key a pool opened by [`crate::lifecycle::XfsLifecycle`] fans small-record batches over, unless configured.
@@ -179,9 +183,13 @@ pub struct XfsStore {
     streams: Mutex<HashMap<[u8; 16], Vec<StreamSegment>>>,
     /// D36 lane fan-out: lanes per key for small-record batches (1: no fan-out).
     small_record_lanes: u8,
-    /// Round-robin over those lanes, one turn counter per key (its slot-0 form): a store-wide counter would let keys
-    /// that alternate pin each key to one slot.
-    next_slot: Mutex<HashMap<LaneKey, u8>>,
+    /// Storage's `[metadata] large_record_lanes`: lanes per key for large-record batches (1: none, this type's
+    /// default; storage's default is 4).
+    large_record_lanes: u8,
+    /// Round-robin over those lanes, one turn counter per key (its slot-0 form) and class (`[small, large]`), so the
+    /// two classes never shift each other's turn: a store-wide counter would let keys that alternate pin each key to
+    /// one slot.
+    next_slot: Mutex<HashMap<LaneKey, [u8; 2]>>,
     /// Segment recycling ([`crate::recycle`]): a dead segment goes to its allocation's free list and a new segment
     /// takes a free file of its allocation and security domain. Off for [`XfsStore::new`]; [`crate::lifecycle`] turns
     /// it on.
@@ -336,6 +344,7 @@ impl XfsStore {
             lanes: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             small_record_lanes: 1,
+            large_record_lanes: 1,
             recycle_segments: false,
             next_slot: Mutex::new(HashMap::new()),
             load: Arc::new(WriteLoad::default()),
@@ -350,11 +359,24 @@ impl XfsStore {
 
     /// D36 lane fan-out: spreads each key's small-record batches (every payload at most [`FANOUT_MAX_PAYLOAD`], no
     /// stream) over `n` lanes in turn, each its own segment with its own zero-ahead and `fdatasync`. The default, 1,
-    /// keeps one lane per key; `n` is clamped to 1..=[`MAX_SMALL_RECORD_LANES`]. Large-record and stream batches always
-    /// use the key's first lane.
+    /// keeps one lane per key; `n` is clamped to 1..=[`MAX_SMALL_RECORD_LANES`]. Large-record batches take
+    /// [`XfsStore::with_large_record_lanes`]'s lanes (the key's first lane by default) and stream batches always their
+    /// stream's own lane.
     #[must_use]
     pub fn with_small_record_lanes(mut self, n: u8) -> Self {
         self.small_record_lanes = n.clamp(1, MAX_SMALL_RECORD_LANES);
+        self
+    }
+
+    /// Storage's `[metadata] large_record_lanes` (default 4, d2-p6ab A/B): spreads each key's large-record batches (a
+    /// record over [`FANOUT_MAX_PAYLOAD`], no stream) over `n` lanes in turn, with a turn counter of their own (the
+    /// small-record turn never moves it). Each lane is its own segment with its own lock, zero-ahead and `fdatasync`,
+    /// and one batch stays one append and one sync on one lane, so SEAM-04 INV-PF-11 holds per lane as for the
+    /// small-record fan-out. The default, 1, keeps every large batch on the key's first lane; `n` is clamped to
+    /// 1..=[`MAX_LARGE_RECORD_LANES`]. Stream batches always use their stream's own lane.
+    #[must_use]
+    pub fn with_large_record_lanes(mut self, n: u8) -> Self {
+        self.large_record_lanes = n.clamp(1, MAX_LARGE_RECORD_LANES);
         self
     }
 
@@ -401,10 +423,10 @@ impl XfsStore {
         self
     }
 
-    /// The most free files one allocation and security domain keeps: two per small-record lane (a surplus dead
-    /// segment is unlinked).
+    /// The most free files one allocation and security domain keeps: two per lane of the wider fan-out (small or
+    /// large records; a surplus dead segment is unlinked).
     fn free_list_bound(&self) -> usize {
-        usize::from(self.small_record_lanes).saturating_mul(2)
+        usize::from(self.small_record_lanes.max(self.large_record_lanes)).saturating_mul(2)
     }
 
     pub fn config(&self) -> &XfsStoreConfig {
@@ -415,6 +437,12 @@ impl XfsStore {
     #[must_use]
     pub fn small_record_lanes(&self) -> u8 {
         self.small_record_lanes
+    }
+
+    /// The large-record lanes per key this store fans over ([`XfsStore::with_large_record_lanes`]).
+    #[must_use]
+    pub fn large_record_lanes(&self) -> u8 {
+        self.large_record_lanes
     }
 
     fn owner(&self, scope: &StoreScope, security_domain: [u8; 16]) -> SegmentOwner {
@@ -822,26 +850,30 @@ impl XfsStore {
                 None => groups.push((key, vec![i])),
             }
         }
-        // D36 lane fan-out: a small-record group takes the next of its key's lanes; its records stay together, so one
-        // group is still one append and one sync
-        if self.small_record_lanes > 1 && stream.is_none() {
+        // D36 lane fan-out: a small-record group takes the next of its key's small-record lanes, and (storage's
+        // `large_record_lanes`) a large-record group the next of its large-record lanes; its records stay
+        // together, so one group is still one append and one sync on one lane (SEAM-04 INV-PF-11 per lane)
+        if (self.small_record_lanes > 1 || self.large_record_lanes > 1) && stream.is_none() {
             let mut turns = self.next_slot.lock().map_err(|_| poisoned_lock())?;
             for (key, idx) in &mut groups {
                 let small = idx
                     .iter()
                     .all(|&i| payload_len(i).is_some_and(|n| n <= FANOUT_MAX_PAYLOAD));
-                if small {
-                    // the key's own turn: its next slot, wrapping at the lane count (one entry per key ever written,
-                    // as bounded as the lane map's keys)
-                    let turn = match turns.get_mut(key) {
+                let lanes = if small {
+                    self.small_record_lanes
+                } else {
+                    self.large_record_lanes
+                };
+                if lanes > 1 {
+                    // the key's own turn for this class: its next slot, wrapping at the class's lane count (one entry
+                    // per key ever written, as bounded as the lane map's keys)
+                    let [small_turn, large_turn] = match turns.get_mut(key) {
                         Some(t) => t,
-                        None => turns.entry(key.clone()).or_insert(0),
+                        None => turns.entry(key.clone()).or_insert([0; 2]),
                     };
+                    let turn = if small { small_turn } else { large_turn };
                     key.slot = *turn;
-                    *turn = turn
-                        .checked_add(1)
-                        .filter(|t| *t < self.small_record_lanes)
-                        .unwrap_or(0);
+                    *turn = turn.checked_add(1).filter(|t| *t < lanes).unwrap_or(0);
                 }
             }
         }
@@ -1266,6 +1298,12 @@ fn header_for(
     let chained = false;
     if chained {
         required_features |= nv_stx_format::record::REQ_CHAINED;
+    }
+    // SEAM-04 INV-PF-25: S4.12b C0, a kind-3 parity record carries REQ_EC_FRAGMENT, derived from its kind (the codec
+    // refuses any disagreement, and refuses kind 3 itself without `ec-provisional`). Only object-io's sealed-EC writer,
+    // gated by the namespace's StorageFormatVersion 2, asks for one
+    if r.kind == nv_stx_format::record::RecordKind::EcFragment {
+        required_features |= nv_stx_format::record::REQ_EC_FRAGMENT;
     }
     Ok(RecordHeaderV1 {
         required_features,

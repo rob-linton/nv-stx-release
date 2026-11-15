@@ -251,6 +251,9 @@ pub fn verify_cluster_access(
 
 pub mod wire;
 
+/// (S1.18 issuer) The `internal.auz.account_lookup` and `internal.auz.session_issue` bodies.
+pub mod issue_wire;
+
 #[cfg(test)]
 #[path = "cluster_session_tests.rs"]
 mod tests;

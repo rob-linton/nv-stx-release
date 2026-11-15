@@ -1535,6 +1535,97 @@ fn q90_node_window_pages_continue_past_a_full_page_and_fail_closed_past_the_boun
     );
 }
 
+/// S6.23 C1 (the writer lease): `member_lease_apply` over an in-memory row, the pure half of
+/// `bed_acquire_member_lease` / `bed_renew_member_lease` (the transaction around it only reads the key, puts the bytes
+/// and commits). Two processes A and B of one node. ALLOW: A acquires generation 1 at revision 1, renews at its revision;
+/// B's acquire after a restart takes generation 2 over A's row (a takeover) and renews. DENY: A's renewal after B's
+/// acquire is a Conflict and writes nothing (an old process never extends the node's lease); a fenced row stops its
+/// holder's renewal and refuses every acquire; a stored row that does not decode, or names another node, is refused and
+/// never overwritten.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_c1_member_lease_acquire_and_renew_are_revision_cas_bound_to_a_generation() {
+    use nv_stx_metadata::records::member_lease::{
+        acquire_step, decode_member_lease, encode_member_lease, member_lease_key, renew_step,
+    };
+    const NODE: [u8; 16] = [0x4E; 16];
+    const A: [u8; 16] = [0xA1; 16];
+    const B: [u8; 16] = [0xB2; 16];
+    type Decide = dyn Fn(Option<(&MemberLease, u64)>) -> Result<LeaseStep, MdCodecError>;
+    let key = member_lease_key(&NODE).unwrap();
+    // the row's committed bytes, as the transaction would leave them
+    let mut store: Option<Vec<u8>> = None;
+    let run = |store: &mut Option<Vec<u8>>, decide: &Decide| {
+        let (answer, write) = member_lease_apply(&key, store.as_deref(), decide).unwrap();
+        if let Some(v) = write {
+            *store = Some(v);
+        }
+        answer
+    };
+    let acquire = |who: [u8; 16]| {
+        move |s: Option<(&MemberLease, u64)>| acquire_step(s, &NODE, &who, 20_000, 5_000)
+    };
+    let renew = |who: [u8; 16], generation: u64, expected: Option<u64>| {
+        move |s: Option<(&MemberLease, u64)>| renew_step(s, &who, generation, expected)
+    };
+    // ALLOW: A acquires and renews
+    let MemberLeaseCas::Written {
+        row,
+        revision,
+        took_over,
+    } = run(&mut store, &acquire(A))
+    else {
+        panic!("A's acquire")
+    };
+    assert_eq!((row.generation, revision, took_over), (1, 1, false));
+    let MemberLeaseCas::Written { row, revision, .. } = run(&mut store, &renew(A, 1, Some(1)))
+    else {
+        panic!("A's renewal")
+    };
+    assert_eq!((row.renew_seq, revision), (1, 2));
+    // ALLOW: B (the restarted process) takes the next generation over A's row
+    let MemberLeaseCas::Written {
+        row,
+        revision,
+        took_over,
+    } = run(&mut store, &acquire(B))
+    else {
+        panic!("B's acquire")
+    };
+    assert_eq!((row.generation, revision, took_over), (2, 3, true));
+    let before = store.clone();
+    // DENY: A, the older generation, renews after the re-acquire: a conflict, nothing written
+    assert_eq!(
+        run(&mut store, &renew(A, 1, Some(2))),
+        MemberLeaseCas::Conflict
+    );
+    assert_eq!(
+        run(&mut store, &renew(A, 1, None)),
+        MemberLeaseCas::Conflict
+    );
+    assert_eq!(store, before, "a refused renewal wrote");
+    // ALLOW: B renews its own generation
+    assert!(matches!(
+        run(&mut store, &renew(B, 2, Some(3))),
+        MemberLeaseCas::Written { revision: 4, .. }
+    ));
+    // DENY: fenced (as slice C2 will write it): the holder's renewal stops, and no process acquires the row
+    let (mut fenced, rev) = decode_member_lease(&key, store.as_deref().unwrap()).unwrap();
+    fenced.fenced_at_generation = 2;
+    store = Some(encode_member_lease(&key, &fenced, rev + 1).unwrap());
+    let before = store.clone();
+    assert_eq!(
+        run(&mut store, &renew(B, 2, Some(rev + 1))),
+        MemberLeaseCas::Fenced
+    );
+    assert_eq!(run(&mut store, &acquire(A)), MemberLeaseCas::Fenced);
+    assert_eq!(store, before, "a fenced row was written");
+    // DENY: a stored row that does not decode, or a row stored under another node's key, is refused (never overwritten)
+    assert!(member_lease_apply(&key, Some(b"junk".as_slice()), acquire(A)).is_err());
+    let other = member_lease_key(&[0x4F; 16]).unwrap();
+    assert!(member_lease_apply(&other, before.as_deref(), acquire(A)).is_err());
+}
+
 /// S4.2 task 4 slice 1 (SEAM-03 §3.15): `Guard::RecordLive` admits a reuse pin only against a live entry at the
 /// writer's generation; every other entry is the conflict a writer answers with a fresh record.
 #[test]

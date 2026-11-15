@@ -45,7 +45,21 @@ PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
            # P9 9b-1: the system-scope first-tenant bootstrap latch (tuple none); tag cleared with nv-stx5 and nv-stx
            # (10 Nov 2026); the §3.4.6 row follows in the daily docs PR
            dict(domain="administrative", tag=0x2B, name="ClusterBootstrap",
-                tuple=[], alt=[], shape="plain", optional=False)]
+                tuple=[], alt=[], shape="plain", optional=False),
+           # S6.23 slice C1 (the writer lease, S6.22 design v5 §5.5): one storage node's MemberLease row, its one-sync
+           # writer lease and membership heartbeat; tag cleared against main and every open PR branch (15 Nov 2026);
+           # the §3.4.5 row follows in the daily docs PR
+           dict(domain="infrastructure", tag=0x21, name="MemberLease",
+                tuple=["node_id:id128"], alt=[], shape="plain", optional=False)]
+# Body schemas the code carries ahead of the §3.6.11 table (order-free, as PENDING): each is used only while the
+# document lists no body for its (domain, tag); the daily docs PR adds the §3.6.11 row and the entry then stops applying.
+# (domain, tag) -> [(schema_id, schema_version, message, file)].
+PENDING_BODIES = {
+    # S4.7 S1 (WP-D3-07; SEAM-03 owner's ruling of 14 November 2026, item 1): SEAM-14 §3.9 role bindings, both
+    # messages in one file; never 0x032E-0x0332
+    ("administrative", 0x06): [(0x0E02, 1, "RoleBinding", "role-binding.v1.proto")],
+    ("namespace", 0x43): [(0x0E01, 1, "NamespaceRoleBinding", "role-binding.v1.proto")],
+}
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
 # read-lease shape validates as that family's key.
@@ -123,10 +137,11 @@ def rows(exact=True):
     # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
     # 135 with the pending ObjectGroup 0xE7 (D37 K-6); 136 with the pending RecordOwner 0x2B (D37 K2); 137 with
     # JobIdempotencyIndex 0x86 (WP-D2-04, #1655; document row since the 10 Nov 2026 docs PR); 138 with the pending
-    # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1). --check-lead lets
-    # the document lead: more rows there than in the code is not an error.
+    # NodeWindow 0x1B (q90 Q1); 139 with the pending administrative ClusterBootstrap 0x2B (P9 9b-1); 140 with the
+    # pending infrastructure MemberLease 0x21 (S6.23 C1). --check-lead lets the document lead: more rows there than in
+    # the code is not an error.
     if exact:
-        assert len(out) == 139, f"expected 139 families, found {len(out)}"
+        assert len(out) == 140, f"expected 140 families, found {len(out)}"
     return out
 
 
@@ -178,6 +193,22 @@ def body_schemas(fams):
             seen.add(sid)
             out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     assert out, "§3.6.11 lists no body schema"
+    for (dom, tag), entries in PENDING_BODIES.items():
+        if (dom, tag) in out:
+            continue  # the document lists the body now: its row applies, this entry no longer does
+        assert (dom, tag) in tags, f"pending body for unregistered {dom} family 0x{tag:02X}"
+        for sid, ver, msg, src in entries:
+            # §3.5: 0x03, or the owning seam's number for a body another seam owns: SEAM-14's role bindings carry 0x0E
+            # (the SEAM-03 owner nv-stx5's allocation of 14 November 2026), and nothing else may
+            if sid >> 8 == 0x0E:
+                assert (dom, tag) in (("administrative", 0x06), ("namespace", 0x43)), (
+                    f"pending schema_id 0x{sid:04X}: 0x0Exx only for the SEAM-14 role bindings"
+                )
+            else:
+                assert sid >> 8 == 0x03, f"pending schema_id 0x{sid:04X}: an MD body's high byte is 0x03"
+            assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
+            seen.add(sid)
+            out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     return out
 
 

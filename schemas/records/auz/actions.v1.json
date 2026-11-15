@@ -1,0 +1,48 @@
+{
+  "x-nv-stx-seam": "SEAM-14",
+  "x-nv-stx-seam-version": "1.0",
+  "schema": "nv-stx.auz.actions.v1",
+  "description": "SEAM-14 §3.9 action registry (ActionDescriptor rows, less the audit class, which SEAM-18 registers with the route's audit kind). Append-only: a row is never renumbered, renamed or reused. Hand-written for S4.7 slice S1 (WP-D3-07; SEAM-17 ruling (e) of 14 November 2026) until SEAM-17's `xtask codegen` writes the `mgmt:` rows (`mgmt:` + the SEAM-17 operation name, OD-AUZ-09). crates/nv-stx-auth/src/catalogue.rs mirrors it; crates/nv-stx-auth/tests/auz_catalogue.rs holds the two equal.",
+  "actions": [
+    {
+      "id": "mgmt:namespaces.security_profile.update",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "nvstx:GetBucketLimits",
+      "plane": "nvstx",
+      "scope_kind": "bucket",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "nvstx:PutBucketLimits",
+      "plane": "nvstx",
+      "scope_kind": "bucket",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    },
+    {
+      "id": "mgmt:namespaces.observability.racks.read",
+      "plane": "mgmt",
+      "scope_kind": "namespace",
+      "system_only": false,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
+    }
+  ]
+}

@@ -31,7 +31,7 @@ use std::time::Instant;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
-use nv_stx_encoded_store::store::{EncodedStore, StoreScope};
+use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io};
 // the hardware CRC32C (crc-fast) on every PUT window; the byte-table one in nv-stx-metadata is for value bytes only
 use nv_stx_format::crc32c::crc32c;
@@ -54,7 +54,7 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_telemetry::explain::{QuotaOutcome, SpanAttr};
 use nv_stx_telemetry::stage::{Stage, StageMeter};
 use nv_stx_types::context::{AdmissionRef, EncryptionSummary, RequestContext};
-use nv_stx_types::id::{BucketId, CommitId, IdEntropy};
+use nv_stx_types::id::{BucketId, CommitId, IdEntropy, StagingLeaseId};
 
 use super::audit_sealer::AuditSealer;
 use super::bed_authority::ExecReads;
@@ -848,9 +848,10 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// S6.27: the stripe over the node's pools (`scope` is its home), set right after the bench hold so a held record
     /// never stripes; `None` writes every record through `store` under `scope`.
     pub(crate) stripe: Option<nv_stx_object_io::pipeline::put::StripePlan<'a>>,
-    /// S4.12 slice 1: the node's EC plan (`ec_layout`), tried before `stripe`; a PUT it applies to is written as one
-    /// erasure-coded stripe and takes no `stripe`. `None` (the default: no `ec_layout`) changes nothing.
-    pub(crate) ec: Option<nv_stx_object_io::pipeline::ec::EcPlan<'a>>,
+    /// S4.12 slice 1: the node's EC wiring (`ec_layout`), tried before `stripe`; a PUT its stripe applies to is written
+    /// as one erasure-coded stripe, and (Rob q125) any other PUT that writes records as `m + 1` copies on its copy
+    /// pools, each taking no `stripe`. `None` (the default: no `ec_layout`) changes nothing.
+    pub(crate) ec: Option<super::ec::EcWiring<'a>>,
     /// The publication port: in product `MdPublisher` over the metadata store the GET engine reads.
     pub(crate) publisher: &'a Pb,
     /// The runtime the async engine and metadata calls run on.
@@ -956,8 +957,11 @@ where
         None
     };
     let write_scope = a.scope.clone();
-    // S4.12 slice 1: a whole-object PUT that fits one stripe is cut into exactly k records (`super::ec::limits`)
-    let (ec_plan, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
+    // S4.12 slice 1: a whole-object PUT of n stripes within one page is cut into exactly n x k records (S4.12b A1,
+    // `super::ec::limits`); Rob
+    // q125: any other PUT under the EC layout is written as m + 1 copies, or refused with fewer pools
+    let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
+    let ec_layout = ec_choice.copies.is_some();
     let mut put = PutExec::accept_with(
         a.session,
         a.admitted,
@@ -993,7 +997,9 @@ where
     // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
     // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet). R6: a PUT holding
     // a durable reservation is never eligible, so it never holds its record
+    // Rob q125: never under an EC layout, whose PUT is coded or copied (a held record is written on one pool)
     if w1.is_ok()
+        && !ec_layout
         && a.bench.as_ref().is_some_and(|b| b.ack.one_sync())
         && !matches!(
             put.quota(),
@@ -1013,12 +1019,51 @@ where
     // S6.27: a multi-record PUT stripes over the node's pools; a plan the session refuses is answered before any byte
     // (fail closed, never a silent fallback to one pool), its W1 reservation returned below. Only a PUT W1 admitted
     // takes its plan: `set_ec` may wait for gather budget
-    let (coded, ec_refused) = match ec_plan.filter(|_| w1.is_ok()).map(|plan| put.set_ec(plan)) {
+    let (coded, ec_refused) = match ec_choice
+        .coded
+        .filter(|_| w1.is_ok())
+        .map(|plan| put.set_ec(plan))
+    {
         None => (false, None),
         Some(Ok(on)) => (on, None),
         Some(Err(e)) => (false, Some(ec_refusal(&e))),
     };
-    if let Some(plan) = a.stripe.filter(|_| !coded && ec_refused.is_none())
+    // Rob q125: a PUT under the EC layout that is not coded and writes any record is written as m + 1 full copies on
+    // distinct pools, acknowledged only with every copy durable; with fewer than m + 1 write pools it is refused
+    // SlowDown before any byte, never written with fewer copies. Each copy pool's (WRITE, RECLAIM) scopes, for its
+    // stream's end
+    let mut copy_pools: Vec<(StoreScope, Option<StoreScope>)> = Vec::new();
+    let (copied, ec_refused) = match ec_choice
+        .copies
+        .filter(|_| w1.is_ok() && !coded && ec_refused.is_none())
+    {
+        None => (false, ec_refused),
+        Some(super::ec::Copies::Plan(plan, reclaim)) => {
+            let pools: Vec<_> = plan
+                .pools
+                .iter()
+                .skip(1)
+                .map(|(_, s)| s.clone())
+                .zip(reclaim)
+                .collect();
+            match put.set_copies(plan) {
+                Ok(on) => {
+                    if on {
+                        copy_pools = pools;
+                    }
+                    (on, None)
+                }
+                Err(e) => (false, Some(ec_refusal(&e))),
+            }
+        }
+        Some(super::ec::Copies::TooFewPools) if put.writes_records() => {
+            (false, Some(ec_copies_refused()))
+        }
+        Some(super::ec::Copies::TooFewPools) => (false, None),
+    };
+    if let Some(plan) = a
+        .stripe
+        .filter(|_| !coded && !copied && ec_refused.is_none())
         && let Err(e) = put.set_stripe(plan)
     {
         tracing::error!(err.code = %e.code(), "exec: a PUT's stripe plan was refused before any byte");
@@ -1064,6 +1109,7 @@ where
         a.reclaim.as_ref(),
         a.rt,
     );
+    release_copy_streams(&put, out.is_ok(), a.store, &copy_pools, a.rt);
     out
 }
 
@@ -1076,6 +1122,26 @@ pub(crate) fn ec_refusal(e: &NvStxError) -> PutFailure {
     }
     tracing::error!(err.code = %e.code(), "exec: a PUT's EC plan was refused before any byte");
     failure(RpcStatus::Failed, err::ERR_INTERNAL)
+}
+
+/// The PUTs this process refused for want of `m + 1` write pools under the EC layout.
+static TOO_FEW_POOLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Rob q125: the answer to a PUT under the EC layout that is not coded and writes records, on a node where fewer than
+/// `m + 1` pools take its namespace's writes: FAILED `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never
+/// written with fewer copies. Logged as a warning on the first refusal and every 1024th, with the count.
+pub(crate) fn ec_copies_refused() -> PutFailure {
+    let n = TOO_FEW_POOLS
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
+    if n == 1 || n.is_multiple_of(1024) {
+        tracing::warn!(
+            ec.refused_total = n,
+            "exec: a PUT under the EC layout has fewer than m + 1 write pools for its copies; refused \
+             IO_ADMISSION_REJECTED (SlowDown), never written with fewer copies"
+        );
+    }
+    failure(RpcStatus::Failed, io::IO_ADMISSION_REJECTED)
 }
 
 /// The `kernel.quota.reserve` span's outcome (S2.10 c) from W1's result and the decision it left on the PUT: refused,
@@ -1162,6 +1228,36 @@ fn release_stream<St: EncodedStore, E: IdEntropy>(
     let Some((stream, segments)) = put.stream_release(completed) else {
         return;
     };
+    release_on(store, stream, segments, write_scope, reclaim, rt);
+}
+
+/// Rob q125: [`release_stream`] on each copy pool of a PUT written as `m + 1` copies (`copies`: each copy pool's WRITE
+/// scope after the home and its RECLAIM scope), with the segments its copies wrote there: each pool's stream is ended,
+/// and a PUT abandoned before its publication reclaims them as on its home pool.
+fn release_copy_streams<St: EncodedStore, E: IdEntropy>(
+    put: &PutExec<'_, St, E>,
+    completed: bool,
+    store: &St,
+    copies: &[(StoreScope, Option<StoreScope>)],
+    rt: &tokio::runtime::Handle,
+) {
+    for (write_scope, reclaim) in copies {
+        let Some((stream, segments)) = put.copy_stream_release(completed, write_scope) else {
+            return;
+        };
+        release_on(store, stream, &segments, write_scope, reclaim.as_ref(), rt);
+    }
+}
+
+/// One pool's stream release: kept (`segments` empty, under `write_scope`) or its segments reclaimed under `reclaim`.
+fn release_on<St: EncodedStore>(
+    store: &St,
+    stream: StagingLeaseId,
+    segments: &[SegmentRef],
+    write_scope: &StoreScope,
+    reclaim: Option<&StoreScope>,
+    rt: &tokio::runtime::Handle,
+) {
     let scope = if segments.is_empty() {
         write_scope
     } else if let Some(r) = reclaim {
@@ -1245,6 +1341,22 @@ pub(crate) fn unknown_after_flush(e: NvStxError, commit_id: CommitId) -> NvStxEr
         .build()
 }
 
+/// S6.23 C1 (the writer lease, check 2 of 2): the answer to a one-sync write whose writer lease lapsed between its
+/// admission and its ack. Its records are durable and were handed to their background publication (the place stays
+/// held), so the write may still become visible: `IO_COMMIT_AMBIGUOUS`, effect unknown, retry `reconcile`, reconciled by
+/// its `commit_id`. Never a definite failure and never Ok.
+pub(crate) fn lease_lapsed(commit_id: CommitId) -> NvStxError {
+    use nv_stx_errors::{Effect, ReconcileRef, RetryClass, io};
+    // SEAM-20 INV-ERR-13: an outcome that may still commit is answered unknown, with its reconcile identity
+    NvStxError::builder(io::IO_COMMIT_AMBIGUOUS)
+        .retry(RetryClass::Reconcile)
+        .effect(Effect::Unknown)
+        .reconcile(ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*commit_id.as_bytes()),
+        })
+        .build()
+}
+
 /// S6.28 A′ (XO ruling, 12 Nov 2026): a one-sync candidate's early place, taken at admit so its permit view can be read
 /// while the body streams. Taken only when the audit reserve is below its floor (or not kept), exactly as
 /// [`bench_permit`] takes one; any other verdict, an ineligible stream or a refused place leaves the decision to
@@ -1254,7 +1366,9 @@ fn early_place<St: EncodedStore, E: IdEntropy + Send>(
     put: &mut PutExec<'_, St, E>,
     bench: &super::bench_ack::BenchPut,
 ) -> Option<super::bench_ack::Slot> {
-    if !put.early_candidate() {
+    // S6.23 C1: without a held writer lease no early place is tried; the permit's admission ([`bench_permit`]) refuses
+    // and counts the PUT once
+    if !put.early_candidate() || !bench.ack.lease_held() {
         return None;
     }
     let (scope, bucket) = put.read_scope();
@@ -1409,6 +1523,36 @@ where
                         }));
                     }
                     return BenchStep::Done(Ok(*c));
+                }
+                // S6.23 C1 (check 2 of 2): the writer lease, immediately before the one-sync ack. Lapsed since the
+                // admission: the job still goes to its publication (the place stays held; dropping the slot would
+                // release it and lose a durable write), and the answer is outcome unknown
+                if !bench.ack.lease_held() {
+                    bench.ack.note_ack_lapse();
+                    let commit_id = job.commit_id;
+                    if let Err(unsent) = slot.send(job) {
+                        tracing::error!(
+                            "BENCH CEILING: the background publication thread is gone; publishing inline"
+                        );
+                        let publisher = &*bench.publisher;
+                        let rt = a.rt;
+                        let published =
+                            super::serve::serving(io, move || unsent.publish_inline(publisher, rt))
+                                .unwrap_or_else(|| {
+                                    Err(NvStxError::builder(err::ERR_INTERNAL).build())
+                                });
+                        // published before the answer: a two-sync answer, which needs no lease
+                        if published.is_ok() {
+                            return BenchStep::Done(Ok(*c));
+                        }
+                    }
+                    // SEAM-05 INV-IO-01: no one-sync ack without a held lease; SEAM-20 INV-ERR-13: never a definite
+                    // failure for a write that may still publish
+                    let e = lease_lapsed(commit_id);
+                    return BenchStep::Done(Err(PutFailure {
+                        status: super::put::engine_status(&e),
+                        error: e,
+                    }));
                 }
                 // SEAM-05 INV-IO-01: bed fault io.w7.after_ack (dev-failpoints only): answered, its publication held
                 #[cfg(feature = "dev-failpoints")]
@@ -1847,23 +1991,27 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         let writes = &writes;
         let worker = std::thread::Builder::new()
             .name("put-ingest".into())
-            .spawn_scoped(sc, move || -> Result<u64, PutRefused> {
-                let mut bytes = 0u64;
-                for w in rx {
-                    let at = Instant::now();
-                    let t = super::spans::Timer::start();
-                    // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
-                    let len = w.len();
-                    let wrote = rt.block_on(w.write_to(ingest, session, at));
-                    if let Ok(mut f) = writes.lock() {
-                        f.add(t, wrote.is_ok());
+            // D36 #110 follow-up (measurement only): the thread's own collector takes its drive span lines, folded into
+            // the Dispatch's after the join
+            .spawn_scoped(sc, move || {
+                super::spans::collect(|| -> Result<u64, PutRefused> {
+                    let mut bytes = 0u64;
+                    for w in rx {
+                        let at = Instant::now();
+                        let t = super::spans::Timer::start();
+                        // S6.27: a shared window's bytes go on uncopied ([`Queued::write_to`])
+                        let len = w.len();
+                        let wrote = rt.block_on(w.write_to(ingest, session, at));
+                        if let Ok(mut f) = writes.lock() {
+                            f.add(t, wrote.is_ok());
+                        }
+                        wrote?;
+                        let n = u64::try_from(len).unwrap_or(u64::MAX);
+                        meter.record(n, at.elapsed());
+                        bytes = bytes.saturating_add(n);
                     }
-                    wrote?;
-                    let n = u64::try_from(len).unwrap_or(u64::MAX);
-                    meter.record(n, at.elapsed());
-                    bytes = bytes.saturating_add(n);
-                }
-                Ok(bytes)
+                    Ok(bytes)
+                })
             });
         let Ok(worker) = worker else {
             return (BodyStop::NoThread, Some(Ok(0)));
@@ -1903,7 +2051,7 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
         };
         // the queue closes, the ingest thread writes what it holds and ends
         drop(tx);
-        (stop, worker.join().ok())
+        (stop, worker.join().ok().map(super::spans::fold_back))
     });
     if let Ok(f) = writes.into_inner() {
         super::spans::merge(f);

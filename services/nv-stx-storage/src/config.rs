@@ -257,6 +257,13 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     billing: BillingValues,
+    /// S6.23 C1 ([`MEMBERSHIP_LEASE_TTL_KEY`], [`MEMBERSHIP_LEASE_RENEW_KEY`]; lane nv-stx3's ruled exception to "no
+    /// new config keys", 15 November 2026): `[membership]`, the writer lease's timing. Only a bed build
+    /// (`bed-config-source`, the only build with cluster one-sync) accepts it (every other build: unknown key, exit 78);
+    /// absent keys take the defaults (20 000 and 5 000 ms).
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    membership: MembershipValues,
     /// S4.2 (every build with CP-018 linked; S1.17 opened it to product builds): which namespace authorization selection
     /// the META host's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search
     /// in a namespace that selects one is 503 (SEAM-14 INV-AUZ-62).
@@ -319,6 +326,48 @@ struct BillingValues {
 /// The key path of the metering switch (S6.25 item 1(b); SEAM-25 §3.22.4, SEAM-19 `billing.metering_enabled`).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const METERING_ENABLED_KEY: &str = "billing.metering_enabled";
+
+/// `[membership]` (bed only, `bed-config-source` builds): the S6.23 C1 writer lease's timing.
+#[cfg(feature = "bed-config-source")]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MembershipValues {
+    /// [`MEMBERSHIP_LEASE_TTL_KEY`]: the lease's length in ms (default 20 000).
+    #[serde(default = "lease_ttl_ms_default")]
+    lease_ttl_ms: u32,
+    /// [`MEMBERSHIP_LEASE_RENEW_KEY`]: the renewal interval in ms (default 5 000).
+    #[serde(default = "lease_renew_ms_default")]
+    lease_renew_ms: u32,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Default for MembershipValues {
+    fn default() -> Self {
+        Self {
+            lease_ttl_ms: lease_ttl_ms_default(),
+            lease_renew_ms: lease_renew_ms_default(),
+        }
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+fn lease_ttl_ms_default() -> u32 {
+    crate::exec::writer_lease::DEFAULT_TTL_MS
+}
+
+#[cfg(feature = "bed-config-source")]
+fn lease_renew_ms_default() -> u32 {
+    crate::exec::writer_lease::DEFAULT_RENEW_MS
+}
+
+/// The key path of the writer lease's TTL (S6.23 C1). Refused at load unless TTL + 1 s is below 60 s (SEAM-11
+/// OD-TOP-07's minimum failure-declaration time) and TTL is above the 1 s ack margin.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_LEASE_TTL_KEY: &str = "membership.lease_ttl_ms";
+
+/// The key path of the writer lease's renewal interval (S6.23 C1). Refused at load unless 1 <= renew < TTL / 2.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const MEMBERSHIP_LEASE_RENEW_KEY: &str = "membership.lease_renew_ms";
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
 #[cfg(feature = "data-path")]
@@ -1182,10 +1231,29 @@ struct Metadata {
     /// `DEFAULT_SMALL_RECORD_LANES`, HDD/eMMC 1).
     #[serde(default)]
     small_record_lanes: Option<u8>,
+    /// CP-014 lanes per key for large-record batches ([`LARGE_RECORD_LANES_KEY`]), every build, beside its
+    /// small-record twin; absent is [`DEFAULT_LARGE_RECORD_LANES`].
+    #[serde(default)]
+    large_record_lanes: Option<u8>,
 }
 
 /// The key path of the D36 lane fan-out count, 1..=`MAX_SMALL_RECORD_LANES`.
 pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.small_record_lanes";
+
+/// The key path of the large-record lane count, 1..=`MAX_LARGE_RECORD_LANES` (CP-014 `with_large_record_lanes`): a
+/// product key (XO ruling, 14 Nov 2026, under the operator's standing order of 10 Nov 2026 to tune it by A/B; one
+/// large-record lane per pool serialised a 12xlarge host's drive writers).
+pub(crate) const LARGE_RECORD_LANES_KEY: &str = "metadata.large_record_lanes";
+
+/// [`LARGE_RECORD_LANES_KEY`] when absent: the fastest measured count (q121), an interim default. d2-p6ab A/B (arm64,
+/// single copy): N = 4 gave 1.53x N = 1 at c64; a durability-matched A/B of N on x86 and arm64 is owed.
+pub(crate) const DEFAULT_LARGE_RECORD_LANES: u8 = 4;
+
+/// The bound of [`LARGE_RECORD_LANES_KEY`]: CP-014's; a build without CP-014 checks the same bound (the key is inert).
+#[cfg(feature = "provider-cp-014")]
+const MAX_LARGE_RECORD_LANES: u8 = nv_stx_cp_014_xfs_store::store::MAX_LARGE_RECORD_LANES;
+#[cfg(not(feature = "provider-cp-014"))]
+const MAX_LARGE_RECORD_LANES: u8 = 8;
 
 /// The bound of [`SMALL_RECORD_LANES_KEY`]: CP-014's; a build without CP-014 checks the same bound (the key is inert).
 #[cfg(feature = "provider-cp-014")]
@@ -1551,6 +1619,9 @@ pub(crate) struct StorageConfig {
     /// D36: `[metadata] small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); `None` takes each pool's media-class
     /// default.
     pub(crate) small_record_lanes: Option<u8>,
+    /// `[metadata] large_record_lanes` ([`LARGE_RECORD_LANES_KEY`]), the effective count:
+    /// [`DEFAULT_LARGE_RECORD_LANES`] when absent.
+    pub(crate) large_record_lanes: u8,
     /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
@@ -1665,6 +1736,12 @@ pub(crate) struct StorageConfig {
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events ([`ONE_SYNC_AUDIT_RESERVE_KEY`]).
     #[cfg(feature = "bed-config-source")]
     pub(crate) one_sync_audit_reserve_events: u64,
+    /// S6.23 C1: the writer lease's TTL in ms ([`MEMBERSHIP_LEASE_TTL_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_lease_ttl_ms: u32,
+    /// S6.23 C1: the writer lease's renewal interval in ms ([`MEMBERSHIP_LEASE_RENEW_KEY`]).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) membership_lease_renew_ms: u32,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -2131,10 +2208,29 @@ fn parse_inner(
         Some(n) if (1..=MAX_SMALL_RECORD_LANES).contains(&n) => Some(n),
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    // the same bound and refusal, never clamped silently; absent is the measured default
+    let large_record_lanes = match v.metadata.large_record_lanes {
+        None => DEFAULT_LARGE_RECORD_LANES,
+        Some(n) if (1..=MAX_LARGE_RECORD_LANES).contains(&n) => n,
+        Some(_) => return Err(field(LARGE_RECORD_LANES_KEY, "1 to 8")),
+    };
     // S6.20 E3b-3: refused outside 1..=2^24 at start, never clamped silently
     #[cfg(feature = "bed-config-source")]
     if !(1..=MAX_AUDIT_RESERVE_EVENTS).contains(&v.one_sync_audit_reserve_events) {
         return Err(field(ONE_SYNC_AUDIT_RESERVE_KEY, "1 to 16777216 events"));
+    }
+    // S6.23 C1: SEAM-11 OD-TOP-07, the lease plus its ack margin ends before the 60 s failure-declaration minimum, and
+    // it renews at least twice per TTL; refused at start, never clamped
+    #[cfg(feature = "bed-config-source")]
+    {
+        use nv_stx_metadata::records::member_lease::{TimingRefusal, check_timing};
+        match check_timing(v.membership.lease_ttl_ms, v.membership.lease_renew_ms) {
+            Ok(()) => {}
+            Err(TimingRefusal::Ttl(rule)) => return Err(field(MEMBERSHIP_LEASE_TTL_KEY, rule)),
+            Err(TimingRefusal::Renew(rule)) => {
+                return Err(field(MEMBERSHIP_LEASE_RENEW_KEY, rule));
+            }
+        }
     }
     // SEAM-14 INV-AUZ-62: (S4.2) refused at start when it does not spell one ProviderRef, never read as "no provider"
     #[cfg(feature = "provider-cp-018")]
@@ -2191,6 +2287,7 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         bed_span_file_cap,
         small_record_lanes,
+        large_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
@@ -2273,6 +2370,10 @@ fn parse_inner(
         catalog,
         #[cfg(feature = "bed-config-source")]
         one_sync_audit_reserve_events: v.one_sync_audit_reserve_events,
+        #[cfg(feature = "bed-config-source")]
+        membership_lease_ttl_ms: v.membership.lease_ttl_ms,
+        #[cfg(feature = "bed-config-source")]
+        membership_lease_renew_ms: v.membership.lease_renew_ms,
         generation: eff.generation,
     })
 }

@@ -14,7 +14,10 @@
 
 pub mod action;
 pub mod assertion;
+pub mod authz_evaluate;
 pub mod capability;
+/// The action and built-in role catalogues (SEAM-14 §3.9), hand-written until codegen (S4.7 S1, WP-D3-07).
+pub mod catalogue;
 pub mod cluster_session;
 pub mod decision;
 pub mod ed25519;
@@ -24,7 +27,7 @@ pub mod local;
 pub mod node;
 /// The `nv-stx.authn.v1` provider family bodies and the `ref-keypair` mechanism's crypto (SEAM-14 §3.6; WP-D3-07 4a).
 pub mod provider;
-/// Role bindings and the delegation check (SEAM-14 §3.9; CT-AUZ-15).
+/// Role bindings, the delegation check (SEAM-14 §3.9; CT-AUZ-15) and the effective permission (S4.7 S1).
 pub mod rbac;
 pub mod realm;
 pub mod s3cred;
