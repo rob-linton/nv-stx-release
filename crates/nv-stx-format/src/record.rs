@@ -520,7 +520,7 @@ fn validate(
             "CHAINED bit disagrees with the record's TLVs",
         ));
     }
-    // SEAM-04 INV-PF-25 (S4.12b C0): the EC_FRAGMENT bit is set exactly on a kind-3 record
+    // SEAM-04 INV-PF-25: the EC_FRAGMENT bit is set exactly on a kind-3 record (S4.12b C0)
     #[cfg(feature = "ec-provisional")]
     if (req & REQ_EC_FRAGMENT != 0) != (h.kind == RecordKind::EcFragment) {
         return Err(FormatError::Unsupported(
