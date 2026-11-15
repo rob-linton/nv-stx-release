@@ -60,7 +60,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::digest;
@@ -350,7 +350,8 @@ struct State {
     /// signer).
     root: DevRoot,
     callers: Arc<MkPinnedClientVerifier>,
-    epochs: HashMap<[u8; 16], u64>,
+    /// Each associated node's `MK` key epoch; replaced whole by [`reload_associations`] (taken after `feed`).
+    epochs: RwLock<HashMap<[u8; 16], u64>>,
     store: Mutex<MemChallengeStore<VerifierTypes>>,
     opened: Mutex<HashMap<[u8; 16], VecDeque<u64>>>,
     signer: AdmissionSigner<VerifierTypes>,
@@ -424,10 +425,172 @@ fn mk_associated(
 
 /// [`mk_associated`] for `node` over `state`'s feed lock.
 fn mk_associated_now(state: &State, node: &[u8; 16]) -> bool {
+    state.feed.lock().is_ok_and(|f| {
+        state
+            .epochs
+            .read()
+            .is_ok_and(|e| mk_associated(&state.trust_domain, &e, &f, node))
+    })
+}
+
+/// The associated `MK` key epoch of `node`; `None` when it is not associated (or the lock is poisoned: fail closed).
+fn epoch_of(state: &State, node: &[u8; 16]) -> Option<u64> {
+    state.epochs.read().ok()?.get(node).copied()
+}
+
+/// The key epoch an `MK` session acts at: its node's associated epoch, only while the pin the handshake authenticated
+/// is still an approved association. `None` (fail closed) when an approved rotation replaced the pin, or on a poisoned
+/// lock. [`reload_associations`] replaces the pins under the `epochs` write lock, so this read sees the pins and the
+/// epochs of one reload.
+fn mk_session_epoch(state: &State, pin: &MgmtPin) -> Option<u64> {
+    let epochs = state.epochs.read().ok()?;
+    session_epoch(&epochs, &state.callers.associations(), pin)
+}
+
+/// [`mk_session_epoch`] over the read state. (SEAM-13 §3.5) After an approved `MK` rotation the old `MK` is ignored:
+/// a session it opened before the approval gets no challenge and no decision, at either epoch.
+fn session_epoch(
+    epochs: &HashMap<[u8; 16], u64>,
+    current: &[MgmtPin],
+    pin: &MgmtPin,
+) -> Option<u64> {
+    if !current.contains(pin) {
+        return None;
+    }
+    epochs.get(pin.node_id.as_bytes()).copied()
+}
+
+/// Re-reads the administrator-approved associations (S5.5 slice 2: the out-of-band approval of an `MK` recovery
+/// rotation, SEAM-13 §3.5; the XO's MINOR (b), 15 November 2026). A node whose key epoch rose gets a `Node` feed entry
+/// revoking every decision below the new epoch, appended before the new fingerprint is accepted, so the old epoch's
+/// device and service decisions are revoked and the next `SubmitEvidence` draws a fresh lineage at the new epoch. The
+/// whole reload is refused, nothing changed, when an epoch would fall, a fingerprint changes without its epoch, or the
+/// feed has no room. Returns the nodes rotated, with their new epochs.
+fn reload_associations(
+    state: &State,
+    text: &str,
+    now_ms: u64,
+) -> Result<Vec<([u8; 16], u64)>, String> {
+    let assoc = parse_associations(text)?;
+    let mut feed = state.feed.lock().map_err(|_| "feed lock".to_owned())?;
+    let mut epochs = state.epochs.write().map_err(|_| "epochs lock".to_owned())?;
+    let rotated = apply_associations(
+        &assoc,
+        &mut feed,
+        &mut epochs,
+        &state.callers.associations(),
+        || random16(&state.rng).map_err(|_| "entropy".to_owned()),
+        state.member_id,
+        now_ms,
+    )?;
     state
-        .feed
-        .lock()
-        .is_ok_and(|f| mk_associated(&state.trust_domain, &state.epochs, &f, node))
+        .callers
+        .set_associations(assoc.iter().map(|a| a.pin).collect());
+    drop(epochs);
+    drop(feed);
+    state.feed_changed.notify_waiters();
+    Ok(rotated)
+}
+
+/// [`reload_associations`] over the locked feed and epochs: checks every rule first, then appends one `Node` entry per
+/// rotated node and replaces `epochs`; on any refusal nothing changed.
+fn apply_associations(
+    assoc: &[Association],
+    feed: &mut FeedLog,
+    epochs: &mut HashMap<[u8; 16], u64>,
+    current: &[MgmtPin],
+    mut draw_id: impl FnMut() -> Result<[u8; 16], String>,
+    issued_by: [u8; 16],
+    now_ms: u64,
+) -> Result<Vec<([u8; 16], u64)>, String> {
+    let old_pins: HashMap<[u8; 16], NodeFingerprint> = current
+        .iter()
+        .map(|p| (*p.node_id.as_bytes(), p.fingerprint))
+        .collect();
+    let mut rotated = Vec::new();
+    for a in assoc {
+        let node = *a.pin.node_id.as_bytes();
+        let Some(&old) = epochs.get(&node) else {
+            continue;
+        };
+        // SEAM-13 INV-ID-12: an MK key epoch never falls, and a new fingerprint needs a new epoch (§3.5)
+        if a.key_epoch < old {
+            return Err(format!("associations: {} key epoch falls", a.pin.node_id));
+        }
+        let same_fp = old_pins.get(&node).is_some_and(|f| *f == a.pin.fingerprint);
+        if a.key_epoch == old && !same_fp {
+            return Err(format!(
+                "associations: {} changes its fingerprint without a new key epoch",
+                a.pin.node_id
+            ));
+        }
+        if a.key_epoch > old {
+            rotated.push((node, a.key_epoch));
+        }
+    }
+    let subjects: Vec<Subject> = rotated
+        .iter()
+        .map(|(node, e)| Subject::Node {
+            node_id: *node,
+            below_key_epoch: Some(*e),
+        })
+        .collect();
+    if subjects.iter().any(|s| !feed.has_room(s)) {
+        return Err("associations: the revocation feed is full".to_owned());
+    }
+    let mut ids = Vec::with_capacity(subjects.len());
+    for _ in &subjects {
+        ids.push(draw_id()?);
+    }
+    // (SEAM-13 §3.5) The old epoch's decisions are revoked before the new fingerprint is accepted
+    for (subject, id) in subjects.into_iter().zip(ids) {
+        let generation = feed.draw(now_ms);
+        feed.append(RevocationEntry {
+            id,
+            subject,
+            reason: REASON_SUPERSEDED,
+            effective_generation: generation,
+            effective_from_ms: now_ms,
+            issued_by,
+        });
+    }
+    *epochs = assoc
+        .iter()
+        .map(|a| (*a.pin.node_id.as_bytes(), a.key_epoch))
+        .collect();
+    Ok(rotated)
+}
+
+/// Reloads `path` on every SIGHUP (the administrator's approval step); a refused reload is logged and changes nothing.
+fn spawn_reload_on_hangup(state: Arc<State>, path: PathBuf) -> Result<(), String> {
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| format!("SIGHUP handler: {e}"))?;
+    tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let r = std::fs::read_to_string(&path)
+                .map_err(|e| format!("associations: {e}"))
+                .and_then(|t| reload_associations(&state, &t, now_ms()));
+            match r {
+                Ok(rotated) => {
+                    for (node, epoch) in &rotated {
+                        tracing::warn!(
+                            node = %hex(node),
+                            key_epoch = epoch,
+                            "verifier.api: an MK rotation approved: the node's decisions below the new key epoch are revoked"
+                        );
+                    }
+                    tracing::info!(
+                        rotated = rotated.len(),
+                        "verifier.api: associations reloaded"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "verifier.api: associations reload refused; unchanged")
+                }
+            }
+        }
+    });
+    Ok(())
 }
 
 /// A service decision as `RequestServiceAdmission` returned it, and what makes a retry the same request.
@@ -650,10 +813,12 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         trust_domain: root.trust_domain().to_owned(),
         root,
         callers,
-        epochs: assoc
-            .iter()
-            .map(|a| (*a.pin.node_id.as_bytes(), a.key_epoch))
-            .collect(),
+        epochs: RwLock::new(
+            assoc
+                .iter()
+                .map(|a| (*a.pin.node_id.as_bytes(), a.key_epoch))
+                .collect(),
+        ),
         store: Mutex::new(MemChallengeStore::new(CHALLENGE_CAPACITY, ttl)),
         opened: Mutex::new(HashMap::new()),
         // SEAM-13 INV-ID-41: the guard (also INV-ID-02) knows this member's node, its own identity and its worker.
@@ -683,6 +848,7 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     if let Some(p) = &args.run_file {
         write_run_file(p, addr, &state, &member_public)?;
     }
+    spawn_reload_on_hangup(Arc::clone(&state), args.associations.clone())?;
     tracing::info!(listen = %addr, trust_domain = %state.trust_domain, "verifier.api serving");
     if state.time == TimeSource::None {
         tracing::warn!(
@@ -721,8 +887,9 @@ struct Caller {
 
 /// What the session may call (SEAM-13 INV-ID-44).
 enum CallerKind {
-    /// An `MK` session, with its public point: `OpenChallenge` and `SubmitEvidence`.
-    Mk(Vec<u8>),
+    /// An `MK` session, with its public point and the pin its handshake matched: `OpenChallenge` and
+    /// `SubmitEvidence`, each only while that pin is still associated ([`mk_session_epoch`]).
+    Mk(Vec<u8>, MgmtPin),
     /// The card's `agent` leaf: `RequestServiceAdmission` and the feed.
     Agent,
     /// An `lb` or `storage` leaf (S4.17 (a1)): the feed only.
@@ -756,7 +923,7 @@ async fn connection(
                 let point = spki.get(spki.len().saturating_sub(65)..).ok_or("MK key")?;
                 Caller {
                     node: *pin.node_id.as_bytes(),
-                    kind: CallerKind::Mk(point.to_vec()),
+                    kind: CallerKind::Mk(point.to_vec(), pin),
                 }
             }
             Some(VerifierCaller::Agent(node)) => Caller {
@@ -795,17 +962,17 @@ async fn connection(
         let decoded = decode_body(&header, &body);
         let feed_reader = match &caller.kind {
             CallerKind::Agent | CallerKind::FeedReader => true,
-            CallerKind::Mk(_) => {
+            CallerKind::Mk(..) => {
                 decoded.as_ref().is_ok_and(mk_feed_method)
                     && mk_associated_now(&state, &caller.node)
             }
         };
         let reply = match (decoded, &caller.kind) {
-            (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
-                open_challenge(&state, &caller, &r)
+            (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_, pin)) => {
+                open_challenge(&state, &caller, pin, &r)
             }
-            (Ok(Message::SubmitEvidence(r)), CallerKind::Mk(mk)) => {
-                submit_evidence(Arc::clone(&state), &caller, mk.clone(), r).await
+            (Ok(Message::SubmitEvidence(r)), CallerKind::Mk(mk, pin)) => {
+                submit_evidence(Arc::clone(&state), &caller, mk.clone(), pin, r).await
             }
             (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
@@ -942,9 +1109,14 @@ fn to_wire(c: &Challenge<VerifierTypes>) -> ChallengeWire {
     }
 }
 
-fn open_challenge(state: &State, caller: &Caller, r: &OpenChallengeRequest) -> Message {
-    // SEAM-13 INV-ID-44: a challenge only for the caller's own NodeId.
-    if r.node_id.as_slice() != caller.node.as_slice() {
+fn open_challenge(
+    state: &State,
+    caller: &Caller,
+    pin: &MgmtPin,
+    r: &OpenChallengeRequest,
+) -> Message {
+    // SEAM-13 INV-ID-44: a challenge only for the caller's own NodeId, and (§3.5) only while its MK is still associated.
+    if r.node_id.as_slice() != caller.node.as_slice() || mk_session_epoch(state, pin).is_none() {
         return refusal(IdCode::DeviceAssociationMismatch);
     }
     let Some(purpose) = ChallengePurpose::from_code(r.purpose) else {
@@ -1006,6 +1178,7 @@ async fn submit_evidence(
     state: Arc<State>,
     caller: &Caller,
     mk_point: Vec<u8>,
+    pin: &MgmtPin,
     r: SubmitEvidenceRequest,
 ) -> Message {
     let wire = BundleWire::from(r);
@@ -1020,7 +1193,8 @@ async fn submit_evidence(
     if m.node_id != caller.node {
         return refusal(IdCode::DeviceAssociationMismatch);
     }
-    let Some(key_epoch) = state.epochs.get(&caller.node).copied() else {
+    // (SEAM-13 §3.5) the epoch of the session's own MK: none once an approved rotation replaced it
+    let Some(key_epoch) = mk_session_epoch(&state, pin) else {
         return refusal(IdCode::DeviceAssociationMismatch);
     };
     // CT-ID-37: without an admitted time source no decision is issued, and the challenge is not consumed.
@@ -1239,7 +1413,7 @@ async fn request_service_admission(
             && now < a.retry_until_ms
     };
     // WP-D3-17 L2a: a node or lineage the feed revokes gets no service decision (checked again under the lock below)
-    let Some(&key_epoch) = state.epochs.get(&caller.node) else {
+    let Some(key_epoch) = epoch_of(&state, &caller.node) else {
         return refusal(IdCode::VerifierOverloaded);
     };
     match state.feed.lock() {
@@ -1785,6 +1959,80 @@ mod tests {
             service_admission_revoked(&f, &node, 2, &lineage),
             Ok(()),
             "another node"
+        );
+    }
+
+    /// S5.5 slice 2, the administrator's approval of a rotated `MK` (SEAM-13 §3.5). ALLOW: the node's new fingerprint
+    /// at key epoch + 1 is accepted after a `Node` entry revokes every decision below the new epoch (the old epoch's
+    /// lineage is revoked, the new one is not); an unchanged file appends nothing. DENY, nothing changed: a key epoch
+    /// that falls, and a fingerprint that changes without a new epoch.
+    #[test]
+    fn an_approved_rotation_revokes_the_old_epoch_and_a_bad_reload_changes_nothing() {
+        let node = NodeId::from_bytes([0x42; 16]).unwrap();
+        let fp1 = NodeFingerprint::from_bytes([1; 32]);
+        let fp2 = NodeFingerprint::from_bytes([2; 32]);
+        let line = |fp: &NodeFingerprint, e: u64| format!("{node} {} {e}\n", fp.display());
+        let pin = |fp| MgmtPin {
+            node_id: node,
+            fingerprint: fp,
+        };
+        let mut feed = FeedLog::new(TD, [0xC1; 16], 1_000);
+        let mut epochs: HashMap<[u8; 16], u64> = [(*node.as_bytes(), 1)].into();
+        let n = *node.as_bytes();
+        let ids = || Ok([0x11; 16]);
+        let lineage = |e| device_lineage(TD, &n, e);
+        // DENY: a fingerprint change at the same epoch, and a falling epoch
+        // (file, epoch held now): fp2 at the held epoch 1; fp1 at epoch 1 below the held 2
+        for (text, held) in [(line(&fp2, 1), 1u64), (line(&fp1, 1), 2)] {
+            let a = parse_associations(&text).unwrap();
+            let mut e2: HashMap<[u8; 16], u64> = [(n, held)].into();
+            let r = apply_associations(&a, &mut feed, &mut e2, &[pin(fp1)], ids, [9; 16], 2_000);
+            assert!(r.is_err(), "{text}: {r:?}");
+            assert_eq!(e2.get(&n), Some(&held), "{text}: epochs unchanged");
+        }
+        assert!(!feed.revokes_node(&n, 1, &lineage(1)), "nothing appended");
+        // ALLOW: the rotation
+        let a = parse_associations(&line(&fp2, 2)).unwrap();
+        let r = apply_associations(&a, &mut feed, &mut epochs, &[pin(fp1)], ids, [9; 16], 2_000);
+        assert_eq!(r, Ok(vec![(n, 2)]));
+        assert_eq!(epochs.get(&n), Some(&2));
+        assert!(
+            feed.revokes_node(&n, 1, &lineage(1)),
+            "the old epoch is revoked"
+        );
+        assert!(
+            !feed.revokes_node(&n, 2, &lineage(2)),
+            "the new epoch is not"
+        );
+        // ALLOW: an unchanged reload appends nothing
+        let g = feed.generation();
+        let r = apply_associations(&a, &mut feed, &mut epochs, &[pin(fp2)], ids, [9; 16], 3_000);
+        assert_eq!(r, Ok(vec![]));
+        assert_eq!(feed.generation(), g);
+    }
+
+    /// S5.5 slice 2 (SEAM-13 §3.5, pilot review H1): a session the old `MK` opened before the approved rotation acts
+    /// at no epoch. DENY: the old pin after the reload (the node's epoch rose, the pin is gone). ALLOW: the new pin at
+    /// the new epoch, and the old pin before the reload.
+    #[test]
+    fn an_mk_session_acts_only_while_its_pin_is_associated() {
+        let node = NodeId::from_bytes([0x42; 16]).unwrap();
+        let pin = |b| MgmtPin {
+            node_id: node,
+            fingerprint: NodeFingerprint::from_bytes([b; 32]),
+        };
+        let (old, new) = (pin(1), pin(2));
+        let n = *node.as_bytes();
+        // before the approval: the old pin at epoch 1
+        let before: HashMap<[u8; 16], u64> = [(n, 1)].into();
+        assert_eq!(session_epoch(&before, &[old], &old), Some(1));
+        // after the approval: the new pin at epoch 2; the old session gets nothing
+        let after: HashMap<[u8; 16], u64> = [(n, 2)].into();
+        assert_eq!(session_epoch(&after, &[new], &new), Some(2));
+        assert_eq!(
+            session_epoch(&after, &[new], &old),
+            None,
+            "rotated: refused"
         );
     }
 }

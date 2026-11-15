@@ -949,6 +949,10 @@ pub(crate) async fn product_prestart(
                 )
                 .with_cluster(start.identity.cluster())
                 .with_keys(keys)
+                // S6.29 q121 (#2545 finding): the PUT size gate `data_direct_min_object_bytes` (absent: the per-arch
+                // engine default), through the one helper the bed start calls too; one INFO line names the effective
+                // limits
+                .with_config_limits(cfg)
                 // S6.27: the per-drive writer path and striping, as on the bed (`drive_writers`, on by default)
                 .with_drive_writers(cfg.drive_writers)
                 // S6.27: the PUT copy-cut, off unless `put_zero_copy = true`
@@ -1385,9 +1389,9 @@ async fn start_and_serve(
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
-            .with_inline_max(cfg.inline_max)
-            // S6.29 q121: the PUT size gate (absent: the engine default)
-            .with_direct_min_object_bytes(cfg.direct_min_object_bytes)
+            // S6.29 q121: the PUT size gate (absent: the engine default) and B4's inline threshold, through the one
+            // helper the product start calls too
+            .with_config_limits(cfg)
             // S6.27: the drive write variant, the bed's record-vs-batch A/B (absent: batch, the product default)
             .with_stripe(cfg.bed_stripe)
             // S5.13 spans v2 follow-up: the span file's rotation size (absent: 2 MiB)

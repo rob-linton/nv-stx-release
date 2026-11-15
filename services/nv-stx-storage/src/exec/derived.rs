@@ -549,7 +549,8 @@ impl DerivedSink {
             self.index.as_deref(),
             nv_stx_kernel::resources::metering::Metering::Disabled,
         );
-        match publisher.publish(&req).await {
+        // boxed: the scope this publish holds grew past clippy's large_futures bound with the binding and limits scope fields
+        match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {
                 generation: *generation.as_bytes(),
                 length: len,

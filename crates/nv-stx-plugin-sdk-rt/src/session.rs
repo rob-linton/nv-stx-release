@@ -553,5 +553,6 @@ with_extensions!(
     proto::StateCasValue,
     proto::PermittedMetadata,
     proto::ReadRangeValue,
-    proto::StreamWindow
+    proto::StreamWindow,
+    proto::EgressRequestValue
 );

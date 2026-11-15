@@ -1712,6 +1712,14 @@
           "channel_enabled": { "type": "boolean", "description": "Default true" }
         }
       },
+      "RenewConsoleCredentialRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The console renew (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4): a re-authorization of the binding at its console",
+        "properties": {
+          "recovery": { "type": "boolean", "description": "True exactly when the credential names another MK than the card's (after an MK recovery rotation, SEAM-13 §3.5); absent means false" }
+        }
+      },
       "RegisterConsoleAccepted": {
         "type": "object",
         "additionalProperties": false,
@@ -2174,6 +2182,110 @@
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" }
+        }
+      },
+      "LimitsPatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/tenants/{tenant_id}/limits and /v1/namespaces/{namespace_id}/limits (WP-D3-19 task 2, API-B05; SEAM-21 §3.5 typed set/unset per dimension): set replaces a dimension's whole terms, unset returns it to the registry default; a dimension appears at most once and at least one is named. Ceiling and burst are SEAM-21 tri-state forms, decimals are strings. Only server-whitelisted terms are writable: usage, effective values and generations are server-owned",
+        "properties": {
+          "set": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "ceiling", "guaranteed", "burst"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "ceiling": {
+                  "type": "object",
+                  "required": ["mode"],
+                  "properties": {
+                    "mode": { "type": "string", "enum": ["disabled", "unlimited_within_parent", "max"] },
+                    "value": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                },
+                "guaranteed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                "burst": { "type": "object", "required": ["mode"], "properties": { "mode": { "type": "string" } } }
+              }
+            }
+          },
+          "unset": { "type": "array", "maxItems": 64, "items": { "type": "string" } }
+        }
+      },
+      "LimitsView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A tenant's or namespace's configured limits (WP-D3-19 task 2, API-B05; the SEAM-21 §3.20 subset): the configured document's generation (0: none) and ETag, then each settable dimension of the scope with its unit, whether this release enforces it, and its configured terms (source the scope) or the registry default (source default). Nothing admits against a tenant or namespace document until the tenant envelope and namespace grant exist (SEAM-21 OD-ADM-10), so enforced_generation is \"0\" and apply_state \"pending\"; effective values, usage and inherited ceilings come with that later slice",
+        "required": ["scope", "configured_generation", "enforced_generation", "apply_state", "etag", "dimensions"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["tenant", "namespace"] },
+          "configured_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" },
+          "dimensions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "unit", "enforced", "source", "terms"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "enforced": { "type": "boolean" },
+                "source": { "type": "string", "enum": ["tenant", "namespace", "default"] },
+                "terms": { "type": "object" }
+              }
+            }
+          }
+        }
+      },
+      "LimitsWritten": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A committed tenant or namespace limits change (WP-D3-19 task 2, API-B05): the new configured generation and its ETag; enforced_generation \"0\" and apply_state \"pending\" (SEAM-21 OD-ADM-10). A replay under the same Idempotency-Key answers the same bytes; GET reads the document",
+        "required": ["configured_generation", "enforced_generation", "apply_state", "etag"],
+        "properties": {
+          "configured_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "enforced_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "apply_state": { "type": "string", "enum": ["pending", "applied"] },
+          "etag": { "type": "string" }
+        }
+      },
+      "UsageView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A namespace's usage (WP-D3-19, S4.19 slice (c); SEAM-21 §3.20 and its owner's ruling (B) of 14 November 2026): the one dimension this release counts, logical_total_bytes (a dimension nothing counts is left out, never shown as 0). Per dimension, coverage is \"complete\" when every bucket of the scope is provably counted since its creation, and \"partial\" otherwise; with \"partial\", committed and reserved are a LOWER BOUND (the counters that exist) and uncounted_buckets says how many buckets they leave out. Until a provable counting baseline exists, every namespace with a bucket reports \"partial\". A tenant's view (scope \"tenant\") sums its namespaces', each read in its own transaction (the tenant view is not one snapshot across namespaces), and also carries unreadable_namespaces: a namespace whose records do not decode or are foreign-owned is counted there and makes it \"partial\" (never skipped as if empty), and a namespace that is not active (e.g. being deleted) is counted in unreadable_namespaces; any other failed namespace read (deadline, dependency or store) refuses the whole read with that error, never a partial answer. Decimals are strings",
+        "required": ["scope", "dimensions"],
+        "properties": {
+          "scope": { "type": "string", "enum": ["namespace", "tenant"] },
+          "dimensions": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dimension", "unit", "usage"],
+              "properties": {
+                "dimension": { "type": "string" },
+                "unit": { "type": "string" },
+                "usage": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["committed", "reserved", "coverage", "uncounted_buckets"],
+                  "properties": {
+                    "committed": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "reserved": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "coverage": { "type": "string", "enum": ["complete", "partial"] },
+                    "uncounted_buckets": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+                    "unreadable_namespaces": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" }
+                  }
+                }
+              }
+            }
+          }
         }
       },
       "RacksSnapshot": {

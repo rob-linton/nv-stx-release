@@ -46,7 +46,8 @@ nv-stx-attest-bf3 = { workspace = true, optional = true }
 # connection semaphore; the runtime is nv-stx-runtime's), tokio-rustls (TLS over nv-stx-identity's
 # `verifier_api_server_config`), rustls (the `CertifiedKey` of the verifier's leaf), aws-lc-rs (the leaf, the member
 # signing key and IDs), prost (the private signer-to-worker messages) and tracing (one event per refused connection).
-tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+# S5.5 slice 2: `signal`, the SIGHUP reload of `--associations` (the administrator's approval of a rotated MK).
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "signal"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }

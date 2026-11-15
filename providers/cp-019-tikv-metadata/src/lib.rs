@@ -78,6 +78,10 @@ pub mod read_snapshot;
 pub mod record_value;
 /// S4.7 slice 5: a namespace's NamespaceRoleBinding `0x43` rows created and revoked by its tenant's root.
 pub mod role_binding_admin;
+/// WP-D3-19 task 2: a tenant's or namespace's configured limits document, LimitsConfig `0x09`, under the grant scope.
+pub mod scope_limits;
+/// S4.19 slice (c): a namespace's `/usage` (SEAM-21 §3.20, owner ruling (B)).
+pub mod scope_usage;
 /// S2.7 task 3 slice 1: a tenant's new TenantInstallation `0x07` with its T2 audit event, under the kernel-minted
 /// InstallationAdmin grant scope.
 pub mod tenant_installation;

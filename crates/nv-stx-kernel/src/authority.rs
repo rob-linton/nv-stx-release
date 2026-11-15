@@ -48,8 +48,8 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 /// metadata crate names them and cannot depend on the kernel), minted only here with [`SEAL`].
 pub use nv_stx_types::context::{
     BucketBindingGrant, ClusterAccountLookupGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, NamespaceAdminOp, NamespaceAuthzReadGrant, NamespaceProfileGrant,
-    OutboxScanGrant, OutboxScanPass, TenantInstallationGrant,
+    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
+    NamespaceProfileGrant, OutboxScanGrant, OutboxScanPass, TenantInstallationGrant,
 };
 
 /// The kernel's mint token (SEAM-02 0.27 §3.13). Crate-private: no public kernel item returns or holds one.
@@ -1434,6 +1434,48 @@ pub fn mint_tenant_installation_grant(
     Ok(TenantInstallationGrant::mint(
         &SEAL,
         tenant,
+        local.issuer,
+        deadline,
+    ))
+}
+
+/// WP-D3-19 task 2 (S4.19 slice (b); kernel feature `namespace-profile-mint`, the CP-023-forwarded metadata dispatch's
+/// one mint feature, enabled only by nv-stx-storage's CP-019 build): the [`LimitsAdminGrant`] one forwarded
+/// `metadata.tenant_limits.*` / `metadata.namespace_limits.*` dispatch reads or writes a configured limits document
+/// under (`MetadataScope::for_limits_admin`). Its caller, storage's supervisor endpoint, mints only after the peer is the
+/// agent, the origin is the cp-023 provider under host method 0x0101, and the operation is on CP-019's allowlist. For a
+/// namespace the live view must hold it, `Active`, under `tenant`; a tenant's own document has no tenant record to
+/// check on main yet (S1.18 adds it), so only this instance's admission is. The deadline is the dispatch's own, cut to
+/// [`NAMESPACE_PROFILE_GRANT_MAX`].
+///
+/// # Errors
+/// - `ScopeMismatch` (concealed): this instance is not an admitted storage instance, or the namespace is unknown,
+///   another tenant's or not `Active`.
+/// - `StaleGeneration`: this instance's admission is not the live one, or `deadline` has already passed.
+// SEAM-02 INV-DM-09: the grant takes its authority from the live view only; the caller names, never grants
+// SEAM-14 INV-AUZ-34: an admitted storage instance, now, for an Active namespace of the tenant; nothing else
+#[cfg(feature = "namespace-profile-mint")]
+pub fn mint_limits_admin_grant(
+    live: &dyn LiveAuthority,
+    local: &LocalService,
+    tenant: TenantId,
+    namespace: Option<NamespaceId>,
+    deadline: Deadline,
+) -> Result<LimitsAdminGrant, DomainError> {
+    storage_admitted_now(live, local)?;
+    if let Some(namespace) = namespace {
+        live.namespace(&NamespaceScope { tenant, namespace })
+            .ok_or(DomainError::ScopeMismatch)?;
+    }
+    let now = std::time::Instant::now();
+    if deadline.expired(now) {
+        return Err(DomainError::StaleGeneration);
+    }
+    let deadline = deadline.earliest(Deadline::after(now, NAMESPACE_PROFILE_GRANT_MAX));
+    Ok(LimitsAdminGrant::mint(
+        &SEAL,
+        tenant,
+        namespace,
         local.issuer,
         deadline,
     ))
@@ -3108,6 +3150,66 @@ mod tests {
             assert_eq!(g.deadline(), near);
             let shown = format!("{g:?}");
             assert!(shown.contains("namespace") && !shown.contains("minted_by"));
+        }
+
+        /// WP-D3-19 task 2 ALLOW: an admitted storage instance mints a limits grant for an Active namespace of the
+        /// named tenant and for the tenant's own document; the minter is this instance and the deadline is capped.
+        /// DENY: a non-storage role, an instance not admitted now, a stale admission, an unknown namespace, another
+        /// tenant's namespace and a spent deadline are each refused, for either target where it applies.
+        #[cfg(feature = "namespace-profile-mint")]
+        #[test]
+        fn s419b_limits_admin_grant_allow_and_deny() {
+            let l = storage_live();
+            let t = ns(2).tenant;
+            let n = Some(ns(2).namespace);
+            let g = mint_limits_admin_grant(&l, &local(), t, n, deadline()).unwrap();
+            assert_eq!((g.tenant(), g.namespace()), (t, n));
+            assert_eq!(g.minted_by(), local().issuer);
+            let far = Deadline::after(Instant::now(), Duration::from_secs(60));
+            let own = mint_limits_admin_grant(&l, &local(), t, None, far).unwrap();
+            assert_eq!(own.namespace(), None);
+            assert!(
+                own.deadline()
+                    .expired(Instant::now() + NAMESPACE_PROFILE_GRANT_MAX)
+            );
+            let refused = |live: &Live, local: &LocalService, t, n, d| {
+                mint_limits_admin_grant(live, local, t, n, d).unwrap_err()
+            };
+            let mut lb_admitted = l.clone();
+            lb_admitted.admissions.insert(lb().issuer, lb().admission);
+            for target in [n, None] {
+                assert_eq!(
+                    refused(&lb_admitted, &lb(), t, target, deadline()),
+                    DomainError::ScopeMismatch
+                );
+                assert_eq!(
+                    refused(&live(), &local(), t, target, deadline()),
+                    DomainError::ScopeMismatch
+                );
+            }
+            let mut stale = l.clone();
+            let mut a = local().admission;
+            a.generation = AdmissionGeneration::new(9).unwrap();
+            stale.admissions.insert(local().issuer, a);
+            assert_eq!(
+                refused(&stale, &local(), t, n, deadline()),
+                DomainError::StaleGeneration
+            );
+            assert_eq!(
+                refused(&l, &local(), t, Some(ns(9).namespace), deadline()),
+                DomainError::ScopeMismatch
+            );
+            let other = TenantId::from_bytes([7; 16]).unwrap();
+            assert_eq!(
+                refused(&l, &local(), other, n, deadline()),
+                DomainError::ScopeMismatch
+            );
+            let spent = Deadline::after(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(2));
+            assert_eq!(
+                refused(&l, &local(), t, None, spent),
+                DomainError::StaleGeneration
+            );
         }
 
         /// S1.18 step 3 (nv-stx5's conditions 1 and 4). DENY: an lb instance (admitted or not), a storage instance with

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+pub mod limits;
 pub mod plugin_binding;
 pub mod provider;
 pub mod role_bindings;
