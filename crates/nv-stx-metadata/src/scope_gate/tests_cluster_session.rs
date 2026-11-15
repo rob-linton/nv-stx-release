@@ -330,7 +330,18 @@ fn s118_every_other_purpose_is_refused_for_the_three_key_types() {
             let g = ScopeGate::new(&s).unwrap();
             scope_violation(g.get::<CredentialHashIndexRecord>(&index_key(&read)), &what);
             scope_violation(g.get::<ClusterSessionRecord>(&session_key(&read)), &what);
-            scope_violation(g.get::<PrincipalRecord>(&principal_key(&read, None)), &what);
+            // (S1.18 issuer) the account lookup and the session issue read the principal's exact 0x04 row too
+            // (nv-stx5's rulings Q2 and Q3); their own tests (tests_cluster_issue.rs) pin that read
+            let issuer = matches!(
+                p,
+                ScopePurpose::ClusterAccountLookup | ScopePurpose::ClusterSessionIssue
+            );
+            let principal = g.get::<PrincipalRecord>(&principal_key(&read, None));
+            if issuer {
+                principal.unwrap();
+            } else {
+                scope_violation(principal, &what);
+            }
         }
     }
     // harness: every purpose but the read one was walked

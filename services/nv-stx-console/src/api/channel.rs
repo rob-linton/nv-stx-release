@@ -2302,6 +2302,7 @@ impl Console {
             observed_roles: Vec::new(),
             role_assignment: false,
             roles_as_of_unix_ms: None,
+            key_epoch: 1,
         };
         // the redeemed authorization the device came from, as a consuming redeem leaves it; it requested every action
         // group, so these channel tests may delegate any set (the PATCH ceiling reads `requested_actions` from it)
@@ -2328,6 +2329,10 @@ impl Console {
             last_poll_unix_ms: 0,
             slow_downs: 0,
             redeemed_unix_ms: Some(d.registered_unix_ms),
+            reauthorization: false,
+            recovery: false,
+            key_epoch: 1,
+            approved_as_recovery: false,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Authorization(a), Rec::Device(d)], ())))

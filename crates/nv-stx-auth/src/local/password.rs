@@ -262,8 +262,10 @@ impl PhcString {
     }
 
     /// Whether the text meets every §3.4 verifier rule ([`PasswordPolicy::verify`]'s own check). The host-journal
-    /// codec refuses a `0x8060` verifier that fails it as damaged, never as a stale form to rehash.
-    pub(crate) fn is_policy_verifier(&self) -> bool {
+    /// codec refuses a `0x8060` verifier that fails it as damaged, never as a stale form to rehash; (P9 root login)
+    /// storage refuses a bootstrap statement's root verifier that fails it before its latch, so no stored root
+    /// credential is one no login could ever match.
+    pub fn is_policy_verifier(&self) -> bool {
         self.policy_parts().is_some()
     }
 }

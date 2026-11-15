@@ -21,6 +21,10 @@ local-launch = ["dep:nv-stx-provider-sdk"]
 # `sandbox::unit_launch::systemd` (SEAM-16 §12.2 R-02; SEAM-19 §3.5): a worker slot's systemd unit, started, stopped
 # and killed through `/usr/bin/systemctl` and polkit, for each pool of slots (storage's, and the lb's of OD-EXT-04 (a))
 systemd-units = []
+# `broker::egress::WebhookEgress` (S4.23 slice 2 piece A; SEAM-16 §3.24, SEAM-12 E-12): the broker's `https-webhook-v1`
+# delivery for host method 0x0011, dialled through `nv_stx_net::egress::connect` over rustls `tls.external`. Off by
+# default: the lb's `gate` build never dials for a worker; nv-stx-plugin enables it for `dev`
+webhook-egress = ["dep:nv-stx-net", "dep:rustls", "dep:zeroize"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -46,6 +50,11 @@ nv-stx-package = { workspace = true, optional = true }
 tracing = { workspace = true }
 # `cabi-prototype` only: the registered kind and allowed retry classes of the leak event's SEAM-18 `err` object
 nv-stx-errors = { workspace = true, optional = true }
+# `webhook-egress` only: the E-12 grant, `egress::connect` and `tls::client_config` (SEAM-12; L2), the TLS client
+# and the signing keys' zeroizing holder; all three already in the graph through nv-stx-storage and nv-stx-identity
+nv-stx-net = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 # The CT-EXT-93/94 fixture providers, built as cdylib examples only with `cabi-prototype` (test tooling, never
 # packaged): an XOR transform with a panic, a hang and an over-long out_len op, and one whose family name does not fit

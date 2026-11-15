@@ -221,6 +221,20 @@ pub trait VersionPolicy: Send + Sync + core::fmt::Debug {
             Some(_) => Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
         }
     }
+    /// [`Self::admit_removal`] for a version DELETE whose token holds `RETENTION_BYPASS` when `bypass_governance`
+    /// (SEAM-06 §3.14.2): a GOVERNANCE retention then does not protect the version; a legal hold ON and a COMPLIANCE
+    /// retention still do. The default ignores the bypass (the safe side).
+    ///
+    /// # Errors
+    /// As [`Self::admit_removal`].
+    fn admit_removal_with(
+        &self,
+        lock: Option<&[u8]>,
+        bypass_governance: bool,
+    ) -> Result<(), NvStxError> {
+        let _ = bypass_governance;
+        self.admit_removal(lock)
+    }
 
     // S4.6 Object Lock slice 2: the bucket's configuration, the provider's bytes of BucketRecord field 64 (`None`:
     // absent). The defaults fail closed (SEAM-16 nv-stx6 condition 2): an attachment is never read as "no lock".
@@ -377,17 +391,22 @@ fn lock_bytes(owner: &LockOwner, field64: &[u8]) -> Result<Option<Vec<u8>>, NvSt
 
 /// SEAM-05 `destructive_gate` (SEAM-03 R5 condition 3; SEAM-06 INV-LK-26): whether the version whose field 64 is
 /// `field64`, read in the removing transaction, may leave the key. A version with no lock state always may; one with
-/// lock state only when the bound provider that owns it admits it.
+/// lock state only when the bound provider that owns it admits it, told whether the DELETE's verified token holds the
+/// GOVERNANCE bypass (`bypass_governance`, SEAM-06 §3.14.2; only a version DELETE's may).
 ///
 /// # Errors
 /// The provider's refusal (`LK_LEGAL_HOLD_ACTIVE`); `ERR_FEATURE_NOT_INSTALLED` with no provider owning the state;
 /// `ERR_PROVIDER_UNAVAILABLE`; `ERR_INTERNAL` for a malformed field 64.
-pub fn removal_gate(policy: Option<&dyn VersionPolicy>, field64: &[u8]) -> Result<(), NvStxError> {
+pub fn removal_gate(
+    policy: Option<&dyn VersionPolicy>,
+    field64: &[u8],
+    bypass_governance: bool,
+) -> Result<(), NvStxError> {
     if field64.is_empty() {
         return Ok(());
     }
     let (p, owner) = lock_keeper(policy)?;
-    p.admit_removal(lock_bytes(&owner, field64)?.as_deref())
+    p.admit_removal_with(lock_bytes(&owner, field64)?.as_deref(), bypass_governance)
 }
 
 /// The legal hold of the version whose field 64 is `field64`.
