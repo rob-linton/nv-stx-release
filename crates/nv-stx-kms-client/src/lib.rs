@@ -239,6 +239,24 @@ impl KeyProviderHandle {
             Self::Present(p) => p.unwrap_deks(domain, items, trace_context),
         }
     }
+
+    /// Move record envelopes to version `to` of their key (SEAM-15 §3.13 `RewrapEnvelopes`; S4.3): one new WRAPPED_DEK
+    /// value, or the item's refusal, per envelope, in order. No DEK reaches this process.
+    ///
+    /// # Errors
+    /// As [`Self::issue_dek_batch`].
+    pub fn rewrap_envelopes(
+        &self,
+        domain: nv_stx_kms_proto::keyref::KeyDomain,
+        to: nv_stx_kms_proto::keyref::KeyVersion,
+        items: &[pool::RewrapRequest],
+        trace_context: [u8; nv_stx_kms_proto::messages::TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<pool::Rewrapped>, session::ClientError> {
+        match self {
+            Self::Absent => Err(session::ClientError::Key(KeyError::NotConfigured)),
+            Self::Present(p) => p.rewrap_envelopes(domain, to, items, trace_context),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,7 +282,8 @@ mod tests {
         assert_eq!(h.admit_sealing(true), Err(KeyError::NotConfigured));
     }
 
-    /// SEAM-15 INV-KEY-01/-03, slice 2a. DENY: an `Absent` handle refuses `IssueDekBatch` and `UnwrapDeks` with
+    /// SEAM-15 INV-KEY-01/-03, slice 2a. DENY: an `Absent` handle refuses `IssueDekBatch`, `UnwrapDeks` and (S4.3)
+    /// `RewrapEnvelopes` with
     /// `NotConfigured`; it has no provider, so no session, socket or arena exists for the call to use.
     #[test]
     fn absent_refuses_dek_requests_without_a_call() {
@@ -294,6 +313,12 @@ mod tests {
         let unwrapped = h.unwrap_deks(domain, &[], [0; 32]);
         assert!(matches!(
             unwrapped,
+            Err(session::ClientError::Key(KeyError::NotConfigured))
+        ));
+        let to = nv_stx_kms_proto::keyref::KeyVersion::new(2).unwrap();
+        let rewrapped = h.rewrap_envelopes(domain, to, &[], [0; 32]);
+        assert!(matches!(
+            rewrapped,
             Err(session::ClientError::Key(KeyError::NotConfigured))
         ));
     }

@@ -1588,6 +1588,7 @@ const K2N3: Genesis = Genesis {
     revoke_v1: false,
     software: false,
     pool: false,
+    rotated: false,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by
@@ -2677,4 +2678,27 @@ fn config_load_follows_the_installed_current_json_link_and_no_other() {
         let e = crate::config::load(&dir.0.join(n)).unwrap_err();
         assert!(e.contains("link") || e.contains("symlink"), "{n}: {e}");
     }
+}
+
+/// S1.6 part 3 (SEAM-17 §3.22 interim, SEAM-19 §3.10), the DONE-TEST chain's kms half: the agent applies
+/// `tests/fixtures/s16-kms-desired.json` and installs `tests/fixtures/s16-kms-current.json` as `services/kms/current.json`
+/// before it launches kms (the agent's `kms_launch` test `s16_applied_kms_document_is_installed_before_the_launch`
+/// asserts those bytes); here kms parses that same file and starts from it through an installed `current.json` link.
+/// The fixture was written by an independent canonicaliser (Python `json.dumps(sort_keys)` and `hashlib.sha256`), not by
+/// `effective::render`.
+#[test]
+fn s16_kms_parses_the_agent_installed_current_json_fixture() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-current.json"
+    ));
+    let a = crate::config::parse(bytes).expect("kms parses the agent's file");
+    assert_eq!(a.state_dir, PathBuf::from("/var/lib/nv-stx/kms"));
+    assert_eq!(a.client_uids, vec![1001]);
+    assert_eq!(a.agent_uid, Some(990));
+    let dir = Scratch::new("s16-current");
+    nv_stx_runtime::effective_file::install(&dir.0, 1, bytes, 0o440, None).unwrap();
+    let loaded = crate::config::load(&dir.0.join(nv_stx_runtime::effective_file::CURRENT))
+        .expect("kms starts from the installed current.json");
+    assert_eq!(loaded, a);
 }
