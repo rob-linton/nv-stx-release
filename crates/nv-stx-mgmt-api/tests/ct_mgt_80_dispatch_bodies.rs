@@ -820,3 +820,81 @@ fn s58_path_params_query_and_the_system_chain() {
     assert_eq!(ParamsField::PathParams.path(), "path_params");
     assert_eq!(ParamsField::Query.path(), "query");
 }
+
+/// S5.8 slice 1 (nv-stx3's SEAM-17 ruling, the inner hops' warn): `params_breach` names the field and the bound each
+/// case breaks, one of exactly `count`, `name`, `duplicate_name`, `value_length` and `value_charset`, and agrees with
+/// `check_params` on the field. PRESERVE: a request at every bound breaches nothing; `path_params` is judged before
+/// `query`.
+#[test]
+fn s58_params_breach_names_the_bound() {
+    use nv_stx_mgmt_api::dispatch::{
+        MAX_PARAM_NAME_BYTES, MAX_PARAM_VALUE_BYTES, MAX_PARAMS, MAX_PATH_PARAM_VALUE_BYTES,
+        MAX_PATH_PARAMS, Param, ParamsBreach, ParamsField, check_params, params_breach,
+    };
+    let p = |n: &str, v: &str| Param {
+        name: n.into(),
+        value: v.into(),
+    };
+    let nine: Vec<Param> = (0..=MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), "v"))
+        .collect();
+    let path_cases: Vec<(Vec<Param>, &str)> = vec![
+        (nine, "count"),
+        (vec![p("Ingress", "v")], "name"),
+        (vec![p("1a", "v")], "name"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"a".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (vec![p("a", "v"), p("a", "w")], "duplicate_name"),
+        (vec![p("a", "")], "value_length"),
+        (
+            vec![p("a", &"v".repeat(MAX_PATH_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+        (vec![p("a", "ig_x/y")], "value_charset"),
+        (vec![p("a", "ig\tx")], "value_charset"),
+        (vec![p("a", "ig\u{7f}")], "value_charset"),
+    ];
+    for (path_params, bound) in path_cases {
+        let want = ParamsBreach {
+            field: ParamsField::PathParams,
+            bound,
+        };
+        assert_eq!(params_breach(&path_params, &[]), Err(want), "{bound}");
+        assert_eq!(
+            check_params(&path_params, &[]),
+            Err(ParamsField::PathParams)
+        );
+        // path_params is judged first, whatever query holds
+        assert_eq!(
+            params_breach(&path_params, &[p("", "")]),
+            Err(want),
+            "{bound}"
+        );
+    }
+    let query_cases: Vec<(Vec<Param>, &str)> = vec![
+        (vec![p("q", "v"); MAX_PARAMS + 1], "count"),
+        (vec![p("", "v")], "name"),
+        (vec![p(&"n".repeat(MAX_PARAM_NAME_BYTES + 1), "v")], "name"),
+        (
+            vec![p("q", &"v".repeat(MAX_PARAM_VALUE_BYTES + 1))],
+            "value_length",
+        ),
+    ];
+    for (query, bound) in query_cases {
+        assert_eq!(
+            params_breach(&[], &query),
+            Err(ParamsBreach {
+                field: ParamsField::Query,
+                bound
+            }),
+            "{bound}"
+        );
+        assert_eq!(check_params(&[], &query), Err(ParamsField::Query));
+    }
+    // PRESERVE: at every bound, nothing is breached
+    let path_at: Vec<Param> = (0..MAX_PATH_PARAMS)
+        .map(|i| p(&format!("p{i}"), &"~".repeat(MAX_PATH_PARAM_VALUE_BYTES)))
+        .collect();
+    let query_at = vec![p("q", &"/".repeat(MAX_PARAM_VALUE_BYTES)); MAX_PARAMS];
+    assert_eq!(params_breach(&path_at, &query_at), Ok(()));
+}

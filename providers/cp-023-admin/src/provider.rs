@@ -171,8 +171,23 @@ pub fn route(
     if method != METHOD_ROUTE {
         return handle(family, method, body);
     }
-    let Ok(request) = dispatch::decode_request(body) else {
-        return Err("ERR_MALFORMED_MESSAGE");
+    let request = match dispatch::decode_request(body) {
+        Ok(r) => r,
+        Err(e) => {
+            // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect: the
+            // field and the bound's name, never a value, and the malformed answer (no 422 here)
+            if matches!(e, dispatch::DispatchRefusal::Params)
+                && let Ok(raw) = <DispatchRequest as prost::Message>::decode(body)
+                && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)
+            {
+                tracing::warn!(
+                    field = b.field.path(),
+                    bound = b.bound,
+                    "dispatch Param bounds breached (an agent defect); refused as malformed"
+                );
+            }
+            return Err("ERR_MALFORMED_MESSAGE");
+        }
     };
     // WP-D3-19 task 2: the tenant and namespace /limits routes
     if crate::limits::serves(&request.operation) {

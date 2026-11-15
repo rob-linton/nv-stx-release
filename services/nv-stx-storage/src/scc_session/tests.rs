@@ -849,6 +849,83 @@ fn s118_step4_the_hash_never_appears_in_any_log() {
     }
 }
 
+/// Feeds `req` whole through `on_packet` from the host, as `send` does, and returns the reassembled answer.
+fn send_request(s: &mut Session<'_, Deps>, req: &DispatchRequest) -> DispatchResponse {
+    let rid = <[u8; 16]>::try_from(req.request_id.as_slice()).unwrap();
+    let mut enc = Vec::new();
+    for p in split_dispatch(
+        &rid,
+        HandlerRole::Authorization,
+        &host(),
+        &req.encode_to_vec(),
+    ) {
+        match s.on_packet(&encode_packet(p).unwrap()) {
+            Next::Answer(a) => {
+                for b in a {
+                    let ScBody::ProductDispatchResult(r) = b else {
+                        panic!("not a result: {b:?}")
+                    };
+                    enc.extend_from_slice(&r.fragment);
+                }
+            }
+            Next::Close(why) => panic!("closed: {why}"),
+        }
+    }
+    decode_response(&enc).unwrap()
+}
+
+/// `internal.auz.session_resolve` from the host carrying `n` path parameters, each value a distinctive marker the log
+/// must never show.
+fn resolve_with_path_params(n: usize) -> DispatchRequest {
+    let mut req = request(OP_SESSION_RESOLVE, fresh(), hash().to_vec());
+    req.path_params = (0..n)
+        .map(|i| nv_stx_mgmt_api::dispatch::Param {
+            name: format!("p{i}"),
+            value: format!("pathvaluemarker{i}"),
+        })
+        .collect();
+    req
+}
+
+/// SEAM-17 INV-MGT-42 (nv-stx3's ruling), storage's inner hop. DENY: nine path parameters (one past
+/// `MAX_PATH_PARAMS`) answer `ERR_MALFORMED_MESSAGE` (no 422 here) before any handler (no read), and the warn names the
+/// field `path_params` and the bound `count`, never a value or a parameter name. PRESERVE: eight pass the decode and
+/// the seeded session resolves (200), with no breach logged.
+#[test]
+fn s58_an_inner_hop_with_nine_path_params_is_malformed_and_its_warn_names_only_the_bound() {
+    let (l, d) = (launch(), Deps::new());
+    d.seed(&session(), &index(), &principal(PRINCIPAL_ACTIVE, 3));
+    let mut s = opened(&l, &d);
+    let req = resolve_with_path_params(nv_stx_mgmt_api::dispatch::MAX_PATH_PARAMS + 1);
+    let (r, text) = crate::exec::tests::captured(|| send_request(&mut s, &req));
+    assert_eq!(detail_code(&r), "ERR_MALFORMED_MESSAGE");
+    assert_eq!(d.counts(), (0, 0, 0), "refused before any read");
+    let line = text
+        .lines()
+        .find(|l| {
+            l.contains("dispatch Param bounds breached (an agent defect); refused as malformed")
+        })
+        .unwrap_or_else(|| panic!("no breach warn: {text}"));
+    assert!(line.starts_with("WARN "), "{line}");
+    assert!(line.contains(r#"field="path_params""#), "{line}");
+    assert!(line.contains(r#"bound="count""#), "{line}");
+    assert!(
+        !text.contains("SCC dispatch body refused"),
+        "one warn, not two: {text}"
+    );
+    assert!(
+        !text.contains("pathvaluemarker"),
+        "a value was logged: {text}"
+    );
+    assert!(!text.contains("p8"), "a parameter name was logged: {text}");
+
+    // PRESERVE: at the bound the request decodes and the session resolves
+    let req = resolve_with_path_params(nv_stx_mgmt_api::dispatch::MAX_PATH_PARAMS);
+    let (r, text) = crate::exec::tests::captured(|| send_request(&mut s, &req));
+    assert_eq!(r.status, 200, "{text}");
+    assert!(!text.contains("Param bounds breached"), "{text}");
+}
+
 // S4.21: `internal.auz.evaluate` through the same session and store
 #[path = "evaluate_tests.rs"]
 mod evaluate_tests;

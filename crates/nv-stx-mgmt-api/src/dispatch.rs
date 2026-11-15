@@ -504,6 +504,15 @@ impl ParamsField {
     }
 }
 
+/// Which Param bound a request broke: the field and a fixed bound name (never the value), for the inner hops' warn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParamsBreach {
+    /// The field (6 or 7).
+    pub field: ParamsField,
+    /// `count`, `name`, `duplicate_name`, `value_length` or `value_charset`.
+    pub bound: &'static str,
+}
+
 /// (S5.8 slice 1, nv-stx3's SEAM-17 rulings of 15 and 16 November 2026) The bounds of request fields 6 and 7.
 ///
 /// - **`path_params`:** at most [`MAX_PATH_PARAMS`] entries; names unique and matching `[a-z][a-z0-9_]{0,63}`; values
@@ -517,6 +526,20 @@ impl ParamsField {
 /// # Errors
 /// The first field that breaks a bound, `path_params` before `query`.
 pub fn check_params(path_params: &[Param], query: &[Param]) -> Result<(), ParamsField> {
+    params_breach(path_params, query).map_err(|b| b.field)
+}
+
+/// [`check_params`] naming the bound broken as well as the field (nv-stx3's SEAM-17 ruling; the inner hops' warn).
+///
+/// The order: `path_params` before `query`; in a field, `count` first, then each entry in turn: its `name` (the
+/// grammar, or for `query` the length), then (`path_params`) `duplicate_name` of an earlier entry, `value_length`
+/// and `value_charset`. A bound name is one of exactly `count`, `name`, `duplicate_name`, `value_length` and
+/// `value_charset`, never a value.
+///
+/// # Errors
+/// The first [`ParamsBreach`] in that order.
+pub fn params_breach(path_params: &[Param], query: &[Param]) -> Result<(), ParamsBreach> {
+    let breach = |field, bound| ParamsBreach { field, bound };
     let name_ok = |n: &str| {
         let b = n.as_bytes();
         (1..=MAX_PARAM_NAME_BYTES).contains(&b.len())
@@ -524,29 +547,39 @@ pub fn check_params(path_params: &[Param], query: &[Param]) -> Result<(), Params
             && b.iter()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
     };
-    let value_ok = |v: &str| {
-        (1..=MAX_PATH_PARAM_VALUE_BYTES).contains(&v.len())
-            && v.bytes().all(|c| (0x20..=0x7e).contains(&c) && c != b'/')
-    };
-    let unique = path_params
-        .iter()
-        .enumerate()
-        .all(|(i, p)| path_params.iter().take(i).all(|q| q.name != p.name));
-    if path_params.len() > MAX_PATH_PARAMS
-        || !unique
-        || !path_params
-            .iter()
-            .all(|p| name_ok(&p.name) && value_ok(&p.value))
-    {
-        return Err(ParamsField::PathParams);
+    let path = ParamsField::PathParams;
+    if path_params.len() > MAX_PATH_PARAMS {
+        return Err(breach(path, "count"));
     }
-    if query.len() > MAX_PARAMS
-        || !query.iter().all(|p| {
-            (1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len())
-                && p.value.len() <= MAX_PARAM_VALUE_BYTES
-        })
-    {
-        return Err(ParamsField::Query);
+    for (i, p) in path_params.iter().enumerate() {
+        if !name_ok(&p.name) {
+            return Err(breach(path, "name"));
+        }
+        if path_params.iter().take(i).any(|q| q.name == p.name) {
+            return Err(breach(path, "duplicate_name"));
+        }
+        if !(1..=MAX_PATH_PARAM_VALUE_BYTES).contains(&p.value.len()) {
+            return Err(breach(path, "value_length"));
+        }
+        if !p
+            .value
+            .bytes()
+            .all(|c| (0x20..=0x7e).contains(&c) && c != b'/')
+        {
+            return Err(breach(path, "value_charset"));
+        }
+    }
+    let query_field = ParamsField::Query;
+    if query.len() > MAX_PARAMS {
+        return Err(breach(query_field, "count"));
+    }
+    for p in query {
+        if !(1..=MAX_PARAM_NAME_BYTES).contains(&p.name.len()) {
+            return Err(breach(query_field, "name"));
+        }
+        if p.value.len() > MAX_PARAM_VALUE_BYTES {
+            return Err(breach(query_field, "value_length"));
+        }
     }
     Ok(())
 }
