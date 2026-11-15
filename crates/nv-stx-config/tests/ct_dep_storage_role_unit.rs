@@ -330,7 +330,7 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
         ],
         [
             "/run/nv-stx/supervisor/storage",
-            "0750",
+            "2750",
             "nvstx-storage",
             "nvstx-agent",
         ],
@@ -343,6 +343,25 @@ fn ct_dep_storage_role_unit_paths_match_tmpfiles() {
     ];
     assert_eq!(dirs, want.map(|r| r.map(str::to_owned)).to_vec());
     assert_eq!(paths, want.map(|r| r[0].to_owned()).to_vec());
+    // the SEAM-12 Binder chowns each socket to the group it is asked for, which a non-member may do only when the
+    // socket is born with that group (S1.18 B2: 0750 supervisor/storage, SocketGroupDenied): every /run directory
+    // whose group is neither the owner's own nor one its sysusers fragment joins it to is setgid
+    let joined: Vec<(String, String)> = fragment_rows(&read(SYSUSERS))
+        .into_iter()
+        .filter(|r| r[0] == "m")
+        .map(|r| (r[1].clone(), r[2].clone()))
+        .collect();
+    for [path, mode, user, group] in &dirs {
+        let foreign = group != user && !joined.iter().any(|(u, g)| u == user && g == group);
+        if path.starts_with("/run/") && foreign {
+            let bits = u32::from_str_radix(mode, 8).expect("an octal mode");
+            assert_ne!(
+                bits & 0o2000,
+                0,
+                "{path}: {user} is no member of {group}, so the directory must be setgid (got {mode})"
+            );
+        }
+    }
     // the groups the fragment names exist: nvstx-lb from the storage release itself (a storage-only card) and the lb
     // release's account, the rest from the core's sysusers
     let core = fragment_rows(&read("packaging/core/sysusers.d/nv-stx.conf"));
