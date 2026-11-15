@@ -29,7 +29,7 @@ const CP020: (&str, &str) = (
 );
 const AUTHN: (&str, &str) = ("nv-stx-authn-reference", "nv-stx-authn-reference");
 
-fn tree(p: &str) -> PathBuf {
+pub(crate) fn tree(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
 }
 
@@ -38,7 +38,7 @@ fn real_policy_value() -> Value {
 }
 
 /// Trusted time inside the committed policy's freshness window.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     real_policy_value()["freshness"]["issued_at_s"]
         .as_u64()
         .unwrap()
@@ -47,7 +47,7 @@ fn now() -> u64 {
 
 /// A minimal ELF64 x86-64 executable header (as `nv-stx-package`'s writer tests use): step 5 reads `e_machine`,
 /// step 9 the ELF magic, V8 the (absent) dynamic section.
-fn elf_x86_64() -> Vec<u8> {
+pub(crate) fn elf_x86_64() -> Vec<u8> {
     let mut h = vec![0u8; 64];
     h[..4].copy_from_slice(b"\x7fELF");
     h[4] = 2;
@@ -59,7 +59,7 @@ fn elf_x86_64() -> Vec<u8> {
     h
 }
 
-fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
+pub(crate) fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
     serde_json::to_vec(
         &json!({"artifact": bin, "first_party_unsafe": first_party_unsafe,
                                "third_party_native": native, "third_party_vendored": []}),
@@ -68,7 +68,7 @@ fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
 }
 
 /// A clean generic-host x86_64 release record for `(pkg, bin)` from the SEAM-01 golden fixture, bound to its bytes.
-fn dist_with(
+pub(crate) fn dist_with(
     pkg_bin: (&str, &str),
     inv: Vec<u8>,
     edit: impl FnOnce(&mut BuildRecord),
@@ -108,7 +108,7 @@ fn dist(pkg_bin: (&str, &str)) -> ProviderDist {
     dist_with(pkg_bin, inventory(pkg_bin.1, json!([]), json!([])), |_| {})
 }
 
-fn opts() -> NvxOpts {
+pub(crate) fn opts() -> NvxOpts {
     NvxOpts {
         trust_policy: tree(REAL_POLICY),
         kernel_min: "5.15".into(),
@@ -119,22 +119,22 @@ fn opts() -> NvxOpts {
     }
 }
 
-fn ids() -> Identities {
+pub(crate) fn ids() -> Identities {
     crate::core_nvx::load_identities(&tree(REAL_POLICY)).unwrap()
 }
 
-fn platform() -> (PlatformFacts, u64) {
+pub(crate) fn platform() -> (PlatformFacts, u64) {
     platform_from_json(&serde_json::from_slice(&std::fs::read(tree(PLATFORM)).unwrap()).unwrap())
         .unwrap()
 }
 
-struct Keys {
+pub(crate) struct Keys {
     root: Ed25519KeyPair,
     publisher: Ed25519KeyPair,
     builder: Ed25519KeyPair,
 }
 
-fn keys() -> Keys {
+pub(crate) fn keys() -> Keys {
     let k = |s: &[u8]| Ed25519KeyPair::from_seed_unchecked(&sha256(s)).unwrap();
     Keys {
         root: k(b"package-provider test root"),
@@ -192,7 +192,7 @@ fn rules(v: &Value) -> Value {
     c
 }
 
-fn fixture_policy(k: &Keys) -> (Value, TrustPolicy) {
+pub(crate) fn fixture_policy(k: &Keys) -> (Value, TrustPolicy) {
     let v = fixture_copy(&real_policy_value(), k);
     let p = TrustPolicy::from_json(&serde_json::to_vec(&v).unwrap()).unwrap();
     (v, p)
@@ -228,7 +228,7 @@ fn envelope(t: &str, body: &[u8], key_id: &str, kp: &Ed25519KeyPair) -> Vec<u8> 
 }
 
 /// `nvx-sign.py sign` over the request and the unsigned `.nvx`, with the in-memory keys.
-fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
+pub(crate) fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
     let mbytes = b64_decode(request["manifest"].as_str().unwrap()).unwrap();
     let m: Value = serde_json::from_slice(&mbytes).unwrap();
     let rel = jcs(&json!({
@@ -252,7 +252,7 @@ fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
 }
 
 /// A scratch output directory.
-fn scratch(tag: &str) -> PathBuf {
+pub(crate) fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("package-provider-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -289,12 +289,15 @@ fn produce_edited(d: &ProviderDist, tag: &str, edit: impl FnOnce(&mut Value)) ->
     (nvx, req)
 }
 
-fn verdict(blob: &[u8], trust: &TrustPolicy) -> Result<nv_stx_package::Verified, VerifyError> {
+pub(crate) fn verdict(
+    blob: &[u8],
+    trust: &TrustPolicy,
+) -> Result<nv_stx_package::Verified, VerifyError> {
     let (pf, budget) = platform();
     production_verify(blob, trust, &pf, budget, now(), None).unwrap()
 }
 
-fn refusal(r: Result<nv_stx_package::Verified, VerifyError>) -> (DepCode, String) {
+pub(crate) fn refusal(r: Result<nv_stx_package::Verified, VerifyError>) -> (DepCode, String) {
     let e = r.expect_err("a refusal");
     let j = e.rejection().expect("a verdict, not NO DATA");
     (j.code, j.detail.clone())

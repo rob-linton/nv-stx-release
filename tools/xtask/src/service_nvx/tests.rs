@@ -1,0 +1,147 @@
+//! `package-service --nvx` tests. The oracle is the real verifier (`nv_stx_package::verify_slice` through
+//! `provider_nvx::production_verify`), never a re-implementation. Signing, the `fixture`-class policy copy and the
+//! dist fixture are `package-provider`'s test helpers, so both producers are judged by the same harness.
+
+use super::*;
+use crate::provider_nvx::tests::{
+    dist_with, fixture_policy, ids, inventory, keys, opts, refusal, scratch, sign, tree, verdict,
+};
+use nv_stx_build::record::BuildRecord;
+use nv_stx_package::dsse::b64_decode;
+use nv_stx_package::manifest::ArtifactKind;
+use nv_stx_package::{DepCode, ProvenanceStatus, SignatureStatus};
+use serde_json::Value;
+
+const KMS: &str = "nv-stx-kms";
+
+fn kms() -> &'static Role {
+    role("kms").unwrap()
+}
+
+/// A clean generic-host x86_64 release record of `nv-stx-kms`, bound to its bytes (the provider harness's fixture,
+/// without the inventory a service release does not carry).
+fn kms_dist_with(edit: impl FnOnce(&mut BuildRecord)) -> DistOutput {
+    dist_with((KMS, KMS), inventory(KMS, json!([]), json!([])), edit).dist
+}
+
+fn kms_dist() -> DistOutput {
+    kms_dist_with(|_| {})
+}
+
+/// What the producer writes from `d` with the template edited by `edit`: (unsigned `.nvx`, request, `.nvx` name).
+fn produce(d: &DistOutput, tag: &str, edit: impl FnOnce(&mut Value)) -> (Vec<u8>, Value, String) {
+    let out = scratch(&format!("svc-{tag}"));
+    let (template, files) = assemble(kms(), d, &ids(), &opts()).unwrap();
+    let name = file_name(&template).unwrap();
+    let mut v = serde_json::to_value(&template).unwrap();
+    edit(&mut v);
+    let template: ArtifactManifest = serde_json::from_value(v).unwrap();
+    crate::core_nvx::write_unsigned(&out, &name, template, &files, &ids(), "package-service")
+        .unwrap();
+    let nvx = std::fs::read(out.join(&name)).unwrap();
+    let req: Value =
+        serde_json::from_slice(&std::fs::read(out.join("signing-request.json")).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&out);
+    (nvx, req, name)
+}
+
+/// The kms row is the one `nv-stx-helper`'s `ROLE_UNITS` holds (spelled out here: xtask may not link the agent,
+/// SEAM-01 INV-WS-56), and its unit is the shipped file byte for byte.
+#[test]
+fn the_kms_row_matches_the_helper_role_and_the_shipped_unit() {
+    let r = kms();
+    assert_eq!(
+        (r.package, r.kind, r.class, r.unit),
+        (KMS, "kms-service", "kms-service", "nv-stx-kms.service")
+    );
+    assert_eq!(
+        r.unit_text,
+        std::fs::read(tree("packaging/kms/systemd/nv-stx-kms.service")).unwrap()
+    );
+    assert!(role("storage").is_none(), "storage is a later row");
+}
+
+/// ALLOW: the produced kms-service release, signed as `nvx-sign.py` signs, is admitted in production mode, with its
+/// role unit listed and bound. DENY: the same release unsigned is refused at step 10 (`DEP_SIGNATURE_REQUIRED`), and
+/// a manifest whose unit digest is not the packed unit's is refused (`DEP_ARTIFACT_DIGEST_MISMATCH`).
+#[test]
+fn the_produced_and_signed_kms_release_is_admitted_and_its_mutants_are_not() {
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    let (unsigned, req, name) = produce(&kms_dist(), "ok", |_| {});
+    assert_eq!(
+        name,
+        format!("nv-stx-kms_{}_amd64.nvx", kms_dist().record.version)
+    );
+    let signed = sign(&req, &unsigned, &k);
+    let v = verdict(&signed, &policy).unwrap_or_else(|e| panic!("refused: {e:?}"));
+    assert_eq!(
+        v.artifact_digest_text(),
+        req["artifact_digest"].as_str().unwrap()
+    );
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+    assert_eq!(v.manifest.artifact_kind, ArtifactKind::KmsService);
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(m["execution_class"], "kms-service");
+    assert_eq!(m["entrypoints"][0]["path"], "bin/nv-stx-kms");
+    assert_eq!(
+        m["units"],
+        json!([{"unit": "nv-stx-kms.service", "path": "units/nv-stx-kms.service",
+                "sha256": sha256_hex(kms().unit_text)}])
+    );
+    assert!(
+        m["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "units/nv-stx-kms.service" && f["mode"] == "0444"),
+        "{m}"
+    );
+    assert!(m.get("extension").is_none() && m["privileges"] == json!({}));
+
+    let (code, detail) = refusal(verdict(&unsigned, &policy));
+    assert_eq!(code, DepCode::SignatureRequired, "{detail}");
+
+    let (bad, bad_req, _) = produce(&kms_dist(), "unit", |v| {
+        v["units"][0]["sha256"] = json!("00".repeat(32));
+    });
+    let (code, detail) = refusal(verdict(&sign(&bad_req, &bad, &k), &policy));
+    assert_eq!(code, DepCode::ArtifactDigestMismatch, "{detail}");
+    assert!(detail.contains("unit nv-stx-kms.service"), "{detail}");
+}
+
+/// The producer refuses a dist output it must not release. PRESERVE: the clean record, and a matching flag.
+#[test]
+fn the_producer_refuses_a_dist_output_it_must_not_release() {
+    assert!(check_dist(&kms_dist(), kms(), None).ok(), "PRESERVE");
+    assert!(
+        check_dist(&kms_dist(), kms(), Some("generic-host")).ok(),
+        "PRESERVE: a matching flag"
+    );
+    let cases: [(&str, fn(&mut BuildRecord)); 5] = [
+        (
+            "a kms-service release takes clean release builds only",
+            |r| r.source.dirty = true,
+        ),
+        ("clean release builds only", |r| r.profile = "dev".into()),
+        ("development_only", |r| {
+            r.features = vec!["failpoints".into()]
+        }),
+        ("expected nv-stx-kms/nv-stx-kms", |r| {
+            r.package = "nv-stx-storage".into()
+        }),
+        ("binary.sha256", |r| r.binary.sha256 = "00".repeat(32)),
+    ];
+    for (want, edit) in cases {
+        let f = check_dist(&kms_dist_with(edit), kms(), None);
+        assert!(f.has(want), "want {want:?} in {:?}", f.errors);
+    }
+    let f = check_dist(&kms_dist(), kms(), Some("bluefield"));
+    assert!(
+        f.has("is not the build record's generic-host"),
+        "{:?}",
+        f.errors
+    );
+}
