@@ -309,6 +309,15 @@ fn escrowed_tlvs(area: &[u8]) -> Result<Vec<Tlv>, FormatError> {
             return Err(malformed("EC_ESCROW member lacks a sealing TLV"));
         }
     }
+    // SEAM-04 INV-PF-25: the escrowed sealing TLVs pass the record header's own §3.9 field rules (the same decoders),
+    // so the recovery scan refuses a bad escrow, not only the rebuild that would frame it (SEAM-04 owner, #2508)
+    for t in &tlvs {
+        match t.typ {
+            TLV_PROFILE_CONTEXT => crate::record::check_profile_context(&t.value)?,
+            TLV_AEAD_PARAMS => crate::record::check_aead_params(&t.value)?,
+            _ => {}
+        }
+    }
     Ok(tlvs)
 }
 
