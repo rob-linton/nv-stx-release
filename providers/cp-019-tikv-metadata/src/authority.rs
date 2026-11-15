@@ -2066,7 +2066,7 @@ pub(crate) fn rejoin_final_apply(
         );
         Err(NvStxError::builder(err::ERR_FAILED_PREREQUISITE).build())
     };
-    // SEAM-18 INV-TEL-02 (nv-stx3's ruling): FINAL only over its release's PROVISIONAL, once per (member, epoch)
+    // SEAM-18 INV-TEL-02: (nv-stx3's ruling) FINAL only over its release's PROVISIONAL, once per (member, epoch)
     let (last, done) = crate::membership_audit::last_release(r.node, rows)?;
     let Some(release) = last else {
         return refuse("no PROVISIONAL record of its release");
