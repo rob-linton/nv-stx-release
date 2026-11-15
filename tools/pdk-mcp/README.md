@@ -16,7 +16,13 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `platform_status` | `nv-stxctl --output json [--profile <p>] platform status` | no |
 | `dev_sessions_list` | `nv-stxctl --output json [--profile <p>] console dev sessions list` | no |
 | `dev_sessions_show` | `nv-stxctl --output json [--profile <p>] console dev sessions show <session_id>` | no |
+| `dev_sessions_readiness` | `nv-stxctl --output json [--profile <p>] console dev sessions readiness <session_id>` | no |
+| `dev_cards_capabilities_show` | `nv-stxctl --output json [--profile <p>] console dev sessions capabilities <session_id> <card>` | no (the console asks the card over its channel) |
+| `dev_cards_state_show` | `nv-stxctl --output json [--profile <p>] console dev sessions state <session_id> <card>` | no (the console asks the card over its channel) |
+| `dev_sessions_reset` | `nv-stxctl --output json [--profile <p>] console dev sessions reset <session_id>` | yes: resets the session's workspace on each card it pinned and drops the session's faults there |
+| `dev_sessions_reseed` | `nv-stxctl --output json [--profile <p>] console dev sessions reseed <session_id>` | yes: reseeds the session's workspace on each card it pinned and drops the session's faults there |
 | `dev_sessions_create` | `nv-stxctl --output json [--profile <p>] console dev sessions create --card <nd_…> [--card …] --workspace <ws> --operations <a,b,…> [--endpoint-allow <e>]… [--ttl <ttl_s>]` | yes: creates a development session |
+| `dev_sessions_start` | `nv-stxctl --output json [--profile <p>] console dev sessions start <session_id>` | yes: makes a created session active, pinning each card's development epoch in the console (no card is reached) |
 | `dev_sessions_stop` | `nv-stxctl --output json [--profile <p>] console dev sessions stop <session_id>` | yes: stops a development session |
 | `dev_os_actions_list` | `nv-stxctl --output json [--profile <p>] console dev os-actions list <session_id>` | no |
 | `dev_os_actions_report` | `nv-stxctl --output json [--profile <p>] console dev os-actions report <session_id> --card <nd_…> --action inspect\|restart --unit <unit>` | yes: appends an OS-action record to a session (it performs nothing on the card) |
@@ -48,8 +54,12 @@ JSON-RPC error -32602 before anything runs. The child's argv is built only from 
 become an option.
 
 - `operations_show` takes `op_id` (the canonical `op_…` text form) and an optional `wait_s` from 1 to 3600.
-- `dev_sessions_show`, `dev_sessions_stop` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
+- `dev_sessions_show`, `dev_sessions_readiness`, `dev_sessions_start`, `dev_sessions_stop`, `dev_sessions_reset`,
+  `dev_sessions_reseed` and every `dev_*_list` tool take `session_id`, the canonical `ds_…` text
   form. Every other `dev_*` tool except `dev_sessions_create` takes it too.
+- `dev_cards_capabilities_show` and `dev_cards_state_show` take `session_id` and `card`, the node ID (`nd_…`) of a
+  card the session pinned, both required. The session must be the caller's and active, or the answer is `not_found`
+  (exit 5).
 - `dev_os_actions_report` takes four arguments, all required:
   - `session_id`: the canonical `ds_…` text form;
   - `card`: the node ID (`nd_…`) of a card the session pinned;
@@ -118,10 +128,20 @@ become an option.
   As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label, a trust anchor or a fault instance
   may not start with `-`.
 
-**Writes.** Exactly twelve tools write, all on the PDK console's `/dev/v1`:
+**Writes.** Exactly fifteen tools write, all on the PDK console's `/dev/v1`:
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
+- `dev_sessions_start` makes a created session active (`POST /dev/v1/sessions/{ds}/start`): the console pins each
+  card's development epoch from its live channel and sends the cards nothing. A card that is not connected, not in
+  development mode or no longer delegates `dev` refuses the whole start; a repeat on an active session answers it
+  unchanged (idempotent, not destructive). The card-reaching tools act on an active session's cards only;
+- `dev_sessions_reset` and `dev_sessions_reseed` replace the session's disposable workspace on its cards
+  (`POST /dev/v1/sessions/{ds}/reset` and `…/reseed`): the console records the next workspace generation and, for an
+  active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which resets or reseeds the
+  workspace there and drops every fault the session armed; the answer gives each card's outcome (`applied`,
+  `refused`, `unknown`, or `pending` for a created session or a card with no live channel), and each call is another
+  generation;
 - `dev_os_actions_report` appends an OS-action record to a session (`POST /dev/v1/sessions/{ds}/os-actions`);
 - `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
   `dev_runs_submit` add an artifact, bundle, core-bootstrap, build or run record to a session
@@ -130,13 +150,16 @@ become an option.
   (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`);
 - `dev_faults_create` and `dev_faults_remove` arm and disarm a fault on a card the session pinned
   (`POST /dev/v1/sessions/{ds}/faults` and `DELETE /dev/v1/sessions/{ds}/faults/{seq}`): the console relays them to
-  the card's `dev.faults.arm` and `dev.faults.disarm`. They are the only tools that reach a card.
+  the card's `dev.faults.arm` and `dev.faults.disarm`. They, with `dev_sessions_reset` and `dev_sessions_reseed`,
+  are the only tools that reach a card.
 
 Their `tools/list` annotations say so (`readOnlyHint: false`), and their descriptions start with `WRITES.`.
 `dev_builds_cancel`, `dev_runs_cancel` and `dev_faults_remove` are destructive and idempotent: a repeat answers the
 cancelled or removed record unchanged, and a finished run (or a succeeded or failed build) is a conflict (exit 6).
 `dev_faults_create` is destructive and not idempotent: an armed fault fails, delays or kills what passes its failpoint
-on the card, and each call arms another. `dev_artifacts_record` is
+on the card, and each call arms another. `dev_sessions_reset` and `dev_sessions_reseed` are destructive and not
+idempotent: each call replaces the session's workspace on its cards again, at the next generation, and drops the
+faults the session armed there (their descriptions also say `REACHES THE CARDS.`). `dev_artifacts_record` is
 idempotent too: a digest the session already holds answers its first record and writes nothing. The report, the
 bundle, the core bootstrap, the build request and the run request are not idempotent: each call records another.
 Every other tool is read-only. No tool can log in, log out, change mode, deliver or reach anything over SSH.
@@ -154,11 +177,11 @@ records an SSH/OS action that the tooling has already performed by other means: 
 for it. Run the action first, then report it. A card the session did not pin is refused (`permission_denied`, exit 4),
 and a session that is not the caller's, or is stopped or expired, is `not_found` (exit 5).
 
-**Console authority.** The 23 `dev_*` tools run at console authority. The profile
+**Console authority.** The 33 `dev_*` tools run at console authority. The profile
 they use (`profile`, or the file's `default_profile`) must be a profile of authority `console` for a PDK console. Any
 other profile gets the CLI's own refusal.
 
-**A lost answer.** When the answer to any of the ten writes is lost, the CLI exits 12. The result is then an error
+**A lost answer.** When the answer to any of the fifteen writes is lost, the CLI exits 12. The result is then an error
 (`isError` true) with kind `outcome_unknown`, never a success. The same holds when the adapter kills a write tool at
 its deadline, or a write tool's child ends on a signal. The session may or may not have been created or stopped, the
 record may or may not have been written, and the build or run may or may not have been cancelled: check with the

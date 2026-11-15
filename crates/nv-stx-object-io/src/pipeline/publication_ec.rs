@@ -1,10 +1,21 @@
-//! S4.12 slice 1 (cargo feature `ec-provisional`): the rows an erasure-coded PUT's publication writes for its stripe,
-//! in the one version transaction (SEAM-05 INV-IO-04: m + 1 more keys, bounded by the layout, never by the object).
+//! S4.12 slice 1 (cargo feature `ec-provisional`): the rows an erasure-coded PUT's publication writes for its stripes
+//! (SEAM-05 INV-IO-04: per stripe m + 1 more keys plus its parity owners). A body of one page (S4.12b A1: at most 16 / k
+//! stripes) writes them all in the one version transaction; a body over one page (S4.12b A2, published in chunks of 16
+//! records) writes each stripe's rows in the transaction of the chunk that holds its last data record, so a chunk
+//! transaction carries at most its 16 records' stripes, bounded by the chunk width, never by the object.
+//! S4.12 B1: a coded multipart part writes the same rows in its part commit (`super::super::multipart::commit_part`).
 //!
-//! - every data record's RecordDirectory `0x22` entry names the stripe (`stripe = {stripe_id, member_index}`);
-//! - each parity record gets its own RecordDirectory entry (its receipt's placement, member `k + j`) and its RecordOwner
-//!   `0x2B` intent, as a data record does, so the segment sweep finds it through its object;
-//! - the StripeDescriptor `0x25` row holds the SEAM-04 §3.12 descriptor bytes verbatim.
+//! - every data record's RecordDirectory `0x22` entry names its stripe (`stripe = {stripe_id, member_index}`): data
+//!   record `i` is member `i mod k` of stripe `i / k`, in the transaction that writes the record's entry (for a stripe
+//!   of a `k` that does not divide 16, one chunk before the stripe's descriptor);
+//! - each parity record gets its own RecordDirectory entry (its receipt's placement, member `k + j` of its stripe) and
+//!   its RecordOwner `0x2B` intent, as a data record does, so the segment sweep finds it through its object;
+//! - each stripe's StripeDescriptor `0x25` row holds its SEAM-04 §3.12 descriptor bytes verbatim.
+//!
+//! The record-range builders ([`stamp_records`], [`descriptor_rows_closing`]) serve any publication that writes its
+//! records' entries a page at a time (a chunk here; a part's leaf pages for B2).
+
+use core::ops::Range;
 
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_format::stripe::decode_stripe_descriptor;
@@ -14,105 +25,202 @@ use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
-/// The stripe's rows agree with the publication before any transaction: a whole-object PUT of exactly its `k` data
-/// records (no chunks, not inline), the descriptor decodes, belongs to the request's tenant and namespace, and names
-/// the data receipts in order and then the parity receipts.
+/// The stripes' rows agree with the publication before any transaction: a whole-object PUT or (S4.12 B1) a multipart
+/// part of exactly `n × k` data records (not inline; S4.12b A2: one page, or chunks), every descriptor decodes, belongs
+/// to the request's tenant and namespace, and names its own `k` data receipts in order and then its `m` parity
+/// receipts; the stripes are distinct and their data lengths add up to the PUT's or part's length. Group digests
+/// (SEAM-04 owner ruling 1(c)): a one-stripe body's is the body's own digest (the verdict's, a part's own); a stripe of
+/// a body of several stripes has its own, never zero and never the whole body's.
 ///
 /// # Errors
 /// `ERR_INTERNAL` for any disagreement (a wiring fault, never a client's input).
-pub(super) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
+pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     let Some(ec) = req.ec else {
         return Ok(());
     };
     let bad = || refuse(err::ERR_INTERNAL);
-    if req.inline.is_some() || !req.chunks.is_empty() || req.job.is_some() {
+    if req.inline.is_some() || req.job.is_some() {
         return Err(bad());
     }
-    let d = decode_stripe_descriptor(&ec.descriptor).map_err(|_| bad())?;
+    let (k, m) = (usize::from(ec.k), usize::from(ec.m));
+    let n = ec.stripes.len();
+    if k == 0 || m == 0 || n == 0 || req.receipts.len() != n.checked_mul(k).ok_or_else(bad)? {
+        return Err(bad());
+    }
     let scope = req.ctx.scope();
-    let (k, m) = (usize::from(d.k), usize::from(d.m));
-    // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
-    if d.k != ec.k
-        || d.m != ec.m
-        || d.stripe_id != *ec.stripe_id.as_bytes()
-        || d.tenant_id != *scope.tenant.as_bytes()
-        || d.namespace_id != *scope.namespace.as_bytes()
-        || d.stripe_data_length != req.put.len
-        || req.receipts.len() != k
-        || ec.parity.len() != m
-        || d.group_sha256 != *req.verdict.digest()
-    {
-        return Err(bad());
-    }
-    for (member, r) in d.members.iter().zip(req.receipts.iter().chain(&ec.parity)) {
-        if member.record_id != *r.record_id.as_bytes()
-            || u64::from(member.span) != r.stored_length
-            || r.security_domain.as_bytes() != &d.security_domain_id
+    let mut total = 0u64;
+    for (j, (s, data)) in ec.stripes.iter().zip(req.receipts.chunks(k)).enumerate() {
+        let d = decode_stripe_descriptor(&s.descriptor).map_err(|_| bad())?;
+        // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
+        if d.k != ec.k
+            || d.m != ec.m
+            || d.stripe_id != *s.stripe_id.as_bytes()
+            || d.tenant_id != *scope.tenant.as_bytes()
+            || d.namespace_id != *scope.namespace.as_bytes()
+            || s.parity.len() != m
+            || ec
+                .stripes
+                .iter()
+                .take(j)
+                .any(|o| o.stripe_id == s.stripe_id)
         {
             return Err(bad());
         }
+        let group_ok = if n == 1 {
+            d.group_sha256 == *req.verdict.digest()
+        } else {
+            // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused
+            d.group_sha256 != [0u8; 32] && d.group_sha256 != *req.verdict.digest()
+        };
+        if !group_ok {
+            return Err(bad());
+        }
+        total = total.checked_add(d.stripe_data_length).ok_or_else(bad)?;
+        for (member, r) in d.members.iter().zip(data.iter().chain(&s.parity)) {
+            if member.record_id != *r.record_id.as_bytes()
+                || u64::from(member.span) != r.stored_length
+                || r.security_domain.as_bytes() != &d.security_domain_id
+            {
+                return Err(bad());
+            }
+        }
+    }
+    if total != req.put.len {
+        return Err(bad());
     }
     Ok(())
 }
 
-/// Stamps the stripe on a PUT's staged manifest: the data entries name it, and the parity records' directory entries and
-/// RecordOwner intents join the ones the transaction writes. Nothing without a stripe.
+/// The stripes whose last data record is one of the records `[first, end)` (object order): stripe `j` closes at record
+/// `j × k + k - 1`, so `j` runs over `first / k .. end / k`. Every stripe closes in exactly one of a body's consecutive
+/// record ranges.
+fn closing(k: usize, first: usize, end: usize) -> Range<usize> {
+    match (first.checked_div(k), end.checked_div(k)) {
+        (Some(a), Some(b)) if a <= b => a..b,
+        _ => 0..0,
+    }
+}
+
+/// Stamps the stripes on a one-page PUT's staged manifest: every data entry (all `n × k` of them) and every stripe's
+/// parity rows ([`stamp_records`] over the whole body). Nothing without a stripe.
 ///
 /// # Errors
-/// `ERR_INTERNAL` when the staged entries are not the stripe's data records, or a parity entry cannot be built.
-pub(super) fn stamp(
+/// `ERR_INTERNAL` when the staged entries are not the stripes' data records, or a parity entry cannot be built.
+pub(crate) fn stamp(
     req: &PublishRequest<'_>,
     staged: &mut StagedManifest,
 ) -> Result<(), NvStxError> {
     let Some(ec) = req.ec else {
         return Ok(());
     };
-    let k = usize::from(ec.k);
-    if staged.directory.len() != k {
+    if Some(staged.directory.len()) != ec.stripes.len().checked_mul(usize::from(ec.k)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    let stripe_id = ec.stripe_id.as_bytes().to_vec();
-    for (i, (_, entry)) in staged.directory.iter_mut().enumerate() {
+    stamp_records(req, 0, staged)
+}
+
+/// S4.12b A2: stamps the stripes on the staged entries of the data records `[first, first + staged.directory.len())`
+/// (one chunk of a chunked PUT, or the whole one-page body at `first` 0): data entry `i` (object order) names stripe
+/// `i / k` at member `i mod k`, and each stripe that closes in this range ([`closing`]) adds its parity records'
+/// directory entries and RecordOwner intents to the ones the range's transaction writes. Called on the data entries
+/// only, before any parity entry joins them. Nothing without a stripe.
+///
+/// # Errors
+/// `ERR_INTERNAL` when the range is not within the stripes' data records, or a parity entry cannot be built.
+pub(crate) fn stamp_records(
+    req: &PublishRequest<'_>,
+    first: usize,
+    staged: &mut StagedManifest,
+) -> Result<(), NvStxError> {
+    let Some(ec) = req.ec else {
+        return Ok(());
+    };
+    let k = usize::from(ec.k);
+    let end = first
+        .checked_add(staged.directory.len())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    if k == 0 || Some(end) > ec.stripes.len().checked_mul(k) {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let index = |i: usize| u32::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL));
+    for (i, (key, entry)) in (first..).zip(staged.directory.iter_mut()) {
+        let s = ec
+            .stripes
+            .get(i / k)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        // the entry is the receipt's own record at object index i
+        if req.receipts.get(i).map(|r| r.record_id) != Some(key.record) {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
         entry.stripe = Some(StripeRef {
-            stripe_id: stripe_id.clone(),
-            member_index: u32::try_from(i).map_err(|_| refuse(err::ERR_INTERNAL))?,
+            stripe_id: s.stripe_id.as_bytes().to_vec(),
+            member_index: index(i % k)?,
         });
     }
-    for (j, p) in ec.parity.iter().enumerate() {
-        let mut entry = directory_entry(p, &[], req.placement_generation)?;
-        entry.stripe = Some(StripeRef {
-            stripe_id: stripe_id.clone(),
-            member_index: u32::try_from(k.saturating_add(j))
-                .map_err(|_| refuse(err::ERR_INTERNAL))?,
-        });
-        // D37 K2: the parity entry sits in its object's group, beside the data entries
-        staged.directory.push((
-            RecordDirectoryKey {
-                bucket: req.put.bucket,
-                key: req.put.key.clone(),
-                record: p.record_id,
-            },
-            entry,
-        ));
-        staged.owners.push(owner_row(req, p));
+    for s in ec.stripes.get(closing(k, first, end)).unwrap_or(&[]) {
+        for (j, p) in s.parity.iter().enumerate() {
+            let mut entry = directory_entry(p, &[], req.placement_generation)?;
+            entry.stripe = Some(StripeRef {
+                stripe_id: s.stripe_id.as_bytes().to_vec(),
+                member_index: index(k.saturating_add(j))?,
+            });
+            // D37 K2: the parity entry sits in its object's group, beside the data entries
+            staged.directory.push((
+                RecordDirectoryKey {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
+                    record: p.record_id,
+                },
+                entry,
+            ));
+            staged.owners.push(owner_row(req, p));
+        }
     }
     Ok(())
 }
 
-/// The StripeDescriptor `0x25` row of an erasure-coded PUT; `None` for every other publication.
+/// The StripeDescriptor `0x25` rows the version transaction writes: every stripe's, in object order, for a one-page
+/// erasure-coded PUT; none for a chunked one (S4.12b A2: its chunks wrote them, [`descriptor_rows_closing`]) and for
+/// every other publication.
 ///
 /// # Errors
 /// `MD_VALUE_MALFORMED` from the body's bound check (never for a descriptor [`check`] accepted).
-pub(super) fn descriptor_row(
+pub(crate) fn descriptor_rows(
     req: &PublishRequest<'_>,
-) -> Result<Option<(StripeDescriptorKey, StripeDescriptorBody)>, NvStxError> {
+) -> Result<Vec<(StripeDescriptorKey, StripeDescriptorBody)>, NvStxError> {
+    match req.ec {
+        Some(ec) if req.chunks.is_empty() => {
+            descriptor_rows_closing(req, 0, ec.stripes.len().saturating_mul(usize::from(ec.k)))
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// S4.12b A2: the StripeDescriptor `0x25` rows of the stripes that close in the data records `[first, end)`
+/// ([`closing`]), in object order: the rows the transaction writing those records' entries commits. None without a
+/// stripe.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` from the body's bound check (never for a descriptor [`check`] accepted).
+pub(crate) fn descriptor_rows_closing(
+    req: &PublishRequest<'_>,
+    first: usize,
+    end: usize,
+) -> Result<Vec<(StripeDescriptorKey, StripeDescriptorBody)>, NvStxError> {
     let Some(ec) = req.ec else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    Ok(Some((
-        StripeDescriptorKey {
-            stripe: ec.stripe_id,
-        },
-        StripeDescriptorBody::new(ec.descriptor.clone())?,
-    )))
+    ec.stripes
+        .get(closing(usize::from(ec.k), first, end))
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| {
+            Ok((
+                StripeDescriptorKey {
+                    stripe: s.stripe_id,
+                },
+                StripeDescriptorBody::new(s.descriptor.clone())?,
+            ))
+        })
+        .collect()
 }

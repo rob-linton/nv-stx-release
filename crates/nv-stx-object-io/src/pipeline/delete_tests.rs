@@ -117,6 +117,7 @@ fn delete_full(
             withdraw_chunks: &[],
             versioning,
             marker_generation: marker.map(generation),
+            bypass_governance: false,
         },
     ))
 }
@@ -783,6 +784,7 @@ fn d2_2_unpaired_audit_ids_withdraw_nothing() {
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
             removed_event_id: None,
         },
     ));
@@ -1241,6 +1243,17 @@ fn delete_named(
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
 ) -> Result<DeleteOutcome, NvStxError> {
+    delete_named_by(md, selector, g, versioning, false)
+}
+
+/// [`delete_named`] whose verified token holds `RETENTION_BYPASS` when `bypass_governance` (S4.6).
+fn delete_named_by(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    bypass_governance: bool,
+) -> Result<DeleteOutcome, NvStxError> {
     let ctx = crate::pipeline::publication::tests::context_naming(selector);
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
@@ -1256,6 +1269,7 @@ fn delete_named(
             now_ns: 1_762_000_000_000_000_000,
             versioning,
             marker_generation: Some(generation(MARKER)),
+            bypass_governance,
             withdraw: &[],
             withdraw_ids: &[],
             withdraw_chunks: &[],
@@ -2323,6 +2337,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -2349,6 +2364,7 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
             withdraw_chunks: &[],
             versioning: None,
             marker_generation: None,
+            bypass_governance: false,
         },
     ))
     .unwrap();
@@ -2385,4 +2401,45 @@ fn c8c_a_withdrawn_given_up_complete_wakes_its_uploads_gate_and_a_puts_withdrawa
         wakes(&md, &ctx).is_empty(),
         "a PUT's withdrawal wakes nothing"
     );
+}
+
+/// S4.6 (SEAM-06 §3.14.2; the XO's both halves), security-relevant: DELETE ?versionId of a retained version.
+/// DENY: GOVERNANCE without the bypass is `LK_RETENTION_ACTIVE`; GOVERNANCE beside a legal hold ON is
+/// `LK_LEGAL_HOLD_ACTIVE` even with the bypass; COMPLIANCE is `LK_COMPLIANCE_IMMUTABLE` even with the bypass; each with
+/// every row of the version kept. ALLOW: with the bypass (the verified token's `RETENTION_BYPASS`), the GOVERNANCE
+/// version is removed, before its retain-until date.
+#[test]
+fn a_governance_version_is_removed_only_with_the_bypass_and_compliance_never() {
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    let g = ret(RetentionMode::Governance, NOW_UPPER + 60_000);
+    set_ret(&md, Some(g), PUT_ONLY, true).unwrap();
+    let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), false).unwrap_err();
+    assert_eq!(e.code(), lk::LK_RETENTION_ACTIVE);
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::On).unwrap();
+    let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), true).unwrap_err();
+    assert_eq!(
+        e.code(),
+        lk::LK_LEGAL_HOLD_ACTIVE,
+        "the bypass never lifts a hold"
+    );
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    hold(&md, id_of(GEN_B), GEN_B, LegalHold::Off).unwrap();
+    assert_eq!(ret_of(&md), Some(g), "the retention stands");
+    delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), true).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (false, false, false));
+    // COMPLIANCE: nobody, bypass or not
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &Locking, &[(GEN_B, 0x42)]);
+    lock_enable(&md, &ctx);
+    let c = ret(RetentionMode::Compliance, NOW_UPPER + 60_000);
+    set_ret(&md, Some(c), PUT_ONLY, true).unwrap();
+    for bypass in [false, true] {
+        let e = delete_named_by(&md, id_of(GEN_B), GEN_B, Some(&Locking), bypass).unwrap_err();
+        assert_eq!(e.code(), lk::LK_COMPLIANCE_IMMUTABLE, "bypass {bypass}");
+        assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    }
 }

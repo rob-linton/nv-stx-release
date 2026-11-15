@@ -1875,10 +1875,10 @@ fn config_start_is_sealed_sends_ready_and_refuses_key_operations() {
         b.svc().authority.get().is_none(),
         "no authority while sealed"
     );
-    // supervisor socket: <role>:<agent group> 0750 directory, 0660 socket (SEAM-19 §3.7)
+    // supervisor socket: <role>:<agent group> 2750 directory, 0660 socket (SEAM-19 §3.7)
     let sup = b.supervisor_socket();
     let d = fs::symlink_metadata(sup.parent().unwrap()).unwrap();
-    assert_eq!((d.mode() & 0o7777, d.gid()), (0o750, b.gid));
+    assert_eq!((d.mode() & 0o7777, d.gid()), (0o2750, b.gid));
     let s = fs::symlink_metadata(&sup).unwrap();
     assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
     assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, b.gid));
@@ -2125,7 +2125,20 @@ fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
     );
     assert!(!sup.join("kms").exists(), "no kms/ for a refused owner");
 
-    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 0750 kms/
+    // DENY: a kms/ of this process and the agent group without the setgid bit (the pre-fix 0750): the socket would be
+    // born with this process's group, and a role account outside the agent group gets EPERM on the Binder's chown
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(sup.join("kms"))
+        .unwrap();
+    std::os::unix::fs::lchown(sup.join("kms"), None, Some(gid)).unwrap();
+    mode(&sup.join("kms"), 0o750);
+    let e = bind(ids).unwrap_err();
+    assert!(e.contains("mode 2750"), "{e}");
+    assert!(!sock.exists(), "no socket in a kms/ without setgid");
+    fs::remove_dir(sup.join("kms")).unwrap();
+
+    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 2750 kms/
     let l = crate::supervisor::bind_supervisor(&sock, gid, ids).expect("a closed tree binds");
     let s = fs::symlink_metadata(&sock).unwrap();
     assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
@@ -2136,7 +2149,7 @@ fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
             .permissions()
             .mode()
             & 0o7777,
-        0o750
+        0o2750
     );
     drop(l);
 }
@@ -2612,5 +2625,57 @@ fn serve_arguments_sealed_form() {
         &["--agent-uid", "990", "--agent-uid", "991"][..],
     ] {
         assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
+    }
+}
+
+/// S1.6 (SEAM-19 §3.5/§3.10, XO 14 Nov): kms starts from the `current.json` the agent's writer installs, the layout's
+/// one link to a sibling `effective-<gen>.json` (ALLOW), and still refuses every other link (DENY).
+#[test]
+fn config_load_follows_the_installed_current_json_link_and_no_other() {
+    let p = |path: &str| PathBuf::from(path);
+    let pki = Pki {
+        cert_chain: p("/etc/nv-stx/kms/chain.pem"),
+        key_file: p("/var/lib/nv-stx/keys/kms/kms-leaf.key.pem"),
+        client_ca: p("/etc/nv-stx/kms/client-ca.pem"),
+        client: pki(
+            &Scratch::new("cfg-link-pki").0,
+            &NodeId::from_bytes(random16()).unwrap(),
+        )
+        .client,
+        client_spki_sha256: [0; 32],
+    };
+    let values = kms_values(
+        &p("/var/lib/nv-stx/kms"),
+        &p("/var/lib/nv-stx/kms/ausk.pub"),
+        &pki,
+        &p("/run/nv-stx"),
+        1001,
+        990,
+    );
+    let bytes = nv_stx_config::effective::render(
+        "kms",
+        3,
+        &"ab".repeat(32),
+        "kms-dev",
+        values,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let dir = Scratch::new("cfg-link");
+    nv_stx_runtime::effective_file::install(&dir.0, 3, &bytes, 0o440, None).unwrap();
+    let current = dir.0.join(nv_stx_runtime::effective_file::CURRENT);
+    // ALLOW: the installed link, as the unit's ExecStart names it
+    let a = crate::config::load(&current).expect("kms starts from the installed current.json");
+    assert_eq!(a, crate::config::parse(&bytes).unwrap());
+    // DENY: a link to anything but a sibling generation file, and a generation file that is itself a link
+    std::os::unix::fs::symlink(dir.0.join("effective-3.json"), dir.0.join("abs.json")).unwrap();
+    std::os::unix::fs::symlink("../effective-3.json", dir.0.join("up.json")).unwrap();
+    let other = Scratch::new("cfg-link-other");
+    fs::write(other.0.join("x.json"), &bytes).unwrap();
+    std::os::unix::fs::symlink(other.0.join("x.json"), dir.0.join("effective-9.json")).unwrap();
+    std::os::unix::fs::symlink("effective-9.json", dir.0.join("hop.json")).unwrap();
+    for n in ["abs.json", "up.json", "hop.json"] {
+        let e = crate::config::load(&dir.0.join(n)).unwrap_err();
+        assert!(e.contains("link") || e.contains("symlink"), "{n}: {e}");
     }
 }

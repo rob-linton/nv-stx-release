@@ -52,12 +52,18 @@ pub const TLV_WRAPPED_DEK: u16 = 0x0007;
 /// written into ([`crate::segment::SEG_REQ_RECYCLED`]). Present exactly on records of a recycled segment, checked by
 /// [`crate::segment::SegmentHeaderV1::owns_record`]. Not in the AAD: it names a physical place, like the locator.
 pub const TLV_SEGMENT_BINDING: u16 = 0x0009;
+/// `EC_ESCROW` (critical, not in the AAD; S4.12b C0, the SEAM-04 owner's q125 ruling 1(a)): the sealed data members'
+/// headers a kind-3 parity record carries ([`crate::ec_fragment`]). Read only with `ec-provisional`; without it an
+/// unknown critical TLV.
+pub const TLV_EC_ESCROW: u16 = 0x000B;
 
 /// `record_kind` (§3.10 PF-local codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordKind {
     DataChunk,
     ManifestPage,
+    /// Kind 3 (§3.12): an EC parity fragment, read only with `ec-provisional` (S4.12b C0, `StorageFormatVersion` 2).
+    EcFragment,
     SegmentSealIndex,
 }
 
@@ -66,6 +72,7 @@ impl RecordKind {
         match self {
             Self::DataChunk => 1,
             Self::ManifestPage => 2,
+            Self::EcFragment => 3,
             Self::SegmentSealIndex => 5,
         }
     }
@@ -74,8 +81,11 @@ impl RecordKind {
         match c {
             1 => Ok(Self::DataChunk),
             2 => Ok(Self::ManifestPage),
+            // S4.12b C0: kind 3 is read by a build that reads EC_FRAGMENT; without it the kind stays unsupported, so a
+            // rollback below the format advance refuses the record and never reads parity as data (INV-PF-04)
+            3 if cfg!(feature = "ec-provisional") => Ok(Self::EcFragment),
             5 => Ok(Self::SegmentSealIndex),
-            // EC fragment and stripe descriptor are M2 (§3.12); their codec is not implemented in v1 here
+            // the stripe descriptor record (kind 4) is M2 (§3.12); it lives in metadata (SEAM-03 0x25) here
             3 | 4 => Err(FormatError::Unsupported(
                 "EC record kinds are not supported by this reader",
             )),
@@ -307,11 +317,26 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_PROFILE_CONTEXT => (true, true, t.value.len() == 40),
             TLV_KEY_CONTEXT => (true, true, t.value.len() == 40),
             TLV_AEAD_PARAMS => (true, false, t.value.len() == 32),
+            // S4.12b C0: the §3.12 value, checked field by field; without `ec-provisional` an unsupported TLV
+            #[cfg(feature = "ec-provisional")]
+            TLV_EC_FRAGMENT => (
+                true,
+                false,
+                t.value.len() == crate::ec_fragment::EC_FRAGMENT_LEN,
+            ),
+            #[cfg(not(feature = "ec-provisional"))]
             TLV_EC_FRAGMENT => {
                 return Err(FormatError::Unsupported(
                     "EC_FRAGMENT (M2) is not supported by this reader",
                 ));
             }
+            // S4.12b C0 (the SEAM-04 owner's q125 ruling 1(a)): the sealed members' escrow on a parity record
+            #[cfg(feature = "ec-provisional")]
+            TLV_EC_ESCROW => (
+                true,
+                false,
+                t.value.len() >= crate::ec_fragment::ESCROW_HEADER_LEN,
+            ),
             TLV_DEDUP_FINGERPRINT => (false, false, (8..=72).contains(&t.value.len())),
             TLV_MANIFEST_BINDING => (true, true, t.value.len() == 32),
             TLV_WRAPPED_DEK => (true, false, t.value.len() >= 32),
@@ -358,9 +383,11 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_PROFILE_CONTEXT,
             TLV_KEY_CONTEXT,
             TLV_AEAD_PARAMS,
+            TLV_EC_FRAGMENT,
             TLV_MANIFEST_BINDING,
             TLV_WRAPPED_DEK,
             TLV_SEGMENT_BINDING,
+            TLV_EC_ESCROW,
         ]
         .contains(&t.typ)
             && count(h, t.typ) > 1
@@ -368,6 +395,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             return Err(malformed("duplicate TLV"));
         }
     }
+    #[cfg(feature = "ec-provisional")]
+    check_ec_tlvs(h, encrypted)?;
     // option (A): at most one OBJECT_META, and only on a data record
     #[cfg(feature = "object-meta")]
     if first(h, crate::object_meta::TLV_OBJECT_META).is_some()
@@ -421,6 +450,38 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
     Ok(())
 }
 
+/// S4.12b C0 (§3.12; the SEAM-04 owner's q125 and format-advance rulings, 15 November 2026): a kind-3 record is a raw,
+/// uncompressed parity fragment with exactly one `EC_FRAGMENT`, whose payload is one whole fragment; `EC_FRAGMENT` sits
+/// on kind 3 only; `EC_ESCROW` sits on kind 3 only and escrows exactly the stripe's `k` data members.
+#[cfg(feature = "ec-provisional")]
+fn check_ec_tlvs(h: &RecordHeaderV1, encrypted: bool) -> Result<(), FormatError> {
+    let ec = first(h, TLV_EC_FRAGMENT);
+    let escrow = first(h, TLV_EC_ESCROW);
+    if ec.is_some() != (h.kind == RecordKind::EcFragment) {
+        return Err(malformed("EC_FRAGMENT present exactly on kind-3 records"));
+    }
+    let Some(ec) = ec else {
+        if escrow.is_some() {
+            return Err(malformed("EC_ESCROW on a record that is not kind 3"));
+        }
+        return Ok(());
+    };
+    // SEAM-04 INV-PF-05: parity is computed over the members' ciphertext and needs no key, so it is raw and plain
+    if encrypted || h.compression_code != COMPRESSION_NONE {
+        return Err(malformed("kind-3 parity is not raw and uncompressed"));
+    }
+    let frag = crate::ec_fragment::EcFragment::decode(&ec.value)?;
+    if h.stored_length != frag.fragment_length || h.logical_length != frag.fragment_length {
+        return Err(malformed("kind-3 parity length is not its fragment_length"));
+    }
+    if let Some(e) = escrow
+        && crate::ec_fragment::decode_escrow(&e.value)?.len() != usize::from(frag.k)
+    {
+        return Err(malformed("EC_ESCROW member count is not k"));
+    }
+    Ok(())
+}
+
 /// Every §3.8/§3.10 rule a complete record header must satisfy. Shared by encode and decode so a writer can never
 /// produce bytes the reader rejects.
 fn validate(
@@ -459,6 +520,14 @@ fn validate(
             "CHAINED bit disagrees with the record's TLVs",
         ));
     }
+    // SEAM-04 INV-PF-25: the EC_FRAGMENT bit is set exactly on a kind-3 record (S4.12b C0)
+    #[cfg(feature = "ec-provisional")]
+    if (req & REQ_EC_FRAGMENT != 0) != (h.kind == RecordKind::EcFragment) {
+        return Err(FormatError::Unsupported(
+            "EC_FRAGMENT bit disagrees with record_kind",
+        ));
+    }
+    #[cfg(not(feature = "ec-provisional"))]
     if req & REQ_EC_FRAGMENT != 0 {
         return Err(FormatError::Unsupported(
             "EC_FRAGMENT (M2) is not supported by this reader",

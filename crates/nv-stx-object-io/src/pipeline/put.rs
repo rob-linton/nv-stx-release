@@ -114,7 +114,7 @@ use super::engine::{EngineLimits, PutRequest, RecordCutter, admit_put, bind_stor
 use super::publication::{ChunkIds, chunk_count};
 use super::seal::{KEY_REF_LEN, RecordSealer, check_sealed};
 #[cfg(feature = "object-meta")]
-use nv_stx_format::object_meta::MetaEarlierRecord;
+use nv_stx_format::object_meta::{EntryCheck, MetaEarlierRecord};
 
 /// The records a PUT gathers into one `EncodedStore::write_records` batch, so one `fdatasync`. Each sync pays a fixed
 /// commit latency: on b1's ext4 pool a 64 MiB object took 161 ms synced per 4 MiB and 89 ms per 16 MiB.
@@ -661,19 +661,6 @@ impl Payload {
         }
     }
 
-    /// The SHA-256 of the record's bytes (q79 slice 3: an OBJECT_META v5 entry's digest).
-    #[cfg(feature = "object-meta")]
-    fn sha256(&self) -> [u8; 32] {
-        let mut c = Context::new(&SHA256);
-        match self {
-            Self::Flat(v) => c.update(v),
-            Self::Parts(p) => p.iter().for_each(|b| c.update(b)),
-        }
-        let mut out = [0u8; 32];
-        out.copy_from_slice(c.finish().as_ref());
-        out
-    }
-
     /// The bytes as one buffer (a copy for parts): for a record held for the caller, which a shared session never
     /// holds ([`PutSession::write_shared`]), and for an erasure-coded stripe's data fragments (S4.12 slice 1), whose
     /// parity is computed over whole buffers.
@@ -730,10 +717,6 @@ pub struct PutSession<'s, St: EncodedStore> {
     /// q79 slice 2: the held last record, once cut.
     #[cfg(feature = "object-meta")]
     last: Option<Payload>,
-    /// q79 slice 3: every cut record's own SHA-256, in object order, while the last record is held (the OBJECT_META v5
-    /// entries the replay checks each earlier record against).
-    #[cfg(feature = "object-meta")]
-    record_sha256: Vec<[u8; 32]>,
     /// q79 C2 ([`PutSession::defer_chained`]): a chunked body's chain while its link records are written (the chunk
     /// identities, and the last link written).
     #[cfg(feature = "object-meta")]
@@ -973,8 +956,6 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             #[cfg(feature = "object-meta")]
             last: None,
             #[cfg(feature = "object-meta")]
-            record_sha256: Vec::new(),
-            #[cfg(feature = "object-meta")]
             chain: None,
             #[cfg(feature = "ec-provisional")]
             ec: None,
@@ -990,7 +971,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.sealer.is_some()
     }
 
-    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page.
+    /// The stream this session writes on (SEAM-04 0.14): `Some` exactly for a PUT of more records than one page, unless
+    /// it is erasure-coded (S4.12b A2: its stripes go to each pool's shared lane, `set_ec`).
     pub fn stream(&self) -> Option<StagingLeaseId> {
         self.stream
     }
@@ -1089,11 +1071,8 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         ids: &mut impl RecordIds,
     ) -> Result<(), NvStxError> {
         for payload in done {
-            // q79 slice 3: each record's own digest, taken while its bytes are in hand
-            #[cfg(feature = "object-meta")]
-            if self.defer_last {
-                self.record_sha256.push(payload.sha256());
-            }
+            // q79 slice 3 option (a): no per-record digest here; a held body's entries take each record's length and
+            // payload CRC-32C from its receipt (`earlier_entry`), so each PUT byte is hashed once (the object digest)
             self.pending.push(payload);
             let cut = self.issued().saturating_add(self.pending.len());
             // q79 C2: the last record of every chunk but the final one is a link record, written alone once its chunk's
@@ -1157,7 +1136,6 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         #[cfg(feature = "object-meta")]
         {
             self.defer_last = false;
-            self.record_sha256.clear();
         }
     }
 
@@ -1760,18 +1738,21 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 
     /// q79 slice 2 (one-sync for a multi-record body, design note S6.19-q79-design-multirecord, SEAM-05 ruling (a)):
     /// holds the body's LAST record for the caller when the body is 2..=16 records on the shared lane (not inline, no
-    /// stream lane, not erasure-coded, no single-record hold) and no record is cut yet. The earlier records are written
-    /// as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones still
-    /// gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`] hands
-    /// the last record over only once every earlier record has its receipt. A body of one record is never held here
-    /// (its path is [`Self::defer_single_record`]). Returns whether it holds.
+    /// stream lane, not erasure-coded, not sealed, no single-record hold) and no record is cut yet. The earlier records
+    /// are written as usual (batched, or over the stripe); the write that cuts the last record writes the earlier ones
+    /// still gathered and then waits for every earlier write still in flight, all at once, so [`Self::finish_deferred`]
+    /// hands the last record over only once every earlier record has its receipt. A body of one record is never held
+    /// here (its path is [`Self::defer_single_record`]). Returns whether it holds.
     pub fn defer_last_record(&mut self) -> bool {
         #[cfg(feature = "ec-provisional")]
         let coded = self.ec.is_some();
         #[cfg(not(feature = "ec-provisional"))]
         let coded = false;
         let max = nv_stx_format::object_meta::MAX_EARLIER_RECORDS.saturating_add(1);
+        // q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling, condition 1: raw carriers only): a sealed session is
+        // never held, so no OBJECT_META v7 entry ever names a keyed record (and its last record is never written raw)
         if !self.defer
+            && self.sealer.is_none()
             && !coded
             && !self.copied()
             && self.stream.is_none()
@@ -1883,7 +1864,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                 Some(DeferredRecord {
                     lane,
                     payload: bytes,
-                    earlier_sha256: Vec::new(),
+                    earlier: Vec::new(),
                     chain: None,
                 }),
             ));
@@ -1918,7 +1899,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
-                earlier_sha256: Vec::new(),
+                earlier: Vec::new(),
                 chain: None,
             }),
         ))
@@ -1934,16 +1915,18 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     /// [`Self::defer_last_record`] holds a short body's last record, and [`Self::finish_deferred`] hands it over with
     /// the chain's tail ([`DeferredRecord::chain`]). `chunks` are the chunk identities the kernel minted at admit, one
     /// per chunk. A stream lane writes one job at a time, so at most one link record is in flight (the note's bound N
-    /// is 1 here). Returns whether it holds: never for a short body, an erasure-coded or single-record hold, a wrong
-    /// identity count, or once a byte was received.
+    /// is 1 here). Returns whether it holds: never for a short body, a sealed session, an erasure-coded or
+    /// single-record hold, a wrong identity count, or once a byte was received.
     pub fn defer_chained(&mut self, chunks: Vec<ChunkIds>) -> bool {
         #[cfg(feature = "ec-provisional")]
         let coded = self.ec.is_some();
         #[cfg(not(feature = "ec-provisional"))]
         let coded = false;
         let n = chunk_count(self.planned);
+        // q79 slice 3 option (a), ruling condition 1: raw carriers only, so a sealed session is never chained either
         if !self.defer
             && !self.defer_last
+            && self.sealer.is_none()
             && !coded
             && !self.copied()
             && self.stream.is_some()
@@ -1982,16 +1965,15 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let at = cut.saturating_sub(1);
         let index = cut.checked_div(CHUNK_WIDTH).unwrap_or(0).saturating_sub(1);
         let start = index.saturating_mul(CHUNK_WIDTH);
-        let (Some(chain), true, Some(sha), Some(rs), Some(ds)) = (
+        let (Some(chain), true, Some(rs)) = (
             self.chain.as_ref(),
             self.receipts.len() == at,
-            self.record_sha256.get(at).copied(),
             self.receipts.get(start..at),
-            self.record_sha256.get(start..at),
         ) else {
             return Err(refuse(err::ERR_INTERNAL));
         };
-        let earlier = rs.iter().zip(ds).map(|(r, d)| entry_of(r, *d)).collect();
+        // q79 slice 3 option (a): CHUNK_LINK v2 entries, from the receipts just waited for
+        let earlier = rs.iter().map(earlier_entry).collect();
         let ChunkIds {
             commit_id,
             manifest_id,
@@ -2014,7 +1996,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             value,
         };
         let r = self.write_one(link, tlv, ids).await?;
-        let prev = entry_of(&r, sha);
+        let prev = earlier_entry(&r);
         self.receipts.push(r);
         if let Some(c) = self.chain.as_mut() {
             c.prev = Some(prev);
@@ -2115,35 +2097,38 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             .iter()
             .try_fold(0u64, |n, r| n.checked_add(r.logical_length));
         let total = earlier.and_then(|n| n.checked_add(u64::try_from(payload.len()).ok()?));
-        if self.receipts.len().checked_add(1) != Some(self.planned)
-            || total != Some(logical_length)
-            || self.record_sha256.len() != self.planned
+        if self.receipts.len().checked_add(1) != Some(self.planned) || total != Some(logical_length)
         {
             return Err(refuse(err::ERR_INTERNAL));
         }
-        // the last record's own digest is no entry: the carrier is checked by its CRCs and by the object's digest
-        self.record_sha256.truncate(self.receipts.len());
+        // the last record is no entry: the carrier is checked by its CRCs and by the object's digest
         // q79 C2: a chained body's carrier lists only the final chunk's earlier records, and names the chain's tail
-        let chain = match self.chain.take() {
-            None => None,
+        let (chain, start) = match self.chain.take() {
+            None => (None, 0),
             Some(c) => {
                 let chunks = c.ids.len();
                 let start = chunks.saturating_sub(1).saturating_mul(CHUNK_WIDTH);
-                let (Some(final_ids), Some(prev), true) = (
-                    c.ids.last().copied(),
-                    c.prev,
-                    start <= self.record_sha256.len(),
-                ) else {
+                let (Some(final_ids), Some(prev), true) =
+                    (c.ids.last().copied(), c.prev, start <= self.receipts.len())
+                else {
                     return Err(refuse(err::ERR_INTERNAL));
                 };
-                self.record_sha256.drain(..start);
-                Some(HeldChain {
+                let chain = HeldChain {
                     chunks: u32::try_from(chunks).map_err(|_| refuse(err::ERR_INTERNAL))?,
                     final_ids,
                     prev,
-                })
+                };
+                (Some(chain), start)
             }
         };
+        // q79 slice 3 option (a): the carrier's entries (OBJECT_META v7/v8), each from its record's receipt
+        let earlier = self
+            .receipts
+            .get(start..)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?
+            .iter()
+            .map(earlier_entry)
+            .collect();
         Ok((
             PutReady {
                 logical_length,
@@ -2163,7 +2148,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     staging_lease: self.staging_lease,
                 },
                 payload,
-                earlier_sha256: self.record_sha256,
+                earlier,
                 chain,
             }),
         ))
@@ -2175,9 +2160,9 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
 pub struct DeferredRecord<'s, St: EncodedStore> {
     lane: CommitLane<'s, St>,
     payload: Vec<u8>,
-    /// q79 slice 3: a held last record's earlier records' own SHA-256s, in object order (empty for a single record; a
-    /// chained body's final chunk only, q79 C2).
-    earlier_sha256: Vec<[u8; 32]>,
+    /// q79 slice 3 option (a): a held last record's earlier records as OBJECT_META v7/v8 entries, in object order, each
+    /// from its receipt ([`earlier_entry`]; empty for a single record; a chained body's final chunk only, q79 C2).
+    earlier: Vec<MetaEarlierRecord>,
     /// q79 C2: a chained body's tail, for the carrier's OBJECT_META v6 chain section (`None` for v5 and single records).
     chain: Option<HeldChain>,
 }
@@ -2191,7 +2176,7 @@ pub struct HeldChain {
     pub chunks: u32,
     /// The final chunk's identities.
     pub final_ids: ChunkIds,
-    /// The last link record (chunk `chunks - 2`'s): its ID, locator and payload SHA-256.
+    /// The last link record (chunk `chunks - 2`'s): its ID, locator, logical length and payload CRC-32C (v8's `prev`).
     pub prev: MetaEarlierRecord,
 }
 
@@ -2206,13 +2191,21 @@ struct ChainHold {
 #[cfg(feature = "object-meta")]
 const CHUNK_WIDTH: usize = MAX_INLINE_RECORDS as usize;
 
-/// q79 C2: a written record as a chain entry (`record_id ‖ locator ‖ sha256`).
+/// q79 slice 3 option (a) (lane nv-stx's SEAM-05 ruling: the entry binds the record ID, the locator, the logical
+/// length and the whole-payload CRC-32C): a durable record as an OBJECT_META v7/v8 or CHUNK_LINK v2 entry, all from its
+/// receipt, so no pass over the bytes. `payload_crc32c` is the CRC of the record's WHOLE stored payload (SEAM-04 §3.8,
+/// CP-014's lane), never a block's. Only a raw record (unkeyed, unsealed, not erasure-coded) is ever an entry: the held
+/// paths that build these refuse every other plan.
 #[cfg(feature = "object-meta")]
-fn entry_of(r: &DurabilityReceipt, sha256: [u8; 32]) -> MetaEarlierRecord {
+#[must_use]
+pub fn earlier_entry(r: &DurabilityReceipt) -> MetaEarlierRecord {
     MetaEarlierRecord {
         record_id: *r.record_id.as_bytes(),
         locator: r.locator,
-        sha256,
+        check: EntryCheck::Crc {
+            logical_length: r.logical_length,
+            payload_crc32c: r.payload_crc32c,
+        },
     }
 }
 
@@ -2238,10 +2231,10 @@ pub struct DeferredWriteFailed {
 
 #[cfg(feature = "object-meta")]
 impl<St: EncodedStore> DeferredRecord<'_, St> {
-    /// q79 slice 3: the earlier records' own SHA-256s, in object order, for the OBJECT_META v5 entries (empty for a held
-    /// single record).
-    pub fn earlier_sha256(&self) -> &[[u8; 32]] {
-        &self.earlier_sha256
+    /// q79 slice 3 option (a): the earlier records' OBJECT_META v7/v8 entries, in object order, each from its receipt
+    /// (empty for a held single record; a chained body's final chunk only).
+    pub fn earlier(&self) -> &[MetaEarlierRecord] {
+        &self.earlier
     }
 
     /// q79 C2: a chained body's tail (`None` unless [`PutSession::defer_chained`] held it).

@@ -6,8 +6,9 @@
 //! run's stdout (`nv-stx-agent --version`, then `ldd --version | head -n 1` and `ldd ./nv-stx-agent`). It checks:
 //! - **Identity:** the first line is `<record artifact> <record version>`, `source_revision=` equals the record's
 //!   `source.revision`, and `build_profile=` equals its `profile`.
-//! - **NEEDED:** every library in the record's `binary.needed` resolves on the card (`<name> => /path (0x…)`), and no
-//!   line says `not found`.
+//! - **NEEDED:** every library in the record's `binary.needed` resolves on the card (`<name> => /path (0x…)`, or for
+//!   the program interpreter, which ldd prints as its absolute path alone, `/…/<name> (0x…)`), and no line says
+//!   `not found`.
 //! - **glibc:** the card's glibc (`ldd (…) 2.NN`) is at least the record's `binary.glibc_max` (`GLIBC_2.NN`).
 //!
 //! It prints one JSON object with `"verdict": "match"` or `"mismatch"` and the failed checks. Exit 0 on a match, 1
@@ -83,9 +84,15 @@ fn check(record: &Value, stdout: &str) -> Vec<String> {
     for n in &needed {
         let resolved = stdout.lines().any(|l| {
             let mut w = l.split_whitespace();
-            w.next() == Some(n)
-                && w.next() == Some("=>")
-                && w.next().is_some_and(|p| p.starts_with('/'))
+            let (a, b, c) = (w.next(), w.next(), w.next());
+            // `<name> => /path (0x…)`: a library the loader found
+            let mapped = a == Some(n) && b == Some("=>") && c.is_some_and(|p| p.starts_with('/'));
+            // `/path/<name> (0x…)`: the program interpreter (aarch64 lists ld-linux-aarch64.so.1 as NEEDED), which ldd
+            // prints by its absolute path with its load address and no `=>`
+            let interp = a.is_some_and(|p| p.starts_with('/') && p.rsplit('/').next() == Some(n))
+                && b.is_some_and(|x| x.starts_with("(0x") && x.ends_with(')'))
+                && c.is_none();
+            mapped || interp
         });
         if !resolved {
             e.push(format!("NEEDED `{n}` does not resolve on the card"));
@@ -220,6 +227,53 @@ nv-stx-ldd-ok
             !check(&empty, OUT).is_empty(),
             "a record without NEEDED never matches"
         );
+    }
+
+    /// The aarch64 build record lists the program interpreter in NEEDED (row 14c, fsp01-bf3, 15 Nov 2026).
+    fn aarch64_record() -> Value {
+        let mut r = record();
+        r["binary"]["needed"] = json!(["ld-linux-aarch64.so.1", "libc.so.6", "libgcc_s.so.1"]);
+        r
+    }
+
+    #[test]
+    fn allow_the_interpreter_resolved_by_its_absolute_path() {
+        // the card's real ldd shape: the interpreter has no `=>`
+        assert_eq!(check(&aarch64_record(), OUT), Vec::<String>::new());
+    }
+
+    #[test]
+    fn deny_an_interpreter_ldd_did_not_load() {
+        let r = aarch64_record();
+        let cases = [
+            (
+                "interpreter line absent",
+                OUT.replace("\t/lib/ld-linux-aarch64.so.1 (0x0000ffff9e170000)\n", ""),
+            ),
+            (
+                "another interpreter",
+                OUT.replace("ld-linux-aarch64.so.1 (", "ld-linux-x86-64.so.2 ("),
+            ),
+            (
+                "a name that only ends like it",
+                OUT.replace("/lib/ld-linux-aarch64.so.1", "/lib/xld-linux-aarch64.so.1"),
+            ),
+            (
+                "a bare name, not a path",
+                OUT.replace("/lib/ld-linux-aarch64.so.1", "ld-linux-aarch64.so.1"),
+            ),
+            ("no load address", OUT.replace(" (0x0000ffff9e170000)", "")),
+            (
+                "not found",
+                OUT.replace(
+                    "/lib/ld-linux-aarch64.so.1 (0x0000ffff9e170000)",
+                    "/lib/ld-linux-aarch64.so.1 => not found",
+                ),
+            ),
+        ];
+        for (what, out) in cases {
+            assert!(!check(&r, &out).is_empty(), "{what}");
+        }
     }
 
     #[test]

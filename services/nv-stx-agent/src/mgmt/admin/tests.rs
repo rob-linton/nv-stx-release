@@ -341,3 +341,108 @@ fn core_update_is_root_only_and_needs_the_packages_store() {
     );
     assert_eq!(status, 400);
 }
+
+/// S5.5 (WP-D4-05): `POST /local/v1/development/requalify` on this socket.
+/// DENY: a non-root peer is 403 `MGT_LOCAL_ONLY_OPERATION` before its body, audited with action 105; node-root on a
+/// node awaiting requalification with nothing restored (no live facts: the card of a handler test) is 409
+/// `MGT_MODE_ENTRY_REJECTED` naming every unmet requirement, and nothing but the refusal's audit record is written. A
+/// body field that would carry a requirement is refused as malformed: every requirement is the agent's live reading.
+#[test]
+fn requalify_is_root_only_and_names_what_is_missing() {
+    let d = tmp("admin-requalify");
+    let c = dev_card(&d.0, true);
+    ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    ask(&c.dev, ROOT, &keyed(DISABLE_PATH, DISABLE_BODY));
+    assert_eq!(development_action(REQUALIFY_PATH), Some(105));
+    let body = r#"{"reason":"signed core back"}"#;
+    let (status, v) = ask(&c.dev, PEER, &keyed(REQUALIFY_PATH, body));
+    assert_eq!((status, detail(&v)), (403, "MGT_LOCAL_ONLY_OPERATION"));
+    let (status, v) = ask(
+        &c.dev,
+        ROOT,
+        &keyed(
+            REQUALIFY_PATH,
+            r#"{"reason":"r","credentials_rotated":true}"#,
+        ),
+    );
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = ask(&c.dev, ROOT, &keyed(REQUALIFY_PATH, body));
+    assert_eq!(
+        (status, detail(&v)),
+        (409, "MGT_MODE_ENTRY_REJECTED"),
+        "{v}"
+    );
+    assert_eq!(v["params"]["mode"], "production_ineligible");
+    assert_eq!(
+        v["params"]["reasons"],
+        serde_json::json!([
+            "dev_artifacts_present",
+            "core_not_restored",
+            "providers_or_config_not_restored",
+            "credentials_not_rotated",
+            "no_fresh_admission"
+        ])
+    );
+    assert_eq!(refused_actions(&c), vec![105, 105]);
+    assert_eq!(c.mode_frames(), 3);
+    assert_eq!(c.dev.state().mode, NodeMode::ProductionIneligible);
+}
+
+/// S5.5 slice 2, `POST /local/v1/identity/rotate-mk` (audit_code 103). DENY: a non-root peer (403, before its body),
+/// a body that carries anything but a reason (400), and uid 0 on a node not production-ineligible (409, audited 103,
+/// nothing written). ALLOW: uid 0 on a production-ineligible node gets 202 with key epoch 2, the new `nvfp1:`
+/// fingerprint and `restart_required`, the floors are at key epoch 2, and the batch's audit record is
+/// `id.recovery.mk_rotated` with action 103.
+#[test]
+fn rotate_mk_is_root_only_and_only_from_production_ineligible() {
+    use nv_stx_identity::floors::FloorStore;
+    use nv_stx_telemetry::audit::kinds::ID_RECOVERY_MK_ROTATED;
+    let d = tmp("admin-rotate-mk");
+    let c = dev_card(&d.0, true);
+    assert_eq!(development_action(ROTATE_MK_PATH), Some(103));
+    let body = r#"{"reason":"development exit"}"#;
+    let (status, v) = ask(&c.dev, PEER, &keyed(ROTATE_MK_PATH, body));
+    assert_eq!((status, detail(&v)), (403, "MGT_LOCAL_ONLY_OPERATION"));
+    let (status, v) = ask(
+        &c.dev,
+        ROOT,
+        &keyed(ROTATE_MK_PATH, r#"{"reason":"r","fingerprint":"nvfp1:x"}"#),
+    );
+    assert_eq!(status, 400, "{v}");
+    let before = c.frames().len();
+    let (status, v) = ask(&c.dev, ROOT, &keyed(ROTATE_MK_PATH, body));
+    assert_eq!(
+        (status, detail(&v)),
+        (409, "MGT_MODE_ENTRY_REJECTED"),
+        "{v}"
+    );
+    assert_eq!(v["params"]["mode"], "production");
+    assert_eq!(refused_actions(&c), vec![103, 103]);
+    assert_eq!(
+        c.frames().len(),
+        before + 1,
+        "only the refusal's audit record"
+    );
+    ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    ask(&c.dev, ROOT, &keyed(DISABLE_PATH, DISABLE_BODY));
+    assert_eq!(c.dev.state().mode, NodeMode::ProductionIneligible);
+    let (status, v) = ask(&c.dev, ROOT, &keyed(ROTATE_MK_PATH, body));
+    assert_eq!(status, 202, "{v}");
+    assert_eq!(v["key_epoch"], 2);
+    assert_eq!(v["restart_required"], true);
+    let fp = v["mk_fingerprint"].as_str().unwrap();
+    assert!(fp.starts_with("nvfp1:"), "{fp}");
+    let f = c.floors.load().unwrap();
+    assert_eq!(f.key_epoch.get(), 2);
+    assert_eq!(f.mk_fingerprint.display(), fp);
+    let rotated: Vec<u32> = c
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .map(|f| nv_stx_telemetry::audit::decode(&f.payload).unwrap())
+        .filter(|e| e.event().kind_code == ID_RECOVERY_MK_ROTATED)
+        .map(|e| e.event().action)
+        .collect();
+    assert_eq!(rotated, vec![103]);
+    assert_eq!(c.dev.state().mode, NodeMode::ProductionIneligible);
+}

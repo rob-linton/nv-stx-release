@@ -50,5 +50,5 @@ refuse duplicate-key Malformed a501020202030004657074732f3004657074732f31
 refuse indefinite-map Malformed bf01020202030004657074732f30ff
 refuse empty-input Malformed -
 refuse-version payload-version-0 0 a401020202030004657074732f30
-refuse-version payload-version-2 2 a401020202030004657074732f30
+refuse-version payload-version-3 3 a401020202030004657074732f30
 refuse-version payload-version-65535 65535 a401020202030004657074732f30

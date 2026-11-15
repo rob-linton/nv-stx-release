@@ -202,7 +202,9 @@ impl EncodedStore for MemStore {
                 logical_length: r.logical_length,
                 stored_length: r.logical_length,
                 prefix_crc32c: 1,
-                payload_crc32c: 2,
+                // the whole stored payload's CRC-32C, as CP-014's lane issues it (q79 slice 3: the OBJECT_META v7/v8
+                // entries carry it)
+                payload_crc32c: nv_stx_format::crc32c::crc32c(r.payload),
                 representation: r.representation,
                 flush_profile: FlushProfile::XfsBufferedFdatasync,
                 qualification: Qualification::DevelopmentOnly,
@@ -3577,18 +3579,17 @@ mod bed_rerun {
             }
 
             /// q79 slice 3 (SEAM-05 ruling (a) of lane nv-stx on #2169), with `object_meta_one_sync_multi_record` on:
-            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META v5
-            /// that lists them in order (record ID, locator, and each one's own SHA-256: FIPS 180-2 / `hashlib`
-            /// literals of "a" and "b"), before the answer; it is published in the background.
+            /// a PUT of three one-byte records writes the first two, then its LAST record carrying the OBJECT_META
+            /// that lists them in order (record ID, locator, and since q79 slice 3 option (a) each one's logical length
+            /// and whole-payload CRC-32C: version 7, the CRC-32C/ISCSI of "a" and "b" from a Python bit-loop oracle),
+            /// before the answer; it is published in the background.
             #[cfg(feature = "data-path")]
             #[test]
             fn q79_a_multi_record_put_is_answered_one_sync_with_its_last_record_carrying_v5() {
-                use nv_stx_format::object_meta::ObjectMetaV1;
-                const SHA_A: &str =
-                    "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
-                const SHA_B: &str =
-                    "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d";
-                let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                use nv_stx_format::object_meta::{EntryCheck, ObjectMetaV1};
+                /// Python: the reflected CRC-32C (poly 0x82F63B78, init and xorout 0xFFFFFFFF) of b"a" and b"b".
+                const CRC_A: u32 = 0xC1D0_4330;
+                const CRC_B: u32 = 0xD280_B0C4;
                 let rt = runtime();
                 let held = Arc::new(Held::default());
                 let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
@@ -3618,15 +3619,29 @@ mod bed_rerun {
                 assert_eq!(payloads, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
                 assert_eq!(metas.len(), 1);
                 assert_eq!(metas[0].0, written[2].0, "the last record carries the mark");
+                // q79 slice 3: the writer emits v7 (CRC entries), never v5
+                assert_eq!(metas[0].1.get(8..10), Some(&[7u8, 0][..]), "a v7 value");
                 let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
-                assert!(!m.carrier_is_object && m.records.is_empty(), "a v5 carrier");
+                assert!(!m.carrier_is_object && m.records.is_empty(), "a v7 carrier");
                 let ids: Vec<[u8; 16]> = m.earlier.iter().map(|e| e.record_id).collect();
                 assert_eq!(
                     ids,
                     vec![*written[0].0.as_bytes(), *written[1].0.as_bytes()]
                 );
-                let digests: Vec<String> = m.earlier.iter().map(|e| hex(&e.sha256)).collect();
-                assert_eq!(digests, vec![SHA_A.to_owned(), SHA_B.to_owned()]);
+                let checks: Vec<EntryCheck> = m.earlier.iter().map(|e| e.check).collect();
+                assert_eq!(
+                    checks,
+                    vec![
+                        EntryCheck::Crc {
+                            logical_length: 1,
+                            payload_crc32c: CRC_A
+                        },
+                        EntryCheck::Crc {
+                            logical_length: 1,
+                            payload_crc32c: CRC_B
+                        },
+                    ]
+                );
                 assert_eq!((m.logical_length, &m.etag), (3, &answered.etag));
                 held.release();
                 assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
@@ -4774,7 +4789,10 @@ mod bed_rerun {
                             prev: MetaEarlierRecord {
                                 record_id: *stand_ins[0].0.as_bytes(),
                                 locator: prev,
-                                sha256: [1; 32],
+                                check: nv_stx_format::object_meta::EntryCheck::Crc {
+                                    logical_length: 1,
+                                    payload_crc32c: 1,
+                                },
                             },
                         });
                     }
@@ -5823,6 +5841,85 @@ mod bed_rerun {
                 assert_eq!(*events[0].1.as_bytes(), carried.request_id);
             }
 
+            /// S2.13 PR-3 (nv-stx's SEAM-05 §3.29 condition 5, the owner's condition 3): `io.w7.after_ack` armed over the
+            /// supervisor channel (`FaultArm` into the registry the PUT arm fires) for the PUT's namespace, bucket and
+            /// key prefix holds a real one-sync PUT's publication after its answer (ALLOW: armed and matching); armed
+            /// for ANOTHER bucket of the same namespace and prefix, the same PUT is answered and published as normal
+            /// (DENY: never another bucket's write); after the disarm the matching PUT is published again.
+            #[cfg(feature = "dev-failpoints")]
+            #[test]
+            fn s213_an_scc_armed_after_ack_point_holds_only_its_selectors_put() {
+                use crate::exec::failpoint::{DevFaults, Failpoints};
+                use nv_stx_mgmt_api::scc::{
+                    FaultArm, FaultDisarm, FaultSelector, FaultState, fault_id,
+                };
+
+                let arm_for = |seq: u32, bucket: [u8; 16]| FaultArm {
+                    id: fault_id([0x5A; 16], seq).to_vec(),
+                    failpoint: "io.w7.after_ack".into(),
+                    selector: Some(FaultSelector {
+                        namespace_id: raw(A).to_vec(),
+                        bucket_id: bucket.to_vec(),
+                        key_prefix: KEY.to_vec(),
+                    }),
+                    max_hits: 10,
+                    expires_ms: 60_000,
+                    request_id: vec![0x61; 16],
+                };
+                let run = |fp: &Arc<Failpoints>| {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    let sync = Pub::new(Then::Commit);
+                    let store = MemStore::default();
+                    let mut b = bench(&ack, &held, None, &rt);
+                    b.failpoints = Arc::clone(fp);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c =
+                        serve_bench_on(&mut s, &sync, Some(b), &rt, RECORD_PATH, &store).unwrap();
+                    let answered = committed_put(&c).clone();
+                    let taken = fp.take_held();
+                    let published = taken.is_empty() && ack.wait_bucket(tid(BUCKET), READ_BARRIER);
+                    (answered, taken.len(), published, held.seen().len())
+                };
+                let reg = Arc::new(DevFaults::default());
+                let fp = Arc::new(Failpoints::with_dev(Arc::clone(&reg)));
+                // DENY: armed for another bucket of the same namespace and prefix
+                let other = arm_for(1, raw(BUCKET + 1));
+                let r = reg.arm(&other, std::time::Instant::now());
+                assert_eq!(r.state, FaultState::Armed as i32, "harness: armed");
+                let (_, held_n, published, seen) = run(&fp);
+                assert_eq!(
+                    (held_n, published, seen),
+                    (0, true, 1),
+                    "another bucket's point fired"
+                );
+                // ALLOW: armed for the PUT's own namespace, bucket and prefix
+                let own = arm_for(2, raw(BUCKET));
+                reg.arm(&own, std::time::Instant::now());
+                let (answered, held_n, _, seen) = run(&fp);
+                assert!(!answered.commit_id.is_empty(), "the PUT is answered");
+                assert_eq!(
+                    (held_n, seen),
+                    (1, 0),
+                    "the armed point did not hold the publication"
+                );
+                // after the disarm the same PUT is published again
+                let d = reg.disarm(
+                    &FaultDisarm {
+                        id: own.id.clone(),
+                        all: false,
+                        request_id: Vec::new(),
+                    },
+                    std::time::Instant::now(),
+                );
+                assert_eq!((d.state, d.hits), (FaultState::Disarmed as i32, 1));
+                let (_, held_n, published, seen) = run(&fp);
+                assert_eq!((held_n, published, seen), (0, true, 1));
+            }
+
             /// The replay's metadata port for E3: the REAL publication ([`crate::exec::route_put::MdPublisher`], so
             /// object-io's `publication::publish` and its E11 row from `published_audit::draft`) over the storage tests'
             /// in-memory `MetadataAuthority` ([`crate::exec::audit_sealer::run_tests::Mem`]), which keeps every
@@ -6813,27 +6910,24 @@ mod bed_rerun {
                 ec.as_ref().is_some_and(|w| w.coded.is_some())
             }
 
-            /// EC-PLAIN-CASE (a) MultiStripe, through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on
-            /// six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a scaled record
-            /// size: a 1000-byte body with `record_size = 200`, so `ceil(1000 / 4) = 250 > 200`, the same `MultiStripe`
-            /// test as 16 MiB + 1 at the 4 MiB default (the full-size shape is `ec_tests`'
-            /// `ec_plain_case_a_full_size_session_multistripe`). ALLOW and GET-LOSS (Rob q125): acknowledged as 5
-            /// records, each 3 full copies on pools 0, 1 and 2 (never coded), read back with any 2 of them lost and
-            /// refused with all 3. Before q125 it was 1 copy and failed with its pool lost.
+            /// S4.12b A1 through the REAL `route_put_with` (`exec::ec::limits` -> `ec_limits`) on six real CP-014 pools
+            /// with the PUT arm's own wiring, at a scaled record size: a 1000-byte body with `record_size = 200` is
+            /// more than one stripe (`ceil(1000 / 4) = 250 > 200`; before A1 it was `MultiStripe` and 3 copies) and is
+            /// now coded as 2 stripes of the even cut (8 records of 125 bytes): 2 StripeDescriptor rows, 8 data and 4
+            /// parity records, one placement each, two records per pool by CP-014's scan, one copy of its bytes on
+            /// disk, read back whole and with its first data record's pool lost.
             #[test]
-            fn ec_plain_case_a_route_multistripe() {
+            fn s412b_a1_route_two_stripes_at_a_scaled_record_size() {
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    route_wiring,
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(4)
                     .enable_all()
                     .build()
                     .unwrap();
-                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
-                let bed = six_pools("ecp-a-route");
-                let mut plan_built = false;
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A2);
+                let bed = six_pools("s412b-a1-route");
                 let (r, md) = ec_plain_route_put(
                     &rt,
                     &body,
@@ -6844,7 +6938,6 @@ mod bed_rerun {
                     |a| {
                         let (store, scope, ec, stripe) =
                             route_wiring(&bed, &a.ctx, a.placement, true);
-                        plan_built = wiring_coded(&ec);
                         Wiring {
                             store,
                             scope,
@@ -6853,10 +6946,83 @@ mod bed_rerun {
                         }
                     },
                 );
+                r.expect("acknowledged");
+                let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
+                assert!(m.coded && m.descriptors == 2, "two stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (8, 4), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![2; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
+            }
+
+            /// EC-PLAIN-CASE (a), a body over one page, through the REAL `route_put_with` (`exec::ec::limits` ->
+            /// `ec_limits`) on six real CP-014 pools with the PUT arm's own wiring (`route_wiring`, stripe built), at a
+            /// scaled record size: the 1000-byte body is cut with `record_size = 50` into 5 stripes of 4, 20 records,
+            /// over the page's 16 (at the 4 MiB default: a body over 64 MiB), so the PUT takes the stream lane and is
+            /// published in 2 chunks. S4.12b A2 (expectation changed by design: before A2 this was `MultiStripe`,
+            /// acknowledged as 3 full copies of each record on pools 0, 1 and 2): ALLOW and GET-LOSS, coded as 5 stripes,
+            /// 5 StripeDescriptor rows, 20 data and 10 parity records with one placement each, five records per pool by
+            /// CP-014's scan, one copy of its bytes on disk, read back whole and with its first data record's pool
+            /// lost.
+            #[test]
+            fn ec_plain_case_a_route_multistripe() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    bed as six_pools, ec_plain_body, ec_plain_measure, route_wiring,
+                };
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(4)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let body = ec_plain_body(1000, 0xA11C_E5ED_0000_00A1);
+                let limits = EngineLimits {
+                    record_size: 50,
+                    ..RECORD_PATH
+                };
+                assert_eq!(
+                    nv_stx_object_io::pipeline::ec::ec_limits(1000, 4, &limits)
+                        .map(|l| l.record_size),
+                    Ok(50),
+                    "harness: 20 records, more than one page"
+                );
+                let bed = six_pools("ecp-a-route");
+                let mut plan_built = false;
+                let (r, md) = ec_plain_route_put(&rt, &body, limits, |a| {
+                    let (store, scope, ec, stripe) = route_wiring(&bed, &a.ctx, a.placement, true);
+                    plan_built = wiring_coded(&ec);
+                    Wiring {
+                        store,
+                        scope,
+                        stripe: Some(stripe),
+                        ec,
+                    }
+                });
                 assert!(plan_built, "harness: the arm built the stripe");
                 r.expect("acknowledged");
                 let m = rt.block_on(ec_plain_measure(&bed, &md.mem, KEY, &body));
-                assert_three_copies(&m, 5, "(a) MultiStripe through the route");
+                assert!(m.coded && m.descriptors == 5, "five stripes: {m:?}");
+                assert_eq!((m.data, m.parity), (20, 10), "{m:?}");
+                assert!(
+                    m.placements.iter().all(|p| p.len() == 1),
+                    "no copies: {m:?}"
+                );
+                assert_eq!(
+                    m.scanned,
+                    vec![5; 6],
+                    "one record per pool per stripe: {m:?}"
+                );
+                assert_eq!(m.copies, 1, "one copy of its bytes on disk: {m:?}");
+                assert_eq!(m.get, "ok", "{m:?}");
+                assert!(m.lost.iter().all(|(_, got)| got == "ok"), "{m:?}");
             }
 
             /// EC-PLAIN-CASE control (the oracle's own check, unchanged by Rob q125): the same route, wiring and
@@ -7065,16 +7231,22 @@ mod bed_rerun {
                 }
             }
 
-            /// EC-PLAIN-CASE (b) NotWholeObject, through the REAL `route_put_with` (`exec::ec::limits`): an UploadPart
-            /// of 1000 bytes (the body `s412_m1` codes 4+2 as a PutObject) at the record path, on six real CP-014 pools
+            /// S4.12 B1 harness (EC-PLAIN-CASE (b)'s setup, which asserted the interim m + 1 copies of every part): an
+            /// UploadPart of 1000 bytes (the admission vectors' token range is [0, 1024)) under `ec_layout = "4+2"`
+            /// through the REAL `route_put_with` (`exec::ec::limits`) at `limits`, on six real CP-014 pools (`tag`)
             /// with the PUT arm's own wiring (`route_wiring`, EC wiring and stripe plan built, as serve.rs builds them
             /// for PUT and UploadPart alike), set up and committed two-sync as `c7_*` drives a part (REAL `MdPublisher`
             /// over the in-memory store); then CompleteMultipartUpload over that one part (`complete_upload`, which
-            /// references the part's manifest and its records' entries). ALLOW and GET-LOSS (Rob q125): the part is
-            /// staged as 3 full copies on pools 0, 1 and 2, every entry with 3 placements, and the completed object
-            /// reads back with any 2 of them lost. Before q125 it was 1 copy and failed with its pool lost.
-            #[test]
-            fn ec_plain_case_b_route_upload_part() {
+            /// references the part's manifest unchanged). Returns the pools, the metadata rows and the part's body.
+            fn b1_route_part_and_complete(
+                tag: &str,
+                limits: EngineLimits,
+            ) -> (
+                crate::exec::serve::drive_tests::ec_tests::Bed,
+                crate::exec::audit_sealer::run_tests::Mem,
+                Vec<u8>,
+                tokio::runtime::Runtime,
+            ) {
                 use nv_stx_cp_019_tikv_metadata::record_value::encode_owned;
                 use nv_stx_metadata::authority::{
                     BucketRecordKey, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope,
@@ -7091,8 +7263,7 @@ mod bed_rerun {
 
                 use crate::exec::audit_sealer::run_tests::{Mem, ctx};
                 use crate::exec::serve::drive_tests::ec_tests::{
-                    assert_three_copies, bed as six_pools, ec_plain_body, ec_plain_measure,
-                    route_wiring,
+                    bed as six_pools, ec_plain_body, route_wiring,
                 };
                 use crate::exec::tests::bed_view;
 
@@ -7163,7 +7334,7 @@ mod bed_rerun {
                     },
                 ))
                 .expect("harness: the upload is Initiated");
-                let bed = six_pools("ecp-b-part");
+                let bed = six_pools(tag);
                 let stand_ins = bed_view::fixture();
                 let reads = ExecReads::new(policy, &stand_ins);
                 let mut fx = Fx::from(spec());
@@ -7218,7 +7389,7 @@ mod bed_rerun {
                             keys: &KeyProviderHandle::Absent,
                             meters: &meters,
                             live: None,
-                            limits: RECORD_PATH,
+                            limits,
                             quota_ceilings: &QuotaCeilingCache::default(),
                             bench: None,
                             stamp: crate::stamp::tests::ANY,
@@ -7276,8 +7447,141 @@ mod bed_rerun {
                     completed.expect("Complete commits").logical_length,
                     LEN as u64
                 );
+                (bed, mem, body, rt)
+            }
+
+            /// S4.12 B1 test (1), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at the record path,
+            /// `inline_max = 0`, 4 MiB records). ALLOW: an UploadPart of 1000 bytes under `ec_layout = "4+2"` (at most
+            /// one stripe, k x the record size) takes the coded plan, not copies: acknowledged `PartStaged` with its
+            /// stripe committed by the part commit (one StripeDescriptor `0x25` row, scheme 0x8001, k 4, m 2, covering
+            /// the part's 1000 bytes), four 250-byte data records on four distinct pools and two parity records on the
+            /// other two, one record and one placement each, member `i` on pool `i` (CP-014's scan finds one record
+            /// on each of the six pools; the oracle is the scan and the decoded descriptor, not the rows alone). After
+            /// CompleteMultipartUpload (which references the part manifest unchanged), the object reads back exact
+            /// with every pool open and with EVERY pair of the six pools lost. DENY: with three pools lost (beyond m)
+            /// the GET is refused `IO_INTEGRITY_FAILURE` and no byte is released. Before B1 this part was 3 copies.
+            #[test]
+            fn s412_b1_a_coded_part_is_4_plus_2_and_reads_back_after_complete_with_any_two_pools_lost()
+             {
+                use nv_stx_format::stripe::{
+                    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+                };
+                use nv_stx_metadata::records::record_directory::{
+                    RecordDirectoryEntry, StripeDescriptorBody,
+                };
+
+                use crate::exec::audit_sealer::run_tests::Mem;
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    ec_plain_measure, on_pools, read_back,
+                };
+
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-coded", RECORD_PATH);
+                let len = body.len() as u64;
+                let descriptors = mem.rows_of::<StripeDescriptorBody>();
+                assert_eq!(descriptors.len(), 1, "one StripeDescriptor (0x25) row");
+                let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+                assert_eq!(
+                    (d.coding_scheme, d.k, d.m),
+                    (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2)
+                );
+                assert_eq!(d.stripe_data_length, len, "the stripe is the whole part");
+                assert_eq!(d.fragment_length, 250);
+                assert_eq!(d.members.len(), 6);
+                let entries = mem.rows_of::<RecordDirectoryEntry>();
+                assert_eq!(
+                    entries.len(),
+                    6,
+                    "4 data and 2 parity records, nothing else"
+                );
+                for e in &entries {
+                    let s = e.stripe.as_ref().expect("every record names its stripe");
+                    let i = s.member_index as usize;
+                    assert_eq!(s.stripe_id, d.stripe_id.to_vec(), "member {i}: the stripe");
+                    assert_eq!(
+                        e.record_id,
+                        d.members[i].record_id.to_vec(),
+                        "the descriptor names member {i}'s record"
+                    );
+                    assert_eq!(e.placements.len(), 1, "member {i}: one placement");
+                    // member i on pool i: data 0..4 on four distinct pools, parity on pools 4 and 5
+                    assert_eq!(
+                        e.placements[0].pool_id,
+                        vec![0x90 + i as u8; 16],
+                        "member {i}'s pool"
+                    );
+                }
+                // CP-014's own scan: one record on each of the six pools, the descriptor's member there
+                let scanned = rt.block_on(on_pools(&bed));
+                for (i, held) in scanned.iter().enumerate() {
+                    assert_eq!(held.len(), 1, "pool {i} holds one record");
+                    assert_eq!(
+                        held[0].as_bytes(),
+                        &d.members[i].record_id,
+                        "pool {i} holds member {i}"
+                    );
+                }
                 let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
-                assert_three_copies(&m, 1, "(b) an UploadPart, completed");
+                assert!(
+                    m.coded && m.descriptors == 1 && m.data == 4 && m.parity == 2,
+                    "coded 4+2, never copied: {m:?}"
+                );
+                assert_eq!(m.get, "ok", "healthy GET: {m:?}");
+                let rows = || {
+                    let r = Mem::default();
+                    *r.rows.lock().unwrap() = mem.rows.lock().unwrap().clone();
+                    r
+                };
+                for a in 0..6 {
+                    for b in a + 1..6 {
+                        let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &[a, b]));
+                        assert!(e.is_none(), "pools {a} and {b} lost: {e:?}");
+                        assert!(
+                            got == body,
+                            "pools {a} and {b} lost: {} bytes back",
+                            got.len()
+                        );
+                    }
+                }
+                for lost in [[0, 1, 2], [3, 4, 5], [0, 2, 5]] {
+                    let (got, e) = rt.block_on(read_back(&bed, rows(), KEY, len, &lost));
+                    assert!(
+                        got.is_empty(),
+                        "{lost:?} lost: {} bytes released",
+                        got.len()
+                    );
+                    let e = e.unwrap_or_else(|| panic!("{lost:?} lost: read back whole"));
+                    assert_eq!(
+                        e.into_error().code(),
+                        nv_stx_errors::io::IO_INTEGRITY_FAILURE,
+                        "{lost:?} lost"
+                    );
+                }
+            }
+
+            /// S4.12 B1 test (4), through the REAL `route_put_with` ([`b1_route_part_and_complete`] at 128-byte
+            /// records, so one stripe is 512 bytes). PRESERVE (Rob q125, B2 not yet built): an UploadPart of 1000
+            /// bytes, larger than one stripe (k x the record size), is never coded and never one copy:
+            /// it stays 3 full copies on pools 0, 1 and 2 (8 records, each entry with 3 placements, no descriptor and
+            /// no parity), and the completed object reads back with any 2 of those pools lost and is refused with all 3.
+            #[test]
+            fn s412_b1_a_part_larger_than_one_stripe_stays_three_copies() {
+                use crate::exec::serve::drive_tests::ec_tests::{
+                    assert_three_copies, ec_plain_measure,
+                };
+
+                let limits = EngineLimits {
+                    record_size: 128,
+                    ..RECORD_PATH
+                };
+                // S4.12b A1 merge: `ec_limits` cuts several stripes within one page; `exec::ec::limits` copies a part
+                // over one stripe (k x the record size) on its own
+                assert!(
+                    1000 > 4 * limits.record_size,
+                    "harness: the part is over one stripe"
+                );
+                let (bed, mem, body, rt) = b1_route_part_and_complete("b1-over", limits);
+                let m = rt.block_on(ec_plain_measure(&bed, &mem, KEY, &body));
+                assert_three_copies(&m, 8, "a part over one stripe, completed");
             }
 
             /// q79 C4 (design note S6.19-q79-design-chunked), with `object_meta_one_sync_multi_record` on: a PutObject
@@ -8472,6 +8776,7 @@ mod bed_rerun {
                             // an Unversioned bucket: no version provider, no delete marker
                             versioning: None,
                             marker_generation: None,
+                            bypass_governance: false,
                         },
                     ))
                     .expect("the DELETE commits while A is unpublished");
@@ -8592,6 +8897,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -8789,6 +9095,7 @@ mod bed_rerun {
                         removed_event_id: Some(tid(0x68)),
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9025,6 +9332,7 @@ mod bed_rerun {
                         removed_event_id: None,
                         versioning: None,
                         marker_generation: None,
+                        bypass_governance: false,
                         withdraw: &[],
                         withdraw_ids: &[],
                         withdraw_chunks: &[],
@@ -9962,6 +10270,201 @@ mod bed_rerun {
                     "the early arm's port, never the normal path's"
                 );
                 assert_eq!(held.seen().len(), 1, "published once");
+            }
+
+            /// S6.23 C1, the writer lease on a cluster (a lease installed on the process's `BenchAck`), checked at the
+            /// admission and immediately before the ack, on a fake clock.
+            #[cfg(feature = "bed-config-source")]
+            mod writer_lease {
+                use super::*;
+
+                use crate::exec::node_window::WindowClock;
+                use crate::exec::writer_lease::{
+                    DEFAULT_RENEW_MS, DEFAULT_TTL_MS, LeaseCas, LeasePort, Renewal, WriterLease,
+                };
+                use nv_stx_types::id::NodeId;
+
+                /// A clock that moves only when told.
+                #[derive(Default)]
+                struct Clock(Mutex<Duration>);
+
+                impl WindowClock for Clock {
+                    fn now(&self) -> Duration {
+                        *self.0.lock().unwrap()
+                    }
+                    fn sleep(&self, d: Duration) {
+                        *self.0.lock().unwrap() += d;
+                    }
+                }
+
+                /// A metadata store that grants every write of the lease row.
+                struct Grant;
+
+                impl LeasePort for Grant {
+                    fn acquire(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        _: u32,
+                        _: u32,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation: 1,
+                            revision: 1,
+                            took_over: false,
+                        })
+                    }
+                    fn renew(
+                        &self,
+                        _: NodeId,
+                        _: [u8; 16],
+                        generation: u64,
+                        _: Option<u64>,
+                    ) -> Result<LeaseCas, NvStxError> {
+                        Ok(LeaseCas::Written {
+                            generation,
+                            revision: 2,
+                            took_over: false,
+                        })
+                    }
+                }
+
+                /// A one-sync `BenchAck` on a cluster whose lease is written at clock 0 when `renewed`, else never.
+                fn leased(renewed: bool) -> (Arc<BenchAck>, Arc<Clock>) {
+                    let clock = Arc::new(Clock::default());
+                    let lease = Arc::new(WriterLease::with_clock(
+                        true,
+                        NodeId::from_bytes([0x4E; 16]).unwrap(),
+                        [0xA1; 16],
+                        DEFAULT_TTL_MS,
+                        DEFAULT_RENEW_MS,
+                        Arc::clone(&clock) as Arc<dyn WindowClock>,
+                    ));
+                    if renewed {
+                        assert_eq!(lease.renew_once(&Grant), Renewal::Renewed);
+                    }
+                    let ack = crate::exec::bench_ack::object_meta_gate(None, true).unwrap();
+                    ack.set_lease(lease);
+                    (ack, clock)
+                }
+
+                /// ALLOW: a held lease at the admission and at the ack: the PUT is acked one-sync (answered while its
+                /// publication is held), nothing counted as a lapse or a no-lease two-sync.
+                #[test]
+                fn c1_a_held_lease_acks_one_sync() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    *clock.0.lock().unwrap() = Duration::from_millis(18_900);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("a held lease acks");
+                    assert!(c.audit.clone().unwrap().required, "one-sync");
+                    assert!(held.seen().is_empty(), "answered before its publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1);
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    assert_eq!(held.seen().len(), 1);
+                    assert_eq!(
+                        held.seen()[0].0.as_bytes().as_slice(),
+                        committed_put(&c).commit_id.as_slice()
+                    );
+                    assert_eq!((sync.count(), ack.no_lease_count()), (0, 0));
+                }
+
+                /// DENY (check 2): the lease lapses between the admission (held) and the ack (the clock moves past
+                /// TTL - margin after the permit view is read). The answer is outcome unknown (`IO_COMMIT_AMBIGUOUS`,
+                /// effect unknown, retry `reconcile`, `ReconcileRef::Commit` naming the write), never Ok and never a
+                /// definite failure; its durable carrier is still handed to its publication, whose place stays held
+                /// until it ran, and that publication commits exactly the answered commit (the key reads back).
+                /// Falsification: without the check the PUT is answered Ok one-sync with no lease.
+                #[test]
+                fn c1_a_lease_lapsed_before_the_ack_answers_unknown_and_still_publishes() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    let (ack, clock) = leased(true);
+                    let store = MemStore::default();
+                    let lapse = Arc::clone(&clock);
+                    crate::exec::bench_ack::AFTER_PERMIT_VIEW.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move || {
+                            *lapse.0.lock().unwrap() = Duration::from_millis(19_000);
+                        }));
+                    });
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let f = serve_bench_on(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                        &store,
+                    )
+                    .expect_err("DENY: no one-sync ack without a held lease");
+                    assert_eq!(
+                        clock.now(),
+                        Duration::from_millis(19_000),
+                        "harness: the lease lapsed after the admission"
+                    );
+                    assert_eq!(f.error.code(), io::IO_COMMIT_AMBIGUOUS);
+                    assert_eq!(f.error.effect(), Effect::Unknown);
+                    assert_eq!(f.error.retry(), nv_stx_errors::RetryClass::Reconcile);
+                    assert_eq!(f.status, RpcStatus::OutcomeUnknown);
+                    let Some(ReconcileRef::Commit { commit_id }) = f.error.reconcile() else {
+                        panic!("no reconcile identity: {:?}", f.error.reconcile());
+                    };
+                    let commit_id = *commit_id;
+                    // the carrier was durable before the answer, and the place is still held by its publication
+                    assert_eq!(
+                        store.metas.lock().unwrap().len(),
+                        1,
+                        "harness: past the flush"
+                    );
+                    assert!(held.seen().is_empty(), "harness: the publication is held");
+                    assert_eq!(ack.pending(tid(BUCKET)), 1, "the place was released");
+                    held.release();
+                    assert!(ack.wait_bucket(tid(BUCKET), READ_BARRIER));
+                    let seen = held.seen();
+                    assert_eq!(seen.len(), 1, "the lapsed write was never published");
+                    assert_eq!(u128::from_be_bytes(*seen[0].0.as_bytes()), commit_id);
+                    assert_eq!(ack.counts(), (1, 0), "its publication committed");
+                    assert_eq!(sync.count(), 0, "never the normal path");
+                }
+
+                /// DENY (check 1): a lease not held at the admission (required, never written) takes no place: the PUT
+                /// takes two-sync (published before its answer on the normal path), counted.
+                #[test]
+                fn c1_no_lease_at_the_admission_takes_two_sync_and_is_counted() {
+                    let rt = runtime();
+                    let held = Arc::new(Held::default());
+                    held.release();
+                    let (ack, _clock) = leased(false);
+                    let sync = Pub::new(Then::Commit);
+                    let mut s = Script::default();
+                    three_byte_put(&mut s);
+                    let c = serve_bench(
+                        &mut s,
+                        &sync,
+                        Some(bench(&ack, &held, None, &rt)),
+                        &rt,
+                        RECORD_PATH,
+                    )
+                    .expect("two-sync succeeds");
+                    assert_eq!(sync.count(), 1, "published on the normal path");
+                    assert!(held.seen().is_empty(), "no background publication");
+                    assert_eq!(ack.pending(tid(BUCKET)), 0);
+                    assert_eq!(ack.no_lease_count(), 1, "counted");
+                    assert!(!committed_put(&c).commit_id.is_empty());
+                }
             }
 
             /// A background port whose publication answers another commit than the one asked: the early arm turns that

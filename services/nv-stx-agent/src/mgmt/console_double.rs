@@ -202,6 +202,10 @@ pub(crate) enum Tweak {
     UnknownField,
     /// `console_role` `production` (the `201` said `pdk`): accepted, and audited as a change.
     RoleProduction,
+    /// A whole chain from another device-management CA key (`ca2`): a re-authorization must keep the CA.
+    OtherCaKey,
+    /// `credential_generation` one more than the create's (a skipped generation).
+    SkipGeneration,
 }
 
 /// What the double saw in the last create: what a redeem is checked and answered against.
@@ -212,6 +216,21 @@ pub(crate) struct CreateSeen {
     pub(crate) node_id: NodeId,
     pub(crate) g: u64,
     pub(crate) identity: String,
+    /// The `credential_generation` a `200` for this create issues: 1 for a pairing, the registered one + 1 for a
+    /// re-authorization.
+    pub(crate) credential_generation: u64,
+    /// The create's `key_epoch`.
+    pub(crate) key_epoch: u64,
+}
+
+/// What the double holds of the card's binding after a `200`: what a re-authorization's create is checked against
+/// (the SEAM-23 owner's wire of 15 November 2026, the console's half, nv-stx3's (c)).
+#[derive(Clone, Debug)]
+pub(crate) struct Registered {
+    pub(crate) mk_spki: Vec<u8>,
+    pub(crate) g: u64,
+    pub(crate) credential_generation: u64,
+    pub(crate) key_epoch: u64,
 }
 
 /// One redeem the double received, and what its checks found.
@@ -333,7 +352,8 @@ impl Pki {
         } else {
             at
         };
-        let mut chain = self.issue("ca1", &spki, &seen.identity, &node, cg, at);
+        let ca = if t == Tweak::OtherCaKey { "ca2" } else { "ca1" };
+        let mut chain = self.issue(ca, &spki, &seen.identity, &node, cg, at);
         match t {
             Tweak::LeafOtherCa => chain[1] = self.ca("ca2", at),
             Tweak::Reversed => chain.swap(0, 1),
@@ -372,7 +392,11 @@ impl Pki {
                 Tweak::BodyG(d) => u64::try_from(i128::from(seen.g) + i128::from(d)).unwrap_or(0),
                 _ => seen.g,
             },
-            "credential_generation": 1,
+            "credential_generation": if t == Tweak::SkipGeneration {
+                seen.credential_generation + 1
+            } else {
+                seen.credential_generation
+            },
             "delegation_revision": 1,
             "delegated_actions": delegated,
             "credential_chain_der_b64": chain.iter().map(|c| b64(c)).collect::<Vec<_>>(),
@@ -396,6 +420,8 @@ struct RedeemState {
     queue: VecDeque<Redeem>,
     default: Redeem,
     created: Option<CreateSeen>,
+    /// The binding a `200` established (and each re-authorization's `200` renewed).
+    registered: Option<Registered>,
     last_seq: u64,
     seen: Vec<RedeemSeen>,
     issue_at: u64,
@@ -475,6 +501,7 @@ impl Double {
             queue: VecDeque::new(),
             default: Redeem::pending(),
             created: None,
+            registered: None,
             last_seq: 0,
             seen: Vec::new(),
             issue_at: now_s(),
@@ -610,6 +637,11 @@ impl Double {
         self.redeem.lock().unwrap().seen.clone()
     }
 
+    /// The binding the double holds after its last `200`.
+    pub(crate) fn registered(&self) -> Option<Registered> {
+        self.redeem.lock().unwrap().registered.clone()
+    }
+
     /// The last create the double answered `201`.
     pub(crate) fn created(&self) -> Option<CreateSeen> {
         self.redeem.lock().unwrap().created.clone()
@@ -724,6 +756,36 @@ fn answer(script: &Script, req: &[u8], port: u16, rd: &mut RedeemState) -> Vec<u
             let node_id = v["node_id"]
                 .as_str()
                 .and_then(|n| NodeId::parse_text(n).ok());
+            let key_epoch = v["key_epoch"].as_u64().unwrap_or(0);
+            let mut g = g;
+            let mut credential_generation = 1;
+            // the SEAM-23 owner's wire (15 November 2026): a create naming prior_binding is a re-authorization of the
+            // registered binding; it keeps g, and a different CSR key needs recovery: true and a greater key_epoch
+            if let Some(prior) = v.get("prior_binding") {
+                let Some(reg) = rd.registered.clone() else {
+                    return problem(409, Some("CON_OWNER_CONFLICT"));
+                };
+                let names_it = prior.as_object().is_some_and(|o| o.len() == 3)
+                    && prior["console_id"].as_str()
+                        == Some(ConsoleId::from_bytes(CONSOLE).unwrap().to_text().as_str())
+                    && prior["console_identity"].as_str() == Some(identity.as_str())
+                    && prior["binding_generation"].as_u64() == Some(reg.g);
+                if !names_it {
+                    return problem(409, Some("CON_OWNER_CONFLICT"));
+                }
+                let recovery = match v.get("recovery") {
+                    None => false,
+                    Some(serde_json::Value::Bool(b)) => *b,
+                    Some(_) => return problem(400, Some("CON_SCHEMA_UNSUPPORTED")),
+                };
+                if spki.as_deref() != Some(reg.mk_spki.as_slice())
+                    && (!recovery || key_epoch <= reg.key_epoch)
+                {
+                    return problem(409, Some("CON_FINGERPRINT_MISMATCH"));
+                }
+                g = i128::from(reg.g);
+                credential_generation = reg.credential_generation + 1;
+            }
             rd.created = match (nonce, spki, node_id) {
                 (Some(nonce), Some(mk_spki), Some(node_id)) => Some(CreateSeen {
                     nonce,
@@ -731,6 +793,8 @@ fn answer(script: &Script, req: &[u8], port: u16, rd: &mut RedeemState) -> Vec<u
                     node_id,
                     g: u64::try_from(g).unwrap_or(0),
                     identity: identity.clone(),
+                    credential_generation,
+                    key_epoch,
                 }),
                 _ => None,
             };
@@ -794,10 +858,22 @@ fn answer_redeem(rd: &mut RedeemState, pki: &Pki, req: &[u8], port: u16) -> Vec<
         } => problem(status, Some(&detail_code)),
         Redeem::Concealed => problem(404, None),
         Redeem::Raw(b) => b,
-        Redeem::Approve(t) => http(
-            200,
-            "OK",
-            &pki.redeemed_body(&created, port, t, rd.issue_at),
-        ),
+        Redeem::Approve(t) => {
+            // the console's record of the binding, as a conforming approval and redeem leave it (a broken 200 is a
+            // test's fault injection, which a real console never issues: the record stays where it was)
+            if t == Tweak::Good {
+                rd.registered = Some(Registered {
+                    mk_spki: created.mk_spki.clone(),
+                    g: created.g,
+                    credential_generation: created.credential_generation,
+                    key_epoch: created.key_epoch,
+                });
+            }
+            http(
+                200,
+                "OK",
+                &pki.redeemed_body(&created, port, t, rd.issue_at),
+            )
+        }
     }
 }

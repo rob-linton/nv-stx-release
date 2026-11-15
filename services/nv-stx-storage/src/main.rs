@@ -54,6 +54,10 @@ mod scc_metadata;
 // S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_session;
+// S1.18 issuer: the Authorization role's `internal.auz.account_lookup`, `internal.auz.session_issue` and
+// `internal.auz.realm_confirm` on that channel
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod scc_issue;
 // P9 9b-2: the first-tenant driver, the kernel bootstrap funnel's one listed caller
 #[cfg(feature = "first-tenant")]
 mod first_tenant;
@@ -153,6 +157,9 @@ fn main() -> ExitCode {
     // measurement-only: the reserve drain profile's knob, read once (off: nothing recorded, no thread)
     #[cfg(feature = "data-path")]
     exec::reserve_prof::start();
+    // measurement-only (S6.28 q126, lab): the PD timestamp call profile (off: nothing runs)
+    #[cfg(feature = "data-path")]
+    exec::tso_prof::start();
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
@@ -591,9 +598,39 @@ mod bed_config_source_feature_is_bed_only {
         assert!(closure(&f, "generic").contains("provider-cp-019"));
     }
 
+    /// S4.6 (XO, 15 November 2026): versioning ships. ALLOW: both release sets, `default` (card) and `generic`
+    /// (generic-host), reach `provider-version-lifecycle`, and so the reference provider's crate; every `xtask dist`
+    /// build is one of them. DENY pair: the feature's own closure is exactly the provider's dependency (it pulls in no
+    /// bed or test code), and a bed-only feature such as `bed-config-source` is not what brings it in.
+    #[test]
+    fn version_lifecycle_is_in_every_release_set() {
+        const VL: &str = "provider-version-lifecycle";
+        let f = features();
+        let own = f
+            .iter()
+            .find(|(k, _)| k == VL)
+            .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
+        assert_eq!(
+            members(&own.1),
+            ["dep:nv-stx-version-lifecycle-reference"],
+            "{}",
+            own.1
+        );
+        for set in ["default", "generic"] {
+            let c = closure(&f, set);
+            assert!(c.contains(VL), "{set} does not ship versioning: {c:?}");
+            assert!(
+                !c.contains("bed-config-source"),
+                "{set} reaches the bed build: {c:?}"
+            );
+        }
+    }
+
     /// S6.20 E3 (SEAM-05 owner condition (a)): the `io.w7.after_ack` failpoint's feature never reaches a release set.
     /// DENY: neither `default` nor `generic` reaches `dev-failpoints`, and no other entry names it. PRESERVE pair: the
-    /// feature is declared (so the closure check can see it) and names nothing, so it pulls in no other code either.
+    /// feature is declared (so the closure check can see it) and names exactly one thing, nv-stx-mgmt-api's feature of
+    /// the same name (S2.13 PR-3: the SCC decoder for the fault messages, refused by dist alike), so it pulls in no
+    /// other code either.
     #[test]
     fn dev_failpoints_is_never_in_a_release_set() {
         const FP: &str = "dev-failpoints";
@@ -602,7 +639,12 @@ mod bed_config_source_feature_is_bed_only {
             .iter()
             .find(|(k, _)| k == FP)
             .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
-        assert!(members(&own.1).is_empty(), "{}", own.1);
+        assert_eq!(
+            members(&own.1),
+            ["nv-stx-mgmt-api/dev-failpoints"],
+            "{}",
+            own.1
+        );
         for set in ["default", "generic"] {
             let c = closure(&f, set);
             assert!(!c.contains(FP), "{set} reaches {FP}: {c:?}");
@@ -610,8 +652,37 @@ mod bed_config_source_feature_is_bed_only {
         for (k, v) in &f {
             if k != FP {
                 assert!(!members(v).iter().any(|m| m == FP), "{k} = {v}");
+                // the storage/SEAM-05 owner's conditions of 13 November 2026 (S2.13 PR-3): no other feature reaches
+                // nv-stx-mgmt-api's dev-failpoints, nor any crate's `<dep>/dev-failpoints` (`dep?/` included)
+                assert!(
+                    !members(v).iter().any(|m| m.ends_with("/dev-failpoints")),
+                    "{k} = {v}"
+                );
             }
         }
+        // and the dependency itself does not turn it on: storage's `nv-stx-mgmt-api` entry (inline or as its own
+        // table) names no `dev-failpoints` in a `features = [...]` list
+        let mut dep_lines = 0;
+        let mut in_dep_table = false;
+        for line in MANIFEST.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_dep_table = line.ends_with("dependencies.nv-stx-mgmt-api]");
+                assert!(!in_dep_table || !line.contains("dev-failpoints"), "{line}");
+                dep_lines += usize::from(in_dep_table);
+                continue;
+            }
+            let inline =
+                line.starts_with("nv-stx-mgmt-api ") || line.starts_with("nv-stx-mgmt-api=");
+            dep_lines += usize::from(inline);
+            if inline || in_dep_table {
+                assert!(!line.contains("dev-failpoints"), "{line}");
+            }
+        }
+        // PRESERVE pair: the scan sees the dependency (it is not vacuous), and the closure sees a real member
+        assert!(
+            dep_lines >= 1,
+            "harness: no nv-stx-mgmt-api dependency entry seen"
+        );
         assert!(closure(&f, "default").contains("provider-cp-019"));
     }
 }
