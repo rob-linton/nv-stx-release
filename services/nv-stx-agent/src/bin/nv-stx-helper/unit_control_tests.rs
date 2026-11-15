@@ -410,6 +410,7 @@ fn mode_record(seq: u64, epoch: u64, payload_version: u16) -> Vec<u8> {
         development_epoch: DevelopmentEpoch::new(epoch).unwrap(),
         actor_uid: 0,
         actor_tty: None,
+        requalification: None,
     })
     .unwrap();
     encode(
@@ -1993,14 +1994,14 @@ fn ct_dep_40_journal_epoch_refuses_an_unknown_0x8050_payload_version() {
             [
                 header(1),
                 mode_record(2, EPOCH, 1),
-                mode_record(3, EPOCH, 2),
+                mode_record(3, EPOCH, 3),
                 install(&b, 4, InstallationState::Active),
             ]
             .concat(),
         )],
     );
     put(&b, &start(&b));
-    journal_denied(&b, "unknown payload_version 2", false);
+    journal_denied(&b, "unknown payload_version 3", false);
 }
 
 /// DENY: a journal past the read bound, and a compacted one (a snapshot), are refused without being read whole.

@@ -2245,6 +2245,17 @@
         "required": ["package_id", "release_id", "version"],
         "type": "object"
       },
+      "RenewConsoleCredentialRequest": {
+        "additionalProperties": false,
+        "description": "The console renew (S5.5 slice 2; SEAM-23 §3.6.3, §3.6.4): a re-authorization of the binding at its console",
+        "properties": {
+          "recovery": {
+            "description": "True exactly when the credential names another MK than the card's (after an MK recovery rotation, SEAM-13 §3.5); absent means false",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "RevokeRequest": {
         "additionalProperties": false,
         "description": "POST /v1/system/plugin-installations/{installation_id}/revoke, v1 (SEAM-17 §3.14.3 RevokeRequest; code first): nv-stx-mgmt-api `installation::RevokeRequest`. reason is required: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character, never shaped like a token or key (a PEM line, an nvx1 token prefix, or a word of 43 or more base64 or base64url characters), stored exactly as received in the 0x8032 record and never in the audit stream; otherwise validation_failed naming reason. mode is drain (the default) or cancel, the removal's teardown words; anything else is validation_failed naming mode. It is recorded in the audit details and has no other effect yet (no provider unit is stopped). Unknown members are refused, deadline_s among them, and so is a mode that is not a string",
