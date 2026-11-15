@@ -869,6 +869,37 @@ pub(crate) fn pool_less_start(has_pool: bool, holders: usize) -> bool {
     !has_pool && holders > 1
 }
 
+/// S6.29 q121 (#2545 finding): `limits` with the start's configured keys applied, what
+/// [`ExecHost::with_config_limits`] stores for both starts:
+/// - the PUT size gate, `data_direct_min_object_bytes` (a `data-path` key, so a product's; the parser bounded it and
+///   gave the per-arch `EngineLimits::DEFAULT` when absent); 0 is off, every PUT on the pool's `data_write_direct`;
+/// - B4's inline threshold, `namespace_profiles.inline_max_bytes`, in a `bed-config-source` build only: every other
+///   build refuses `namespace_profiles` as an unknown key (exit 78), so a product keeps the engine's `inline_max`.
+///
+/// One INFO line at every start names both effective values, the defaults included, so a run's limits are read back
+/// from its log (the rwx4 scripts grep its message and `direct_min_object_bytes`).
+pub(crate) fn limits_at_start(
+    mut limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    cfg: &crate::config::StorageConfig,
+) -> nv_stx_object_io::pipeline::engine::EngineLimits {
+    // B4: the parser refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`
+    #[cfg(feature = "bed-config-source")]
+    if let Some(n) = cfg.inline_max {
+        tracing::warn!(
+            inline_max = n,
+            "exec: the B4 inline threshold is set (PILOT profile switch)"
+        );
+        limits.inline_max = n;
+    }
+    limits.direct_min_object_bytes = cfg.direct_min_object_bytes;
+    tracing::info!(
+        direct_min_object_bytes = limits.direct_min_object_bytes,
+        inline_max = limits.inline_max,
+        "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off); the effective engine limits"
+    );
+    limits
+}
+
 impl<S: ExecSource> ExecHost<S> {
     /// S4.6: serve writer-lock acquires (`namespace_profiles.writer_lock_acquire`); off by default until slice 3.
     pub(crate) fn with_writer_lock_acquire(mut self, enabled: bool) -> Self {
@@ -1154,7 +1185,7 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_inline_max`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
@@ -1661,28 +1692,11 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
-    /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
-    /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
-    pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
-        if let Some(n) = inline_max {
-            tracing::warn!(
-                inline_max = n,
-                "exec: the B4 inline threshold is set (PILOT profile switch)"
-            );
-            self.limits.inline_max = n;
-        }
-        self
-    }
-
-    /// S6.29 q121: the PUT size gate (`data_direct_min_object_bytes`, already bounded by the parser); 0 is off, every
-    /// PUT on the pool's `data_write_direct`. Logged at every start, the per-arch default included, so a run's gate is
-    /// read back from its log.
-    pub(crate) fn with_direct_min_object_bytes(mut self, n: u64) -> Self {
-        tracing::info!(
-            direct_min_object_bytes = n,
-            "exec: the PUT size gate is set (O_DIRECT at and above it, buffered below; 0 off)"
-        );
-        self.limits.direct_min_object_bytes = n;
+    /// S6.29 q121 (#2545 finding): the engine limits the start's configuration sets ([`limits_at_start`]). Both starts,
+    /// the bed's ([`ExecHost::new`]) and the product's ([`ExecHost::product`]), build their host through this one call,
+    /// so the two cannot drift apart again (the product start applied neither key before).
+    pub(crate) fn with_config_limits(mut self, cfg: &crate::config::StorageConfig) -> Self {
+        self.limits = limits_at_start(self.limits, cfg);
         self
     }
 
@@ -7036,6 +7050,106 @@ mod tests {
         assert!(
             stdout.contains(KNOBS_SEEN),
             "harness: the child did not see the environment: {stdout}"
+        );
+    }
+
+    /// S6.29 q121 (#2545 finding): the limits both starts store ([`limits_at_start`], through
+    /// [`ExecHost::with_config_limits`]) from a configuration the real parser read. In a default-features build this is
+    /// the product's function. DEFAULT: with neither key set the host keeps `EngineLimits::DEFAULT` whole, the size
+    /// gate at the per-arch default (128 MiB on x86_64, 0 elsewhere, #2259). ALLOW: a configured
+    /// `data_direct_min_object_bytes` (64 MiB, the default on no architecture; 0 off; one record; 5 GiB) is the
+    /// effective gate, every other limit unchanged. Bed builds: a configured `namespace_profiles.inline_max_bytes` is the
+    /// effective `inline_max`. Every other build (DENY): `namespace_profiles` is an unknown key, refused at start, so a
+    /// product keeps the engine's `inline_max`.
+    #[test]
+    fn s629_the_start_limits_apply_the_configured_put_size_gate() {
+        use nv_stx_object_io::pipeline::engine::EngineLimits;
+        let base = EngineLimits::DEFAULT;
+        let d = limits_at_start(
+            base,
+            &crate::config::tests::valid_config("s629-lim-default"),
+        );
+        assert_eq!(
+            d,
+            EngineLimits::DEFAULT,
+            "neither key set: the engine default"
+        );
+        let per_arch: u64 = if cfg!(target_arch = "x86_64") {
+            128 << 20
+        } else {
+            0
+        };
+        assert_eq!(d.direct_min_object_bytes, per_arch);
+        for n in [64u64 << 20, 0, 4 << 20, 5 << 30] {
+            let cfg = crate::config::tests::config_with("s629-lim-set", |v| {
+                v[crate::config::DATA_DIRECT_MIN_OBJECT_BYTES_KEY] = serde_json::json!(n);
+            })
+            .expect("the size gate loads");
+            let l = limits_at_start(base, &cfg);
+            assert_eq!(
+                l,
+                EngineLimits {
+                    direct_min_object_bytes: n,
+                    ..EngineLimits::DEFAULT
+                },
+                "{n}"
+            );
+        }
+        let inline = crate::config::tests::config_with("s629-lim-inline", |v| {
+            v["namespace_profiles"] = serde_json::json!({ "inline_max_bytes": 4096 });
+        });
+        #[cfg(feature = "bed-config-source")]
+        {
+            assert_ne!(EngineLimits::DEFAULT.inline_max, 4096);
+            let l = limits_at_start(base, &inline.expect("a bed build loads inline_max_bytes"));
+            assert_eq!(
+                l,
+                EngineLimits {
+                    inline_max: 4096,
+                    ..EngineLimits::DEFAULT
+                }
+            );
+        }
+        #[cfg(not(feature = "bed-config-source"))]
+        assert_eq!(
+            inline
+                .expect_err("a product build refuses namespace_profiles")
+                .rule(),
+            "DEP_CONFIG_UNKNOWN_KEY"
+        );
+    }
+
+    /// S6.29 q121 (#2545 finding): both starts build the exec host through [`ExecHost::with_config_limits`], the product
+    /// start included (it applied no configured limit before). A product `ExecHost` needs a live CP-019 authority (a PD
+    /// connection), so the product chain is read from `src/serve.rs` here: each constructor's chain, comments removed,
+    /// up to its first `;`, must call `.with_config_limits(cfg)`; [`s629_the_start_limits_apply_the_configured_put_size_gate`]
+    /// proves what that call stores.
+    #[test]
+    fn s629_both_starts_build_the_exec_host_with_the_config_limits() {
+        let start: String = include_str!("../serve.rs")
+            .lines()
+            .map(|l| l.find("//").map_or(l, |c| &l[..c]))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for ctor in [
+            "crate::exec::serve::ExecHost::new(",
+            "crate::exec::serve::ExecHost::product(",
+        ] {
+            let at = start
+                .find(ctor)
+                .unwrap_or_else(|| panic!("the start builds the exec host with {ctor}"));
+            let chain = &start[at..at + start[at..].find(';').unwrap()];
+            assert!(
+                chain.contains(".with_config_limits(cfg)"),
+                "{ctor}: the start must build the host with with_config_limits(cfg): {chain}"
+            );
+        }
+        assert_eq!(
+            start.matches(".with_config_limits(").count(),
+            2,
+            "one call per start"
         );
     }
 

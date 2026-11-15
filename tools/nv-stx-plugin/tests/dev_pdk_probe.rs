@@ -123,7 +123,8 @@ fn probe_binary() -> PathBuf {
 /// WP-D1-08 task 2 (C1): the real pdk-probe worker, built by `dev`, carries exactly one `#[config]` schema after its
 /// marker, equal to the probe's settings, and the agent's own V9 lint (`nv_stx_mgmt_api::pcfg`) admits the packed
 /// descriptor that wraps it. The marker and the expected schema are spelled here, independently of the macro and of
-/// `pack`. DENY control: the same lint refuses the descriptor once the schema carries a keyword outside the subset.
+/// `pack`. DENY controls: the same lint refuses the descriptor once the schema carries a keyword outside the subset,
+/// or a step size of zero on the stepped `max_id_len` (S2.8).
 #[test]
 fn the_pdk_probe_worker_carries_its_settings_schema() {
     let (code, j, err) = dev(&["--invoke", "put.admit", "--meta", "probe-id=p-1"]);
@@ -142,7 +143,8 @@ fn the_pdk_probe_worker_carries_its_settings_schema() {
     let schema = &bin[at + 4..at + 4 + len];
     let expected = concat!(
         r#"{"additionalProperties":false,"properties":{"#,
-        r#""max_id_len":{"maximum":256,"minimum":1,"type":"integer"},"#,
+        r#""max_id_len":{"maximum":256,"minimum":4,"type":"integer","#,
+        r#""x-nv-stx-step":{"base":"4","size":"4"}},"#,
         r#""mode":{"enum":["enforce","observe"],"maxLength":7,"type":"string"},"#,
         r#""probe_key":{"maxLength":64,"type":"string"}},"#,
         r#""required":["max_id_len","mode"],"type":"object"}"#
@@ -159,6 +161,11 @@ fn the_pdk_probe_worker_carries_its_settings_schema() {
     let mut s: Value = serde_json::from_slice(schema).unwrap();
     let lint = |d: &Value| nv_stx_mgmt_api::pcfg::lint_packed_descriptor(1024, d, "pdk-probe");
     assert_eq!(lint(&descriptor(s.clone())), Ok(()));
+    // S2.8 (WP-D1-08 task 2): the stepped integer is admitted for its step, not in spite of it: the lint refuses the
+    // same node with a step size of zero
+    let mut zero = s.clone();
+    zero["properties"]["max_id_len"]["x-nv-stx-step"]["size"] = Value::from("0");
+    assert!(lint(&descriptor(zero)).is_err(), "a step size of zero");
     s["properties"]["probe_key"]["pattern"] = Value::from("^p-");
     assert!(
         lint(&descriptor(s)).is_err(),

@@ -9,3 +9,4 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod container;
 pub mod destination;
+pub mod verify;
