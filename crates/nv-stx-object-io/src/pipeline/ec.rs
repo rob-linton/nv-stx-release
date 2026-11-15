@@ -15,13 +15,14 @@
 //!
 //! S4.12b A1: a body of several stripes within one page (at most `max_inline_records` records, so 64 MiB at k = 4 and
 //! 4 MiB records) is coded as several stripes, each its own descriptor, `0x25` row, parity and `group_sha256`
-//! ([`ec_limits`]' even cut, [`EcRows::stripes`]).
+//! ([`ec_limits`]' even cut, [`EcRows::stripes`]). S4.12b A2: so is a body over one page (the stream lane, published in
+//! chunks of 16 records): each stripe's rows commit in the transaction of the chunk that holds its last data record.
 //!
-//! Rob q125 (14 November 2026): anything this slice does not code (a body of more stripes than one page holds, the
-//! stream lane, one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a
-//! sealed or stream-lane session, a multipart part over one stripe, a node without `m + 2` write pools) is never written
-//! as one copy: it is written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at
-//! debug with its [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
+//! Rob q125 (14 November 2026): anything this slice does not code (a body of more records than its publication holds,
+//! one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, a sealed
+//! session, a multipart part over one stripe, a node without `m + 2` write pools) is never written as one copy: it is
+//! written as `m + 1` full copies on `m + 1` distinct pools ([`CopyPlan`], [`CopyRows`]), logged at debug with its
+//! [`EcPlain`] reason, or refused with fewer than `m + 1` pools.
 //!
 //! S4.12 D1: the plan's `k` is the stripe's own. With fewer write pools than the layout's `k + m` (but at least `m +
 //! 2`), the host plans a narrower `k' = n - m` stripe that keeps all `m` parity; every size rule here ([`ec_limits`]
@@ -40,7 +41,7 @@ use nv_stx_errors::NvStxError;
 use nv_stx_types::id::EcGroupId;
 
 use super::drive_io::{DriveId, DynDriveIo};
-use super::engine::EngineLimits;
+use super::engine::{EngineLimits, MAX_CHUNKED_RECORDS, MAX_INLINE_RECORDS};
 
 /// Buffers a PUT or GET lends to one [`ParityCoder`] call and gets back with its result: the fragments the coder reads
 /// (`inputs`) and the ones it writes (`outputs`), each its own allocation. Lent, never borrowed, so a coder behind the
@@ -130,9 +131,9 @@ pub enum EcPlain {
     TooSmall,
     /// The body is carried inline in its version (B4).
     Inline,
-    /// The body's stripes take more records than one manifest page holds (more than `max_inline_records`, so a body
-    /// over 64 MiB at k = 4 and the 4 MiB record size): the stream lane, which S4.12b A2 codes. A body of several
-    /// stripes within one page is coded ([`ec_limits`]).
+    /// The body's stripes take more records than its publication can hold: more than one page under a configuration
+    /// narrower than the full page width (which never chunks), or more than [`MAX_CHUNKED_RECORDS`]. A body of several
+    /// stripes within one page (S4.12b A1), or over one page in chunks (A2, the stream lane), is coded ([`ec_limits`]).
     MultiStripe,
     /// The session is not a fresh whole-object body written as records on the shared lane (held, striped, a stream
     /// lane, already fed).
@@ -156,8 +157,14 @@ pub enum EcPlain {
 /// the last is 1..=fragment_length). A tail is never left as a stripe of fewer than `k` bytes (review M-1: 16 MiB + 1
 /// at k = 4 cut as 4 MiB records leaves a 1-byte fifth record): every stripe is rebalanced to the same fragment length.
 /// Examples at k = 4 and 4 MiB records: 16 MiB + 1 is 2 stripes of 8 records of 2 MiB + 1 (the last 2 MiB - 6); 20 MiB
-/// is 2 stripes of 8 records of 2.5 MiB; 64 MiB is 4 stripes of 16 records of 4 MiB; 64 MiB + 1 needs 17 records, more
-/// than one page: [`EcPlain::MultiStripe`]. With `n = 1` this is the one-stripe rule `rs = ceil(len / k)` unchanged.
+/// is 2 stripes of 8 records of 2.5 MiB; 64 MiB is 4 stripes of 16 records of 4 MiB. With `n = 1` this is the one-stripe
+/// rule `rs = ceil(len / k)` unchanged.
+///
+/// S4.12b A2: the cut is the same across pages. A body of more records than one page holds (64 MiB + 1 at k = 4: 5
+/// stripes, 20 records of 3355444 bytes) takes the stream lane and is published in chunks of 16 records; each stripe's
+/// rows commit in the chunk of its last data record, so a stripe of a `k` that does not divide 16 spans two chunks
+/// (1 GiB at k = 5: 52 stripes, 260 records). Only the full page width chunks, and one ASSEMBLY root holds at most
+/// [`MAX_CHUNKED_RECORDS`] records: past either, [`EcPlain::MultiStripe`].
 ///
 /// # Errors
 /// The [`EcPlain`] reason.
@@ -184,8 +191,12 @@ pub fn ec_limits(len: u64, k: u8, limits: &EngineLimits) -> Result<EngineLimits,
         .div_ceil(stripe_bytes)
         .checked_mul(k64)
         .ok_or(EcPlain::MultiStripe)?;
-    // more records than one manifest page holds: the stream lane (S4.12b A2), never coded here
-    if records > u64::from(limits.max_inline_records) {
+    // S4.12b A2: more records than one manifest page holds are published in chunks of MAX_INLINE_RECORDS (the stream
+    // lane), each stripe's rows in the chunk of its last data record; only the full page width chunks (`plan_put`), and
+    // one ASSEMBLY root holds at most MAX_CHUNKED_RECORDS
+    if records > u64::from(limits.max_inline_records)
+        && (limits.max_inline_records != MAX_INLINE_RECORDS || records > MAX_CHUNKED_RECORDS)
+    {
         return Err(EcPlain::MultiStripe);
     }
     let rs = len.div_ceil(records);
@@ -314,11 +325,39 @@ mod tests {
         assert_eq!(ec_limits(0, 4, &l), Err(EcPlain::TooSmall));
         assert_eq!(ec_limits(1000, 4, &l), Err(EcPlain::Inline));
         assert!(ec_limits(16 << 20, 4, &l).is_ok());
-        // S4.12b A1: more than one page of stripes (17 records at 4 MiB) is the stream lane, not coded here
-        assert_eq!(ec_limits((64 << 20) + 1, 4, &l), Err(EcPlain::MultiStripe));
-        // k = 5: three stripes (15 records) fit a page, a fourth does not
+        // S4.12b A2: more than one page of stripes (20 records at k = 4, 20 at k = 5) is coded in chunks
+        assert_eq!(
+            ec_limits((64 << 20) + 1, 4, &l).unwrap().record_size,
+            ((64u64 << 20) + 1).div_ceil(20)
+        );
         assert!(ec_limits(60 << 20, 5, &l).is_ok());
-        assert_eq!(ec_limits((60 << 20) + 1, 5, &l), Err(EcPlain::MultiStripe));
+        assert_eq!(
+            ec_limits((60 << 20) + 1, 5, &l).unwrap().record_size,
+            ((60u64 << 20) + 1).div_ceil(20)
+        );
+        // 1 GiB at k = 5 (5 does not divide 16): 52 stripes, 260 records of 4129777, the last one short
+        let g = ec_limits(1 << 30, 5, &l).unwrap().record_size;
+        assert_eq!((g, (1u64 << 30).div_ceil(g)), (4_129_777, 260));
+        // ... but only at the full page width (a narrower page never chunks), and within one ASSEMBLY root
+        let narrow = EngineLimits {
+            max_inline_records: 8,
+            ..l
+        };
+        assert!(ec_limits(32 << 20, 4, &narrow).is_ok());
+        assert_eq!(
+            ec_limits((32 << 20) + 1, 4, &narrow),
+            Err(EcPlain::MultiStripe)
+        );
+        let tiny_records = EngineLimits {
+            record_size: 1,
+            inline_max: 0,
+            ..l
+        };
+        assert!(ec_limits(MAX_CHUNKED_RECORDS, 4, &tiny_records).is_ok());
+        assert_eq!(
+            ec_limits(MAX_CHUNKED_RECORDS + 1, 4, &tiny_records),
+            Err(EcPlain::MultiStripe)
+        );
         // 5 bytes in 4 records of 2: only 3 records, not a stripe of 4
         let tiny = EngineLimits { inline_max: 0, ..l };
         assert_eq!(ec_limits(5, 4, &tiny), Err(EcPlain::TooSmall));
@@ -339,6 +378,10 @@ mod tests {
             (33 * mib, 3, (33 * mib).div_ceil(12)),
             (64 * mib - 1, 4, 4 * mib),
             (64 * mib, 4, 4 * mib),
+            // S4.12b A2: over one page, the same cut (published in chunks of 16 records)
+            (64 * mib + 1, 5, (64 * mib + 1).div_ceil(20)),
+            (96 * mib + 1, 7, (96 * mib + 1).div_ceil(28)),
+            (1024 * mib, 64, 4 * mib),
         ] {
             let got = ec_limits(len, 4, &l).unwrap();
             assert_eq!(got.record_size, rs, "{len}");

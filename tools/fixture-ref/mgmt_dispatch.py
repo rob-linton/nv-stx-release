@@ -100,14 +100,22 @@ def idem_body(fp=FP, digest=DIGEST, akd=b""):
     return f_bytes(1, fp) + f_bytes(2, digest) + f_bytes(3, akd)
 
 
+def path_param(name, value):
+    """A PathParam entry (field 6, S4.18 B3a): 1 name, 2 value."""
+    return f_msg(6, f_bytes(1, name) + f_bytes(2, value))
+
+
 def request(rid=RID, op=OP, chain=((KIND_TENANT, TENANT), (KIND_NAMESPACE, NAMESPACE)), if_match=7,
-            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0):
+            body=b'{"x":1}', deadline=DEADLINE, extra=b"", authority=None, principal=None, idem=None, psg=0,
+            params=()):
     """`extra` is spliced in after field 4. `authority`, `principal`, `idem` are message bodies (None = absent).
-    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted)."""
+    `psg` is field 14, principal_state_generation (KMS 2e (ii-a2); 0 = absent, omitted). `params` are field 6
+    `(name, value)` path parameters (S4.18 B3a)."""
     return (f_bytes(1, rid) + f_bytes(2, op)
             + (b"" if authority is None else f_msg(3, authority))
             + (b"" if principal is None else f_msg(4, principal))
             + extra + b"".join(scope(k, i) for k, i in chain)
+            + b"".join(path_param(n, v) for n, v in params)
             + f_opt_varint(8, if_match)
             + (b"" if idem is None else f_msg(9, idem))
             + f_bytes(10, body) + f_varint(11, deadline)
@@ -138,8 +146,12 @@ CASES = [
     ("req-if-match-zero", "request", "ok", "If-Match present and 0 (an optional field, written)",
      request(if_match=0)),
     ("req-unknown-fields", "request", "ok",
-     "req-minimal plus unknown fields 6 (bytes) and 12 (varint), skipped; does not re-encode byte for byte",
-     request(**MIN, extra=f_bytes(6, b"\x01\x02")) + f_varint(12, 5)),
+     "req-minimal plus unknown fields 99 (bytes) and 12 (varint), skipped; does not re-encode byte for byte "
+     "(field 6 is path_params since S4.18 B3a)",
+     request(**MIN, extra=f_bytes(99, b"\x01\x02")) + f_varint(12, 5)),
+    ("req-path-params", "request", "ok",
+     "req-update plus one path parameter (field 6): policy_id = bp_01h00000000000000000000000",
+     request(params=((b"policy_id", b"bp_01h00000000000000000000000"),))),
     ("req-caller", "request", "ok",
      "req-update plus cluster authority, a tenant user of that cluster (generation 3), fingerprint and digest",
      request(**CALLER)),
@@ -163,6 +175,14 @@ CASES = [
     ("req-chain-id-zero", "request", "reject", "a scope ID all zero", request(chain=((KIND_NAMESPACE, bytes(16)),))),
     ("req-chain-9", "request", "reject", "9 scopes", request(chain=((KIND_TENANT, TENANT),) * 9)),
     ("req-deadline-zero", "request", "reject", "deadline absent (0)", request(deadline=0)),
+    ("req-path-param-repeated", "request", "reject", "the path parameter policy_id twice",
+     request(params=((b"policy_id", b"a"), (b"policy_id", b"b")))),
+    ("req-path-param-name-upper", "request", "reject", "a path parameter name with an upper-case letter",
+     request(params=((b"Policy_id", b"a"),))),
+    ("req-path-param-value-slash", "request", "reject", "a path parameter value with a `/`",
+     request(params=((b"policy_id", b"a/b"),))),
+    ("req-path-param-empty-value", "request", "reject", "a path parameter with an empty value",
+     request(params=((b"policy_id", b""),))),
     ("req-op-not-utf8", "request", "reject", "operation bytes that are not UTF-8: malformed",
      request(op=b"a.\xff")),
     ("req-authority-kind-0", "request", "reject", "authority kind 0",
