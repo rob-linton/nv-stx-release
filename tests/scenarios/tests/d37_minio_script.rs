@@ -418,6 +418,10 @@ fn d37_full_cycle_records_everything_and_never_leaks_the_password() {
     assert_eq!(start["env"]["MINIO_ROOT_PASSWORD"], "<redacted>");
     assert_eq!(start["env"]["MINIO_ROOT_USER"], "<redacted>");
     assert_eq!(start["env"]["MINIO_STORAGE_CLASS_STANDARD"], "EC:2");
+    assert_eq!(
+        start["minio_pin"], "minio",
+        "the release pin, not the profile kit's symbols row"
+    );
     let minio = &start["releases"]["minio"];
     assert_eq!(minio["tag"], MINIO_TAG);
     assert_eq!(minio["source"], "source-build");
@@ -666,6 +670,89 @@ fn d37_fetch_verifies_pins_published_sums_and_age() {
         !b.root.join("badsum/mc").exists(),
         "a rejected binary is not kept"
     );
+}
+
+#[test]
+fn d37_a_symbolised_build_passes_only_on_its_own_pin() {
+    // S4.12 P1a profile kit (XO ruling (a), 15 Nov 2026): `minio-source-build.sh --symbols` keeps the symbol tables, so
+    // it is other bytes than the release pin. fetch and start accept it as `minio` only when it equals the pins row
+    // `minio-symbols`, and RELEASE.tsv and the call record name that row.
+    let b = bed("sym");
+    let arch = host_arch();
+    let src = b.stub.join("fetch");
+    std::fs::create_dir_all(&src).unwrap();
+    let mc_asset = format!("mc.linux-{arch}.RELEASE.2025-08-13T08-35-41Z");
+    std::fs::copy(b.bin.join("mc"), src.join(&mc_asset)).unwrap();
+    std::fs::write(
+        src.join(format!("{mc_asset}.sha256sum")),
+        format!("{} {mc_asset}\n", sha256(&b.bin.join("mc"))),
+    )
+    .unwrap();
+    let sym = b.root.join("minio.symbols");
+    let release = std::fs::read_to_string(b.bin.join("minio")).unwrap();
+    write_exec(&sym, &format!("{release}# symbols kept\n"));
+    let with_sym = b.root.join("pins-sym.tsv");
+    std::fs::write(
+        &with_sym,
+        format!(
+            "{}minio-symbols\t{arch}\t{MINIO_TAG}\t{}\t2025-10-16T19:33:51Z\tsource-build\t{MINIO_COMMIT}\tgo1.24.8\n",
+            std::fs::read_to_string(&b.pins).unwrap(),
+            sha256(&sym)
+        ),
+    )
+    .unwrap();
+    let fetch = |out: &str, pins: &Path| {
+        let args: Vec<String> = vec![
+            "fetch".into(),
+            "--arch".into(),
+            arch.into(),
+            "--out".into(),
+            b.root.join(out).display().to_string(),
+            "--minio-build".into(),
+            sym.display().to_string(),
+        ];
+        b.run(&args, |c| {
+            c.env("D37_PINS", pins);
+        })
+    };
+    // DENY: without a minio-symbols row the symbolised bytes are not the pin
+    let o = fetch("nosym", &b.pins);
+    assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!b.root.join("nosym/minio").exists());
+    // ALLOW: on its own row, staged as `minio`, and RELEASE.tsv names the row
+    let o = fetch("sym", &with_sym);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(sha256(&b.root.join("sym/minio")), sha256(&sym));
+    let rel = std::fs::read_to_string(b.root.join("sym/RELEASE.tsv")).unwrap();
+    assert!(
+        rel.starts_with(&format!(
+            "minio-symbols\t{arch}\t{MINIO_TAG}\t{}\t",
+            sha256(&sym)
+        )),
+        "{rel}"
+    );
+    // DENY: start with the symbolised binary and no minio-symbols row is NO DATA; nothing starts
+    std::fs::copy(&sym, b.bin.join("minio")).unwrap();
+    let o = b.run(&b.start_args(), |_| {});
+    assert_eq!(code(&o), 3, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(b.record("start", 1)["cause"], "sha256-mismatch-minio");
+    assert!(!b.log().contains("minio server"));
+    // ALLOW: with the row, the server starts and the record says which pin it ran on
+    let o = b.run(&b.start_args(), |c| {
+        c.env("D37_PINS", &with_sym);
+    });
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    let start = b.record("start", 2);
+    assert_eq!(start["minio_pin"], "minio-symbols");
+    assert_eq!(
+        start["releases"]["minio-symbols"]["sha256"]
+            .as_str()
+            .unwrap(),
+        sha256(&sym)
+    );
+    let _ = b.run(&b.common("stop"), |c| {
+        c.env("D37_PINS", &with_sym);
+    });
 }
 
 fn with(mut a: Vec<String>, extra: &[&str]) -> Vec<String> {

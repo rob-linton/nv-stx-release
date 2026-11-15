@@ -1,15 +1,20 @@
 //! The MCP tools, each mirroring one `nv-stxctl` verb one to one (per SEAM-17 §3.24.1; WP-D1-15 task 2).
 //!
-//! Exactly twelve tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
-//! `dev_sessions_create` and `dev_sessions_stop` create and stop a development session; `dev_os_actions_report`,
-//! `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
+//! Exactly fifteen tools write, all on the PDK console's `/dev/v1` (per SEAM-17 §3.18.5 and SEAM-23 §3.20):
+//! `dev_sessions_create`, `dev_sessions_start` and `dev_sessions_stop` create, start and stop a development session
+//! (start pins each card's development epoch from its live channel and sends the cards nothing);
+//! `dev_os_actions_report`, `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
 //! `dev_runs_submit` add a record to a session; `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record
 //! cancelled. Those records only state what the tooling already did, or what it asks the off-card runner to do: the
 //! console never reaches a card for them, and none builds, captures, bootstraps, runs or performs anything on a card.
-//! `dev_faults_create` and `dev_faults_remove` are the two that reach a card: the console relays them to the card's
+//! Four reach a card. `dev_faults_create` and `dev_faults_remove`: the console relays them to the card's
 //! `dev.faults.arm` and `dev.faults.disarm` (SEAM-17 §3.18.5 `D/faults`), arming or disarming a failpoint fault there.
+//! `dev_sessions_reset` and `dev_sessions_reseed`: the console records the session's next workspace generation and,
+//! for an active session, relays `dev.workspace.reset|reseed` to each card the session pinned, which replaces the
+//! session's disposable workspace there and drops every fault the session armed.
 //! `dev_core_bootstraps_record` takes no credential: no key, password or token argument exists. Every other tool is
-//! read-only. No tool may log in, log out, change mode, deliver or reach anything over SSH.
+//! read-only; `dev_cards_capabilities_show` and `dev_cards_state_show` read one card of the caller's active session,
+//! which the console asks over its channel (`dev.capabilities.get`, `dev.state.snapshot`). No tool may log in, log out, change mode, deliver or reach anything over SSH.
 //! Arguments are validated against the tool's schema before anything runs, and the child's argv is built only from
 //! validated, typed fields: an argument can never become an option or a second word of the command line, and no value
 //! the adapter passes can start with `-`.
@@ -141,6 +146,8 @@ enum Args {
     /// `session_id`, `card`, `action` and `unit` (all required): `console dev os-actions report <ds> --card <nd>
     /// --action <a> --unit <u>`.
     OsReport,
+    /// `session_id` and `card` (required): `console dev sessions capabilities|state <ds> <nd>`.
+    SessionCard,
 }
 
 impl Args {
@@ -159,6 +166,7 @@ impl Args {
                 "ttl_s",
             ],
             Self::OsReport => &["profile", "session_id", "card", "action", "unit"],
+            Self::SessionCard => &["profile", "session_id", "card"],
             Self::SessionSeq => &["profile", "session_id", "seq"],
             Self::SessionDigest => &["profile", "session_id", "artifact_digest"],
             Self::ArtifactRecord => &[
@@ -233,6 +241,12 @@ enum Effect {
     /// Arms a fault on a card through the console, which then fails, delays or kills what passes its failpoint; a
     /// repeat arms another (`dev_faults_create`).
     Arm,
+    /// Replaces the session's workspace on each card it pinned, through the console, dropping every fault the session
+    /// armed there; a repeat replaces it again at the next generation (`dev_sessions_reset`, `dev_sessions_reseed`).
+    Replace,
+    /// Activates something and destroys nothing; a repeat answers it unchanged (`dev_sessions_start`: the console pins
+    /// each card's development epoch and sends the cards nothing).
+    Activate,
 }
 
 /// One tool: its MCP name, its fixed description, the `nv-stxctl` words it runs and the arguments it takes.
@@ -612,6 +626,91 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         args: Args::SessionSeq,
         effect: Effect::Stop,
     },
+    // S2.15 parity: served last, so every earlier tool keeps its `tools/list` position
+    ToolSpec {
+        name: "dev_sessions_readiness",
+        description: "Runs `nv-stxctl console dev sessions readiness <session_id> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/readiness on the PDK console): each of the session's cards' five \
+                      readiness states (core installed, card registered, development enabled, development channel \
+                      authenticated, data stack ready), as the console sees them now; another administrator's \
+                      session, or none, is not_found (exit 5). Needs a console-authority profile. Read-only.",
+        words: &["console", "dev", "sessions", "readiness"],
+        args: Args::Session,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_sessions_reset",
+        description: "WRITES. REACHES THE CARDS. Runs `nv-stxctl console dev sessions reset <session_id> --output \
+                      json` (POST /dev/v1/sessions/{session_id}/reset on the PDK console): the console records the \
+                      session's next workspace generation and, for an active session, relays dev.workspace.reset to \
+                      each card the session pinned, which RESETS the session's disposable workspace there and DROPS \
+                      every fault the session armed. The answer gives each card's outcome (applied, refused, unknown; \
+                      pending for a created session or a card with no live channel). Each call is another \
+                      generation; a created or active session of the caller's only (another administrator's, or none, \
+                      is not_found, exit 5). Needs a console-authority profile. A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the cards may have been reset, so run dev_sessions_show and read \
+                      workspace_generation before resetting again.",
+        words: &["console", "dev", "sessions", "reset"],
+        args: Args::Session,
+        effect: Effect::Replace,
+    },
+    ToolSpec {
+        name: "dev_sessions_reseed",
+        description: "WRITES. REACHES THE CARDS. Runs `nv-stxctl console dev sessions reseed <session_id> --output \
+                      json` (POST /dev/v1/sessions/{session_id}/reseed on the PDK console): the console records the \
+                      session's next workspace generation and, for an active session, relays dev.workspace.reseed to \
+                      each card the session pinned, which RESEEDS the session's disposable workspace there and DROPS \
+                      every fault the session armed. The answer gives each card's outcome (applied, refused, unknown; \
+                      pending for a created session or a card with no live channel). Each call is another \
+                      generation; a created or active session of the caller's only (another administrator's, or none, \
+                      is not_found, exit 5). Needs a console-authority profile. A lost answer is an error with kind \
+                      outcome_unknown (exit 12): the cards may have been reseeded, so run dev_sessions_show and read \
+                      workspace_generation before reseeding again.",
+        words: &["console", "dev", "sessions", "reseed"],
+        args: Args::Session,
+        effect: Effect::Replace,
+    },
+    ToolSpec {
+        name: "dev_sessions_start",
+        description: "WRITES. Runs `nv-stxctl console dev sessions start <session_id> --output json` (POST \
+                      /dev/v1/sessions/{session_id}/start on the PDK console): makes a created development session of \
+                      the caller's active, pinning each of its cards' development epoch from the card's live channel; \
+                      nothing is sent to the cards. Every card must be connected, in development mode and delegate \
+                      dev, or the whole start is refused (channel disconnected, mode epoch stale, action not \
+                      delegated). A repeat on an active session answers it unchanged; another administrator's \
+                      session, or none, is not_found (exit 5). Needs a console-authority profile. A lost answer is an \
+                      error with kind outcome_unknown (exit 12): run dev_sessions_show to see.",
+        words: &["console", "dev", "sessions", "start"],
+        args: Args::Session,
+        effect: Effect::Activate,
+    },
+    ToolSpec {
+        name: "dev_cards_capabilities_show",
+        description: "Runs `nv-stxctl console dev sessions capabilities <session_id> <card> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/cards/{card}/capabilities on the PDK console): the console asks \
+                      the card, over its channel, for its development capabilities (dev.capabilities.get) and answers \
+                      the card's ops, debug levels and fault points. The session must be the caller's, active, and \
+                      pin the card, else not_found (exit 5); a card refusal passes through with the card's code, and \
+                      a card that does not answer in time is CON_REQUEST_EXPIRED. Needs a console-authority profile. \
+                      Read-only.",
+        words: &["console", "dev", "sessions", "capabilities"],
+        args: Args::SessionCard,
+        effect: Effect::Read,
+    },
+    ToolSpec {
+        name: "dev_cards_state_show",
+        description: "Runs `nv-stxctl console dev sessions state <session_id> <card> --output json` (GET \
+                      /dev/v1/sessions/{session_id}/cards/{card}/state on the PDK console): the console asks the \
+                      card, over its channel, for its state snapshot (dev.state.snapshot) and answers its binding, \
+                      credential and delegation generations, key epoch, mode, development epoch, journal high \
+                      sequence and loaded core (each number a decimal string). The session must be the caller's, \
+                      active, and pin the card, else not_found (exit 5); a card refusal passes through with the \
+                      card's code, and a card that does not answer in time is CON_REQUEST_EXPIRED. Needs a \
+                      console-authority profile. Read-only.",
+        words: &["console", "dev", "sessions", "state"],
+        args: Args::SessionCard,
+        effect: Effect::Read,
+    },
 ];
 
 /// The `profile` property every tool takes: an `nv-stxctl` profile name.
@@ -774,6 +873,17 @@ impl ToolSpec {
                     }),
                 );
                 &["session_id", "card", "action", "unit"]
+            }
+            Args::SessionCard => {
+                props.insert(
+                    "session_id".to_owned(),
+                    id_schema("ds_", "development session ID"),
+                );
+                props.insert(
+                    "card".to_owned(),
+                    id_schema("nd_", "node ID of a card the session pinned"),
+                );
+                &["session_id", "card"]
             }
             Args::SessionSeq => {
                 props.insert(
@@ -1129,9 +1239,9 @@ impl ToolSpec {
         let (read_only, destructive, idempotent) = match self.effect {
             Effect::Read => (true, false, true),
             Effect::Create | Effect::Record => (false, false, false),
-            Effect::RecordOnce => (false, false, true),
+            Effect::RecordOnce | Effect::Activate => (false, false, true),
             Effect::Stop => (false, true, true),
-            Effect::Arm => (false, true, false),
+            Effect::Arm | Effect::Replace => (false, true, false),
         };
         json!({
             "name": self.name,
@@ -1231,6 +1341,11 @@ impl ToolSpec {
             }
             Args::Create => create_argv(args, &mut argv)?,
             Args::OsReport => os_report_argv(args, &mut argv)?,
+            Args::SessionCard => {
+                let ds = session_arg(args)?;
+                let card = card_arg(args)?;
+                argv.extend([ds.to_owned(), card.to_owned()]);
+            }
             Args::ArtifactRecord => artifact_record_argv(args, &mut argv)?,
             Args::BundleCreate => bundle_create_argv(args, &mut argv)?,
             Args::CoreBootstrapRecord => core_bootstrap_record_argv(args, &mut argv)?,
@@ -1855,17 +1970,20 @@ fn valid_trigger(w: &str) -> bool {
     }
 }
 
+/// The required `card`: the canonical `nd_` text form, which can neither reshape a path nor be an option.
+fn card_arg(args: &Map<String, Value>) -> Result<&str, &'static str> {
+    match args.get("card") {
+        Some(Value::String(id)) if valid_id("nd_", id) => Ok(id.as_str()),
+        Some(_) => Err("card must be the canonical nd_ text form (nd_ and 26 base32 digits)"),
+        None => Err("card is required"),
+    }
+}
+
 /// Checks `console dev os-actions report`'s arguments to the CLI's forms (the unit narrowed so it never starts with
 /// `-`) and appends `<ds> --card <nd> --action <a> --unit <u>`, each option's value as the one word after it.
 fn os_report_argv(args: &Map<String, Value>, argv: &mut Vec<String>) -> Result<(), &'static str> {
     let ds = session_arg(args)?;
-    let card = match args.get("card") {
-        Some(Value::String(id)) if valid_id("nd_", id) => id.as_str(),
-        Some(_) => {
-            return Err("card must be the canonical nd_ text form (nd_ and 26 base32 digits)");
-        }
-        None => return Err("card is required"),
-    };
+    let card = card_arg(args)?;
     let action = match args.get("action") {
         Some(Value::String(a)) => OS_ACTIONS
             .into_iter()

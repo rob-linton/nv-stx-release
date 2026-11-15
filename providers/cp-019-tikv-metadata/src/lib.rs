@@ -20,6 +20,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+/// S1.18 (C) slice 1: the T2 administrative audit append in the caller's transaction, with the SEAM-18 §3.9 head-lag
+/// bound.
+pub mod audit_t2;
 pub mod authority;
 /// SEAM-24 §3.12.1 BackupCoverage: the positive "no backup can depend on a key" record, its commit check and its read.
 pub mod backup_coverage;
@@ -54,6 +57,9 @@ pub mod identity_admin;
 /// P9 9b-3: the shared tenant-create write, a new tenant's 0x01, 0x02 and root 0x04 in the caller's transaction.
 pub mod tenant_create;
 
+/// S4.18 B4: a namespace's BackupPolicy `0xB0` kind `0x01` and its Destination `0x0E`, under the kernel-minted grant
+/// scope.
+pub mod backup_policy;
 /// S4.7 (WP-D3-07): a bucket's FolderSecurity `0x40` and SecurityDescriptor `0x41` records, owner-only.
 pub mod folder_admin;
 /// D37 key layout K-1: the deployment's metadata layout, checked before a broker serves and inside the bed seeds.
