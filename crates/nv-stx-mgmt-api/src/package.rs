@@ -353,6 +353,49 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/upgrades` (`system.upgrades.create`, S2.3) with a JSON body (a
+    /// [`crate::upgrade::UpgradePlanRequest`]) of `len` bytes, under `idempotency_key`; the body follows it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn core_upgrade_plan_head(
+        &self,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::upgrade::UPGRADES_PATH,
+            &[
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
+    /// `POST /v1/system/upgrades/{upgrade_id}/start` (`system.upgrades.start`, S2.3) under `idempotency_key`, no body.
+    ///
+    /// # Errors
+    /// [`RequestError::UploadId`] for anything but the canonical SEAM-02 `op_…` text (nothing else reaches the request
+    /// line), and the head's errors.
+    pub fn core_upgrade_start(
+        &self,
+        upgrade_id: &str,
+        idempotency_key: &str,
+    ) -> Result<String, RequestError> {
+        nv_stx_types::id::OperationId::parse_text(upgrade_id)
+            .map_err(|_| RequestError::UploadId)?;
+        let key = idempotency(idempotency_key)?;
+        self.head(
+            "POST",
+            &format!("{}/{upgrade_id}/start", crate::upgrade::UPGRADES_PATH),
+            &[("Idempotency-Key", key), ("Content-Length", "0")],
+        )
+    }
+
     /// The head of `POST /v1/system/accounts` with a JSON body of `len` bytes under `idempotency_key` (S0.7 WP-M0-07
     /// task 7); the body follows it.
     ///
@@ -496,6 +539,40 @@ impl UploadClient<'_> {
                 ("Content-Length", len.as_str()),
             ],
         )
+    }
+
+    /// One registry route's request head (S2.14, `nv-stxctl api call`): `method` on `path` (the route's template with
+    /// its parameters already filled in by the caller), with `If-Match: "<generation>"` when `generation` is given,
+    /// `Idempotency-Key` when `idempotency_key` is, and a JSON `Content-Length` when `body_len` is. A body follows the
+    /// head in the caller's bytes.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn route_head(
+        &self,
+        method: crate::route::Method,
+        path: &str,
+        generation: Option<u64>,
+        idempotency_key: Option<&str>,
+        body_len: Option<usize>,
+    ) -> Result<String, RequestError> {
+        let key = idempotency_key.map(idempotency).transpose()?;
+        let tag = generation.map(|g| format!("\"{g}\""));
+        let len = body_len.map(|n| n.to_string());
+        let mut headers = Vec::with_capacity(4);
+        if let Some(t) = &tag {
+            headers.push(("If-Match", t.as_str()));
+        }
+        if let Some(k) = key {
+            headers.push(("Idempotency-Key", k));
+        }
+        if let Some(n) = &len {
+            headers.extend([
+                ("Content-Type", "application/json"),
+                ("Content-Length", n.as_str()),
+            ]);
+        }
+        self.head(method.as_str(), path, &headers)
     }
 }
 

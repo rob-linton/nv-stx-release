@@ -1074,6 +1074,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // completes within its gate (SEAM-19 §3.18.2 R6)
     if let Some(p) = &claim_host.packages {
         p.set_management_ready();
+        // S2.3 G1: then keep passing (every 2 s, at most 180 s: past the 120 s committing gate) while an upgrade is
+        // mid-way, so it completes with no one looking; off the runtime (the passes take the journal's lock)
+        let p = std::sync::Arc::clone(p);
+        let spawned = std::thread::Builder::new()
+            .name("upgrade-reconcile".to_owned())
+            .spawn(move || {
+                let ran = p.drive_upgrade_reconcile(90, &|| {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                });
+                tracing::info!(
+                    f.passes = ran,
+                    "core upgrade: readiness reconcile driver done"
+                );
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(f.error = %e, "core upgrade: the readiness reconcile driver did not start; views still reconcile");
+        }
     }
     let at_stop = std::sync::Arc::clone(&claim_host);
     // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
