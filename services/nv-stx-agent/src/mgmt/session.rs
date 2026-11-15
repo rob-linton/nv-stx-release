@@ -8,10 +8,12 @@
 //!   through CP-023 only) or `AUZ_DEPENDENCY_UNAVAILABLE` without one. Neither arm falls back to the other.
 //! - **Product realm (S1.17 task 4; SEAM-14 INV-AUZ-03, INV-AUZ-04).** A `Cluster` login is checked only by the
 //!   product realm. When that realm is missing or unavailable, the answer is 503 `AUZ_DEPENDENCY_UNAVAILABLE`, nothing
-//!   is written to the host journal, and the node accounts are never consulted. This host cannot issue a cluster
-//!   session, so a verified product login also gets 503 and never a `NodeMgmt` session. Every other request on a
-//!   `Cluster` listener passes the cluster session check before routing ([`super::cluster_session`], S1.18), or gets
-//!   the same 503 on a host with no verifier attached.
+//!   is written to the host journal, and the node accounts are never consulted. With the product realm's
+//!   [`super::cluster_login::ProductLogin`] attached (S1.18 issuer), the login verifies on the agent and storage
+//!   issues a `ClusterMgmt` access session over the SCC: `201` with the token once ([`LocalLogin::cluster_sign_in`]).
+//!   A product login with no issuer that verifies still gets 503, and never a `NodeMgmt` session. Every other request
+//!   on a `Cluster` listener passes the cluster session check before routing ([`super::cluster_session`], S1.18), or
+//!   gets the same 503 on a host with no verifier attached.
 //! - **Login.** The throttle, one hash permit, then the verify (SEAM-14 §3.5.1). Every failure is one `AUZ_LOGIN_FAILED`
 //!   after one computation. A success issues an unrestricted `NodeMgmt` session (S4-14) whose factor is `password`.
 //! - **Bearer.** Every other route needs `Authorization: Bearer nvx1a_…` verified for `NodeMgmt(<this node>)`. Anything
@@ -32,7 +34,7 @@
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::AuthError;
@@ -58,6 +60,7 @@ use nv_stx_types::id::{CredentialId, OperationId, RealmId};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::cluster_login::{ClusterRefusal, ClusterSignIn};
 use super::console;
 use super::listener::{MAX_HEAD_BYTES, request_line};
 use super::local::{
@@ -65,7 +68,7 @@ use super::local::{
     response, response_with,
 };
 use super::package;
-use super::session_audit::{LoginRefusal, SessionEvent};
+use super::session_audit::{LoginListener, LoginRefusal, SessionEvent};
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
@@ -73,8 +76,8 @@ use crate::bootstrap_store::JournalBootstrapStore;
 pub(crate) enum Authority {
     /// `agent.mgmt` (SEAM-12 0x0001): the node realm.
     Node,
-    /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, which has no
-    /// login or session issuer on this host yet; its bearers are checked by [`super::cluster_session`].
+    /// `agent.mgmt.cluster` (SEAM-12 0x0007, bound by `[management] cluster_bind`): the cluster realm, whose login is
+    /// [`super::cluster_login`] (S1.18) and whose bearers are checked by [`super::cluster_session`].
     Cluster,
 }
 
@@ -90,6 +93,18 @@ pub(crate) trait LocalLogin: Send + Sync {
         secret: &SecretBytes,
         source: &[u8],
     ) -> Result<LocalVerified, AuthError>;
+
+    /// The cluster realm's whole sign-in on `agent.mgmt.cluster` (S1.18): the verify, then storage's session issue.
+    /// `None` (the default): this login has no cluster session issuer, so a verified cluster login is still refused
+    /// 503 and never gets a node session.
+    fn cluster_sign_in(
+        &self,
+        _login: &LoginName,
+        _secret: &SecretBytes,
+        _source: &[u8],
+    ) -> Option<Result<ClusterSignIn, ClusterRefusal>> {
+        None
+    }
 }
 
 /// The node realm's local login: the authenticator over the host-journal store and its attempt throttle.
@@ -173,6 +188,42 @@ impl LocalLogin for NodeLogin {
     }
 }
 
+/// The product realm's login of `agent.mgmt.cluster`, attached at most once and late (S1.18 wiring): the agent's
+/// start-time realm confirm (`super::realm_confirm`) fills it after storage confirms the realm, while the listeners
+/// already serve. Unset, [`authenticator_for`] answers exactly as with no product realm (503, no hash, no SCC call). The
+/// one `OnceLock` is the only synchronisation: a login reads it once, so a login that raced the attach sees either no
+/// login or the whole one, and an attached login is never replaced.
+#[derive(Clone, Default)]
+pub(crate) struct ProductLoginSlot(Arc<OnceLock<Arc<dyn LocalLogin>>>);
+
+impl ProductLoginSlot {
+    /// A slot holding `login` already (`None`: unset), as the tests and [`super::local::ClaimHost::with_product_login`]
+    /// attach one.
+    #[cfg(test)]
+    pub(crate) fn attached(login: Option<Arc<dyn LocalLogin>>) -> Self {
+        let slot = Self::default();
+        if let Some(l) = login {
+            let _ = slot.0.set(l);
+        }
+        slot
+    }
+
+    /// The attached login (`None`: not yet).
+    pub(crate) fn get(&self) -> Option<&dyn LocalLogin> {
+        self.0.get().map(AsRef::as_ref)
+    }
+
+    /// Attaches `login` if the slot is unset; `false` (and `login` dropped) if a login is attached already.
+    pub(crate) fn attach(&self, login: Arc<dyn LocalLogin>) -> bool {
+        self.0.set(login).is_ok()
+    }
+
+    /// Whether a login is attached.
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
 /// The local authenticator of `authority`'s realm (agreed with S1.17 task 4).
 ///
 /// # Errors
@@ -187,7 +238,7 @@ pub(crate) fn authenticator_for(
         // SEAM-14 INV-AUZ-04: a missing product realm fails the tenant login closed, never falling back to node accounts
         Authority::Cluster => host
             .product_login
-            .as_deref()
+            .get()
             .ok_or(AuthError::DependencyUnavailable),
     }
 }
@@ -442,7 +493,12 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     // after the answer, so a refused login's answer and timing never wait on the journal (SEAM-18 §3.7)
     if let Some(r) = refused_login {
         let h = Arc::clone(host);
-        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, &src)).await;
+        // S1.18: the record's authority is the accepting listener's, never the request's
+        let listener = match authority {
+            Authority::Node => LoginListener::Node,
+            Authority::Cluster => LoginListener::Cluster,
+        };
+        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, listener, &src)).await;
     }
     None
 }
@@ -1006,6 +1062,21 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
         for a in d.advisories() {
             body.data.advise(a);
         }
+    }
+    // S4.17, the q122 follow-up: nv-stx-lb's and nv-stx-storage's own feed advisories, read from their `STATUS=` line
+    // at the data-stack sample; alerts only, never a reason, and never the `ready` verdict above
+    if let Some(d) = &host.data_stack {
+        for a in d.advisories() {
+            body.data.advise(a);
+        }
+    }
+    // SEAM-12 INV-NET-32: (CT-NET-37) a wall clock behind the card's own management credential is untrusted; the
+    // management listeners are not ready, and the reason is `clock_untrusted` (SEAM-19 §3.11 `ReasonCode` 5), carried
+    // like the reasons above (`data.ready` stays the data stack's verdict, the one HELLO key 20.2 reports)
+    if host.console.as_ref().is_some_and(|c| c.clock_untrusted()) {
+        body.management.ready = false;
+        let reason = nv_stx_config::readiness::ReasonCode::ClockUntrusted.name();
+        body.data.reasons.push(reason.to_owned());
     }
     Some(body)
 }
@@ -1880,6 +1951,14 @@ pub(super) fn bearer(headers: &Headers, host: &ClaimHost) -> Result<VerifiedSess
         .map_err(session_refusal)
 }
 
+/// What a login's blocking half decided.
+enum Signed {
+    /// The node realm's verify, or a cluster login with no issuer.
+    Node(Result<(LocalVerified, LoginName), AuthError>),
+    /// The cluster realm's sign-in (S1.18), with the login it named.
+    Cluster(Result<ClusterSignIn, ClusterRefusal>, LoginName),
+}
+
 async fn login(
     rq: &Request,
     source: Vec<u8>,
@@ -1906,13 +1985,44 @@ async fn login(
     };
     let secret = SecretBytes::submitted(req.password.expose().as_bytes());
     let h = Arc::clone(host);
-    let verified = tokio::task::spawn_blocking(move || {
-        let l = authenticator_for(&h, authority)?;
-        l.login(&name, &secret, &source).map(|v| (v, name))
+    // the blocking pool logs to this request's subscriber, not only the global one
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let outcome = tokio::task::spawn_blocking(move || {
+        tracing::dispatcher::with_default(&dispatch, || {
+            let l = match authenticator_for(&h, authority) {
+                Ok(l) => l,
+                Err(e) => return Signed::Node(Err(e)),
+            };
+            // S1.18: the cluster listener's login is the product realm's whole sign-in, issued by storage
+            if authority == Authority::Cluster
+                && let Some(r) = l.cluster_sign_in(&name, &secret, &source)
+            {
+                return Signed::Cluster(r, name);
+            }
+            Signed::Node(l.login(&name, &secret, &source).map(|v| (v, name)))
+        })
     })
     .await
-    .unwrap_or(Err(AuthError::DependencyUnavailable));
-    // SEAM-14 INV-AUZ-04: a product-realm principal never gets a node session; the cluster issuer is not on this host
+    .unwrap_or(Signed::Node(Err(AuthError::DependencyUnavailable)));
+    let verified = match outcome {
+        Signed::Cluster(Ok(signed), name) => {
+            return signed.response(&name).map_or_else(
+                || {
+                    tracing::warn!(
+                        "cluster login: the issued session could not be shown; its token is not returned"
+                    );
+                    Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE))
+                },
+                |b| Answer::Json(201, b),
+            );
+        }
+        Signed::Cluster(Err(ClusterRefusal::Throttled(s)), _) => return Answer::Throttled(s),
+        Signed::Cluster(Err(ClusterRefusal::Code(code)), _) => {
+            return Answer::Refused(Refusal::problem(code));
+        }
+        Signed::Node(v) => v,
+    };
+    // SEAM-14 INV-AUZ-04: a product-realm principal never gets a node session, also from a login with no issuer
     if matches!(authority, Authority::Cluster) && verified.is_ok() {
         tracing::warn!("product-realm login verified, but this host has no cluster session issuer");
         return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));

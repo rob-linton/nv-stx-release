@@ -86,6 +86,7 @@ fn decide(guards: &PolicyGuardSet) -> AuthzDecision {
                 target: target(),
             },
             &PolicySnapshot {
+                role_grants: None,
                 scope,
                 bucket: Some(bucket()),
                 policy_generation: PolicyGeneration::new(fx::POLICY_GEN).unwrap(),

@@ -50,6 +50,9 @@ const BODIES: &[(&str, u16)] = bodies![
     job::Job,
     job::JobIdempotencyEntry,
     job::JobQueueEntry,
+    local_account::LocalCredentialBody,
+    local_account::LoginNameEntry,
+    local_account::ProductRealmBody,
     multipart::MultipartPart,
     multipart::MultipartUpload,
     namespace_fence::NamespaceFence,
@@ -67,6 +70,8 @@ const BODIES: &[(&str, u16)] = bodies![
     policy_state::BucketRecord,
     policy_state::PolicyDocument,
     policy_state::S3CredentialById,
+    role_binding::NamespaceRoleBinding,
+    role_binding::RoleBinding,
     principal_mirror::PrincipalMirror,
     publication::ObjectHead,
     publication::ObjectVersion,
@@ -79,6 +84,7 @@ const BODIES: &[(&str, u16)] = bodies![
     record_directory::RecordDirectoryEntry,
     record_directory::RecordOwner,
     record_directory::RecordPin,
+    tenant_name_index::TenantNameIndex,
     tenant_record::TenantRecord,
     time_state::NodeTimeStatus,
     time_state::TimeFrontier,
@@ -140,7 +146,11 @@ fn every_body_is_in_the_central_list() {
         "add these bodies to BODIES (and check their schema_id): {missing:?}"
     );
     // non-vacuity: the scan sees the bodies it is meant to see, the newest included
-    assert!(found.contains("TenantRecord") && found.contains("ObjectHead"));
+    assert!(
+        found.contains("TenantRecord")
+            && found.contains("ObjectHead")
+            && found.contains("LocalCredentialBody")
+    );
     assert_eq!(
         found.len(),
         BODIES.len(),
@@ -165,4 +175,8 @@ fn every_schema_id_is_unique() {
     );
     // nv-stx's SEAM-03 ruling (14 November 2026): 0x0332 is TenantRecord
     assert_eq!(by_id.get(&0x0332), Some(&vec!["TenantRecord"]));
+    // nv-stx's SEAM-03 grant (13 November 2026): 0x0336-0x0338 are the S1.18 local account bodies
+    assert_eq!(by_id.get(&0x0336), Some(&vec!["LoginNameEntry"]));
+    assert_eq!(by_id.get(&0x0337), Some(&vec!["LocalCredentialBody"]));
+    assert_eq!(by_id.get(&0x0338), Some(&vec!["ProductRealmBody"]));
 }
