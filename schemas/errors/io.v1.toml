@@ -6,9 +6,10 @@ x-nv-stx-seam-version = "1.0"
 # Meanings, kinds and retry classes: the SEAM-05 §6 table, the single copy of the IO classification, which gives a
 # SEAM-20 §3.3 kind and a §3.10 RetryClass name for every live row; SEAM-20 §3.6 accepts it as written, with no
 # override row.
-# Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only ten
-# codes are registered here: the nine raised from X5-b2 and D9-3/D9-4 (SEAM-05 0.4), and IO_NOT_RELEASED, raised from
-# X5-c3 (SEAM-05 0.5, at its held ordinal 23). Every other live row is held: its table position
+# Ordinals are SEAM-05 §6 table positions (row N is ordinal N, the combined rows split in written order). Only eleven
+# codes are registered here: the nine raised from X5-b2 and D9-3/D9-4 (SEAM-05 0.4), IO_NOT_RELEASED, raised from
+# X5-c3 (SEAM-05 0.5, at its held ordinal 23), and IO_SELECTION_MOVED (S4.7 folder ACL slice B), row 31, appended at
+# the table's end as §6 requires of a new code. Every other live row is held: its table position
 # is its ordinal, which no other code may take, and it is registered only at that ordinal (SEAM-20 §3.6 "held rule";
 # CT-ERR-02 `ct_err_02_io_no_ordinal_reused`). So the IO domain never takes "the next free ordinal".
 # Ordinal 7 is the row SEAM-05 retired before first use, IO_PERMIT_MISMATCH: a permit that does not match is SEAM-09's
@@ -157,3 +158,16 @@ message        = "The response failed after it started; the connection is closed
 status         = "active"
 since          = "0.4"
 source         = "SEAM-05 §6 (failure after response bytes started; connection aborted, never another version spliced, INV-ERR-15) [PROPOSED]"
+
+[[code]]
+name           = "IO_SELECTION_MOVED"
+ordinal        = 31
+kind           = "stale_generation"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "io.selection_moved"
+message        = "The key's current version changed after the request was authorized; nothing was published."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-05 §6 row 31, appended (S4.7 folder ACL slice B, nv-stx's SEAM-05 ruling of 16 November 2026): G3 HeadIs(Selection) does not hold on the head the W6 transaction read for update (a concurrent writer moved the selection the lb's folder decision was made on); the candidate is abandoned through its PublicationMarker and nothing is published. Kind stale_generation (conflict family, refresh once): never 412 (INV-IO-52) and never retried inside the commit loop as a guard-key conflict; nv-stx-lb decides once more on a fresh policy read, then answers it (503 by the kind)"
