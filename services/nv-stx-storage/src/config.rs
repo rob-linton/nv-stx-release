@@ -320,7 +320,8 @@ fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
 #[serde(deny_unknown_fields)]
 struct BillingValues {
     /// SEAM-25 §3.22.4 `metering_enabled`: `false` (the default) until CP-023 is installed. `true` writes
-    /// development-only lifecycle evidence (no consumer, no trimmer; one WARN at start).
+    /// development-only lifecycle evidence (retained for the registered `cp023.metering` consumer, which nothing reads
+    /// yet; one WARN at start).
     #[serde(default)]
     metering_enabled: bool,
 }

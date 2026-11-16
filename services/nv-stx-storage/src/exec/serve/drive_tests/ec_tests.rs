@@ -5859,7 +5859,7 @@ async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() 
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "retire (handoffs)");
-    let e = trim_outbox(&md, &scope, 0, &[], bucket, i64::MAX, &mut mint)
+    let e = trim_outbox(&md, &scope, 0, &[], &[], bucket, i64::MAX, &mut mint)
         .await
         .unwrap_err();
     assert_eq!(e.code(), violation, "outbox trim");

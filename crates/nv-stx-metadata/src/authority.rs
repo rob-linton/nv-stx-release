@@ -5097,6 +5097,39 @@ pub fn consumer_read_classes(
     Ok(requested.to_vec())
 }
 
+/// SEAM-03 §3.12 the registration rule of [`GuardedTxn::register_outbox_consumer`], shared with CP-019's start-time
+/// pass: over `stored` (the consumer's OutboxConsumer `0x72` row in one partition, `None` when absent), the row to
+/// write, or `None` when a registration of the same classes is already stored (it is kept: its cursor and fence stay).
+/// A new row has `acked_order` 0, fence 1 and the class names sorted without duplicates.
+///
+/// # Errors
+/// `MD_CONFLICT` for a stored registration of other classes (a consumer's classes never change in place).
+pub fn consumer_registration(
+    consumer_id: &str,
+    stored: Option<&outbox::OutboxConsumer>,
+    mandatory: bool,
+    classes: &[EventClass],
+    updated_ns: i64,
+) -> Result<Option<outbox::OutboxConsumer>, MdError> {
+    let mut class_filter: Vec<String> = classes.iter().map(|c| c.as_str().to_string()).collect();
+    class_filter.sort_unstable();
+    class_filter.dedup();
+    match stored {
+        Some(row) if row.class_filter == class_filter => Ok(None),
+        Some(_) => Err(conflict()),
+        None => Ok(Some(outbox::OutboxConsumer {
+            consumer_id: consumer_id.to_string(),
+            mandatory,
+            class_filter,
+            max_evidence_version: 0,
+            acked_order: 0,
+            consumer_fence: 1,
+            updated_ns,
+            bytes_acked: None,
+        })),
+    }
+}
+
 /// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
 /// [`ScopedRange::after`]).
 pub const MAX_SCAN_READ: u32 = 256;
@@ -6193,36 +6226,22 @@ pub trait GuardedTxn: Send {
         classes: &[EventClass],
         updated_ns: i64,
     ) -> impl Future<Output = Result<bool, MdError>> + Send {
-        let mut class_filter: Vec<String> =
-            classes.iter().map(|c| c.as_str().to_string()).collect();
-        class_filter.sort_unstable();
-        class_filter.dedup();
         async move {
             // SEAM-03 INV-MD-16: the row is locked before it is written
-            if let Some(row) = self
+            let stored = self
                 .get_for_update::<outbox::OutboxConsumer>(consumer)
-                .await?
-            {
-                return if row.record.class_filter == class_filter {
-                    Ok(false)
-                } else {
-                    Err(conflict())
-                };
-            }
-            self.put_if_revision(
-                consumer,
-                &outbox::OutboxConsumer {
-                    consumer_id: consumer.consumer_id.clone(),
-                    mandatory,
-                    class_filter,
-                    max_evidence_version: 0,
-                    acked_order: 0,
-                    consumer_fence: 1,
-                    updated_ns,
-                    bytes_acked: None,
-                },
-                None,
-            )?;
+                .await?;
+            let Some(row) = consumer_registration(
+                &consumer.consumer_id,
+                stored.as_ref().map(|r| &r.record),
+                mandatory,
+                classes,
+                updated_ns,
+            )?
+            else {
+                return Ok(false);
+            };
+            self.put_if_revision(consumer, &row, None)?;
             Ok(true)
         }
     }
