@@ -52,14 +52,23 @@ def upload_files():
     return files
 
 
+def _reproducible(info):
+    """R37 (2), nv-stx's condition: the upload tar is reproducible byte for byte: fixed mtime, uid and gid 0, no
+    owner names; only the file mode is the tree's. USTAR format (no pax timestamps); entries are added sorted."""
+    info.mtime = 0
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
 def make_tar(files):
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        for rel in files:
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for rel in sorted(files):
             p = REPO / rel
             if p.stat().st_size < 200 and p.read_bytes().startswith(b"version https://git-lfs"):
                 raise SystemExit(f"{rel} is a Git LFS pointer, not content: run git lfs pull first")
-            tar.add(str(p), arcname=rel, recursive=False)
+            tar.add(str(p), arcname=rel, recursive=False, filter=_reproducible)
     return buf.getvalue()
 
 
