@@ -2877,6 +2877,8 @@ async fn s43_a_sealed_4_2_stripe_names_its_keys_and_reads_back_after_a_rewrap() 
     )
     .unwrap();
     assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap(), "coded");
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     let mut rids = EcIds(Ids(0xC9, 0));
     for w in body.chunks(1 << 20) {
         s.write(w, &mut rids).await.unwrap();
