@@ -1289,6 +1289,7 @@ async fn s23_fenced_read_with_locks(
         context: context.clone(),
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
     put_owned(raw, &owner, bk.clone(), &record(BucketState::Active)).await?;
@@ -6201,6 +6202,7 @@ async fn s9_read_policy_state(auth: &TikvAuthority, raw: &TransactionClient) -> 
             context: ctx.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     )
     .await?;
@@ -6533,6 +6535,7 @@ async fn s13_exec_reads(auth: &TikvAuthority, raw: &TransactionClient) -> Result
             context: ctx(b)?.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         })
     };
     let stripe0 = |s: &NamespaceScope| {
@@ -7914,6 +7917,7 @@ async fn s34_size_index_search(
             context: ctx.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     )
     .await?;

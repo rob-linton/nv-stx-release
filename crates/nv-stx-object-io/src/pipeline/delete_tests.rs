@@ -44,6 +44,7 @@ fn seed_bucket_with(md: &Mem, ctx: &RequestContext, versioning: Versioning, fiel
         context: b.to_cbe_vec(),
         provider_attachment: field64,
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
     let key = BucketRecordKey { bucket: b.bucket }.encode(&scope).unwrap();

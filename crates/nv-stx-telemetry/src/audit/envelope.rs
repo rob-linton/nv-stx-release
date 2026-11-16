@@ -339,6 +339,7 @@ const DETAILS: Shape = Shape {
         (kinds::BAK_DESTINATION_GRANTED, &MGT_MEMBER),
         (kinds::MGT_NAMESPACE_LIMITS_UPDATED, &MGT_MEMBER),
         (kinds::MGT_DEV_FAULT, &MGT_MEMBER),
+        (kinds::MGT_BUCKET_INTEGRITY_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -451,6 +452,7 @@ fn member_number(d: &Details) -> u32 {
         Details::BakDestinationGranted(_) => kinds::BAK_DESTINATION_GRANTED,
         Details::MgtNamespaceLimitsUpdated(_) => kinds::MGT_NAMESPACE_LIMITS_UPDATED,
         Details::MgtDevFault(_) => kinds::MGT_DEV_FAULT,
+        Details::MgtBucketIntegrityUpdated(_) => kinds::MGT_BUCKET_INTEGRITY_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -1216,6 +1218,19 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
         Details::MgtDevFault(m) => {
             common_ok(m.common.as_ref())?;
             mgt_dev_fault_ok(m)
+        }
+        Details::MgtBucketIntegrityUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            // SEAM-18 INV-TEL-43: the old and new generations; a bucket policy generation starts at 1, and a write
+            // either advances it by one or (already in the asked state) leaves it
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(
+                m.to_generation == m.from_generation
+                    || m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // the key's 8-byte fingerprint (SEAM-20 §3.16), never the key
+            ensure(m.key_fingerprint.len() == 8, "details.key_fingerprint")
         }
         Details::MgtAccountCreated(m) | Details::MgtAccountDisabled(m) => {
             common_ok(m.common.as_ref())?;

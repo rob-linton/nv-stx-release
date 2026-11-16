@@ -578,6 +578,7 @@ fn bucket_row(mem: &Mem) {
         context: ctx_bytes,
         provider_attachment: Vec::new(),
         folders_ever: false,
+        require_whole_sha256: false,
     };
     put_row(mem, &BucketRecordKey { bucket: bucket() }, &b);
 }

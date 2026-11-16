@@ -2434,6 +2434,8 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ),
     ("namespaces.limits.get", "LimitsView"),
     ("namespaces.limits.update", "LimitsWritten"),
+    ("namespaces.buckets.integrity.get", "BucketIntegrityView"),
+    ("namespaces.buckets.integrity.update", "BucketIntegrityView"),
     ("namespaces.observability.racks.read", "RacksSnapshot"),
     ("namespaces.usage.get", "UsageView"),
     ("tenants.limits.get", "LimitsView"),

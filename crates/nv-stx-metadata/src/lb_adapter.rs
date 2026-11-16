@@ -1908,6 +1908,12 @@ pub struct PolicyStateAnswer {
     /// it as a creation (`FILE_ADD_FILE` on the parent, no owner) while still pinning that generation. True only beside
     /// `Some(EvaluatedSelection::Version(_))`; false for an object version and from a broker before the field.
     pub evaluated_delete_marker: bool,
+    /// (q143 PR 3, wire field 16 `bucket_requires_whole_sha256`; SEAM-03 owners nv-stx and nv-stx5) The answered
+    /// bucket's `BucketRecord.require_whole_sha256`, read in this snapshot: nv-stx-lb then gives every PUT into the
+    /// bucket a SHA-256 permit or refuses it, never a CRC-32C one. True only beside `bucket`; false for no answered
+    /// bucket and from a broker before the field. The integrity choice stays the lb's alone; storage does not enforce
+    /// the bucket flag.
+    pub bucket_requires_whole_sha256: bool,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1943,6 +1949,14 @@ impl PolicyStateAnswer {
             return Err(ShapeReject::shape(
                 OP,
                 "a bucket context for a request that named no bucket",
+            ));
+        }
+        // SEAM-03 INV-MD-34: (q143 PR 3) the integrity flag describes the answered bucket's record, so it travels only
+        // with an answered bucket, never with a concealed one
+        if self.bucket_requires_whole_sha256 && self.bucket.is_none() {
+            return Err(ShapeReject::shape(
+                OP,
+                "bucket_requires_whole_sha256 without an answered bucket",
             ));
         }
         // SEAM-14 OD-AUZ-28: only a folder record may be absent; every other guard record exists by construction

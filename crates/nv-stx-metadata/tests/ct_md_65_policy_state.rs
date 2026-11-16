@@ -204,6 +204,7 @@ fn answer(guards: Vec<(PolicyGuardKey, GuardRead)>) -> PolicyStateAnswer {
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        bucket_requires_whole_sha256: false,
     }
 }
 
@@ -266,6 +267,7 @@ fn ct_md_65_policy_state_answer_bucket_only_when_named() {
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        bucket_requires_whole_sha256: false,
     };
     // PRESERVE: a named bucket answered with its context, or with `None` when the name is not a bucket here
     assert!(with(Some(ctx.clone())).check_against(&named).is_ok());
@@ -312,6 +314,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
             caller_is_owner: None,
             evaluated_selection: None,
             evaluated_delete_marker: false,
+            bucket_requires_whole_sha256: false,
         }
     };
     let doc: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
@@ -393,6 +396,7 @@ fn ct_md_65_policy_state_bucket_policy_d13() {
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        bucket_requires_whole_sha256: false,
     };
     assert!(a.check_against(&other).is_ok());
     // the document is never rendered
@@ -513,6 +517,7 @@ fn ct_md_65_policy_state_owners() {
             caller_is_owner: None,
             evaluated_selection: None,
             evaluated_delete_marker: false,
+            bucket_requires_whole_sha256: false,
         }
     };
     // PRESERVE: an owned bucket with its owner, with and without a namespace owner
@@ -565,6 +570,7 @@ fn ct_md_65_policy_state_bucket_versioning() {
         caller_is_owner: None,
         evaluated_selection: None,
         evaluated_delete_marker: false,
+        bucket_requires_whole_sha256: false,
     };
     for v in [
         Versioning::Unversioned,

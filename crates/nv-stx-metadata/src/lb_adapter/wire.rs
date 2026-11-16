@@ -264,6 +264,10 @@ pub mod pb {
         /// beside field 13.
         #[prost(bool, tag = "15")]
         pub evaluated_delete_marker: bool,
+        /// q143 PR 3: the answered bucket's `require_whole_sha256`; explicit presence, so an encoded `false` is seen and
+        /// refused. Written only as `Some(true)`.
+        #[prost(bool, optional, tag = "16")]
+        pub bucket_requires_whole_sha256: Option<bool>,
     }
 
     /// S4.7 task 3 (the M1 pin): `PolicyStateAnswer`'s `oneof evaluated`. A generation is not secret; `Debug` shows it.
@@ -1309,6 +1313,9 @@ pub fn encode_policy_state_answer(
             EvaluatedSelection::NoVersion => pb::Evaluated::EvaluatedNone(true),
         }),
         evaluated_delete_marker: a.evaluated_delete_marker,
+        // SEAM-03 INV-MD-38: (q143 PR 3) written only when true, so an unflagged answer is byte-identical to one from a
+        // broker before field 16
+        bucket_requires_whole_sha256: a.bucket_requires_whole_sha256.then_some(true),
     }))
 }
 
@@ -1512,6 +1519,19 @@ pub fn decode_policy_state_answer(
         // SEAM-03 INV-MD-38: (S4.7 folder ACL, the SEAM-14 owner's ruling) true only beside field 13, which
         // `check_against` holds; absent (an older broker) is false, an object version
         evaluated_delete_marker: w.evaluated_delete_marker,
+        // SEAM-03 INV-MD-38: (q143 PR 3) absent is false (a bucket without the flag, or a broker before field 16); an
+        // encoded false is non-canonical and refused, never read as false; `check_against` holds true to an answered
+        // bucket
+        bucket_requires_whole_sha256: match w.bucket_requires_whole_sha256 {
+            None => false,
+            Some(true) => true,
+            Some(false) => {
+                return Err(reject(
+                    OP_POLICY,
+                    "bucket_requires_whole_sha256 is encoded false",
+                ));
+            }
+        },
     };
     a.check_against(request)?;
     Ok(a)

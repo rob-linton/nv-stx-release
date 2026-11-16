@@ -1001,3 +1001,7 @@ mod role_binding_admin;
 // S4.21: the evaluate's namespace authorization read (purpose 28), on these fixtures
 #[path = "namespace_authz_tests.rs"]
 mod namespace_authz;
+
+// q143 PR 3: the root's bucket-integrity read and write (purpose 36), on these fixtures
+#[path = "bucket_integrity_tests.rs"]
+mod bucket_integrity;

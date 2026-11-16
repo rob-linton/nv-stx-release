@@ -634,6 +634,14 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_bucket_integrity_updated":
+        # q143 PR 3: the bucket policy generation read (>= 1) and the one after (+1, or equal when nothing changed),
+        # and the request key's 8-byte fingerprint, never the key
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t in (f, f + 1), "details.to_generation")
+        need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
     elif name == "mgt_dev_fault":
         # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
         # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
@@ -995,6 +1003,9 @@ K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x000900
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
 K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
+# q143 PR 3: PUT /v1/namespaces/{namespace_id}/buckets/{bucket_id}/integrity's T1 record, action 118 (SEAM-17 MGT
+# audit_code)
+K_BUCKET_INTEGRITY_UPDATED, BUCKET_INTEGRITY_UPDATE = 0x00070017, 118
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1696,6 +1707,19 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # q143 PR 3: CP-019 sets a bucket's "requires whole SHA-256" setting, its policy generation 1 -> 2, its T1 record the
+    # write transaction's own audit.required event in outbox partition 0; actor the dispatch's principal, target the
+    # bucket
+    ev = base(84, K_BUCKET_INTEGRITY_UPDATED)
+    ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
+              source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
+              actor={"principal": {"principal_id": PRINCIPAL}},
+              target={"scope": dict(profile_ns), "resource_kind": "bucket", "resource_id": BUCKET},
+              action=BUCKET_INTEGRITY_UPDATE, request_id=REQ, trace_id=REQ)
+    ev["details"] = {"mgt_bucket_integrity_updated": {
+        "common": common("namespaces.buckets.integrity.update", origin=2), "from_generation": 1,
+        "to_generation": 2, "require_whole_sha256": True, "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
+    g["kind-mgt-bucket-integrity-updated"] = ev
     # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
     # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
     # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
@@ -2143,6 +2167,17 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # q143 PR 3: a bucket-integrity record skipping a generation, reading generation 0, or carrying anything but the
+    # key's 8-byte fingerprint
+    bil = "mgt_bucket_integrity_updated"
+    mutate("refuse-bucket-integrity-skipped-generation", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.to_generation)", lambda e: e["details"][bil].update(to_generation=3))
+    mutate("refuse-bucket-integrity-generation-0", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.from_generation)",
+           lambda e: e["details"][bil].update(from_generation=0, to_generation=0))
+    mutate("refuse-bucket-integrity-key-not-fingerprint", "kind-mgt-bucket-integrity-updated",
+           "Invalid(details.key_fingerprint)",
+           lambda e: e["details"][bil].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
     # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
     # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
     for n, pair, field, value in (

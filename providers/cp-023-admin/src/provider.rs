@@ -195,6 +195,12 @@ pub fn route(
             &request, forward,
         )));
     }
+    // q143 PR 3: one bucket's integrity setting; the owner decision is CP-019's, behind the same pre-check
+    if crate::bucket_integrity::serves(&request.operation) {
+        return Ok(prost::Message::encode_to_vec(
+            &crate::bucket_integrity::route(&request, &TenantHomePrecheck, forward),
+        ));
+    }
     // S5.8 slice 1 part F: the S/ingress-groups reads
     if crate::ingress_groups::serves(&request.operation) {
         return Ok(prost::Message::encode_to_vec(

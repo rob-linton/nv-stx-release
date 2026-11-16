@@ -167,6 +167,7 @@ fn seed_bucket_with(
             context: bucket_ctx(id).to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever,
+            require_whole_sha256: false,
         },
     );
     let k = PolicyStripeKey {

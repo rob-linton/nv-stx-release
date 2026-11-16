@@ -687,6 +687,7 @@ fn put_bucket_record(m: &mut MemPolicyStore, owner: &NamespaceScope, b: BucketId
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
 }
@@ -2821,6 +2822,7 @@ fn with_bucket_record(mut m: MemPolicyStore, versioning: Versioning) -> MemPolic
             context: context.to_cbe_vec(),
             provider_attachment: Vec::new(),
             folders_ever: false,
+            require_whole_sha256: false,
         },
     );
     m

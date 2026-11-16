@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod billing;
+// q143 PR 3: one bucket's integrity setting (`get`, `update`)
+pub mod bucket_integrity;
 // S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
 pub mod ingress_groups;
 pub mod limits;

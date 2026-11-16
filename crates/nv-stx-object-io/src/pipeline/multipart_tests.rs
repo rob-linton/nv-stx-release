@@ -88,6 +88,7 @@ fn seed_bucket_lock(
         context: b.to_cbe_vec(),
         provider_attachment: field64,
         folders_ever: false,
+        require_whole_sha256: false,
     };
     let k = BucketRecordKey { bucket: b.bucket }
         .encode(&scope(ctx))

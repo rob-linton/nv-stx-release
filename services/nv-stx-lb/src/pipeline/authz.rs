@@ -1156,6 +1156,9 @@ pub(crate) struct Decided {
     /// S4.6 slice 2: the bucket's stored versioning state, from the same read (SEAM-03 `PolicyStateAnswer` field 7).
     /// Only GetBucketVersioning renders it.
     pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
+    /// q143 PR 3: the bucket requires the whole SHA-256 (SEAM-03 `PolicyStateAnswer` field 16, from the same read): a
+    /// PutObject into it gets a SHA-256 permit, never CRC-32C ([`super::whole_sha`]).
+    pub(crate) bucket_requires_whole_sha256: bool,
     /// S4.6 Object Lock slice 2: the request asked for the GOVERNANCE bypass AND the second decision
     /// ([`governance_bypass_allowed`]) allowed `s3:BypassGovernanceRetention` on the same snapshot: the kernel's
     /// acceptance of that decision. Only with it is the write's token issued with `RETENTION_BYPASS`
@@ -1789,6 +1792,7 @@ pub(crate) fn decide_marked(
             .as_ref()
             .and_then(|p| p.document.clone()),
         bucket_versioning: answer.bucket_versioning,
+        bucket_requires_whole_sha256: answer.bucket_requires_whole_sha256,
         // S4.7 task 3: whenever the answer carried a usable field 13 (a GET, HEAD, copy source or lineage source)
         evaluated_selection: parts.windows.and_then(|w| owner_pin(w.ask, answer).1),
     })

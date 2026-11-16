@@ -616,6 +616,14 @@ pub(crate) fn outer_request(
                 .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
             (chain, Some(("policy_id", p.to_text())))
         }
+        // (q143 PR 3) the bucket-integrity rows' `{bucket_id}` rides as field 6 the same way: a text that is no BucketId
+        // is the concealed not-found here, and a bucket of another namespace is CP-019's (concealed in its read)
+        [("namespace_id", ns), ("bucket_id", b)] => {
+            let chain = namespace_chain(ns)?;
+            let b = nv_stx_types::id::BucketId::parse_text(b)
+                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?;
+            (chain, Some(("bucket_id", b.to_text())))
+        }
         // SEAM-03 INV-MD-02: (WP-D3-19 task 2) a tenant row acts on the session's own home tenant only; a foreign,
         // unparseable or missing tenant is the same AUZ_DENIED, never a hint of which tenants exist
         [("tenant_id", t)] => {

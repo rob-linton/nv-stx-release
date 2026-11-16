@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 458775, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 655372, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -666,6 +666,9 @@ pub mod audit_details {
         /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
         #[prost(message, tag = "458774")]
         MgtDevFault(super::MgtDevFault),
+        /// 0x00070017 `mgt.bucket.integrity_updated` (SEAM-17; q143 PR 3).
+        #[prost(message, tag = "458775")]
+        MgtBucketIntegrityUpdated(super::MgtBucketIntegrityUpdated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -1031,6 +1034,28 @@ pub struct MgtNamespaceLimitsUpdated {
     pub to_generation: u64,
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtBucketIntegrityUpdated` (q143 PR 3): a bucket's "requires whole SHA-256" setting was set or cleared, committed by
+/// CP-019 in the write's own transaction (T1). The bucket is the event's target; the key's fingerprint, never the
+/// `Idempotency-Key`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtBucketIntegrityUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// The bucket policy generation the write read (>= 1).
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// `from_generation + 1`, or `from_generation` when the bucket was already in the asked state.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// The asked setting.
+    #[prost(bool, tag = "4")]
+    pub require_whole_sha256: bool,
+    /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "5")]
     pub key_fingerprint: Vec<u8>,
 }
 
