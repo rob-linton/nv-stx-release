@@ -1220,7 +1220,7 @@ async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_
             s.write(&body, &mut rids).await.unwrap();
             let ready = s.finish().unwrap();
             if referenced {
-                let sha = *ready.sha256();
+                let sha = *ready.sha256().expect("whole digest");
                 let verdict = ready
                     .verdict(
                         CommitId::from_bytes([0x61; 16]).unwrap(),
