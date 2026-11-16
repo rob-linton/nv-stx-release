@@ -1140,7 +1140,7 @@ fn start_client(cfg: &config::LbConfig, start: &Start) -> u8 {
             let _final = serve::close(&mut connections, metering.as_deref()).await;
             match ended {
                 Some(h) => h,
-                // SEAM-25 §3.9 rule 3: (S4.20) the final flush ran on live sessions; now they stop, as before
+                // §3.9 rule 3 (SEAM-25, S4.20): the final flush ran on live sessions; now they stop, as before
                 None => {
                     let _ = stop_tx.send(true);
                     supervise.await

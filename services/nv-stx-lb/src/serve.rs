@@ -565,7 +565,7 @@ pub(crate) async fn close(
     };
     let sealed = m.drain();
     if m.appends() {
-        // SEAM-25 §3.9 rule 3: the `final` checkpoints go out before the process ends, within a bound
+        // §3.9 rule 3 (SEAM-25): the `final` checkpoints go out before the process ends, within a bound
         match tokio::time::timeout(FINAL_FLUSH_TIMEOUT, m.flush()).await {
             Ok(f) => tracing::info!(
                 scope = "node",

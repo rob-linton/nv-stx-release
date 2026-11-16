@@ -305,7 +305,7 @@ impl LbMetering {
                         );
                     }
                     Err(AppendError::OverFrame) => {
-                        // SEAM-08 OD-RPC-19 (a): one frame, never split; kept, and the namespace stops here
+                        // SEAM-08 OD-RPC-19: (a) one frame, never split; kept, and the namespace stops here
                         out.kept = out.kept.saturating_add(1);
                         tracing::error!(
                             scope = "namespace",
