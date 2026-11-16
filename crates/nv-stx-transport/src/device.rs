@@ -10,9 +10,9 @@
 //! `nv_stx_buffer_seal::BufferSeal`. Only crates with a direct dependency on `nv-stx-buffer-seal` can name that type,
 //! and SEAM-01 `[first-party.confined]` allows exactly this crate and `nv-stx-kernel-buffers`. So the two
 //! implementations are this crate's [`HeapWindow`] and the kernel's `ExposedSlot`, and a new one needs SEAM-09 owner
-//! review. A foreign implementation does not compile:
+//! review. A foreign implementation does not compile (E0046: the missing `sealed`, which it cannot write):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0046
 //! struct Mine(Vec<u8>);
 //! impl nv_stx_transport::device::DeviceWindow for Mine {
 //!     fn window(&mut self) -> std::ptr::NonNull<[u8]> {
