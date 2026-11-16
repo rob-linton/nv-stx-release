@@ -691,7 +691,7 @@ async fn route<S: AsyncRead + Unpin>(
             return Answer::Unauthenticated(code);
         }
     };
-    // WP-D3-14 task 5: the officer unseal share checks node.admin and the KMS role before it reads its secret body
+    // WP-D3-14 task 5: the officer unseal share checks its role and the KMS role before it reads its secret body
     if super::kms_unseal::is_route(&head) {
         return super::kms_unseal::route(s, head, &session, host, request).await;
     }
@@ -1138,7 +1138,7 @@ fn readiness_with<C>(host: &ClaimHost, installed: C) -> Option<discovery::Readin
 }
 
 /// Whether the node is in development now (the development state machine's mode; production without one).
-fn in_development(host: &ClaimHost) -> bool {
+pub(crate) fn in_development(host: &ClaimHost) -> bool {
     host.devmode
         .as_deref()
         .is_some_and(|d| d.state().mode == nv_stx_config::devmode::NodeMode::Development)

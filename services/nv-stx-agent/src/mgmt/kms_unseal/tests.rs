@@ -67,17 +67,56 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// A host over a fresh journal under `d`, with `end` as its KMS end (`None`: not a KMS card).
-fn host(d: &Path, end: Option<Arc<dyn KmsUnseal>>) -> Arc<ClaimHost> {
+/// The node's mode as the host sees it.
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    /// No development state machine: production.
+    NoMachine,
+    /// A development state machine in production (never enabled).
+    Production,
+    /// A development state machine enabled by node-root: development.
+    Development,
+}
+
+/// A host over a fresh journal under `d`, with `end` as its KMS end (`None`: not a KMS card), in `mode`.
+fn host_in(d: &Path, end: Option<Arc<dyn KmsUnseal>>, mode: Mode) -> Arc<ClaimHost> {
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
         Store::open_settled(&d.join("journal"), *node().as_bytes()).unwrap(),
     ));
-    Arc::new(
+    let dev = match mode {
+        Mode::NoMachine => None,
+        Mode::Production | Mode::Development => {
+            let card = crate::devmode::tests::dev_card(&d.join("dev"), true);
+            if matches!(mode, Mode::Development) {
+                card.dev
+                    .enable(
+                        crate::devmode::tests::ROOT,
+                        &crate::devmode::tests::request(Some("area")),
+                    )
+                    .unwrap();
+            }
+            Some(Arc::clone(&card.dev))
+        }
+    };
+    let h = Arc::new(
         ClaimHost::open(j, node(), 1_762_400_000_000)
             .unwrap()
             .0
-            .with_kms_unseal(end),
-    )
+            .with_kms_unseal(end)
+            .with_devmode(dev),
+    );
+    assert_eq!(
+        crate::mgmt::session::in_development(&h),
+        matches!(mode, Mode::Development),
+        "{mode:?}"
+    );
+    h
+}
+
+/// The host of the tests that submit as the administrator: in development mode, where the SEAM-17 owner's interim
+/// admits `node.admin` (the role tests use [`host_in`] for production).
+fn host(d: &Path, end: Option<Arc<dyn KmsUnseal>>) -> Arc<ClaimHost> {
+    host_in(d, end, Mode::Development)
 }
 
 /// The status, the head and the body bytes of one answer from `serve` on a duplex.
@@ -159,24 +198,81 @@ struct Callers {
     restricted: String,
     admin: String,
     read_only: String,
+    operator: String,
+    officer: String,
+}
+
+/// Creates the node-local account `login` holding `role` through `POST /v1/system/accounts` as `admin`.
+fn account(h: &Arc<ClaimHost>, admin: &str, login: &str, role: &str, key: &str) {
+    let body = format!(r#"{{"login":"{login}","password":"{PW}","roles":["{role}"]}}"#);
+    let req = format!(
+        "POST /v1/system/accounts HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
+         idempotency-key: {key}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, body) = ask(h, req.as_bytes());
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+}
+
+/// A `node.kms-officer` account `officer`, written straight to the account store: the route that grants the role (the
+/// unseal manifest, SEAM-14 §3.19) is not built, and `POST /v1/system/accounts` refuses it by design. The record is
+/// the node-local account record any login reads (its role from `NODE_LOCAL_ROLES`).
+pub(crate) fn officer_account(h: &Arc<ClaimHost>) {
+    use nv_stx_auth::local::{LoginName, SecretBytes};
+    use nv_stx_types::id::{CredentialId, PrincipalId};
+    let mut e = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
+    let mut account = nv_stx_auth::node::accounts::new_account(
+        LoginName::new("officer").unwrap(),
+        &SecretBytes::submitted(PW.as_bytes()),
+        &["node.operator".to_owned()],
+        PrincipalId::generate(&mut e).unwrap(),
+        CredentialId::generate(&mut e).unwrap(),
+        h.realm,
+        h.password_policy(),
+    )
+    .unwrap();
+    account.roles = vec![KMS_OFFICER_ROLE.to_owned()];
+    let audit = crate::mgmt::session_audit::record(
+        *h.node.as_bytes(),
+        1_762_400_000_000_000_000,
+        *account.record.principal_id.as_bytes(),
+        [7; 16],
+        crate::mgmt::session_audit::SessionEvent::Created,
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.create_account(account, audit).unwrap(),
+        crate::bootstrap_store::AccountWrite::Written
+    );
 }
 
 fn callers(h: &Arc<ClaimHost>) -> Callers {
     let restricted = claim(h);
     let admin = login(h, "admin");
-    let body = format!(r#"{{"login":"viewer","password":"{PW}","roles":["node.read-only"]}}"#);
-    let req = format!(
-        "POST /v1/system/accounts HTTP/1.1\r\nhost: node\r\nauthorization: {admin}\r\n\
-         idempotency-key: ik_unseal_account_00000001\r\ncontent-length: {}\r\n\r\n{body}",
-        body.len()
+    account(
+        h,
+        &admin,
+        "viewer",
+        "node.read-only",
+        "ik_unseal_account_00000001",
     );
-    let (status, body) = ask(h, req.as_bytes());
-    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    account(
+        h,
+        &admin,
+        "operator",
+        "node.operator",
+        "ik_unseal_account_00000002",
+    );
+    officer_account(h);
     let read_only = login(h, "viewer");
+    let operator = login(h, "operator");
+    let officer = login(h, "officer");
     Callers {
         restricted,
         admin,
         read_only,
+        operator,
+        officer,
     }
 }
 
@@ -319,7 +415,7 @@ fn unseal_share_deny_an_oversize_or_empty_body_before_the_kms() {
             max_bytes: u32::try_from(MAX_SHARE).unwrap()
         }
     );
-    assert_eq!(row.roles, &["node.admin"]);
+    assert_eq!(row.roles, &[KMS_OFFICER_ROLE]);
     assert!(!row.channel_delegable);
     let d = tmp("bounds");
     let rec = Recorder::answering(Ok(progress(
@@ -821,4 +917,78 @@ fn unseal_share_a_refused_or_unanswered_submission_writes_its_outcome() {
     }
     assert_eq!(Submitted::Unavailable.word(), "dependency_unavailable");
     assert_eq!(Submitted::Unreadable.word(), "answer_invalid");
+}
+
+/// ALLOW (the SEAM-17 owner's ruling on #2723, 16 November 2026): a `node.kms-officer` account submits in production
+/// (no development state machine, and one never enabled) and in development; the administrator submits only in
+/// development (the interim). Each allowed share reaches the KMS exactly once and is audited with its submitter.
+#[test]
+fn unseal_share_allow_a_kms_officer_in_either_mode_and_an_admin_only_in_development() {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    for mode in [Mode::NoMachine, Mode::Production, Mode::Development] {
+        let d = tmp(&format!("roles-allow-{mode:?}"));
+        let rec = Recorder::answering(Ok(progress(1, 3, SealState::Sealed, UnsealRefusal::None)));
+        let h = host_in(&d.0, Some(rec.clone() as Arc<dyn KmsUnseal>), mode);
+        let c = callers(&h);
+        let (status, body) = ask(&h, &post(Some(&c.officer), &share()));
+        assert_eq!(status, 200, "{mode:?}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(rec.seen().len(), 1, "{mode:?}");
+        let officer = h
+            .store
+            .accounts()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.login.as_str() == "officer")
+            .unwrap();
+        assert_eq!(officer.roles, vec![KMS_OFFICER_ROLE.to_owned()]);
+        let records = unseal_records(&h);
+        assert_eq!(records.len(), 1, "{mode:?}");
+        let Some(A::Principal(actor)) = records[0].1.actor.as_ref().and_then(|a| a.actor.clone())
+        else {
+            panic!("{mode:?}: not a principal actor");
+        };
+        assert_eq!(
+            actor.principal_id,
+            officer.record.principal_id.as_bytes().to_vec()
+        );
+        if matches!(mode, Mode::Development) {
+            let (status, _) = ask(&h, &post(Some(&c.admin), &share()));
+            assert_eq!(status, 200, "the interim: an administrator in development");
+            assert_eq!(rec.seen().len(), 2);
+            assert_eq!(unseal_records(&h).len(), 2);
+        }
+    }
+}
+
+/// DENY (the SEAM-17 owner's ruling on #2723; SEAM-14 INV-AUZ-13): `node.operator` and `node.read-only` are 403
+/// `AUZ_DENIED` in either mode, and `node.admin` is 403 in production (no development state machine, or one never
+/// enabled): each before a byte of the body is read, nothing reaches the KMS, no audit record, no share byte in the
+/// answer. ALLOW on the same production host: the officer's share is sent.
+#[test]
+fn unseal_share_deny_operator_read_only_and_a_production_admin_sends_nothing() {
+    for mode in [Mode::NoMachine, Mode::Production, Mode::Development] {
+        let d = tmp(&format!("roles-deny-{mode:?}"));
+        let rec = Recorder::answering(Ok(progress(1, 3, SealState::Sealed, UnsealRefusal::None)));
+        let h = host_in(&d.0, Some(rec.clone() as Arc<dyn KmsUnseal>), mode);
+        let c = callers(&h);
+        let mut refused = vec![("operator", &c.operator), ("read-only", &c.read_only)];
+        if !matches!(mode, Mode::Development) {
+            refused.push(("admin in production", &c.admin));
+        }
+        for (who, bearer) in refused {
+            let (status, body) = ask(&h, &post(Some(bearer), &share()));
+            assert_eq!(
+                (status, code(&body).as_str()),
+                (403, "AUZ_DENIED"),
+                "{mode:?}: {who}"
+            );
+            assert!(!leaks(&body, &share()), "{mode:?}: {who}");
+        }
+        assert!(rec.seen().is_empty(), "{mode:?}: nothing reached the KMS");
+        assert!(unseal_records(&h).is_empty(), "{mode:?}: no submission");
+        // ALLOW
+        let (status, _) = ask(&h, &post(Some(&c.officer), &share()));
+        assert_eq!(status, 200, "{mode:?}");
+        assert_eq!(rec.seen().len(), 1, "{mode:?}");
+    }
 }

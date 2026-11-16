@@ -4,9 +4,11 @@
 //! admin op `0x0121`) over the KMS supervisor socket and answers the KMS's `UnsealProgress` as JSON
 //! ([`nv_stx_mgmt_api::kms::UnsealProgressView`]). Never the share.
 //!
-//! - **Who.** A normal operator session at node authority holding `node.admin` (the registry row's roles), checked
-//!   before a byte of the body is read: no session is 401, the claim's restricted session or an account without the
-//!   role 403 `AUZ_DENIED`. Never a service caller's client certificate (that is the KmsAdmin relay's,
+//! - **Who.** A normal session at node authority holding `node.kms-officer` (the registry row's role); as an interim
+//!   (the SEAM-17 owner's ruling of 16 November 2026, until the unseal manifest grants the officer role), also
+//!   `node.admin`, but only while the node is in development mode. Checked before a byte of the body is read: no
+//!   session is 401; the claim's restricted session, `node.operator`, `node.read-only`, or `node.admin` in production
+//!   is 403 `AUZ_DENIED`. Never a service caller's client certificate (that is the KmsAdmin relay's,
 //!   `super::kms_relay`), never over the console channel (the row is not channel-delegable).
 //! - **Where.** Only when this node runs the KMS role (`ClaimHost::kms_unseal` attached at start, as the relay). Off a
 //!   KMS card the route answers as absent: 401 without a session, 403 without the role, the concealed 404 with it (a
@@ -38,13 +40,15 @@
 //!   does not match the commitment, ...) is the KMS's and is answered 200 with its `refusal` word.
 //!
 //! **Interim, owed:** the KMS's own K1 records of the ceremony (`kms.unseal.share_received`, SEAM-22) are its to write;
-//! this J1 record is the node's account of who submitted what outcome. The seam documents name the route `S/kms/members/{member_id}/unseal-shares` with role `node.kms-officer`; this slice
-//! serves the member-local route without a member ID under `node.admin`, the node role the agent can gate today.
+//! this J1 record is the node's account of who submitted what outcome. The seam documents name the route
+//! `S/kms/members/{member_id}/unseal-shares`; this member-local path without a member ID is the SEAM-17 owner's ruled
+//! interim (16 November 2026): the member is this card's own KMS, and no member ID crosses the kms-proto request.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_auth::local::StoreError;
+use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_errors::{err, tel};
 use nv_stx_kms_proto::admin::{
     AdminOp, AdminRequest, Body, MAX_SHARE, SealState, SubmitUnsealShare, UnsealProgress,
@@ -66,6 +70,8 @@ use nv_stx_auth::session::VerifiedSession;
 /// `action` of `kms.unseal.share_submitted`: SEAM-17's MGT audit_code 116, `system.kms.unseal_shares.create` (the
 /// registry row's `audit_code`).
 pub(crate) const ACTION_UNSEAL_SHARES_CREATE: u32 = 116;
+/// The registry row's role (SEAM-14 §3.19 `node.kms-officer`).
+pub(crate) const KMS_OFFICER_ROLE: &str = "node.kms-officer";
 
 /// The bound on the unseal connection's send and receive: inside the request deadline (`listener::HEAD_TIMEOUT`).
 const UNSEAL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -143,6 +149,19 @@ impl KmsUnseal for SupervisorUnseal {
     }
 }
 
+/// The roles that may submit a share on `host` now: the registry row's [`KMS_OFFICER_ROLE`], and, as an interim,
+/// `node.admin` while the node is in development mode (never in production).
+fn roles(host: &ClaimHost) -> &'static [&'static str] {
+    // per SEAM-22 §3.19 and SEAM-14 §3.19, node.kms-officer is granted "only on a KMS card from the unseal manifest"
+    // (nv-stx-auth node/accounts.rs), which is not built yet; until it is, the SEAM-17 owner's ruling of 16 November
+    // 2026 admits node.admin in development mode only, so a production card takes the officer role alone
+    if super::session::in_development(host) {
+        &[KMS_OFFICER_ROLE, NODE_ADMIN_ROLE]
+    } else {
+        &[KMS_OFFICER_ROLE]
+    }
+}
+
 /// Whether `head` is this route's request: `POST` on exactly [`UNSEAL_SHARES_PATH`] (a query string is not it).
 pub(crate) fn is_route(head: &Head) -> bool {
     head.method == "POST" && head.target == UNSEAL_SHARES_PATH
@@ -156,15 +175,15 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     request: &RequestId,
 ) -> Answer {
-    // the role first, before the route's presence and before a byte of the body: a caller without it learns nothing
-    // about whether this is a KMS card
-    if let Err(r) = host.require_node_admin(session) {
-        return Answer::Refused(r);
-    }
-    // the published bound (the row's max_bytes, the codec's MAX_SHARE) by Content-Length, on any card, before a byte of
-    // the body is read
+    // the published bound (the row's max_bytes, the codec's MAX_SHARE) by Content-Length, on any card and for any
+    // verified caller, as every body row's, before a byte of the body is read: it says nothing about this card
     if head.declared > MAX_SHARE {
         return Answer::Refused(Refusal::status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    // the role before the route's presence and before a byte of the body: a caller without it learns nothing about
+    // whether this is a KMS card
+    if let Err(r) = host.require_any_role(session, roles(host)) {
+        return Answer::Refused(r);
     }
     // off a KMS card the route is absent
     let Some(end) = host.kms_unseal.clone() else {
@@ -463,4 +482,4 @@ pub(crate) fn progress_view(bytes: &[u8]) -> Option<UnsealProgressView> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
