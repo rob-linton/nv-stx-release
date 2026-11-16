@@ -3,8 +3,8 @@
 //!
 //! Method numbers (S4.18 T2-0, nv-stx5 as the SEAM-24 owner, 16 November 2026): the kernel's `DISPATCH` methods are
 //! `0x02xx` from `0x0201`, the provider's host methods (`REQUEST`) `0x0211` and up, clear of the `0x01xx` metadata and
-//! repository host methods. `schemas/rpc/bak/recovery.v1.proto` does not exist yet; the message bodies arrive with
-//! T2-1.
+//! repository host methods. The message bodies are `schemas/rpc/bak/recovery.v1.proto` (S4.18 T2-1 subset), mirrored
+//! by [`crate::wire`].
 
 /// The family id offered in the provider's `HELLO`.
 pub const FAMILY_ID: &str = "nv-stx.recovery.v1";

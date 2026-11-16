@@ -2102,6 +2102,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-format",
  "nv-stx-types",
+ "prost 0.14.4",
 ]
 
 [[package]]
