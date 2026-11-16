@@ -4550,6 +4550,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
         md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),
