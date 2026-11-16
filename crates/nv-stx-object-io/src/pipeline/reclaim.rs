@@ -34,8 +34,10 @@
 //! (a later full mark, DEV-3); a segment holding one live record keeps its dead neighbours until compaction (SEAM-04
 //! §3.18 [ARCH], DEV-3 full CP-017); an overwritten version's ObjectVersion, order, release and ManifestPage rows, and
 //! the `Retiring` RecordDirectory rows of an unlinked segment, stay (metadata only; nothing reads them for an object).
-//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a stripe of a chunked
-//! PUT or of a part over one page (kind 6/7 handoffs) is not coded yet (A2, B2), so those paths find no parity.
+//! S4.12 B1: a reclaimed stripe's StripeDescriptor `0x25` row does not stay (it stayed under M3); a part over one page
+//! (kind 7/9 handoffs) is not coded yet (B2), so that path finds no parity. S4.12b A2: a chunked PUT's stripes may span
+//! its chunk groups, so a version's stripes are owned against all its records; an unpublished chunked PUT's staged
+//! stripes (kind 4/6 handoffs) retire their parity with their data, and their `0x25` rows stay, as under M3.
 //! PR-2: an orphan is a record a PUT or UploadPart wrote and never committed (cancelled, failed, or its process
 //! crashed). Residuals: an aborted multipart upload's committed parts keep `Protected` rows and are not reclaimed; a
 //! commit left ambiguous at its request's end that applies later than the grace would find its records gone (TiKV
@@ -56,8 +58,8 @@ use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
     ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
-    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions, VersionReleaseRowKey,
-    Versioned, commit_placed,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{
@@ -406,8 +408,28 @@ impl Obj<'_> {
     }
 }
 
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rule 3): a row a version still holds, `Protected` or
+/// `UnderProtected` (a lost member awaiting repair): retired exactly alike, so a DELETE never leaves an UnderProtected row
+/// behind, and a stripe with one is still live.
+fn held(state: i32) -> bool {
+    state == ProtectionState::Protected as i32 || state == ProtectionState::UnderProtected as i32
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// S4.12b M3 (SEAM-14 owner nv-stx7's ruling M1, 16 November 2026): a scrub context's scope
+/// ([`ScopePurpose::ParityScrub`]) never retires, sweeps, compacts or trims, whatever its caller decided.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scrub scope.
+pub fn refuse_scrub(scope: &MetadataScope) -> Result<(), NvStxError> {
+    // SEAM-03 INV-MD-02: the scrub scope is read-only but for a repair's placement switch
+    if scope.purpose() == ScopePurpose::ParityScrub {
+        return Err(refuse(nv_stx_errors::md::MD_SCOPE_VIOLATION));
+    }
+    Ok(())
 }
 
 /// A scanned record's directory entry, found through its RecordOwner `0x2B` intent (D37 key layout K-2): the intent
@@ -422,8 +444,8 @@ async fn owned_entry<T: GuardedTxn>(
     Ok(owned_entry_keyed(txn, record, lock).await?.map(|(_, e)| e))
 }
 
-/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it).
-async fn owned_entry_keyed<T: GuardedTxn>(
+/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it; S4.12b R1a's repair too).
+pub(super) async fn owned_entry_keyed<T: GuardedTxn>(
     txn: &mut T,
     record: RecordId,
     lock: bool,
@@ -451,6 +473,40 @@ async fn owned_entry_keyed<T: GuardedTxn>(
         txn.get::<RecordDirectoryEntry>(&entry).await?
     };
     Ok(row.map(|r| (entry, r)))
+}
+
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026): `true` when the RecordDirectory entry
+/// of `record` (the torn record's unverified ID) has a placement in `segment` of `allocation` at or past `cut`, the
+/// offset the start scan found torn. Such a tail is corruption, never an incomplete write: the caller alarms and keeps
+/// the bytes. Any row counts, live or retired (fail safe: a kept tail costs space, a cut one loses an answered record).
+///
+/// # Errors
+/// The metadata read's.
+pub async fn torn_tail_referenced<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    record: RecordId,
+    allocation: [u8; 16],
+    segment: [u8; 16],
+    cut: u64,
+) -> Result<bool, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let found = owned_entry_keyed(&mut txn, record, false).await;
+    let _ = txn.rollback().await;
+    Ok(found?.is_some_and(|(_, row)| {
+        row.record
+            .placements
+            .iter()
+            .any(|p| match decode_locator(&p.locator) {
+                Ok(l) => {
+                    l.allocation_id == allocation && l.segment_id == segment && l.offset >= cut
+                }
+                // a locator that does not decode cannot be ruled out: referenced
+                Err(_) => true,
+            })
+    }))
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -861,11 +917,30 @@ async fn version_records<T: GuardedTxn>(
     let Some(groups) = manifest_groups(txn, obj, root).await? else {
         return Ok(None);
     };
+    // S4.12b A2: a chunked PUT's version is an ASSEMBLY over its chunks, one group each, and a stripe of a `k` that does
+    // not divide 16 spans two chunks; the version owns every stripe whose data members are all its records, so each
+    // group's stripes are owned against the version's records, not the group's alone
+    let owners: Vec<RecordId> = groups.groups().flatten().copied().collect();
     let mut stripes = StripeRows::default();
     for g in groups.groups() {
-        stripes.extend(part_stripes(txn, obj, g).await?);
+        stripes.extend(part_stripes(txn, obj, g, &owners).await?);
     }
     Ok(Some((stripes.with_parity(groups.all()), stripes)))
+}
+
+/// `records` (sorted), with, under the cargo feature `ec-provisional`, the parity members of the stripes they complete
+/// ([`part_stripes`]), sorted and deduplicated: S4.12b A2 (review M-2), an unpublished chunked PUT's staged records
+/// ([`retire_staged_chunks`], [`retire_answered_chunks`]). A chunked PUT's stripe commits its descriptor and parity rows
+/// in the chunk of its last data record, after every earlier chunk, so a stripe with a descriptor has all its data
+/// members staged and its parity retires with them; a stripe whose closing chunk never committed has no descriptor (its
+/// parity has no row: an orphan for the sweep).
+async fn with_parity<T: GuardedTxn>(
+    txn: &mut T,
+    obj: Obj<'_>,
+    records: Vec<RecordId>,
+) -> Result<Vec<RecordId>, NvStxError> {
+    let stripes = part_stripes(txn, obj, &records, &records).await?;
+    Ok(stripes.with_parity(records))
 }
 
 /// S4.12 B1: the stripes a retirement found among the records it flips (cargo feature `ec-provisional`; always empty
@@ -897,20 +972,23 @@ impl StripeRows {
 }
 
 /// S4.12 B1: [`StripeRows`] of one group of records (a whole PUT's, or one part's manifest: a version's group, or an
-/// aborted, replaced or unreferenced part); empty without `ec-provisional`.
+/// aborted, replaced or unreferenced part); empty without `ec-provisional`. `owners` are the records a stripe's data
+/// members must all be among for its parity to be added: the group's own, or (S4.12b A2) the whole version's, whose
+/// chunk groups a stripe may span.
 #[cfg_attr(not(feature = "ec-provisional"), allow(clippy::unused_async))]
 async fn part_stripes<T: GuardedTxn>(
     txn: &mut T,
     obj: Obj<'_>,
     records: &[RecordId],
+    owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
     #[cfg(feature = "ec-provisional")]
     {
-        stripe_parity(txn, obj, records).await
+        stripe_parity(txn, obj, records, owners).await
     }
     #[cfg(not(feature = "ec-provisional"))]
     {
-        let _ = (txn, obj, records);
+        let _ = (txn, obj, records, owners);
         Ok(StripeRows::default())
     }
 }
@@ -933,7 +1011,8 @@ fn parity_kept(stripe: &[u8], why: &'static str) {
 /// them. A stripe is one whole PUT or one whole part, so the group's first record's entry decides: no stripe there,
 /// nothing more (one row read for a plain or copied group). Otherwise every record's entry is read, and each distinct
 /// stripe's StripeDescriptor `0x25` row is decoded (as the GET does, `get_ec`); its parity (members `k..k + m`) is added
-/// only when the descriptor names that stripe and every data member (`0..k`) is one of `records`. Anything else is
+/// only when the descriptor names that stripe and every data member (`0..k`) is one of `owners` (the group's own
+/// records, or S4.12b A2 the whole version's: a chunked PUT's stripe may span two chunk groups). Anything else is
 /// warned and its parity left as it is, except a stripe whose descriptor is gone and none of whose records here is
 /// still `Protected`: [`drop_descriptors`] already finished it (a retirement run again).
 #[cfg(feature = "ec-provisional")]
@@ -941,8 +1020,9 @@ async fn stripe_parity<T: GuardedTxn>(
     txn: &mut T,
     obj: Obj<'_>,
     records: &[RecordId],
+    owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
-    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
     use nv_stx_types::id::EcGroupId;
@@ -954,7 +1034,7 @@ async fn stripe_parity<T: GuardedTxn>(
     // the stripe an entry names, and whether the entry is still Protected
     let named = |row: Option<Versioned<RecordDirectoryEntry>>| {
         row.and_then(|r| {
-            let protected = r.record.protection_state == ProtectionState::Protected as i32;
+            let protected = held(r.record.protection_state);
             r.record.stripe.map(|s| (s.stripe_id, protected))
         })
     };
@@ -975,7 +1055,7 @@ async fn stripe_parity<T: GuardedTxn>(
             }
         }
     }
-    let ours: HashSet<[u8; 16]> = records.iter().map(|r| *r.as_bytes()).collect();
+    let ours: HashSet<[u8; 16]> = owners.iter().map(|r| *r.as_bytes()).collect();
     for (raw, protected) in &stripes {
         let Some(id) = <[u8; 16]>::try_from(raw.as_slice())
             .ok()
@@ -999,7 +1079,10 @@ async fn stripe_parity<T: GuardedTxn>(
             }
             continue;
         };
-        let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+        // S4.12b C2b-2: a sealed stripe's descriptor is v2 (tagged). Reclamation reads it as it reads a raw stripe's v1:
+        // from the metadata row this namespace's own publication wrote, freeing parity only when every data member is
+        // one of this group's records (below); the tag guards the read path, which hands out bytes
+        let Ok((d, _tag)) = decode_stripe_descriptor_authenticated(body.record.as_bytes()) else {
             parity_kept(raw, "the descriptor does not decode");
             continue;
         };
@@ -1080,9 +1163,7 @@ async fn drop_descriptors<M: MetadataAuthority>(
                     let row = txn
                         .get_for_update::<RecordDirectoryEntry>(&check.obj().directory(*r))
                         .await?;
-                    if row.is_some_and(|row| {
-                        row.record.protection_state == ProtectionState::Protected as i32
-                    }) {
+                    if row.is_some_and(|row| held(row.record.protection_state)) {
                         continue 'stripe;
                     }
                 }
@@ -1174,6 +1255,7 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let t0 = std::time::Instant::now();
     if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
         tracing::debug!(target: STEP, step = "retire-inline", inline_us = us_since(t0), rows = dropped, "io.reclaim: step");
@@ -1395,7 +1477,7 @@ async fn flip<M: MetadataAuthority>(
                 }
             };
             let Some(row) = row else { continue };
-            if row.record.protection_state != ProtectionState::Protected as i32 {
+            if !held(row.record.protection_state) {
                 continue;
             }
             let retiring = RecordDirectoryEntry {
@@ -1910,7 +1992,7 @@ async fn retire_upload_parts<M: MetadataAuthority>(
                 }
                 let part_records = part_records(&mut txn, scope, obj, &p.record).await?;
                 // S4.12 B1 (review M-2): a coded part's parity, which its manifest does not name, retires with it
-                found.extend(part_stripes(&mut txn, obj, &part_records).await?);
+                found.extend(part_stripes(&mut txn, obj, &part_records, &part_records).await?);
                 out.extend(part_records);
             }
             Ok::<_, NvStxError>(Some((out, found)))
@@ -2004,6 +2086,7 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     // q79 C8d (nv-stx's ruling (c)): another node may hold an answered, unpublished Complete of the upload, whose pinned
     // parts no metadata names yet: wait (`None`) before any locked read, so the gate's snapshot follows the barrier
     if live.remote_pending(scope, u.bucket).await {
@@ -2131,7 +2214,45 @@ pub struct CompactSegment {
 pub struct SweepPlan {
     pub dead: Vec<DeadSegment>,
     pub compact: Vec<CompactSegment>,
+    /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`SCRUB_RECORDS_PER_PASS`] records looked up).
+    pub scrub: Vec<ScrubTarget>,
+    /// S4.12b R1e (XO M1): where the allocation's next pass starts its scrub sample ([`scrub_window`]).
+    pub scrub_next: usize,
 }
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026): one pass's scrub sample of an allocation's scanned `records` (file
+/// order): [`SCRUB_RECORDS_PER_PASS`] of them from the cursor `from`, wrapping, and the cursor the next pass starts
+/// from. Consecutive passes take consecutive windows, so every record is sampled within
+/// `records / SCRUB_RECORDS_PER_PASS` passes (rounded up) while the allocation's records stay as they are.
+#[must_use]
+pub fn scrub_window(records: &[RecordId], from: usize) -> (Vec<RecordId>, usize) {
+    let n = records.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = from % n;
+    let take = SCRUB_RECORDS_PER_PASS.min(n);
+    let out = records
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(take)
+        .copied()
+        .collect();
+    (out, (start + take) % n)
+}
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026): one erasure-coded stripe a pass saw a member of, for the host's parity
+/// scrub (object-io `get::scrub_stripe`): the object its members' directory entries are grouped under, and the stripe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubTarget {
+    pub bucket: nv_stx_types::id::BucketId,
+    pub key: nv_stx_types::name::ObjectKey,
+    pub stripe: nv_stx_types::id::EcGroupId,
+}
+
+/// S4.12b R1e: the scanned records one pass looks up for its scrub sample ([`scrub_window`]).
+pub const SCRUB_RECORDS_PER_PASS: usize = 8;
 
 /// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
 pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
@@ -2147,6 +2268,12 @@ pub const COMPACT_READS_PER_PASS: usize = 4096;
 /// copy live records into the same allocation.
 pub const COMPACTION_OPS: StoreOps = StoreOps::RECLAIM
     .union(StoreOps::RELOCATE)
+    .union(StoreOps::READ)
+    .union(StoreOps::WRITE);
+
+/// S4.12b M3 (nv-stx7's ruling M1): the store ops a member or copy repair needs (`rewrite_record`): RELOCATE with READ
+/// and WRITE, never RECLAIM. A scrub context's relocation scope carries these only, so its pool refuses every unlink.
+pub const REPAIR_OPS: StoreOps = StoreOps::RELOCATE
     .union(StoreOps::READ)
     .union(StoreOps::WRITE);
 
@@ -2221,15 +2348,38 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
 ) -> Result<SweepPlan, NvStxError> {
+    plan_pass_from(
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, 0,
+    )
+    .await
+}
+
+/// [`plan_pass`] with the allocation's scrub cursor `scrub_from` (S4.12b R1e, XO M1: the host keeps one per
+/// allocation and passes back [`SweepPlan::scrub_next`]).
+///
+/// # Errors
+/// As [`plan_pass`].
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the scrub cursor
+pub async fn plan_pass_from<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    compact: bool,
+    scrub_from: usize,
+) -> Result<SweepPlan, NvStxError> {
     let floor = reclaim_floor(scope);
     plan_pass_floored(
-        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor,
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor, scrub_from,
     )
     .await
 }
 
 /// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
-#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor and the scrub cursor
 pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
     store: &S,
@@ -2240,6 +2390,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
     floor: Option<u64>,
+    scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
     // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
     // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
@@ -2260,6 +2411,43 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut absent = HashSet::new();
     let mut seen_moved = HashSet::new();
     let scanned = segments.len();
+    // S4.12b R1e (XO M1): the scrub sample, the window of SCRUB_RECORDS_PER_PASS records at the allocation's cursor,
+    // looked up for the stripe their entries name
+    let mut scrub: Vec<ScrubTarget> = Vec::new();
+    let all: Vec<RecordId> = segments
+        .iter()
+        .flat_map(|s| s.records.iter().map(|r| r.record_id))
+        .collect();
+    let (sample, scrub_next) = scrub_window(&all, scrub_from);
+    {
+        for record in sample {
+            let found = match owned_entry_keyed(&mut txn, record, false).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            let Some((key, row)) = found else {
+                continue;
+            };
+            let stripe = row
+                .record
+                .stripe
+                .as_ref()
+                .and_then(|s| <[u8; 16]>::try_from(s.stripe_id.as_slice()).ok())
+                .and_then(|b| nv_stx_types::id::EcGroupId::from_bytes(b).ok());
+            if let Some(stripe) = stripe
+                && !scrub.iter().any(|t| t.stripe == stripe)
+            {
+                scrub.push(ScrubTarget {
+                    bucket: key.bucket,
+                    key: key.key,
+                    stripe,
+                });
+            }
+        }
+    }
     for seg in segments {
         if !seg.clean {
             // per pass, never a mark: every tick rescans every segment (cp-014 `scan_blocking` keeps no state), so a
@@ -2406,6 +2594,8 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     Ok(SweepPlan {
         dead: out,
         compact: compacts,
+        scrub,
+        scrub_next,
     })
 }
 
@@ -2428,6 +2618,7 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
+    refuse_scrub(scope)?;
     let floor = reclaim_floor(scope);
     apply_sweep_floored(
         md,
@@ -2548,6 +2739,7 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
     c: &CompactSegment,
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -2700,6 +2892,7 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.is_live(c.lease) {
         return Ok(None);
     }
@@ -2717,16 +2910,16 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
                     staged_page_records(&mut txn, scope, Recheck::Staged(c).obj(), *m).await?,
                 );
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, Recheck::Staged(c).obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => return Ok(Some(0)),
         }
     };
@@ -2885,6 +3078,7 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match replaced_part_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -2934,7 +3128,8 @@ async fn replaced_part_step<M: MetadataAuthority>(
                     let records = replaced_records(&mut txn, scope, p).await?;
                     // S4.12 B1 (review M-2): a replaced coded part's parity, which its manifest does not name
                     stripes =
-                        part_stripes(&mut txn, Recheck::PartReplaced(p).obj(), &records).await?;
+                        part_stripes(&mut txn, Recheck::PartReplaced(p).obj(), &records, &records)
+                            .await?;
                     Ok::<_, NvStxError>(Kept::Free(records))
                 }
             }
@@ -3455,6 +3650,7 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match part_pages_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -3576,6 +3772,7 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
         return Ok(None);
     }
@@ -3682,6 +3879,7 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let check = Recheck::Answered(c, commit);
     let records = {
         let mut txn = md
@@ -3695,16 +3893,16 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
             for m in &c.chunks {
                 out.extend(staged_page_records(&mut txn, scope, check.obj(), *m).await?);
             }
+            out.sort_unstable();
+            out.dedup();
+            // S4.12b A2: the staged stripes' parity, which no chunk page names, retires with their data
+            let out = with_parity(&mut txn, check.obj(), out).await?;
             Ok::<_, NvStxError>(Some(out))
         }
         .await;
         let _ = txn.rollback().await;
         match found? {
-            Some(mut r) => {
-                r.sort_unstable();
-                r.dedup();
-                r
-            }
+            Some(r) => r,
             None => {
                 ANSWERED_SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::debug!(
@@ -3770,6 +3968,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Consumed, NvStxError> {
+    refuse_scrub(scope)?;
     let ck = OutboxConsumerKey {
         consumer_id: RECLAIM_CONSUMER.into(),
         partition,
@@ -4127,6 +4326,7 @@ pub async fn trim_outbox<M: MetadataAuthority>(
     now_ns: i64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Trimmed, NvStxError> {
+    refuse_scrub(scope)?;
     let cutoff = now_ns.saturating_sub(OUTBOX_RETENTION_NS);
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))

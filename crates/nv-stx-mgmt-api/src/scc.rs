@@ -4,7 +4,9 @@
 //!   are hand-written from it and held to it by the golden fixtures in `schemas/rpc/fixtures/mgmt-scc/v1/`, which
 //!   `tools/fixture-ref/mgmt_scc.py` lays without a protobuf library (`tests/ct_mgt_64_scc_messages.rs`).
 //! - **Messages.** `Hello`/`HelloAck` (session start and launch proof) and `KmsAdmin`/`KmsAdminResult` (the SEAM-22
-//!   §3.19 administration relay, carried opaquely). The other §3.21.1 messages take later `ScMessage.body` tags.
+//!   §3.19 administration relay, carried opaquely), `ProductDispatch`/`ProductDispatchResult`, and the storage
+//!   failpoint messages `FaultArm`/`FaultDisarm`/`FaultResult` (`faults`; the first two only with the `dev-failpoints`
+//!   feature). The other §3.21.1 messages take later `ScMessage.body` tags.
 //! - **Packets.** Exactly one [`ScMessage`] per `SOCK_SEQPACKET` packet, at most [`MAX_PACKET_BYTES`], no `nvrpc/1`
 //!   framing. [`decode_packet`] refuses a longer packet before it decodes any byte and refuses an envelope with no
 //!   known body; [`encode_packet`] refuses to produce a longer one.
@@ -15,6 +17,8 @@
 //!   [`SccTransport`] the caller supplies: `Hello`, the checked `HelloAck`, one `KmsAdmin`, its `KmsAdminResult`.
 //! - **Host dispatch.** [`product_dispatch`] is the agent's own `ProductDispatch` of one `DispatchRequest` to a linked
 //!   handler over the same [`SccTransport`] (S1.18: the cluster session verifier's `internal.auz.session_resolve`).
+//! - **Storage discovery.** [`StorageDiscoveryQuery`]/[`StorageDiscoveryReport`] (tags 10 and 11, S1.6 task 5), checked
+//!   by [`check_report`]; [`SccSession::storage_discovery`] is the agent's exchange.
 //!
 //! No I/O here: the socket, peer check and session loop are `nv-stx-runtime::supervisor` (SEAM-19 §3.7).
 
@@ -23,8 +27,21 @@ use core::fmt;
 use nv_stx_config::instance_token::{INSTANCE_TOKEN_LEN, InstanceToken};
 use prost::Message as _;
 
+mod discovery;
+pub use discovery::{
+    MAX_DISCOVERIES, MAX_ERROR_BYTES, MAX_FIELD_BYTES, ReportRefusal, StorageDiscoveryEntry,
+    StorageDiscoveryQuery, StorageDiscoveryReport, check_report, field_ok,
+};
 mod host_dispatch;
 pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, product_dispatch};
+mod faults;
+pub use faults::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
+#[cfg(feature = "dev-failpoints")]
+pub use faults::{
+    FAULT_EXPIRES_MS_MAX, FAULT_ID_LEN, FAULT_MAX_HITS_MAX, FaultArm, FaultDisarm, FaultRelayError,
+    FaultRequest, FaultSelector, MAX_FAULT_KEY_PREFIX_BYTES, MAX_STORAGE_FAULTS, check_fault_arm,
+    fault_id, relay_fault,
+};
 mod product;
 pub use product::{
     Assembled, CAP_MGMT_HANDLER_PREFIX, DispatchAssembler, HandlerRole, HandlerSet,
@@ -52,14 +69,34 @@ pub const CAP_KMS_ADMIN_V1: &str = "kms-admin.v1";
 /// One SCC packet (`nvstx.mgmt.scc.v1.ScMessage`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScMessage {
-    /// The one message; `None` for an empty envelope or one whose only tag this version does not know.
-    #[prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6")]
+    /// The one message; `None` for an empty envelope or one whose only tag this version does not know. Without the
+    /// `dev-failpoints` feature tags 7 (`FaultArm`) and 8 (`FaultDisarm`) are such tags: the build has no decoder for
+    /// them (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2).
+    #[cfg_attr(
+        feature = "dev-failpoints",
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")
+    )]
+    #[cfg_attr(
+        not(feature = "dev-failpoints"),
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11")
+    )]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 7 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 12 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
+    /// Agent → nv-stx-storage: arm one storage failpoint (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    #[prost(message, tag = "7")]
+    FaultArm(FaultArm),
+    /// Agent → nv-stx-storage: disarm one storage failpoint or all of them (`dev-failpoints` builds only).
+    #[cfg(feature = "dev-failpoints")]
+    #[prost(message, tag = "8")]
+    FaultDisarm(FaultDisarm),
+    /// nv-stx-storage → agent: the answer to a fault message, or the typed refusal of a body the role does not know.
+    #[prost(message, tag = "9")]
+    FaultResult(FaultResult),
     /// Agent → role.
     #[prost(message, tag = "1")]
     Hello(Hello),
@@ -78,6 +115,12 @@ pub enum ScBody {
     /// Role → agent: one fragment of an encoded `DispatchResponse` (§3.2.1).
     #[prost(message, tag = "6")]
     ProductDispatchResult(ProductDispatchResult),
+    /// Agent → nv-stx-storage: one read-only discovery pass (S1.6 task 5).
+    #[prost(message, tag = "10")]
+    StorageDiscoveryQuery(StorageDiscoveryQuery),
+    /// nv-stx-storage → agent: the pass's records or its error.
+    #[prost(message, tag = "11")]
+    StorageDiscoveryReport(StorageDiscoveryReport),
 }
 
 /// One fragment of an encoded [`crate::dispatch::DispatchRequest`], agent → role (§3.2.1 rule 1). `Debug` prints the
@@ -472,6 +515,7 @@ pub fn check_hello(hello: &Hello) -> Result<(), SccRefusal> {
 pub struct CheckedHelloAck {
     role: Role,
     kms_admin_v1: bool,
+    dev_faults_v1: bool,
     handlers: HandlerSet,
 }
 
@@ -542,6 +586,7 @@ pub fn check_hello_ack(
     Ok(CheckedHelloAck {
         role,
         kms_admin_v1: ack.capabilities.iter().any(|c| c == CAP_KMS_ADMIN_V1),
+        dev_faults_v1: ack.capabilities.iter().any(|c| c == CAP_DEV_FAULTS_V1),
         handlers: HandlerSet::offered(&ack.capabilities),
     })
 }

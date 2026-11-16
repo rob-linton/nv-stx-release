@@ -6,8 +6,13 @@
 //!
 //! S4.18 B4 step 7: the management session routes the agent's `ProductDispatch(Backup)` rows ([`route`]):
 //! `namespaces.backup_policies.create` ([`backup_policies`]).
+//!
+//! S4.18 B3a: `namespaces.backup_policies.verify` ([`backup_verify`]) verifies one checkpoint of the policy's repository
+//! against the caller's trust anchor ([`trust_anchor`]), reading through the agent and storage.
 #![forbid(unsafe_code)]
 
 pub mod backup_policies;
+pub mod backup_verify;
 pub mod provider;
 pub mod route;
+pub mod trust_anchor;

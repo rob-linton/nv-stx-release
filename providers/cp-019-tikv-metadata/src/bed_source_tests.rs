@@ -2155,6 +2155,7 @@ fn a_mirror_guard_is_bound_only_from_the_file_and_an_unlisted_mirror_fails_close
         guard_keys: keys,
         bucket: Some(b"mirrors".to_vec()),
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     };
     let ask = |r: &ReadPolicyState| {
         run(adapter.read_policy_state(&lb, &encode_read_policy_state(r).unwrap()))

@@ -340,6 +340,29 @@ pub(crate) struct DevSession {
     /// first workspace, generation 1. Left out of the JSON while `None`, so a session never reset encodes unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_reset: Option<WorkspaceReset>,
+    /// SEAM-17 §3.18.5 `ssh_recovery` (WP-D1-12 task 1): the one card SSH/OS recovery may reach, its pinned SSH host
+    /// key and account, and the actions allowed. `None` grants no SSH recovery. Left out of the JSON while `None`, so a
+    /// record written before the field existed reads unchanged and a session without it encodes unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ssh_recovery: Option<SshRecoveryScope>,
+}
+
+/// A session's SSH recovery scope (SEAM-17 §3.18.5 `SshRecoveryScope`: card host identity pin, account, allowed
+/// actions). It holds no credential: the tool brings its own key, and the console only pins whom it may reach.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SshRecoveryScope {
+    /// The card, `nd_…`, one of the session's cards.
+    pub(crate) card: String,
+    /// The card's SSH host key fingerprint, as `ssh-keygen -l -E sha256` prints it (`SHA256:` and 43 base64).
+    pub(crate) host_key_sha256: String,
+    /// The login account on the card.
+    pub(crate) account: String,
+    /// The card's management-key fingerprint (`nvfp1:…`), copied from its registration when the session is created,
+    /// never from the request: the tool refuses a card whose own supervision state names another (SEAM-19 §3.22).
+    pub(crate) management_key_fingerprint: String,
+    /// The allowed actions: a non-empty set, in the order given.
+    pub(crate) actions: Vec<OsActionKind>,
 }
 
 impl DevSession {
@@ -578,6 +601,30 @@ pub(crate) struct FaultTarget {
     pub(crate) instance: Option<String>,
 }
 
+/// A storage fault's `selector` (S2.13 PR-3; the card's `dev.faults.arm` key 8): the write's namespace and bucket, by
+/// SEAM-02 ID text (never a name: the console holds no name map), and its object key's prefix (1-1024 bytes, as
+/// sent). Required for a `nv-stx-storage` target, refused for any other. `Debug` prints the prefix's length only:
+/// the prefix is tenant object-key data and never reaches a log or an audit record (nv-stx3's SEAM-18 condition).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FaultSelector {
+    /// `ns_…`.
+    pub(crate) namespace_id: String,
+    /// `bk_…`.
+    pub(crate) bucket_id: String,
+    pub(crate) key_prefix: String,
+}
+
+impl core::fmt::Debug for FaultSelector {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FaultSelector")
+            .field("namespace_id", &self.namespace_id)
+            .field("bucket_id", &self.bucket_id)
+            .field("key_prefix_len", &self.key_prefix.len())
+            .finish()
+    }
+}
+
 /// A `probability` trigger: `p` is the exact decimal text as sent, never a float; `seed` a u64 as a decimal string
 /// (as a run's seed).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,6 +692,10 @@ pub(crate) struct DevFault {
     pub(crate) trigger: FaultTrigger,
     pub(crate) lifetime: FaultLifetime,
     pub(crate) cleanup: FaultCleanup,
+    /// A storage fault's selector (S2.13 PR-3). Left out of the JSON when absent, so a record without one encodes as
+    /// before and a record written before this key decodes with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) selector: Option<FaultSelector>,
     pub(crate) state: FaultState,
     /// The administrator who created it, `pr_…`.
     pub(crate) requested_by: String,

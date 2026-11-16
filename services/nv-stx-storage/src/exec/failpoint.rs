@@ -16,12 +16,30 @@
 //! - `io.w7.after_ack` (S6.20 E3; compiled only with the `dev-failpoints` feature as well, so a build without it
 //!   ignores the name): a one-sync PUT is answered and its background publication is held, never sent, as if the
 //!   process died right after the answer. A crash (a kill) then leaves the answered PUT to the start's replay.
+//!
+//! **SCC-armed (S2.13 PR-3, `dev-failpoints` builds only; the SEAM-17/19 owner's ruling and nv-stx's SEAM-05 §3.29
+//! conditions of 13 November 2026).** The same three points can also be armed at run time by the agent's `FaultArm`
+//! over the supervisor channel ([`DevFaults`], which `scc_metadata` feeds): process memory only, so a restart starts
+//! with none; at most [`MAX_STORAGE_FAULTS`] live entries, each ending at its `max_hits` or its expiry on this
+//! process's monotonic clock; storage re-checks the name against its own compiled set. An entry fires only for a
+//! write whose request context names the selector's namespace, whose bucket is the selector's and whose key starts
+//! with its prefix, never another bucket's. Every arm, disarm and hit is a `tracing::warn!` naming the point; the
+//! prefix is logged by its length only, never its bytes, and no principal is logged.
 
 #[cfg(feature = "dev-failpoints")]
 use std::sync::Mutex;
+#[cfg(feature = "dev-failpoints")]
+use std::sync::{Arc, OnceLock};
+#[cfg(feature = "dev-failpoints")]
+use std::time::Instant;
 
 use nv_stx_errors::{Effect, NvStxError, ReconcileRef, io};
-use nv_stx_types::id::CommitId;
+#[cfg(feature = "dev-failpoints")]
+use nv_stx_mgmt_api::scc::{
+    FaultArm, FaultDisarm, FaultResult, FaultState, MAX_STORAGE_FAULTS, check_fault_arm,
+};
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{BucketId, CommitId};
 use nv_stx_types::name::ObjectKey;
 
 #[cfg(feature = "dev-failpoints")]
@@ -88,12 +106,35 @@ pub(crate) struct Failpoints {
     /// taken): kept until the process ends.
     #[cfg(feature = "dev-failpoints")]
     held: Mutex<Vec<(Slot, Box<Job>)>>,
+    /// S2.13 PR-3: the SCC-armed entries ([`DevFaults::process`] in every host; a test may hand its own).
+    #[cfg(feature = "dev-failpoints")]
+    dev: Arc<DevFaults>,
 }
 
 impl Failpoints {
-    /// None armed: a product host's (P3b-2 S4, F5), which reads no environment variable.
+    /// None armed at start: a product host's (P3b-2 S4, F5), which reads no environment variable. A `dev-failpoints`
+    /// build still consults the process's SCC-armed registry, empty until the agent arms an entry.
     pub(crate) fn none() -> Self {
-        Self::default()
+        #[cfg(feature = "dev-failpoints")]
+        {
+            Self {
+                dev: DevFaults::process(),
+                ..Self::default()
+            }
+        }
+        #[cfg(not(feature = "dev-failpoints"))]
+        {
+            Self::default()
+        }
+    }
+
+    /// No bed arm, over the SCC-armed registry `dev` (tests).
+    #[cfg(all(test, feature = "dev-failpoints"))]
+    pub(crate) fn with_dev(dev: Arc<DevFaults>) -> Self {
+        Self {
+            dev,
+            ..Self::default()
+        }
     }
 
     /// Whether any failpoint is armed (tests).
@@ -162,23 +203,52 @@ impl Failpoints {
             after_ack,
             #[cfg(feature = "dev-failpoints")]
             held: Mutex::default(),
+            #[cfg(feature = "dev-failpoints")]
+            dev: DevFaults::process(),
         }
     }
 
-    /// The failpoint armed for `key`, if any (the first matching prefix).
-    pub(crate) fn at(&self, key: &ObjectKey) -> Option<W6> {
-        self.arms
+    /// The W6 failpoint armed for the write of `key` in `bucket` under `ctx`, if any: the first bed prefix matching
+    /// the key, else (a `dev-failpoints` build) the first live SCC-armed entry whose selector names `ctx`'s namespace,
+    /// `bucket` and a prefix of the key, which counts a hit.
+    pub(crate) fn at(&self, ctx: &RequestContext, bucket: BucketId, key: &ObjectKey) -> Option<W6> {
+        let bed = self
+            .arms
             .iter()
             .find(|(_, prefix)| key.as_bytes().starts_with(prefix))
-            .map(|(p, _)| *p)
+            .map(|(p, _)| *p);
+        #[cfg(feature = "dev-failpoints")]
+        if bed.is_none() {
+            return match self.dev.fire(ctx, bucket, key, Instant::now(), |p| {
+                matches!(p, DevPoint::W6(_))
+            }) {
+                Some(DevPoint::W6(p)) => Some(p),
+                _ => None,
+            };
+        }
+        #[cfg(not(feature = "dev-failpoints"))]
+        let _ = (ctx, bucket);
+        bed
     }
 
-    /// `io.w7.after_ack`: for an armed key, holds `job` with its `slot` (never sent: the publication never runs) and
+    /// `io.w7.after_ack`: for an armed key (a bed prefix, or a live SCC-armed entry naming the job's namespace,
+    /// bucket and a prefix of its key), holds `job` with its `slot` (never sent: the publication never runs) and
     /// answers `None`; for any other key, both back unchanged.
     #[cfg(feature = "dev-failpoints")]
     pub(crate) fn after_ack(&self, slot: Slot, job: Box<Job>) -> Option<(Slot, Box<Job>)> {
         let key = job.put.key.as_bytes();
-        if !self.after_ack.iter().any(|p| key.starts_with(p)) {
+        if !self.after_ack.iter().any(|p| key.starts_with(p))
+            && self
+                .dev
+                .fire(
+                    &job.ctx,
+                    job.put.bucket,
+                    &job.put.key,
+                    Instant::now(),
+                    |p| p == DevPoint::W7,
+                )
+                .is_none()
+        {
             return Some((slot, job));
         }
         tracing::warn!(
@@ -199,6 +269,291 @@ impl Failpoints {
             .lock()
             .map(|mut h| core::mem::take(&mut *h))
             .unwrap_or_default()
+    }
+}
+
+/// A point the SCC may arm: the SEAM-05 §3.29 names this build compiles (the ruling's condition 3: storage's own set).
+#[cfg(feature = "dev-failpoints")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DevPoint {
+    /// `io.w6.before_commit` or `io.w6.after_commit_before_reply`.
+    W6(W6),
+    /// `io.w7.after_ack`.
+    W7,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl DevPoint {
+    /// The point named `name`, if this build compiles it.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        W6::parse(name)
+            .map(Self::W6)
+            .or_else(|| W7::parse(name).map(|_| Self::W7))
+    }
+
+    /// The SEAM-05 §3.29 name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::W6(p) => p.name(),
+            Self::W7 => W7::AfterAck.name(),
+        }
+    }
+}
+
+/// One SCC-armed entry.
+#[cfg(feature = "dev-failpoints")]
+#[derive(Debug, PartialEq, Eq)]
+struct DevEntry {
+    /// The arm as received (its repeat must be equal; `request_id` excluded).
+    arm: FaultArm,
+    point: DevPoint,
+    /// The monotonic deadline: receipt + `expires_ms`.
+    deadline: Instant,
+    hits: u64,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl DevEntry {
+    fn selects(&self, ns: &[u8], bucket: &[u8], key: &[u8]) -> bool {
+        self.arm.selector.as_ref().is_some_and(|s| {
+            s.namespace_id == ns && s.bucket_id == bucket && key.starts_with(&s.key_prefix)
+        })
+    }
+
+    fn prefix_len(&self) -> usize {
+        self.arm.selector.as_ref().map_or(0, |s| s.key_prefix.len())
+    }
+}
+
+#[cfg(feature = "dev-failpoints")]
+#[derive(Debug, Default)]
+struct DevInner {
+    live: std::collections::BTreeMap<Vec<u8>, DevEntry>,
+    /// The last [`MAX_STORAGE_FAULTS`] ended entries' (id, point, hits), oldest first, so a disarm reports them.
+    ended: std::collections::VecDeque<(Vec<u8>, DevPoint, u64)>,
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl DevInner {
+    /// Moves every entry past its deadline to the ended list.
+    fn purge(&mut self, now: Instant) {
+        let gone: Vec<Vec<u8>> = self
+            .live
+            .iter()
+            .filter(|(_, e)| e.deadline <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            self.end(&k);
+        }
+    }
+
+    fn end(&mut self, id: &[u8]) {
+        if let Some(e) = self.live.remove(id) {
+            tracing::warn!(
+                failpoint = e.point.name(),
+                hits = e.hits,
+                "storage failpoint ended (max_hits or expiry)"
+            );
+            self.ended.retain(|(k, _, _)| k != id);
+            self.ended.push_back((id.to_vec(), e.point, e.hits));
+            while self.ended.len() > MAX_STORAGE_FAULTS {
+                self.ended.pop_front();
+            }
+        }
+    }
+}
+
+/// The SCC-armed storage failpoints (module doc): process memory, never persisted, so a restart starts with none.
+#[cfg(feature = "dev-failpoints")]
+#[derive(Debug, Default)]
+pub(crate) struct DevFaults {
+    inner: Mutex<DevInner>,
+}
+
+/// The SEAM-20 name of `code`, for a `FaultResult` refusal.
+#[cfg(feature = "dev-failpoints")]
+fn code_name(code: nv_stx_errors::ErrorCode) -> &'static str {
+    nv_stx_errors::registry::lookup(code).map_or("ERR_INTERNAL", |e| e.name())
+}
+
+/// A request id's hex, for logs (16 bytes; never a key or prefix byte).
+#[cfg(feature = "dev-failpoints")]
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(feature = "dev-failpoints")]
+impl DevFaults {
+    /// This process's registry, shared by the supervisor channel (which arms it) and the exec host (which fires it).
+    pub(crate) fn process() -> Arc<Self> {
+        static PROCESS: OnceLock<Arc<DevFaults>> = OnceLock::new();
+        Arc::clone(PROCESS.get_or_init(Arc::default))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DevInner> {
+        // every mutation is a few map operations that cannot unwind midway, so a poisoned lock still holds whole maps
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `FaultArm` `a`, received at `now` (the ruling's conditions 3 and 4): the form, then storage's own compiled set,
+    /// then the repeat and the bound; a refusal changes nothing.
+    pub(crate) fn arm(&self, a: &FaultArm, now: Instant) -> FaultResult {
+        use nv_stx_errors::err;
+        if let Some(why) = check_fault_arm(a) {
+            tracing::warn!(refusal = why, "storage failpoint arm refused: malformed");
+            return FaultResult::refused(a.id.clone(), code_name(err::ERR_MALFORMED_MESSAGE));
+        }
+        // the ruling's condition 3: the name must be one this build compiles, whatever the agent's registry says
+        let Some(point) = DevPoint::parse(&a.failpoint) else {
+            tracing::warn!(
+                request_id = %hex(&a.request_id),
+                "storage failpoint arm refused: not a point this build compiles"
+            );
+            return FaultResult::refused(a.id.clone(), code_name(err::ERR_UNSUPPORTED));
+        };
+        let mut stored = a.clone();
+        stored.request_id.clear();
+        let mut g = self.lock();
+        g.purge(now);
+        if let Some(e) = g.live.get(&a.id) {
+            return if e.arm == stored {
+                FaultResult {
+                    id: a.id.clone(),
+                    state: FaultState::Armed as i32,
+                    hits: e.hits,
+                    ..FaultResult::default()
+                }
+            } else {
+                FaultResult::refused(a.id.clone(), code_name(err::ERR_IDEMPOTENCY_KEY_REUSED))
+            };
+        }
+        if g.live.len() >= MAX_STORAGE_FAULTS {
+            tracing::warn!(
+                failpoint = point.name(),
+                limit = MAX_STORAGE_FAULTS,
+                request_id = %hex(&a.request_id),
+                "storage failpoint arm refused: the registry is full"
+            );
+            return FaultResult::refused(a.id.clone(), code_name(err::ERR_LIMIT_EXCEEDED));
+        }
+        let entry = DevEntry {
+            arm: stored,
+            point,
+            deadline: now + std::time::Duration::from_millis(a.expires_ms),
+            hits: 0,
+        };
+        // the ruling's condition 4: the point, the prefix's LENGTH, the expiry and the request id; no prefix byte, no
+        // principal
+        tracing::warn!(
+            failpoint = point.name(),
+            prefix_len = entry.prefix_len(),
+            expires_ms = a.expires_ms,
+            max_hits = a.max_hits,
+            request_id = %hex(&a.request_id),
+            "storage failpoint armed over the supervisor channel"
+        );
+        g.ended.retain(|(k, _, _)| *k != a.id);
+        g.live.insert(a.id.clone(), entry);
+        FaultResult {
+            id: a.id.clone(),
+            state: FaultState::Armed as i32,
+            ..FaultResult::default()
+        }
+    }
+
+    /// `FaultDisarm` `d` at `now`: one entry (DISARMED, ENDED or NOT_ARMED, with its hits) or, with `all`, every
+    /// entry (DISARMED with the count dropped). An id this process does not hold (a restart since) is NOT_ARMED and
+    /// changes nothing.
+    pub(crate) fn disarm(&self, d: &FaultDisarm, now: Instant) -> FaultResult {
+        let mut g = self.lock();
+        if d.all {
+            let n = g.live.len();
+            g.live.clear();
+            g.ended.clear();
+            tracing::warn!(
+                cleared = n,
+                request_id = %hex(&d.request_id),
+                "storage failpoints disarmed: all"
+            );
+            return FaultResult {
+                state: FaultState::Disarmed as i32,
+                cleared: u32::try_from(n).unwrap_or(u32::MAX),
+                ..FaultResult::default()
+            };
+        }
+        g.purge(now);
+        let (state, point, hits, prefix_len) = if let Some(e) = g.live.remove(&d.id) {
+            let len = e.prefix_len();
+            (FaultState::Disarmed, Some(e.point), e.hits, len)
+        } else if let Some(i) = g.ended.iter().position(|(k, _, _)| *k == d.id) {
+            let (_, p, h) = g.ended.remove(i).unwrap_or((Vec::new(), DevPoint::W7, 0));
+            (FaultState::Ended, Some(p), h, 0)
+        } else {
+            (FaultState::NotArmed, None, 0, 0)
+        };
+        tracing::warn!(
+            failpoint = point.map_or("", DevPoint::name),
+            prefix_len,
+            state = ?state,
+            hits,
+            request_id = %hex(&d.request_id),
+            "storage failpoint disarmed over the supervisor channel"
+        );
+        FaultResult {
+            id: d.id.clone(),
+            state: state as i32,
+            hits,
+            ..FaultResult::default()
+        }
+    }
+
+    /// The first live entry at `now` for a point `want` admits whose selector names `ctx`'s namespace, `bucket` and a
+    /// prefix of `key`: counts its hit (the hit reaching `max_hits` ends it) and answers its point.
+    pub(crate) fn fire(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+        now: Instant,
+        want: impl Fn(DevPoint) -> bool,
+    ) -> Option<DevPoint> {
+        let mut g = self.lock();
+        if g.live.is_empty() {
+            return None;
+        }
+        g.purge(now);
+        let ns = ctx.scope().namespace;
+        let id = g
+            .live
+            .iter()
+            .find(|(_, e)| {
+                want(e.point) && e.selects(ns.as_bytes(), bucket.as_bytes(), key.as_bytes())
+            })
+            .map(|(k, _)| k.clone())?;
+        let e = g.live.get_mut(&id)?;
+        e.hits = e.hits.saturating_add(1);
+        let (point, hits, done) = (e.point, e.hits, e.hits >= e.arm.max_hits);
+        // nv-stx's condition 4: a fired point logs a warn naming the point (never the key or the prefix)
+        tracing::warn!(
+            failpoint = point.name(),
+            hits,
+            "storage failpoint hit (armed over the supervisor channel)"
+        );
+        if done {
+            g.end(&id);
+        }
+        Some(point)
+    }
+
+    /// The live entries at `now` (tests).
+    #[cfg(test)]
+    pub(crate) fn live(&self, now: Instant) -> usize {
+        let mut g = self.lock();
+        g.purge(now);
+        g.live.len()
     }
 }
 
@@ -224,20 +579,33 @@ mod tests {
         ObjectKey::from_wire_bytes(s.as_bytes()).expect("key")
     }
 
+    fn bucket(n: u8) -> BucketId {
+        BucketId::from_bytes([n; 16]).expect("bucket")
+    }
+
+    /// The W6 point `fp` gives a write of `k` in bucket 0x14.. under the storage tests' context.
+    fn at(fp: &Failpoints, k: &str) -> Option<W6> {
+        fp.at(
+            &crate::exec::audit_sealer::run_tests::ctx(),
+            bucket(0x14),
+            &key(k),
+        )
+    }
+
     #[test]
     fn a_spec_arms_each_named_failpoint_by_key_prefix_only() {
         let fp =
             Failpoints::parse("io.w6.before_commit=fpb-, io.w6.after_commit_before_reply=fpa-");
-        assert_eq!(fp.at(&key("fpb-1")), Some(W6::BeforeCommit));
-        assert_eq!(fp.at(&key("fpa-1")), Some(W6::AfterCommitBeforeReply));
-        assert_eq!(fp.at(&key("other")), None);
+        assert_eq!(at(&fp, "fpb-1"), Some(W6::BeforeCommit));
+        assert_eq!(at(&fp, "fpa-1"), Some(W6::AfterCommitBeforeReply));
+        assert_eq!(at(&fp, "other"), None);
     }
 
     #[test]
     fn an_unknown_name_or_an_empty_prefix_arms_nothing() {
         let fp = Failpoints::parse("io.w6.nope=a,io.w6.before_commit=,io.w6.before_commit,");
         assert!(fp.arms.is_empty());
-        assert_eq!(fp.at(&key("a")), None);
+        assert_eq!(at(&fp, "a"), None);
     }
 
     /// E3: `io.w7.after_ack` arms by key prefix in a `dev-failpoints` build, beside the W6 arms and without changing
@@ -247,8 +615,8 @@ mod tests {
     fn the_after_ack_failpoint_arms_by_key_prefix_in_a_dev_failpoints_build() {
         let fp = Failpoints::parse("io.w7.after_ack=fp7-, io.w6.before_commit=fpb-");
         assert_eq!(fp.after_ack, vec![b"fp7-".to_vec()]);
-        assert_eq!(fp.at(&key("fp7-1")), None, "W7 is not a W6 arm");
-        assert_eq!(fp.at(&key("fpb-1")), Some(W6::BeforeCommit));
+        assert_eq!(at(&fp, "fp7-1"), None, "W7 is not a W6 arm");
+        assert_eq!(at(&fp, "fpb-1"), Some(W6::BeforeCommit));
         assert!(Failpoints::parse("io.w7.after_ack=").after_ack.is_empty());
         assert_eq!(W7::AfterAck.name(), "io.w7.after_ack");
     }
@@ -259,12 +627,262 @@ mod tests {
     fn without_dev_failpoints_the_after_ack_name_arms_nothing() {
         let fp = Failpoints::parse("io.w7.after_ack=fp7-");
         assert!(fp.arms.is_empty());
-        assert_eq!(fp.at(&key("fp7-1")), None);
+        assert_eq!(at(&fp, "fp7-1"), None);
         // PRESERVE: a W6 name still arms in the same build
         assert_eq!(
-            Failpoints::parse("io.w6.before_commit=fp7-").at(&key("fp7-1")),
+            at(&Failpoints::parse("io.w6.before_commit=fp7-"), "fp7-1"),
             Some(W6::BeforeCommit)
         );
+    }
+
+    /// S2.13 PR-3: the SCC-armed registry (the SEAM-17/19 owner's ruling, conditions 3 and 4; nv-stx's SEAM-05 §3.29
+    /// conditions 2, 3 and 5).
+    #[cfg(feature = "dev-failpoints")]
+    mod scc_armed {
+        use super::*;
+        use nv_stx_mgmt_api::scc::{FaultSelector, fault_id};
+        use std::time::Duration;
+
+        fn ns() -> Vec<u8> {
+            crate::exec::audit_sealer::run_tests::ctx()
+                .scope()
+                .namespace
+                .as_bytes()
+                .to_vec()
+        }
+
+        fn arm_of(seq: u32, point: &str, ns: Vec<u8>, b: u8, prefix: &str) -> FaultArm {
+            FaultArm {
+                id: fault_id([0x5A; 16], seq).to_vec(),
+                failpoint: point.to_owned(),
+                selector: Some(FaultSelector {
+                    namespace_id: ns,
+                    bucket_id: vec![b; 16],
+                    key_prefix: prefix.as_bytes().to_vec(),
+                }),
+                max_hits: 1_000,
+                expires_ms: 60_000,
+                request_id: vec![0x61; 16],
+            }
+        }
+
+        fn fresh() -> Failpoints {
+            Failpoints {
+                dev: Arc::new(DevFaults::default()),
+                ..Failpoints::default()
+            }
+        }
+
+        fn state(r: &FaultResult) -> FaultState {
+            FaultState::try_from(r.state).expect("state")
+        }
+
+        /// nv-stx condition 5 and condition 3: an armed point fires for a key under its prefix in its namespace and
+        /// bucket, and not for another key, another bucket or another namespace (DENY each, ALLOW the match).
+        #[test]
+        fn an_armed_point_fires_for_its_selector_only() {
+            let fp = fresh();
+            let r = fp.dev.arm(
+                &arm_of(1, "io.w6.before_commit", ns(), 0x14, "fp-"),
+                Instant::now(),
+            );
+            assert_eq!(state(&r), FaultState::Armed);
+            assert_eq!(at(&fp, "fp-1"), Some(W6::BeforeCommit), "ALLOW: the match");
+            assert_eq!(at(&fp, "other"), None, "DENY: another key");
+            let c = crate::exec::audit_sealer::run_tests::ctx();
+            assert_eq!(
+                fp.at(&c, bucket(0x15), &key("fp-1")),
+                None,
+                "DENY: another bucket"
+            );
+            let other_ns = fp.dev.arm(
+                &arm_of(
+                    2,
+                    "io.w6.after_commit_before_reply",
+                    vec![0x77; 16],
+                    0x16,
+                    "x-",
+                ),
+                Instant::now(),
+            );
+            assert_eq!(state(&other_ns), FaultState::Armed);
+            assert_eq!(
+                fp.at(&c, bucket(0x16), &key("x-1")),
+                None,
+                "DENY: the right bucket under another namespace"
+            );
+        }
+
+        /// The ruling's condition 3: a name this build does not compile is refused (ERR_UNSUPPORTED) and arms nothing,
+        /// whatever the agent's table says; a malformed arm is refused too.
+        #[test]
+        fn a_point_storage_does_not_compile_is_refused() {
+            let fp = fresh();
+            for name in ["mgt.journal.after_append_before_fsync", "io.w6.nope"] {
+                let r = fp
+                    .dev
+                    .arm(&arm_of(1, name, ns(), 0x14, "fp-"), Instant::now());
+                assert_eq!(state(&r), FaultState::Refused, "{name}");
+                assert_eq!(r.error_code, "ERR_UNSUPPORTED", "{name}");
+            }
+            let mut bad = arm_of(1, "io.w6.before_commit", ns(), 0x14, "fp-");
+            bad.expires_ms = 3_600_001;
+            let r = fp.dev.arm(&bad, Instant::now());
+            assert_eq!(r.error_code, "ERR_MALFORMED_MESSAGE");
+            assert_eq!(fp.dev.live(Instant::now()), 0, "nothing armed");
+        }
+
+        /// The ruling's condition 3: an arm ends at its count or its expiry; the registry is bounded; a repeat changes
+        /// nothing and the same id with another arm is refused.
+        #[test]
+        fn an_arm_is_bounded_by_count_expiry_and_the_registry_size() {
+            let fp = fresh();
+            let t0 = Instant::now();
+            let mut once = arm_of(1, "io.w6.before_commit", ns(), 0x14, "fp-");
+            once.max_hits = 1;
+            fp.dev.arm(&once, t0);
+            assert_eq!(state(&fp.dev.arm(&once, t0)), FaultState::Armed, "a repeat");
+            let mut other = once.clone();
+            other.max_hits = 2;
+            assert_eq!(
+                fp.dev.arm(&other, t0).error_code,
+                "ERR_IDEMPOTENCY_KEY_REUSED"
+            );
+            assert_eq!(at(&fp, "fp-1"), Some(W6::BeforeCommit));
+            assert_eq!(at(&fp, "fp-1"), None, "ended at max_hits");
+            let d = fp.dev.disarm(
+                &FaultDisarm {
+                    id: once.id.clone(),
+                    all: false,
+                    request_id: Vec::new(),
+                },
+                t0,
+            );
+            assert_eq!((state(&d), d.hits), (FaultState::Ended, 1));
+            // expiry on the monotonic clock
+            let mut short = arm_of(2, "io.w6.before_commit", ns(), 0x14, "fp-");
+            short.expires_ms = 1;
+            fp.dev.arm(&short, t0);
+            let c = crate::exec::audit_sealer::run_tests::ctx();
+            let later = t0 + Duration::from_millis(5);
+            assert_eq!(
+                fp.dev.fire(&c, bucket(0x14), &key("fp-1"), later, |_| true),
+                None,
+                "expired"
+            );
+            // the bound
+            let f2 = fresh();
+            for seq in 1..=64 {
+                let r = f2
+                    .dev
+                    .arm(&arm_of(seq, "io.w7.after_ack", ns(), 0x14, "p"), t0);
+                assert_eq!(state(&r), FaultState::Armed);
+            }
+            let r = f2
+                .dev
+                .arm(&arm_of(65, "io.w7.after_ack", ns(), 0x14, "p"), t0);
+            assert_eq!(r.error_code, "ERR_LIMIT_EXCEEDED");
+            assert_eq!(f2.dev.live(t0), 64);
+        }
+
+        /// The ruling's extra test: a disarm after a storage restart is a no-op answering "not armed" (a restart is a
+        /// fresh process registry: nothing is persisted).
+        #[test]
+        fn a_disarm_after_a_restart_answers_not_armed() {
+            let before = fresh();
+            let a = arm_of(3, "io.w6.before_commit", ns(), 0x14, "fp-");
+            before.dev.arm(&a, Instant::now());
+            // the restart: a new process starts with an empty registry
+            let after = fresh();
+            let r = after.dev.disarm(
+                &FaultDisarm {
+                    id: a.id.clone(),
+                    all: false,
+                    request_id: vec![0x62; 16],
+                },
+                Instant::now(),
+            );
+            assert_eq!((state(&r), r.hits, r.id), (FaultState::NotArmed, 0, a.id));
+            assert_eq!(after.dev.live(Instant::now()), 0, "no state change");
+            assert_eq!(at(&after, "fp-1"), None);
+        }
+
+        /// nv-stx condition 2: the agent's disarm-all (every development transition) drops every armed point.
+        #[test]
+        fn a_disarm_all_drops_every_entry() {
+            let fp = fresh();
+            fp.dev.arm(
+                &arm_of(1, "io.w6.before_commit", ns(), 0x14, "fp-"),
+                Instant::now(),
+            );
+            fp.dev.arm(
+                &arm_of(2, "io.w7.after_ack", ns(), 0x14, "fp-"),
+                Instant::now(),
+            );
+            let r = fp.dev.disarm(
+                &FaultDisarm {
+                    id: Vec::new(),
+                    all: true,
+                    request_id: Vec::new(),
+                },
+                Instant::now(),
+            );
+            assert_eq!((state(&r), r.cleared), (FaultState::Disarmed, 2));
+            assert_eq!(at(&fp, "fp-1"), None);
+            assert_eq!(fp.dev.live(Instant::now()), 0);
+        }
+
+        /// The armed W6 point leaves a key DELETE's commit undetermined (the reconcile's input) through the real
+        /// `delete_steps` over the in-memory store; after the disarm the same DELETE meets no failpoint.
+        #[test]
+        fn an_armed_w6_point_leaves_a_delete_outcome_unknown_until_disarmed() {
+            use nv_stx_object_io::pipeline::delete::DeleteRequest;
+            use nv_stx_types::id::InternalGenerationId;
+            let fp = fresh();
+            let a = arm_of(4, "io.w6.before_commit", ns(), 0x14, "fp-");
+            fp.dev.arm(&a, Instant::now());
+            let mem = crate::exec::audit_sealer::run_tests::Mem::default();
+            let c = crate::exec::audit_sealer::run_tests::ctx();
+            let k = key("fp-del");
+            let req = DeleteRequest {
+                ctx: &c,
+                bucket: bucket(0x14),
+                key: &k,
+                generation: InternalGenerationId::from_bytes([0x61; 16]).expect("id"),
+                commit_id: CommitId::from_bytes([0x62; 16]).expect("id"),
+                handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x63; 16])
+                    .expect("id"),
+                now_ns: 0,
+                removed_event_id: None,
+                withdraw: &[],
+                withdraw_chunks: &[],
+                withdraw_ids: &[],
+                versioning: None,
+                marker_generation: None,
+                bypass_governance: false,
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            let point = fp.at(&c, bucket(0x14), &k);
+            assert_eq!(point, Some(W6::BeforeCommit));
+            let (_, deleted) = rt.block_on(crate::exec::serve::delete_steps(&mem, &req, point));
+            let e = deleted.expect_err("the armed DELETE's outcome is left unknown");
+            assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+            assert_eq!(e.effect(), Effect::Unknown);
+            assert!(matches!(e.reconcile(), Some(ReconcileRef::Commit { .. })));
+            let d = fp.dev.disarm(
+                &FaultDisarm {
+                    id: a.id.clone(),
+                    all: false,
+                    request_id: Vec::new(),
+                },
+                Instant::now(),
+            );
+            assert_eq!((state(&d), d.hits), (FaultState::Disarmed, 1));
+            assert_eq!(fp.at(&c, bucket(0x14), &k), None, "disarmed: no failpoint");
+        }
     }
 
     #[test]

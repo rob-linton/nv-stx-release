@@ -74,6 +74,28 @@ c2c2c2c2c2
 # why: ProductDispatchResult part 1, last, a status-200 fragment
 321b0a104142434445464748494a4b4c4d4e4f5010011801220308c801
 
+# name: storage-discovery-query
+# op: packet
+# expect: ok
+# why: StorageDiscoveryQuery request_id 7 (tag 10)
+52020807
+
+# name: storage-discovery-report
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport (tag 11): one host-exported rdma entry, occupied, truncated, request_id 7
+5ac8010aba010a102f6d6e742f6b696e6773746f6e317462122430663165326433632d346235612d363937382d383739
+362d6135623463336432653166301a047564657622056e677569642a2030303131323233333434353536363737383839
+39616162626363646465656666320e5336584e4e5330543132333435363a0d686f73742d6578706f7274656442047264
+6d614880c0ed868e1d50808ca9c8891d5a046e766d6562046f75727368017210646576656c6f706d656e742d6f6e6c79
+100118fba0f1c2b1342007
+
+# name: storage-discovery-error
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE
+5a1e20072a1a4552525f444550454e44454e43595f554e415641494c41424c45
+
 # name: packet-empty
 # op: packet
 # expect: reject
@@ -83,8 +105,8 @@ c2c2c2c2c2
 # name: packet-unknown-tag
 # op: packet
 # expect: reject
-# why: only tag 7, unknown to this version: no body
-3a020801
+# why: only tag 15, unknown to this version: no body
+7a020801
 
 # name: packet-truncated
 # op: packet
@@ -285,3 +307,61 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e30420263
 # why: release_version not UTF-8 (string field)
 125d080118032092212a200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f203220d1d1d1
 d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a02fffe420c6b6d732d61646d696e2e7631
+
+# name: fault-arm
+# op: fault_packet
+# expect: ok
+# why: FaultArm io.w6.before_commit, selector ns/bucket/fp-, max_hits 3, expires 60000 ms
+3a6e0a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071213696f2e77362e6265666f72655f636f6d6d69741a290a
+104e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e1210424242424242424242424242424242421a0366702d200328e0d4033210
+6162636465666768696a6b6c6d6e6f70
+
+# name: fault-arm-w7
+# op: fault_packet
+# expect: ok
+# why: FaultArm io.w7.after_ack, prefix a/b/, max_hits 1
+3a690a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a00000007120f696f2e77372e61667465725f61636b1a2a0a104e4e4e
+4e4e4e4e4e4e4e4e4e4e4e4e4e1210424242424242424242424242424242421a04612f622f2001280132106162636465
+666768696a6b6c6d6e6f70
+
+# name: fault-disarm
+# op: fault_packet
+# expect: ok
+# why: FaultDisarm of one id (all false, omitted)
+42280a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071a106162636465666768696a6b6c6d6e6f70
+
+# name: fault-disarm-all
+# op: fault_packet
+# expect: ok
+# why: FaultDisarm all, no id, no request_id
+42021001
+
+# name: fault-result-armed
+# op: packet
+# expect: ok
+# why: FaultResult ARMED, 0 hits (omitted)
+4a180a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071001
+
+# name: fault-result-disarmed
+# op: packet
+# expect: ok
+# why: FaultResult DISARMED with 2 hits
+4a1a0a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000000710021802
+
+# name: fault-result-not-armed
+# op: packet
+# expect: ok
+# why: FaultResult NOT_ARMED (a disarm after a restart)
+4a180a145a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a000000071004
+
+# name: fault-result-refused-unknown
+# op: packet
+# expect: ok
+# why: FaultResult REFUSED ERR_UNSUPPORTED with an empty id: the typed refusal of an unknown body
+4a131005220f4552525f554e535550504f52544544
+
+# name: fault-result-cleared
+# op: packet
+# expect: ok
+# why: FaultResult DISARMED for FaultDisarm all, 3 cleared
+4a0410022803

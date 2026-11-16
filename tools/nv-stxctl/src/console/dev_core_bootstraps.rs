@@ -72,7 +72,7 @@ pub(crate) const FLAGS: [&str; 5] = [
     "--trust-anchor",
 ];
 
-const USAGE: &str = "console dev core-bootstraps serves `record <ds> --host-key SHA256:… --bootstrap-account <a> \
+pub(super) const USAGE: &str = "console dev core-bootstraps serves `record <ds> --host-key SHA256:… --bootstrap-account <a> \
                      --bootstrap-artifact sha256:… --verification verified|not_required_development \
                      [--trust-anchor <t>]…`, `list <ds>` and `show <ds> <seq>`";
 

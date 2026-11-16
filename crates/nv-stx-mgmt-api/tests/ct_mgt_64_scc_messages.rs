@@ -26,11 +26,12 @@ use std::path::PathBuf;
 
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
-    CAP_KMS_ADMIN_V1, DispatchOrigin, HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck,
-    HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, ProductDispatch,
-    ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage, SccRefusal, check_hello,
-    check_hello_ack, check_origin, decode_packet, encode_packet, may_product_dispatch,
-    may_relay_kms_admin,
+    CAP_DEV_FAULTS_V1, CAP_KMS_ADMIN_V1, DispatchOrigin, FaultResult, FaultState,
+    HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin,
+    KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, ProductDispatch, ProductDispatchResult,
+    ProviderOrigin, Role, ScBody, ScMessage, SccRefusal, StorageDiscoveryEntry,
+    StorageDiscoveryQuery, StorageDiscoveryReport, check_hello, check_hello_ack, check_origin,
+    decode_packet, encode_packet, may_product_dispatch, may_relay_dev_faults, may_relay_kms_admin,
 };
 use prost::Message as _;
 
@@ -139,7 +140,107 @@ fn expected_body(name: &str) -> ScBody {
             last: true,
             fragment: vec![0x08, 0xc8, 0x01],
         }),
+        // S1.6 task 5: the storage discovery query and its report (tags 10 and 11)
+        "storage-discovery-query" => {
+            ScBody::StorageDiscoveryQuery(StorageDiscoveryQuery { request_id: 7 })
+        }
+        "storage-discovery-report" => ScBody::StorageDiscoveryReport(StorageDiscoveryReport {
+            discoveries: vec![StorageDiscoveryEntry {
+                mount_ref: "/mnt/kingston1tb".into(),
+                fs_uuid: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0".into(),
+                fs_uuid_source: "udev".into(),
+                device_id_kind: "nguid".into(),
+                device_id: "00112233445566778899aabbccddeeff".into(),
+                device_serial: "S6XNNS0T123456".into(),
+                attachment: "host-exported".into(),
+                transport: "rdma".into(),
+                size_bytes: 1_000_204_886_016,
+                free_bytes: 999_000_000_000,
+                media_class: "nvme".into(),
+                descriptor: "ours".into(),
+                occupied: true,
+                qualification: "development-only".into(),
+                excluded: String::new(),
+            }],
+            truncated: true,
+            observed_unix_ms: 1_800_000_000_123,
+            request_id: 7,
+            error: String::new(),
+        }),
+        "storage-discovery-error" => ScBody::StorageDiscoveryReport(StorageDiscoveryReport {
+            request_id: 7,
+            error: "ERR_DEPENDENCY_UNAVAILABLE".into(),
+            ..StorageDiscoveryReport::default()
+        }),
+        "fault-result-armed" => ScBody::FaultResult(fault_result(fid(), FaultState::Armed, 0)),
+        "fault-result-disarmed" => {
+            ScBody::FaultResult(fault_result(fid(), FaultState::Disarmed, 2))
+        }
+        "fault-result-not-armed" => {
+            ScBody::FaultResult(fault_result(fid(), FaultState::NotArmed, 0))
+        }
+        "fault-result-refused-unknown" => {
+            ScBody::FaultResult(FaultResult::refused(Vec::new(), "ERR_UNSUPPORTED"))
+        }
+        "fault-result-cleared" => ScBody::FaultResult(FaultResult {
+            cleared: 3,
+            ..fault_result(Vec::new(), FaultState::Disarmed, 0)
+        }),
+        #[cfg(feature = "dev-failpoints")]
+        "fault-arm" => ScBody::FaultArm(fault_arm("io.w6.before_commit", b"fp-", 3, 60_000)),
+        #[cfg(feature = "dev-failpoints")]
+        "fault-arm-w7" => ScBody::FaultArm(fault_arm("io.w7.after_ack", b"a/b/", 1, 1)),
+        #[cfg(feature = "dev-failpoints")]
+        "fault-disarm" => ScBody::FaultDisarm(nv_stx_mgmt_api::scc::FaultDisarm {
+            id: fid(),
+            all: false,
+            request_id: (0x61..=0x70).collect(),
+        }),
+        #[cfg(feature = "dev-failpoints")]
+        "fault-disarm-all" => ScBody::FaultDisarm(nv_stx_mgmt_api::scc::FaultDisarm {
+            id: Vec::new(),
+            all: true,
+            request_id: Vec::new(),
+        }),
         other => panic!("no expected value for ok case {other}"),
+    }
+}
+
+/// The reference's fault id: development session 0x5A.. and console seq 7.
+fn fid() -> Vec<u8> {
+    let mut v = vec![0x5A; 16];
+    v.extend(7u32.to_be_bytes());
+    v
+}
+
+fn fault_result(id: Vec<u8>, state: FaultState, hits: u64) -> FaultResult {
+    FaultResult {
+        id,
+        state: state as i32,
+        hits,
+        error_code: String::new(),
+        cleared: 0,
+    }
+}
+
+#[cfg(feature = "dev-failpoints")]
+fn fault_arm(
+    failpoint: &str,
+    prefix: &[u8],
+    max_hits: u64,
+    expires_ms: u64,
+) -> nv_stx_mgmt_api::scc::FaultArm {
+    nv_stx_mgmt_api::scc::FaultArm {
+        id: fid(),
+        failpoint: failpoint.to_owned(),
+        selector: Some(nv_stx_mgmt_api::scc::FaultSelector {
+            namespace_id: vec![0x4E; 16],
+            bucket_id: vec![0x42; 16],
+            key_prefix: prefix.to_vec(),
+        }),
+        max_hits,
+        expires_ms,
+        request_id: (0x61..=0x70).collect(),
     }
 }
 
@@ -208,13 +309,33 @@ fn ct_mgt_64_golden_fixtures() {
     let all = cases();
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
-    assert_eq!(count("packet", true), 11);
+    // 19 = 16 + S1.6 task 5's storage discovery query, report and error report
+    assert_eq!(count("packet", true), 19);
     assert_eq!(count("packet", false), 4);
+    assert_eq!(count("fault_packet", true), 4);
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
     let expected = expected_token();
     for c in &all {
         match (c.op.as_str(), c.ok) {
+            // the ruling's condition 2: with the feature tags 7 and 8 decode and re-encode byte for byte; without it
+            // the build has no decoder for them and refuses them as an empty envelope
+            #[cfg(feature = "dev-failpoints")]
+            ("fault_packet", true) => {
+                let body = decode_packet(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+                let want = expected_body(&c.name);
+                assert_eq!(body, want, "{}", c.name);
+                assert_eq!(encode_packet(want).unwrap(), c.bytes, "{}", c.name);
+            }
+            #[cfg(not(feature = "dev-failpoints"))]
+            ("fault_packet", true) => {
+                assert_eq!(
+                    decode_packet(&c.bytes),
+                    Err(SccRefusal::EmptyEnvelope),
+                    "{}: a build without dev-failpoints decoded it",
+                    c.name
+                );
+            }
             ("packet", true) => {
                 let body = decode_packet(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
                 let want = expected_body(&c.name);
@@ -355,9 +476,22 @@ fn ct_mgt_64_hello_major_check() {
 #[test]
 fn ct_mgt_64_deny_empty_envelope() {
     assert_eq!(decode_packet(&[]), Err(SccRefusal::EmptyEnvelope));
-    // An envelope whose only field is a tag this version does not define (7, length-delimited).
-    let unknown = [0x3a, 0x02, 0x08, 0x01];
+    // An envelope whose only field is a tag this version does not define (15, length-delimited; 7-9 are the S2.13
+    // fault messages).
+    let unknown = [0x7a, 0x02, 0x08, 0x01];
     assert_eq!(decode_packet(&unknown), Err(SccRefusal::EmptyEnvelope));
+    // The ruling's condition 2: a build without dev-failpoints has no decoder for tags 7 and 8 (a FaultArm with only
+    // a 20-byte id; a FaultDisarm with only `all`), so they are an empty envelope there.
+    #[cfg(not(feature = "dev-failpoints"))]
+    for tag in [0x3a_u8, 0x42] {
+        let mut p = vec![tag, 0x16, 0x0a, 0x14];
+        p.extend([0x5a; 20]);
+        assert_eq!(
+            decode_packet(&p),
+            Err(SccRefusal::EmptyEnvelope),
+            "tag byte {tag:#x}"
+        );
+    }
     assert_eq!(
         decode_packet(&ScMessage { body: None }.encode_to_vec()),
         Err(SccRefusal::EmptyEnvelope)
@@ -614,4 +748,31 @@ fn ct_mgt_64_product_dispatch_only_to_an_offering_role() {
     .expect("ack accepted");
     assert!(!may_product_dispatch(&lb, HandlerRole::Metadata));
     assert!(may_product_dispatch(&lb, HandlerRole::S3Adapter));
+}
+
+/// S2.13 PR-3 (the SEAM-17/19 owner's ruling, condition 1): fault messages go only to the storage role that offered
+/// exactly `dev.faults.v1` in the checked ack, in every build.
+#[test]
+fn ct_mgt_64_dev_faults_only_to_an_offering_storage_role() {
+    let storage = |caps: &[&str]| {
+        check_hello_ack(&expected_token(), Role::Storage, &ack(Role::Storage, caps))
+            .expect("ack accepted")
+    };
+    // Allow: storage offered it
+    assert!(may_relay_dev_faults(&storage(&[
+        "mgmt-handler.v1:metadata",
+        CAP_DEV_FAULTS_V1
+    ])));
+    // Deny: no offer, a near miss, and a kms role that offers it
+    assert!(!may_relay_dev_faults(&storage(&[
+        "mgmt-handler.v1:metadata"
+    ])));
+    assert!(!may_relay_dev_faults(&storage(&["dev.faults.v2"])));
+    let kms = check_hello_ack(
+        &expected_token(),
+        Role::Kms,
+        &ack(Role::Kms, &[CAP_DEV_FAULTS_V1]),
+    )
+    .expect("ack accepted");
+    assert!(!may_relay_dev_faults(&kms));
 }

@@ -81,7 +81,7 @@ fn delete_removing(
     delete_full(md, ctx, g, None, None, removed, &[])
 }
 
-fn delete_with(
+pub(crate) fn delete_with(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
@@ -1140,6 +1140,35 @@ fn a_delete_racing_a_versioning_change_conflicts_and_removes_nothing() {
     let o = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
     assert!(o.marker.is_none());
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// S4.6 (Rob, q140): a node with `[metadata] versioning = "off"` binds no provider, so its DELETE is main's path before
+/// S4.6: no PolicyStripe `get_for_update`. Oracle: the stripe is stale (generation 2 against the bucket's 1), which
+/// the fenced DELETE above refuses; with no provider the same DELETE commits, and reads exactly one row fewer than the
+/// fenced DELETE does once the stripe is current again.
+#[test]
+fn a_delete_with_no_provider_reads_no_stripe_even_when_stale() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let reads_of = |versioning: Option<&dyn VersionPolicy>, stripe: u64| {
+        let md = Mem::default();
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
+        put(&md, &ctx, GEN_A, 0x41);
+        seed_stripes(&md, &ctx, stripe);
+        md.0.lock().unwrap().single_reads = 0;
+        delete_with(&md, &ctx, GEN_A, versioning, Some(MARKER)).unwrap();
+        assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+        md.0.lock().map(|s| s.single_reads).unwrap()
+    };
+    // off: commits over a stale stripe, so the stripe was never read
+    let off = reads_of(None, 2);
+    // on: the same DELETE with the provider bound takes the one stripe read
+    let on = reads_of(Some(&p), 1);
+    assert_eq!(
+        on,
+        off + 1,
+        "the provider's DELETE adds exactly the stripe read"
+    );
 }
 
 /// DENY: a marker disposition without a kernel-minted marker generation is a wiring fault, and writes nothing.
