@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
+        tags = "131073, 131074, 131075, 131076, 196613, 458754, 458755, 458758, 458759, 458760, 458761, 458764, 458765, 458766, 458767, 458768, 458769, 458773, 458774, 524292, 524293, 524294, 524295, 524296, 524297, 524298, 524299, 524305, 589825, 589826, 655369, 655370, 720897, 720898, 720899, 720900, 720907, 720909, 720910, 720914, 720915, 720919, 720920, 720921, 720922, 720923, 720924, 720925, 720926, 720927, 720928, 720929, 720930, 786433, 786434, 786435, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -651,9 +651,18 @@ pub mod audit_details {
         /// 0x00070011 `mgt.namespace.security_profile_updated` (SEAM-17; KMS 2e (ii-a2)).
         #[prost(message, tag = "458769")]
         MgtNamespaceSecurityProfileUpdated(super::MgtNamespaceSecurityProfileUpdated),
+        /// 0x00090001 `bak.policy.created` (SEAM-24; S4.18 B4).
+        #[prost(message, tag = "589825")]
+        BakPolicyCreated(super::BakPolicyCreated),
+        /// 0x00090002 `bak.destination.granted` (SEAM-24; S4.18 B4).
+        #[prost(message, tag = "589826")]
+        BakDestinationGranted(super::BakDestinationGranted),
         /// 0x00070015 `mgt.namespace.limits_updated` (SEAM-17; WP-D3-19 task 2).
         #[prost(message, tag = "458773")]
         MgtNamespaceLimitsUpdated(super::MgtNamespaceLimitsUpdated),
+        /// 0x00070016 `mgt.dev.fault` (SEAM-17; S2.13 PR-3).
+        #[prost(message, tag = "458774")]
+        MgtDevFault(super::MgtDevFault),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -896,6 +905,64 @@ pub struct MgtRecoveryJournalRebuilt {
     pub key_id: String,
 }
 
+/// `BakPolicyCreated` (SEAM-24 §3.19; S4.18 B4): a namespace's backup policy created by CP-019 in the create's own
+/// transaction (T1), with its Destination. Never a path, secret or credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakPolicyCreated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B `BackupPolicyId`, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub policy_id: Vec<u8>,
+    /// ≥ 1.
+    #[prost(uint64, tag = "3")]
+    pub generation: u64,
+    /// The policy's required flag.
+    #[prost(bool, tag = "4")]
+    pub required: bool,
+    /// 16 B `RepositoryId`, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub repository_id: Vec<u8>,
+    /// 16 B: the MD `0x0E` Destination the policy names, never all zero.
+    #[prost(bytes = "vec", tag = "6")]
+    pub dest_id: Vec<u8>,
+    /// The SEAM-20 8-byte key fingerprint, never the `Idempotency-Key`.
+    #[prost(bytes = "vec", tag = "7")]
+    pub key_fingerprint: Vec<u8>,
+}
+
+/// `BakDestinationKind` (SEAM-24 §3.9): the kind of a backup Destination; closed and append-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BakDestinationKind {
+    /// Invalid on the wire.
+    Unspecified = 0,
+    /// `DevelopmentLoopback`.
+    DevelopmentLoopback = 1,
+}
+
+/// `BakDestinationGranted` (SEAM-24 §3.19; S4.18 B4): the create's Destination, in the same transaction as
+/// `bak.policy.created`. Identifiers only: never grant material, an address, a path or a credential.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BakDestinationGranted {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 16 B: the MD `0x0E` Destination, never all zero.
+    #[prost(bytes = "vec", tag = "2")]
+    pub dest_id: Vec<u8>,
+    /// 16 B: the SEAM-12 `EgressGrant` id, never grant material.
+    #[prost(bytes = "vec", tag = "3")]
+    pub egress_grant: Vec<u8>,
+    /// Never `Unspecified`.
+    #[prost(enumeration = "BakDestinationKind", tag = "4")]
+    pub destination_kind: i32,
+    /// 16 B: the `BackupPolicyId` that names it, never all zero.
+    #[prost(bytes = "vec", tag = "5")]
+    pub policy_id: Vec<u8>,
+}
+
 /// `MgtNamespaceSecurityProfileUpdated` (KMS 2e (ii-a2)): a namespace's security profile moved to its next version,
 /// committed by CP-019 in the version's own transaction (T1). Only the new default's mode, never its settings,
 /// provider, key authority or security domain, and the key's fingerprint, never the `Idempotency-Key`.
@@ -935,6 +1002,48 @@ pub struct MgtNamespaceLimitsUpdated {
     /// The SEAM-20 8-byte key fingerprint of the request's `Idempotency-Key`.
     #[prost(bytes = "vec", tag = "4")]
     pub key_fingerprint: Vec<u8>,
+}
+
+/// `MgtDevFault` (S2.13 PR-3): the card's relay of a storage failpoint; never the key prefix's bytes, a principal or a
+/// payload.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtDevFault {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1 arm, 2 disarm, 3 disarm-all.
+    #[prost(uint32, tag = "2")]
+    pub action: u32,
+    /// The development session (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "3")]
+    pub session_id: Vec<u8>,
+    /// The fault's sequence number in the session (>= 1); 0 for a disarm-all.
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    /// The failpoint name; empty for a disarm-all.
+    #[prost(string, tag = "5")]
+    pub failpoint: String,
+    /// The selector's namespace (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "6")]
+    pub namespace_id: Vec<u8>,
+    /// The selector's bucket (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "7")]
+    pub bucket_id: Vec<u8>,
+    /// The selector key prefix's length (1-1024), never its bytes; 0 for a disarm-all.
+    #[prost(uint32, tag = "8")]
+    pub key_prefix_len: u32,
+    /// An arm's lifetime in milliseconds (1-3600000); 0 otherwise.
+    #[prost(uint64, tag = "9")]
+    pub expires_ms: u64,
+    /// An arm's hit bound (1-1000000); 0 otherwise.
+    #[prost(uint64, tag = "10")]
+    pub max_hits: u64,
+    /// The nvcc/1 request (16 bytes); empty for a disarm-all.
+    #[prost(bytes = "vec", tag = "11")]
+    pub request_id: Vec<u8>,
+    /// A disarm-all's count of arms storage removed (>= 1); 0 otherwise.
+    #[prost(uint32, tag = "12")]
+    pub removed: u32,
 }
 
 /// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
