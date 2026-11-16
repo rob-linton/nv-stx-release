@@ -489,12 +489,56 @@ def limits_answer(entries=None, gen=2):
     return f_repeated(1, RATE_TERMS if entries is None else entries) + f_varint(2, gen)
 
 
+# --- AppendMeterCheckpoint (C2 method 7; S4.20 slice 1) ---------------------------------------------------------------
+
+PRODUCER = ident(0x4D)
+METER_EPOCH = (5 << 32) | 0x1234ABCD
+METER_SEQ = 9
+
+
+def f_fixed64(field, v):
+    """A proto3 fixed64: omitted when 0."""
+    return b"" if v == 0 else key(field, 1) + v.to_bytes(8, "little")
+
+
+def series_delta(bucket=BUCKET, principal=PRINCIPAL, kind_=1, ordinal=0x10, delta=3, cumulative=3):
+    """SEAM-25 SeriesDelta: bucket 1, principal 2, principal_kind 3, binding 4 (none), binding_generation 5 (0),
+    meter_ordinal 6, delta 7, cumulative 8."""
+    return (f_bytes(1, bucket) + f_bytes(2, principal) + f_varint(3, kind_) + f_varint(6, ordinal) +
+            f_varint(7, delta) + f_varint(8, cumulative))
+
+
+def counter_part(part=0, parts=1, producer=PRODUCER, kind_=1, index=0, epoch=METER_EPOCH, seq=METER_SEQ):
+    """SEAM-25 MeteringEvidence {schema_version 1, Counter (field 3) CounterCheckpoint}: producer_id 1, producer_kind 2,
+    producer_index 3, boot_epoch 4 (fixed64), seq 5, interval_start_ms 6, interval_end_ms 7, monotonic_elapsed_ms 8,
+    time_quality 9 (3, the development test clock), final 10 (false, omitted), part 11, parts 12, topology_generation
+    13 (0, omitted), one series 14."""
+    cp = (f_bytes(1, producer) + f_varint(2, kind_) + f_varint(3, index) + f_fixed64(4, epoch) + f_varint(5, seq) +
+          f_varint(6, 1_800_000_000_000) + f_varint(7, 1_800_000_060_000) + f_varint(8, 60_000) + f_varint(9, 3) +
+          f_varint(11, part) + f_varint(12, parts) + f_present(14, series_delta()))
+    return f_varint(1, 1) + f_present(3, cp)
+
+
+def append_meter(ns=NS, producer=PRODUCER, kind_=1, index=0, epoch=METER_EPOCH, seq=METER_SEQ, parts=None):
+    """AppendMeterCheckpointRequest: namespace 1, producer_id 2, producer_kind 3, producer_index 4, boot_epoch 5
+    (fixed64), seq 6, repeated parts 7."""
+    ps = [counter_part(0, 2), counter_part(1, 2)] if parts is None else parts
+    return (f_bytes(1, ns) + f_bytes(2, producer) + f_varint(3, kind_) + f_varint(4, index) + f_fixed64(5, epoch) +
+            f_varint(6, seq) + b"".join(key(7, 2) + varint(len(p)) + p for p in ps))
+
+
+def meter_answer(member=1, order=7):
+    """AppendMeterCheckpointAnswer: oneof result {committed 1 | duplicate 2}; a set oneof member is written even at 0."""
+    return b"" if member is None else key(member, 0) + varint(order)
+
+
 # --- cases ----------------------------------------------------------------------------------------------------------
 
 LC, CA, RP, PA, RR, PL = ("lookup-credential", "credential-answer", "read-policy-state", "policy-state-answer",
                           "resolve-read", "lb-read-plan")
 LB, LBA = "list-buckets", "list-buckets-answer"
 LL, LA = "lookup-limits", "limits-answer"
+AM, MA = "append-meter-checkpoint", "meter-answer"
 
 
 def cases():
@@ -544,6 +588,11 @@ def cases():
         ("lb-read-plan-lineage", PL, "4", "the lb-read-plan object plus a lineage link, field 17 (S3.5 slice 3a)", lb_read_plan(lineage=LINEAGE)),
         # S3.5 slice 3b-i: LbReadPlan field 18 (every case above is unchanged)
         ("lb-read-plan-lineage-sources", PL, "4", "the lineage case plus two sources, field 18: one current, one a named version (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=LINEAGE_SOURCES)),
+        # S4.20 slice 1: AppendMeterCheckpoint (C2 method 7), the storage half's pinned golden
+        ("append-meter-checkpoint", AM, "-", "two counter parts of one checkpoint, index 0, epoch (5 << 32) | 0x1234abcd, seq 9 (S4.20)", append_meter()),
+        ("append-meter-checkpoint-index-7", AM, "-", "one part, producer_index 7 (S4.20)", append_meter(index=7, parts=[counter_part(index=7)])),
+        ("meter-answer-committed", MA, "-", "committed at order 7 (S4.20)", meter_answer(1, 7)),
+        ("meter-answer-duplicate", MA, "-", "duplicate at order 2^32 + 1, so a 32-bit narrowing reads 1 (S4.20)", meter_answer(2, (1 << 32) + 1)),
     ]
     bad = [
         ("not-protobuf", LC, "-", "a truncated length-delimited field", b"\x0a\x10\x45"),
@@ -745,6 +794,20 @@ def cases():
         ("pl-source-name-upper", PL, "4", "a source bucket name with an upper-case letter (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(name=b"Photos")])),
         ("pl-source-version-upper", PL, "4", "a source version_id in upper case, a non-canonical spelling (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=version_text(SRC_GEN).upper())])),
         ("pl-source-version-generation", PL, "4", "a source version_id in the internal generation's gn_ form (S3.5 slice 3b-i)", lb_read_plan(lineage=LINEAGE, sources=[lineage_source(version=b"gn_" + version_text(SRC_GEN)[1:])])),
+        # S4.20 slice 1: AppendMeterCheckpoint. The kind cases are SEAM-25 evidence rejections; the rest shape refusals
+        ("am-kind-0", AM, "-", "producer_kind 0 (omitted) (S4.20)", append_meter(kind_=0)),
+        ("am-kind-2", AM, "-", "producer_kind 2, StorageWorker (S4.20)", append_meter(kind_=2)),
+        ("am-kind-256", AM, "-", "producer_kind 256, whose low byte is 0 (S4.20)", append_meter(kind_=256)),
+        ("am-kind-257", AM, "-", "producer_kind 257, whose low byte is LbRelay (S4.20)", append_meter(kind_=257)),
+        ("am-53-parts", AM, "-", "53 parts (S4.20)", append_meter(parts=[b"\x08\x01"] * 53)),
+        ("am-namespace-15", AM, "-", "a namespace of 15 bytes (S4.20)", append_meter(ns=NS[:15])),
+        ("am-namespace-zero", AM, "-", "a namespace all zero (S4.20)", append_meter(ns=bytes(16))),
+        ("am-producer-zero", AM, "-", "a producer_id all zero (S4.20)", append_meter(producer=bytes(16))),
+        ("am-index-65536", AM, "-", "producer_index 65536 (S4.20)", append_meter(index=65536)),
+        ("am-not-protobuf", AM, "-", "a truncated length-delimited field (S4.20)", b"\x0a\x10\x22"),
+        ("ma-no-member", MA, "-", "no member (zero bytes) (S4.20)", meter_answer(None)),
+        ("ma-committed-0", MA, "-", "committed at order 0 (S4.20)", meter_answer(1, 0)),
+        ("ma-duplicate-0", MA, "-", "duplicate at order 0 (S4.20)", meter_answer(2, 0)),
     ]
     return [(n, op, ctx, "ok", why, b) for n, op, ctx, why, b in ok] + \
            [(n, op, ctx, "reject", why, b) for n, op, ctx, why, b in bad]

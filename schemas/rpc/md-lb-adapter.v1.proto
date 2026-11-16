@@ -346,3 +346,27 @@ message LimitsAnswer {
   repeated LimitTerm terms = 1;
   uint64 limits_generation = 2;   // the scope's limits document generation; 0 (omitted): no document ("lim-0")
 }
+
+// --- AppendMeterCheckpoint (C2 method 7; S4.20 slice 1; SEAM-03 §3.16, OD-MD-22; SEAM-25 §3.9-§3.10) -------------------
+// The adapter's single write: one SEAM-25 counter checkpoint of one namespace, appended as metering.evidence events on
+// that namespace's outbox partition 0 in one transaction. Idempotent on (producer_id, boot_epoch, seq): a resend
+// answers `duplicate` with the first commit's order. The request is one C2 frame (SEAM-08 OD-RPC-19 (a)). Like every
+// other message in this file it carries no extension map: unknown fields are ignored and never echoed. The SEAM-03
+// §3.16 rows for these messages are owed in the daily docs PR.
+message AppendMeterCheckpointRequest {
+  bytes namespace = 1;            // NamespaceId; must be in the peer's ServiceAssignment
+  bytes producer_id = 2;          // ProducerId (SEAM-02 0x00A0); must be the one recorded for (peer node, LbRelay, index)
+  uint32 producer_kind = 3;       // SEAM-18 ProducerKind code; exactly 1 (LbRelay), every other value refused
+  uint32 producer_index = 4;      // 0..=65535
+  fixed64 boot_epoch = 5;         // SEAM-18 ProducerEpoch, (boot_seq << 32) | boot_nonce
+  uint64 seq = 6;                 // the checkpoint's sequence number in its epoch
+  repeated bytes parts = 7;       // 1..=52 encoded SEAM-25 MeteringEvidence parts, each at most 16 KiB
+}
+
+// Exactly one member: the outbox commit order of the checkpoint's first part (>= 1).
+message AppendMeterCheckpointAnswer {
+  oneof result {
+    uint64 committed = 1;         // appended now
+    uint64 duplicate = 2;         // a resend of an appended checkpoint: its first commit's order, nothing written
+  }
+}
