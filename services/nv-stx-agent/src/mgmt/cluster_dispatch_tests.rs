@@ -593,6 +593,7 @@ fn change_outer(
             if_match: Ok(if_match),
             idempotency_key: Ok(Some(KEY)),
             body,
+            query: None,
         },
         &rid(),
         0,
@@ -660,6 +661,7 @@ fn s27c_binding_change_routes_target_the_callers_own_binding() {
             if_match: Ok(None),
             idempotency_key: Ok(Some(KEY)),
             body: b"{}",
+            query: None,
         },
         &rid(),
         0,
@@ -715,6 +717,7 @@ fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
         let (row, p) = nv_stx_mgmt_api::route::resolve("POST", path).unwrap();
         let r = d.run(
             &session(),
+            no_reresolve,
             &RouteInput {
                 row,
                 path,
@@ -722,6 +725,7 @@ fn s27c_binding_change_routes_conceal_malformed_ids_and_system_principals() {
                 if_match: Ok(None),
                 idempotency_key: Ok(Some(KEY)),
                 body: b"",
+                query: None,
             },
             &rid(),
         );
