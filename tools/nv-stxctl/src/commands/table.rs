@@ -265,6 +265,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's services.",
     ),
     node(
+        "node.capabilities",
+        &["node", "capabilities"],
+        &[READINESS, R("system.nodes.capabilities.get")],
+        &[Arg::opt_pos("node_id")],
+        "A node's capabilities.",
+    ),
+    node(
         "node.ownership.list",
         &["node", "ownership", "list"],
         &[READINESS, R("system.nodes.resource_ownership.get")],
@@ -2115,6 +2122,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
+    ("system.nodes.capabilities.get", "NodeCapabilities"),
     (
         "system.nodes.resource_ownership.get",
         "NodeResourceOwnership",
