@@ -24,7 +24,7 @@ use nv_stx_types::context::{
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
     BindingId, BucketId, CommitId, CredentialId, InternalGenerationId, ManifestId, NamespaceId,
-    OutboxEventId, PrincipalId, RecordId, ReservationId, TenantId, UploadId,
+    OutboxEventId, PrincipalId, ProducerId, RecordId, ReservationId, TenantId, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::PrincipalContext;
@@ -531,6 +531,9 @@ pub struct MetadataScope {
     /// (WP-D3-19 task 2) A `LimitsAdmin` scope's namespace target: `Some(n)` when the grant was for namespace `n`'s
     /// document (the scope may then also read its tenant's), `None` for the tenant's own and for every other scope.
     limits_namespace: Option<NamespaceId>,
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer: the only actor whose Idempotency `0x0B` rows it may
+    /// read and insert. `None` for every other scope.
+    meter_producer: Option<ProducerId>,
 }
 
 /// What a scope is built from, all taken from one `RequestContext`.
@@ -866,6 +869,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -982,6 +986,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1080,6 +1085,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1110,6 +1116,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1426,6 +1433,7 @@ impl MetadataScope {
             binding_subject: Some(subject),
             binding_bucket: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1507,6 +1515,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
@@ -1548,6 +1557,48 @@ impl MetadataScope {
     /// `LimitsAdmin` scope).
     pub fn limits_namespace(&self) -> Option<NamespaceId> {
         self.limits_namespace
+    }
+
+    /// (S4.20 slice 1) An `LbAdapter` meter-append scope's producer, whose Idempotency `0x0B` rows alone it reaches;
+    /// `None` for every other scope.
+    pub fn meter_producer(&self) -> Option<&ProducerId> {
+        self.meter_producer.as_ref()
+    }
+
+    /// (S4.20 slice 1; SEAM-03 owner nv-stx5's ruling Q2) The `LbAdapter` scope of one accepted `AppendMeterCheckpoint`
+    /// (§3.16): `scope` is the namespace the peer's ServiceAssignment names, `producer` the `ProducerId` recorded for
+    /// the authenticated peer's node, kind and index (never the request's own field, unchecked), `commit` its reconcile
+    /// identity (self-marked: the idempotency record names it). The store admits under it only what
+    /// [`ScopePurpose::LbAdapter`] names ([`crate::scope_gate`]): outbox partition 0 (event insert-if-absent, head get
+    /// and compare-and-set), `producer`'s own `0x0B` rows (get, insert-if-absent) and the NsPolicy stripe 0 get.
+    ///
+    /// **Sealed door.** Compiled only with the `mint-lb-meter` feature, which `layers.toml` `[mint]` grants to CP-019
+    /// alone (`check-layers`, SEAM-01 INV-WS-40); CP-019 calls it only inside its adapter's meter path, after the §3.16
+    /// acceptance rule, and exposes no way to build one.
+    // SEAM-03 INV-MD-61: the adapter's one write runs under this narrow scope, built from the acceptance rule's facts
+    #[cfg(any(test, feature = "mint-lb-meter"))]
+    #[doc(hidden)]
+    pub fn for_lb_meter_append(
+        scope: NamespaceScope,
+        producer: ProducerId,
+        deadline: Deadline,
+        commit: CommitId,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::LbAdapter,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.meter_producer = Some(producer);
+        s
     }
 
     /// (WP-D3-19 task 2, S4.19 slice (b)) The `LimitsAdmin` scope of a kernel-minted [`LimitsAdminGrant`] (consumed):
@@ -1616,6 +1667,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: namespace,
+            meter_producer: None,
         }
     }
 
