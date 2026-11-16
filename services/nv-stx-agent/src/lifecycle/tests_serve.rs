@@ -26,6 +26,8 @@ fn serve(config: &str) -> ServeArgs {
         preset_dir: None,
         #[cfg(feature = "bed-probe-root")]
         state_root: None,
+        #[cfg(feature = "bed-probe-root")]
+        bed_storage_token_file: None,
     }
 }
 
@@ -112,7 +114,12 @@ fn probe_facts_takes_the_probe_root_only_in_the_feature_build() {
 #[cfg(not(feature = "bed-probe-root"))]
 #[test]
 fn the_test_flags_are_usage_errors_without_the_feature() {
-    for flag in ["--probe-root", "--preset-dir", "--state-root"] {
+    for flag in [
+        "--probe-root",
+        "--preset-dir",
+        "--state-root",
+        "--bed-storage-token-file",
+    ] {
         assert!(
             parse_args(args(&["--config", "/a", flag, "/r"])).is_err(),
             "{flag}"
@@ -133,17 +140,30 @@ fn the_test_flags_are_accepted_once_with_the_feature() {
             "--preset-dir",
             "/s",
             "--state-root",
-            "/t"
+            "/t",
+            "--bed-storage-token-file",
+            "/k"
         ])),
         Ok(Command::Serve(ServeArgs {
             config: PathBuf::from("/a"),
             probe_root: Some(PathBuf::from("/r")),
             preset_dir: Some(PathBuf::from("/s")),
             state_root: Some(PathBuf::from("/t")),
+            bed_storage_token_file: Some(PathBuf::from("/k")),
         }))
     );
     for bad in [
         &["--probe-root", "/r"][..],
+        &[
+            "--config",
+            "/a",
+            "--bed-storage-token-file",
+            "/k",
+            "--bed-storage-token-file",
+            "/j",
+        ],
+        &["--config", "/a", "--bed-storage-token-file", ""],
+        &["--config", "/a", "--bed-storage-token-file"],
         &["--config", "/a", "--probe-root", "/r", "--probe-root", "/q"],
         &["--config", "/a", "--state-root", "/t", "--state-root", "/u"],
         &["--config", "/a", "--preset-dir", ""],
@@ -243,4 +263,102 @@ fn role_launches_storage_runs_while_kms_hangs_and_after_unit_control() {
     let (ran_tx, ran_rx) = mpsc::channel::<()>();
     super::serve::run_role_launches(None, None::<fn()>, Some(move || ran_tx.send(()).unwrap()));
     assert!(ran_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+}
+
+/// A valid bed storage token (64 lowercase hex characters, not all zero), distinctive enough to find in any text.
+const BED_TOKEN_HEX: &str = "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4";
+
+/// A 0700 scratch directory for the bed token tests, removed on drop.
+struct TokenDir(PathBuf);
+
+impl Drop for TokenDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn token_dir(tag: &str) -> TokenDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = std::env::temp_dir().join(format!("nvstx-bed-token-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    TokenDir(d)
+}
+
+/// Writes `bytes` to `dir/name` and sets `mode` exactly (no umask).
+fn put_token(dir: &TokenDir, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = dir.0.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+    p
+}
+
+/// ALLOW (B2, `--bed-storage-token-file`): a 0600 (or tighter) file of this uid with a valid token, with or without the
+/// trailing newline, gives the token, and the storage SCC handle that holds it reports a held launch.
+#[test]
+fn bed_storage_token_file_0600_with_a_valid_token_is_held() {
+    let d = token_dir("allow");
+    let with_newline = put_token(&d, "token", format!("{BED_TOKEN_HEX}\n").as_bytes(), 0o600);
+    let bare = put_token(&d, "bare", BED_TOKEN_HEX.as_bytes(), 0o400);
+    assert!(super::serve::bed_storage_token(&bare).is_ok());
+    let token = super::serve::bed_storage_token(&with_newline).unwrap();
+    let scc = crate::mgmt::cluster_session::SupervisorStorageScc::new(d.0.join("absent.sock"));
+    assert!(!scc.holds_launch(), "a fresh handle holds no launch");
+    scc.hold(token);
+    assert!(scc.holds_launch(), "the bed token is the held launch");
+}
+
+/// DENY (B2): a group- or other-readable file, a symlink (even to a valid 0600 file), a directory, a missing path, a
+/// wrong length, non-lowercase-hex, an all-zero token, an empty file and a file over 128 bytes are each refused, and no
+/// refusal text carries the token's hex.
+#[test]
+fn bed_storage_token_file_refusals_name_the_path_never_the_token() {
+    let d = token_dir("deny");
+    let line = format!("{BED_TOKEN_HEX}\n");
+    let good = put_token(&d, "good", line.as_bytes(), 0o600);
+    let link = d.0.join("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    let sub = d.0.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let cases: Vec<(&str, PathBuf)> = vec![
+        ("mode 0640", put_token(&d, "g", line.as_bytes(), 0o640)),
+        ("mode 0604", put_token(&d, "o", line.as_bytes(), 0o604)),
+        ("symlink", link),
+        ("directory", sub),
+        ("missing", d.0.join("missing")),
+        (
+            "63 hex",
+            put_token(&d, "short", &line.as_bytes()[1..], 0o600),
+        ),
+        (
+            "upper hex",
+            put_token(&d, "upper", BED_TOKEN_HEX.to_uppercase().as_bytes(), 0o600),
+        ),
+        ("not hex", put_token(&d, "nothex", &[b'g'; 64], 0o600)),
+        ("all zero", put_token(&d, "zero", &[b'0'; 64], 0o600)),
+        (
+            "two newlines",
+            put_token(&d, "nl2", format!("{BED_TOKEN_HEX}\n\n").as_bytes(), 0o600),
+        ),
+        ("empty", put_token(&d, "empty", b"", 0o600)),
+        (
+            "over 128 bytes",
+            put_token(&d, "big", BED_TOKEN_HEX.repeat(3).as_bytes(), 0o600),
+        ),
+    ];
+    for (what, p) in &cases {
+        let e = super::serve::bed_storage_token(p).unwrap_err();
+        assert!(
+            e.contains(&p.display().to_string()),
+            "{what}: names the path: {e}"
+        );
+        assert!(
+            !e.contains(&BED_TOKEN_HEX[..16]) && !e.contains(&BED_TOKEN_HEX.to_uppercase()[..16]),
+            "{what}: the refusal carries token bytes: {e}"
+        );
+    }
+    // PRESERVE: the symlink's target itself is accepted, so the symlink case is refused for being a link
+    assert!(super::serve::bed_storage_token(&good).is_ok());
 }
