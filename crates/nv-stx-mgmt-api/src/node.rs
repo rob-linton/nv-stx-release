@@ -27,6 +27,16 @@ pub fn services_path(node_id: &str) -> String {
     format!("{NODES_PATH}/{node_id}/services")
 }
 
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12 node routes; ruling R24).
+#[must_use]
+pub fn capabilities_path(node_id: &str) -> String {
+    format!("{NODES_PATH}/{node_id}/capabilities")
+}
+
+/// The production re-entry requirement of a `production_ineligible` node (SEAM-17 §3.18: `ProductionIneligible →
+/// Production` needs a fresh verifier admission).
+pub const REENTRY_FRESH_ADMISSION: &str = "fresh_admission";
+
 /// The three roles a node can hold (MVP §3), in the order every role list reports them.
 pub const ROLES: [&str; 3] = ["lb", "storage", "kms"];
 
@@ -143,6 +153,42 @@ impl NodeServices {
         Self {
             node_id,
             services: empty_host_services(),
+        }
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12, §3.18; SEAM-26 §3.26; ruling R24).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeCapabilities {
+    /// This node's ID text.
+    pub node_id: String,
+    /// The development-mode projection (`production`/`1` without a development state machine).
+    pub development: DevelopmentSummary,
+    /// The production re-entry requirement codes: [`REENTRY_FRESH_ADMISSION`] when the mode is
+    /// `production_ineligible`, else empty.
+    pub production_reentry: Vec<String>,
+    /// SEAM-26 §3.12's `integrations[]`. Empty on main: no NVIDIA integration provider is hostable. Entries arrive with
+    /// the first `nvi-*` integration provider, in the SEAM-26 §3.12 facet shape.
+    pub integrations: Vec<serde_json::Value>,
+}
+
+impl NodeCapabilities {
+    /// The zero-integration body for `node_id` in `development`'s mode; the re-entry list follows the mode.
+    #[must_use]
+    pub fn new(node_id: String, development: DevelopmentSummary) -> Self {
+        let production_reentry = if development.mode
+            == nv_stx_config::devmode::NodeMode::ProductionIneligible.as_str()
+        {
+            vec![REENTRY_FRESH_ADMISSION.to_owned()]
+        } else {
+            Vec::new()
+        };
+        Self {
+            node_id,
+            development,
+            production_reentry,
+            integrations: Vec::new(),
         }
     }
 }
@@ -394,5 +440,47 @@ mod tests {
         assert_eq!(ours, theirs);
         assert_eq!(roles_path("nd_x"), "/v1/system/nodes/nd_x/roles");
         assert_eq!(services_path("nd_x"), "/v1/system/nodes/nd_x/services");
+    }
+
+    /// Ruling R24: the capabilities body. Every mode but `production_ineligible` has no re-entry requirement, and
+    /// `production_ineligible` has exactly `fresh_admission`; `integrations` is empty; the body round-trips and refuses
+    /// an unknown member; the path is the item's.
+    #[test]
+    fn the_node_capabilities_wire_form() {
+        use nv_stx_config::devmode::NodeMode;
+        for mode in NodeMode::ALL {
+            let dev = DevelopmentSummary {
+                mode: mode.as_str().to_owned(),
+                development_epoch: "3".to_owned(),
+            };
+            let reentry: &[&str] = if mode == NodeMode::ProductionIneligible {
+                &["fresh_admission"]
+            } else {
+                &[]
+            };
+            let body = NodeCapabilities::new("nd_x".to_owned(), dev);
+            let v = serde_json::to_value(&body).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "node_id": "nd_x",
+                    "development": {"mode": mode.as_str(), "development_epoch": "3"},
+                    "production_reentry": reentry,
+                    "integrations": []
+                }),
+                "{mode:?}"
+            );
+            assert_eq!(serde_json::from_value::<NodeCapabilities>(v).unwrap(), body);
+        }
+        assert!(
+            serde_json::from_str::<NodeCapabilities>(
+                r#"{"node_id":"n","development":{"mode":"production","development_epoch":"1"},"production_reentry":[],"integrations":[],"x":1}"#
+            )
+            .is_err()
+        );
+        assert_eq!(
+            capabilities_path("nd_x"),
+            "/v1/system/nodes/nd_x/capabilities"
+        );
     }
 }

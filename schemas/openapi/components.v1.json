@@ -747,6 +747,33 @@
           }
         }
       },
+      "NodeCapabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is [\"fresh_admission\"] when the mode is production_ineligible, else []",
+        "required": ["node_id", "development", "production_reentry", "integrations"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "development": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "development_epoch"],
+            "properties": {
+              "mode": { "type": "string", "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"] },
+              "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            }
+          },
+          "production_reentry": {
+            "type": "array",
+            "items": { "type": "string", "enum": ["fresh_admission"] }
+          },
+          "integrations": {
+            "type": "array",
+            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
+            "items": {}
+          }
+        }
+      },
       "NodeResourceOwnership": {
         "type": "object",
         "additionalProperties": false,

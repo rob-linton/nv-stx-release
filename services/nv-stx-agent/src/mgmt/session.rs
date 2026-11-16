@@ -806,6 +806,8 @@ async fn route<S: AsyncRead + Unpin>(
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, row.roles, &session, host),
         "system.nodes.services.list" => node_services(&params, row.roles, &session, host),
+        // ruling R24: the mode, re-entry requirements and integrations, self only, for the row's roles
+        "system.nodes.capabilities.get" => node_capabilities(&params, row.roles, &session, host),
         "system.nodes.resource_ownership.get" => {
             node_resource_ownership(&params, row.roles, &session, host)
         }
@@ -1290,6 +1292,29 @@ fn node_services(
         }),
         Err(a) => a,
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12, §3.18.3; SEAM-26 §3.26; ruling R24): the
+/// development mode and epoch, the production re-entry requirements and the NVIDIA integrations, self only at the
+/// row's roles. The guards run before the packages store is looked at, as for resource-policy, so a 503 never tells a
+/// restricted or foreign caller whether a store is attached.
+fn node_capabilities(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    // SEAM-17 INV-MGT-04: the integration list comes from the installation state the packages store holds; without
+    // one it is unavailable, never an empty list
+    if host.packages.is_none() {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    }
+    // no hostable provider is an NVIDIA integration (bootstrap::HOSTABLE_PROVIDERS), so the list is empty
+    json_200(&node::NodeCapabilities::new(own, development_summary(host)))
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider

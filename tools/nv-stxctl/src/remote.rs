@@ -19,6 +19,8 @@
 //!   from `GET /v1/readiness` (one extra request, same session);
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
+//! - `node capabilities [<node_id>]` (ruling R24): `GET /v1/system/nodes/{node_id}/capabilities`, the development mode,
+//!   production re-entry requirements and integrations, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
 //! - `node reservations show [--node <node_id>]` (G1-R2): the staging budget the agent enforces and what upload sessions
 //!   hold of it, `GET /v1/system/nodes/{node_id}/reservations`, the ID taken from readiness when absent;
@@ -179,7 +181,7 @@ use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::logs::{LOGS_PATH, LogListView, MinLevel, PARAM_MIN_LEVEL};
 use nv_stx_mgmt_api::metrics::METRICS_PATH;
-use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
+use nv_stx_mgmt_api::node::{NODES_PATH, capabilities_path, roles_path, services_path};
 use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
@@ -211,6 +213,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
+     node capabilities [<node_id>]\n          \
      node ownership list [--node <node_id>]\n          \
      node topology show [--node <node_id>]\n          \
      node resource-policy get [--node <node_id>]\n          \
@@ -298,6 +301,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node roles", "system.nodes.roles.list"),
     ("node services", "discovery.readiness.get"),
     ("node services", "system.nodes.services.list"),
+    ("node capabilities", "discovery.readiness.get"),
+    ("node capabilities", "system.nodes.capabilities.get"),
     ("node ownership list", "discovery.readiness.get"),
     ("node ownership list", "system.nodes.resource_ownership.get"),
     ("node topology show", "discovery.readiness.get"),
@@ -501,6 +506,9 @@ pub(crate) enum Command {
     /// `node services [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/services`; `None` reads the ID from
     /// readiness.
     NodeServices(Option<String>),
+    /// `node capabilities [<node_id>]` (ruling R24): `GET /v1/system/nodes/{node_id}/capabilities`; `None` reads the ID
+    /// from readiness.
+    NodeCapabilities(Option<String>),
     /// `node ownership list [--node <node_id>]` (SEAM-26 §3.26): `GET /v1/system/nodes/{node_id}/resource-ownership`;
     /// `None` reads the ID from readiness. The table has KIND, RESOURCE, STATE, OWNER, GEN and DELEGATIONS.
     NodeOwnership(Option<String>),
@@ -674,6 +682,7 @@ impl Command {
             Command::NodeShow(None) => Some(Command::NodeShow(Some(id))),
             Command::NodeRoles(None) => Some(Command::NodeRoles(Some(id))),
             Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
+            Command::NodeCapabilities(None) => Some(Command::NodeCapabilities(Some(id))),
             Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
             Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
             Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
@@ -1282,6 +1291,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
+        Command::NodeCapabilities(Some(id)) => Some(capabilities_path(id)),
         Command::NodeOwnership(Some(id)) => Some(resource_ownership_path(id)),
         Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
@@ -1335,6 +1345,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
+        | Command::NodeCapabilities(None)
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
@@ -1958,6 +1969,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["node", "roles", id], None) => Command::NodeRoles(Some(node_id(id)?)),
         (["node", "services"], None) => Command::NodeServices(None),
         (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
+        (["node", "capabilities"], None) => Command::NodeCapabilities(None),
+        (["node", "capabilities", id], None) => Command::NodeCapabilities(Some(node_id(id)?)),
         (["node", "ownership", "list"], None) => {
             Command::NodeOwnership(node_flag.map(node_id).transpose()?)
         }
@@ -3194,6 +3207,7 @@ pub(crate) fn run_paced(
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
+        | Command::NodeCapabilities(None)
         | Command::NodeOwnership(None)
         | Command::NodeTopology(None)
         | Command::NodeResourcePolicy(None)
