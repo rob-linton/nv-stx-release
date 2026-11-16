@@ -181,6 +181,7 @@ impl<S: EncodedStore> Real<S> {
             seq: b.seq,
             policy: policy(),
             destination: dest,
+            seal: is_seal_key(rel),
         };
         (ctx, key, rows)
     }
@@ -258,7 +259,13 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         p: &CheckpointProposal,
         k: &KernelAcceptance<'_>,
     ) -> Result<CheckpointAccept, ErrorCode> {
-        self.fake.accept(b, p, k)
+        let out = self.fake.accept(b, p, k)?;
+        // the rows CP-019's A-commit leaves (T2-1d M2): the ticket closed, BackupState.accepted at the sequence and the
+        // Checkpoint Accepted with this attempt, which the kernel's seal put is admitted on
+        if let CheckpointAccept::Accepted { .. } = out {
+            accepted_rows(&self.md, b);
+        }
+        Ok(out)
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
         self.fake.abandon(b, code)
@@ -273,6 +280,57 @@ fn put_row<R: Record>(md: &Mem, s: &MetadataScope, k: &R::Key, v: &R) {
         .lock()
         .unwrap()
         .insert(k.encode(s).unwrap(), (1, body));
+}
+
+/// The A-commit's rows for `b` (module docs: CP-019's `accept` is scripted here).
+fn accepted_rows(md: &Mem, b: &AttemptBinding) {
+    use nv_stx_metadata::records::backup_state::{
+        AcceptedRefBody, BarrierBody, Checkpoint, CheckpointState,
+    };
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let t = b.view.as_deref().unwrap();
+    let barrier = Some(BarrierBody {
+        barrier_ts: t.barrier.barrier_ts,
+        partitions: u32::from(t.barrier.partitions),
+        last_order: t.barrier.last_order.clone(),
+    });
+    put_row(
+        md,
+        &s,
+        &BackupStateKey { policy: b.policy },
+        &BackupState {
+            policy_id: b.policy.as_bytes().to_vec(),
+            accepted: Some(AcceptedRefBody {
+                seq: b.seq,
+                barrier: barrier.clone(),
+                manifest_digest: vec![0x4D; 32],
+                accepted_commit_ts: rm::COMMIT_TS,
+            }),
+            open: None,
+            builder_fence: t.builder_fence,
+        },
+    );
+    put_row(
+        md,
+        &s,
+        &CheckpointKey {
+            checkpoint: b.checkpoint,
+        },
+        &Checkpoint {
+            checkpoint_id: b.checkpoint.as_bytes().to_vec(),
+            attempt: b.attempt.as_bytes().to_vec(),
+            policy_id: b.policy.as_bytes().to_vec(),
+            seq: b.seq,
+            kind: KIND_FULL,
+            base_seq: b.seq,
+            barrier,
+            manifest_digest: Some(vec![0x4D; 32]),
+            state: CheckpointState::Accepted as i32,
+            bytes: Some(1),
+            accepted_commit_ts: Some(rm::COMMIT_TS),
+            ..Checkpoint::default()
+        },
+    );
 }
 
 /// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
@@ -421,9 +479,57 @@ fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) 
         m.attempts.get(&rm::attempt()).is_none(),
         "accepted: the attempt ends"
     );
-    // the identical resend replays the same bytes; one acceptance
+    // S4.18 T2-1d M2 ALLOW: the kernel stored the seal through the real publication, admitted on the accepted
+    // checkpoint (the ticket closed): it reads back equal to the answer, and names the accepted attempt's checkpoint
+    // and sequence
+    assert_eq!(
+        *w.answers.lock().unwrap().last().unwrap(),
+        (rm::SEAL.to_string(), false)
+    );
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1, "the seal");
+    let stored = w.read_stored(&b, rm::SEAL).unwrap().unwrap();
+    assert_eq!(stored, out);
+    let sealed = Acceptance::decode(&*stored).unwrap();
+    assert_eq!(
+        (sealed.checkpoint_id.as_slice(), sealed.seq),
+        (b.checkpoint.as_bytes().as_slice(), b.seq)
+    );
+    // the identical resend replays the same bytes; one acceptance, one seal
     assert_eq!(rm::propose(&m, &p).unwrap(), out);
     assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
+    assert_eq!(w.md.markers.lock().unwrap().len(), commits + 1);
+    // the same seal put again (the kernel's resend path) replays through the real publisher: put-if-absent idempotence
+    let seal = PutInput::seal(&b, out.clone());
+    w.put(&b, &seal).unwrap();
+    assert_eq!(
+        *w.answers.lock().unwrap().last().unwrap(),
+        (rm::SEAL.to_string(), true)
+    );
+    // M2 DENY through the real publication: after the accept any other key of the attempt is refused (the ticket is
+    // closed), and the seal of an attempt the acceptance did not commit is refused
+    let late = PutInput {
+        key: "snap/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000001.sp".into(),
+        ..seal.clone()
+    };
+    assert_eq!(w.put(&b, &late), Err(err::ERR_CONCEALED_NOT_FOUND));
+    let mut other = b.clone();
+    other.attempt = BackupAttemptId::from_bytes([0xBB; 16]).unwrap();
+    let foreign = PutInput {
+        key: "ckpt/0000000000000001.seal".into(),
+        attempt: other.attempt,
+        ..seal.clone()
+    };
+    assert_eq!(w.put(&other, &foreign), Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits + 1,
+        "nothing published"
+    );
+    // and a provider's seal put never reaches the writer
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &rm::put_body(rm::SEAL, b"seal")),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
     w.store.writes.load(Ordering::SeqCst)
 }
 

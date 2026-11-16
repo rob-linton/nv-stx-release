@@ -12,8 +12,9 @@
 //!   `0xC0`/`0xC1`) is refused by the ticket open itself, before any write (CP-019 `backup_ticket` "Open" step 3), so
 //!   no ticket of such a namespace exists to adopt and the adopt adds no second check.
 //! - **`ReadSnapshot` (0x0214)**: one page of the ticket's snapshot at its barrier (`backup_snapshot_page`), framed as
-//!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and about [`PAGE_BYTES`] bytes (under the session's default
-//!   `max_body`). Its cursor is tagged under the attempt's key: another attempt's cursor is concealed.
+//!   §3.10.3 SnapshotPart rows, at most [`PAGE_ROWS`] rows and [`PAGE_BYTES`] row bytes (under the session's default
+//!   `max_body`; a single row past it is `ERR_LIMIT_EXCEEDED`, never sent). Its cursor is tagged under the attempt's
+//!   key: another attempt's cursor is concealed. A snapshot found expired ends the attempt.
 //! - **`PutRepositoryObject` (0x0219)**: [`crate::exec::repository_write`].
 //! - **`ProposeCheckpoint` (0x0217)**: refused before anything when no seal signer exists (no fallback key, never an
 //!   unsigned seal). The kernel reads the manifest back itself (`RepositoryWriter::read_stored`: the stored bytes in
@@ -21,8 +22,14 @@
 //!   body is the one canonical protobuf form (the review's L5: what the commitment covers is the stored bytes, no
 //!   unknown field dropped). CP-019's acceptance transaction then runs the kernel's `accept_checkpoint` (A1..A13; A8
 //!   under the attempt's MAC, A9 on that readback). `Accepted` (or the commit's `Replayed`) is signed by storage's svc
-//!   leaf and answered; the attempt is forgotten on `Accepted` and `Rejected`. An identical resend after a lost answer
-//!   gets the same bytes ([`REPLAY_KEPT`] answers kept; past those, CP-019's `Replayed` answers the same acceptance).
+//!   leaf, the kernel stores that signed acceptance as the seal `ckpt/<seq>.seal` through the same writer (S4.18 T2-1d
+//!   M2; CP-005 never puts a seal), and only then answers it; a seal put that fails answers its code and keeps the
+//!   attempt. The attempt is forgotten on `Accepted` (once sealed), `Rejected`, and a ticket found closed or a
+//!   snapshot found expired. An identical resend after a lost answer gets the same bytes while one of the
+//!   [`REPLAY_KEPT`] answers kept in memory holds it, or while the attempt is still held (a seal put that failed:
+//!   CP-019's `Replayed`, and the stored seal if one landed). Past the kept answers, or after a restart, the attempt
+//!   is forgotten and the resend is the concealed `ERR_CONCEALED_NOT_FOUND`: CP-005 must open a new attempt (and reads
+//!   the accepted checkpoint from its seal).
 //!   Only `BAK_DESTINATION_NOT_QUALIFIED` and `BAK_REPOSITORY_INTEGRITY` are registered in `bak.v1.toml`, so a refusal
 //!   answers the registered SEAM-20 code of its class ([`refusal_code`]) and logs the §6.1 name.
 //! - **`AbandonCheckpoint` (0x0218)**: `abandon_backup_ticket` (code `ERR_CANCELLED`), then the attempt is forgotten.
@@ -67,9 +74,11 @@ use crate::recovery_host::RecoveryMethods;
 
 /// The most rows one `ReadSnapshot` page answers.
 pub(crate) const PAGE_ROWS: u32 = 1_000;
-/// The row bytes after which a page stops: with one more row (an inline version is at most 128 KiB) and the frame and
-/// cursor overhead, a page stays under the session's default `max_body` (256 KiB).
-pub(crate) const PAGE_BYTES: usize = 64 * 1024;
+/// The most row bytes (MD key and value) one page carries (S4.18 T2-1d L3: a hard bound, CP-019 ends the page before a
+/// row that would pass it and refuses a single row past it, `ERR_LIMIT_EXCEEDED`, never sent): with the frame overhead
+/// (8 bytes a row, under the key bytes counted here) and the cursor (a stored key and a 32-byte tag), a page stays
+/// under the session's default `max_body` (256 KiB). An inline version (at most 128 KiB) fits one page.
+pub(crate) const PAGE_BYTES: usize = 192 * 1024;
 /// How many signed acceptances are kept for an identical resend.
 pub(crate) const REPLAY_KEPT: usize = 64;
 
@@ -279,10 +288,11 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             .attempts
             .opened(&policy)
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
-        let t = self
-            .writer
-            .open_ticket(&scope, policy)?
-            .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
+        let Some(t) = self.writer.open_ticket(&scope, policy)? else {
+            // (S4.18 T2-1d L4) the policy's ticket is found closed: no binding of it is live
+            self.attempts.retain_policy(&policy, None);
+            return Err(err::ERR_CONCEALED_NOT_FOUND);
+        };
         // SEAM-24 INV-BAK-02: a stale policy generation or builder fence adopts nothing
         if t.policy_generation != req.policy_generation || t.builder_fence != req.builder_fence {
             return Err(err::ERR_REVISION_CONFLICT);
@@ -320,7 +330,13 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         };
         let (rows, next) = self
             .writer
-            .snapshot_page(&b, after.as_deref(), limit, PAGE_BYTES)?;
+            .snapshot_page(&b, after.as_deref(), limit, PAGE_BYTES)
+            .inspect_err(|code| {
+                // (S4.18 T2-1d L4) a snapshot found expired ends the binding (SEAM-24 §6: never a newer snapshot)
+                if *code == err::ERR_SNAPSHOT_EXPIRED {
+                    self.attempts.remove(&b.attempt);
+                }
+            })?;
         let mut frames = Vec::new();
         for (k, v) in &rows {
             let (h, tuple) = nv_stx_metadata::key::read_header(k).map_err(|_| err::ERR_INTERNAL)?;
@@ -345,10 +361,11 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         let input = check_request(body, self.writer.inline_max())?;
         // SEAM-24 INV-BAK-07: CP-005 names no namespace or bucket; the open attempt names both, and a key of another
         // checkpoint's sequence (another attempt's prefix) is concealed like an unknown attempt
+        // SEAM-24 INV-BAK-03: (S4.18 T2-1d M1) and a key of another attempt's CheckpointId at the same sequence too
         let binding = self
             .attempts
             .get(&input.attempt)
-            .filter(|b| b.seq == input.seq)
+            .filter(|b| b.seq == input.seq && b.checkpoint == input.checkpoint)
             .ok_or(err::ERR_CONCEALED_NOT_FOUND)?;
         Ok(self.writer.put(&binding, &input)?.encode_to_vec())
     }
@@ -384,7 +401,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         };
         // SEAM-24 INV-BAK-01: (A9) the kernel's own read of the stored manifest, under this attempt's prefix only
         let read = match key_seq(&p.manifest.key) {
-            Some(seq) if seq == b.seq => self
+            Some((seq, ck)) if seq == b.seq && ck == b.checkpoint => self
                 .writer
                 .read_stored(&b, &p.manifest.key)?
                 .and_then(|s| manifest_read(&s)),
@@ -415,6 +432,14 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             }
             CheckpointAccept::Refused(refusal) => {
                 tracing::warn!(attempt = ?b.attempt, check = ?refusal.check, code = refusal.code.name(), ends = ends_attempt(refusal.code), "recovery: a proposal is refused; nothing written");
+                // (S4.18 T2-1d L4) a ticket found closed or a snapshot found expired ends the binding: nothing can
+                // be written or accepted under it any more
+                if matches!(
+                    refusal.code,
+                    BakCode::ProposalStale | BakCode::SnapshotFenced
+                ) {
+                    self.attempts.remove(&b.attempt);
+                }
                 return Err(refusal_code(refusal));
             }
         };
@@ -429,7 +454,7 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
             accepted_commit_ts,
             ..Acceptance::default()
         })?;
-        let answer = sealed.encode_to_vec();
+        let answer = self.store_seal(&b, sealed)?;
         if let Ok(mut m) = self.answered.lock() {
             if m.len() >= REPLAY_KEPT {
                 m.pop_front();
@@ -439,6 +464,43 @@ impl<W: CheckpointPort> StorageRecoveryMethods<W> {
         self.attempts.remove(&b.attempt);
         tracing::info!(attempt = ?b.attempt, seq = p.seq, "recovery: a checkpoint is accepted and sealed");
         Ok(answer)
+    }
+
+    /// (S4.18 T2-1d M2) Stores `sealed` at `ckpt/<seq>.seal` of `b`'s repository through the same writer, before the
+    /// answer and before the attempt is forgotten; returns the bytes to answer. A seal already stored for the same
+    /// acceptance (a resend after a lost answer whose put committed: ECDSA signs anew, so the bytes may differ) is
+    /// answered as stored. A put that fails returns its code and keeps the attempt, so the resend retries it.
+    ///
+    /// # Errors
+    /// The put's registered code; `BAK_REPOSITORY_INTEGRITY` when another acceptance is stored at the key.
+    fn store_seal(&self, b: &AttemptBinding, sealed: Acceptance) -> Result<Vec<u8>, ErrorCode> {
+        let answer = sealed.encode_to_vec();
+        let input = PutInput::seal(b, answer.clone());
+        // SEAM-24 INV-BAK-04: the kernel writes the seal last, after the A-commit, and answers only once it is stored
+        match self.writer.put(b, &input) {
+            Ok(_) => Ok(answer),
+            Err(code) if code == nv_stx_errors::bak::BAK_REPOSITORY_INTEGRITY => {
+                let stored = self.writer.read_stored(b, &input.key)?;
+                let same = stored.as_deref().and_then(|s| Acceptance::decode(s).ok());
+                match (stored, same) {
+                    (Some(s), Some(a))
+                        if nv_stx_backup::manifest::seal_input(&a)
+                            == nv_stx_backup::manifest::seal_input(&sealed) =>
+                    {
+                        tracing::info!(attempt = ?b.attempt, seq = b.seq, "recovery: the seal is already stored for this acceptance; answered as stored");
+                        Ok(s)
+                    }
+                    _ => {
+                        tracing::error!(attempt = ?b.attempt, seq = b.seq, "recovery: another acceptance is stored at the seal key; refused");
+                        Err(code)
+                    }
+                }
+            }
+            Err(code) => {
+                tracing::warn!(attempt = ?b.attempt, seq = b.seq, code = ?code, "recovery: the seal put failed; the attempt stays for the resend");
+                Err(code)
+            }
+        }
     }
 
     /// 0x0218 (module docs).

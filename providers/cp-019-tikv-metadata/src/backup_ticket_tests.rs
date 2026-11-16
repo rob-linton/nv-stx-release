@@ -628,6 +628,64 @@ fn t21b_the_snapshot_page_carries_the_policy_row_verbatim_and_refuses_a_closed_o
     assert_eq!(closed.unwrap_err().code(), md::MD_LEASE_FENCED);
 }
 
+/// S4.18 T2-1d L3: `max_bytes` is a hard bound. DENY: a row that alone passes it is `ERR_LIMIT_EXCEEDED`, never a page.
+/// ALLOW: a row that would push a page past it starts the next page instead, and the pages chain to the same rows.
+#[test]
+fn t21d_a_page_never_passes_max_bytes_and_a_row_past_it_is_refused() {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    plant(
+        &mem,
+        &s,
+        BackupPolicyKey { policy: pid(2) }.encode(&s).unwrap(),
+        &policy_row(2, STATE_ACTIVE),
+    );
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    let page = |after: Option<&[u8]>, max: usize| {
+        block_on(backup_snapshot_page(
+            &mem,
+            &s,
+            pid(1),
+            ck(0xC1),
+            after,
+            1_000,
+            max,
+        ))
+    };
+    let all = page(None, 1 << 20).unwrap();
+    assert!(all.rows.len() >= 2, "{}", all.rows.len());
+    let size = |r: &(Vec<u8>, Vec<u8>)| r.0.len() + r.1.len();
+    let (first, second) = (size(&all.rows[0]), size(&all.rows[1]));
+    // DENY: the first row alone passes the bound
+    assert_eq!(
+        page(None, first - 1).unwrap_err().code(),
+        nv_stx_errors::err::ERR_LIMIT_EXCEEDED
+    );
+    // ALLOW: the first row fits, the second would pass the bound: it is not sent, and it opens the next page
+    let max = first + second - 1;
+    let p1 = page(None, max).unwrap();
+    assert_eq!(p1.rows, all.rows[..1].to_vec());
+    // the pages chain to the same rows, each within its bound (the largest row's size: one row a page at least)
+    let big = all.rows.iter().map(size).max().unwrap();
+    let mut got = p1.rows.clone();
+    let mut after = p1.next;
+    while let Some(a) = after {
+        let p = page(Some(&a), big).unwrap();
+        // (the last page may carry nothing: only uncarried rows were left after the resume point)
+        assert!(p.rows.iter().map(size).sum::<usize>() <= big);
+        assert!(
+            p.next.is_none() || !p.rows.is_empty(),
+            "never an empty page that continues"
+        );
+        got.extend(p.rows);
+        after = p.next;
+    }
+    assert_eq!(got, all.rows);
+}
+
 #[test]
 fn t21b_a_lease_fenced_under_an_open_ticket_fails_the_page() {
     let mem = seeded(A, 1);

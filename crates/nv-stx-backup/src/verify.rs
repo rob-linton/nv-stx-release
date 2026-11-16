@@ -12,7 +12,7 @@
 //! The crate stays free of crypto (as `container`): the caller supplies SHA-256 and the ES256 check as a
 //! [`TrailerCrypto`], from the workspace crypto provider.
 
-use nv_stx_types::id::{Id128, NamespaceId, TenantId};
+use nv_stx_types::id::{CheckpointId, Id128, NamespaceId, TenantId};
 
 use crate::container::{self, Container, ContainerError, ObjectKind};
 
@@ -168,35 +168,103 @@ pub struct RepositoryScope {
     pub repository: Id128,
 }
 
-/// The kind a key under the repository root holds (SEAM-24 §3.10.1), and the checkpoint sequence the key names when it
-/// names one (`ckpt/`, `snap/`, `inv/`). `None` for a key outside the table.
+/// What a key under the repository root names: its kind, its checkpoint sequence and its checkpoint attempt's
+/// `CheckpointId` (each when the key names one).
+pub type KeyKind = (ObjectKind, Option<u64>, Option<CheckpointId>);
+
+/// `s` when it is exactly `n` lowercase hex digits, as the writer formats them.
+fn lower_hex(s: &str, n: usize) -> Option<&str> {
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    (s.len() == n && s.bytes().all(hex)).then_some(s)
+}
+
+/// The sequence of `{seq:016x}`.
+fn seq_of(s: &str) -> Option<u64> {
+    u64::from_str_radix(lower_hex(s, 16)?, 16).ok()
+}
+
+/// The sequence and checkpoint of `{seq:016x}-{ck:032x}` (the attempt's segment; a zero ck is no checkpoint).
+fn attempt_of(s: &str) -> Option<(u64, CheckpointId)> {
+    let (seq, ck) = s.split_once('-')?;
+    let ck = u128::from_str_radix(lower_hex(ck, 32)?, 16).ok()?;
+    Some((
+        seq_of(seq)?,
+        CheckpointId::from_bytes(ck.to_be_bytes()).ok()?,
+    ))
+}
+
+/// The `{part:08x}` file name with `suffix`.
+fn part_of(f: &str, suffix: &str) -> Option<()> {
+    lower_hex(f.strip_suffix(suffix)?, 8).map(|_| ())
+}
+
+/// The manifest key of `checkpoint` at `seq`: `ckpt/<seq:016x>-<ck:032x>.mf` (SEAM-24 §3.10.1; per attempt, so an
+/// attempt that ended without acceptance never blocks the next attempt at the same sequence).
 #[must_use]
-pub fn key_kind(key: &str) -> Option<(ObjectKind, Option<u64>)> {
-    // 16 lowercase hex digits, as the writer formats `{seq:016x}`
-    let seq = |s: &str| {
-        let lower_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
-        if s.len() != 16 || !s.bytes().all(lower_hex) {
-            return None;
-        }
-        u64::from_str_radix(s, 16).ok()
-    };
+pub fn manifest_key(seq: u64, checkpoint: &CheckpointId) -> String {
+    format!(
+        "ckpt/{seq:016x}-{:032x}.mf",
+        u128::from_be_bytes(*checkpoint.as_bytes())
+    )
+}
+
+/// The seal key of the accepted checkpoint at `seq`: `ckpt/<seq:016x>.seal`, one per accepted sequence, written by the
+/// storage kernel after acceptance; its acceptance names the checkpoint whose manifest it seals.
+#[must_use]
+pub fn seal_key(seq: u64) -> String {
+    format!("ckpt/{seq:016x}.seal")
+}
+
+/// The key of snapshot part `part` of `checkpoint` at `seq`: `snap/<seq:016x>-<ck:032x>/<part:08x>.sp`.
+#[must_use]
+pub fn snapshot_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> String {
+    format!(
+        "snap/{seq:016x}-{:032x}/{part:08x}.sp",
+        u128::from_be_bytes(*checkpoint.as_bytes())
+    )
+}
+
+/// The key of inventory part `part` of `checkpoint` at `seq`: `inv/<seq:016x>-<ck:032x>/<part:08x>.iv`.
+#[must_use]
+pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> String {
+    format!(
+        "inv/{seq:016x}-{:032x}/{part:08x}.iv",
+        u128::from_be_bytes(*checkpoint.as_bytes())
+    )
+}
+
+/// The kind a key under the repository root holds (SEAM-24 §3.10.1), the checkpoint sequence the key names when it
+/// names one (`ckpt/`, `snap/`, `inv/`), and the attempt's `CheckpointId` when it names one (the manifest, snapshot and
+/// inventory keys; never the seal, which is per accepted sequence). `None` for a key outside the table, including the
+/// per-sequence `ckpt/<seq>.mf`, `snap/<seq>/` and `inv/<seq>/` forms an attempt never writes.
+#[must_use]
+pub fn key_kind(key: &str) -> Option<KeyKind> {
     let parts: Vec<&str> = key.split('/').collect();
     match parts.as_slice() {
-        ["repository"] => Some((ObjectKind::Repository, None)),
+        ["repository"] => Some((ObjectKind::Repository, None, None)),
         ["ckpt", f] => {
             if let Some(s) = f.strip_suffix(".mf") {
-                Some((ObjectKind::Manifest, Some(seq(s)?)))
+                let (seq, ck) = attempt_of(s)?;
+                Some((ObjectKind::Manifest, Some(seq), Some(ck)))
             } else {
                 let s = f.strip_suffix(".seal")?;
-                Some((ObjectKind::Seal, Some(seq(s)?)))
+                Some((ObjectKind::Seal, Some(seq_of(s)?), None))
             }
         }
-        ["seg", _, f] if f.ends_with(".sg") => Some((ObjectKind::Segment, None)),
-        ["snap", s, f] if f.ends_with(".sp") => Some((ObjectKind::SnapshotPart, Some(seq(s)?))),
-        ["inv", s, f] if f.ends_with(".iv") => Some((ObjectKind::InventoryPart, Some(seq(s)?))),
-        ["rec", _, f] if f.ends_with(".rc") => Some((ObjectKind::DataRecord, None)),
-        ["ledger", f] if f.ends_with(".pl") => Some((ObjectKind::LedgerEntry, None)),
-        ["sync", _, f] if f.ends_with(".ss") => Some((ObjectKind::SyncSegment, None)),
+        ["seg", _, f] if f.ends_with(".sg") => Some((ObjectKind::Segment, None, None)),
+        ["snap", s, f] => {
+            part_of(f, ".sp")?;
+            let (seq, ck) = attempt_of(s)?;
+            Some((ObjectKind::SnapshotPart, Some(seq), Some(ck)))
+        }
+        ["inv", s, f] => {
+            part_of(f, ".iv")?;
+            let (seq, ck) = attempt_of(s)?;
+            Some((ObjectKind::InventoryPart, Some(seq), Some(ck)))
+        }
+        ["rec", _, f] if f.ends_with(".rc") => Some((ObjectKind::DataRecord, None, None)),
+        ["ledger", f] if f.ends_with(".pl") => Some((ObjectKind::LedgerEntry, None, None)),
+        ["sync", _, f] if f.ends_with(".ss") => Some((ObjectKind::SyncSegment, None, None)),
         _ => None,
     }
 }
@@ -214,6 +282,8 @@ pub enum ObjectRefused {
     SeqMismatch,
     /// The header names another tenant, namespace or repository.
     ForeignScope,
+    /// A seal that is not one signed checkpoint acceptance naming a checkpoint ([`verify_seal`]).
+    SealInvalid,
 }
 
 /// The outcome of one repository verification: every object read, and each refusal with its key.
@@ -256,7 +326,7 @@ pub fn verify_repository_object(
     let refused = match (verify_object(bytes, anchor, crypto), key_kind(key)) {
         (Err(r), _) => Some(ObjectRefused::Object(r)),
         (Ok(_), None) => Some(ObjectRefused::UnknownKey),
-        (Ok(v), Some((kind, seq))) => {
+        (Ok(v), Some((kind, seq, _))) => {
             if v.kind != kind {
                 Some(ObjectRefused::KindMismatch)
             } else if seq.is_some_and(|s| s != v.checkpoint_seq) {
@@ -281,6 +351,60 @@ pub fn verify_repository_object(
     };
     if let Some(r) = refused {
         report.refused.push((key.to_owned(), r));
+    }
+}
+
+/// Verifies the seal read under `key` (`ckpt/<seq:016x>.seal`, [`seal_key`]) and adds it to `report`: the stored seal
+/// is the signed `CheckpointAcceptance` the storage kernel wrote after acceptance (S4.18 T2-1d). It must decode, name a
+/// checkpoint and the key's sequence, and be signed by the trust anchor over
+/// [`crate::manifest::seal_signing_input`] (its `signer_spki_sha256` the anchor's, never a key the seal carries).
+/// Returns the sealed checkpoint, whose manifest ([`manifest_key`]) the reader verifies next; `None` when refused.
+pub fn verify_seal(
+    report: &mut RepositoryReport,
+    key: &str,
+    bytes: &[u8],
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Option<CheckpointId> {
+    use prost::Message as _;
+    report.objects = report.objects.saturating_add(1);
+    let decoded = crate::wire::Acceptance::decode(bytes).ok().and_then(|a| {
+        let ck = CheckpointId::from_bytes(<[u8; 16]>::try_from(a.checkpoint_id.as_slice()).ok()?)
+            .ok()?;
+        Some((a, ck))
+    });
+    let refused = match (key_kind(key), decoded) {
+        (Some((ObjectKind::Seal, Some(seq), None)), Some((a, ck))) => {
+            // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted, never a key the seal names or carries
+            if a.seq != seq {
+                Err(ObjectRefused::SeqMismatch)
+            } else if a.signer_spki_sha256.as_slice() != crypto.sha256(anchor.spki_der()).as_slice()
+            {
+                Err(ObjectRefused::Object(Refused::NotTheAnchor))
+            } else if !crypto.verify_es256(
+                anchor.point(),
+                &crate::manifest::seal_signing_input(&a),
+                &a.signature,
+            ) {
+                Err(ObjectRefused::Object(Refused::BadSignature))
+            } else {
+                Ok(ck)
+            }
+        }
+        (Some((ObjectKind::Seal, ..)), None) => Err(ObjectRefused::SealInvalid),
+        (Some(_), _) => Err(ObjectRefused::KindMismatch),
+        (None, _) => Err(ObjectRefused::UnknownKey),
+    };
+    match refused {
+        Ok(ck) => {
+            report.verified = report.verified.saturating_add(1);
+            report.signed = report.signed.saturating_add(1);
+            Some(ck)
+        }
+        Err(r) => {
+            report.refused.push((key.to_owned(), r));
+            None
+        }
     }
 }
 

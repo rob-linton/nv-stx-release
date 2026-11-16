@@ -128,13 +128,9 @@ mod windows;
     )
 )]
 mod recovery_host;
-// S4.18 T2-1c-1: storage's recovery host methods (0x0219 PutRepositoryObject); the session takes them with T2-1c-2's
-// OpenCheckpoint, which fills the open attempts they write for
+// S4.18 T2-1c: storage's recovery host methods (OpenCheckpoint, ReadSnapshot, PutRepositoryObject, ProposeCheckpoint,
+// AbandonCheckpoint), served on the recovery session
 #[cfg(feature = "data-path")]
-#[allow(
-    dead_code,
-    reason = "wired into the recovery session with OpenCheckpoint (S4.18 T2-1c-2)"
-)]
 mod recovery_methods;
 // OD-DEP-06 (SEAM-19 §3.5): storage's pool of nvstx-worker@<uid>.service slots for the shared systemd unit control
 // and worker launcher (nv-stx-extension `systemd-units`); wired by `[dev_worker] slot_uid` in `dev-worker` builds (WP-D1-07 t2b-2), by the

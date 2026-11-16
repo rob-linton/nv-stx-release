@@ -199,7 +199,7 @@ fn repository(op: &EcdsaKeyPair) -> Vec<(String, Vec<u8>)> {
     vec![
         ("repository".into(), unsigned(ObjectKind::Repository, 0)),
         (
-            "ckpt/0000000000000009.mf".into(),
+            "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf".into(),
             bytes(&signed(ObjectKind::Manifest, op, &der)),
         ),
         (
@@ -211,11 +211,11 @@ fn repository(op: &EcdsaKeyPair) -> Vec<(String, Vec<u8>)> {
             unsigned(ObjectKind::Segment, 9),
         ),
         (
-            "snap/0000000000000009/00000000.sp".into(),
+            "snap/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000000.sp".into(),
             unsigned(ObjectKind::SnapshotPart, 9),
         ),
         (
-            "inv/0000000000000009/00000000.iv".into(),
+            "inv/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000000.iv".into(),
             unsigned(ObjectKind::InventoryPart, 9),
         ),
     ]
@@ -278,12 +278,12 @@ fn a_foreign_misplaced_or_corrupted_object_fails_the_repository() {
             ObjectRefused::UnknownKey,
         ),
         (
-            "inv/0000000000000009/00000001.iv",
+            "inv/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9/00000001.iv",
             corrupt,
             ObjectRefused::Object(Refused::Container(ContainerError::ObjectDigest)),
         ),
         (
-            "ckpt/0000000000000009.mf",
+            "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf",
             bytes(&signed(ObjectKind::Manifest, &other, &der)),
             ObjectRefused::Object(Refused::BadSignature),
         ),
@@ -304,18 +304,155 @@ fn a_foreign_misplaced_or_corrupted_object_fails_the_repository() {
 
 #[test]
 fn keys_map_to_their_kinds_and_sequences() {
-    assert_eq!(key_kind("repository"), Some((ObjectKind::Repository, None)));
+    let ck = CheckpointId::from_bytes([0xC9; 16]).unwrap();
+    let hex = "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9";
     assert_eq!(
-        key_kind("ckpt/00000000000000ff.mf"),
-        Some((ObjectKind::Manifest, Some(255)))
+        key_kind("repository"),
+        Some((ObjectKind::Repository, None, None))
     );
-    assert_eq!(key_kind("ckpt/00000000000000FF.mf"), None, "uppercase hex");
-    assert_eq!(key_kind("ckpt/ff.mf"), None, "short sequence");
-    assert_eq!(key_kind("ckpt/00000000000000ff.tmp"), None);
+    // S4.18 T2-1d M1: the attempt's objects carry its CheckpointId; the seal is per accepted sequence
+    let mf = format!("ckpt/00000000000000ff-{hex}.mf");
+    assert_eq!(
+        key_kind(&mf),
+        Some((ObjectKind::Manifest, Some(255), Some(ck)))
+    );
+    assert_eq!(manifest_key(255, &ck), mf);
+    assert_eq!(
+        key_kind("ckpt/00000000000000ff.seal"),
+        Some((ObjectKind::Seal, Some(255), None))
+    );
+    assert_eq!(seal_key(255), "ckpt/00000000000000ff.seal");
+    let sp = format!("snap/00000000000000ff-{hex}/0000000a.sp");
+    assert_eq!(
+        key_kind(&sp),
+        Some((ObjectKind::SnapshotPart, Some(255), Some(ck)))
+    );
+    assert_eq!(snapshot_part_key(255, &ck, 10), sp);
+    let iv = format!("inv/00000000000000ff-{hex}/0000000a.iv");
+    assert_eq!(
+        key_kind(&iv),
+        Some((ObjectKind::InventoryPart, Some(255), Some(ck)))
+    );
+    assert_eq!(inventory_part_key(255, &ck, 10), iv);
+    for bad in [
+        // the per-sequence forms an attempt never writes
+        "ckpt/00000000000000ff.mf",
+        "snap/00000000000000ff/0000000a.sp",
+        "inv/00000000000000ff/0000000a.iv",
+        // a seal never names a checkpoint
+        &format!("ckpt/00000000000000ff-{hex}.seal"),
+        // uppercase, short, zero or misformatted parts
+        "ckpt/00000000000000FF-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf",
+        "ckpt/00000000000000ff-C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9C9.mf",
+        "ckpt/00000000000000ff-c9c9.mf",
+        "ckpt/00000000000000ff-00000000000000000000000000000000.mf",
+        &format!("snap/00000000000000ff-{hex}/a.sp"),
+        &format!("inv/00000000000000ff-{hex}/0000000A.iv"),
+        "ckpt/ff.seal",
+        "ckpt/00000000000000ff.tmp",
+        "../repository",
+        "",
+    ] {
+        assert_eq!(key_kind(bad), None, "{bad}");
+    }
     assert_eq!(
         key_kind("rec/ab/x.rc"),
-        Some((ObjectKind::DataRecord, None))
+        Some((ObjectKind::DataRecord, None, None))
     );
-    assert_eq!(key_kind("../repository"), None);
-    assert_eq!(key_kind(""), None);
+}
+
+/// The seal the storage kernel stores: the acceptance of checkpoint `ck` at `seq`, signed by `signer` over the seal
+/// signing input, naming `named`'s SPKI.
+fn acceptance(seq: u64, ck: [u8; 16], signer: &EcdsaKeyPair, named: &[u8]) -> Vec<u8> {
+    use prost::Message as _;
+    let mut a = crate::wire::Acceptance {
+        checkpoint_id: ck.to_vec(),
+        seq,
+        barrier_ts: 7,
+        manifest_digest: vec![0x4D; 32],
+        accepted_commit_ts: 9,
+        signer_spki_sha256: AwsLc.sha256(named).to_vec(),
+        ..crate::wire::Acceptance::default()
+    };
+    a.signature = signer
+        .sign(
+            &aws_lc_rs::rand::SystemRandom::new(),
+            &crate::manifest::seal_signing_input(&a),
+        )
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    a.encode_to_vec()
+}
+
+/// S4.18 T2-1d (M1): ALLOW: the stored seal of seq 9 verifies under the anchor and names the checkpoint whose manifest
+/// key the reader derives. DENY: another sequence's key, another key's signature naming the anchor, a seal naming
+/// another signer, a tampered acceptance and bytes that are no acceptance are each refused by key, and name nothing.
+#[test]
+fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
+    let op = key();
+    let other = key();
+    let der = spki(&op);
+    let a = anchor(&op);
+    let key9 = seal_key(9);
+    let mut r = RepositoryReport::default();
+    let ck = verify_seal(
+        &mut r,
+        &key9,
+        &acceptance(9, [0xC9; 16], &op, &der),
+        &a,
+        &AwsLc,
+    );
+    assert_eq!(ck, Some(CheckpointId::from_bytes([0xC9; 16]).unwrap()));
+    assert_eq!((r.objects, r.verified, r.signed), (1, 1, 1));
+    assert!(r.refused.is_empty());
+    assert_eq!(
+        manifest_key(9, &ck.unwrap()),
+        "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf"
+    );
+    let mut tampered = acceptance(9, [0xC9; 16], &op, &der);
+    let at = tampered.len() - 80;
+    tampered[at] ^= 0x01;
+    let cases: Vec<(String, Vec<u8>, ObjectRefused)> = vec![
+        (
+            seal_key(10),
+            acceptance(9, [0xC9; 16], &op, &der),
+            ObjectRefused::SeqMismatch,
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0xC9; 16], &other, &der),
+            ObjectRefused::Object(Refused::BadSignature),
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0xC9; 16], &other, &spki(&other)),
+            ObjectRefused::Object(Refused::NotTheAnchor),
+        ),
+        (
+            key9.clone(),
+            acceptance(9, [0; 16], &op, &der),
+            ObjectRefused::SealInvalid,
+        ),
+        (
+            key9.clone(),
+            b"not an acceptance \xff\xff".to_vec(),
+            ObjectRefused::SealInvalid,
+        ),
+        (
+            manifest_key(9, &CheckpointId::from_bytes([0xC9; 16]).unwrap()),
+            acceptance(9, [0xC9; 16], &op, &der),
+            ObjectRefused::KindMismatch,
+        ),
+    ];
+    for (k, b, want) in cases {
+        let mut r = RepositoryReport::default();
+        assert_eq!(verify_seal(&mut r, &k, &b, &a, &AwsLc), None, "{k}");
+        assert_eq!(r.refused, vec![(k.clone(), want)], "{k}");
+        assert_eq!((r.objects, r.verified), (1, 0));
+    }
+    // a flipped byte inside the signed fields: refused (whatever the decode makes of it), never verified
+    let mut r = RepositoryReport::default();
+    assert_eq!(verify_seal(&mut r, &key9, &tampered, &a, &AwsLc), None);
+    assert_eq!(r.verified, 0);
 }

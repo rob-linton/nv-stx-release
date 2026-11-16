@@ -14,14 +14,17 @@
 //!    policy's `dest_id`, `repository_id` and public profile for its owner, or the concealed not-found, which passes
 //!    through as it is. The client never names a key, a Destination or a repository.
 //! 4. **At most [`MAX_READS`] repository reads** (`0x0102` `repository.get`), each ≤ 256 KiB (storage and the agent
-//!    refuse more, never truncated): `ckpt/<seq:016x>.mf`, `ckpt/<seq:016x>.seal` and the `repository` descriptor,
-//!    derived here from the policy's repository. Storage re-checks every read against a live policy of the namespace
-//!    (ruling condition 4). Any non-200 read passes through as its problem: a missing checkpoint object is storage's
-//!    typed `IO_NOT_FOUND` (404 with its `detail_code`), never the concealed not-found and never a 500; a policy
-//!    deleted since the get is the concealed not-found.
-//! 5. Each object goes through `nv_stx_backup::verify::verify_repository_object` against the caller's anchor and the
-//!    namespace's repository scope. A tampered object is a **reported** failure: `200` with `verified: false` and the
-//!    object's key and reason, never a 5xx.
+//!    refuse more, never truncated), derived here from the policy's repository: the seal `ckpt/<seq:016x>.seal` first,
+//!    then the manifest of the checkpoint the verified seal names, `ckpt/<seq:016x>-<checkpoint_id:032x>.mf` (S4.18
+//!    T2-1d: per-attempt manifest keys; a seal that does not verify names nothing, and no manifest is read), then the
+//!    `repository` descriptor. Storage re-checks every read against a live policy of the namespace (ruling condition
+//!    4). Any non-200 read passes through as its problem: a missing checkpoint object is storage's typed
+//!    `IO_NOT_FOUND` (404 with its `detail_code`), never the concealed not-found and never a 500; a policy deleted
+//!    since the get is the concealed not-found.
+//! 5. The seal goes through `nv_stx_backup::verify::verify_seal` (the signed acceptance the storage kernel stored),
+//!    every other object through `verify_repository_object`, against the caller's anchor (and the namespace's
+//!    repository scope). A tampered object is a **reported** failure: `200` with `verified: false` and the object's
+//!    key and reason, never a 5xx.
 //!
 //! The answer is `200` (synchronous, never `202`; the agent adds `Cache-Control: no-store` to every answer) with the
 //! policy, the sequence, the result and the anchor's SPKI SHA-256 fingerprint, stating that the result holds against the
@@ -31,11 +34,12 @@
 //! route deadline.
 
 use nv_stx_backup::verify::{
-    ObjectRefused, Refused, RepositoryReport, RepositoryScope, verify_repository_object,
+    ObjectRefused, Refused, RepositoryReport, RepositoryScope, manifest_key, seal_key,
+    verify_repository_object, verify_seal,
 };
 use nv_stx_errors::{ErrorCode, dm, err, mgt};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
-use nv_stx_types::id::{BackupPolicyId, Id128, NamespaceId, RepositoryId, TenantId};
+use nv_stx_types::id::{BackupPolicyId, CheckpointId, Id128, NamespaceId, RepositoryId, TenantId};
 use nv_stx_types::principal::{AuthorityScope, PrincipalHome};
 use serde::Deserialize;
 
@@ -88,12 +92,13 @@ pub fn parse_seq(text: &str) -> Option<u64> {
     canonical.then(|| text.parse::<u64>().ok()).flatten()
 }
 
-/// The repository-relative keys one verify reads for `seq`, in reading order (SEAM-24 §3.10.1).
+/// The repository-relative keys one verify reads for `seq` when its seal names `checkpoint`, in reading order (SEAM-24
+/// §3.10.1): the seal, the sealed checkpoint's manifest, the descriptor.
 #[must_use]
-pub fn keys_for(seq: u64) -> [String; MAX_READS] {
+pub fn keys_for(seq: u64, checkpoint: &CheckpointId) -> [String; MAX_READS] {
     [
-        format!("ckpt/{seq:016x}.mf"),
-        format!("ckpt/{seq:016x}.seal"),
+        seal_key(seq),
+        manifest_key(seq, checkpoint),
         "repository".to_owned(),
     ]
 }
@@ -108,6 +113,7 @@ fn reason(r: &ObjectRefused) -> &'static str {
         ObjectRefused::KindMismatch => "kind_mismatch",
         ObjectRefused::SeqMismatch => "seq_mismatch",
         ObjectRefused::ForeignScope => "foreign_scope",
+        ObjectRefused::SealInvalid => "seal_invalid",
     }
 }
 
@@ -231,10 +237,9 @@ pub fn verify(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
         namespace,
         repository: repository_id,
     };
-    let mut report = RepositoryReport::default();
     // SEAM-24 INV-BAK-07: the keys (§3.10.1) are derived here under the policy's own repository, never named by the
     // client; at most MAX_READS reads
-    for key in keys_for(seq) {
+    let read = |key: &str| {
         let read = inner(
             request,
             dispatch::OPERATION_REPOSITORY_GET,
@@ -244,24 +249,37 @@ pub fn verify(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
                 "key": key,
             }),
         );
-        let bytes = match forward.repository_get(&read) {
-            Forwarded::Answered(r) if r.status == 200 => r.body,
+        match forward.repository_get(&read) {
+            Forwarded::Answered(r) if r.status == 200 => Ok(r.body),
             // SEAM-20 INV-ERR-01: a missing object, a vanished policy or an over-bound object is its own refusal
-            Forwarded::Answered(r) => return r,
+            Forwarded::Answered(r) => Err(r),
             Forwarded::NotSent | Forwarded::Unknown => {
                 tracing::warn!("cp-005: verify: a repository read did not complete; refused");
-                return refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id);
+                Err(refuse(err::ERR_DEPENDENCY_UNAVAILABLE, &id))
             }
-        };
-        // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted; a refusal is reported, never a 5xx
-        verify_repository_object(
-            &mut report,
-            &key,
-            &bytes,
-            &scope,
-            anchor.trust_anchor(),
-            &AwsLc,
-        );
+        }
+    };
+    let mut report = RepositoryReport::default();
+    // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted; a refusal is reported, never a 5xx. The seal
+    // first: the manifest read is the one of the checkpoint a verified seal names (the per-attempt key, S4.18 T2-1d)
+    let seal = seal_key(seq);
+    let sealed = match read(&seal) {
+        Ok(bytes) => verify_seal(&mut report, &seal, &bytes, anchor.trust_anchor(), &AwsLc),
+        Err(r) => return r,
+    };
+    let manifest = sealed.map(|ck| manifest_key(seq, &ck));
+    for key in manifest.iter().map(String::as_str).chain(["repository"]) {
+        match read(key) {
+            Ok(bytes) => verify_repository_object(
+                &mut report,
+                key,
+                &bytes,
+                &scope,
+                anchor.trust_anchor(),
+                &AwsLc,
+            ),
+            Err(r) => return r,
+        }
     }
     let fingerprint = anchor.fingerprint_hex();
     let verified = report.passed();

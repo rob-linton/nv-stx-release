@@ -49,9 +49,11 @@ pub(crate) const CK: [u8; 16] = [0xC4; 16];
 pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
 pub(crate) const REPO: [u8; 16] = [0xB2; 16];
 const NODE: [u8; 16] = [0x0E; 16];
-pub(crate) const MF: &str = "ckpt/0000000000000001.mf";
-pub(crate) const SNAP: &str = "snap/0000000000000001/00000000.sp";
-pub(crate) const INV: &str = "inv/0000000000000001/00000000.iv";
+pub(crate) const MF: &str = "ckpt/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf";
+pub(crate) const SNAP: &str = "snap/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp";
+pub(crate) const INV: &str = "inv/0000000000000001-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.iv";
+/// The seal of seq 1, which only the kernel writes (S4.18 T2-1d M2).
+pub(crate) const SEAL: &str = "ckpt/0000000000000001.seal";
 /// The A-commit's start TSO the scripted CP-019 answers (above the ticket's barrier ts 7).
 pub(crate) const COMMIT_TS: u64 = (1_794_182_400_000 << 18) | 5;
 
@@ -105,6 +107,8 @@ pub(crate) struct Fake {
     rows: Vec<(Vec<u8>, Vec<u8>)>,
     accepted: Mutex<Option<[u8; 32]>>,
     writes: Mutex<Vec<String>>,
+    /// A key whose put fails (`ERR_NOT_AVAILABLE`), nothing stored.
+    fail_key: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -124,6 +128,9 @@ impl RepositoryPut for Fake {
         1 << 20
     }
     fn put(&self, binding: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+        if self.fail_key.lock().unwrap().as_deref() == Some(input.key.as_str()) {
+            return Err(err::ERR_NOT_AVAILABLE);
+        }
         let mut s = self.stored.lock().unwrap();
         let replayed = match s.get(&input.key) {
             Some(b) if *b == input.bytes => true,
@@ -549,8 +556,11 @@ fn put_reaches_the_writer_only_for_the_open_attempts_own_prefix() {
     );
     m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
     for key in [
-        "snap/0000000000000002/00000000.sp",
-        "ckpt/0000000000000003.mf",
+        "snap/0000000000000002-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4/00000000.sp",
+        "ckpt/0000000000000003-c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4.mf",
+        // S4.18 T2-1d M1 DENY: another attempt's CheckpointId at this attempt's own sequence
+        "snap/0000000000000001-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5/00000000.sp",
+        "ckpt/0000000000000001-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5.mf",
     ] {
         assert_eq!(
             m.handle(PUT_REPOSITORY_OBJECT, &put_body(key, b"part")),
@@ -558,6 +568,11 @@ fn put_reaches_the_writer_only_for_the_open_attempts_own_prefix() {
             "{key}"
         );
     }
+    // M2 DENY: the provider never puts a seal, not even its own attempt's sequence's
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &put_body(SEAL, b"seal")),
+        Err(err::ERR_MALFORMED_MESSAGE)
+    );
     assert_eq!(
         m.handle(
             PUT_REPOSITORY_OBJECT,
@@ -610,6 +625,16 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
         m.attempts.get(&attempt()).is_none(),
         "accepted: the attempt ends"
     );
+    // S4.18 T2-1d M2 ALLOW: the kernel stored the seal (the answer's bytes) before answering; it names this attempt's
+    // checkpoint and sequence
+    let stored = m.writer.stored.lock().unwrap()[SEAL].clone();
+    assert_eq!(stored, out);
+    let sealed = Acceptance::decode(&*stored).unwrap();
+    assert_eq!((sealed.checkpoint_id.as_slice(), sealed.seq), (&CK[..], 1));
+    assert_eq!(
+        m.writer.writes().last().map(String::as_str),
+        Some(format!("put {SEAL}").as_str())
+    );
     // SEAM-24 INV-BAK-04: the identical resend after a lost answer gets the same bytes, and nothing is accepted twice
     assert_eq!(propose(&m, &p).unwrap(), out);
     assert_eq!(
@@ -620,7 +645,18 @@ fn propose_accepts_and_seals_with_the_storage_leaf_and_a_resend_replays_the_same
     // commit) gets `Replayed`, and its seal signs the same ts
     m.answered.lock().unwrap().clear();
     m.attempts.insert(held);
-    let again = Acceptance::decode(&*propose(&m, &p).unwrap()).unwrap();
+    // (M2) the reseal's put meets the stored seal of the same acceptance: answered as stored, nothing put again
+    let again_bytes = propose(&m, &p).unwrap();
+    assert_eq!(again_bytes, out);
+    assert_eq!(
+        m.writer
+            .writes()
+            .iter()
+            .filter(|w| **w == format!("put {SEAL}"))
+            .count(),
+        1
+    );
+    let again = Acceptance::decode(&*again_bytes).unwrap();
     assert_eq!(
         (again.accepted_commit_ts, &again.manifest_digest),
         (COMMIT_TS, &a.manifest_digest)
@@ -649,6 +685,74 @@ fn propose_rejects_a_receipt_not_macd_under_the_attempts_key() {
     assert!(
         m.attempts.get(&attempt()).is_none(),
         "rejected: the attempt ends"
+    );
+}
+
+/// S4.18 T2-1d M2 DENY: a seal put that fails answers its code, answers nothing signed and keeps the attempt; the
+/// resend (CP-019's `Replayed`) stores the seal and answers it, with one acceptance.
+#[test]
+fn a_failed_seal_put_answers_its_code_and_keeps_the_attempt_for_the_resend() {
+    let (_, _, sealer, _) = leaf();
+    let m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let p = build(&m, |_| {});
+    *m.writer.fail_key.lock().unwrap() = Some(SEAL.into());
+    assert_eq!(propose(&m, &p), Err(err::ERR_NOT_AVAILABLE));
+    assert!(m.attempts.get(&attempt()).is_some(), "the attempt stays");
+    assert!(m.answered.lock().unwrap().is_empty(), "nothing answered");
+    assert!(!m.writer.stored.lock().unwrap().contains_key(SEAL));
+    *m.writer.fail_key.lock().unwrap() = None;
+    let out = propose(&m, &p).unwrap();
+    assert_eq!(m.writer.stored.lock().unwrap()[SEAL], out);
+    assert!(m.attempts.get(&attempt()).is_none());
+    assert_eq!(
+        m.writer.writes().iter().filter(|w| *w == "accept").count(),
+        1
+    );
+}
+
+/// S4.18 T2-1d M1 ALLOW: after a Rejected attempt at seq 1, the policy's next attempt (another CheckpointId, the same
+/// seq) writes its own keys, other bytes included, and the rejected attempt's objects stay as they were.
+#[test]
+fn after_a_rejected_attempt_the_next_attempt_writes_its_own_keys_at_the_same_seq() {
+    let (_, _, sealer, _) = leaf();
+    let mut m = methods(Fake::with_ticket(ns(2)), Some(sealer));
+    let mut p = build(&m, |_| {});
+    p.snapshot_parts[0].binding_mac[0] ^= 1;
+    assert_eq!(propose(&m, &p), Err(err::ERR_FAILED_PREREQUISITE));
+    let first = m.writer.stored.lock().unwrap().clone();
+    let next = CheckpointTicket {
+        attempt: BackupAttemptId::from_bytes([0xBB; 16]).unwrap(),
+        checkpoint_id: CheckpointId::from_bytes([0xC5; 16]).unwrap(),
+        ..ticket(ns(2))
+    };
+    m.writer
+        .tickets
+        .insert((*ns(2).namespace.as_bytes(), POLICY), next);
+    m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
+    let key = "snap/0000000000000001-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5/00000000.sp";
+    let body = PutRepositoryObjectRequest {
+        attempt: vec![0xBB; 16],
+        key: key.into(),
+        bytes: b"the next attempt's frames".to_vec(),
+        sha256: sha256(b"the next attempt's frames").to_vec(),
+    }
+    .encode_to_vec();
+    let r = Receipt::decode(&*m.handle(PUT_REPOSITORY_OBJECT, &body).unwrap()).unwrap();
+    assert_eq!(r.key, key);
+    let stored = m.writer.stored.lock().unwrap().clone();
+    assert_eq!(stored[key], b"the next attempt's frames");
+    for (k, v) in &first {
+        assert_eq!(
+            &stored[k], v,
+            "{k}: the rejected attempt's object is untouched"
+        );
+    }
+    // the rejected attempt's own keys are not the new attempt's
+    let mut again = PutRepositoryObjectRequest::decode(&*body).unwrap();
+    again.key = SNAP.into();
+    assert_eq!(
+        m.handle(PUT_REPOSITORY_OBJECT, &again.encode_to_vec()),
+        Err(err::ERR_CONCEALED_NOT_FOUND)
     );
 }
 

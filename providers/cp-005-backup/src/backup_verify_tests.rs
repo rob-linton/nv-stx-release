@@ -144,12 +144,38 @@ fn object(kind: ObjectKind, seq: u64, signer: Option<&EcdsaKeyPair>) -> Vec<u8> 
     container::encode(&c, &|b| AwsLc.sha256(b)).unwrap()
 }
 
+/// The checkpoint the seal of `SEQ` names.
+fn ck() -> CheckpointId {
+    CheckpointId::from_bytes([0xC5; 16]).unwrap()
+}
+
+/// The seal the storage kernel stores for `SEQ`: the acceptance of [`ck`], signed by `kp` over the seal signing input.
+fn seal(kp: &EcdsaKeyPair) -> Vec<u8> {
+    use prost::Message as _;
+    let mut a = nv_stx_backup::wire::Acceptance {
+        checkpoint_id: ck().as_bytes().to_vec(),
+        seq: SEQ,
+        barrier_ts: 7,
+        manifest_digest: vec![0x4D; 32],
+        accepted_commit_ts: 9,
+        signer_spki_sha256: AwsLc.sha256(&spki(kp)).to_vec(),
+        ..nv_stx_backup::wire::Acceptance::default()
+    };
+    let input = nv_stx_backup::manifest::seal_signing_input(&a);
+    a.signature = kp
+        .sign(&SystemRandom::new(), &input)
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    a.encode_to_vec()
+}
+
 /// A checkpoint `SEQ` of the repository signed by `kp`, with the descriptor.
 fn repository(kp: &EcdsaKeyPair) -> BTreeMap<String, Vec<u8>> {
-    let [mf, seal, desc] = keys_for(SEQ);
+    let [seal_k, mf, desc] = keys_for(SEQ, &ck());
     BTreeMap::from([
+        (seal_k, seal(kp)),
         (mf, object(ObjectKind::Manifest, SEQ, Some(kp))),
-        (seal, object(ObjectKind::Seal, SEQ, Some(kp))),
         (desc, object(ObjectKind::Repository, 0, None)),
     ])
 }
@@ -283,11 +309,12 @@ fn allow_a_loopback_repository_verifies_green() {
             b["key"].as_str().unwrap().to_owned()
         })
         .collect();
+    // S4.18 T2-1d: the seal first, then the manifest of the checkpoint it names
     assert_eq!(
         keys,
         [
-            "ckpt/0000000000000005.mf",
             "ckpt/0000000000000005.seal",
+            "ckpt/0000000000000005-c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5.mf",
             "repository"
         ]
     );
@@ -306,18 +333,18 @@ fn allow_a_loopback_repository_verifies_green() {
 fn deny_a_tampered_seal_or_another_keys_anchor_is_a_reported_failure() {
     let kp = key();
     let mut objects = repository(&kp);
-    let seal = keys_for(SEQ)[1].clone();
+    let seal = keys_for(SEQ, &ck())[0].clone();
     let bytes = objects.get_mut(&seal).unwrap();
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x01;
-    let r = verify(
-        &request(&body("5", &encode(&spki(&kp)))),
-        &Fake::new(objects),
-    );
+    let fake = Fake::new(objects);
+    let r = verify(&request(&body("5", &encode(&spki(&kp)))), &fake);
     assert_eq!(r.status, 200);
     let v = json(&r);
     assert_eq!(v["verified"], false);
-    assert_eq!(v["objects"], 3);
+    // a seal that does not verify names no checkpoint: no manifest is read, the descriptor still is
+    assert_eq!(v["objects"], 2);
+    assert_eq!(fake.reads.borrow().len(), 2);
     assert_eq!(v["refused"].as_array().unwrap().len(), 1);
     assert_eq!(v["refused"][0]["key"], seal.as_str());
     let other = key();
@@ -334,10 +361,43 @@ fn deny_a_tampered_seal_or_another_keys_anchor_is_a_reported_failure() {
         .iter()
         .map(|x| x["reason"].as_str().unwrap())
         .collect();
+    assert_eq!(reasons, ["signer_not_the_trust_anchor"]);
+}
+
+/// S4.18 T2-1d (M1): after a rejected attempt at the same sequence, its manifest stays under its own checkpoint's key;
+/// the verify reads the manifest of the checkpoint the seal names, never the rejected one's, and passes. DENY: a seal
+/// naming a checkpoint whose manifest is absent is storage's typed `IO_NOT_FOUND` on that manifest's key.
+#[test]
+fn allow_the_verify_finds_the_accepted_checkpoints_manifest_through_the_seal() {
+    let kp = key();
+    let mut objects = repository(&kp);
+    let rejected = manifest_key(SEQ, &CheckpointId::from_bytes([0xC4; 16]).unwrap());
+    objects.insert(rejected.clone(), b"a rejected attempt's manifest".to_vec());
+    let fake = Fake::new(objects);
+    let r = verify(&request(&body("5", &encode(&spki(&kp)))), &fake);
     assert_eq!(
-        reasons,
-        ["signer_not_the_trust_anchor", "signer_not_the_trust_anchor"]
+        json(&r)["verified"],
+        true,
+        "{}",
+        String::from_utf8_lossy(&r.body)
     );
+    let read: Vec<String> = fake
+        .reads
+        .borrow()
+        .iter()
+        .map(|q| {
+            let b: serde_json::Value = serde_json::from_slice(&q.body).unwrap();
+            b["key"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(read[1], manifest_key(SEQ, &ck()));
+    assert!(!read.contains(&rejected));
+    let mut objects = repository(&kp);
+    objects.remove(&manifest_key(SEQ, &ck()));
+    let fake = Fake::new(objects);
+    let r = verify(&request(&body("5", &encode(&spki(&kp)))), &fake);
+    assert_eq!((r.status, detail(&r).as_str()), (404, "IO_NOT_FOUND"));
+    assert_eq!(fake.reads.borrow().len(), 2);
 }
 
 /// DENY (condition 6): a checkpoint whose manifest is missing is storage's typed `IO_NOT_FOUND` (404 naming its code),
