@@ -389,6 +389,7 @@ fn a_dev_fault_armed_before_a_journal_rebuild_still_fires_after_it() {
             expires_ms: 60_000,
         },
         cleanup: FaultCleanup::Auto,
+        selector: None,
         critical_keys: Vec::new(),
     };
     let at = Instant::now();

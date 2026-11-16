@@ -1,0 +1,421 @@
+//! S6.23 slice C1, the writer lease (S6.22 design v5 §5.5; lane nv-stx3's SEAM-11 conditions of 15 November 2026). On
+//! a cluster (a bed naming more than one storage node) this node acks a one-sync write only while it holds its
+//! MemberLease `0x21` row (`nv_stx_metadata::records::member_lease`):
+//! - **Renewal.** The `writer-lease` thread ([`spawn_renewals`]) acquires the row once (generation = stored + 1,
+//!   [`LeasePort::acquire`]), then renews it every `renew` (default [`DEFAULT_RENEW_MS`]) through CP-019's bed-only
+//!   revision CAS ([`LeasePort::renew`]). The renewal IS the node's membership heartbeat: one TiKV row.
+//! - **Expiry on this node's own clock.** Each renewal reads the clock BEFORE its transaction (`t_send`) and, once it
+//!   commits, extends the lease to `t_send + ttl` (default [`DEFAULT_TTL_MS`]). A failed renewal extends nothing, and
+//!   a renewal committed late still counts from when it was sent. The row stores no clock reading: no node compares
+//!   its clock with another's (condition 2). A reader on another node (slice C2) judges this lease only as "record
+//!   revision unchanged for `ttl_ms` on my own monotonic clock".
+//! - **The ack check** ([`WriterLease::held_for_ack`]): `now + ACK_MARGIN < until`, one clock read and atomic loads,
+//!   no lock and no I/O. It runs at admission (`BenchAck::admit`: no lease, two-sync) and immediately before each
+//!   one-sync answer (`route_put`, `SessionExec::complete_one_sync`: a lapse between the two answers outcome unknown,
+//!   with the records still handed to their publication).
+//! - **Generation-bound** (condition 1). The lease is this process's generation, minted at its acquire. A renewal
+//!   writes only over that generation and instance; anything else on the row (a restarted process's re-acquire) is a
+//!   conflict, and the lease is then lost for good. A process that acquired over another generation's row also waits
+//!   one TTL on this node's clock before it acks ([`WriterLease::not_before`]), so the older process's lease, measured
+//!   on the same clock, has run out: two processes of one node never both hold.
+//! - **Lost and fenced never recover.** A conflict or a fenced row stops the thread; this process takes two-sync until
+//!   it restarts.
+//! - **Not a failure declaration** (condition 3). A lapse only stops this node's one-sync acks. Nothing here writes
+//!   membership, health, fencing or replicas; the port has two verbs, acquire and renew of the node's own row.
+//! - **One node is exempt** (§5.4 "One node": no one can fence it): no lease is installed and every check passes.
+//!
+//! Slices C2 (holders publish after the bound or at a fence, needs slice B) and C3 (quarantine of a returning fenced
+//! node) build on this row.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use nv_stx_errors::NvStxError;
+use nv_stx_metadata::records::member_lease::{ACK_MARGIN_MS, FAILURE_DECLARATION_MIN_MS};
+use nv_stx_types::id::NodeId;
+
+use super::node_window::{Boottime, WindowClock};
+
+/// The lease's default length (S6.22 §5.5: 20 s), the config key `membership.lease_ttl_ms`'s default.
+pub(crate) const DEFAULT_TTL_MS: u32 = 20_000;
+/// The default renewal interval (S6.22 §5.5: 5 s), the config key `membership.lease_renew_ms`'s default.
+pub(crate) const DEFAULT_RENEW_MS: u32 = 5_000;
+/// How long before the lease ends the node stops acking (S6.22 §5.5: 1 s).
+pub(crate) const ACK_MARGIN: Duration = Duration::from_millis(ACK_MARGIN_MS as u64);
+
+// SEAM-11 OD-TOP-07: the default lease plus the ack margin ends before the minimum failure-declaration time T (60 s),
+// and renews at least twice per TTL; the config check (`config::membership`) applies the same rule to tuned values
+const _: () = assert!(DEFAULT_TTL_MS + ACK_MARGIN_MS < FAILURE_DECLARATION_MIN_MS);
+const _: () = assert!(DEFAULT_RENEW_MS < DEFAULT_TTL_MS / 2);
+const _: () = assert!(DEFAULT_TTL_MS > ACK_MARGIN_MS);
+
+/// What one acquire or renewal did ([`LeasePort`]; CP-019's `MemberLeaseCas`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseCas {
+    /// Committed: the row now holds `generation` at record revision `revision`. `took_over`: an acquire that replaced
+    /// another generation's row.
+    Written {
+        /// The row's generation.
+        generation: u64,
+        /// The row's record revision.
+        revision: u64,
+        /// An acquire over another generation's row.
+        took_over: bool,
+    },
+    /// The row names another generation or instance, or another revision: the lease is lost.
+    Conflict,
+    /// The row is fenced: the lease is lost and never acquired again by this process.
+    Fenced,
+}
+
+/// The two writes of this node's MemberLease row (CP-019 `bed_acquire_member_lease` / `bed_renew_member_lease` on the
+/// bed, [`MdLease`]; a map in the tests). Never a read or write of any other row.
+pub(crate) trait LeasePort: Send + Sync {
+    /// Acquires `node`'s row for `instance` at the stored generation + 1.
+    ///
+    /// # Errors
+    /// The metadata store's (nothing is known to have been written).
+    fn acquire(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError>;
+    /// Renews `node`'s row held by `(instance, generation)`, last written at revision `expected` (`None`: unknown).
+    ///
+    /// # Errors
+    /// The metadata store's (the write may or may not have committed).
+    fn renew(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        generation: u64,
+        expected: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError>;
+}
+
+/// What [`WriterLease::renew_once`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Renewal {
+    /// The row was written: the lease runs to the send time plus the TTL.
+    Renewed,
+    /// The write failed or its outcome is unknown: nothing was extended; the next tick tries again.
+    Failed,
+    /// Another generation holds the row (or the revision moved under it): lost for good.
+    Lost,
+    /// The row is fenced: lost for good.
+    Fenced,
+}
+
+/// The holder's own record of its row, touched only by the renewing thread.
+#[derive(Debug, Default)]
+struct Holder {
+    /// The generation this process acquired; 0 until the acquire commits.
+    generation: u64,
+    /// The revision this process last wrote, `None` after a write whose outcome it did not learn.
+    expected: Option<u64>,
+}
+
+/// This process's writer lease (module doc).
+pub(crate) struct WriterLease {
+    /// `false` on one storage node: every check passes (§5.4 "One node").
+    required: bool,
+    node: NodeId,
+    instance: [u8; 16],
+    ttl: Duration,
+    renew: Duration,
+    clock: Arc<dyn WindowClock>,
+    /// The clock reading (ns) the lease is held until (exclusive); 0: never held.
+    until: AtomicU64,
+    /// The clock reading (ns) before which this process never acks: an acquire over another generation's row waits
+    /// that holder's TTL out on this node's clock. 0: no wait.
+    not_before: AtomicU64,
+    /// The generation this process holds (0 until its acquire commits); a write of any other never extends `until`.
+    generation: AtomicU64,
+    /// Lost or fenced: never held again in this process.
+    lost: AtomicBool,
+    /// Whether the last lapse check saw the lease held (for the WARN on each lapse).
+    was_held: AtomicBool,
+    /// Lapses seen by the renewing thread (and the answers that found one, `note_ack_lapse`).
+    lapses: AtomicU64,
+    holder: Mutex<Holder>,
+}
+
+impl core::fmt::Debug for WriterLease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WriterLease")
+            .field("required", &self.required)
+            .field("until", &self.until)
+            .field("lost", &self.lost)
+            .finish_non_exhaustive()
+    }
+}
+
+fn ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl WriterLease {
+    /// The lease of `node`'s process `instance` on CLOCK_BOOTTIME, `required` on a cluster, with `ttl_ms` and
+    /// `renew_ms` (already checked by the config, `member_lease::check_timing`).
+    pub(crate) fn new(
+        required: bool,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Self {
+        Self::with_clock(
+            required,
+            node,
+            instance,
+            ttl_ms,
+            renew_ms,
+            Arc::new(Boottime),
+        )
+    }
+
+    /// [`Self::new`] on `clock` (tests: a fake clock).
+    pub(crate) fn with_clock(
+        required: bool,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+        clock: Arc<dyn WindowClock>,
+    ) -> Self {
+        Self {
+            required,
+            node,
+            instance,
+            ttl: Duration::from_millis(u64::from(ttl_ms)),
+            renew: Duration::from_millis(u64::from(renew_ms)),
+            clock,
+            until: AtomicU64::new(0),
+            not_before: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
+            was_held: AtomicBool::new(false),
+            lapses: AtomicU64::new(0),
+            holder: Mutex::new(Holder::default()),
+        }
+    }
+
+    /// Whether this process may ack a one-sync write now: one storage node always; on a cluster only while its own
+    /// generation's lease runs at least [`ACK_MARGIN`] past now, on this node's clock, and never once lost. One clock
+    /// read and atomic loads: no lock, no I/O.
+    pub(crate) fn held_for_ack(&self) -> bool {
+        if !self.required {
+            return true;
+        }
+        // SEAM-11 INV-TOP-15: lost or fenced never acks again, whatever `until` says
+        if self.lost.load(Ordering::Acquire) || self.generation.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let now = ns(self.clock.now());
+        now >= self.not_before.load(Ordering::Acquire)
+            && now.saturating_add(ns(ACK_MARGIN)) < self.until.load(Ordering::Acquire)
+    }
+
+    /// Whether the lease is required (a cluster).
+    pub(crate) fn required(&self) -> bool {
+        self.required
+    }
+
+    /// The renewal interval.
+    pub(crate) fn renew_interval(&self) -> Duration {
+        self.renew
+    }
+
+    /// The clock reading before which this process never acks (an acquire over another generation's row).
+    #[cfg(test)]
+    pub(crate) fn not_before(&self) -> Duration {
+        Duration::from_nanos(self.not_before.load(Ordering::Acquire))
+    }
+
+    /// One acquire (until this process holds a generation) or renewal through `port`. The clock is read before the
+    /// write is sent; a committed write of this process's generation extends the lease to that reading plus the TTL
+    /// (never shortens it); a failure extends nothing; a conflict or fence loses the lease for good.
+    pub(crate) fn renew_once(&self, port: &dyn LeasePort) -> Renewal {
+        if self.lost.load(Ordering::Acquire) {
+            return Renewal::Lost;
+        }
+        let mut h = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        // S6.22 §5.5: expiry runs from when the renewal was SENT, so a slow commit never lengthens the lease
+        let t_send = self.clock.now();
+        let ttl_ms = u32::try_from(self.ttl.as_millis()).unwrap_or(u32::MAX);
+        let renew_ms = u32::try_from(self.renew.as_millis()).unwrap_or(u32::MAX);
+        let acquiring = h.generation == 0;
+        let answer = if acquiring {
+            port.acquire(self.node, self.instance, ttl_ms, renew_ms)
+        } else {
+            port.renew(self.node, self.instance, h.generation, h.expected)
+        };
+        match answer {
+            Ok(LeaseCas::Written {
+                generation,
+                revision,
+                took_over,
+            }) => {
+                if acquiring {
+                    if took_over {
+                        // condition 1: the previous generation's lease ran from a send before this acquire committed,
+                        // on this node's clock; it has run out one TTL after this reading
+                        let wait = self.clock.now().saturating_add(self.ttl);
+                        self.not_before.store(ns(wait), Ordering::Release);
+                    }
+                    h.generation = generation;
+                    self.generation.store(generation, Ordering::Release);
+                } else if generation != h.generation {
+                    // never extends this holder's lease with another generation's write (a port bug: fail closed)
+                    return self.lose(Renewal::Lost, "a renewal answered another generation");
+                }
+                h.expected = Some(revision);
+                self.until
+                    .fetch_max(ns(t_send.saturating_add(self.ttl)), Ordering::AcqRel);
+                Renewal::Renewed
+            }
+            Ok(LeaseCas::Conflict) => self.lose(
+                Renewal::Lost,
+                "another process holds this node's member lease (a re-acquire): this process takes two-sync until it \
+                 restarts",
+            ),
+            Ok(LeaseCas::Fenced) => self.lose(
+                Renewal::Fenced,
+                "this node's member lease is fenced: this process takes two-sync until it restarts",
+            ),
+            Err(e) => {
+                // the write may have committed: the next renewal matches the row by generation alone
+                if !acquiring {
+                    h.expected = None;
+                }
+                tracing::warn!(
+                    code = %e.code(),
+                    acquiring,
+                    "S6.23 C1: the member lease write failed; the lease is not extended"
+                );
+                Renewal::Failed
+            }
+        }
+    }
+
+    fn lose(&self, r: Renewal, why: &'static str) -> Renewal {
+        if !self.lost.swap(true, Ordering::AcqRel) {
+            tracing::error!(why, "S6.23 C1: member lease lost");
+        }
+        r
+    }
+
+    /// The renewing thread's lapse check: one WARN each time the lease turns from held to not held.
+    pub(crate) fn note_lapse(&self) {
+        let held = self.held_for_ack();
+        if self.was_held.swap(held, Ordering::AcqRel) && !held {
+            let n = self
+                .lapses
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::warn!(
+                lapses = n,
+                lost = self.lost.load(Ordering::Acquire),
+                "S6.23 C1: this node's writer lease lapsed: its one-sync PUTs take two-sync until a renewal commits \
+                 (not a failure declaration: membership, health and fencing are unchanged)"
+            );
+        }
+    }
+
+    /// An answer found the lease lapsed between its admission and its ack (counted, one WARN).
+    pub(crate) fn note_ack_lapse(&self) {
+        let n = self
+            .lapses
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        tracing::warn!(
+            lapses = n,
+            "S6.23 C1: the writer lease lapsed between a one-sync admission and its ack: answered outcome unknown, \
+             its records still publish"
+        );
+    }
+}
+
+/// Starts the `writer-lease` thread: [`WriterLease::renew_once`] then the lapse check, every renewal interval, until
+/// the lease is lost or fenced (then the thread ends and this process takes two-sync until it restarts).
+///
+/// # Errors
+/// The thread could not be spawned (the lease is then never held: every one-sync PUT of a cluster takes two-sync).
+pub(crate) fn spawn_renewals(
+    lease: Arc<WriterLease>,
+    port: Arc<dyn LeasePort>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("writer-lease".into())
+        .spawn(move || {
+            loop {
+                let r = lease.renew_once(&*port);
+                lease.note_lapse();
+                if matches!(r, Renewal::Lost | Renewal::Fenced) {
+                    return;
+                }
+                lease.clock.sleep(lease.renew);
+            }
+        })
+        .map(|_| ())
+}
+
+/// The bed's [`LeasePort`]: CP-019's bed-only MemberLease calls on the bed metadata.
+pub(crate) struct MdLease {
+    pub(crate) meta: crate::meta_serve::SharedAuthority,
+    pub(crate) rt: tokio::runtime::Handle,
+}
+
+fn cas_of(c: nv_stx_cp_019_tikv_metadata::authority::MemberLeaseCas) -> LeaseCas {
+    use nv_stx_cp_019_tikv_metadata::authority::MemberLeaseCas as M;
+    match c {
+        M::Written {
+            row,
+            revision,
+            took_over,
+        } => LeaseCas::Written {
+            generation: row.generation,
+            revision,
+            took_over,
+        },
+        M::Conflict => LeaseCas::Conflict,
+        M::Fenced => LeaseCas::Fenced,
+    }
+}
+
+impl LeasePort for MdLease {
+    fn acquire(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Result<LeaseCas, NvStxError> {
+        self.rt
+            .block_on(
+                self.meta
+                    .authority()
+                    .bed_acquire_member_lease(node, instance, ttl_ms, renew_ms),
+            )
+            .map(cas_of)
+    }
+
+    fn renew(
+        &self,
+        node: NodeId,
+        instance: [u8; 16],
+        generation: u64,
+        expected: Option<u64>,
+    ) -> Result<LeaseCas, NvStxError> {
+        self.rt
+            .block_on(
+                self.meta
+                    .authority()
+                    .bed_renew_member_lease(node, instance, generation, expected),
+            )
+            .map(cas_of)
+    }
+}

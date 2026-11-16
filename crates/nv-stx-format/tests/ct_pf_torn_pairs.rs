@@ -27,9 +27,19 @@ fn every_torn_tail_fixture_pairs_a_crc_valid_rule_break() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/pf");
     let mut pairs = BTreeMap::new();
     for dir in std::fs::read_dir(&root).unwrap() {
-        let d = dir.unwrap().path().join("v1");
+        let structure = dir.unwrap().path();
         let mut n = 0;
-        for f in std::fs::read_dir(&d).unwrap() {
+        // S4.12b C2: a structure with a second layout version (the stripe descriptor's v2) pairs its fixtures too
+        let versions = ["v1", "v2"]
+            .into_iter()
+            .map(|v| structure.join(v))
+            .filter(|d| d.is_dir());
+        for (d, f) in versions.flat_map(|d| {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .map(move |f| (d.clone(), f))
+                .collect::<Vec<_>>()
+        }) {
             let p = f.unwrap().path();
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             let Some(sibling) = name.strip_prefix("torn-tail-") else {
@@ -64,8 +74,7 @@ fn every_torn_tail_fixture_pairs_a_crc_valid_rule_break() {
             n += 1;
         }
         pairs.insert(
-            d.parent()
-                .unwrap()
+            structure
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
@@ -85,6 +94,7 @@ fn every_torn_tail_fixture_pairs_a_crc_valid_rule_break() {
         ("seal-index", 4),
         ("seal-index-record", 2),
         ("segment-header", 13),
+        ("stripe-descriptor", 3),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))

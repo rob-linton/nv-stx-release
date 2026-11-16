@@ -130,6 +130,14 @@ fn upload() -> UploadId {
 
 /// Runs `complete_early` for a two-part list of `upload()` on `bucket()`, key `k`.
 fn run(fake: &Fake) -> EarlyComplete {
+    run_pinned(fake, None)
+}
+
+/// [`run`] for a Complete carrying `expected_head` (S4.7 folder ACL slice B).
+fn run_pinned(
+    fake: &Fake,
+    expected_head: Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+) -> EarlyComplete {
     let ctx = ctx();
     let key = ObjectKey::from_wire_bytes(b"k").unwrap();
     let parts = [
@@ -147,6 +155,7 @@ fn run(fake: &Fake) -> EarlyComplete {
         },
     ];
     let req = CompleteRequest {
+        expected_head,
         versioning: None,
         retention_time: None,
         ctx: &ctx,
@@ -415,5 +424,155 @@ fn c10_the_bed_complete_arm_checks_its_membership_before_anything_else() {
     assert!(
         start("self.reclaim.live().set_remote(remote)") < start("let _ = self.data.set(DataPath {"),
         "the barrier is installed before the data path is published"
+    );
+}
+
+/// S4.7 folder ACL slice B (nv-stx's SEAM-08 ruling of 16 November 2026): a Complete carrying
+/// `CompleteTarget.expected_head` is never answered early. DENY: `complete_early` answers a pinned request (a version or
+/// "no version") `TwoSync`, with no plan read and no carrier written. ALLOW / PRESERVE: the same request unpinned is
+/// planned and answered early exactly as before.
+#[test]
+fn s47_folder_put_complete_early_never_answers_a_pinned_complete() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    for pin in [ExpectedHead::Version(tid(0x99)), ExpectedHead::NoVersion] {
+        let fake = Fake::new(
+            || panic!("a pinned Complete is never planned on the early path"),
+            Store::Durable,
+        );
+        assert!(
+            matches!(run_pinned(&fake, Some(pin)), EarlyComplete::TwoSync),
+            "{pin:?} takes two-sync"
+        );
+        assert!(fake.writes.borrow().is_empty(), "no carrier written");
+    }
+    let fake = Fake::new(assembled, Store::Durable);
+    assert!(matches!(run(&fake), EarlyComplete::Acked(..)));
+    assert_eq!(fake.writes.borrow().len(), 1);
+}
+
+/// S6.23 C1 (check 1, shared by a PUT and a Complete: both take their place through `BenchPut::start`, i.e.
+/// `BenchAck::admit`): on a cluster, a writer lease that is not held gives no place, counted (the Complete then takes
+/// two-sync); once held, the place is taken. On one storage node (no lease) the place is taken as before.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_c1_admission_takes_no_place_without_a_held_lease() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::exec::bench_ack::BenchAck;
+    use crate::exec::node_window::WindowClock;
+    use crate::exec::writer_lease::{LeaseCas, LeasePort, Renewal, WriterLease};
+
+    struct Fixed;
+    impl WindowClock for Fixed {
+        fn now(&self) -> Duration {
+            Duration::from_secs(100)
+        }
+        fn sleep(&self, _: Duration) {}
+    }
+    struct Grant;
+    impl LeasePort for Grant {
+        fn acquire(
+            &self,
+            _: nv_stx_types::id::NodeId,
+            _: [u8; 16],
+            _: u32,
+            _: u32,
+        ) -> Result<LeaseCas, NvStxError> {
+            Ok(LeaseCas::Written {
+                generation: 1,
+                revision: 1,
+                took_over: false,
+            })
+        }
+        fn renew(
+            &self,
+            _: nv_stx_types::id::NodeId,
+            _: [u8; 16],
+            _: u64,
+            _: Option<u64>,
+        ) -> Result<LeaseCas, NvStxError> {
+            Ok(LeaseCas::Conflict)
+        }
+    }
+    let key = b"k".as_slice();
+    // PRESERVE: one storage node (no lease installed): the place is taken
+    let one = BenchAck::default();
+    let t = one.admit(bucket(), key).expect("one node takes its place");
+    one.finish(&t);
+    // DENY: a cluster's lease not written yet
+    let ack = BenchAck::default();
+    let lease = Arc::new(WriterLease::with_clock(
+        true,
+        nv_stx_types::id::NodeId::from_bytes([0x4E; 16]).unwrap(),
+        [0xA1; 16],
+        20_000,
+        5_000,
+        Arc::new(Fixed),
+    ));
+    ack.set_lease(Arc::clone(&lease));
+    assert!(ack.admit(bucket(), key).is_none());
+    assert_eq!(ack.no_lease_count(), 1);
+    assert_eq!(ack.pending(bucket()), 0);
+    // ALLOW: held once written
+    assert_eq!(lease.renew_once(&Grant), Renewal::Renewed);
+    let t = ack
+        .admit(bucket(), key)
+        .expect("a held lease takes its place");
+    assert_eq!(ack.pending(bucket()), 1);
+    ack.finish(&t);
+    // DENY: lost (a conflict) never takes a place again
+    assert_eq!(lease.renew_once(&Grant), Renewal::Lost);
+    assert!(ack.admit(bucket(), key).is_none());
+    assert_eq!(ack.no_lease_count(), 2);
+}
+
+/// S6.23 C1 (check 2): the bed Complete arm checks the writer lease immediately before its one-sync ack, after the job
+/// was handed to its publication (`slot.send`: the place stays held, never dropped), and answers a lapse with
+/// [`super::route_put::lease_lapsed`] (outcome unknown), before the Ok answer. Check 1 is its place (`bench.start(`)
+/// before the carrier. (The arm has no in-process serve harness; this pins the order in the source, as the c10 test
+/// does.) The answer itself is checked here too: `IO_COMMIT_AMBIGUOUS`, effect unknown, retry `reconcile`, the
+/// Complete's commit as its reconcile identity, rendered as RPC OUTCOME_UNKNOWN.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s623_c1_the_complete_arm_checks_the_lease_after_the_hand_off_and_before_the_ack() {
+    let src = include_str!("serve.rs");
+    let arm = src
+        .split("fn complete_one_sync(")
+        .nth(1)
+        .expect("SessionExec::complete_one_sync")
+        .split("\n    }\n}\n")
+        .next()
+        .unwrap();
+    let at = |needle: &str| {
+        arm.find(needle)
+            .unwrap_or_else(|| panic!("{needle} not in the arm"))
+    };
+    assert!(
+        at("bench.start(") < at("complete_early("),
+        "check 1 before the carrier"
+    );
+    let acked = at("EarlyComplete::Acked(");
+    let send = acked + arm[acked..].find("slot.send(job)").unwrap();
+    let check = acked + arm[acked..].find("if !ack.lease_held() {").unwrap();
+    let lapsed = acked + arm[acked..].find("lease_lapsed(").unwrap();
+    let ok = acked + arm[acked..].rfind("complete_answer(Ok(outcome))").unwrap();
+    assert!(
+        send < check && check < lapsed && lapsed < ok,
+        "{send} {check} {lapsed} {ok}"
+    );
+    let e = super::route_put::lease_lapsed(tid(0x77));
+    assert_eq!(e.code(), io::IO_COMMIT_AMBIGUOUS);
+    assert_eq!(e.effect(), nv_stx_errors::Effect::Unknown);
+    assert_eq!(e.retry(), nv_stx_errors::RetryClass::Reconcile);
+    assert_eq!(
+        e.reconcile(),
+        Some(&nv_stx_errors::ReconcileRef::Commit {
+            commit_id: u128::from_be_bytes(*tid::<nv_stx_types::id::CommitKind>(0x77).as_bytes()),
+        })
+    );
+    assert_eq!(
+        super::put::engine_status(&e),
+        nv_stx_rpc::status::RpcStatus::OutcomeUnknown
     );
 }

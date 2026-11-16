@@ -18,7 +18,7 @@ use nv_stx_package::{
 };
 
 /// One named mutation of a test input.
-type Edit<T> = fn(&mut T);
+pub(crate) type Edit<T> = fn(&mut T);
 
 const REAL_POLICY: &str = "packaging/trust/pre-release.trust-policy.json";
 const PLATFORM: &str = "schemas/formats/fixtures/artifact/platform-generic-x86_64-nvme.json";
@@ -29,7 +29,7 @@ const CP020: (&str, &str) = (
 );
 const AUTHN: (&str, &str) = ("nv-stx-authn-reference", "nv-stx-authn-reference");
 
-fn tree(p: &str) -> PathBuf {
+pub(crate) fn tree(p: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(p)
 }
 
@@ -38,7 +38,7 @@ fn real_policy_value() -> Value {
 }
 
 /// Trusted time inside the committed policy's freshness window.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     real_policy_value()["freshness"]["issued_at_s"]
         .as_u64()
         .unwrap()
@@ -47,7 +47,7 @@ fn now() -> u64 {
 
 /// A minimal ELF64 x86-64 executable header (as `nv-stx-package`'s writer tests use): step 5 reads `e_machine`,
 /// step 9 the ELF magic, V8 the (absent) dynamic section.
-fn elf_x86_64() -> Vec<u8> {
+pub(crate) fn elf_x86_64() -> Vec<u8> {
     let mut h = vec![0u8; 64];
     h[..4].copy_from_slice(b"\x7fELF");
     h[4] = 2;
@@ -59,7 +59,7 @@ fn elf_x86_64() -> Vec<u8> {
     h
 }
 
-fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
+pub(crate) fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
     serde_json::to_vec(
         &json!({"artifact": bin, "first_party_unsafe": first_party_unsafe,
                                "third_party_native": native, "third_party_vendored": []}),
@@ -68,7 +68,7 @@ fn inventory(bin: &str, first_party_unsafe: Value, native: Value) -> Vec<u8> {
 }
 
 /// A clean generic-host x86_64 release record for `(pkg, bin)` from the SEAM-01 golden fixture, bound to its bytes.
-fn dist_with(
+pub(crate) fn dist_with(
     pkg_bin: (&str, &str),
     inv: Vec<u8>,
     edit: impl FnOnce(&mut BuildRecord),
@@ -108,7 +108,7 @@ fn dist(pkg_bin: (&str, &str)) -> ProviderDist {
     dist_with(pkg_bin, inventory(pkg_bin.1, json!([]), json!([])), |_| {})
 }
 
-fn opts() -> NvxOpts {
+pub(crate) fn opts() -> NvxOpts {
     NvxOpts {
         trust_policy: tree(REAL_POLICY),
         kernel_min: "5.15".into(),
@@ -119,22 +119,22 @@ fn opts() -> NvxOpts {
     }
 }
 
-fn ids() -> Identities {
+pub(crate) fn ids() -> Identities {
     crate::core_nvx::load_identities(&tree(REAL_POLICY)).unwrap()
 }
 
-fn platform() -> (PlatformFacts, u64) {
+pub(crate) fn platform() -> (PlatformFacts, u64) {
     platform_from_json(&serde_json::from_slice(&std::fs::read(tree(PLATFORM)).unwrap()).unwrap())
         .unwrap()
 }
 
-struct Keys {
+pub(crate) struct Keys {
     root: Ed25519KeyPair,
     publisher: Ed25519KeyPair,
     builder: Ed25519KeyPair,
 }
 
-fn keys() -> Keys {
+pub(crate) fn keys() -> Keys {
     let k = |s: &[u8]| Ed25519KeyPair::from_seed_unchecked(&sha256(s)).unwrap();
     Keys {
         root: k(b"package-provider test root"),
@@ -192,7 +192,7 @@ fn rules(v: &Value) -> Value {
     c
 }
 
-fn fixture_policy(k: &Keys) -> (Value, TrustPolicy) {
+pub(crate) fn fixture_policy(k: &Keys) -> (Value, TrustPolicy) {
     let v = fixture_copy(&real_policy_value(), k);
     let p = TrustPolicy::from_json(&serde_json::to_vec(&v).unwrap()).unwrap();
     (v, p)
@@ -228,7 +228,7 @@ fn envelope(t: &str, body: &[u8], key_id: &str, kp: &Ed25519KeyPair) -> Vec<u8> 
 }
 
 /// `nvx-sign.py sign` over the request and the unsigned `.nvx`, with the in-memory keys.
-fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
+pub(crate) fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
     let mbytes = b64_decode(request["manifest"].as_str().unwrap()).unwrap();
     let m: Value = serde_json::from_slice(&mbytes).unwrap();
     let rel = jcs(&json!({
@@ -252,7 +252,7 @@ fn sign(request: &Value, unsigned: &[u8], k: &Keys) -> Vec<u8> {
 }
 
 /// A scratch output directory.
-fn scratch(tag: &str) -> PathBuf {
+pub(crate) fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("package-provider-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -289,12 +289,15 @@ fn produce_edited(d: &ProviderDist, tag: &str, edit: impl FnOnce(&mut Value)) ->
     (nvx, req)
 }
 
-fn verdict(blob: &[u8], trust: &TrustPolicy) -> Result<nv_stx_package::Verified, VerifyError> {
+pub(crate) fn verdict(
+    blob: &[u8],
+    trust: &TrustPolicy,
+) -> Result<nv_stx_package::Verified, VerifyError> {
     let (pf, budget) = platform();
     production_verify(blob, trust, &pf, budget, now(), None).unwrap()
 }
 
-fn refusal(r: Result<nv_stx_package::Verified, VerifyError>) -> (DepCode, String) {
+pub(crate) fn refusal(r: Result<nv_stx_package::Verified, VerifyError>) -> (DepCode, String) {
     let e = r.expect_err("a refusal");
     let j = e.rejection().expect("a verdict, not NO DATA");
     (j.code, j.detail.clone())
@@ -849,5 +852,180 @@ fn the_platform_reader_takes_the_fixture_format() {
         let mut extra = v.clone();
         extra["surprise"] = json!(1);
         assert!(platform_from_json(&extra).is_err(), "{f}: unknown key");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ CT-DEP-13
+
+/// `sign` with each part chosen: the release statement signed by `publisher` under `pub_id`, and the provenance
+/// envelope over `prov` (`None`: no provenance envelope at all).
+fn sign_parts(
+    request: &Value,
+    unsigned: &[u8],
+    pub_id: &str,
+    publisher: &Ed25519KeyPair,
+    prov: Option<&[u8]>,
+    k: &Keys,
+) -> Vec<u8> {
+    let mbytes = b64_decode(request["manifest"].as_str().unwrap()).unwrap();
+    let m: Value = serde_json::from_slice(&mbytes).unwrap();
+    let rel = jcs(&json!({
+        "schema": "nv-stx.release-statement.v1", "artifact_digest": request["artifact_digest"],
+        "artifact_kind": m["artifact_kind"], "name": m["name"], "version": m["version"],
+        "security_version": m["security_version"], "release_id": m["release_id"]
+    }))
+    .unwrap();
+    let mut out = unsigned[..unsigned.len() - 1024].to_vec();
+    out.extend(tar_entry(
+        "signatures/000.dsse.json",
+        &envelope(RELEASE_STATEMENT_TYPE, &rel, pub_id, publisher),
+    ));
+    if let Some(p) = prov {
+        out.extend(tar_entry(
+            "signatures/001.dsse.json",
+            &envelope(PROVENANCE_TYPE, p, BLD_KEY_ID, &k.builder),
+        ));
+    }
+    out.extend([0u8; 1024]);
+    out
+}
+
+/// CT-DEP-13 at unit level (SEAM-19 §10; S5.3, WP-D4-03's DEV-4 part): the production policy matrix over one
+/// release produced by `package-provider` and signed as `nvx-sign.py` signs it. ALLOW: the valid signed artifact is
+/// admitted. DENY, each with exactly its one `DEP_*` code: unsigned, wrong signer (an unlisted key, and a forgery under
+/// the listed key id), wrong kind for the signer, revoked
+/// digest, revoked key, stale freshness, missing provenance, mismatched provenance, `development_only = true` and a
+/// `security_version` below the floor. The oracle is the real verifier (`production_verify`); each mutant changes one
+/// input, the policy or the artifact.
+#[test]
+fn ct_dep_13_the_production_policy_matrix() {
+    let k = keys();
+    let (pv, policy) = fixture_policy(&k);
+    let (unsigned, req, _) = produce(instance("cp-023").unwrap(), &dist(CP023), "ct-dep-13");
+    let prov = b64_decode(req["provenance"].as_str().unwrap()).unwrap();
+    let signed = sign(&req, &unsigned, &k);
+    let (pf, budget) = platform();
+    let at = |blob: &[u8], p: &TrustPolicy, t: u64| {
+        production_verify(blob, p, &pf, budget, t, None).unwrap()
+    };
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut v = pv.clone();
+        edit(&mut v);
+        TrustPolicy::from_json(&serde_json::to_vec(&v).unwrap()).unwrap()
+    };
+    // ALLOW
+    let v = at(&signed, &policy, now()).unwrap_or_else(|e| panic!("valid refused: {e:?}"));
+    assert_eq!(v.signature_status, SignatureStatus::Verified);
+    assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
+
+    let digest = req["artifact_digest"].as_str().unwrap().to_owned();
+    let name =
+        serde_json::from_slice::<Value>(&b64_decode(req["manifest"].as_str().unwrap()).unwrap())
+            .unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let throwaway = Ed25519KeyPair::from_seed_unchecked(&sha256(b"ct-dep-13 throwaway")).unwrap();
+    let other =
+        crate::core_nvx::provenance("other.nvx", &"00".repeat(32), &"ab".repeat(20), &ids())
+            .unwrap();
+    let expires = pv["freshness"]["expires_at_s"].as_u64().unwrap();
+    let (dev_unsigned, dev_req) = produce_edited(&dist(CP023), "ct-dep-13-dev", |m| {
+        m["development_only"] = json!(true);
+    });
+    let cases: Vec<(&str, DepCode, Vec<u8>, TrustPolicy, u64)> = vec![
+        (
+            "unsigned",
+            DepCode::SignatureRequired,
+            unsigned.clone(),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong signer: a key the policy does not list",
+            DepCode::SignerNotTrusted,
+            sign_parts(
+                &req,
+                &unsigned,
+                "fixture-unlisted-publisher",
+                &throwaway,
+                Some(&prov),
+                &k,
+            ),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong signer: a forgery under the listed key id",
+            DepCode::SignerNotTrusted,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &throwaway, Some(&prov), &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "wrong kind for the signer",
+            DepCode::SignerNotTrusted,
+            signed.clone(),
+            edited(&|v| {
+                v["publishers"][0]["allowed_kinds"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|x| x != "provider")
+            }),
+            now(),
+        ),
+        (
+            "revoked digest",
+            DepCode::ArtifactRevoked,
+            signed.clone(),
+            edited(&|v| v["freshness"]["revoked_digests"] = json!([digest])),
+            now(),
+        ),
+        (
+            "revoked key",
+            DepCode::ArtifactRevoked,
+            signed.clone(),
+            edited(&|v| v["freshness"]["revoked_keys"] = json!([PUB_KEY_ID])),
+            now(),
+        ),
+        (
+            "stale freshness",
+            DepCode::RevocationStale,
+            signed.clone(),
+            policy.clone(),
+            expires + 1,
+        ),
+        (
+            "missing provenance",
+            DepCode::ProvenanceInvalid,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &k.publisher, None, &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "mismatched provenance",
+            DepCode::ProvenanceInvalid,
+            sign_parts(&req, &unsigned, PUB_KEY_ID, &k.publisher, Some(&other), &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "development_only",
+            DepCode::DevOnlyArtifact,
+            sign(&dev_req, &dev_unsigned, &k),
+            policy.clone(),
+            now(),
+        ),
+        (
+            "security_version below the floor",
+            DepCode::RollbackRefused,
+            signed.clone(),
+            edited(&|v| v["freshness"]["min_security_version"] = json!({ name.clone(): 2 })),
+            now(),
+        ),
+    ];
+    for (what, want, blob, p, t) in cases {
+        let (code, detail) = refusal(at(&blob, &p, t));
+        assert_eq!(code, want, "{what}: {detail}");
     }
 }

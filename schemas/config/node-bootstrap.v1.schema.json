@@ -71,9 +71,9 @@
     "providers": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Interim (S1.18 slice 1): the provider processes the agent hosts, replaced by the system installation record. For cp-020 (WP-D3-21 slice 3) the agent supervises only its management session on provider-mgmt/cp-020/mgmt.sock; nv-stx-lb remains its data host. authn-reference (WP-D3-07 slice 4b) is the reference AuthenticationProvider the agent's login broker dials. cp-006 (S4.22 S2a) is hosted by the agent itself on providers/cp-006/nvpv.sock, as cp-023 is. Absent, or an empty list, hosts nothing. The parser also refuses a repeated entry.",
+      "description": "Interim (S1.18 slice 1): the provider processes the agent hosts, replaced by the system installation record. For cp-020 (WP-D3-21 slice 3) the agent supervises only its management session on provider-mgmt/cp-020/mgmt.sock; nv-stx-lb remains its data host. authn-reference (WP-D3-07 slice 4b) is the reference AuthenticationProvider the agent's login broker dials. cp-006 (S4.22 S2a) is hosted by the agent itself on providers/cp-006/nvpv.sock, as cp-023 is. For cp-005 (S4.18 B4) the agent supervises only its management session on provider-mgmt/cp-005/mgmt.sock; nv-stx-storage is its data host. Absent, or an empty list, hosts nothing. The parser also refuses a repeated entry.",
       "properties": {
-        "hosted": { "type": "array", "items": { "enum": ["cp-023", "cp-020", "cp-006", "authn-reference"] }, "uniqueItems": true, "default": [] }
+        "hosted": { "type": "array", "items": { "enum": ["cp-023", "cp-020", "cp-006", "cp-005", "authn-reference"] }, "uniqueItems": true, "default": [] }
       }
     },
     "identity": {

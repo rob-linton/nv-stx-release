@@ -37,6 +37,7 @@ pub mod seam_migrate;
 pub mod seam_stamp;
 pub mod seams;
 pub mod secrets;
+pub mod service_nvx;
 pub mod unsafe_check;
 pub mod util;
 pub mod vendor_pins;
@@ -79,8 +80,16 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
+  consumers --since REV             the regression consumers a branch must rerun (§3.21)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
-  evidence validate PATH            validate build records and verification manifests (§3.20)
+  evidence validate PATH [--since REV]
+                                    validate build records and verification manifests (§3.20); with --since,
+                                    a manifest must rerun every consumer `consumers --since REV` lists (WP-D3-01)
+  evidence validate --gate production PATH
+                                    also refuse any run record that cannot stand for a production-gate CT (WP-D4-02)
+  evidence nodata [PATH]            NO DATA and harness-failure runs, listed per gate (default evidence/runs; WP-D4-02)
+  evidence matrix [PATH]            the qualification matrix, CT x profile x gate x outcome, as tab-separated rows
+                                    with outcome counts per gate (default evidence/runs; WP-D4-02 task 5)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -96,6 +105,11 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     the unsigned provider .nvx (SEAM-19 core, SEAM-16 extension) of one dist
                                     output and its signing-request.json for tools/signing/nvx-sign.py (S1.7);
                                     --deployment-profile must equal the build record's
+  package-service --nvx --role kms --dist DIR --out DIR --trust-policy FILE --kernel-min M.N
+       --memory-bytes N --cpu-milli N --security-version N --license SPDX [--deployment-profile P]
+                                    the unsigned role-service .nvx (kms-service: binary, shipped unit, build
+                                    record, SBOM) of one dist output and its signing-request.json for
+                                    tools/signing/nvx-sign.py (S5.3, WP-D4-03 task 1)
   verify-nvx --nvx FILE --trust-policy FILE --platform FILE --now UNIX_S [--expected-digest D]
                                     production verification (node authority, interim node ceilings, installed
                                     host ABIs) of a signed .nvx; exit 0 admitted, 1 refused
@@ -161,7 +175,7 @@ fn flag(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
-/// The `--nvx` flags of `package-core` and `package-provider` (values SEAM-19 gives no default for).
+/// The `--nvx` flags of `package-core`, `package-provider` and `package-service` (values SEAM-19 gives no default for).
 fn nvx_opts(args: &[String], cmd: &str) -> Result<core_nvx::NvxOpts> {
     let need =
         |n: &str| flag(args, n).ok_or_else(|| anyhow::anyhow!("{cmd} --nvx needs {n}\n{USAGE}"));
@@ -224,7 +238,35 @@ pub fn run(args: &[String]) -> Result<bool> {
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            // WP-D3-01: `evidence validate PATH --since REV` (no gate); otherwise WP-D4-02's
+            // `evidence validate [--gate production] [PATH]`, the gate before or after the path
+            if let Some(i) = args.iter().position(|a| a == "--since") {
+                let Some(rev) = args.get(i + 1).filter(|r| !r.starts_with('-')) else {
+                    bail!("evidence validate PATH --since needs one REV")
+                };
+                let rest: Vec<String> = args[2..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| j + 2 != i && j + 2 != i + 1)
+                    .map(|(_, a)| a.clone())
+                    .collect();
+                let (gate, path) = evidence::validate_args(&rest)?;
+                if gate.is_some() {
+                    bail!("evidence validate: --since and --gate are not combined");
+                }
+                evidence::run_since(&root, &path, rev)
+            } else {
+                let (gate, path) = evidence::validate_args(&args[2..])?;
+                evidence::run_gate(&root, &path, gate)
+            }
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("nodata") => {
+            // WP-D4-02 task 6: the per-gate list of NO DATA and harness-failure runs
+            evidence::run_nodata(&root, &args[2..])
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("matrix") => {
+            // WP-D4-02 task 5: the qualification matrix (CT x profile x gate x outcome)
+            evidence::run_matrix(&root, &args[2..])
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {
@@ -307,6 +349,27 @@ pub fn run(args: &[String]) -> Result<bool> {
                     out,
                     deployment_profile: flag(args, "--deployment-profile"),
                     nvx: nvx_opts(args, "package-provider")?,
+                },
+            )
+        }
+        Some("package-service") => {
+            if !has("--nvx") {
+                bail!("package-service writes only the .nvx form: pass --nvx\n{USAGE}")
+            }
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(role), Some(dist), Some(out)) =
+                (flag(args, "--role"), dir("--dist"), dir("--out"))
+            else {
+                bail!("package-service needs --role, --dist and --out\n{USAGE}")
+            };
+            service_nvx::run(
+                &root,
+                &service_nvx::Opts {
+                    role,
+                    dist,
+                    out,
+                    deployment_profile: flag(args, "--deployment-profile"),
+                    nvx: nvx_opts(args, "package-service")?,
                 },
             )
         }

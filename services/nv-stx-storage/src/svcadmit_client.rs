@@ -243,8 +243,10 @@ pub(crate) mod fake {
                         Err(c) => c.frame(),
                     }
                     .unwrap();
+                    // counted BEFORE the answer is written: the client returns as soon as it reads the frame, so a
+                    // count after the write raced the test's `served()` read (train 012037Z: left 1, right 2)
+                    n.fetch_add(1, Ordering::SeqCst);
                     let _ = write_frame(&mut s, &frame);
-                    n.fetch_add(1, Ordering::Relaxed);
                 }
             });
             Self {
@@ -261,9 +263,10 @@ pub(crate) mod fake {
             *self.reply.lock().unwrap() = reply;
         }
 
-        /// How many exchanges reached their answer.
+        /// How many exchanges reached their answer (counted before the answer is written, so a client that has read
+        /// its answer always sees its exchange counted).
         pub(crate) fn served(&self) -> usize {
-            self.served.load(Ordering::Relaxed)
+            self.served.load(Ordering::SeqCst)
         }
     }
 
