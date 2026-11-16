@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Release build of the shim for packaging (S4.13 slice 3, lane nv-stx8): the DOCA + cuObject library, built against
-# the pinned sysroot exactly as qualify.sh's "build doca" step (task 2a), with no null backend, no fault injection and
+# the pinned sysroot as qualify.sh's "build doca" step (task 2a), with no null backend, no fault injection and
 # no sanitizer, so a Production load's build_info check (SEAM-10 §3.2 step 4, INV-FFI-21) admits it. aarch64 builder
 # only (nothing is built on the card). Run through builder_qualify.py --build-release, which fetches the library.
 #   build_release.sh REPO_ROOT WORK_DIR [JOBS]
@@ -15,7 +15,12 @@ WORK=$(cd "$WORK" && pwd)
 SR="$WORK/sysroot"
 bash "$SHIM/tools/make-sysroot.sh" "$REPO" "$SR" --with-ucx "$JOBS"
 DB="$WORK/build-release"
-cmake -S "$SHIM" -B "$DB" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON -DNVSTX_CUOBJ_BACKEND=ON \
+# The cuObject server engine links libcuobjserver.so.2, which the dev card does not have (no file, no package: read-only
+# check of fsp01-bf3, 16 Nov 2026 10:10Z), so a card release leaves it out unless NVSTX_RELEASE_CUOBJ=1 (S0.9 task 3 / T4).
+CUOBJ=OFF
+[ "${NVSTX_RELEASE_CUOBJ:-0}" = 1 ] && CUOBJ=ON
+echo "release-cuobj $CUOBJ"
+cmake -S "$SHIM" -B "$DB" -DNVSTX_NULL_BACKEND=OFF -DNVSTX_DOCA_BACKEND=ON -DNVSTX_CUOBJ_BACKEND="$CUOBJ" \
   -DNVSTX_FAULT_INJECTION=OFF -DNVSTX_SANITIZER= -DNVSTX_VENDOR_SYSROOT="$SR"
 cmake --build "$DB" -j "$JOBS"
 ctest --test-dir "$DB" --output-on-failure
