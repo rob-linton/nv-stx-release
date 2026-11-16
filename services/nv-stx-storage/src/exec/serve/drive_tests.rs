@@ -1291,7 +1291,7 @@ async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_
             )
             .unwrap();
             let engine = GetEngine::start(
-                Snaps(md_get),
+                Snaps(md_get, None),
                 Arc::clone(&set),
                 slots,
                 ReadConfig {
