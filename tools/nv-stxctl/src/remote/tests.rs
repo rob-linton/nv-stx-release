@@ -2121,7 +2121,7 @@ fn upgrades_plan_start_and_show_call_the_core_upgrade_routes() {
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
 /// hands the request bytes over, then answers `(status, body)`, or with `None` drops the connection without a byte of
 /// answer.
-fn serve_trust(
+pub(crate) fn serve_trust(
     cfg: Arc<ServerConfig>,
     answers: Vec<Option<(u16, String)>>,
 ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
@@ -2189,7 +2189,12 @@ fn run_account(
         } => Command::AccountCreate {
             login,
             roles,
-            password_file: token_file(&d, "pw", "correct horse battery staple\n", 0o600),
+            password: crate::remote::login::PasswordSource::File(token_file(
+                &d,
+                "pw",
+                "correct horse battery staple\n",
+                0o600,
+            )),
             key,
         },
         c => c,
@@ -2209,7 +2214,7 @@ fn account_create(key: Option<&str>) -> Command {
     Command::AccountCreate {
         login: "ro".to_owned(),
         roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
-        password_file: PathBuf::new(),
+        password: crate::remote::login::PasswordSource::File(PathBuf::new()),
         key: key.map(str::to_owned),
     }
 }
@@ -4040,14 +4045,24 @@ fn node_show_reads_readiness_then_the_node() {
     assert_eq!(out, PROBLEM.as_bytes());
 }
 
-/// `--output table|json` (S6-R9), for every remote verb. ALLOW: `json` prints the response body bytes unchanged
-/// (byte-equal, no added newline) for `health show`, `readiness show` and `node show`, while `table`, the default, is
-/// the body and a newline. DENY: `yaml`, an unknown value, a missing value and a repeated flag are usage errors.
+/// `--output agent|table|json|raw` (S6-R9; S2.19 slice 2), for every remote verb. ALLOW: `json` prints the response
+/// body bytes unchanged (byte-equal, no added newline) for `health show`, `readiness show` and `node show`, while
+/// `table` is the body and a newline; `agent` is the default (D1: `main` prints the envelope, `crate::agent`'s tests).
+/// DENY: `yaml`, an unknown value, a missing value and a repeated flag are usage errors.
 #[test]
 fn the_output_flag_is_table_or_json() {
     let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
     let parse = |extra: &[&str]| parse_argv(&[&g[..], extra, &["health", "show"]].concat());
-    assert_eq!(parse(&[]).map(|r| r.output), Ok(Output::Table));
+    // S2.19 slice 2 (D1): the default is `agent`, with no TTY sniffing
+    assert_eq!(parse(&[]).map(|r| r.output), Ok(Output::Agent));
+    assert_eq!(
+        parse(&["--output", "agent"]).map(|r| r.output),
+        Ok(Output::Agent)
+    );
+    assert_eq!(
+        parse(&["--output", "raw"]).map(|r| r.output),
+        Ok(Output::Raw)
+    );
     assert_eq!(
         parse(&["--output", "table"]).map(|r| r.output),
         Ok(Output::Table)
@@ -4076,7 +4091,7 @@ fn the_output_flag_is_table_or_json() {
             .unwrap_err()
             .contains("not supported")
     );
-    assert!(USAGE.contains("[--output table|json]"));
+    assert!(USAGE.contains("[--output agent|table|json|raw]"));
 
     // bytes a re-encoding would change: member order, spacing, an exact number token and an escaped slash
     let body = r#"{ "z":1, "status" :"pass","n":12345678901234567890.000,"p":"\/v1"}"#.to_owned();
@@ -4985,7 +5000,7 @@ fn the_accounts_verbs() {
         Ok(Command::AccountCreate {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
-            password_file: PathBuf::from("/p"),
+            password: crate::remote::login::PasswordSource::File(PathBuf::from("/p")),
             key: Some(key.to_owned()),
         })
     );
@@ -5018,7 +5033,7 @@ fn the_accounts_verbs() {
         Ok(Command::AccountCreate {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned()],
-            password_file: PathBuf::from("/p"),
+            password: crate::remote::login::PasswordSource::File(PathBuf::from("/p")),
             key: None,
         })
     );

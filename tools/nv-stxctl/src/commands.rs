@@ -317,6 +317,15 @@ struct Doc {
     schema: &'static str,
     transports: Vec<TransportDoc>,
     values: Vec<Value>,
+    /// S2.19 slice 2: `--output`'s modes, `agent` the default for every command.
+    output_modes: serde_json::Value,
+    /// S2.19 slice 2: the `nv-stxctl.v1` envelope's JSON Schema.
+    envelope_schema: serde_json::Value,
+    /// S2.19 slice 2: the error object's JSON Schema.
+    error_schema: serde_json::Value,
+    /// S2.19 slice 2: SEAM-20 §3.26's exit table, read from `schemas/errors/cli-exit-codes.v1.toml`, with the agent
+    /// action per code.
+    exit_codes: serde_json::Value,
     commands: Vec<CommandDoc>,
 }
 
@@ -379,7 +388,7 @@ impl ArgDoc {
 }
 
 /// The options of the node and console transports (SEAM-17 §3.24.1); a profile may supply each but `--authority`.
-const NODE_OPTIONS: &[Arg] = &[
+pub(crate) const NODE_OPTIONS: &[Arg] = &[
     Arg::opt("--profile", "profile"),
     Arg::opt("--authority", "authority_node"),
     Arg::opt("--endpoint", "https_endpoint"),
@@ -388,7 +397,7 @@ const NODE_OPTIONS: &[Arg] = &[
     Arg::opt("--output", "output"),
 ];
 /// The console transport's options (S7-R8).
-const CONSOLE_OPTIONS: &[Arg] = &[
+pub(crate) const CONSOLE_OPTIONS: &[Arg] = &[
     Arg::opt("--profile", "profile"),
     Arg::req("--authority", "authority_console"),
     Arg::opt("--endpoint", "https_endpoint"),
@@ -440,10 +449,21 @@ pub(crate) fn schema_json() -> String {
     commands.sort_by_key(|c| c.id);
     let mut values = VALUES.to_vec();
     values.sort_by_key(|v| v.name);
+    let mut agent = crate::agent::schema_members();
+    let mut take = |k: &str| {
+        agent
+            .get_mut(k)
+            .map(serde_json::Value::take)
+            .unwrap_or_default()
+    };
     let doc = Doc {
         schema: SCHEMA_ID,
         transports: transports(),
         values,
+        output_modes: take("output_modes"),
+        envelope_schema: take("envelope_schema"),
+        error_schema: take("error_schema"),
+        exit_codes: take("exit_codes"),
         commands: commands
             .into_iter()
             .map(|c| CommandDoc {
