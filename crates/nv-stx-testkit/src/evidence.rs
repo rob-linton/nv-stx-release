@@ -1162,6 +1162,7 @@ mod tests {
         let mut r = valid();
         r["target"]["mode"] = json!("production");
         r["target"]["doca"] = json!("3.9.0"); // a release DOCA: no dev-only label applies
+        r["card_clock"]["sync"] = json!("ntp"); // a synchronised clock: no clock-set-from-host label (WP-D3-01 task 6)
         r["dev_limitations"] = json!(["single-card"]);
         assert!(verdict(&r).is_valid(), "{:?}", verdict(&r).errors);
         assert_eq!(
