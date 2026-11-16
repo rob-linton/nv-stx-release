@@ -1047,11 +1047,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    // 14 with S4.14 keys-list's GET /v1/namespaces/{namespace_id}/keys (ProductDispatch to CP-023 with the KMS admin
-    // hop), the same cluster-only shape (13 + 1)
-    // 15 with S4.14's item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get), the same
-    // cluster-only shape (14 + 1)
-    assert_eq!(dispatch.len(), 15, "the ProductDispatch rows: {dispatch:?}");
+    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
+    // the same cluster-only shape
+    // 16 with S4.14 keys-list's GET /v1/namespaces/{namespace_id}/keys (ProductDispatch to CP-023 with the KMS admin
+    // hop), the same cluster-only shape (15 + 1)
+    // 17 with S4.14's item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get), the same
+    // cluster-only shape (16 + 1)
+    assert_eq!(dispatch.len(), 17, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

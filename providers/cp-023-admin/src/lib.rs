@@ -11,6 +11,8 @@
 pub mod billing;
 // S4.14 keys-list e2e: the cluster key routes' KMS hop (field gate, bounds, the outbound mTLS relay client)
 pub mod kms_admin;
+// S5.8 slice 1 part F: the ingress-group reads (`get`, `frontend_config`)
+pub mod ingress_groups;
 pub mod limits;
 pub mod provider;
 pub mod role_bindings;

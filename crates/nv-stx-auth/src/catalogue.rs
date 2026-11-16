@@ -36,6 +36,12 @@ pub const ACTION_NAMESPACE_RACKS_READ: &str = "mgmt:namespaces.observability.rac
 /// built-in `namespace.key-admin` only, the role the KMS requires of the assertion (SEAM-22 §3.19 op table; never
 /// `namespace.admin`: storage and key administrators stay separate, INV-AUZ-47).
 pub const ACTION_NAMESPACE_KEYS_LIST: &str = "mgmt:namespaces.keys.list";
+/// (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026; SEAM-14 §3.22 row
+/// `S/ingress-groups/...`, `mgmt:system.ingress_groups.*`) The cluster's ingress-group reads (`GET
+/// S/ingress-groups/{ingress_group_id}` and its `/frontend-config`): scope System, system-only. Held by the built-in
+/// `system.infrastructure-admin` alone, through an Active System-scope binding, or implicitly by the system-home root
+/// ([`crate::rbac::Grounds::ImplicitSystemRoot`]).
+pub const ACTION_SYSTEM_INGRESS_GROUPS_READ: &str = "mgmt:system.ingress_groups.read";
 
 /// (S4.14) The namespace key item: `mgmt:` + SEAM-17 `namespaces.keys.get`, the cluster route
 /// `GET /v1/namespaces/{namespace_id}/keys/{key_id}` that reaches nv-stx-kms's op 0x0228 (GetKey) through CP-023. Held
@@ -147,6 +153,15 @@ pub static ACTIONS: &[ActionRow] = &[
         separation_of_duties: false,
         data_access: false,
     },
+    ActionRow {
+        id: ACTION_SYSTEM_INGRESS_GROUPS_READ,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason: false,
+        min_assurance: 1,
+        separation_of_duties: false,
+        data_access: false,
+    },
 ];
 
 /// The reserved RoleId of the built-in `namespace.key-admin`: fourteen zero bytes, then `01 0D`. Built-in roles take
@@ -158,6 +173,12 @@ pub const ROLE_NAMESPACE_KEY_ADMIN: [u8; 16] =
 /// (S4.7 slice 3) The reserved RoleId of the built-in `namespace.admin`: fourteen zero bytes, then `01 0B` (row 11 of
 /// the SEAM-14 §3.9 role table, as `namespace.key-admin` is row 13).
 pub const ROLE_NAMESPACE_ADMIN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x0B];
+
+/// (S5.8 slice 1, SEAM-14 part I) The reserved RoleId of the built-in `system.infrastructure-admin`: fourteen zero
+/// bytes, then `01 03`, the 3rd role of the SEAM-14 §3.9 table (the ordinal convention of `0x010B` = 11th,
+/// `namespace.admin`, and `0x010D` = 13th, `namespace.key-admin`).
+pub const ROLE_SYSTEM_INFRASTRUCTURE_ADMIN: [u8; 16] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x03];
 
 /// One `roles-builtin.v1.json` row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +233,16 @@ pub static BUILTIN_ROLES: &[BuiltinRole] = &[
             ACTION_NAMESPACE_RACKS_READ,
         ],
         never_combined_with: &["namespace.key-admin"],
+    },
+    // (S5.8 slice 1, SEAM-14 part I; nv-stx7's ruling) the ingress-group reads only, for now; the role's other §3.9
+    // areas (nodes, racks, pools, upgrades, NVIDIA adapters) join route by route
+    BuiltinRole {
+        id: ROLE_SYSTEM_INFRASTRUCTURE_ADMIN,
+        name: "system.infrastructure-admin",
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        actions: &[ACTION_SYSTEM_INGRESS_GROUPS_READ],
+        never_combined_with: &[],
     },
 ];
 

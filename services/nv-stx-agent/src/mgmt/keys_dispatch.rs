@@ -245,6 +245,8 @@ impl KeysDispatch {
                 op_body,
                 authorization_assertion: assertion,
             }),
+            // S5.8 slice 1: only a System row fills a query
+            query: Vec::new(),
         };
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!(
