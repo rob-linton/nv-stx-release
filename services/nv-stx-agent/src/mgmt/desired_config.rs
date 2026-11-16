@@ -16,6 +16,9 @@
 //!   document; then one batch of the next generation's `0x8081` record (issuer `NodeAdmin(<session principal>)`) and its
 //!   `mgt.config.applied` audit record (action 97), in force only after its `fdatasync`. Every refusal journals nothing.
 //!   Replays are kept in memory, as the observability PUT keeps them (a restart forgets them).
+//! - **Validate** ([`DesiredConfigHost::validate`], S1.6 task 5). `POST /v1/system/config/validate` runs apply's
+//!   document check on the candidate and answers the current generation and the candidate's redacted diff against the
+//!   applied document (field paths and change kinds, never a value); a refusal is apply's. It reads the state only.
 //! - **Launch** ([`RoleConfig::install`]). Before a role's launch the agent renders the role's `services` entry with
 //!   `nv_stx_config::effective::render` and installs it with `nv_stx_runtime::effective_file::install` (0440, the
 //!   directory's setgid group) as `services/<role>/effective-<gen>.json` and `current.json`. No entry: one warn and the
@@ -33,7 +36,8 @@ use nv_stx_config::desired_config::{
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::config::{
-    APPLY_OPERATION, ConfigApplied, DesiredDocumentView, DesiredGeneration, ServiceDesiredView,
+    APPLY_OPERATION, ChangeKind, ConfigApplied, ConfigChange, ConfigValidation,
+    DesiredDocumentView, DesiredGeneration, MAX_CHANGES, ServiceDesiredView,
 };
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::{PrincipalId, RequestId};
@@ -306,10 +310,100 @@ impl DesiredConfigHost {
     }
 }
 
-/// A document refusal: a planned section is `ERR_FEATURE_PLANNED` naming it; any other is `MGT_FIELD_INVALID` naming
+impl DesiredConfigHost {
+    /// `POST /v1/system/config/validate` after the route's head checks (S1.6 task 5): the candidate through apply's own
+    /// document check ([`rec::check_document`], refused by [`refused_document`] exactly as apply refuses it), then its
+    /// redacted diff against the applied document. Reads the state only: nothing is journalled, audited or kept.
+    pub(crate) fn validate(&self, body: &[u8]) -> Answer {
+        // SEAM-17 INV-MGT-34: one document check for apply and validate, so validate never accepts what apply refuses
+        let candidate = match rec::check_document(body) {
+            Ok(d) => d,
+            Err(e) => return refused_document(e),
+        };
+        let (generation, changes) = {
+            let st = self.state();
+            let current = st.current.as_ref();
+            (
+                current.map_or(nv_stx_mgmt_api::config::NO_DESIRED_GENERATION, |c| {
+                    DesiredGeneration::new(c.generation)
+                }),
+                diff(current.map(|c| &c.document), &candidate),
+            )
+        };
+        let truncated = changes.len() > MAX_CHANGES;
+        let Ok(b) = serde_json::to_vec(&ConfigValidation {
+            valid: true,
+            generation,
+            changes: changes.into_iter().take(MAX_CHANGES).collect(),
+            truncated,
+        }) else {
+            return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+        };
+        Answer::Json(200, b)
+    }
+}
+
+/// The leaves of a document's `services` values by dotted path (`services.<role>.values[.<key>...]`): a scalar, an
+/// array and an empty object are leaves; a non-empty object is walked. Two keys can name one path (a key `a.b` and
+/// `a: {b}`), so a path holds every leaf under it in document order.
+fn leaves(d: &DesiredDocument) -> BTreeMap<String, Vec<&serde_json::Value>> {
+    type Leaves<'a> = BTreeMap<String, Vec<&'a serde_json::Value>>;
+    fn walk<'a>(
+        out: &mut Leaves<'a>,
+        path: &str,
+        o: &'a serde_json::Map<String, serde_json::Value>,
+    ) {
+        for (k, v) in o {
+            let p = format!("{path}.{k}");
+            match v {
+                serde_json::Value::Object(x) if !x.is_empty() => walk(out, &p, x),
+                _ => out.entry(p).or_default().push(v),
+            }
+        }
+    }
+    let mut out = Leaves::new();
+    for s in &d.services {
+        let path = format!("services.{}.values", s.service);
+        if s.values.is_empty() {
+            // an empty `values` is itself a field, so adding or removing a role with no values is a change
+            out.entry(path).or_default();
+        } else {
+            walk(&mut out, &path, &s.values);
+        }
+    }
+    out
+}
+
+/// The redacted diff of `candidate` against `current` (none applied: every candidate field is added): each path whose
+/// leaves differ, sorted by path, with its change kind and never a value (SEAM-17 INV-MGT-13).
+fn diff(current: Option<&DesiredDocument>, candidate: &DesiredDocument) -> Vec<ConfigChange> {
+    let old = current.map(leaves).unwrap_or_default();
+    let new = leaves(candidate);
+    let mut out = Vec::new();
+    for (path, n) in &new {
+        let change = match old.get(path) {
+            None => ChangeKind::Added,
+            Some(o) if o != n => ChangeKind::Changed,
+            Some(_) => continue,
+        };
+        out.push((path, change));
+    }
+    for path in old.keys().filter(|p| !new.contains_key(*p)) {
+        out.push((path, ChangeKind::Removed));
+    }
+    out.sort();
+    out.into_iter()
+        .map(|(path, change)| ConfigChange {
+            path: path.clone(),
+            change,
+        })
+        .collect()
+}
+
+/// A document refusal, for apply and validate alike: a planned section is `ERR_FEATURE_PLANNED` naming it; any other is `MGT_FIELD_INVALID` naming
 /// its fixed path (never a value); a document over the record's ceiling is `ERR_LIMIT_EXCEEDED`.
 fn refused_document(e: DocumentError) -> Answer {
-    tracing::debug!(path = e.path(), reason = %e, "config apply: document refused");
+    tracing::debug!(path = e.path(), reason = %e, "config apply/validate: document refused");
     Answer::Refused(match e {
         DocumentError::Planned(section) => Refusal::Problem {
             code: err::ERR_FEATURE_PLANNED,
