@@ -3955,6 +3955,29 @@ const QUOTA_SCOPE_BUCKET: u8 = 0x04;
 
 read_set_key!(QuotaReservationKey, UsageCounterShardKey);
 
+/// (S3.4, SEAM-21 F7) a scanned QuotaReservation `0x60` key read back, so storage's expiry sweep can range-read its
+/// namespace's reservations (`ScopedRange::lead_byte(0x04)`, the only scope kind this release keys); any other
+/// scope kind is `MD_KEY_MALFORMED`, never read as a bucket.
+impl ScanKey for QuotaReservationKey {
+    const FAMILY: u8 = FAMILY_QUOTA_RESERVATION;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        if r.byte()? != QUOTA_SCOPE_BUCKET {
+            return Err(MdCodecError::KeyMalformed(
+                "quota reservation of a scope this release does not key",
+            )
+            .into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let reservation = ReservationId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("reservation_id is not a ReservationId"))?;
+        Ok(Self {
+            bucket,
+            reservation,
+        })
+    }
+}
+
 /// The bucket a bucket-scope quota body names: its scope kind must be Bucket and its scope ID a `BucketId`.
 fn quota_bucket(kind: u32, scope_id: &[u8]) -> Result<BucketId, MdError> {
     if kind != u32::from(QUOTA_SCOPE_BUCKET) {
