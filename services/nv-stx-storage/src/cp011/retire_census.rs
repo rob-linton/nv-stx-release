@@ -19,8 +19,9 @@
 //!   range unread is `ERR_LIMIT_EXCEEDED`, and a store, cursor or deadline failure is the snapshot's error. Neither
 //!   returns a census.
 //! - **Pins.** The census is refused (`ERR_FAILED_PREREQUISITE`) while a snapshot lease, backup pin or reclaim floor of
-//!   the namespace is older than the census snapshot (SEAM-03 §3.14-§3.15), read through [`CensusPins`]. No such read
-//!   exists yet: the only product implementation, [`UnreadablePins`], refuses every census (`ERR_NOT_AVAILABLE`).
+//!   the namespace is older than the census snapshot (SEAM-03 §3.14-§3.15), read through [`CensusPins`]. The product's
+//!   [`SnapshotPins`] asks the census snapshot itself (`census_pin_blocks`, R-S43C1-d), which reads the leases in that
+//!   same snapshot inside CP-019 and answers only whether one blocks.
 //! - **Staging.** StagingLease `0x24` rows carry no creation time, so any open row reports
 //!   `oldest_open_staging_ms = 1` (an unknown age, which the KMS treats as older than any stop); none reports 0.
 //!   Multi-node one-sync (M9 part 3) needs a TiKV-visible marker of an acknowledged, unpublished write, which is a real
@@ -46,7 +47,6 @@ use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, Supersedi
 use nv_stx_object_io::pipeline::get::SnapshotSource;
 use nv_stx_types::context::RetireCensusGrant;
 use nv_stx_types::id::RecordId;
-use nv_stx_types::scope::NamespaceScope;
 
 /// The most raw RecordDirectory rows one census reads, both ranges together (a grouped range's other families
 /// included). A larger namespace cannot complete a census, so its key versions cannot retire, until a `key_ref` index
@@ -67,33 +67,32 @@ fn refused(code: ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
 }
 
-/// The namespace's oldest MVCC pin a census must not be older than: its snapshot leases, its backup pins and its
-/// reclaim floor (SEAM-03 §3.14-§3.15).
+/// Whether an MVCC pin of the census's namespace (a snapshot lease, a backup pin or the reclaim floor, SEAM-03
+/// §3.14-§3.15) protects a timestamp below the census snapshot's.
 pub(crate) trait CensusPins: Sync {
-    /// The oldest timestamp any snapshot lease, backup pin or reclaim floor of `namespace` protects; `None` when the
-    /// namespace holds none.
+    /// Whether a pin of `snap`'s namespace (its scope's) blocks a census taken at `snap`'s read timestamp, read in that
+    /// same snapshot.
     ///
     /// # Errors
     /// Any failure to read them; the census is then refused, never taken as "no pin".
-    fn oldest_pin_ts(
+    fn blocks<Sn: ReadSnapshot>(
         &self,
-        namespace: &NamespaceScope,
-    ) -> impl Future<Output = Result<Option<u64>, NvStxError>> + Send;
+        snap: &mut Sn,
+    ) -> impl Future<Output = Result<bool, NvStxError>> + Send;
 }
 
-/// The product's [`CensusPins`]: storage has no read of a namespace's pins today. Namespace snapshot leases are
-/// deployment-domain ProtectedTimestampLease `0x05` rows that only CP-019's GC coordinator scans and the `RetireCensus`
-/// scope cannot read; no backup pin or reclaim floor exists (object-io's `reclaim_floor` is `None`). So every census is
-/// refused with `ERR_NOT_AVAILABLE`, never taken as "no pin".
+/// The product's [`CensusPins`] (nv-stx5's ruling R-S43C1-d): the census snapshot's own
+/// [`ReadSnapshot::census_pin_blocks`]. CP-019 reads the deployment-domain ProtectedTimestampLease `0x05` rows in the
+/// census snapshot and answers only the bool; no backup pin or reclaim floor exists yet. A snapshot that cannot read
+/// its pins refuses (`ERR_FEATURE_DISABLED`), never "no pin".
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct UnreadablePins;
+pub(crate) struct SnapshotPins;
 
-impl CensusPins for UnreadablePins {
-    async fn oldest_pin_ts(&self, _: &NamespaceScope) -> Result<Option<u64>, NvStxError> {
-        tracing::warn!(
-            "storage: retirement census: no read of the namespace's snapshot leases, backup pins or reclaim floor; refused"
-        );
-        Err(refused(err::ERR_NOT_AVAILABLE))
+impl CensusPins for SnapshotPins {
+    async fn blocks<Sn: ReadSnapshot>(&self, snap: &mut Sn) -> Result<bool, NvStxError> {
+        snap.census_pin_blocks().await.inspect_err(|e| {
+            tracing::warn!(code = %e.code(), "storage: retirement census: the pin read failed; refused");
+        })
     }
 }
 
@@ -214,9 +213,7 @@ pub(super) async fn census_within<S: SnapshotSource, P: CensusPins>(
         }
     }
     // SEAM-03 §3.14-§3.15: no census while an older reader of the namespace may still see rows below the snapshot
-    if let Some(pin) = pins.oldest_pin_ts(&namespace).await?
-        && pin < snapshot_commit_ts
-    {
+    if pins.blocks(&mut snap).await? {
         tracing::warn!(
             "storage: retirement census: a pin of the namespace is older than the census snapshot; refused"
         );

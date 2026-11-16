@@ -16,7 +16,7 @@ use nv_stx_kms_client::pool::{KeyDomain, KeyVersion};
 use nv_stx_kms_client::provider::KeyPurpose;
 use nv_stx_locks::{TimeEvidenceId, UnixMillis};
 use nv_stx_metadata::authority::{
-    CensusCursor, CensusPage, MdError, Record, RecordDirectoryKey, ScanKey, ScanRows,
+    CensusCursor, CensusPage, MdError, Record, RecordDirectoryKey, ScanKey, ScanRows, ScopePurpose,
     SnapshotRecord, StagingLeasePage, SupersedingEnvelopeKey, Versioned, directory_census_page,
     directory_census_range, snapshot_key, snapshot_range, snapshot_scope, staging_lease_page,
     staging_lease_range,
@@ -37,6 +37,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::{NamespaceProfileRef, TrustClass};
+use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use super::*;
@@ -185,6 +186,8 @@ fn entry(record: u8, state: ProtectionState, key_ref: Vec<u8>) -> RecordDirector
 struct CensusSnap {
     scope: MetadataScope,
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Its `census_pin_blocks` answer; `None` answers as a snapshot without the read (`ERR_FEATURE_DISABLED`).
+    pin_blocks: Option<bool>,
 }
 
 impl ReadSnapshot for CensusSnap {
@@ -290,6 +293,12 @@ impl ReadSnapshot for CensusSnap {
         );
         std::future::ready(out)
     }
+    fn census_pin_blocks(&mut self) -> impl Future<Output = Result<bool, MdError>> + Send {
+        std::future::ready(
+            self.pin_blocks
+                .ok_or_else(|| NvStxError::builder(err::ERR_FEATURE_DISABLED).build()),
+        )
+    }
 }
 
 impl CensusSnap {
@@ -307,6 +316,8 @@ impl CensusSnap {
 struct Store {
     rows: BTreeMap<Vec<u8>, Vec<u8>>,
     opens: AtomicU32,
+    /// Each snapshot's `census_pin_blocks` answer.
+    pin_blocks: Option<bool>,
 }
 
 impl SnapshotSource for Store {
@@ -320,6 +331,7 @@ impl SnapshotSource for Store {
             snapshot_scope(scope, None, Instant::now()).map(|scope| CensusSnap {
                 scope,
                 rows: self.rows.clone(),
+                pin_blocks: self.pin_blocks,
             }),
         )
     }
@@ -408,13 +420,25 @@ impl Store {
     }
 }
 
-/// Pins as a fixed answer.
+/// Pins as the namespace's oldest pin timestamp (`None`: no pin), checked against the census snapshot it is asked in.
 struct Pins(Option<u64>);
 
 impl CensusPins for Pins {
-    async fn oldest_pin_ts(&self, n: &NamespaceScope) -> Result<Option<u64>, NvStxError> {
-        assert_eq!(*n, ns(), "the pins read is the census namespace's");
-        Ok(self.0)
+    async fn blocks<Sn: ReadSnapshot>(&self, snap: &mut Sn) -> Result<bool, NvStxError> {
+        let s = snap.scope();
+        assert_eq!(
+            (s.tenant_id(), s.namespace_id()),
+            (Some(ns().tenant), Some(ns().namespace)),
+            "the pins read is the census namespace's"
+        );
+        assert_eq!(
+            s.purpose(),
+            ScopePurpose::RetireCensus,
+            "in the census snapshot"
+        );
+        Ok(self
+            .0
+            .is_some_and(|pin| pin < snap.read_ts().store_version()))
     }
 }
 
@@ -506,9 +530,11 @@ async fn s43c1_census_refuses_past_the_row_bound() {
     assert_eq!(c.outstanding, 0);
 }
 
-/// DENY: a pin of the namespace older than the census snapshot refuses the census (`ERR_FAILED_PREREQUISITE`), and the
-/// product's pins (no read API today) refuse every census (`ERR_NOT_AVAILABLE`). ALLOW: a pin at the snapshot's own
-/// timestamp or later, or none, does not.
+/// DENY: a pin of the namespace older than the census snapshot refuses the census (`ERR_FAILED_PREREQUISITE`); the
+/// product's pins (R-S43C1-d: the census snapshot's own `census_pin_blocks`) refuse it when the snapshot answers that a
+/// pin blocks, and refuse with the snapshot's error (`ERR_FEATURE_DISABLED`) when it cannot read its pins, never "no
+/// pin". ALLOW: a pin at the snapshot's own timestamp or later, or none, does not, nor does the product's pins when the
+/// snapshot answers that none blocks.
 #[tokio::test]
 async fn s43c1_census_refuses_an_older_pin() {
     let store = Store::default().plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
@@ -522,10 +548,28 @@ async fn s43c1_census_refuses_an_older_pin() {
     .await
     .unwrap_err();
     assert_eq!(older.code(), err::ERR_FAILED_PREREQUISITE);
-    let product = census_counts(&store, grant(), &qnow(NOW_MS), &UnreadablePins, &v())
+    let product = census_counts(&store, grant(), &qnow(NOW_MS), &SnapshotPins, &v())
         .await
         .unwrap_err();
-    assert_eq!(product.code(), err::ERR_NOT_AVAILABLE);
+    assert_eq!(product.code(), err::ERR_FEATURE_DISABLED);
+    let blocking = Store {
+        pin_blocks: Some(true),
+        ..Store::default()
+    }
+    .plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
+    let e = census_counts(&blocking, grant(), &qnow(NOW_MS), &SnapshotPins, &v())
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), err::ERR_FAILED_PREREQUISITE);
+    let clear = Store {
+        pin_blocks: Some(false),
+        ..Store::default()
+    }
+    .plain(&entry(0x61, ProtectionState::Protected, Vec::new()));
+    let c = census_counts(&clear, grant(), &qnow(NOW_MS), &SnapshotPins, &v())
+        .await
+        .unwrap();
+    assert_eq!(c.snapshot_commit_ts, SNAP_TS);
     for pin in [Some(SNAP_TS), Some(SNAP_TS + 1), None] {
         let c = census_counts(&store, grant(), &qnow(NOW_MS), &Pins(pin), &v())
             .await

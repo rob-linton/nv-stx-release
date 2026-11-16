@@ -1528,6 +1528,10 @@ impl crate::read_snapshot::SnapshotSource for TikvAuthority {
     async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
         self.snapshot_at(at).await
     }
+
+    fn gc_lease(&self) -> Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
+        self.gc.clone()
+    }
 }
 
 impl TikvAuthority {
