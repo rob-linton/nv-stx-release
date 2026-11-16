@@ -140,7 +140,7 @@ pub(in crate::exec) fn route_wiring_auth<'a>(
     ctx: &nv_stx_types::context::RequestContext,
     placement: u64,
     ec: bool,
-    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> (
     &'a DriveSet<XfsStore>,
     StoreScope,
@@ -191,7 +191,7 @@ fn ec_wiring_auth<'a>(
     h: usize,
     placement: u64,
     replicas: Option<u64>,
-    auth: Option<Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
+    auth: Option<&'a Arc<dyn nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth>>,
 ) -> crate::exec::ec::EcWiring<'a> {
     let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
     let mut setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
@@ -493,6 +493,15 @@ fn engine_bare(
     md: Mem,
     coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
 ) -> GetEngine<Snaps> {
+    engine_on(bed, Snaps(md, None), coder)
+}
+
+/// [`engine_bare`] over the snapshot source `snaps` (S4.12b C3: one with a probe).
+fn engine_on(
+    bed: &Bed,
+    snaps: Snaps,
+    coder: Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>,
+) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(
         nv_stx_kernel::resources::buffers::PoolConfig {
             slots: 8,
@@ -502,7 +511,7 @@ fn engine_bare(
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        snaps,
         Arc::clone(&bed.set),
         slots,
         ReadConfig {
@@ -752,6 +761,86 @@ async fn s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_thir
     }
 }
 
+/// S4.12b C3: an opener a GET of unencrypted records never calls.
+struct NeverOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for NeverOpener {
+    fn open(
+        &self,
+        _: &nv_stx_types::context::RequestContext,
+        _: &nv_stx_format::record::RecordHeaderV1,
+        _: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        panic!("an unencrypted record is never opened")
+    }
+}
+
+/// S4.12b C3 (XO check, 15 November 2026: CP-011 in every shipped build leaves an unencrypted request's path as it
+/// was). On a keyed node the GET engine holds an opener and a stripe-descriptor authenticator; an unencrypted 4+2 GET
+/// clones neither. A probe in the metadata snapshot runs on every read of the GET's plan (the stripe descriptor's
+/// included, read while the plan's stripe cache is alive) and records both strong counts: each stays at 2, this test's
+/// reference and the engine's. Never vacuous: the probe ran, and the GET reads the body back whole and degraded.
+/// The PUT half: [`crate::exec::route_put::descriptor_auth_for`] clones the host's authenticator for a sealed coded
+/// session only (DENY: an unencrypted PUT, coded or not, takes none and the count is unchanged; ALLOW: a sealed coded
+/// one takes exactly one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c3_an_unencrypted_request_on_a_keyed_node_clones_no_opener_or_authenticator() {
+    use crate::exec::route_put::descriptor_auth_for;
+    use nv_stx_object_io::pipeline::seal::RecordOpener;
+    use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
+    let auth: Arc<dyn DescriptorAuth> = Arc::new(TestDescriptorAuth);
+    let opener: Arc<dyn RecordOpener> = Arc::new(NeverOpener);
+    // PUT: the session's authenticator, by its (coded, sealed) answer
+    for (coded, sealed) in [(false, false), (true, false), (false, true)] {
+        let took = descriptor_auth_for(coded, sealed, Some(&auth));
+        assert!(took.is_none(), "coded {coded} sealed {sealed}: none taken");
+        assert_eq!(
+            Arc::strong_count(&auth),
+            1,
+            "coded {coded} sealed {sealed}: no clone"
+        );
+    }
+    let took = descriptor_auth_for(true, true, Some(&auth)).expect("a sealed coded PUT takes it");
+    assert_eq!(Arc::strong_count(&auth), 2, "exactly one clone");
+    drop(took);
+    assert!(
+        descriptor_auth_for(true, true, None).is_none(),
+        "no host authenticator: none"
+    );
+    // GET: an unencrypted 4+2 object on an engine holding both
+    let bed = bed("ec-c3-keyed");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-c3-keyed", &body, true).await;
+    let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+    let probe: super::SnapProbe = {
+        let (a, o, seen) = (
+            Arc::downgrade(&auth),
+            Arc::downgrade(&opener),
+            Arc::clone(&seen),
+        );
+        Arc::new(move || {
+            seen.lock()
+                .unwrap()
+                .push((a.strong_count(), o.strong_count()));
+        })
+    };
+    let engine = engine_on(&bed, Snaps(md, Some(probe)), crate::ec::tests::test_coder());
+    assert!(engine.set_descriptor_auth(Arc::clone(&auth)));
+    assert!(engine.set_record_opener(Arc::clone(&opener)));
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    reads_exact(&engine, &req, &body, &bed.pools, &[0, 4]).await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2,
+        "harness: NO DATA, the probe ran {} times",
+        seen.len()
+    );
+    assert!(
+        seen.iter().all(|&c| c == (2, 2)),
+        "an unencrypted GET cloned the opener or the authenticator: {seen:?}"
+    );
+}
+
 /// Flips one byte inside the first read window of the one record on the pool under `root` (its segment file is the
 /// only file over 1 MiB there).
 fn corrupt(root: &Root) {
@@ -844,7 +933,7 @@ fn truncate_segments(root: &Root) {
 fn engine_as_storage(bed: &Bed, md: Mem) -> GetEngine<Snaps> {
     let slots = nv_stx_kernel::resources::buffers::HostPool::new(crate::pools::GET_POOL).unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&bed.set),
         slots,
         crate::pools::GET_READ,
@@ -1075,6 +1164,7 @@ impl nv_stx_object_io::pipeline::get::HeldRead for HeldRows {
         snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
             scope,
             rows: self.0,
+            probe: None,
         })
     }
 }
@@ -3896,7 +3986,7 @@ fn counting_engine(bed: &Bed, md: Mem) -> (GetEngine<Snaps>, Arc<CountingStore>)
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&store),
         slots,
         ReadConfig {
@@ -4207,7 +4297,7 @@ async fn s412b_a3_a_dropped_get_mid_rebuild_issues_no_member_read_after_the_drop
     )
     .unwrap();
     let engine = Arc::new(GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&store),
         slots,
         ReadConfig {
