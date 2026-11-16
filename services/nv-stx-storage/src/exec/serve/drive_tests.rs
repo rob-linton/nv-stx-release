@@ -59,6 +59,46 @@ pub(in crate::exec) mod ec_tests;
 #[cfg(test)]
 pub(in crate::exec) mod cp011_e2e;
 
+/// The one full literal of a [`PublishRequest`] in this crate's tests (the same values as object-io's own
+/// `PublishRequest::test_default`, which another crate cannot see): fixed non-zero test IDs, no records, `None` and
+/// `false` for every optional input. A test overrides only what it is about with `..publish_request_default(..)`.
+pub(in crate::exec) fn publish_request_default<'a>(
+    ctx: &'a nv_stx_types::context::RequestContext,
+    put: &'a PutRequest,
+    verdict: &'a nv_stx_object_io::pipeline::put::PermitVerdict,
+) -> PublishRequest<'a> {
+    PublishRequest {
+        ctx,
+        put,
+        verdict,
+        commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+        receipts: &[],
+        inline: None,
+        etag: Vec::new(),
+        committed_at_ns: 0,
+        tso_ordered: false,
+        answered: false,
+        placement_generation: 1,
+        quota: None,
+        chunks: &[],
+        audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+        outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+        handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+        staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+        committed_event_id: None,
+        metering_event_id: None,
+        gate: None,
+        job: None,
+        versioning: None,
+        retention: Default::default(),
+        writer: None,
+        ec: None,
+        copies: None,
+        release: None,
+    }
+}
+
 /// Record IDs `[tag, n, ...]`, distinct per session.
 struct Ids(u8, u8);
 
@@ -519,33 +559,11 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             retention: nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
                 None,
             ),
-            tso_ordered: false,
-            ctx: &ctx,
-            put: &req,
-            verdict: &verdict,
-            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
-            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
             receipts: ready.receipts(),
             inline: ready.inline(),
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
-            placement_generation: 1,
-            chunks: &[],
-            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            writer: None,
-            quota: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..publish_request_default(&ctx, &req, &verdict)
         },
     )
     .await
