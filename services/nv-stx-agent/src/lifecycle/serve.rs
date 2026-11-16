@@ -990,7 +990,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // none), adopts the nv-stx-storage its earlier run launched, or restarts it with a fresh instance token bound to
     // the standing active record, and holds the token on the one storage SCC handle above, shared with the cluster
     // verifier and dispatch; no record and no admitted release launches nothing and the SCC stays 503. In the same
-    // thread, after the KMS launch
+    // thread, after the KMS launch. Storage admission PR2: the launcher is kept (an Arc) and attached to the packages
+    // store, so a data-service service upgrade activates and launches storage in this process, without an agent
+    // restart; after its start the role-launch thread runs its relaunch ticker and settles the data-service upgrades an
+    // earlier process left unsettled
     let storage_launcher = crate::service_admission::UnitSource::Passwd(PathBuf::from(
         crate::service_admission::PASSWD,
     ))
@@ -1000,7 +1003,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     )
     .then(|| {
         let mode = devmode.clone();
-        mgmt::storage_launch::StorageLauncher {
+        std::sync::Arc::new(mgmt::storage_launch::StorageLauncher {
             scc: std::sync::Arc::clone(&storage_scc),
             journal: node.journal.clone(),
             helper: std::sync::Arc::new(mgmt::kms_launch::QueuePort::below(&runtime_dir)),
@@ -1013,13 +1016,22 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
-        }
+            relaunch: mgmt::storage_launch::Relaunch::default(),
+        })
     });
-    if storage_launcher.is_none() {
-        tracing::info!(
-            unit = mgmt::storage_launch::STORAGE_UNIT,
-            "storage launch: the storage account is not installed; storage is not launched here"
-        );
+    match (&storage_launcher, &packages) {
+        (Some(l), Some(p)) => p.set_storage_launcher(std::sync::Arc::clone(l)),
+        (None, p) => {
+            tracing::info!(
+                unit = mgmt::storage_launch::STORAGE_UNIT,
+                "storage launch: the storage account is not installed; storage is not launched here"
+            );
+            // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+            if let Some(p) = p {
+                mgmt::package::service_upgrades::resume_activations(p);
+            }
+        }
+        (Some(_), None) => {}
     }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
     // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
@@ -1049,13 +1061,24 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         }
     }
     if kms_launcher.is_some() || storage_launcher.is_some() {
+        let storage_packages = packages.clone();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
                 run_role_launches(
                     unit_control,
                     kms_launcher.map(|l| move || drop(l.start())),
-                    storage_launcher.map(|l| move || drop(l.start())),
+                    storage_launcher.map(|l| {
+                        move || {
+                            drop(l.start());
+                            // storage admission PR2: an owed launch is retried until a token is held, and a
+                            // data-service upgrade left unsettled settles once the start reconciled its activation
+                            l.start_relaunches(mgmt::storage_launch::RELAUNCH_TICK);
+                            if let Some(p) = &storage_packages {
+                                mgmt::package::service_upgrades::resume_activations(p);
+                            }
+                        }
+                    }),
                 );
             });
         if let Err(e) = spawned {

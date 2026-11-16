@@ -7,11 +7,11 @@
 //! 2. `packages/staged/<artifact>.manifest.json`, opened beneath `/` with no symlink in any component, a regular
 //!    `nvstx-agent` file with one link, then [`PinnedManifest::open`]: bytes that do not hash to `artifact` are
 //!    `DEP_ARTIFACT_DIGEST_MISMATCH`. Only `provider`, `plugin` (Q7), `native-dependency` (the SEAM-19 joint ruling
-//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026) and `kms-service` (the
-//!    co-owners' ruling 3, 13 November 2026) are installed; `core` stays with the updater. Installing a kms-service
-//!    release is inert: it starts and enables no unit and writes nothing under `roles/` (only the role activation
-//!    below does);
-//! 3. the destination: `releases/<hex>` for a provider, plugin or kms-service;
+//!    of the owner nv-stx and the co-owner nv-stx3, accepted by the XO on 12 November 2026), `kms-service` (the
+//!    co-owners' ruling 3, 13 November 2026) and `data-service` (storage admission, PR2; the XO's q134) are installed;
+//!    `core` stays with the updater. Installing a kms-service or data-service release is inert: it starts and enables
+//!    no unit and writes nothing under `roles/` (only the role activation below does);
+//! 3. the destination: `releases/<hex>` for a provider, plugin, kms-service or data-service;
 //!    `releases/native-deps/<name>/<release_id>` for a
 //!    native-dependency, where `<name>` and `<release_id>` come only from the verified manifest and each must be one
 //!    plain path component (non-empty, at most 128 bytes, no `/` or NUL, no leading `.`, so never `.`, `..` or a
@@ -92,8 +92,14 @@
 //! 3. `releases/<hex>` must pass InstallRelease's step 3;
 //! 4. `roles/` and `roles/<role>/` created root 0755 when absent and opened with no symlink; `generation` and
 //!    `active` read as an installation's step 6 reads them: a state already at (`g`, `<hex>`) is Executed, a link with
-//!    no generation file is refused except a crashed first activation's, a generation file with no link is refused,
-//!    and the current generation (absent = 0) must equal `n`, else `DEP_GENERATION_CONFLICT`;
+//!    no generation file is refused except a crashed first activation's and an adopted link's (below), a generation
+//!    file with no link is refused, and the current generation (absent = 0) must equal `n`, else
+//!    `DEP_GENERATION_CONFLICT`. **The adopted link** (a row with `adopts_link`, storage only; storage admission PR2):
+//!    a card whose storage link was written before storage was activated has that link, no `generation` file and,
+//!    since the agent's adopt-on-start, a standing generation-1 `active` record of the release the link names. With
+//!    `n` = 1 and the link naming exactly that record's release, the absent file reads as generation 1, so the
+//!    card's first activation through the route moves it to `g` = 2. Any other link, record or expected generation
+//!    is refused as before, and kms never takes this rule;
 //! 5. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, the directory
 //!    `fsync`ed, renamed over `active`, the directory `fsync`ed;
 //! 6. then `generation` written `g` through `write_atomic` (0444): ruling 2, C3, two files in one order. A crash
@@ -386,9 +392,10 @@ pub(crate) fn pinned(
 }
 
 /// The verified manifest of `artifact`, of a kind InstallRelease installs: provider, plugin (Q7), native-dependency
-/// (joint ruling, 12 November 2026) or kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026). A kms-service
-/// release takes the same walk to `releases/<hex>` as a provider's and stays inert there: only [`activate_role`]
-/// writes `roles/kms/`, and nothing here starts or enables a unit.
+/// (joint ruling, 12 November 2026), kms-service (the SEAM-19 co-owners' ruling 3, 13 November 2026) or data-service
+/// (storage admission without an agent restart, PR2; the XO's q134). A kms-service or data-service release takes the
+/// same walk to `releases/<hex>` as a provider's and stays inert there: only [`activate_role`] writes `roles/kms/` or
+/// `roles/storage/`, and nothing here starts or enables a unit.
 fn installable(
     root: &OwnedFd,
     artifact: &ArtifactDigest,
@@ -402,9 +409,10 @@ fn installable(
             | ArtifactKind::Plugin
             | ArtifactKind::NativeDependency
             | ArtifactKind::KmsService
+            | ArtifactKind::DataService
     ) {
         return Err(Refusal::refused(format!(
-            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency and kms-service)",
+            "a {:?} artifact is not installed by InstallRelease (provider and plugin only, plus native-dependency, kms-service and data-service)",
             m.kind()
         )));
     }
@@ -1442,8 +1450,10 @@ pub(crate) fn role_eligible(root: &OwnedFd, o: &Owners, row: &RoleUnit) -> Resul
 }
 
 /// `ActivateGeneration` of a role (module doc, "ActivateGeneration of a role"): `row` is the compiled role-unit row,
-/// `expected` the request's expected current generation and `next` the generation of the `activating` record the
-/// caller found at the request's `journal_seq`.
+/// `expected` the request's expected current generation, `next` the generation of the `activating` record the
+/// caller found at the request's `journal_seq`, and `standing_g1` the release of the role's standing `active` record
+/// when that record is generation 1 (the module doc's adopted link; read only for a row with `adopts_link`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn activate_role(
     root: &OwnedFd,
     o: &Owners,
@@ -1451,6 +1461,7 @@ pub(crate) fn activate_role(
     artifact: &ArtifactDigest,
     expected: u64,
     next: u64,
+    standing_g1: Option<&ArtifactDigest>,
     ports: &mut dyn InstallPorts,
 ) -> Result<String, Refusal> {
     let role = row.role;
@@ -1523,14 +1534,23 @@ pub(crate) fn activate_role(
     let current = read_generation(&dir, o)?;
     let link = read_link(&dir, o)?;
     let target = format!("../../releases/{name}");
+    // SEAM-19 INV-DEP-42: the adopted link (module doc; storage only): no generation file, the expected generation 1,
+    // and the link naming exactly the standing generation-1 active record's release read as generation 1
+    let adopted = row.adopts_link
+        && expected == 1
+        && current.is_none()
+        && standing_g1.is_some_and(|a| {
+            link.as_deref() == Some(format!("../../releases/{}", hex(&a.0)).as_str())
+        });
     match (current, link.as_deref()) {
         (Some(g), Some(t)) if g == next && t == target => {
             return Ok(format!(
                 "role {role} generation {next} is already active at release {name}"
             ));
         }
-        // as an installation's Q3: a link with no generation file is refused, except a crashed first activation's
-        (None, Some(t)) if !(expected == 0 && t == target) => {
+        // as an installation's Q3: a link with no generation file is refused, except a crashed first activation's and
+        // the adopted link's
+        (None, Some(t)) if !(expected == 0 && t == target) && !adopted => {
             return Err(Refusal::refused(format!(
                 "roles/{role}/active exists without its generation file"
             )));
@@ -1542,7 +1562,7 @@ pub(crate) fn activate_role(
         }
         _ => {}
     }
-    let cur = current.unwrap_or(0);
+    let cur = current.unwrap_or(if adopted { 1 } else { 0 });
     // SEAM-19 INV-DEP-42: the expected generation is compared before anything changes
     if cur != expected {
         return Err(Refusal::coded(

@@ -1309,17 +1309,24 @@ fn activatable_role(role: ServiceRole) -> Result<&'static RoleUnit, Refusal> {
 
 /// The authority of `ActivateGeneration` for a role (the co-owners' Q2 lift; ruling 2): an activated role with a
 /// compiled row, and at the request's `journal_seq` the role's latest `RoleActivation` record, `activating`, with the
-/// request's `artifact`. Returns the row and the record's generation, which `install::activate_role` writes.
+/// request's `artifact`. Returns the row, the record's generation, which `install::activate_role` writes, and the
+/// release of the role's standing `active` record when that record is generation 1 (`install::activate_role`'s adopted
+/// link, which only a row with `adopts_link` reads).
 fn authorize_role_activation(
     req: &HelperRequest,
     role: ServiceRole,
     artifact: &ArtifactDigest,
     journal: &mut dyn JournalSource,
-) -> Result<(&'static RoleUnit, u64), Refusal> {
+) -> Result<(&'static RoleUnit, u64, Option<ArtifactDigest>), Refusal> {
     let row = activatable_role(role)?;
     let seq = req.journal_seq;
     let folds = journal.role_activations()?;
-    let Some(last) = folds.get(&role.code()).map(|f| &f.last) else {
+    let fold = folds.get(&role.code());
+    let standing_g1 = fold
+        .and_then(|f| f.last_active.as_ref())
+        .filter(|a| a.record.generation.get() == 1)
+        .map(|a| a.record.artifact);
+    let Some(last) = fold.map(|f| &f.last) else {
         return Err(Refusal::refused(format!(
             "journal_seq {seq} names no RoleActivation record of role {}",
             row.role
@@ -1342,7 +1349,7 @@ fn authorize_role_activation(
             "artifact is not the release of the activating RoleActivation record at journal_seq {seq}"
         )));
     }
-    Ok((row, last.record.generation.get()))
+    Ok((row, last.record.generation.get(), standing_g1))
 }
 
 /// `release` as 64 lowercase hex, the form the providers parse and the release directory's name.
@@ -1816,8 +1823,17 @@ fn act(
         } => activatable_role(*role)
             .and_then(|_| epoch_current(req, journal))
             .and_then(|()| authorize_role_activation(req, *role, artifact, journal))
-            .and_then(|(row, next)| {
-                install::activate_role(&h.root, &owners, row, artifact, *generation, next, ports)
+            .and_then(|(row, next, standing_g1)| {
+                install::activate_role(
+                    &h.root,
+                    &owners,
+                    row,
+                    artifact,
+                    *generation,
+                    next,
+                    standing_g1.as_ref(),
+                    ports,
+                )
             }),
         HelperAction::InstallUnit { unit, dropin } => epoch_current(req, journal)
             .and_then(|()| crate::preset_dropin::install_unit(h, unit, dropin, sys)),

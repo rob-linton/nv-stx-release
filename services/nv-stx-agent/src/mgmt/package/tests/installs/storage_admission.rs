@@ -1,0 +1,594 @@
+//! Storage admission without an agent restart, PR2 (the XO's q134): `/v1/system/service-upgrades` for `data-service`
+//! (`super::super::super::service_upgrades`, module doc "data-service") over a real packages store and host journal.
+//! `InstallRelease` is answered by the fake helper thread (`FakeHelper`, the test's queue `d/hq`); the storage
+//! launcher the store reaches (`PackageHost::set_storage_launcher`, as `lifecycle::serve` attaches it) is the
+//! production `StorageLauncher` over the same host journal, with a stub helper port that records every request it
+//! takes, stub systemd and `roles/storage` readers, and the production storage SCC handle.
+//!
+//! The independent side of each check is the journal and the helper requests: the `0x0040` revs and the `0x0084`
+//! `RoleActivation` records decoded with their own codecs, the requests both helpers took, and whether the SCC holds
+//! a launch token; never the route's own answer alone.
+
+use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::AtomicU32;
+
+use nv_stx_config::helper::{ActivationTarget, UnitOp};
+use nv_stx_config::role_activation::{self, ActivationState, RoleActivation};
+use nv_stx_types::generation::DevelopmentEpoch;
+use nv_stx_types::topology::ServiceRole;
+
+use super::service_upgrades::{
+    plan, plan_body, revs, settled_upgrade, show, start, su_ops, upgrade_id,
+};
+use super::*;
+use crate::mgmt::cluster_session::SupervisorStorageScc;
+use crate::mgmt::kms_launch::{HelperPort, Launched, RoleDisk, UnitState};
+use crate::mgmt::launch_copy::LaunchCopies;
+use crate::mgmt::storage_launch::{
+    AtStart, Relaunch, STORAGE_UNIT, StorageLauncher, StorageRelease,
+};
+use crate::mgmt::unit_requests::Answered;
+
+/// A data-service staged record's manifest bytes (the record is journalled by hand; its digest is their SHA-256).
+const DS: &[u8] = br#"{"artifact_kind":"data-service","name":"nv-stx-storage"}"#;
+const KMS: &[u8] = br#"{"artifact_kind":"kms-service","name":"nv-stx-kms"}"#;
+/// The release a PR1-adopted card's link names (never staged here).
+const A: ArtifactDigest = ArtifactDigest([0xa1; 32]);
+
+fn ds() -> ArtifactDigest {
+    ArtifactDigest(sha256(DS))
+}
+
+/// The storage launcher's helper port: records every request and answers `Executed`, except an `ActivateGeneration`
+/// while `refuse_activation` is set (refused, as the helper refuses a generation conflict) and the next
+/// `silent_launches` token-bearing launches (no result).
+#[derive(Default)]
+struct RolePort {
+    seen: Mutex<Vec<HelperRequest>>,
+    refuse_activation: AtomicBool,
+    silent_launches: AtomicU32,
+}
+
+impl HelperPort for RolePort {
+    fn submit(&self, req: &HelperRequest) -> Answered {
+        self.seen.lock().unwrap().push(req.clone());
+        match &req.action {
+            HelperAction::ActivateGeneration { .. }
+                if self.refuse_activation.load(Ordering::SeqCst) =>
+            {
+                Answered::Refused(
+                    Some("DEP_GENERATION_CONFLICT".into()),
+                    "fake helper: expected generation 0, but role storage is at generation 3"
+                        .into(),
+                )
+            }
+            HelperAction::UnitControl {
+                instance_token: Some(_),
+                ..
+            } if self
+                .silent_launches
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok() =>
+            {
+                Answered::NoResult("no result within the wait".into())
+            }
+            _ => Answered::Executed,
+        }
+    }
+}
+
+struct Units(Mutex<Option<bool>>);
+impl UnitState for Units {
+    fn active(&self, _: &str) -> Option<bool> {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// The stub `roles/storage/{active,generation}` reader.
+struct Disk(Mutex<(Option<ArtifactDigest>, u64)>);
+impl RoleDisk for Disk {
+    fn observe(&self) -> Result<(Option<ArtifactDigest>, u64), String> {
+        Ok(*self.0.lock().unwrap())
+    }
+}
+
+struct Release(Option<ArtifactDigest>);
+impl StorageRelease for Release {
+    fn admitted(&self) -> Result<ArtifactDigest, String> {
+        self.0
+            .ok_or_else(|| "roles/storage/active: No such file or directory".to_owned())
+    }
+}
+
+/// A storage card's launcher over `h`'s host journal, attached to its packages store.
+struct Storage {
+    port: Arc<RolePort>,
+    units: Arc<Units>,
+    disk: Arc<Disk>,
+    scc: Arc<SupervisorStorageScc>,
+    launcher: Arc<StorageLauncher>,
+}
+
+/// Attaches a storage launcher to `h`'s packages store: `roles/storage` read as `disk`, the helper's reader admitting
+/// `release`, systemd reporting the unit not active.
+fn storage(
+    h: &Arc<ClaimHost>,
+    d: &Path,
+    disk: (Option<ArtifactDigest>, u64),
+    release: Option<ArtifactDigest>,
+) -> Storage {
+    let p = h.packages.as_ref().unwrap();
+    let state = d.join("agent-state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let port = Arc::new(RolePort::default());
+    let units = Arc::new(Units(Mutex::new(Some(false))));
+    let disk = Arc::new(Disk(Mutex::new(disk)));
+    let scc = Arc::new(SupervisorStorageScc::new(
+        d.join("supervisor/storage/supervisor.sock"),
+    ));
+    let launcher = Arc::new(StorageLauncher {
+        scc: Arc::clone(&scc),
+        journal: Arc::clone(&p.journal),
+        helper: port.clone(),
+        release: Arc::new(Release(release)),
+        disk: disk.clone(),
+        units: units.clone(),
+        copies: Arc::new(LaunchCopies::below(
+            &state,
+            Some(nv_stx_net::proc_ids::current().unwrap()),
+        )),
+        node: node(),
+        epoch: Arc::new(|| DevelopmentEpoch::new(1)),
+        config: None,
+        relaunch: Relaunch::with_pause(Duration::from_millis(1)),
+    });
+    p.set_storage_launcher(Arc::clone(&launcher));
+    Storage {
+        port,
+        units,
+        disk,
+        scc,
+        launcher,
+    }
+}
+
+impl Storage {
+    fn requests(&self) -> Vec<HelperRequest> {
+        self.port.seen.lock().unwrap().clone()
+    }
+}
+
+/// The storage `RoleActivation` records of `h`'s journal with their seqs, decoded with the one codec.
+fn role_records(h: &Arc<ClaimHost>) -> Vec<(u64, RoleActivation)> {
+    journal_frames(h)
+        .iter()
+        .filter(|f| f.record_type == role_activation::RECORD_TYPE)
+        .map(|f| {
+            (
+                f.seq,
+                role_activation::decode(&f.payload, f.payload_version).unwrap(),
+            )
+        })
+        .filter(|(_, r)| r.role == ServiceRole::Storage)
+        .collect()
+}
+
+fn srec(state: ActivationState, artifact: ArtifactDigest, generation: u64) -> RoleActivation {
+    RoleActivation {
+        role: ServiceRole::Storage,
+        artifact,
+        generation: std::num::NonZeroU64::new(generation).unwrap(),
+        state,
+    }
+}
+
+/// What a storage request asks: ("stop" | "launch" | "activate", journal_seq, release or artifact, expected generation).
+fn shape(r: &HelperRequest) -> (&'static str, u64, ArtifactDigest, Option<u64>) {
+    match &r.action {
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Stop,
+            expected_release,
+            instance_token: None,
+        } if unit.as_str() == STORAGE_UNIT => ("stop", r.journal_seq, *expected_release, None),
+        HelperAction::UnitControl {
+            unit,
+            op: UnitOp::Restart,
+            expected_release,
+            instance_token: Some(_),
+        } if unit.as_str() == STORAGE_UNIT => ("launch", r.journal_seq, *expected_release, None),
+        HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Storage),
+            artifact,
+            generation,
+        } => ("activate", r.journal_seq, *artifact, Some(*generation)),
+        other => panic!("not a storage request: {other:?}"),
+    }
+}
+
+/// The seq of the upgrade `id`'s `running` rev.
+fn running_seq(h: &Arc<ClaimHost>, id: &str) -> u64 {
+    let id = OperationId::parse_text(id).unwrap();
+    su_ops(h)
+        .into_iter()
+        .find(|(_, r)| r.operation_id == id && r.state == OperationState::Running)
+        .unwrap()
+        .0
+}
+
+/// Plans and starts the data-service upgrade of `ds()` as the administrator; returns its ID and the start's status.
+fn plan_and_start(h: &Arc<ClaimHost>, admin: &str, n: u32) -> (String, u16) {
+    let (s, _, b) = plan(
+        h,
+        Some(admin),
+        &format!("ik_storage_admit_plan_{n:05}"),
+        &plan_body("data-service", &ds().to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(json(&b)["request"]["artifact_kind"], "data-service", "{b}");
+    let id = upgrade_id(&b);
+    let (s, _, b) = start(
+        h,
+        Some(admin),
+        &format!("ik_storage_admit_start_{n:04}"),
+        &id,
+    );
+    assert_eq!(json(&b)["state"], "installing", "{b}");
+    (id, s)
+}
+
+/// The XO's q134, ALLOW end to end: storage is admitted after the agent's start, with no agent restart. The agent's
+/// start ran first (no storage record and no link: nothing launched, no request). The data-service upgrade is
+/// planned (201) and started (202) and settles `activated`, never `installed`. The fake helper took one
+/// `InstallRelease` of the release; the launcher's helper took exactly the role `Stop` (no token), the
+/// `ActivateGeneration { role: storage }` of the release at expected generation 0, bound to the `activating` record
+/// journalled after the `running` rev, and one `UnitControl` launch (a restart with a token) bound to the `active`
+/// record. The journal holds exactly `activating{1}` then `active{1}` (the agent's start was not re-run: no second
+/// reconciliation, no adopt record, no other launch), the operation's revs are queued, running, succeeded, and the
+/// storage SCC holds the launch's token. Nothing is owed to the relaunch ticker.
+#[test]
+fn admission_after_agent_start_launches_storage_with_no_agent_restart() {
+    use ActivationState::{Activating, Active};
+    let d = tmp("storage-admit");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    // the agent's start: nothing admitted, nothing launched
+    assert!(matches!(st.launcher.start(), AtStart::NotAdmitted(_)));
+    assert!(st.requests().is_empty());
+    assert!(!st.scc.holds_launch());
+    let (id, s) = plan_and_start(&h, &admin, 1);
+    assert_eq!(s, 202);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "activated", "{v}");
+    assert_eq!(v["lifecycle_state"], "activated");
+    assert!(v.get("installed_path").is_none(), "{v}");
+    assert!(v.get("failure").is_none(), "{v}");
+    assert_eq!(
+        revs(&h, &id),
+        vec![
+            (1, OperationState::Queued),
+            (2, OperationState::Running),
+            (3, OperationState::Succeeded)
+        ]
+    );
+    let running = running_seq(&h, &id);
+    // the install
+    assert_eq!(
+        helper
+            .seen
+            .lock()
+            .unwrap()
+            .clone()
+            .iter()
+            .map(|r| r.action.clone())
+            .collect::<Vec<_>>(),
+        vec![HelperAction::InstallRelease { artifact: ds() }]
+    );
+    // the activation, journal first, then the launch
+    let recs = role_records(&h);
+    assert_eq!(recs.len(), 2, "{recs:?}");
+    assert_eq!(recs[0].1, srec(Activating, ds(), 1));
+    assert_eq!(recs[1].1, srec(Active, ds(), 1));
+    assert!(recs[0].0 > running, "activating before the running rev");
+    let reqs: Vec<_> = st.requests().iter().map(shape).collect();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    assert_eq!((reqs[0].0, reqs[0].2), ("stop", ds()));
+    assert_eq!(reqs[1], ("activate", recs[0].0, ds(), Some(0)));
+    assert_eq!(reqs[2], ("launch", recs[1].0, ds(), None));
+    assert!(st.scc.holds_launch(), "no launch token is held");
+    assert!(!st.launcher.launch_is_owed());
+    // the view stays activated
+    let (s, _, b) = show(&h, Some(&admin), &id);
+    assert_eq!(
+        (s, json(&b)["state"].as_str()),
+        (200, Some("activated")),
+        "{b}"
+    );
+}
+
+/// DENY: a running storage is never stopped or restarted by this route. With systemd reporting
+/// nv-stx-storage.service active, the plan is refused `ERR_FAILED_PREREQUISITE`; so is the start of an upgrade planned
+/// while it was not. Each journals nothing (no `0x0040` rev, no `RoleActivation` record) and queues nothing (no
+/// `InstallRelease`, no `UnitControl`). A systemd that cannot say is refused the same way. PRESERVE: the planned
+/// upgrade is still `planned`.
+#[test]
+fn a_running_storage_is_not_restarted_and_the_route_refuses() {
+    let d = tmp("storage-running");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    let body = plan_body("data-service", &ds().to_string());
+    for state in [Some(true), None] {
+        *st.units.0.lock().unwrap() = state;
+        let before = journal_frames(&h).len();
+        let (s, _, b) = plan(&h, Some(&admin), "ik_storage_running_plan_1", &body);
+        assert!(s >= 400, "{state:?}: {s} {b}");
+        assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{state:?}: {b}");
+        assert_eq!(journal_frames(&h).len(), before, "{state:?}: journalled");
+    }
+    // planned while storage was stopped, started while it runs
+    *st.units.0.lock().unwrap() = Some(false);
+    let (s, _, b) = plan(&h, Some(&admin), "ik_storage_running_plan_2", &body);
+    assert_eq!(s, 201, "{b}");
+    let id = upgrade_id(&b);
+    *st.units.0.lock().unwrap() = Some(true);
+    let before = journal_frames(&h).len();
+    let (_, _, b) = start(&h, Some(&admin), "ik_storage_running_start", &id);
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{b}");
+    assert_eq!(journal_frames(&h).len(), before, "the start journalled");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(helper.verbs().is_empty(), "{:?}", helper.verbs());
+    assert_eq!(queued(&d.0), 0);
+    assert!(st.requests().is_empty(), "{:?}", st.requests());
+    assert!(role_records(&h).is_empty());
+    assert_eq!(revs(&h, &id), vec![(1, OperationState::Queued)]);
+}
+
+/// SEAM-14 INV-AUZ-13 and SEAM-17 node authority, for a data-service upgrade on a storage card. DENY: no session is
+/// 401 and the claim's restricted session 403 `AUZ_DENIED` on the plan and the start; the cluster listener is 503
+/// `AUZ_DEPENDENCY_UNAVAILABLE` even with the administrator's token. None journals or queues anything. ALLOW: the
+/// administrator's session plans (201) and starts (202), and the upgrade settles `activated`.
+#[test]
+fn the_data_service_route_needs_an_unrestricted_node_admin_on_the_node_listener() {
+    let d = tmp("storage-authz");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (restricted, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    let body = plan_body("data-service", &ds().to_string());
+    let id = "op_00000000000000000000000001";
+    let before = journal_frames(&h).len();
+    for (who, token, status, code) in [
+        ("no session", None, 401, "AUZ_TOKEN_INVALID"),
+        ("restricted", Some(restricted.as_str()), 403, "AUZ_DENIED"),
+    ] {
+        for (route, (s, _, b)) in [
+            ("plan", plan(&h, token, "ik_storage_authz_plan_01", &body)),
+            ("start", start(&h, token, "ik_storage_authz_start_1", id)),
+        ] {
+            assert_eq!(
+                (s, detail(&b)),
+                (status, code.to_owned()),
+                "{who} {route}: {b}"
+            );
+        }
+    }
+    let (s, r) = ask_cluster(
+        &h,
+        request(
+            "POST",
+            nv_stx_mgmt_api::service_upgrade::SERVICE_UPGRADES_PATH,
+            Some(&admin),
+            "idempotency-key: ik_storage_authz_plan_02\r\n",
+            &body,
+        ),
+    );
+    assert_eq!(
+        (s, detail(&r)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{r}"
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "a refusal journals nothing"
+    );
+    assert_eq!(queued(&d.0), 0);
+    assert!(st.requests().is_empty());
+    let (id, s) = plan_and_start(&h, &admin, 3);
+    assert_eq!(s, 202);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+}
+
+/// Kind gating (SEAM-17 §3.12). ALLOW: `data-service` naming a staged data-service is planned (201) on a storage card.
+/// DENY, each journalling and queueing nothing: `kms-service` is still 501 `ERR_UNSUPPORTED` on `artifact_kind` (even
+/// naming a staged kms-service); `data-service` naming a staged kms-service is 422 on `staged_artifact_digest`; and on a
+/// node with no storage launcher attached (not a storage card), `data-service` is `ERR_FAILED_PREREQUISITE`.
+#[test]
+fn data_service_is_accepted_and_kms_service_is_still_unsupported() {
+    let d = tmp("storage-kinds");
+    stage_releases(
+        &d.0,
+        &[
+            (ArtifactKind::DataService, DS, "1.0.0"),
+            (ArtifactKind::KmsService, KMS, "1.0.0"),
+        ],
+    );
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let kms = ArtifactDigest(sha256(KMS)).to_string();
+    let before = journal_frames(&h).len();
+    // no launcher attached: not a storage card
+    let (_, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_storage_kinds_plan_001",
+        &plan_body("data-service", &ds().to_string()),
+    );
+    assert_eq!(detail(&b), "ERR_FAILED_PREREQUISITE", "{b}");
+    let _st = storage(&h, &d.0, (None, 0), None);
+    for (n, (kind, digest, status, code, field)) in [
+        (
+            "kms-service",
+            kms.clone(),
+            501,
+            "ERR_UNSUPPORTED",
+            "artifact_kind",
+        ),
+        (
+            "kms-service",
+            ds().to_string(),
+            501,
+            "ERR_UNSUPPORTED",
+            "artifact_kind",
+        ),
+        (
+            "data-service",
+            kms,
+            422,
+            "MGT_FIELD_INVALID",
+            "staged_artifact_digest",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (s, _, b) = plan(
+            &h,
+            Some(&admin),
+            &format!("ik_storage_kinds_plan_1{n:02}"),
+            &plan_body(kind, &digest),
+        );
+        let p = json(&b);
+        assert_eq!(
+            (s, p["detail_code"].as_str()),
+            (status, Some(code)),
+            "{kind}: {b}"
+        );
+        assert_eq!(p["field_errors"][0]["field_id"], field, "{kind}: {b}");
+    }
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    assert_eq!(queued(&d.0), 0, "nothing queued");
+    let (s, _, b) = plan(
+        &h,
+        Some(&admin),
+        "ik_storage_kinds_plan_200",
+        &plan_body("data-service", &ds().to_string()),
+    );
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(json(&b)["state"], "planned");
+}
+
+/// Retry, through the route: the activation's launch gets no helper result. The activation itself is done (`active`
+/// journalled, the upgrade `activated`), no token is held and a launch is owed; once the helper answers, the relaunch
+/// ticker's look relaunches storage bound to the same `active` record and the SCC holds the token, with nothing owed.
+#[test]
+fn a_launch_with_no_result_is_owed_and_relaunched_once_the_helper_answers() {
+    let d = tmp("storage-owed");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    st.port.silent_launches.store(1, Ordering::SeqCst);
+    let (id, _) = plan_and_start(&h, &admin, 4);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    let active = role_records(&h).last().unwrap().0;
+    assert!(!st.scc.holds_launch());
+    assert!(st.launcher.launch_is_owed());
+    let n = st.requests().len();
+    // `roles/storage` now reads as the helper's activation left it: the release at generation 1
+    *st.disk.0.lock().unwrap() = (Some(ds()), 1);
+    assert_eq!(
+        st.launcher.relaunch_owed(),
+        Some(AtStart::Launch(Launched::Held))
+    );
+    let more: Vec<_> = st.requests()[n..].iter().map(shape).collect();
+    assert_eq!(more, [("launch", active, ds(), None)]);
+    assert!(st.scc.holds_launch());
+    assert!(!st.launcher.launch_is_owed());
+}
+
+/// The PR1-adopted card (generation 1, no `generation` file): its journal holds the adopt-on-start record
+/// `active{storage, A, 1}` and `roles/storage/active` names A. With storage stopped, the route activates the new
+/// release at generation 2: `ActivateGeneration` expects generation 1 and is bound to `activating{ds, 2}`, then
+/// `active{ds, 2}` and the launch bound to it; the upgrade is `activated`.
+#[test]
+fn an_adopted_card_is_activated_by_the_route_to_generation_2() {
+    use ActivationState::{Activating, Active};
+    let d = tmp("storage-adopted");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (Some(A), 0), Some(A));
+    // the agent's start adopted the link and launched it; then storage stopped
+    assert!(matches!(st.launcher.start(), AtStart::Launch(_)));
+    assert_eq!(role_records(&h).len(), 1);
+    assert_eq!(role_records(&h)[0].1, srec(Active, A, 1));
+    let n = st.requests().len();
+    let (id, _) = plan_and_start(&h, &admin, 5);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    let recs = role_records(&h);
+    assert_eq!(
+        recs.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(),
+        vec![
+            srec(Active, A, 1),
+            srec(Activating, ds(), 2),
+            srec(Active, ds(), 2)
+        ]
+    );
+    let reqs: Vec<_> = st.requests()[n..].iter().map(shape).collect();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    assert_eq!(reqs[0].0, "stop");
+    assert_eq!(reqs[1], ("activate", recs[1].0, ds(), Some(1)));
+    assert_eq!(reqs[2], ("launch", recs[2].0, ds(), None));
+    assert!(st.scc.holds_launch());
+}
+
+/// SEAM-19 INV-DEP-21, `installed` vs `activated`: a data-service upgrade whose activation the helper refuses
+/// (`ActivateGeneration` refused) is `failed` with `DEP_HELPER_REFUSED`, never `activated` (nor `installed`), although
+/// its `InstallRelease` was executed; the journal holds `activating` then `failed`, no `active`, and no launch was
+/// queued (no earlier release stands). PRESERVE: once the helper takes activations again, a new upgrade of the same
+/// release is `activated`.
+#[test]
+fn a_failed_activation_is_never_reported_activated() {
+    use ActivationState::{Activating, Active, Failed};
+    let d = tmp("storage-failed");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage(&h, &d.0, (None, 0), None);
+    st.port.refuse_activation.store(true, Ordering::SeqCst);
+    let (id, _) = plan_and_start(&h, &admin, 6);
+    let v = settled_upgrade(&h, &admin, &id);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["failure"]["detail_code"], "DEP_HELPER_REFUSED", "{v}");
+    assert!(!v.to_string().contains("activated"), "{v}");
+    assert_eq!(helper.verbs(), vec!["install_release"]);
+    assert_eq!(
+        role_records(&h)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>(),
+        vec![srec(Activating, ds(), 1), srec(Failed, ds(), 1)]
+    );
+    assert!(
+        st.requests().iter().all(|r| shape(r).0 != "launch"),
+        "a launch was queued"
+    );
+    assert!(!st.scc.holds_launch());
+    // PRESERVE
+    st.port.refuse_activation.store(false, Ordering::SeqCst);
+    let (id, _) = plan_and_start(&h, &admin, 7);
+    assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
+    assert_eq!(role_records(&h).last().unwrap().1, srec(Active, ds(), 2));
+}

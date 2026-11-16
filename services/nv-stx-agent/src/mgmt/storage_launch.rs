@@ -39,15 +39,30 @@
 //!   adopted: its token is held and nothing is queued. Anything else (no copy, an untrusted copy, another release, a
 //!   unit not active, no answer or another token) is a launch with a fresh token as above.
 //! - **Activation** ([`StorageLauncher::activate`], `role_launch::activate`): stop, `activating`, the helper's
-//!   `ActivateGeneration { target: Role(Storage) }`, then `active` and the launch, as kms's. No route calls it yet
-//!   (PR2 adds the data-service activation route).
+//!   `ActivateGeneration { target: Role(Storage) }`, then `active` and the launch, as kms's.
+//! - **First admission without an agent restart** (PR2; the XO's q134). `lifecycle::serve` keeps the launcher in an
+//!   `Arc` and attaches it to the packages store (`PackageHost::set_storage_launcher`), so the data-service service
+//!   upgrade (`super::package::service_upgrades`) activates and launches storage in the running agent through
+//!   [`StorageLauncher::admit`]: under the launcher's one operation lock (shared with the start and the relaunch
+//!   ticker, so no two of them ever interleave helper requests or journal writes) it re-reads systemd's view of the
+//!   unit and activates only when nv-stx-storage.service is reported not active
+//!   ([`StorageLauncher::first_admission`]). A running storage is never stopped or restarted by this path: a live
+//!   storage upgrade (SEAM-19 §3.19 Drain/Resume) is out of scope.
+//! - **Retry** ([`StorageLauncher::launch_retrying`]): a launch the helper refused is sent once more under a fresh
+//!   `request_id` after a pause, as `super::unit_requests::run` does (the result does not say whether a refusal was
+//!   transient). A launch with no helper result sets `launch_owed`; the relaunch ticker
+//!   ([`StorageLauncher::start_relaunches`], modelled on `ProviderSet::start_restarts`) then re-runs the start's
+//!   reconciliation and launch ([`StorageLauncher::relaunch_owed`]) until the storage SCC holds a token. It never
+//!   restarts a storage whose token is held.
 //!
 //! The token is never logged and never journalled: it reaches only the helper's queue file (root and the agent only,
 //! SEAM-19 §3.6) and the SCC's memory. Logging is `tracing::` only.
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use nv_stx_config::helper::{HelperAction, HelperRequest, LaunchToken, UnitOp};
 use nv_stx_config::instance_token::InstanceToken;
@@ -75,6 +90,49 @@ pub(crate) static STORAGE: RoleSpec = RoleSpec {
     unit: STORAGE_UNIT,
     adopts_link: true,
 };
+
+/// How often the relaunch ticker ([`StorageLauncher::start_relaunches`]) looks for an owed launch.
+pub(crate) const RELAUNCH_TICK: Duration = Duration::from_secs(15);
+
+/// The launcher's retry state (module doc, "Retry").
+pub(crate) struct Relaunch {
+    /// A launch had no helper result: the ticker owes a relaunch.
+    owed: AtomicBool,
+    /// Held by the start, an admission and a ticker run, so their helper requests and journal writes never interleave.
+    op: Mutex<()>,
+    /// The pause before a refused launch is sent once more.
+    pause: Duration,
+}
+
+impl Default for Relaunch {
+    fn default() -> Self {
+        Self::with_pause(super::unit_requests::RETRY_PAUSE)
+    }
+}
+
+impl Relaunch {
+    /// No launch owed, and `pause` before a refused launch is sent once more.
+    pub(crate) fn with_pause(pause: Duration) -> Self {
+        Self {
+            owed: AtomicBool::new(false),
+            op: Mutex::new(()),
+            pause,
+        }
+    }
+}
+
+/// Why one launch did not end with a token held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+    /// It did: the helper ran it.
+    Held,
+    /// The helper refused it.
+    Refused,
+    /// The helper gave no result: the outcome is unknown.
+    NoResult,
+    /// Nothing was queued (no configuration, token, unit name or request).
+    NotSent,
+}
 
 /// The storage role's admitted release.
 pub(crate) trait StorageRelease: Send + Sync {
@@ -171,11 +229,23 @@ pub(crate) struct StorageLauncher {
     /// S1.6 part 3: where the role's effective configuration is written before each launch
     /// (`super::desired_config::RoleConfig::install`); `None` writes nothing (the launch as before S1.6 part 3).
     pub(crate) config: Option<super::desired_config::RoleConfig>,
+    /// The retry state (module doc, "Retry").
+    pub(crate) relaunch: Relaunch,
 }
 
 impl StorageLauncher {
     /// The agent's start (module doc). Blocking: run it off the async runtime.
     pub(crate) fn start(&self) -> AtStart {
+        let _op = self
+            .relaunch
+            .op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.start_locked()
+    }
+
+    /// [`Self::start`], under the caller's hold of the operation lock.
+    fn start_locked(&self) -> AtStart {
         // a new start manages an earlier launch's process only once it proved it is that launch (adopt)
         self.scc.release();
         let decided = {
@@ -190,7 +260,7 @@ impl StorageLauncher {
             Ok(StartDecision::NotAdmitted(why)) => {
                 tracing::warn!(unit = STORAGE_UNIT, reason = %why,
                     "storage launch: no admitted storage release (roles/storage/active); nothing launched, and \
-                     cluster requests answer 503 until a storage release is admitted and the agent restarts");
+                     cluster requests answer 503 until a data-service service upgrade admits a storage release");
                 AtStart::NotAdmitted(why)
             }
             Ok(StartDecision::Row(row, standing)) => {
@@ -199,7 +269,7 @@ impl StorageLauncher {
                     if row == Reconcile::Nothing && self.adopt(artifact) {
                         Launched::Adopted
                     } else {
-                        self.launch(seq, artifact)
+                        self.launch_retrying(seq, artifact)
                     }
                 });
                 match (row, launched) {
@@ -248,8 +318,33 @@ impl StorageLauncher {
     }
 
     /// Restarts nv-stx-storage with a fresh token, expecting `artifact`, bound to the `active` record at `seq` (module
-    /// doc, "Token per launch").
+    /// doc, "Token per launch"). One request: no retry, and nothing owed to the ticker (the tests' single launch; the
+    /// agent launches through [`Self::launch_retrying`]).
+    #[cfg(test)]
     pub(crate) fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
+        self.launch_once(seq, artifact).0
+    }
+
+    /// [`Self::launch`], sent once more after the pause when the helper refused it; a launch with no helper result is
+    /// owed to the relaunch ticker (module doc, "Retry").
+    pub(crate) fn launch_retrying(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
+        let (mut launched, mut miss) = self.launch_once(seq, artifact);
+        if miss == Miss::Refused {
+            tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact,
+                "storage launch: refused; sent once more under a new request after the pause");
+            std::thread::sleep(self.relaunch.pause);
+            (launched, miss) = self.launch_once(seq, artifact);
+        }
+        if miss == Miss::NoResult {
+            self.relaunch.owed.store(true, Ordering::SeqCst);
+            tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seq, release = %artifact,
+                "storage launch: no helper result; the relaunch ticker owes a launch until a token is held");
+        }
+        launched
+    }
+
+    /// One launch request ([`Self::launch`]) and why it holds no token, if it does not.
+    fn launch_once(&self, seq: u64, artifact: ArtifactDigest) -> (Launched, Miss) {
         // until the helper says this launch ran, no storage process is used
         self.scc.release();
         // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
@@ -257,14 +352,22 @@ impl StorageLauncher {
         if let Some(c) = &self.config
             && let Err(why) = c.install(STORAGE_ROLE.0, &artifact)
         {
-            return self.not_held(why);
+            return (self.not_held(why), Miss::NotSent);
         }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
-            Err(e) => return self.not_held(format!("no instance token: {e}")),
+            Err(e) => {
+                return (
+                    self.not_held(format!("no instance token: {e}")),
+                    Miss::NotSent,
+                );
+            }
         };
         let Ok(unit) = STORAGE_UNIT.parse() else {
-            return self.not_held("the compiled unit name does not parse".into());
+            return (
+                self.not_held("the compiled unit name does not parse".into()),
+                Miss::NotSent,
+            );
         };
         let op = UnitOp::Restart;
         let action = HelperAction::UnitControl {
@@ -275,7 +378,7 @@ impl StorageLauncher {
         };
         let req = match self.request(seq, action) {
             Ok(r) => r,
-            Err(why) => return self.not_held(why),
+            Err(why) => return (self.not_held(why), Miss::NotSent),
         };
         // the agent's copy, before the request is queued (module doc, "Adopted at the agent's start")
         if let Err(why) = self.copies.write(launch_copy::STORAGE, &token, artifact) {
@@ -289,19 +392,22 @@ impl StorageLauncher {
                 self.scc.hold(token);
                 tracing::info!(unit = STORAGE_UNIT, op = op.as_str(), f.journal_seq = seq, release = %artifact,
                     "storage launch: launched; its instance token is held");
-                Launched::Held
+                (Launched::Held, Miss::Held)
             }
             Answered::Refused(code, detail) => {
                 self.copies.remove(launch_copy::STORAGE);
                 tracing::warn!(unit = STORAGE_UNIT, op = op.as_str(), f.journal_seq = seq, code = ?code, detail = %detail,
                     "storage launch: the helper refused the launch; no instance token is held");
-                Launched::NotHeld(format!("refused: {detail}"))
+                (
+                    Launched::NotHeld(format!("refused: {detail}")),
+                    Miss::Refused,
+                )
             }
             Answered::NoResult(why) => {
                 self.copies.remove(launch_copy::STORAGE);
                 tracing::error!(unit = STORAGE_UNIT, op = op.as_str(), f.journal_seq = seq, reason = %why,
                     "storage launch: no helper result; the launch's outcome is unknown and no instance token is held");
-                Launched::NotHeld(why)
+                (Launched::NotHeld(why), Miss::NoResult)
             }
         }
     }
@@ -352,16 +458,101 @@ impl StorageLauncher {
     }
 
     /// Activates the installed storage release `artifact` and launches it (`super::role_launch`, "Activation, journal
-    /// first"): the entry point PR2's data-service activation route calls. Blocking: run it off the async runtime.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "no route names a storage release to activate yet (PR2 adds it; module doc)"
-        )
-    )]
+    /// first"), with no admission check: [`Self::admit`] is the route's entry point. Blocking: run it off the async
+    /// runtime.
     pub(crate) fn activate(&self, artifact: ArtifactDigest) -> Activated {
         role_launch::activate(self, artifact)
+    }
+
+    /// Whether the storage role may be admitted now (module doc, "First admission"): systemd reports
+    /// nv-stx-storage.service not active. Active, or a systemd that cannot say, is refused (the text names why).
+    ///
+    /// # Errors
+    /// The unit is active, or its state is unknown.
+    pub(crate) fn first_admission(&self) -> Result<(), String> {
+        match self.units.active(STORAGE_UNIT) {
+            Some(false) => Ok(()),
+            Some(true) => Err(format!(
+                "{STORAGE_UNIT} is active: only the storage role's first admission is served, and a running storage \
+                 is never stopped or restarted by it (a live storage upgrade is out of scope)"
+            )),
+            None => Err(format!(
+                "systemd cannot say whether {STORAGE_UNIT} is active, so storage is not admitted"
+            )),
+        }
+    }
+
+    /// The data-service service upgrade's activation (module doc, "First admission"): under the operation lock, the
+    /// unit is checked again ([`Self::first_admission`]) and only then is `artifact` activated and launched
+    /// ([`Self::activate`]). A refusal changes nothing: nothing is journalled or queued. Blocking: run it off the async
+    /// runtime.
+    pub(crate) fn admit(&self, artifact: ArtifactDigest) -> Activated {
+        let _op = self
+            .relaunch
+            .op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SEAM-19 INV-DEP-21: a running storage is never stopped or restarted by the first admission; the check runs
+        // again here, under the lock the start and the ticker take, so no launch lands between it and the activation
+        if let Err(why) = self.first_admission() {
+            tracing::warn!(unit = STORAGE_UNIT, release = %artifact, reason = %why,
+                "storage launch: admission refused; nothing journalled or queued");
+            return Activated::Refused(why);
+        }
+        self.activate(artifact)
+    }
+
+    /// Whether a launch is owed to the relaunch ticker.
+    #[cfg(test)]
+    pub(crate) fn launch_is_owed(&self) -> bool {
+        self.relaunch.owed.load(Ordering::SeqCst)
+    }
+
+    /// One look of the relaunch ticker (module doc, "Retry"): when a launch is owed, and the storage SCC holds no
+    /// token, the start's reconciliation and launch run again under the operation lock. `None` when nothing was owed
+    /// or a token is held (then nothing is queued: a storage whose token is held is never restarted).
+    pub(crate) fn relaunch_owed(&self) -> Option<AtStart> {
+        if !self.relaunch.owed.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let _op = self
+            .relaunch
+            .op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.scc.holds_launch() {
+            tracing::info!(
+                unit = STORAGE_UNIT,
+                "storage launch: a token is held; the owed relaunch is dropped"
+            );
+            return None;
+        }
+        tracing::info!(
+            unit = STORAGE_UNIT,
+            "storage launch: an earlier launch had no helper result; the start's reconciliation and launch run again"
+        );
+        Some(self.start_locked())
+    }
+
+    /// Starts the relaunch ticker: every `tick`, [`Self::relaunch_owed`], on its own thread, while the launcher lives
+    /// (the ticker holds it weakly).
+    pub(crate) fn start_relaunches(self: &Arc<Self>, tick: Duration) {
+        let weak = Arc::downgrade(self);
+        let spawned = std::thread::Builder::new()
+            .name("nvstx-storage-relaunch".to_owned())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(tick);
+                    let Some(l) = weak.upgrade() else {
+                        return;
+                    };
+                    drop(l.relaunch_owed());
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, unit = STORAGE_UNIT,
+                "storage launch: the relaunch ticker did not start; an owed launch waits for the next agent start");
+        }
     }
 
     fn not_held(&self, why: String) -> Launched {
@@ -394,7 +585,8 @@ impl RoleLauncher for StorageLauncher {
         StorageLauncher::request(self, seq, action)
     }
     fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
-        StorageLauncher::launch(self, seq, artifact)
+        // an activation's launch (or the refused activation's relaunch) is retried and owed as the start's is
+        StorageLauncher::launch_retrying(self, seq, artifact)
     }
 }
 
