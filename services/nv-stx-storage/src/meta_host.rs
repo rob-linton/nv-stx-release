@@ -31,7 +31,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::AdapterPorts;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter, MeterPorts};
 use nv_stx_cp_019_tikv_metadata::read_lease::ReadLeases;
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
@@ -39,6 +39,7 @@ use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use crate::acceptor::{Identity, MetaAnchors, ServiceAnchors, read_identity_file};
 use crate::config::{BED_SOURCE_KEY, StorageConfig};
 use crate::meta_serve::{MetaHost, SharedAuthority};
+use crate::meter_log::StorageMeterLog;
 
 /// The longest the start waits for CP-019's PD connection.
 pub(crate) const PD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -308,20 +309,25 @@ pub(crate) async fn build(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    let host = MetaHost::new(
-        AdapterPorts {
-            endpoints: shared.clone(),
-            assignments: shared.clone(),
-            store: meta.clone(),
-            guards: shared.clone(),
-            opener: shared.clone(),
-            clock: BedHostClock,
-            ring: shared.clone(),
-            holders: shared.clone(),
-            cluster,
-        },
-        tokio::runtime::Handle::current(),
-    );
+    // S4.20 slice 1 (SEAM-03 owner's ruling Q3): the bed host serves AppendMeterCheckpoint, accepting by the bed
+    // source's assignment and producer rows and appending through the one TikvAuthority; the product host
+    // (`product_meta`) wires no meter ports, so it answers method 7 ERR_FEATURE_DISABLED and never offers bit 14
+    let adapter = LbAdapter::new(AdapterPorts {
+        endpoints: shared.clone(),
+        assignments: shared.clone(),
+        store: meta.clone(),
+        guards: shared.clone(),
+        opener: shared.clone(),
+        clock: BedHostClock,
+        ring: shared.clone(),
+        holders: shared.clone(),
+        cluster,
+    })
+    .with_meter(MeterPorts {
+        log: Arc::new(StorageMeterLog::new(meta.0.clone())),
+        accept: Arc::new(shared.clone()),
+    });
+    let host = MetaHost::from_adapter(adapter, tokio::runtime::Handle::current());
     // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
     // (S1.17: the product start's step is the same, `product_meta::serve`)
     #[cfg(feature = "provider-cp-018")]

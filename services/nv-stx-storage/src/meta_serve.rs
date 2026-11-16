@@ -14,8 +14,8 @@ use nv_stx_auth::s3cred::{Clock, SecretOpener};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
-    AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
-    ServeMetaError, ServiceAssignments,
+    EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore, ServeMetaError,
+    ServiceAssignments,
 };
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{NvStxError, err};
@@ -153,13 +153,12 @@ async fn bench_barrier(
 }
 
 impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
-    /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads).
-    #[cfg_attr(
-        not(feature = "bed-config-source"),
-        allow(dead_code, reason = "only the bed's host is built from its ports")
-    )]
+    /// A host over `ports`, driven on `rt` (the process runtime; never called from one of its own worker threads). Since
+    /// S4.20 slice 1 the bed's start builds its adapter first (`with_meter`) and uses [`Self::from_adapter`]; the
+    /// tests build theirs from ports.
+    #[cfg(test)]
     pub(crate) fn new(
-        ports: AdapterPorts<E, S, P, G, O, K, R, H>,
+        ports: nv_stx_cp_019_tikv_metadata::lb_adapter::AdapterPorts<E, S, P, G, O, K, R, H>,
         rt: tokio::runtime::Handle,
     ) -> Self {
         Self::from_adapter(LbAdapter::new(ports), rt)
@@ -331,6 +330,11 @@ where
                 tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
             done(served_outcome(served, method, bound));
         });
+    }
+
+    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`) serves method 7.
+    fn serves_meter(&self) -> bool {
+        self.adapter.serves_meter()
     }
 }
 
