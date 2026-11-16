@@ -318,6 +318,7 @@ message AuditDetails {
     ExtInstallationRevoked ext_installation_revoked = 524299;         // 0x0008000B, SEAM-16 (the revoke writer)
     DepUpgradePlanned dep_upgrade_planned = 655369;                   // 0x000A0009, SEAM-19
     DepUpgradeStarted dep_upgrade_started = 655370;                   // 0x000A000A, SEAM-19
+    DevOsActionReconciled dev_os_action_reconciled = 655372;          // 0x000A000C, SEAM-17 (S2.12)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
@@ -539,6 +540,20 @@ message DepUpgradeStarted {
   bytes from_digest = 3;                        // 32 B, as DepUpgradePlanned.from_digest
   bytes to_digest = 4;                          // 32 B, the staged core's ArtifactDigest (0x8041 key 2)
   bool drain_required = 5;                      // the plan's drain is `required` (0x8041 key 9)
+}
+
+// dev.os_action.reconciled (S2.12): one SSH/OS evidence item imported through POST /local/v1/audit/external-evidence
+// after a core outage (SEAM-17 §3.18.7). The envelope's source is Reconciled{original_source, original_unix_ns,
+// importer}; the evidence body is the 0x0043 ExternalEvidence record in the same batch, named here by its SHA-256 and
+// length, never carried.
+message DevOsActionReconciled {
+  MgtCommon common = 1;                         // required
+  bytes dev_session = 2;                        // 16 B (ds), the development session the action was taken in
+  uint32 action = 3;                            // 1 inspect, 2 restart
+  string command = 4;                           // 1-256 printable ASCII bytes (0x20-0x7E), the command as reported
+  optional int64 exit_code = 5;                 // the command's exit status, in the int32 range; absent when it has none
+  bytes evidence_sha256 = 6;                    // 32 B, SHA-256 of the 0x0043 body's bytes
+  uint32 evidence_len = 7;                      // 1-16,384, the body's length in bytes
 }
 
 // --- SEAM-14 members (held here until SEAM-14 publishes auz-audit-details.v1.proto; the bytes do not change) ---
