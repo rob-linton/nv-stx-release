@@ -1333,6 +1333,7 @@ impl MetadataScope {
             binding_bucket: None,
             binding_subject: None,
             limits_namespace: None,
+            meter_producer: None,
         }
     }
 
