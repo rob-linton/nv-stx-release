@@ -1744,11 +1744,13 @@ impl Store {
         })
     }
 
-    /// `CreateLineage`: one lineage per key domain in this slice, so the domain's current version is unambiguous.
+    /// `CreateLineage`: one lineage per (key domain, class), so the domain's current version of each class is
+    /// unambiguous (S4.15 owner ruling, nv-stx7 for SEAM-22: a `metadata-value` domain holds its KEK lineage and the
+    /// working-key lineage wrapped under it). A working key's parent is a KEK lineage of the same key domain.
     ///
     /// # Errors
     /// `NotFound("domain")` or `NotFound("parent")`; `Invalid`; `AlreadyExists("lineage")`; `Conflict` when the
-    /// domain already has a lineage.
+    /// domain already has a lineage of that class.
     pub fn create_lineage(&self, e: &EntryContext, c: &LineageCreate) -> Result<(), StoreError> {
         self.write(e, |txn| self.create_lineage_in(txn, e, c))
     }
@@ -1786,10 +1788,14 @@ impl Store {
                 break;
             }
             let other: KeyLineageRecord = self.open_value(k.value(), v.value())?;
-            if other.domain == c.domain {
+            if other.domain == c.domain && other.class == c.class {
                 return Err(StoreError::Conflict("one lineage per key domain"));
             }
-            if Some(other.key_id) == c.parent && other.class == KeyClass::Kek {
+            // SEAM-22 INV-KMS-04: a working key is wrapped only under a KEK of its own namespace, domain and purpose
+            if Some(other.key_id) == c.parent
+                && other.class == KeyClass::Kek
+                && other.domain == c.domain
+            {
                 parent_ok = true;
             }
         }
@@ -3094,7 +3100,11 @@ impl StoreView<'_> {
         Ok(last.max(self.store.revocation_floor_in(&meta)?))
     }
 
-    fn current_version_of(&self, domain: &KeyDomain) -> Result<Option<VersionView>, StoreError> {
+    fn current_version_of(
+        &self,
+        domain: &KeyDomain,
+        class: KeyClass,
+    ) -> Result<Option<VersionView>, StoreError> {
         let scope = domain.scope();
         let prefix = lineage_prefix(scope);
         let t = self.read_table(Family::Lineage)?;
@@ -3104,8 +3114,8 @@ impl StoreView<'_> {
                 break;
             }
             let lineage: KeyLineageRecord = self.store.open_value(k.value(), v.value())?;
-            // One lineage per key domain (Store::create_lineage), so the first match is the only one.
-            if lineage.domain == *domain {
+            // One lineage per (key domain, class) (Store::create_lineage), so the first match is the only one.
+            if lineage.domain == *domain && lineage.class == class {
                 return match lineage.current_active {
                     None => Ok(None),
                     Some(cur) => Ok(self
@@ -3199,8 +3209,8 @@ impl StateView for StoreView<'_> {
         })
     }
 
-    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
-        self.note(self.current_version_of(domain), None)
+    fn current_version(&self, domain: &KeyDomain, class: KeyClass) -> Option<VersionView> {
+        self.note(self.current_version_of(domain, class), None)
     }
 
     fn version(

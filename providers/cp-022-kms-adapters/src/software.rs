@@ -295,6 +295,37 @@ impl SoftwareSession {
         })
     }
 
+    /// One working key opened under its KEK with `kms-kwp-ctx-v1` and its 0x0302 context, straight into a slot of this
+    /// session's arena (S4.15 MV-a). A failure wipes the slot.
+    fn unwrap_working_key(
+        &self,
+        k: &PoolKek<'_>,
+        working: KeyRef,
+        ctx: &WorkingKeyWrapContext,
+        blob: &[u8],
+    ) -> Result<ProviderResult, CustodyError> {
+        let kek = self.open_pool_kek(k)?;
+        let mut secret = self.arena.alloc()?;
+        // SEAM-15 OD-KEY-23: the KWP key schedule derived from the KEK lives in aws-lc's memory for the call
+        let opened = kek
+            .expose(|kk| {
+                let kk =
+                    <&[u8; KEY_LEN]>::try_from(kk).map_err(|_| CustodyError::BadSecretLength)?;
+                secret
+                    .fill(|out| kwp_ctx_v1_unwrap_into(kk, ctx, blob, out))
+                    .ok_or(CustodyError::BadSecretLength)?
+                    .map_err(|_| CustodyError::UnwrapFailed)
+            })
+            .ok_or(CustodyError::BadSecretLength)??;
+        if opened != KEY_LEN {
+            return Err(CustodyError::UnwrapFailed);
+        }
+        Ok(ProviderResult::WorkingKey {
+            key: working,
+            secret,
+        })
+    }
+
     /// One pool DEK moved from the source KEK to the target KEK (SEAM-22 §3.10 "Same-profile rewrap" row 13): opened
     /// under the source with `source_ctx` into a slot of this session's arena, wrapped under the target with
     /// `target_ctx`, and wiped when the slot drops on return.
@@ -382,6 +413,12 @@ impl ProviderSession for SoftwareSession {
                 target,
                 target_ctx,
             } => self.rewrap_pool_dek(&source, &source_ctx, wrapped, &target, &target_ctx),
+            ProviderOperation::UnwrapWorkingKey {
+                kek,
+                working,
+                ctx,
+                blob,
+            } => self.unwrap_working_key(&kek, working, &ctx, blob),
             _ => Err(CustodyError::Unsupported),
         }
     }

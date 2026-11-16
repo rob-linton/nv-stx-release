@@ -101,6 +101,7 @@ const REVOKED: Genesis = Genesis {
     software: false,
     pool: false,
     rotated: false,
+    metadata_value: false,
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -2132,6 +2133,7 @@ const POOL: Genesis = Genesis {
     software: true,
     pool: true,
     rotated: false,
+    metadata_value: false,
 };
 /// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
 const REGISTRAR: &str = "namespace.key-domain-registrar";
@@ -2625,7 +2627,7 @@ fn provisioned_in(
         view.policy_record(key_domain)
             .unwrap()
             .map(|p| p.policy_generation.get()),
-        view.current_version(key_domain)
+        view.current_version(key_domain, nv_stx_kms_core::policy::KeyClass::Kek)
             .map(|v| (*v.key.key_id(), v.key.version().get())),
     )
 }

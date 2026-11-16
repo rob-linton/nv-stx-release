@@ -1911,7 +1911,8 @@ fn dev_entry(applied: &AuthorityStamp, index: u64, node: NodeId) -> Result<Entry
 /// storage, a fresh admission feed with no floor, and one KEK lineage of purpose `object-record` with version 1
 /// `Active`. `ids` are in `KEY_STATE_IDS` order (the same IDs the key state carries). The domain is `local-software`
 /// (S4.14 CP-022): its roots are created under `arr` (the genesis ARR, alive only here) and version 1 holds a KEK
-/// wrapped under the NRK.
+/// wrapped under the NRK. (S4.15 MV-a) The namespace's `metadata-value` domain follows: its policy
+/// (`leased-working-key`, storage SEAL|OPEN), a KEK lineage and a working-key lineage under it, each at version 1.
 #[allow(clippy::too_many_arguments)]
 fn genesis_store(
     state_dir: &Path,
@@ -2039,42 +2040,40 @@ fn genesis_store(
         )
         .map_err(store_err("key domain"))?;
     let e4 = e(4)?;
+    let policy = KeyPolicyRecord {
+        domain,
+        policy_generation: KeyPolicyGeneration::new(1).ok_or("policy generation")?,
+        allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+        // decision only: a grant of this slice carries no material, which only the pool mode allows
+        modes: vec![ReleaseMode::PrewrappedPool],
+        export_permitted: true,
+        all_secrets_in_hsm: false,
+        max_ttl_ms: DEV_MAX_TTL_MS,
+        revocation_class: RevocationClass::Standard,
+        confirm_within_ms: 0,
+        rate: PolicyRate {
+            leases_per_s: 200,
+            unwraps_per_s: 2000,
+            burst: 800,
+        },
+        pool: PolicyPool {
+            target: 64,
+            refill_at: 16,
+            max_batch: 256,
+        },
+        required_transport: hybrid,
+        wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
+        destroy_approvals: 2,
+        not_before: e4.now.lower(),
+        not_after: e4
+            .now
+            .upper()
+            .checked_add_ms(DEV_FEED_HORIZON_MS)
+            .ok_or("policy horizon")?,
+        signatures: Vec::new(),
+    };
     store
-        .put_policy(
-            &e4,
-            &KeyPolicyRecord {
-                domain,
-                policy_generation: KeyPolicyGeneration::new(1).ok_or("policy generation")?,
-                allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
-                // decision only: a grant of this slice carries no material, which only the pool mode allows
-                modes: vec![ReleaseMode::PrewrappedPool],
-                export_permitted: true,
-                all_secrets_in_hsm: false,
-                max_ttl_ms: DEV_MAX_TTL_MS,
-                revocation_class: RevocationClass::Standard,
-                confirm_within_ms: 0,
-                rate: PolicyRate {
-                    leases_per_s: 200,
-                    unwraps_per_s: 2000,
-                    burst: 800,
-                },
-                pool: PolicyPool {
-                    target: 64,
-                    refill_at: 16,
-                    max_batch: 256,
-                },
-                required_transport: hybrid,
-                wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
-                destroy_approvals: 2,
-                not_before: e4.now.lower(),
-                not_after: e4
-                    .now
-                    .upper()
-                    .checked_add_ms(DEV_FEED_HORIZON_MS)
-                    .ok_or("policy horizon")?,
-                signatures: Vec::new(),
-            },
-        )
+        .put_policy(&e4, &policy)
         .map_err(store_err("policy"))?;
     store
         .put_assignment(
@@ -2121,6 +2120,45 @@ fn genesis_store(
     store
         .add_genesis_kek_version(&e(8)?, &scope, &key_id, arr, true)
         .map_err(store_err("key version"))?;
+    // S4.15 MV-a: the namespace's `metadata-value` domain (namespace-wide), its policy (role `Storage` with SEAL|OPEN,
+    // `leased-working-key` only, export permitted, the same 900 s), a KEK lineage with version 1 under the NRK and a
+    // working-key lineage under that KEK with version 1, a fresh 32-byte working key (entries 9-13)
+    let mv = KeyDomain::new(scope, None, KeyPurpose::MetadataValue)
+        .map_err(|e| format!("metadata-value domain: {e:?}"))?;
+    let e9 = e(9)?;
+    store
+        .put_policy(
+            &e9,
+            &KeyPolicyRecord {
+                domain: mv,
+                allowed_roles: vec![(KmsClientRole::Storage, KeyOps::SEAL.union(KeyOps::OPEN))],
+                modes: vec![ReleaseMode::LeasedWorkingKey],
+                ..policy
+            },
+        )
+        .map_err(store_err("metadata-value policy"))?;
+    let mv_kek = KeyId::from_bytes(fresh("metadata-value kek")?).map_err(id_err("kek"))?;
+    let mv_wk = KeyId::from_bytes(fresh("metadata-value working key")?).map_err(id_err("wk"))?;
+    let lineage = |key_id, class, parent| LineageCreate {
+        key_id,
+        domain: mv,
+        class,
+        parent,
+        provider,
+        rotation: None,
+    };
+    store
+        .create_lineage(&e(10)?, &lineage(mv_kek, KeyClass::Kek, None))
+        .map_err(store_err("metadata-value kek lineage"))?;
+    store
+        .add_genesis_kek_version(&e(11)?, &scope, &mv_kek, arr, true)
+        .map_err(store_err("metadata-value kek version"))?;
+    store
+        .create_lineage(&e(12)?, &lineage(mv_wk, KeyClass::WorkingKey, Some(mv_kek)))
+        .map_err(store_err("metadata-value working-key lineage"))?;
+    store
+        .add_genesis_working_key_version(&e(13)?, &scope, &mv_wk, arr, true)
+        .map_err(store_err("metadata-value working-key version"))?;
     Ok(())
 }
 
@@ -3379,7 +3417,8 @@ impl StateView for DevView {
             pool_max_batch: 0,
         })
     }
-    fn current_version(&self, domain: &KeyDomain) -> Option<VersionView> {
+    fn current_version(&self, domain: &KeyDomain, _class: KeyClass) -> Option<VersionView> {
+        // the in-memory key state holds one lineage, so the class names nothing more
         if *domain != self.domain {
             return None;
         }
@@ -5914,7 +5953,11 @@ mod tests {
         let b = make_authority("gstate-b", 2, 3, TOOL_SECURITY_VERSION);
         assert!(open_dev_store(&a.state.0, &m, &b.public, &shares_of(&a, &[0, 1])).is_err());
         let s = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[1, 2])).unwrap();
-        assert_eq!(s.applied.commit_index(), 8, "genesis wrote eight entries");
+        assert_eq!(
+            s.applied.commit_index(),
+            13,
+            "genesis wrote thirteen entries (S4.15 MV-a: five for metadata-value)"
+        );
         let ks = read_key_state(&a.state.0).unwrap();
         let [
             authority,
@@ -5946,7 +5989,7 @@ mod tests {
         let policy = view.policy(&domain).unwrap();
         assert_eq!(policy.modes, vec![ReleaseMode::PrewrappedPool]);
         assert_eq!(policy.max_ttl_ms, DEV_MAX_TTL_MS);
-        let current = view.current_version(&domain).unwrap();
+        let current = view.current_version(&domain, KeyClass::Kek).unwrap();
         assert_eq!(current.key.key_id().as_bytes(), &key.0);
         assert_eq!(current.key.version().get(), 1);
         assert_eq!(current.state, KeyVersionState::Active);
@@ -5961,6 +6004,55 @@ mod tests {
         };
         assert!(view.instance_assigned(&scope, &recipient));
         assert!(!view.admission_floored(recipient.admission_id));
+        // S4.15 MV-a: the metadata-value domain's policy, KEK and working key; the working key opens under the KEK
+        // (itself opened under the unsealed NRK) to 32 bytes, and the KEK's own form does not open as a working key
+        let mv = KeyDomain::new(scope, None, KeyPurpose::MetadataValue).unwrap();
+        let mv_policy = view.policy(&mv).unwrap();
+        assert_eq!(mv_policy.modes, vec![ReleaseMode::LeasedWorkingKey]);
+        assert!(mv_policy.export_permitted);
+        assert_eq!(
+            mv_policy.allowed_roles,
+            vec![(KmsClientRole::Storage, KeyOps::SEAL.union(KeyOps::OPEN))]
+        );
+        let kek = view.current_version(&mv, KeyClass::Kek).unwrap();
+        let wk = view.current_version(&mv, KeyClass::WorkingKey).unwrap();
+        assert_ne!(kek.key.key_id(), wk.key.key_id());
+        assert_eq!(
+            (wk.key.version().get(), wk.state),
+            (1, KeyVersionState::Active)
+        );
+        let wk_rec = view
+            .version_record(&scope, wk.key.key_id(), wk.key.version())
+            .unwrap()
+            .unwrap();
+        assert_eq!(wk_rec.wrapped_under, Some(kek.key));
+        let kek_rec = view
+            .version_record(&scope, kek.key.key_id(), kek.key.version())
+            .unwrap()
+            .unwrap();
+        let (nrk_ref, nrk) = s.roots.nrk_slot(&scope).unwrap();
+        let (
+            KeyMaterialRef::Software { blob: kek_blob },
+            KeyMaterialRef::Software { blob: wk_blob },
+        ) = (&kek_rec.material, &wk_rec.material)
+        else {
+            panic!("software material");
+        };
+        let kek_bytes = nrk
+            .expose(|n| {
+                let n: &[u8; KEY_LEN] = n.try_into().unwrap();
+                kwp_ctx_v1_unwrap(
+                    n,
+                    &nv_stx_kms_core::custody::kek_wrap_context(&kek.key, nrk_ref),
+                    kek_blob,
+                )
+                .unwrap()
+            })
+            .unwrap();
+        let k: &[u8; KEY_LEN] = kek_bytes.as_slice().try_into().unwrap();
+        let wctx = nv_stx_kms_core::custody::working_key_wrap_context(&wk.key, &kek.key);
+        assert_eq!(kwp_ctx_v1_unwrap(k, &wctx, wk_blob).unwrap().len(), KEY_LEN);
+        assert!(kwp_ctx_v1_unwrap(k, &wctx, kek_blob).is_err());
         assert!(view.fault().is_none());
         assert_eq!(s.store.lease_count().unwrap(), 0);
     }

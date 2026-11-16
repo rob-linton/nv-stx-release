@@ -21,7 +21,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use nv_stx_kms_core::hierarchy::{
     ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, KekWrapContext, SealContext,
-    commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
+    WorkingKeyWrapContext, commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
 };
 use nv_stx_kms_core::policy::{AuditIndex, DomainState, KeyVersionState};
 use nv_stx_kms_core::seal::manifest::{
@@ -165,6 +165,8 @@ pub(crate) struct Fixture {
     pub(crate) shares: Vec<Vec<u8>>,
     /// The pool-DEK facts of a [`Genesis::pool`] genesis.
     pub(crate) pool: Option<PoolFixture>,
+    /// The `metadata-value` facts of a [`Genesis::metadata_value`] genesis.
+    pub(crate) metadata_value: Option<MetadataValueFixture>,
 }
 
 /// What a [`Genesis::pool`] genesis adds (WP-M0-20 task 4c slice 2a): a BEP of [`Fixture::domain`], and a second
@@ -222,6 +224,29 @@ pub(crate) struct Genesis {
     /// version 1 becomes `DecryptOnly`) in [`ROTATED_ENTRIES`] more entry, and keep version 1's KEK bytes in
     /// [`PoolFixture::v1_kek`].
     pub(crate) rotated: bool,
+    /// (S4.15 MV-a; needs `software`, not `revoke_v1` or `pool`) After version 1, the genesis namespace's
+    /// `metadata-value` domain ([`MetadataValueFixture`]) in [`METADATA_VALUE_ENTRIES`] more entries.
+    pub(crate) metadata_value: bool,
+}
+
+/// The entries a [`Genesis::metadata_value`] genesis adds after entry 8: the `metadata-value` policy, its KEK lineage
+/// and version 1, its working-key lineage and version 1.
+pub(crate) const METADATA_VALUE_ENTRIES: u64 = 5;
+
+/// What a [`Genesis::metadata_value`] genesis adds (S4.15 MV-a): the genesis namespace's `metadata-value` domain
+/// (namespace-wide, no security domain) with policy modes `leased-working-key`, export permitted, storage `SEAL|OPEN`,
+/// TTL ≤ 900 s; a KEK lineage (version 1 a KEK under the NRK) and a working-key lineage under it (version 1 a fresh
+/// 32-byte working key wrapped under that KEK with its 0x0302 context, built field by field here).
+#[derive(Clone, Copy)]
+pub(crate) struct MetadataValueFixture {
+    /// The `metadata-value` key domain.
+    pub(crate) domain: KeyDomain,
+    /// Its KEK lineage.
+    pub(crate) kek_id: KeyId,
+    /// Its working-key lineage.
+    pub(crate) working_key_id: KeyId,
+    /// Version 1's working key (the tests' oracle for the leased bytes).
+    pub(crate) working_key: [u8; KEY_LEN],
 }
 
 /// The entries a [`Genesis::rotated`] genesis adds after the pool's: the rotation to version 2.
@@ -237,6 +262,7 @@ pub(crate) const DEV: Genesis = Genesis {
     software: false,
     pool: false,
     rotated: false,
+    metadata_value: false,
 };
 
 /// The entries a `pool` genesis adds: the domain's BEP, then namespace B's domain, policy, assignment, lineage,
@@ -358,7 +384,22 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         ausk_public: ausk.public_key().as_ref().to_vec(),
         shares: shares.iter().map(|s| s.encode().to_vec()).collect(),
         pool: None,
+        metadata_value: None,
     };
+    if g.metadata_value {
+        assert!(
+            g.store && g.software && !g.pool && !g.revoke_v1,
+            "harness: a metadata-value genesis is a software store without pool or revoke_v1"
+        );
+        let mut working_key = [0u8; KEY_LEN];
+        rng.fill(&mut working_key).unwrap();
+        f.metadata_value = Some(MetadataValueFixture {
+            domain: KeyDomain::new(scope, None, KeyPurpose::MetadataValue).unwrap(),
+            kek_id: KeyId::from_bytes(random16()).unwrap(),
+            working_key_id: KeyId::from_bytes(random16()).unwrap(),
+            working_key,
+        });
+    }
     if g.pool {
         assert!(
             g.store && g.software,
@@ -458,6 +499,25 @@ pub(crate) fn kek_ctx(kek: &KeyRef, nrk: &KeyRef) -> KekWrapContext {
         kek_key_id: Id16(*kek.key_id().as_bytes()),
         kek_version: kek.version().get(),
         nrk_version: nrk.version().get(),
+    }
+}
+
+/// The KEK→working key context of `working` under `kek` (SEAM-22 §3.4, 0x0302), built field by field (the tests'
+/// oracle).
+pub(crate) fn working_ctx(working: &KeyRef, kek: &KeyRef) -> WorkingKeyWrapContext {
+    let d = working.domain();
+    WorkingKeyWrapContext {
+        authority_id: Id16(*working.authority().as_bytes()),
+        tenant_id: Id16(*d.scope().tenant.as_bytes()),
+        namespace_id: Id16(*d.scope().namespace.as_bytes()),
+        security_domain_id: d
+            .security_domain()
+            .map_or(Id16::ZERO, |x| Id16(*x.as_bytes())),
+        purpose: d.purpose().code(),
+        working_key_id: Id16(*working.key_id().as_bytes()),
+        working_version: working.version().get(),
+        kek_key_id: Id16(*kek.key_id().as_bytes()),
+        kek_version: kek.version().get(),
     }
 }
 
@@ -635,6 +695,77 @@ fn populate_store(
                 Some(RevocationReason::OperatorRequest),
             )
             .unwrap();
+    }
+    if let Some(mv) = f.metadata_value {
+        let Some(root) = nrk.as_ref() else {
+            panic!("harness: a metadata-value genesis is in local-software custody");
+        };
+        let ep = e(9);
+        let mut policy = dev_policy(mv.domain, &ep, hybrid);
+        policy.allowed_roles = vec![(KmsClientRole::Storage, KeyOps::SEAL.union(KeyOps::OPEN))];
+        policy.modes = vec![ReleaseMode::LeasedWorkingKey];
+        store.put_policy(&ep, &policy).unwrap();
+        let lineage = |key_id, class, parent| LineageCreate {
+            key_id,
+            domain: mv.domain,
+            class,
+            parent,
+            provider,
+            rotation: None,
+        };
+        store
+            .create_lineage(&e(10), &lineage(mv.kek_id, KeyClass::Kek, None))
+            .unwrap();
+        let mut kek_bytes = Zeroizing::new([0u8; KEY_LEN]);
+        SystemRandom::new().fill(kek_bytes.as_mut_slice()).unwrap();
+        let kek = KeyRef::new(authority, mv.domain, mv.kek_id, KeyVersion::new(1).unwrap());
+        store
+            .add_version(
+                &e(11),
+                &f.scope,
+                &mv.kek_id,
+                &software_version_from(root, kek, domain.nrk, &kek_bytes),
+            )
+            .unwrap();
+        store
+            .create_lineage(
+                &e(12),
+                &lineage(mv.working_key_id, KeyClass::WorkingKey, Some(mv.kek_id)),
+            )
+            .unwrap();
+        let working = KeyRef::new(
+            authority,
+            mv.domain,
+            mv.working_key_id,
+            KeyVersion::new(1).unwrap(),
+        );
+        let made = store
+            .add_version(
+                &e(13),
+                &f.scope,
+                &mv.working_key_id,
+                &VersionCreate {
+                    material: KeyMaterialRef::Software {
+                        blob: kwp_ctx_v1_wrap(
+                            &kek_bytes,
+                            &working_ctx(&working, &kek),
+                            mv.working_key.as_slice(),
+                        )
+                        .unwrap(),
+                    },
+                    wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                    wrapped_under: Some(kek),
+                    export_permitted: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(made, working);
+        assert_eq!(
+            13,
+            8 + METADATA_VALUE_ENTRIES,
+            "harness: METADATA_VALUE_ENTRIES"
+        );
+        return None;
     }
     let pool = f.pool?;
     let arr = software.expect("harness: a pool genesis is in local-software custody");

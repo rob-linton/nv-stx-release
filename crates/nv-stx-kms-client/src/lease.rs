@@ -82,9 +82,9 @@ impl LeaseRequest {
     /// request, whose deadline anchor stays its first send.
     ///
     /// # Errors
-    /// [`KeyError::ModeNotSupported`] for [`ReleaseMode::LeasedWorkingKey`]: its grant carries a working key, which
-    /// this client does not receive yet (only pool DEKs land in its arena; SEAM-15 INV-KEY-12).
-    /// [`KeyError::RequestIdUnavailable`] if the random source fails.
+    /// [`KeyError::ModeNotSupported`] for [`ReleaseMode::LeasedWorkingKey`] on a purpose whose working key this client
+    /// does not lease ([`crate::working::leases_working_key`]: only `metadata-value` and `audit-seal` land in its arena;
+    /// SEAM-15 INV-KEY-12). [`KeyError::RequestIdUnavailable`] if the random source fails.
     pub fn new(
         domain: KeyDomain,
         selector: KeySelector,
@@ -92,7 +92,9 @@ impl LeaseRequest {
         mode: ReleaseMode,
         requested_ttl_ms: u32,
     ) -> Result<LeaseRequest, KeyError> {
-        if mode == ReleaseMode::LeasedWorkingKey {
+        if mode == ReleaseMode::LeasedWorkingKey
+            && !crate::working::leases_working_key(domain.purpose())
+        {
             return Err(KeyError::ModeNotSupported);
         }
         // SEAM-15 INV-KEY-07: a fresh ID per request; a caller-chosen ID could repeat across two requests, and a

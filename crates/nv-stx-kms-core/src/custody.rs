@@ -151,6 +151,20 @@ pub enum ProviderOperation<'a> {
     /// §3.17 `UnwrapPoolDek`, §3.10 "Remote unwrap" row 13); the KEK is opened for the call as for
     /// [`ProviderOperation::IssuePoolDeks`], and the DEK lands in a locked slot.
     UnwrapPoolDek(PoolKek<'a>, WrapContext, &'a [u8]),
+    /// Open one working key (S4.15 MV-a: the `metadata-value` lease, SEAM-15 mode `leased-working-key`) from its
+    /// persistence form `kms-kwp-ctx-v1(KEK, WorkingKeyWrapContext, working key)`; the KEK is opened for the call as
+    /// for [`ProviderOperation::IssuePoolDeks`] and dropped when the call returns, and the working key lands in a
+    /// locked slot of the session.
+    UnwrapWorkingKey {
+        /// The KEK the working key is wrapped under, lent for the call.
+        kek: PoolKek<'a>,
+        /// The working key version; same authority and key domain as `kek.kek`.
+        working: KeyRef,
+        /// The `NXK1` 0x0302 context; it must bind `working` and `kek.kek`.
+        ctx: WorkingKeyWrapContext,
+        /// The version's `Software` material (not secret).
+        blob: &'a [u8],
+    },
     /// Move one pool DEK from `source` to `target`, a later version of the same key (SEAM-22 §3.10 "Same-profile
     /// rewrap" row 13, SEAM-15 `RewrapEnvelopes`): the DEK is unwrapped under `source` with `source_ctx` into a locked
     /// slot of the session, wrapped under `target` with `target_ctx`, and dropped; only the new wrap leaves. Both KEKs
@@ -206,6 +220,7 @@ impl ProviderOperation<'_> {
                 &k.kek
             }
             ProviderOperation::RewrapPoolDek { target, .. } => &target.kek,
+            ProviderOperation::UnwrapWorkingKey { working, .. } => working,
         }
     }
 }
@@ -254,6 +269,13 @@ pub enum ProviderResult {
         /// `aes256-kwp-ctx-v1(target KEK, target_ctx, dek)`.
         wrapped: [u8; KEY_WRAP_V1_WRAPPED_LEN],
     },
+    /// The working key of [`ProviderOperation::UnwrapWorkingKey`], in a locked, non-dumpable slot.
+    WorkingKey {
+        /// The working key version.
+        key: KeyRef,
+        /// The working key.
+        secret: SecretSlot,
+    },
 }
 
 impl ProviderResult {
@@ -264,6 +286,7 @@ impl ProviderResult {
             ProviderResult::Wrapped { wrapping, .. }
             | ProviderResult::Unwrapped { wrapping, .. } => wrapping,
             ProviderResult::PoolDeks { kek, .. } | ProviderResult::PoolRewrapped { kek, .. } => kek,
+            ProviderResult::WorkingKey { key, .. } => key,
         }
     }
 
@@ -272,7 +295,8 @@ impl ProviderResult {
             (ProviderResult::PoolDeks { deks, .. }, OpKind::IssuePoolDeks(count)) => {
                 deks.len() == usize::from(count)
             }
-            (ProviderResult::Unwrapped { secret, .. }, OpKind::UnwrapPoolDek) => {
+            (ProviderResult::Unwrapped { secret, .. }, OpKind::UnwrapPoolDek)
+            | (ProviderResult::WorkingKey { secret, .. }, OpKind::UnwrapWorkingKey) => {
                 secret.expose(<[u8]>::len) == Some(KEY_LEN)
             }
             _ => matches!(
@@ -299,6 +323,7 @@ enum OpKind {
     IssuePoolDeks(u16),
     UnwrapPoolDek,
     RewrapPoolDek,
+    UnwrapWorkingKey,
 }
 
 /// Custody errors. None carries key material, context bytes or credentials. [`CustodyError::key_status`] gives the
@@ -496,6 +521,7 @@ impl NamespaceSession {
             ProviderOperation::IssuePoolDeks(_, _, count) => OpKind::IssuePoolDeks(count),
             ProviderOperation::UnwrapPoolDek(..) => OpKind::UnwrapPoolDek,
             ProviderOperation::RewrapPoolDek { .. } => OpKind::RewrapPoolDek,
+            ProviderOperation::UnwrapWorkingKey { .. } => OpKind::UnwrapWorkingKey,
         };
         let result = self.inner.perform(&CustodyCall(()), op)?;
         // SEAM-22 INV-KMS-17: and again on the completion; a result for another key or namespace never leaves.
@@ -554,6 +580,43 @@ fn check_operation(scope: &NamespaceScope, op: &ProviderOperation<'_>) -> Result
                 Err(CustodyError::ContextMismatch)
             }
         }
+        ProviderOperation::UnwrapWorkingKey {
+            kek, working, ctx, ..
+        } => {
+            kek_context_binds(scope, &kek.kek, &kek.root, &kek.kek_ctx)?;
+            // SEAM-22 INV-KMS-04: a working key opens only under a KEK of its own authority and key domain, with the
+            // 0x0302 context binding both versions
+            if working.authority() != kek.kek.authority() || working.domain() != kek.kek.domain() {
+                return Err(CustodyError::DomainMismatch);
+            }
+            context_binds(scope, &kek.kek, ctx)?;
+            if ctx.working_key_id.0 == *working.key_id().as_bytes()
+                && ctx.working_version == working.version().get()
+            {
+                Ok(())
+            } else {
+                Err(CustodyError::ContextMismatch)
+            }
+        }
+    }
+}
+
+/// The `NXK1` 0x0302 context of working key version `working` wrapped under KEK version `kek` (SEAM-22 §3.4): the one
+/// [`ProviderOperation::UnwrapWorkingKey`] accepts for them.
+pub fn working_key_wrap_context(working: &KeyRef, kek: &KeyRef) -> WorkingKeyWrapContext {
+    let domain = working.domain();
+    WorkingKeyWrapContext {
+        authority_id: Id16(*working.authority().as_bytes()),
+        tenant_id: Id16(*domain.scope().tenant.as_bytes()),
+        namespace_id: Id16(*domain.scope().namespace.as_bytes()),
+        security_domain_id: domain
+            .security_domain()
+            .map_or(Id16::ZERO, |d| Id16(*d.as_bytes())),
+        purpose: domain.purpose().code(),
+        working_key_id: Id16(*working.key_id().as_bytes()),
+        working_version: working.version().get(),
+        kek_key_id: Id16(*kek.key_id().as_bytes()),
+        kek_version: kek.version().get(),
     }
 }
 
@@ -755,6 +818,14 @@ mod tests {
                     kek: self.answer,
                     wrapped: [0; KEY_WRAP_V1_WRAPPED_LEN],
                 },
+                ProviderOperation::UnwrapWorkingKey { .. } => {
+                    let mut secret = self.arena.alloc()?;
+                    secret.fill(|b| b.fill(0x5a)).ok_or(CustodyError::Crypto)?;
+                    ProviderResult::WorkingKey {
+                        key: self.answer,
+                        secret,
+                    }
+                }
             })
         }
     }

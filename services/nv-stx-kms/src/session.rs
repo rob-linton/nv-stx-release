@@ -36,7 +36,9 @@
 //!    answer carries one new WRAPPED_DEK value or status per item (never `SECRET_BODY`: no DEK leaves the KMS). Nothing
 //!    is written for it.
 //!
-//! **Material.** An `AcquireLease` grant carries none (the genesis policy admits only `prewrapped-pool`). Pool DEKs
+//! **Material.** An `AcquireLease` grant carries material exactly when its decided mode is `leased-working-key` (S4.15
+//! MV-a; the genesis `metadata-value` domain): the working key, opened through CP-022 from its version's form under
+//! its KEK before the lease commits, in a `SECRET_BODY` frame; every other grant carries none. Pool DEKs
 //! leave only as above; every DEK the server holds sits in a locked slot until it is copied into a wiped frame buffer.
 //! Nothing is committed through consensus and no K1 audit record is written: `audit_ref` names the entry's audit
 //! index.
@@ -61,9 +63,9 @@ use nv_stx_errors::{ErrorCode, NvStxError, err, id, tel};
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::{NegotiatedSecurity, PeerAuthAlg, TlsProfile, verify_negotiated};
 use nv_stx_kms_core::policy::{
-    AuditIndex, AuditReserveTier, DenyDetail, DenyRow, KeyVersionState, LeaseDecision, LeaseKind,
-    LeaseProposal, LeaseRecord, Recipient, RewrapGrant, RewrapItem, SessionFacts, StateView,
-    UnwrapItem, decide_lease,
+    AuditIndex, AuditReserveTier, DenyDetail, DenyRow, KeyClass, KeyVersionState, LeaseDecision,
+    LeaseKind, LeaseProposal, LeaseRecord, Recipient, RewrapGrant, RewrapItem, SessionFacts,
+    StateView, UnwrapItem, decide_lease,
 };
 use nv_stx_kms_core::seal::unseal::UnsealedStore;
 use nv_stx_kms_core::state::store::{NamespaceRoots, WithFirstUseBep};
@@ -706,11 +708,29 @@ impl Session<'_> {
                 let version_state = view
                     .version(&scope, *record.key.key_id(), record.key.version())
                     .map(|v| v.state);
+                // S4.15 MV-a: a leased working key is opened through CP-022 before the lease commits, so a version
+                // that does not open writes nothing; every other mode carries no material
+                let working = if record.mode == ReleaseMode::LeasedWorkingKey {
+                    match working_key(&self.auth.roots, &view, &scope, &record.key) {
+                        Ok(slot) => Some(slot),
+                        Err(status) => {
+                            drop(view);
+                            drop(applied);
+                            tracing::warn!(
+                                status = status.name(),
+                                "AcquireLease refused: custody could not open the working key"
+                            );
+                            return Ok(refusal(status, None));
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Some(fault) = view.fault() {
                     return Err(format!("store read: {fault}"));
                 }
                 drop(view);
-                let grant = lease_grant(version_state, &record, renew_after_ms)?;
+                let mut grant = lease_grant(version_state, &record, renew_after_ms)?;
                 if let Err(e) = store.record_lease(&ctx.entry, &record) {
                     drop(applied);
                     let status = e.key_status().unwrap_or(KeyStatus::KeyUnavailable);
@@ -724,11 +744,22 @@ impl Session<'_> {
                 }
                 *applied = index;
                 drop(applied);
+                if let Some(slot) = working {
+                    // SEAM-15 INV-KEY-12: the working key leaves its locked slot only into a wiped frame buffer, in a
+                    // SECRET_BODY frame (the codec sets the flag for a grant with material)
+                    let key = slot
+                        .expose(|b| zeroize::Zeroizing::new(b.to_vec()))
+                        .ok_or("the working key slot could not be read")?;
+                    drop(slot);
+                    grant.material = Some(wire::Material::working_key(key));
+                }
+                // SEAM-15 INV-KEY-27: versions and the TTL only, never a key byte
                 tracing::info!(
                     key_version = grant_version(&grant),
                     ttl_ms = grant.ttl_ms,
                     entry = index,
-                    "AcquireLease granted (decision only, no material)"
+                    material = grant.material.is_some(),
+                    "AcquireLease granted"
                 );
                 Ok(wire::Response {
                     status: u32::from(KeyStatus::Ok.code()),
@@ -796,7 +827,7 @@ impl Session<'_> {
         // the leader fixes the exact version before wrapping (a batch proposal is never CurrentForWrite); with no
         // current version, a key ID that cannot exist reads as missing at row 6, so the earlier rows still refuse
         // first, in table order
-        let version = view.current_version(&domain);
+        let version = view.current_version(&domain, KeyClass::Kek);
         let selector = match version {
             Some(v) => KeySelector::Exact {
                 key_id: *v.key.key_id(),
@@ -1310,13 +1341,31 @@ mod pool {
         }
     }
 
+    /// The working key of `working` (wrapped under `kek`'s KEK), into a locked slot (S4.15 MV-a). A build without
+    /// CP-022 opens nothing: `PROFILE_UNSUPPORTED`.
+    pub(super) fn working_key(
+        roots: &NamespaceRoots,
+        kek: &KeyVersionRecord,
+        working: &KeyVersionRecord,
+    ) -> Result<SecretSlot, KeyStatus> {
+        #[cfg(feature = "provider-cp-022")]
+        {
+            imp::working_key(roots, kek, working)
+        }
+        #[cfg(not(feature = "provider-cp-022"))]
+        {
+            let _ = (roots, kek, working);
+            Err(KeyStatus::ProfileUnsupported)
+        }
+    }
+
     #[cfg(feature = "provider-cp-022")]
     mod imp {
         use nv_stx_cp_022_kms_adapters::software::LocalSoftwareProvider;
         use nv_stx_kms_core::custody::{
             CustodyProviderId, KEY_WRAP_V1_WRAPPED_LEN, KMS_KWP_CTX_V1, NamespaceScope,
             NamespaceSession, PoolDek, PoolKek, ProviderCredentialRef, ProviderOperation,
-            ProviderResult, SecretSlot, WrapContext, kek_wrap_context,
+            ProviderResult, SecretSlot, WrapContext, kek_wrap_context, working_key_wrap_context,
         };
         use nv_stx_kms_core::state::records::{KeyMaterialRef, KeyVersionRecord};
         use nv_stx_kms_core::state::store::NamespaceRoots;
@@ -1413,6 +1462,36 @@ mod pool {
             })
         }
 
+        pub(super) fn working_key(
+            roots: &NamespaceRoots,
+            kek: &KeyVersionRecord,
+            working: &KeyVersionRecord,
+        ) -> Result<SecretSlot, KeyStatus> {
+            let KeyMaterialRef::Software { blob } = &working.material else {
+                return Err(KeyStatus::KeyUnavailable);
+            };
+            if working.wrap_alg != KMS_KWP_CTX_V1 || working.wrapped_under != Some(kek.key) {
+                return Err(KeyStatus::KeyUnavailable);
+            }
+            let ctx = working_key_wrap_context(&working.key, &kek.key);
+            with_session(roots, kek, |s, k| {
+                match s.execute(ProviderOperation::UnwrapWorkingKey {
+                    kek: k,
+                    working: working.key,
+                    ctx,
+                    blob,
+                }) {
+                    Ok(ProviderResult::WorkingKey { secret, .. }) => Ok(secret),
+                    Ok(_) => Err(KeyStatus::KeyUnavailable),
+                    Err(e) => {
+                        // SEAM-22 INV-KMS-30: the custody error names no key byte
+                        tracing::warn!(error = %e, "working key: custody refused");
+                        Err(e.key_status())
+                    }
+                }
+            })
+        }
+
         pub(super) fn unwrap(
             roots: &NamespaceRoots,
             record: &KeyVersionRecord,
@@ -1431,12 +1510,49 @@ mod pool {
     }
 }
 
+/// The working key of a `leased-working-key` grant on `key` (S4.15 MV-a), opened through CP-022 from its version's
+/// `Software` form under its KEK (`kms-kwp-ctx-v1`, `NXK1` 0x0302), the KEK opened from its own form under the
+/// namespace's NRK. Only a version of a working-key lineage of `key`'s own domain, wrapped under a version of that
+/// lineage's parent KEK in the same domain, opens; anything else releases nothing (`KEY_UNAVAILABLE`).
+fn working_key(
+    roots: &NamespaceRoots,
+    view: &nv_stx_kms_core::state::store::StoreView<'_>,
+    scope: &NamespaceScope,
+    key: &nv_stx_kms_proto::keyref::KeyRef,
+) -> Result<nv_stx_kms_core::custody::SecretSlot, KeyStatus> {
+    let unavailable = |_| KeyStatus::KeyUnavailable;
+    let lineage = view
+        .lineage(scope, key.key_id())
+        .map_err(unavailable)?
+        .ok_or(KeyStatus::KeyUnavailable)?;
+    // SEAM-22 INV-KMS-03: a KEK never leaves custody, so only a working-key lineage's version is ever released
+    if lineage.class != KeyClass::WorkingKey || lineage.domain != *key.domain() {
+        return Err(KeyStatus::KeyUnavailable);
+    }
+    let record = view
+        .version_record(scope, key.key_id(), key.version())
+        .map_err(unavailable)?
+        .ok_or(KeyStatus::KeyUnavailable)?;
+    let kek_ref = record.wrapped_under.ok_or(KeyStatus::KeyUnavailable)?;
+    if Some(*kek_ref.key_id()) != lineage.parent || kek_ref.domain() != key.domain() {
+        return Err(KeyStatus::KeyUnavailable);
+    }
+    let kek = view
+        .version_record(scope, kek_ref.key_id(), kek_ref.version())
+        .map_err(unavailable)?
+        .ok_or(KeyStatus::KeyUnavailable)?;
+    if kek.key != kek_ref {
+        return Err(KeyStatus::KeyUnavailable);
+    }
+    pool::working_key(roots, &kek, &record)
+}
+
 fn grant_version(g: &wire::LeaseGrant) -> u64 {
     g.key_ref().map_or(0, |k| k.version().get())
 }
 
-/// The wire `LeaseGrant` of a granted record, given the state of its version in the same view. No material: the
-/// grant is pool mode (module docs).
+/// The wire `LeaseGrant` of a granted record, given the state of its version in the same view, with no material (the
+/// caller adds a leased working key once the lease commits; module docs).
 fn lease_grant(
     version_state: Option<KeyVersionState>,
     record: &LeaseRecord,
@@ -1475,7 +1591,7 @@ fn lease_grant(
         policy_generation: record.policy_generation.get(),
         revocation_seq: record.revocation_seq_at_issue.0,
         version_state,
-        // decision only: no key material is generated or released, so the frame carries no SECRET_BODY
+        // material is the caller's to add (a leased working key only); without it the frame carries no SECRET_BODY
         material: None,
         audit_ref: audit_ref.to_vec(),
     })

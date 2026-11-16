@@ -32,10 +32,14 @@ use nv_stx_locks::MonotonicClock;
 use nv_stx_types::id::{BucketEncryptionProfileId, InstanceId, NodeId};
 use nv_stx_types::scope::NamespaceScope;
 
+use nv_stx_kms_proto::lease_types::KeySelector;
+use nv_stx_kms_proto::registry::{KeyOps, ReleaseMode};
+
 use crate::lease::{Lease, LeaseRequest};
 use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
 use crate::secret::DekArena;
 use crate::session::{ClientError, HelloParams, KmsSession, LocalKmsConfig};
+use crate::working::WorkingKeyLease;
 use crate::{DataKmsStatus, KeyError, Unavailable};
 
 /// The most sessions (namespace scopes) a provider holds open; opening one more first closes the session of the lowest
@@ -107,7 +111,8 @@ impl ProviderHello {
             development_epoch,
             // audit only (SEAM-15 §3.12.4): storage has no release digest source yet
             software_digest: [0u8; 32],
-            purposes: vec![KeyPurpose::ObjectRecord],
+            // S4.15 MV-a: CP-019 metadata-value sealing leases its working key on the same session
+            purposes: vec![KeyPurpose::ObjectRecord, KeyPurpose::MetadataValue],
         })
     }
 
@@ -313,6 +318,42 @@ impl KmsProvider {
         r
     }
 
+    /// A leased working key of `purpose` in `scope` (S4.15 MV-a; [`crate::working::WorkingKeySource`]), landed in this
+    /// provider's locked arena. A failed call drops the scope's session, as every other call does.
+    ///
+    /// # Errors
+    /// [`KeyError::ModeNotSupported`] for a purpose without a leased working key (no session is opened);
+    /// [`KmsSession::acquire_working_key`]'s errors.
+    pub fn lease_working_key(
+        &self,
+        scope: &NamespaceScope,
+        purpose: KeyPurpose,
+        ops: KeyOps,
+        selector: KeySelector,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<WorkingKeyLease, ClientError> {
+        let domain = crate::working::working_domain(scope, purpose)?;
+        let mut req = LeaseRequest::new(
+            domain,
+            selector,
+            ops,
+            ReleaseMode::LeasedWorkingKey,
+            crate::working::WORKING_KEY_TTL_MS,
+        )
+        .map_err(ClientError::Key)?;
+        let arena = self.arena()?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = self
+            .session(&mut sessions, scope)
+            .map_err(ClientError::Key)?;
+        let r = session.acquire_working_key(&mut req, trace_context, clock, arena);
+        if r.is_err() {
+            sessions.remove(scope);
+        }
+        r
+    }
+
     fn session<'a>(
         &self,
         sessions: &'a mut BTreeMap<NamespaceScope, KmsSession>,
@@ -376,7 +417,10 @@ mod tests {
             (NODE_MODE_DEVELOPMENT, 5)
         );
         assert_eq!(dev.role, KmsClientRole::Storage);
-        assert_eq!(dev.purposes, vec![KeyPurpose::ObjectRecord]);
+        assert_eq!(
+            dev.purposes,
+            vec![KeyPurpose::ObjectRecord, KeyPurpose::MetadataValue]
+        );
         let prod = hello(DecisionMode::Production, 5).unwrap();
         assert_eq!(
             (prod.node_mode, prod.development_epoch),

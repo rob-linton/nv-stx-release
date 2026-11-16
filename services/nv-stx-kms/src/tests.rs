@@ -760,7 +760,8 @@ fn peer_uid_off_the_list_is_refused_before_any_byte() {
 /// ALLOW: an admitted peer (its uid listed) sends HELLO and AcquireLease with a `kms_client_config` client and gets a
 /// LeaseGrant decided over the genesis-created store: its authority and term, version 1, pool mode with no material
 /// and no SECRET_BODY, at the entry after genesis's eight; the lease is recorded in the store before the answer. In
-/// the same session a `leased-working-key` request is refused at row 8 and records nothing.
+/// the same session a `leased-working-key` request on the `object-record` domain (no working-key lineage) is refused
+/// at row 6 and records nothing.
 #[test]
 fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     let own = proc_ids::current().unwrap().euid;
@@ -827,8 +828,9 @@ fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     // SEAM-22 INV-KMS-05: the grant is a committed lease record, and the refusal wrote none
     assert_eq!(b.authority().store().unwrap().lease_count().unwrap(), 1);
     assert_eq!(*b.authority().applied.lock().unwrap(), 9);
-    // row 8: a working key would leave custody, which this slice never does
-    assert_eq!(lwk.status, u32::from(KeyStatus::ModeNotPermitted.code()));
+    // row 6 (S4.15 MV-a: one lineage per key domain and class): the object-record domain holds no working-key lineage,
+    // so a leased-working-key request selects no version and nothing leaves custody
+    assert_eq!(lwk.status, u32::from(KeyStatus::KeyUnavailable.code()));
     assert!(lwk.error.as_ref().is_some_and(|e| e.code != 0));
 }
 
@@ -1589,6 +1591,7 @@ const K2N3: Genesis = Genesis {
     software: false,
     pool: false,
     rotated: false,
+    metadata_value: false,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by

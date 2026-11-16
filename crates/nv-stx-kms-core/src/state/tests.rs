@@ -1224,7 +1224,10 @@ fn store_write_rules() {
         view.version(&scope(), key_id(), v1).unwrap().state,
         KeyVersionState::DecryptOnly
     );
-    assert_eq!(view.current_version(&kdomain()).unwrap().key, v2);
+    assert_eq!(
+        view.current_version(&kdomain(), KeyClass::Kek).unwrap().key,
+        v2
+    );
     drop(view);
     // DENY: a revoke needs a reason; reinstatement is not in this slice.
     assert_eq!(
@@ -1470,7 +1473,7 @@ fn decide_lease_over_the_store_grants_then_refuses_after_a_persisted_revoke() {
         )
     );
     assert!(
-        view.current_version(&kdomain()).is_none(),
+        view.current_version(&kdomain(), KeyClass::Kek).is_none(),
         "a revoked version is no longer current"
     );
     assert!(view.fault().is_none());
@@ -2203,4 +2206,87 @@ fn deleted_or_emptied_store_is_refused_and_only_genesis_creates() {
     // ALLOW: only an explicit genesis starts it again.
     drop(genesis_a(&dir).unwrap());
     drop(open_only(&dir).unwrap());
+}
+
+/// S4.15 MV-a step 1 (owner ruling, SEAM-22): one lineage per (key domain, class). ALLOW: a working-key lineage beside
+/// its domain's KEK lineage, its parent that KEK; each class's current version is its own lineage's. DENY: a second
+/// lineage of the same class in the domain (KEK or working key) is still `Conflict`; a working key whose parent KEK is
+/// of another key domain is refused (`NotFound("parent")`).
+#[test]
+fn one_lineage_per_key_domain_and_class() {
+    let dir = TempDir::new("lineage-class");
+    let store = open(&dir, &opts(5)).unwrap();
+    let kek = populate(&store);
+    let wk_id = KeyId::from_bytes(id16(0x6d)).unwrap();
+    let working = |key_id, domain, parent| LineageCreate {
+        key_id,
+        domain,
+        class: KeyClass::WorkingKey,
+        parent: Some(parent),
+        provider: provider(),
+        rotation: None,
+    };
+    // DENY: a working key under a KEK of another key domain (here the namespace-wide metadata-value domain).
+    let mv = KeyDomain::new(scope(), None, KeyPurpose::MetadataValue).unwrap();
+    assert_eq!(
+        store.create_lineage(
+            &entry(30, T0),
+            &working(KeyId::from_bytes(id16(0x6e)).unwrap(), mv, key_id())
+        ),
+        Err(StoreError::NotFound("parent"))
+    );
+    // ALLOW: the domain's working-key lineage beside its KEK lineage.
+    store
+        .create_lineage(&entry(31, T0), &working(wk_id, kdomain(), key_id()))
+        .unwrap();
+    // DENY: a second lineage of either class in the same domain.
+    assert_eq!(
+        store.create_lineage(
+            &entry(32, T0),
+            &working(KeyId::from_bytes(id16(0x6f)).unwrap(), kdomain(), key_id())
+        ),
+        Err(StoreError::Conflict("one lineage per key domain"))
+    );
+    assert_eq!(
+        store.create_lineage(
+            &entry(32, T0),
+            &LineageCreate {
+                key_id: KeyId::from_bytes(id16(0x6c)).unwrap(),
+                domain: kdomain(),
+                class: KeyClass::Kek,
+                parent: None,
+                provider: provider(),
+                rotation: None,
+            }
+        ),
+        Err(StoreError::Conflict("one lineage per key domain"))
+    );
+    let wk = store
+        .add_version(
+            &entry(33, T0),
+            &scope(),
+            &wk_id,
+            &VersionCreate {
+                material: KeyMaterialRef::Software {
+                    blob: BLOB.to_vec(),
+                },
+                wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                wrapped_under: Some(kek),
+                export_permitted: true,
+            },
+        )
+        .unwrap();
+    let view = store.view(view_ctx(entry(34, T0))).unwrap();
+    assert_eq!(
+        view.current_version(&kdomain(), KeyClass::Kek).unwrap().key,
+        kek
+    );
+    assert_eq!(
+        view.current_version(&kdomain(), KeyClass::WorkingKey)
+            .unwrap()
+            .key,
+        wk
+    );
+    assert!(view.current_version(&mv, KeyClass::WorkingKey).is_none());
+    assert!(view.fault().is_none());
 }

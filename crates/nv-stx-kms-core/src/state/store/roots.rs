@@ -476,6 +476,146 @@ impl Store {
         Ok(made)
     }
 
+    /// Genesis only (S4.15 MV-a): the next version of working-key lineage `key_id` under `scope`, holding a fresh
+    /// 32-byte working key (`SystemRandom`, a locked slot; SEAM-22 INV-KMS-04) wrapped with `kms-kwp-ctx-v1` and its
+    /// `NXK1` 0x0302 context under the current `Active` version of the lineage's parent KEK, which is opened for this
+    /// call from its `Software` form under the namespace's NRK (opened as [`Store::add_genesis_kek_version`] opens it;
+    /// every slot is wiped on return). The version is `Active`, with `Software` material and `wrapped_under` the KEK
+    /// version, the form `nv-stx-kms` opens through CP-022 (`ProviderOperation::UnwrapWorkingKey`) for a
+    /// `leased-working-key` grant.
+    ///
+    /// # Errors
+    /// As [`Store::add_genesis_kek_version`]; `Invalid("class")` when `key_id` is not a working-key lineage;
+    /// `NotFound("parent")` when its KEK has no `Active` software version wrapped under the NRK.
+    pub fn add_genesis_working_key_version(
+        &self,
+        e: &super::EntryContext,
+        scope: &NamespaceScope,
+        key_id: &nv_stx_types::id::KeyId,
+        arr: &[u8; KEY_LEN],
+        export_permitted: bool,
+    ) -> Result<KeyRef, StoreError> {
+        let rtx = self.db.begin_read().map_err(io)?;
+        let get_raw = |f: Family, k: &[u8]| super::read_raw(&rtx, f, k);
+        let open =
+            |f: Family, k: Vec<u8>| -> Result<Option<Vec<u8>>, StoreError> { get_raw(f, &k) };
+        let authority: AuthorityRecord = match open(Family::Authority, super::authority_key())? {
+            Some(v) => self.open_value(&super::authority_key(), &v)?,
+            None => return Err(StoreError::NotFound("authority")),
+        };
+        let dkey = super::domain_key(scope);
+        let d: NamespaceKeyDomainRecord = match open(Family::Domain, dkey.clone())? {
+            Some(v) => self.open_value(&dkey, &v)?,
+            None => return Err(StoreError::NotFound("domain")),
+        };
+        let arr_generation = authority.officers.recovery_generation.get();
+        let rkey = namespace_escrow_key(scope, arr_generation);
+        let roots: NamespaceRootsRecord = match open(Family::NamespaceEscrow, rkey.clone())? {
+            Some(v) => self.open_value(&rkey, &v)?,
+            None => return Err(StoreError::NotFound("namespace roots")),
+        };
+        let lkey = super::lineage_key(scope, key_id);
+        let lineage: crate::state::records::KeyLineageRecord =
+            match open(Family::Lineage, lkey.clone())? {
+                Some(v) => self.open_value(&lkey, &v)?,
+                None => return Err(StoreError::NotFound("lineage")),
+            };
+        let (KeyClass::WorkingKey, Some(parent)) = (lineage.class, lineage.parent) else {
+            return Err(StoreError::Invalid("class"));
+        };
+        let pkey = super::lineage_key(scope, &parent);
+        let parent_lineage: crate::state::records::KeyLineageRecord =
+            match open(Family::Lineage, pkey.clone())? {
+                Some(v) => self.open_value(&pkey, &v)?,
+                None => return Err(StoreError::NotFound("parent")),
+            };
+        let kek_version = parent_lineage
+            .current_active
+            .ok_or(StoreError::NotFound("parent"))?;
+        let vkey = super::version_key(scope, &parent, kek_version.get());
+        let kek_rec: crate::state::records::KeyVersionRecord =
+            match open(Family::Version, vkey.clone())? {
+                Some(v) => self.open_value(&vkey, &v)?,
+                None => return Err(StoreError::NotFound("parent")),
+            };
+        drop(rtx);
+        if roots.nrk != d.nrk {
+            return Err(StoreError::Crypto);
+        }
+        let crate::state::records::KeyMaterialRef::Software { blob: kek_blob } = &kek_rec.material
+        else {
+            return Err(StoreError::NotFound("parent"));
+        };
+        if kek_rec.wrapped_under != Some(d.nrk) || kek_rec.key.domain() != &lineage.domain {
+            return Err(StoreError::NotFound("parent"));
+        }
+        let kek_ref = kek_rec.key;
+        let next = KeyRef::new(
+            self.authority,
+            lineage.domain,
+            *key_id,
+            lineage.next_version,
+        );
+        let me = id16(self.authority.as_bytes());
+        let slots = arena(4)?;
+        let alloc = || slots.alloc().map_err(|e| StoreError::Io(e.to_string()));
+        let (mut nsk, mut nrk, mut kek, mut wk) = (alloc()?, alloc()?, alloc()?, alloc()?);
+        let ectx = escrow_context(me, authority.epoch, scope, arr_generation);
+        open_into(
+            arr,
+            &ectx,
+            &roots.nsk.wrapped,
+            &roots.nsk.commitment,
+            &mut nsk,
+        )?;
+        let sctx = nrk_seal_context(me, &d);
+        nsk.expose(|n| open_into(n, &sctx, &roots.nrk_sealed, &roots.nrk_commitment, &mut nrk))
+            .ok_or(StoreError::Crypto)??;
+        drop(nsk);
+        let kctx = crate::custody::kek_wrap_context(&kek_ref, &d.nrk);
+        let opened = nrk
+            .expose(|r| {
+                let r: &[u8; KEY_LEN] = r.try_into().ok()?;
+                kek.fill(|out| kwp_ctx_v1_unwrap_into(r, &kctx, kek_blob, out).ok())
+                    .flatten()
+            })
+            .flatten()
+            .ok_or(StoreError::Crypto)?;
+        drop(nrk);
+        if opened != KEY_LEN {
+            return Err(StoreError::Crypto);
+        }
+        // SEAM-22 INV-KMS-04: the working key is generated independently from the OS-backed generator
+        wk.fill(|b| self.rng.fill(b).ok())
+            .flatten()
+            .ok_or(StoreError::Crypto)?;
+        let wctx = crate::custody::working_key_wrap_context(&next, &kek_ref);
+        // SEAM-15 OD-KEY-23: the KWP key schedule derived from the KEK lives in aws-lc's memory for the call
+        let blob = kek
+            .expose(|k| {
+                let k: &[u8; KEY_LEN] = k.try_into().ok()?;
+                wk.expose(|w| kwp_ctx_v1_wrap(k, &wctx, w).ok()).flatten()
+            })
+            .flatten()
+            .ok_or(StoreError::Crypto)?;
+        drop((kek, wk));
+        let made = self.add_version(
+            e,
+            scope,
+            key_id,
+            &super::VersionCreate {
+                material: crate::state::records::KeyMaterialRef::Software { blob },
+                wrap_alg: crate::custody::KMS_KWP_CTX_V1,
+                wrapped_under: Some(kek_ref),
+                export_permitted,
+            },
+        )?;
+        if made != next {
+            return Err(StoreError::Invalid("genesis version reference"));
+        }
+        Ok(made)
+    }
+
     /// The family-0x15 record of `scope` under ARR generation `arr_generation` (tests and the backup path read it;
     /// it holds no plain secret).
     ///
