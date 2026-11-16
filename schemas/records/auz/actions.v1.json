@@ -43,6 +43,16 @@
       "min_assurance": 1,
       "separation_of_duties": false,
       "data_access": false
+    },
+    {
+      "id": "mgmt:system.ingress_groups.read",
+      "plane": "mgmt",
+      "scope_kind": "system",
+      "system_only": true,
+      "requires_reason": false,
+      "min_assurance": 1,
+      "separation_of_duties": false,
+      "data_access": false
     }
   ]
 }

@@ -1904,7 +1904,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
-    // the verifier and the bearer presented, for the racks route's one re-resolve after a STALE evaluate (S4.21)
+    // the verifier and the bearer presented, for the racks route's (S4.21) and a System row's (S5.8 part H) one
+    // re-resolve after a STALE evaluate
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
 ) -> Answer {
     let (if_match, idempotency_key) = (
@@ -2014,6 +2015,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
         ));
     };
+    // S5.8 slice 1 part H: the query string, read only by a System row against its query schema
+    let query = rq.target.split_once('?').map(|(_, q)| q.to_owned());
     let (session, request, path) = (*session, *request, path.to_owned());
     let params: Vec<(&'static str, String)> =
         params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
@@ -2033,8 +2036,16 @@ async fn cluster_route<S: AsyncRead + Unpin>(
                     .map(Option::as_deref)
                     .map_err(|_| ()),
                 body: &rq.body,
+                query: query.as_deref(),
             };
-            dispatcher.run(&session, &input, &request)
+            // a System row's one re-resolve after a STALE evaluate (as the racks route's)
+            let (verifier, presented) = reverify;
+            dispatcher.run(
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
         })
     })
     .await;
@@ -2054,6 +2065,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         }
         Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
         Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
+        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
         Ok(Err(Refused::Unknown(fingerprint))) => Answer::Refused(Refusal::Problem {
             code: err::ERR_OUTCOME_UNKNOWN,
             status: None,
@@ -2111,6 +2124,7 @@ async fn racks_route(
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
                 body: &[],
+                query: None,
             };
             let (verifier, presented) = reverify;
             let reresolve = || verifier.reverify(presented.as_deref(), &request);
@@ -2152,6 +2166,8 @@ async fn racks_route(
         }
         Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
         Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
+        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
         Ok(Err(Refused::Unknown(_))) | Err(_) => {
             tracing::warn!(
                 f.status = 503,
