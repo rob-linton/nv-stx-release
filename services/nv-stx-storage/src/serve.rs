@@ -1008,6 +1008,18 @@ pub(crate) async fn product_prestart(
                         .bootstrap
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
+                    // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
+                    // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
+                    |h| {
+                        #[cfg(all(feature = "dev-gate", feature = "provider-cp-018"))]
+                        let h = h.with_repository_reader(
+                            e.repository_reader(),
+                            cfg.cp018_provider.map(crate::meta_serve::cp018_providers),
+                        );
+                        #[cfg(all(feature = "dev-gate", not(feature = "provider-cp-018")))]
+                        let h = h.with_repository_reader(e.repository_reader(), None);
+                        h
+                    },
                 );
                 // option (A): the META host's object reads wait for this server's start-time crash replay
                 host.set_replay_gate(e.replay_gate());
