@@ -22,9 +22,9 @@ use rustix::termios::{self, LocalModes, OptionalActions, Termios};
 
 use super::{MAX_PASSWORD_FILE, Wiped};
 
-/// The refusal of a `login` with no `--password-file` whose stdin is not a terminal.
-pub(crate) const NOT_A_TERMINAL: &str = "no --password-file and stdin is not a terminal: give --password-file <path> (a \
-     regular 0600 file you own), or run login on a terminal to be prompted with echo off";
+/// The refusal of a `login --password-prompt` whose stdin is not a terminal.
+pub(crate) const NOT_A_TERMINAL: &str = "--password-prompt and stdin is not a terminal: give --password-file <path> (a \
+     regular 0600 file you own) or --password-ssm <parameter>, or run login on a terminal to be prompted with echo off";
 
 /// The prompt written to stderr.
 pub(crate) const PROMPT: &str = "Password: ";

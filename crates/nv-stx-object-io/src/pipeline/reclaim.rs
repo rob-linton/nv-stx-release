@@ -58,8 +58,8 @@ use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
     ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
-    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, TxnOptions, VersionReleaseRowKey,
-    Versioned, commit_placed,
+    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, TxnOptions,
+    VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{
@@ -408,8 +408,28 @@ impl Obj<'_> {
     }
 }
 
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rule 3): a row a version still holds, `Protected` or
+/// `UnderProtected` (a lost member awaiting repair): retired exactly alike, so a DELETE never leaves an UnderProtected row
+/// behind, and a stripe with one is still live.
+fn held(state: i32) -> bool {
+    state == ProtectionState::Protected as i32 || state == ProtectionState::UnderProtected as i32
+}
+
 fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
     NvStxError::builder(code).origin(ORIGIN).build()
+}
+
+/// S4.12b M3 (SEAM-14 owner nv-stx7's ruling M1, 16 November 2026): a scrub context's scope
+/// ([`ScopePurpose::ParityScrub`]) never retires, sweeps, compacts or trims, whatever its caller decided.
+///
+/// # Errors
+/// `MD_SCOPE_VIOLATION` for a scrub scope.
+pub fn refuse_scrub(scope: &MetadataScope) -> Result<(), NvStxError> {
+    // SEAM-03 INV-MD-02: the scrub scope is read-only but for a repair's placement switch
+    if scope.purpose() == ScopePurpose::ParityScrub {
+        return Err(refuse(nv_stx_errors::md::MD_SCOPE_VIOLATION));
+    }
+    Ok(())
 }
 
 /// A scanned record's directory entry, found through its RecordOwner `0x2B` intent (D37 key layout K-2): the intent
@@ -424,8 +444,8 @@ async fn owned_entry<T: GuardedTxn>(
     Ok(owned_entry_keyed(txn, record, lock).await?.map(|(_, e)| e))
 }
 
-/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it).
-async fn owned_entry_keyed<T: GuardedTxn>(
+/// [`owned_entry`] with the grouped entry's key (S4.3 slice 2 writes the entry back under it; S4.12b R1a's repair too).
+pub(super) async fn owned_entry_keyed<T: GuardedTxn>(
     txn: &mut T,
     record: RecordId,
     lock: bool,
@@ -968,7 +988,7 @@ async fn stripe_parity<T: GuardedTxn>(
     records: &[RecordId],
     owners: &[RecordId],
 ) -> Result<StripeRows, NvStxError> {
-    use nv_stx_format::stripe::decode_stripe_descriptor;
+    use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::StripeDescriptorBody;
     use nv_stx_types::id::EcGroupId;
@@ -980,7 +1000,7 @@ async fn stripe_parity<T: GuardedTxn>(
     // the stripe an entry names, and whether the entry is still Protected
     let named = |row: Option<Versioned<RecordDirectoryEntry>>| {
         row.and_then(|r| {
-            let protected = r.record.protection_state == ProtectionState::Protected as i32;
+            let protected = held(r.record.protection_state);
             r.record.stripe.map(|s| (s.stripe_id, protected))
         })
     };
@@ -1025,7 +1045,10 @@ async fn stripe_parity<T: GuardedTxn>(
             }
             continue;
         };
-        let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
+        // S4.12b C2b-2: a sealed stripe's descriptor is v2 (tagged). Reclamation reads it as it reads a raw stripe's v1:
+        // from the metadata row this namespace's own publication wrote, freeing parity only when every data member is
+        // one of this group's records (below); the tag guards the read path, which hands out bytes
+        let Ok((d, _tag)) = decode_stripe_descriptor_authenticated(body.record.as_bytes()) else {
             parity_kept(raw, "the descriptor does not decode");
             continue;
         };
@@ -1106,9 +1129,7 @@ async fn drop_descriptors<M: MetadataAuthority>(
                     let row = txn
                         .get_for_update::<RecordDirectoryEntry>(&check.obj().directory(*r))
                         .await?;
-                    if row.is_some_and(|row| {
-                        row.record.protection_state == ProtectionState::Protected as i32
-                    }) {
+                    if row.is_some_and(|row| held(row.record.protection_state)) {
                         continue 'stripe;
                     }
                 }
@@ -1200,6 +1221,7 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let t0 = std::time::Instant::now();
     if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
         tracing::debug!(target: STEP, step = "retire-inline", inline_us = us_since(t0), rows = dropped, "io.reclaim: step");
@@ -1421,7 +1443,7 @@ async fn flip<M: MetadataAuthority>(
                 }
             };
             let Some(row) = row else { continue };
-            if row.record.protection_state != ProtectionState::Protected as i32 {
+            if !held(row.record.protection_state) {
                 continue;
             }
             let retiring = RecordDirectoryEntry {
@@ -2030,6 +2052,7 @@ pub async fn reclaim_upload<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     // q79 C8d (nv-stx's ruling (c)): another node may hold an answered, unpublished Complete of the upload, whose pinned
     // parts no metadata names yet: wait (`None`) before any locked read, so the gate's snapshot follows the barrier
     if live.remote_pending(scope, u.bucket).await {
@@ -2157,7 +2180,45 @@ pub struct CompactSegment {
 pub struct SweepPlan {
     pub dead: Vec<DeadSegment>,
     pub compact: Vec<CompactSegment>,
+    /// S4.12b R1e: the stripes this pass's scrub sample names (at most [`SCRUB_RECORDS_PER_PASS`] records looked up).
+    pub scrub: Vec<ScrubTarget>,
+    /// S4.12b R1e (XO M1): where the allocation's next pass starts its scrub sample ([`scrub_window`]).
+    pub scrub_next: usize,
 }
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026): one pass's scrub sample of an allocation's scanned `records` (file
+/// order): [`SCRUB_RECORDS_PER_PASS`] of them from the cursor `from`, wrapping, and the cursor the next pass starts
+/// from. Consecutive passes take consecutive windows, so every record is sampled within
+/// `records / SCRUB_RECORDS_PER_PASS` passes (rounded up) while the allocation's records stay as they are.
+#[must_use]
+pub fn scrub_window(records: &[RecordId], from: usize) -> (Vec<RecordId>, usize) {
+    let n = records.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let start = from % n;
+    let take = SCRUB_RECORDS_PER_PASS.min(n);
+    let out = records
+        .iter()
+        .cycle()
+        .skip(start)
+        .take(take)
+        .copied()
+        .collect();
+    (out, (start + take) % n)
+}
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026): one erasure-coded stripe a pass saw a member of, for the host's parity
+/// scrub (object-io `get::scrub_stripe`): the object its members' directory entries are grouped under, and the stripe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScrubTarget {
+    pub bucket: nv_stx_types::id::BucketId,
+    pub key: nv_stx_types::name::ObjectKey,
+    pub stripe: nv_stx_types::id::EcGroupId,
+}
+
+/// S4.12b R1e: the scanned records one pass looks up for its scrub sample ([`scrub_window`]).
+pub const SCRUB_RECORDS_PER_PASS: usize = 8;
 
 /// S4.3 slice 2: the most live records one compaction moves (their rows are switched in one transaction).
 pub const COMPACT_MAX_LIVE: usize = ROWS_PER_TXN;
@@ -2173,6 +2234,12 @@ pub const COMPACT_READS_PER_PASS: usize = 4096;
 /// copy live records into the same allocation.
 pub const COMPACTION_OPS: StoreOps = StoreOps::RECLAIM
     .union(StoreOps::RELOCATE)
+    .union(StoreOps::READ)
+    .union(StoreOps::WRITE);
+
+/// S4.12b M3 (nv-stx7's ruling M1): the store ops a member or copy repair needs (`rewrite_record`): RELOCATE with READ
+/// and WRITE, never RECLAIM. A scrub context's relocation scope carries these only, so its pool refuses every unlink.
+pub const REPAIR_OPS: StoreOps = StoreOps::RELOCATE
     .union(StoreOps::READ)
     .union(StoreOps::WRITE);
 
@@ -2247,15 +2314,38 @@ pub async fn plan_pass<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
 ) -> Result<SweepPlan, NvStxError> {
+    plan_pass_from(
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, 0,
+    )
+    .await
+}
+
+/// [`plan_pass`] with the allocation's scrub cursor `scrub_from` (S4.12b R1e, XO M1: the host keeps one per
+/// allocation and passes back [`SweepPlan::scrub_next`]).
+///
+/// # Errors
+/// As [`plan_pass`].
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the scrub cursor
+pub async fn plan_pass_from<M: MetadataAuthority, S: EncodedStore>(
+    md: &M,
+    store: &S,
+    scope: &MetadataScope,
+    read: &StoreScope,
+    now_ms: u64,
+    delay_ms: u64,
+    orphans: Option<Orphans<'_>>,
+    compact: bool,
+    scrub_from: usize,
+) -> Result<SweepPlan, NvStxError> {
     let floor = reclaim_floor(scope);
     plan_pass_floored(
-        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor,
+        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor, scrub_from,
     )
     .await
 }
 
 /// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
-#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor
+#[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor and the scrub cursor
 pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
     store: &S,
@@ -2266,6 +2356,7 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
     compact: bool,
     floor: Option<u64>,
+    scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
     // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
     // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
@@ -2286,6 +2377,43 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut absent = HashSet::new();
     let mut seen_moved = HashSet::new();
     let scanned = segments.len();
+    // S4.12b R1e (XO M1): the scrub sample, the window of SCRUB_RECORDS_PER_PASS records at the allocation's cursor,
+    // looked up for the stripe their entries name
+    let mut scrub: Vec<ScrubTarget> = Vec::new();
+    let all: Vec<RecordId> = segments
+        .iter()
+        .flat_map(|s| s.records.iter().map(|r| r.record_id))
+        .collect();
+    let (sample, scrub_next) = scrub_window(&all, scrub_from);
+    {
+        for record in sample {
+            let found = match owned_entry_keyed(&mut txn, record, false).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            let Some((key, row)) = found else {
+                continue;
+            };
+            let stripe = row
+                .record
+                .stripe
+                .as_ref()
+                .and_then(|s| <[u8; 16]>::try_from(s.stripe_id.as_slice()).ok())
+                .and_then(|b| nv_stx_types::id::EcGroupId::from_bytes(b).ok());
+            if let Some(stripe) = stripe
+                && !scrub.iter().any(|t| t.stripe == stripe)
+            {
+                scrub.push(ScrubTarget {
+                    bucket: key.bucket,
+                    key: key.key,
+                    stripe,
+                });
+            }
+        }
+    }
     for seg in segments {
         if !seg.clean {
             // per pass, never a mark: every tick rescans every segment (cp-014 `scan_blocking` keeps no state), so a
@@ -2432,6 +2560,8 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     Ok(SweepPlan {
         dead: out,
         compact: compacts,
+        scrub,
+        scrub_next,
     })
 }
 
@@ -2454,6 +2584,7 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
+    refuse_scrub(scope)?;
     let floor = reclaim_floor(scope);
     apply_sweep_floored(
         md,
@@ -2574,6 +2705,7 @@ pub async fn apply_compaction<M: MetadataAuthority, S: EncodedStore>(
     c: &CompactSegment,
     mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     if c.live.is_empty() || c.live.len() > COMPACT_MAX_LIVE {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -2726,6 +2858,7 @@ pub async fn retire_staged_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.is_live(c.lease) {
         return Ok(None);
     }
@@ -2911,6 +3044,7 @@ pub async fn retire_replaced_part<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match replaced_part_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -3482,6 +3616,7 @@ pub async fn retire_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     match part_pages_step(md, scope, p, live, now_ms, &mut mint).await? {
         Step::Wait => Ok(None),
         Step::Named => Ok(Some(0)),
@@ -3603,6 +3738,7 @@ pub async fn retire_answered_part_pages<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Option<usize>, NvStxError> {
+    refuse_scrub(scope)?;
     if live.completes_pending(p.upload) || live.remote_pending(scope, p.bucket).await {
         return Ok(None);
     }
@@ -3709,6 +3845,7 @@ pub async fn retire_answered_chunks<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    refuse_scrub(scope)?;
     let check = Recheck::Answered(c, commit);
     let records = {
         let mut txn = md
@@ -3797,6 +3934,7 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Consumed, NvStxError> {
+    refuse_scrub(scope)?;
     let ck = OutboxConsumerKey {
         consumer_id: RECLAIM_CONSUMER.into(),
         partition,
@@ -4154,6 +4292,7 @@ pub async fn trim_outbox<M: MetadataAuthority>(
     now_ns: i64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<Trimmed, NvStxError> {
+    refuse_scrub(scope)?;
     let cutoff = now_ns.saturating_sub(OUTBOX_RETENTION_NS);
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))

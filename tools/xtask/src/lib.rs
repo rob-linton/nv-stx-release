@@ -80,8 +80,16 @@ const USAGE: &str = "usage: cargo xtask <command>
                                     (§3.21, INV-WS-58)
   codegen [--check]                 regenerate / verify committed generated code (§3.17)
   consumers SYMBOL                  tests and reverse dependencies for a verification manifest
+  consumers --since REV             the regression consumers a branch must rerun (§3.21)
   coverage-check                    API coverage manifest drift (rules owned by SEAM-17)
-  evidence validate PATH            validate build records and verification manifests (§3.20)
+  evidence validate PATH [--since REV]
+                                    validate build records and verification manifests (§3.20); with --since,
+                                    a manifest must rerun every consumer `consumers --since REV` lists (WP-D3-01)
+  evidence validate --gate production PATH
+                                    also refuse any run record that cannot stand for a production-gate CT (WP-D4-02)
+  evidence nodata [PATH]            NO DATA and harness-failure runs, listed per gate (default evidence/runs; WP-D4-02)
+  evidence matrix [PATH]            the qualification matrix, CT x profile x gate x outcome, as tab-separated rows
+                                    with outcome counts per gate (default evidence/runs; WP-D4-02 task 5)
   dist -p PKG [--bin BIN] [--target T] [--profile release|dev] --builder-kind KIND [--builder-image ID]
        [--source-revision REV] [--artifact-class card|ws] [--deployment-profile bluefield|generic-host]
        [--features F] [--no-default-features] [-j N]
@@ -230,7 +238,35 @@ pub fn run(args: &[String]) -> Result<bool> {
         },
         Some("coverage-check") => coverage::run(&root),
         Some("evidence") if args.get(1).map(String::as_str) == Some("validate") => {
-            evidence::run(&root, args.get(2).map_or("evidence", String::as_str))
+            // WP-D3-01: `evidence validate PATH --since REV` (no gate); otherwise WP-D4-02's
+            // `evidence validate [--gate production] [PATH]`, the gate before or after the path
+            if let Some(i) = args.iter().position(|a| a == "--since") {
+                let Some(rev) = args.get(i + 1).filter(|r| !r.starts_with('-')) else {
+                    bail!("evidence validate PATH --since needs one REV")
+                };
+                let rest: Vec<String> = args[2..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| j + 2 != i && j + 2 != i + 1)
+                    .map(|(_, a)| a.clone())
+                    .collect();
+                let (gate, path) = evidence::validate_args(&rest)?;
+                if gate.is_some() {
+                    bail!("evidence validate: --since and --gate are not combined");
+                }
+                evidence::run_since(&root, &path, rev)
+            } else {
+                let (gate, path) = evidence::validate_args(&args[2..])?;
+                evidence::run_gate(&root, &path, gate)
+            }
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("nodata") => {
+            // WP-D4-02 task 6: the per-gate list of NO DATA and harness-failure runs
+            evidence::run_nodata(&root, &args[2..])
+        }
+        Some("evidence") if args.get(1).map(String::as_str) == Some("matrix") => {
+            // WP-D4-02 task 5: the qualification matrix (CT x profile x gate x outcome)
+            evidence::run_matrix(&root, &args[2..])
         }
         Some("dist") => {
             let Some(package) = flag(args, "-p") else {

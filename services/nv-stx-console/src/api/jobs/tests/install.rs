@@ -134,6 +134,7 @@ impl InstallCard {
             operation: Operation::from_record(&record, true).unwrap(),
             warnings: vec![plugin_change_warning()],
             revision: None,
+            state: None,
         };
         self.ops.push(Op {
             record,
@@ -278,11 +279,11 @@ impl Card {
                     if req.check().is_err() {
                         return refusal(mgt::MGT_FIELD_INVALID);
                     }
-                    let current = card
-                        .generations
-                        .get(&req.target_instance)
-                        .copied()
-                        .unwrap_or(0);
+                    // the console's install jobs always name the hosted instance
+                    let Some(target_instance) = req.target_instance.clone() else {
+                        return refusal(mgt::MGT_FIELD_INVALID);
+                    };
+                    let current = card.generations.get(&target_instance).copied().unwrap_or(0);
                     if req.expected_generation.get() != current {
                         return refusal(dep::DEP_GENERATION_CONFLICT);
                     }
@@ -292,21 +293,21 @@ impl Card {
                     let id = match card
                         .installations
                         .iter()
-                        .find(|i| i.instance == req.target_instance)
+                        .find(|i| i.instance == target_instance)
                     {
                         Some(i) => i.id.clone(),
                         None => {
                             let id = InstallationId::from_bytes(card.mint()).unwrap().to_text();
                             card.installations.push(Inst {
                                 id: id.clone(),
-                                instance: req.target_instance.clone(),
+                                instance: target_instance.clone(),
                                 revision: 1,
                                 desired_state: "enabled",
                             });
                             id
                         }
                     };
-                    let effect = Effect::Generation(req.target_instance.clone(), current + 1);
+                    let effect = Effect::Generation(target_instance.clone(), current + 1);
                     located(&card.start(&key, &op.body, &id, effect))
                 }
                 ("PATCH", path) => {
