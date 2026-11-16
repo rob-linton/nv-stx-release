@@ -943,6 +943,20 @@ fn identify_names_the_command() {
         id(&["login", "--username", "a"], true),
         Some("login.console")
     );
+    assert_eq!(
+        id(
+            &[
+                "login",
+                "--authority",
+                "cluster",
+                "--username",
+                "a",
+                "--password-prompt"
+            ],
+            false
+        ),
+        Some("login.cluster")
+    );
     assert_eq!(id(&["node", "claim-info"], false), Some("node.claim-info"));
     assert_eq!(id(&["no", "such"], false), None);
 }

@@ -970,6 +970,23 @@ fn cli_calls_resolve_to_their_operations() {
                 bucket_id: bucket_id_text(),
             }),
         ),
+        // S4.21: the snapshot's GET; the watch builds its own head, the same one racks::watch sends
+        (
+            "racks snapshot",
+            get(Command::RacksSnapshot {
+                namespace: namespace_text(),
+            }),
+        ),
+        (
+            "racks watch",
+            get_request(
+                &super::racks::stream_path(&namespace_text()),
+                "h:1",
+                None,
+                "t",
+            )
+            .unwrap(),
+        ),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",

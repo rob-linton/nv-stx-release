@@ -15,8 +15,8 @@ use serde_json::{Value as Json, json};
 
 use super::contract::{self, ALLOWLIST, Allow, Reason, Served, Source};
 use super::{
-    Arg, ArgKind, COMMANDS, Command, Op, RESULT_SCHEMAS, SCHEMA_ID, Transport, VALUES, cli,
-    push_arg, schema_json,
+    Arg, ArgKind, Authority, COMMANDS, Command, Op, RESULT_SCHEMAS, SCHEMA_ID, Transport, VALUES,
+    cli, push_arg, schema_json,
 };
 use crate::profile::{self, Invocation};
 
@@ -111,14 +111,16 @@ impl ProfileDir {
             std::env::temp_dir().join(format!("nv-stxctl-commands-{tag}-{}", std::process::id()));
         let conf = dir.join("nv-stxctl");
         std::fs::create_dir_all(&conf).unwrap();
-        // S2.19 slice 2: both profiles name the operator host's SSM helper, which `--password-ssm` needs
+        // S2.19 slice 2: every profile names the operator host's SSM helper, which `--password-ssm` needs
         std::fs::write(
             conf.join("config.toml"),
             "version = 1\n\n[profiles.lab]\nauthority = \"node\"\nendpoint = \"https://10.0.0.5:7443\"\n\
              ca_file = \"/etc/nv-stx/lab-mk.pem\"\nssm_helper = \"/opt/ops/ssm-secrets.py\"\n\n\
              [profiles.con]\nauthority = \"console\"\nendpoint = \"https://console.example:8443\"\n\
              pin = \"sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\"\n\
-             ssm_helper = \"/opt/ops/ssm-secrets.py\"\n",
+             ssm_helper = \"/opt/ops/ssm-secrets.py\"\n\n\
+             [profiles.clu]\nauthority = \"cluster\"\nendpoint = \"https://10.0.0.5:7444\"\n\
+             ca_file = \"/etc/nv-stx/lab-mk.pem\"\nssm_helper = \"/opt/ops/ssm-secrets.py\"\n",
         )
         .unwrap();
         Self(dir)
@@ -148,7 +150,11 @@ fn parse(c: &Command, argv: &[&str], profiles: &ProfileDir) -> Result<(), String
             let console = c.transport == Transport::Console;
             // S2.19 slice 2: `--password-ssm` needs a profile's ssm_helper, so it parses under one
             if argv.contains(&"--password-ssm") {
-                let name = if console { "con" } else { "lab" };
+                let name = match (console, c.authority) {
+                    (true, _) => "con",
+                    (false, Authority::Cluster) => "clu",
+                    (false, _) => "lab",
+                };
                 let full = prefixed(&[
                     "--profile",
                     name,

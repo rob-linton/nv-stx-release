@@ -24,6 +24,25 @@ const fn node(
     )
 }
 
+/// A cluster-authority command (S4.21): the node transport to `agent.mgmt.cluster`, with `--authority cluster`.
+const fn cluster(
+    id: &'static str,
+    words: &'static [&'static str],
+    ops: &'static [Op],
+    args: &'static [Arg],
+    summary: &'static str,
+) -> Command {
+    with(
+        id,
+        words,
+        Authority::Cluster,
+        Transport::Mgmt,
+        ops,
+        args,
+        summary,
+    )
+}
+
 /// A console command.
 const fn console(
     id: &'static str,
@@ -123,6 +142,8 @@ impl Command {
 use Socket::{Admin as AdminLocal, Mgmt as MgmtLocal, Recovery as RecoveryLocal};
 
 const KEY: Arg = Arg::opt("--idempotency-key", "idempotency_key");
+/// A cluster command's authority: the flag, or a cluster profile (which the flag may only confirm).
+const CLUSTER: Arg = Arg::req("--authority", "authority_cluster");
 const NODE_OPT: Arg = Arg::opt("--node", "node_id");
 const SOCKET: Arg = Arg::opt("--socket", "socket_path");
 const TOKEN: Arg = Arg::opt("--token-file", "secret_file");
@@ -690,6 +711,68 @@ pub(crate) const COMMANDS: &[Command] = &[
             Arg::req("--key-file", "secret_file"),
         ],
         "A ref-keypair session: the challenge signed with the Ed25519 key in the 0600 file.",
+    ),
+    cluster(
+        "login.cluster",
+        &["login"],
+        &[R("auth.sessions.create")],
+        &[
+            CLUSTER,
+            Arg::req("--username", "login"),
+            Arg::opt("--password-file", "secret_file").cond(),
+            Arg::opt("--password-ssm", "ssm_parameter").cond(),
+            Arg::switch("--password-prompt").cond(),
+        ],
+        "A cluster-realm session on agent.mgmt.cluster; the access token goes to the token file (0600). The \
+         password comes from exactly one source, as for the node login (S2.19 slice 2: no default source).",
+    )
+    .ex(&[
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-file",
+            "/var/tmp/nv-stxctl-example.secret",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-ssm",
+            "/nottracked/example/password",
+        ],
+        &[
+            "login",
+            "--authority",
+            "cluster",
+            "--username",
+            "admin",
+            "--password-prompt",
+        ],
+    ]),
+    // S4.21: the namespace's reliable rack view, cluster authority only (SEAM-18 L1705)
+    cluster(
+        "racks.snapshot",
+        &["racks", "snapshot"],
+        &[R("namespaces.observability.racks.read")],
+        &[CLUSTER, Arg::req("--namespace", "namespace_id")],
+        "A namespace's reliable rack view: baseline age and the fast channel apart, each edge's own rate.",
+    ),
+    cluster(
+        "racks.watch",
+        &["racks", "watch"],
+        &[R("namespaces.observability.racks.stream")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::opt("--count", "event_count"),
+            Arg::opt("--duration", "stream_seconds"),
+        ],
+        "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
     ),
     node(
         "logout",
@@ -1841,6 +1924,7 @@ pub(crate) const VALUES: &[Value] = &[
         "a /v1/ path with an optional query, at most 2048 bytes",
         "/v1/openapi.json",
     ),
+    v("authority_cluster", "cluster", "cluster"),
     v("authority_console", "console", "console"),
     v("authority_node", "node", "node"),
     v(
@@ -1900,6 +1984,7 @@ pub(crate) const VALUES: &[Value] = &[
         "an artifact digest, sha256: and 64 lowercase hex digits",
         "sha256:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
     ),
+    v("event_count", "baseline events, 1..=1000 (default 10)", "5"),
     v("facet", "a search facet field", "content_type"),
     v(
         "failpoint",
