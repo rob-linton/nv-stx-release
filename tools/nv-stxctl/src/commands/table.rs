@@ -2203,6 +2203,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
     ("tenants.usage.get", "UsageView"),
+    ("system.ingress_groups.get", "IngressGroupView"),
+    (
+        "system.ingress_groups.frontend_config",
+        "FrontendConfigView",
+    ),
 ];
 
 /// A value form.
