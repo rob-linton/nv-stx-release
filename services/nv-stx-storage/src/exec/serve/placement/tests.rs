@@ -13,18 +13,18 @@ use nv_stx_errors::{NvStxError, err, pf};
 
 use super::*;
 
-const GIB: u64 = 1 << 30;
+pub(in crate::exec::serve) const GIB: u64 = 1 << 30;
 const POOL: OpaquePoolRef = OpaquePoolRef::new([0x0b; 16]);
 const TENANT: [u8; 16] = [0x70; 16];
 
-fn node() -> NodeId {
+pub(in crate::exec::serve) fn node() -> NodeId {
     NodeId::from_bytes([1; 16]).unwrap()
 }
 
 /// A 100 GiB disk whose free bytes the test sets, counting every capacity read.
-struct Disk {
-    free: Arc<AtomicU64>,
-    reads: Arc<AtomicUsize>,
+pub(in crate::exec::serve) struct Disk {
+    pub(in crate::exec::serve) free: Arc<AtomicU64>,
+    pub(in crate::exec::serve) reads: Arc<AtomicUsize>,
 }
 
 impl Capacity for Disk {
@@ -115,7 +115,7 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
 }
 
 /// 100 GiB with 20 GiB free is exactly at the 80% high-water, so one more record passes it.
-const AT_HIGH_WATER: u64 = 20 * GIB;
+pub(in crate::exec::serve) const AT_HIGH_WATER: u64 = 20 * GIB;
 
 #[test]
 fn the_local_dev_pool_takes_writes_and_reports_no_ha() {

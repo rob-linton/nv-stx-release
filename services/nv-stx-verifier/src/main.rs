@@ -119,6 +119,13 @@ fn serve_main(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::from(exit::OK),
         Err(e) => {
             tracing::error!(reason = %e, "nv-stx-verifier serve stopped");
+            // no tracing subscriber is installed (above), so the reason also goes to stderr, one line: a failed bind
+            // was otherwise a silent exit 78 (train 050803Z, the kms_relay e2e "exited before binding" with no log)
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "nv-stx-verifier serve stopped: {e}"
+            );
             ExitCode::from(exit::CONFIG)
         }
     }

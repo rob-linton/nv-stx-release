@@ -491,13 +491,18 @@
       },
       "InstallationAccepted": {
         "additionalProperties": false,
-        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "description": "The 202 of POST /v1/system/plugin-installations for a provider release, and its 201 for a plugin release (SEAM-17 §3.14.3; S2.7 3e B1): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "revision": {
             "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer",
             "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          },
+          "state": {
+            "description": "A plugin create's 201 only (S2.7 3e B1): installed, the staged release, never activated (plugin). Absent on a provider create's 202 and on the PATCH's answer",
+            "enum": ["installed"],
             "type": "string"
           },
           "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
@@ -507,7 +512,7 @@
       },
       "InstallationCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance is required exactly when the staged release is a provider and must then be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); a plugin release takes none, and one present is validation_failed naming target_instance, as is a provider release without one (S2.7 3e B1); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation, and always \"0\" for a plugin, which is never activated), below 2^53 - 1. A provider create answers 202 (activation follows); a plugin create answers 201 with state installed, no target_instance and the installation's path as Location, and queues the release's install only",
         "properties": {
           "desired_state": { "type": "string" },
           "expected_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
@@ -523,9 +528,13 @@
             "type": "object"
           },
           "resources": { "description": "Refused (unsupported_feature)" },
-          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+          "target_instance": {
+            "description": "A provider release's hosted instance; absent for a plugin release (S2.7 3e B1)",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          }
         },
-        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "required": ["release", "expected_generation", "desired_state"],
         "type": "object"
       },
       "InstallationPatch": {
@@ -549,7 +558,8 @@
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -576,7 +586,8 @@
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -597,7 +608,7 @@
       },
       "InstallationView": {
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
         "properties": {
           "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "dep_code": {
@@ -623,19 +634,23 @@
             "type": "string"
           },
           "state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "state_reason": {
-            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)",
-            "enum": ["pending_unit_edge", "release_kept_reclaim_pending"],
+            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a); install_pending for an installed plugin installation while its create's operation has not settled (the helper's InstallRelease has not answered; S2.7 3e B1), absent once it succeeded",
+            "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"],
             "type": "string"
           },
-          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+          "target_instance": {
+            "description": "The hosted provider instance; absent for a plugin installation (S2.7 3e B1)",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          }
         },
         "required": [
           "installation_id",
-          "target_instance",
           "artifact_digest",
           "generation",
           "state",
@@ -2110,7 +2125,8 @@
                         "installation_id": { "type": "string" },
                         "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
                         "state": {
-                          "enum": ["activating", "active", "failed", "removed", "revoked"],
+                          "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+                          "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
                           "type": "string"
                         }
                       },
@@ -5235,10 +5251,10 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
             },
-            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning. A plugin release's create answers 201 with the same body plus state installed (S2.7 3e B1)",
             "headers": {
               "Location": {
-                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "description": "the operation's URL, `/v1/operations/{operation_id}`; on a plugin create's 201, the installation's URL, `/v1/system/plugin-installations/{installation_id}`",
                 "schema": { "type": "string" }
               }
             }
@@ -5253,7 +5269,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A core, service, native-dependency or profile artifact is validation_failed naming release.artifact_digest before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. S2.7 3e B1: target_instance is required exactly when the staged release is a provider; a plugin release takes none (present, or absent for a provider, is validation_failed naming target_instance) and expects generation \"0\". A plugin create journals one batch (0x8032 payload_version 5 installed, the operation, its ext.installation.installed audit record, kind 0x00080011) and answers 201 with state installed, no target_instance and Location the installation's path; the helper's InstallRelease alone then runs (never ActivateGeneration, never a provider unit), its release kept at releases/<hex>/, ending in the operation succeeded, or failed with a version-5 failed record; until the operation settles the view's state_reason is install_pending. Needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.plugin_installations.create",
         "x-nv-stx-async": "plugin_installation",
         "x-nv-stx-authority": ["node"],
@@ -5336,7 +5352,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it (release_kept_reclaim_pending once removed; install_pending while an installed plugin installation's create has not settled), and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
         "x-nv-stx-action": "mgmt:system.plugin_installations.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,
