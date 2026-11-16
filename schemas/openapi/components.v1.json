@@ -576,6 +576,20 @@
           "resources": { "description": "Refused (unsupported_feature)" }
         }
       },
+      "ResourceOwnershipChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26; S4.13 slice 5b): nv-stx-mgmt-api `ownership::parse_change`, one change per request. assign: kind (the selector's kind name, network-function or sub-function), resource (a fn/ or sf/ selector, SEAM-26 §3.2) and owner. delegate: resource, grantee and rights (observe, use or own) for the record's owner. An owner or grantee is a well-known owner name (nv-stx, operator-manual, platform-os) or a decimal owner id 1..65534. release, transfer, revoke and resolve, and the allocate and operate rights, are unsupported_feature; an unknown member, word or malformed field is the field problem naming it",
+        "required": ["change"],
+        "properties": {
+          "change": { "type": "string", "enum": ["assign", "delegate", "release", "transfer", "revoke", "resolve"] },
+          "kind": { "type": "string", "enum": ["network-function", "sub-function"] },
+          "resource": { "type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[!-~]+$" },
+          "owner": { "type": "string", "pattern": "^(nv-stx|operator-manual|platform-os|[1-9][0-9]{0,4})$" },
+          "grantee": { "type": "string", "pattern": "^(nv-stx|operator-manual|platform-os|[1-9][0-9]{0,4})$" },
+          "rights": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      },
       "InstallationPatch": {
         "type": "object",
         "additionalProperties": false,
@@ -1158,8 +1172,8 @@
       },
       "NodeAccelerators": {
         "type": "object",
-        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
-        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. ownership (S4.13 slice 5b): the word absent without a report, else one row per device storage holds open under an ownership proof (SEAM-26 §3.8: its function delegated use to nv-stx in the agent's registry), naming the function's owner, the registry and record generations (decimal strings) and the delegation's id and version; an unclaimed device has no row, so unknown is never shown as unowned. Display only. A response view: clients ignore members they do not know",
+        "required": ["schema", "node_id", "state", "engines", "counters", "report", "ownership"],
         "properties": {
           "schema": { "type": "string", "enum": ["nv-stx.mgmt.node-accelerators/1"] },
           "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -1183,7 +1197,29 @@
             ]
           },
           "counters": { "type": "string", "enum": ["absent"] },
-          "report": { "type": ["object", "null"] }
+          "report": { "type": ["object", "null"] },
+          "ownership": {
+            "oneOf": [
+              { "type": "string", "enum": ["absent"] },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["device", "function", "owner_id", "owner_name", "registry_generation", "generation", "delegation_id", "delegation_version"],
+                  "properties": {
+                    "device": { "type": "string" },
+                    "function": { "type": "string", "pattern": "^(fn|sf)/" },
+                    "owner_id": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "owner_name": { "type": ["string", "null"] },
+                    "registry_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "delegation_id": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+                    "delegation_version": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
+                  }
+                }
+              }
+            ]
+          }
         }
       },
       "NodeInventory": {

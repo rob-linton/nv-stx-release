@@ -15,6 +15,10 @@
 //! - **Capability pair** (S4.13 slice 1). `CapabilityQuery` and `CapabilityReport` decode and re-encode byte for byte;
 //!   every `capability` case is checked with `check_capability_report`, `ok` passing (explicit absent, observed) and
 //!   `reject` refused with the named refusal.
+//! - **Ownership view** (S4.13 slice 5; SEAM-26 §3.6). `OwnershipView` (tag 14) and a `CapabilityReport` with a
+//!   claimed device decode and re-encode byte for byte; every `ownership_view` case is checked with
+//!   `check_ownership_view`, and the claim cases with `check_capability_report` (a claim in the absent answer, on a
+//!   non-function or twice on one device is refused).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -30,12 +34,14 @@ use std::path::PathBuf;
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_mgmt_api::scc::{
     CAP_DEV_FAULTS_V1, CAP_KMS_ADMIN_V1, CapabilityAnswer, CapabilityQuery, CapabilityRefusal,
-    CapabilityReport, DispatchOrigin, FaultResult, FaultState, HOST_METHOD_METADATA_DISPATCH,
-    HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin, KmsAdminResult, MAX_PACKET_BYTES, Origin,
-    OriginFrom, ProductDispatch, ProductDispatchResult, ProviderOrigin, Role, ScBody, ScMessage,
-    SccRefusal, StorageDiscoveryEntry, StorageDiscoveryQuery, StorageDiscoveryReport,
-    check_capability_report, check_hello, check_hello_ack, check_origin, decode_packet,
-    encode_packet, may_product_dispatch, may_relay_dev_faults, may_relay_kms_admin,
+    CapabilityReport, DeviceClaim, DispatchOrigin, FaultResult, FaultState,
+    HOST_METHOD_METADATA_DISPATCH, HandlerRole, Hello, HelloAck, HostOrigin, KmsAdmin,
+    KmsAdminResult, MAX_PACKET_BYTES, Origin, OriginFrom, OwnerRefEntry, OwnershipView,
+    ProductDispatch, ProductDispatchResult, ProviderOrigin, RIGHTS_OBSERVE, RIGHTS_USE, Role,
+    STATE_ACTIVE, ScBody, ScMessage, SccRefusal, StorageDiscoveryEntry, StorageDiscoveryQuery,
+    StorageDiscoveryReport, ViewRefusal, check_capability_report, check_hello, check_hello_ack,
+    check_origin, check_ownership_view, decode_packet, encode_packet, may_product_dispatch,
+    may_relay_dev_faults, may_relay_kms_admin,
 };
 use prost::Message as _;
 
@@ -212,10 +218,26 @@ fn expected_body(name: &str) -> ScBody {
             report_json: REPORT.to_vec(),
             provider_generation: 1,
             reported_at_ms: AT_MS,
+            claims: Vec::new(),
         }),
         "hello-ack-storage-capability" => ScBody::HelloAck(ack(
             Role::Storage,
             &["mgmt-handler.v1:metadata", "capability-report.v1"],
+        )),
+        "ownership-view" => ScBody::OwnershipView(view()),
+        "ownership-view-empty" => ScBody::OwnershipView(OwnershipView {
+            registry_generation: 1,
+            entries: Vec::new(),
+        }),
+        "capability-report-claimed" => ScBody::CapabilityReport(CapabilityReport {
+            report_json: REPORT.to_vec(),
+            provider_generation: 1,
+            reported_at_ms: AT_MS,
+            claims: vec![claim()],
+        }),
+        "hello-ack-storage-ownership" => ScBody::HelloAck(ack(
+            Role::Storage,
+            &["capability-report.v1", "ownership-view.v1"],
         )),
         other => panic!("no expected value for ok case {other}"),
     }
@@ -234,10 +256,82 @@ fn expected_capability(name: &str) -> Result<CapabilityAnswer, CapabilityRefusal
             report_json: REPORT.to_vec(),
             provider_generation: 7,
             reported_at_ms: AT_MS,
+            claims: Vec::new(),
         }),
         "cap-report-gen-zero" => Err(CapabilityRefusal::GenerationZero),
         "cap-gen-without-report" => Err(CapabilityRefusal::ReportWithoutGeneration),
+        "cap-observed-claimed" => Ok(CapabilityAnswer::Observed {
+            report_json: REPORT.to_vec(),
+            provider_generation: 1,
+            reported_at_ms: AT_MS,
+            claims: vec![claim()],
+        }),
+        "cap-absent-with-claim" => Err(CapabilityRefusal::ClaimsWithoutReport),
+        "cap-claim-not-a-function" => Err(CapabilityRefusal::ClaimMalformed { index: 0 }),
+        "cap-claim-twice" => Err(CapabilityRefusal::ClaimMalformed { index: 1 }),
         other => panic!("no expected capability answer for {other}"),
+    }
+}
+
+/// The reference's claim: mlx5_0 on fn/0000:03:00.0, owner 3, registry 7, record 2, delegation 2 v1.
+fn claim() -> DeviceClaim {
+    DeviceClaim {
+        device: "mlx5_0".into(),
+        function: "fn/0000:03:00.0".into(),
+        owner: 3,
+        registry_generation: 7,
+        generation: 2,
+        delegation_id: 2,
+        delegation_version: 1,
+    }
+}
+
+/// One `OwnerRefEntry` of the reference: fn/0000:03:00.0 (kind 0x0020) owned by platform-os, record 2, delegation 2
+/// v1, use, active.
+fn view_entry() -> OwnerRefEntry {
+    OwnerRefEntry {
+        kind: 0x0020,
+        resource: b"fn/0000:03:00.0".to_vec(),
+        owner: 3,
+        generation: 2,
+        delegation_id: 2,
+        delegation_version: 1,
+        rights: RIGHTS_USE,
+        quota: 0,
+        state: STATE_ACTIVE,
+    }
+}
+
+/// The reference's two-entry view at generation 7: the function's use delegation and the M0 clock's observe.
+fn view() -> OwnershipView {
+    OwnershipView {
+        registry_generation: 7,
+        entries: vec![
+            view_entry(),
+            OwnerRefEntry {
+                kind: 0x0040,
+                resource: b"system".to_vec(),
+                generation: 1,
+                delegation_id: 1,
+                rights: RIGHTS_OBSERVE,
+                ..view_entry()
+            },
+        ],
+    }
+}
+
+/// What each `ownership_view` case's `check_ownership_view` gives, built here independently of the reference.
+fn expected_view_check(name: &str) -> Result<(), ViewRefusal> {
+    let entry = |field| Err(ViewRefusal::Entry { index: 0, field });
+    match name {
+        "view-ok" | "view-ok-allocate-revoking" => Ok(()),
+        "view-generation-zero" => Err(ViewRefusal::GenerationZero),
+        "view-rights-zero" => entry("rights"),
+        "view-state-revoked" => entry("state"),
+        "view-allocate-no-quota" | "view-use-with-quota" => entry("quota"),
+        "view-owner-ffff" => entry("owner"),
+        "view-duplicate" => Err(ViewRefusal::Duplicate { index: 1 }),
+        other => panic!("no expected view check for {other}"),
     }
 }
 
@@ -345,10 +439,13 @@ fn ct_mgt_64_golden_fixtures() {
     let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
     // Non-vacuity: each decoder and the check see accepted and refused inputs.
     // 23 = 16 + S1.6 task 5's storage discovery query, report and error report + S4.13 slice 1's capability query,
-    // two capability reports and the storage HelloAck offering capability-report.v1
-    assert_eq!(count("packet", true), 23);
-    assert_eq!(count("capability", true), 2);
-    assert_eq!(count("capability", false), 2);
+    // two capability reports and the storage HelloAck offering capability-report.v1; 27 = 23 + S4.13 slice 5's two
+    // ownership views, the claimed capability report and the storage HelloAck offering ownership-view.v1
+    assert_eq!(count("packet", true), 27);
+    assert_eq!(count("capability", true), 3);
+    assert_eq!(count("capability", false), 5);
+    assert_eq!(count("ownership_view", true), 2);
+    assert_eq!(count("ownership_view", false), 7);
     assert_eq!(count("packet", false), 4);
     assert_eq!(count("fault_packet", true), 4);
     assert_eq!(count("hello_ack", true), 3);
@@ -392,6 +489,21 @@ fn ct_mgt_64_golden_fixtures() {
                 assert_eq!(got, expected_capability(&c.name), "{}", c.name);
                 assert_eq!(
                     encode_packet(ScBody::CapabilityReport(r)).unwrap(),
+                    c.bytes,
+                    "{}",
+                    c.name
+                );
+            }
+            // S4.13 slice 5: every view decodes and re-encodes byte for byte; its check passes or names the rule
+            ("ownership_view", ok) => {
+                let ScBody::OwnershipView(v) = decode_packet(&c.bytes).unwrap() else {
+                    panic!("{}: not an OwnershipView", c.name)
+                };
+                let got = check_ownership_view(&v);
+                assert_eq!(got, expected_view_check(&c.name), "{}", c.name);
+                assert_eq!(got.is_ok(), ok, "{}", c.name);
+                assert_eq!(
+                    encode_packet(ScBody::OwnershipView(v)).unwrap(),
                     c.bytes,
                     "{}",
                     c.name

@@ -172,6 +172,9 @@ pub(crate) struct SccLaunch {
     /// S4.13 slice 1: the accelerator capability answer decided once at start (`crate::capability`); a launch built
     /// without one holds no definite answer, so a `CapabilityQuery` closes the session (never an absent answer).
     capability: Arc<crate::capability::Held>,
+    /// S4.13 slice 5b: the agent's ownership view and the device claims made under it (`crate::ownership`); a launch
+    /// built without one holds the view with nothing to claim.
+    ownership: Arc<crate::ownership::Ownership>,
 }
 
 impl std::fmt::Debug for SccLaunch {
@@ -191,6 +194,7 @@ impl SccLaunch {
             token,
             digest,
             capability: Arc::new(crate::capability::Held::Unavailable),
+            ownership: Arc::new(crate::ownership::Ownership::new(None)),
         }
     }
 
@@ -198,6 +202,29 @@ impl SccLaunch {
     pub(crate) fn with_capability(mut self, held: Arc<crate::capability::Held>) -> Self {
         self.capability = held;
         self
+    }
+
+    /// The launch holding the agent's `OwnershipView` in `ownership` (S4.13 slice 5b).
+    pub(crate) fn with_ownership(mut self, ownership: Arc<crate::ownership::Ownership>) -> Self {
+        self.ownership = ownership;
+        self
+    }
+
+    /// The `CapabilityQuery` answer: the held report, carrying the claims made under the held view when it is an
+    /// observed one (an absent report never carries a claim); `None` when no definite answer is held or the report with
+    /// its claims breaks the SCC bounds.
+    fn capability_answer(&self) -> Option<scc::CapabilityReport> {
+        let mut r = self.capability.answer()?;
+        if r.provider_generation != 0 {
+            r.claims = self.ownership.claims();
+        }
+        match scc::check_capability_report(&r) {
+            Ok(_) => Some(r),
+            Err(e) => {
+                tracing::warn!(refusal = %e, "SCC CapabilityQuery: the report with its claims breaks the bounds");
+                None
+            }
+        }
     }
 
     /// This process's launch: the token from `NVSTX_INSTANCE_TOKEN` and the interim digest of this executable.
@@ -256,6 +283,7 @@ fn capabilities() -> Vec<String> {
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
             scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
+            scc::CAP_OWNERSHIP_VIEW_V1.to_owned(),
             scc::CAP_DEV_FAULTS_V1.to_owned(),
         ]
     }
@@ -265,6 +293,7 @@ fn capabilities() -> Vec<String> {
             HandlerRole::Metadata.capability(),
             HandlerRole::Authorization.capability(),
             scc::CAP_CAPABILITY_REPORT_V1.to_owned(),
+            scc::CAP_OWNERSHIP_VIEW_V1.to_owned(),
         ]
     }
 }
@@ -430,7 +459,7 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
             )]),
             // S4.13 slice 1 (R32a rule 1): answered from what is held, never a fresh discovery; no definite answer held
             // (a configured source failed) sends nothing and closes, so the agent answers 503, never absent (rule 2)
-            (true, ScBody::CapabilityQuery(_)) => match self.launch.capability.answer() {
+            (true, ScBody::CapabilityQuery(_)) => match self.launch.capability_answer() {
                 Some(r) => Next::Answer(vec![ScBody::CapabilityReport(r)]),
                 None => {
                     tracing::warn!(
@@ -439,6 +468,38 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
                     Next::Close("no capability report held")
                 }
             },
+            // S4.13 slice 5b: the agent's view, applied when newer; it is never answered (one-way), and a view breaking
+            // its bounds closes the session with nothing applied
+            (true, ScBody::OwnershipView(v)) => {
+                let registry_generation = v.registry_generation;
+                let entries = v.entries.len();
+                match self.launch.ownership.apply(v) {
+                    crate::ownership::Applied::Newer(s) => {
+                        tracing::info!(
+                            registry_generation,
+                            entries,
+                            opened = s.opened,
+                            kept = s.kept,
+                            closed = s.closed,
+                            failed = s.failed,
+                            "SCC OwnershipView applied; device claims refreshed"
+                        );
+                        Next::Answer(Vec::new())
+                    }
+                    crate::ownership::Applied::NotNewer => {
+                        tracing::debug!(
+                            registry_generation,
+                            held = self.launch.ownership.registry_generation(),
+                            "SCC OwnershipView not newer than the one held; nothing changed"
+                        );
+                        Next::Answer(Vec::new())
+                    }
+                    crate::ownership::Applied::Malformed(e) => {
+                        tracing::warn!(refusal = %e, "SCC OwnershipView refused; session closed");
+                        Next::Close("a malformed OwnershipView")
+                    }
+                }
+            }
             (true, ScBody::StorageDiscoveryQuery(q)) => self.discovery(q.request_id),
             (true, _) => Next::Close("a message the role does not accept"),
         }
@@ -1603,6 +1664,7 @@ pub(crate) fn start(
     backup_development: bool,
     statement_digest: Option<[u8; 32]>,
     capability: Arc<crate::capability::Held>,
+    ownership: Arc<crate::ownership::Ownership>,
     configure: impl FnOnce(ProductHandler) -> ProductHandler,
 ) {
     if boot_epoch.is_none() {
@@ -1628,19 +1690,21 @@ pub(crate) fn start(
             .with_statement_digest(statement_digest),
         ),
         capability,
+        ownership,
         Arc::new(crate::pools::HostDiscovery::host(cluster)),
     );
 }
 
-/// [`start`]'s body over an already built handler, the capability answer decided at start and the discovery behind
-/// the storage discovery query.
+/// [`start`]'s body over an already built handler, the capability answer decided at start, the ownership view held for
+/// the agent and the discovery behind the storage discovery query.
 fn spawn(
     handler: ProductHandler,
     capability: Arc<crate::capability::Held>,
+    ownership: Arc<crate::ownership::Ownership>,
     discover: Arc<dyn crate::pools::Discover>,
 ) {
     let launch = match SccLaunch::from_process() {
-        Ok(l) => l.with_capability(capability),
+        Ok(l) => l.with_capability(capability).with_ownership(ownership),
         Err(e) => {
             tracing::warn!(reason = %e, "storage supervisor channel not served: no launch identity");
             return;

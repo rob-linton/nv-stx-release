@@ -238,7 +238,8 @@ fn s413_the_no_card_host_is_absent_never_zero() {
             "state": "absent",
             "engines": "absent",
             "counters": "absent",
-            "report": null
+            "report": null,
+            "ownership": "absent"
         })
     );
     assert!(!has_number(&v["engines"]) && !has_number(&v["counters"]));
@@ -363,6 +364,7 @@ fn s413_a_malformed_report_is_503() {
                 report_json: serde_json::to_vec(&report_of(n)).unwrap(),
                 provider_generation: 0,
                 reported_at_ms: 1,
+                claims: Vec::new(),
             }),
         ),
         (
@@ -371,6 +373,7 @@ fn s413_a_malformed_report_is_503() {
                 report_json: Vec::new(),
                 provider_generation: 2,
                 reported_at_ms: 1,
+                claims: Vec::new(),
             }),
         ),
     ];

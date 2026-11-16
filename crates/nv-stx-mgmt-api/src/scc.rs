@@ -7,7 +7,8 @@
 //!   §3.19 administration relay, carried opaquely), `ProductDispatch`/`ProductDispatchResult`, and the storage
 //!   failpoint messages `FaultArm`/`FaultDisarm`/`FaultResult` (`faults`; the first two only with the `dev-failpoints`
 //!   feature), and the accelerator capability pair `CapabilityQuery`/`CapabilityReport` (`capability`, tags 13 and 12;
-//!   S4.13 slice 1, R32/R32a). The other §3.21.1 messages take later `ScMessage.body` tags.
+//!   S4.13 slice 1, R32/R32a), and `OwnershipView` (`ownership`, tag 14; S4.13 slice 5, SEAM-26 §3.6). The other
+//!   §3.21.1 messages take later `ScMessage.body` tags.
 //! - **Packets.** Exactly one [`ScMessage`] per `SOCK_SEQPACKET` packet, at most [`MAX_PACKET_BYTES`], no `nvrpc/1`
 //!   framing. [`decode_packet`] refuses a longer packet before it decodes any byte and refuses an envelope with no
 //!   known body; [`encode_packet`] refuses to produce a longer one.
@@ -38,9 +39,17 @@ pub use host_dispatch::{MAX_RESULT_PARTS, ProductDispatchError, SccSession, prod
 mod capability;
 pub use capability::{
     CAP_CAPABILITY_REPORT_V1, CapabilityAnswer, CapabilityQuery, CapabilityRefusal,
-    CapabilityReport, MAX_REPORT_JSON_BYTES, QueryError, REPORT_CLAIM_CLASS, REPORT_MEMBERS,
-    REPORT_SCHEMA_V1, ReportJsonRefusal, check_capability_report, check_report_json,
-    may_query_capability, query_capability_report,
+    CapabilityReport, DeviceClaim, MAX_CLAIMS, MAX_DEVICE_NAME_BYTES, MAX_REPORT_JSON_BYTES,
+    QueryError, REPORT_CLAIM_CLASS, REPORT_MEMBERS, REPORT_SCHEMA_V1, ReportJsonRefusal,
+    check_capability_report, check_report_json, may_query_capability, query_capability_report,
+    query_capability_report_after_view,
+};
+mod ownership;
+pub use ownership::{
+    CAP_OWNERSHIP_VIEW_V1, MAX_OWNER, MAX_RESOURCE_BYTES, MAX_VIEW_ENTRIES, OwnerRefEntry,
+    OwnershipView, PushError, RIGHTS_ALLOCATE, RIGHTS_OBSERVE, RIGHTS_OPERATE, RIGHTS_OWN,
+    RIGHTS_USE, STATE_ACTIVE, STATE_REVOKING, ViewRefusal, check_ownership_view,
+    may_push_ownership_view, push_ownership_view,
 };
 mod faults;
 pub use faults::{CAP_DEV_FAULTS_V1, FaultResult, FaultState, may_relay_dev_faults};
@@ -82,18 +91,25 @@ pub struct ScMessage {
     /// them (the SEAM-17/19 owner's ruling of 13 November 2026, condition 2).
     #[cfg_attr(
         feature = "dev-failpoints",
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13")
+        prost(
+            oneof = "ScBody",
+            tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
+        )
     )]
     #[cfg_attr(
         not(feature = "dev-failpoints"),
-        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13")
+        prost(oneof = "ScBody", tags = "1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14")
     )]
     pub body: Option<ScBody>,
 }
 
-/// `ScMessage.body`. Tags 14 and up are reserved for the other §3.21.1 messages.
+/// `ScMessage.body`. Tags 15 and up are reserved for the other §3.21.1 messages.
 #[derive(Clone, PartialEq, ::prost::Oneof)]
 pub enum ScBody {
+    /// Agent → nv-stx-storage: the records with a delegation to the role, for its local guard (S4.13 slice 5;
+    /// SEAM-26 §3.6).
+    #[prost(message, tag = "14")]
+    OwnershipView(OwnershipView),
     /// nv-stx-storage → agent: the held accelerator capability report, or the explicit absent answer (S4.13 slice 1).
     #[prost(message, tag = "12")]
     CapabilityReport(CapabilityReport),
@@ -531,6 +547,7 @@ pub struct CheckedHelloAck {
     kms_admin_v1: bool,
     dev_faults_v1: bool,
     capability_report_v1: bool,
+    ownership_view_v1: bool,
     handlers: HandlerSet,
 }
 
@@ -606,6 +623,7 @@ pub fn check_hello_ack(
             .capabilities
             .iter()
             .any(|c| c == CAP_CAPABILITY_REPORT_V1),
+        ownership_view_v1: ack.capabilities.iter().any(|c| c == CAP_OWNERSHIP_VIEW_V1),
         handlers: HandlerSet::offered(&ack.capabilities),
     })
 }

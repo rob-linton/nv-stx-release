@@ -951,6 +951,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let storage_scc = std::sync::Arc::new(mgmt::cluster_session::SupervisorStorageScc::new(
         runtime_dir.join("supervisor/storage/supervisor.sock"),
     ));
+    // S4.13 slice 5b: storage's local ownership guard is this registry's view (on hold, after each change, before each
+    // capability query)
+    storage_scc.set_ownership(std::sync::Arc::clone(&ownership));
     // KMS launch token slice (b) (SEAM-19 §3.6, §3.7): on a KMS card the agent reconciles the kms role's activation
     // records with roles/kms and launches the standing release itself, holding that launch's instance token for the
     // relay. Off the runtime, after this start's provider UnitControl requests (they queue without the queue's lock).
@@ -1186,6 +1189,11 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             // S4.13 slice 1: GET .../accelerators asks the storage launch this handle holds (503 until it holds one)
             .with_accelerators(Some(std::sync::Arc::clone(&storage_scc)
                 as std::sync::Arc<dyn mgmt::accelerators::StorageCapability>))
+            // S4.13 slice 5b: each resource-ownership change pushes storage the registry's view
+            .with_ownership_push(Some(
+                std::sync::Arc::new(std::sync::Arc::clone(&storage_scc))
+                    as std::sync::Arc<dyn mgmt::resource_ownership::OwnershipPush>,
+            ))
             .with_racks_dispatch(Some(std::sync::Arc::new(
                 mgmt::racks_dispatch::RacksDispatch::new(
                     std::sync::Arc::new(mgmt::providers::RackTelemetryRoute(

@@ -148,7 +148,8 @@ fn ct_mgt_64_capability_allow_absent_and_observed() {
         Ok(CapabilityAnswer::Observed {
             report_json: json,
             provider_generation: 1,
-            reported_at_ms: 10
+            reported_at_ms: 10,
+            claims: Vec::new(),
         })
     );
 }
@@ -268,11 +269,13 @@ fn ct_mgt_64_capability_unknown_is_never_absent() {
             report_json: b"{}".to_vec(),
             provider_generation: 0,
             reported_at_ms: 1,
+            claims: Vec::new(),
         },
         CapabilityReport {
             report_json: Vec::new(),
             provider_generation: 3,
             reported_at_ms: 1,
+            claims: Vec::new(),
         },
     ] {
         let mut p = Peer::new(vec![offered(), report(bad)]);
@@ -302,6 +305,7 @@ fn ct_mgt_64_capability_report_bounds() {
         report_json: over,
         provider_generation: 1,
         reported_at_ms: 0,
+        claims: Vec::new(),
     };
     let mut p = Peer::new(vec![storage_ack(&[CAP_CAPABILITY_REPORT_V1]), report(sent)]);
     assert_eq!(
@@ -389,5 +393,142 @@ fn ct_mgt_64_report_json_strict_check() {
     assert_eq!(
         check_report_json(&with("devices", serde_json::json!([0])), NODE),
         Err(ReportJsonRefusal::Devices)
+    );
+}
+
+/// The view the agent pushes in these tests: fn/0000:03:00.0 owned by platform-os, `use` delegated (2 v1, active).
+fn ownership_view() -> nv_stx_mgmt_api::scc::OwnershipView {
+    use nv_stx_mgmt_api::scc::{OwnerRefEntry, OwnershipView, RIGHTS_USE, STATE_ACTIVE};
+    OwnershipView {
+        registry_generation: 7,
+        entries: vec![OwnerRefEntry {
+            kind: 0x0020,
+            resource: b"fn/0000:03:00.0".to_vec(),
+            owner: 3,
+            generation: 2,
+            delegation_id: 2,
+            delegation_version: 1,
+            rights: RIGHTS_USE,
+            quota: 0,
+            state: STATE_ACTIVE,
+        }],
+    }
+}
+
+/// S4.13 slice 5 (SEAM-26 §3.6, INV-NVP-02). DENY: a storage role without `ownership-view.v1`, a kms role offering it
+/// and another launch's token get no view; a malformed view is refused before the session opens. ALLOW: the offering
+/// storage role gets `Hello` then exactly the view.
+#[test]
+fn s413_the_ownership_view_goes_only_to_the_offering_storage_launch() {
+    use nv_stx_mgmt_api::scc::{
+        CAP_OWNERSHIP_VIEW_V1, PushError, ViewRefusal, push_ownership_view,
+    };
+    let view = ownership_view();
+    let pushed = |p: &Peer| {
+        p.sent()
+            .iter()
+            .any(|b| matches!(b, ScBody::OwnershipView(_)))
+    };
+    let mut p = Peer::new(vec![storage_ack(&[CAP_CAPABILITY_REPORT_V1])]);
+    assert_eq!(
+        push_ownership_view(&mut p, &token(), &view),
+        Err(PushError::NotOffered)
+    );
+    assert!(!pushed(&p));
+    let mut p = Peer::new(vec![ack(
+        Role::Kms,
+        &[CAP_OWNERSHIP_VIEW_V1],
+        &(1u8..=32).collect::<Vec<_>>(),
+    )]);
+    assert!(matches!(
+        push_ownership_view(&mut p, &token(), &view),
+        Err(PushError::Refused(SccRefusal::RoleMismatch))
+    ));
+    assert!(!pushed(&p));
+    let mut p = Peer::new(vec![ack(
+        Role::Storage,
+        &[CAP_OWNERSHIP_VIEW_V1],
+        &(2u8..=33).collect::<Vec<_>>(),
+    )]);
+    assert!(matches!(
+        push_ownership_view(&mut p, &token(), &view),
+        Err(PushError::Refused(SccRefusal::TokenMismatch))
+    ));
+    assert!(!pushed(&p));
+    let mut bad = view.clone();
+    bad.registry_generation = 0;
+    let mut p = Peer::new(vec![storage_ack(&[CAP_OWNERSHIP_VIEW_V1])]);
+    assert_eq!(
+        push_ownership_view(&mut p, &token(), &bad),
+        Err(PushError::Malformed(ViewRefusal::GenerationZero))
+    );
+    assert!(p.sent.is_empty(), "nothing sent, not even Hello");
+    // ALLOW
+    let mut p = Peer::new(vec![storage_ack(&[CAP_OWNERSHIP_VIEW_V1])]);
+    assert_eq!(push_ownership_view(&mut p, &token(), &view), Ok(()));
+    let sent = p.sent();
+    assert!(
+        matches!(sent.as_slice(), [ScBody::Hello(_), ScBody::OwnershipView(v)] if *v == view),
+        "{sent:?}"
+    );
+}
+
+/// S4.13 slice 5: the capability query sends the view first only to a role offering it (else the query runs as
+/// before), and a claimed device comes back in the observed answer; a claim in the absent answer is malformed.
+#[test]
+fn s413_the_query_carries_the_view_first_and_returns_the_claims() {
+    use nv_stx_mgmt_api::scc::{
+        CAP_OWNERSHIP_VIEW_V1, DeviceClaim, query_capability_report_after_view,
+    };
+    let view = ownership_view();
+    let json = serde_json::to_vec(&report_json()).unwrap();
+    let claim = DeviceClaim {
+        device: "mlx5_0".into(),
+        function: "fn/0000:03:00.0".into(),
+        owner: 3,
+        registry_generation: 7,
+        generation: 2,
+        delegation_id: 2,
+        delegation_version: 1,
+    };
+    let mut claimed = CapabilityReport::observed(json.clone(), 1, 10).unwrap();
+    claimed.claims = vec![claim.clone()];
+    let mut p = Peer::new(vec![
+        storage_ack(&[CAP_CAPABILITY_REPORT_V1, CAP_OWNERSHIP_VIEW_V1]),
+        report(claimed),
+    ]);
+    assert_eq!(
+        query_capability_report_after_view(&mut p, &token(), Some(&view)),
+        Ok(CapabilityAnswer::Observed {
+            report_json: json.clone(),
+            provider_generation: 1,
+            reported_at_ms: 10,
+            claims: vec![claim.clone()],
+        })
+    );
+    let sent = p.sent();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ScBody::Hello(_), ScBody::OwnershipView(v), ScBody::CapabilityQuery(_)] if *v == view
+        ),
+        "{sent:?}"
+    );
+    // a role without the capability: no view, the query alone
+    let mut p = Peer::new(vec![
+        storage_ack(&[CAP_CAPABILITY_REPORT_V1]),
+        report(CapabilityReport::observed(json, 1, 10).unwrap()),
+    ]);
+    assert!(query_capability_report_after_view(&mut p, &token(), Some(&view)).is_ok());
+    assert!(matches!(
+        p.sent().as_slice(),
+        [ScBody::Hello(_), ScBody::CapabilityQuery(_)]
+    ));
+    // DENY: the explicit absent answer never carries a claim
+    let mut absent = CapabilityReport::absent(9);
+    absent.claims = vec![claim];
+    assert_eq!(
+        check_capability_report(&absent),
+        Err(CapabilityRefusal::ClaimsWithoutReport)
     );
 }

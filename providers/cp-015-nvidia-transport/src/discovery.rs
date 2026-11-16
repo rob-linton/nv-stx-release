@@ -270,12 +270,51 @@ impl std::fmt::Debug for Discovery {
 /// device; a source is loaded, discovered and reported once, as `node_id` in `mode`.
 #[must_use]
 pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) -> Discovery {
+    activate_retained(source, node_id, mode).0
+}
+
+/// One device discovery found: its name (a hint, SEAM-26 §3.2) and the PCI BDF the vendor API reported (the function's
+/// identity; `None` when it reported none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredFunction {
+    /// The device's name, as the report's `devices[].name`.
+    pub name: String,
+    /// The device's PCI BDF, as the report's `devices[].pci_bdf`.
+    pub pci_bdf: Option<String>,
+}
+
+/// What an observed activation keeps for the device claims (S4.13 slice 5, SEAM-26 §3.8): the native context
+/// discovery ran on, and the devices it found. Discovery's own open/close probe of each device is unchanged; a claim is
+/// a later, separate `NativeContext::open_device` under an ownership proof (`crate::claim`).
+pub struct Retained {
+    /// The process's native context.
+    pub context: NativeContext,
+    /// The devices discovery found, in its order.
+    pub devices: Vec<DiscoveredFunction>,
+}
+
+impl std::fmt::Debug for Retained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Retained")
+            .field("devices", &self.devices)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`activate`], keeping the native context and the discovered devices of an observed activation ([`Retained`]);
+/// `None` for every other outcome (nothing was opened, or it failed).
+#[must_use]
+pub fn activate_retained(
+    source: Option<&ShimSource>,
+    node_id: NodeId,
+    mode: NodeMode,
+) -> (Discovery, Option<Retained>) {
     let Some(src) = source else {
-        return Discovery::Absent;
+        return (Discovery::Absent, None);
     };
     let lib = match ShimLibrary::load(&src.artifact, mode) {
         Ok(l) => l,
-        Err(e) => return unavailable("load", native_kind(&e)),
+        Err(e) => return (unavailable("load", native_kind(&e)), None),
     };
     let cfg = ContextConfig {
         development_mode: mode == NodeMode::Development,
@@ -283,16 +322,16 @@ pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) ->
     };
     let ctx = match NativeContext::create(lib.clone(), cfg) {
         Ok(c) => c,
-        Err(e) => return unavailable("context", native_kind(&e)),
+        Err(e) => return (unavailable("context", native_kind(&e)), None),
     };
     let allow: Vec<&str> = src.devices.iter().map(String::as_str).collect();
     let devices = match ctx.discover(&allow) {
         Ok(d) => d,
-        Err(e) => return unavailable("discover", native_kind(&e)),
+        Err(e) => return (unavailable("discover", native_kind(&e)), None),
     };
     let boot_id = match read_boot_id() {
         Ok(b) => b,
-        Err(e) => return unavailable("report", report_kind(&e)),
+        Err(e) => return (unavailable("report", report_kind(&e)), None),
     };
     let report = CapabilityReport::build(
         ReportContext {
@@ -311,10 +350,27 @@ pub fn activate(source: Option<&ShimSource>, node_id: NodeId, mode: NodeMode) ->
         &src.policy,
         mode,
     );
-    match report {
+    let held = match report {
         Ok(r) => observed_from(&r, ACTIVATION_GENERATION),
-        Err(e) => unavailable("report", report_kind(&e)),
+        Err(e) => return (unavailable("report", report_kind(&e)), None),
+    };
+    if !matches!(held, Discovery::Observed { .. }) {
+        return (held, None);
     }
+    let found = devices
+        .iter()
+        .map(|d| DiscoveredFunction {
+            name: d.name.clone(),
+            pci_bdf: (!d.pci_bdf.is_empty()).then(|| d.pci_bdf.clone()),
+        })
+        .collect();
+    (
+        held,
+        Some(Retained {
+            context: ctx,
+            devices: found,
+        }),
+    )
 }
 
 /// The held form of `report` at `provider_generation`: its compact JSON (never the pretty form), or

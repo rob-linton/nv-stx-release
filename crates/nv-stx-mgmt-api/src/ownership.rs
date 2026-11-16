@@ -109,10 +109,194 @@ pub struct DelegationView {
     pub active: bool,
 }
 
+/// The operation of `PATCH /v1/system/nodes/{node_id}/resource-ownership` (S4.13 slice 5).
+pub const UPDATE_OPERATION: &str = "system.nodes.resource_ownership.update";
+
+/// The change words the PATCH serves in this slice.
+pub const CHANGE_WORDS: [&str; 2] = ["assign", "delegate"];
+/// The SEAM-26 §3.26 change words that are planned: each is refused `unsupported_feature`, never a silent success.
+pub const PLANNED_CHANGE_WORDS: [&str; 4] = ["release", "transfer", "revoke", "resolve"];
+
+/// One change of the PATCH's JSON body (S4.13 slice 5): one change per request. A REQUEST body: unknown members are
+/// refused.
+///
+/// - `{"change":"assign","kind":"network-function","resource":"fn/0000:03:00.0","owner":"platform-os"}`
+/// - `{"change":"delegate","resource":"fn/0000:03:00.0","grantee":"nv-stx","rights":"use"}`
+///
+/// An owner or grantee is a §3.4 well-known name ([`owner_name`]) or a canonical decimal id 1..=65534; `rights` is one
+/// of [`RIGHTS_WORDS`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnershipChange {
+    /// Assigns `(kind, resource)` to `owner`.
+    Assign {
+        /// The kind's wire name.
+        kind: String,
+        /// The resource (a §3.2 selector).
+        resource: String,
+        /// The owner id.
+        owner: u64,
+    },
+    /// The resource's owner delegates `rights` to `grantee`.
+    Delegate {
+        /// The resource (a §3.2 selector; its prefix names the kind).
+        resource: String,
+        /// The delegate's owner id.
+        grantee: u64,
+        /// One of [`RIGHTS_WORDS`].
+        rights: String,
+    },
+}
+
+/// Why a PATCH body is no [`OwnershipChange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeRefusal {
+    /// A planned change word ([`PLANNED_CHANGE_WORDS`]) or a planned rights form (`allocate:N`, `operate:...`): the
+    /// route answers `unsupported_feature`.
+    Planned,
+    /// The named member is missing, of the wrong type, unknown or out of its words.
+    Field(&'static str),
+}
+
+/// An owner reference: a §3.4 well-known name, or a canonical decimal id 1..=65534 (no sign, no leading zero).
+#[must_use]
+pub fn parse_owner(text: &str) -> Option<u64> {
+    for id in 1..=3 {
+        if owner_name(id) == Some(text) {
+            return Some(id);
+        }
+    }
+    if text.is_empty()
+        || text.len() > 5
+        || text.starts_with('0')
+        || !text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    text.parse::<u64>()
+        .ok()
+        .filter(|id| (1..=0xFFFE).contains(id))
+}
+
+/// The PATCH body as one [`OwnershipChange`] (the type's docs).
+///
+/// # Errors
+/// [`ChangeRefusal`]: `Field("change")` for a body that is not a JSON object with a known `change` word, `Planned` for
+/// a planned one, else the first member that is missing, unknown or malformed.
+pub fn parse_change(body: &[u8]) -> Result<OwnershipChange, ChangeRefusal> {
+    use serde_json::Value;
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
+        return Err(ChangeRefusal::Field("change"));
+    };
+    let word = map
+        .get("change")
+        .and_then(Value::as_str)
+        .ok_or(ChangeRefusal::Field("change"))?;
+    if PLANNED_CHANGE_WORDS.contains(&word) {
+        return Err(ChangeRefusal::Planned);
+    }
+    let members: &[&'static str] = match word {
+        "assign" => &["change", "kind", "resource", "owner"],
+        "delegate" => &["change", "resource", "grantee", "rights"],
+        _ => return Err(ChangeRefusal::Field("change")),
+    };
+    if map.keys().any(|k| !members.contains(&k.as_str())) {
+        return Err(ChangeRefusal::Field("body"));
+    }
+    let text = |name: &'static str| {
+        map.get(name)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or(ChangeRefusal::Field(name))
+    };
+    if word == "assign" {
+        return Ok(OwnershipChange::Assign {
+            kind: text("kind")?.to_owned(),
+            resource: text("resource")?.to_owned(),
+            owner: parse_owner(text("owner")?).ok_or(ChangeRefusal::Field("owner"))?,
+        });
+    }
+    let resource = text("resource")?.to_owned();
+    let grantee = parse_owner(text("grantee")?).ok_or(ChangeRefusal::Field("grantee"))?;
+    let rights = text("rights")?;
+    if rights.starts_with("allocate") || rights.starts_with("operate") {
+        // the queue-allocate and operate rights are a later slice: refused as planned, never weakened to `use`
+        return Err(ChangeRefusal::Planned);
+    }
+    if !RIGHTS_WORDS.contains(&rights) {
+        return Err(ChangeRefusal::Field("rights"));
+    }
+    Ok(OwnershipChange::Delegate {
+        resource,
+        grantee,
+        rights: rights.to_owned(),
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// S4.13 slice 5: the PATCH body's two served forms parse; every planned word and right is `Planned`; anything
+    /// else names its member.
+    #[test]
+    fn s413_the_change_body_parses_or_names_its_member() {
+        assert_eq!(
+            parse_change(
+                br#"{"change":"assign","kind":"network-function","resource":"fn/0000:03:00.0","owner":"platform-os"}"#
+            ),
+            Ok(OwnershipChange::Assign {
+                kind: "network-function".to_owned(),
+                resource: "fn/0000:03:00.0".to_owned(),
+                owner: 3,
+            })
+        );
+        assert_eq!(
+            parse_change(br#"{"change":"delegate","resource":"fn/0000:03:00.0","grantee":"1","rights":"use"}"#),
+            Ok(OwnershipChange::Delegate {
+                resource: "fn/0000:03:00.0".to_owned(),
+                grantee: 1,
+                rights: "use".to_owned(),
+            })
+        );
+        for planned in [
+            br#"{"change":"release","resource":"fn/0000:03:00.0"}"#.as_slice(),
+            br#"{"change":"transfer"}"#,
+            br#"{"change":"revoke"}"#,
+            br#"{"change":"resolve"}"#,
+            br#"{"change":"delegate","resource":"q/x","grantee":"nv-stx","rights":"allocate:4"}"#,
+        ] {
+            assert_eq!(parse_change(planned), Err(ChangeRefusal::Planned));
+        }
+        for (body, field) in [
+            (b"[]".as_slice(), "change"),
+            (br#"{"change":"take"}"#, "change"),
+            (br#"{"kind":"x"}"#, "change"),
+            (
+                br#"{"change":"assign","kind":"network-function","resource":"fn/0000:03:00.0","owner":"x","extra":1}"#,
+                "body",
+            ),
+            (br#"{"change":"assign","resource":"fn/0000:03:00.0","owner":"1"}"#, "kind"),
+            (
+                br#"{"change":"assign","kind":"network-function","resource":"fn/0000:03:00.0","owner":"0"}"#,
+                "owner",
+            ),
+            (
+                br#"{"change":"assign","kind":"network-function","resource":"fn/0000:03:00.0","owner":"65535"}"#,
+                "owner",
+            ),
+            (br#"{"change":"delegate","resource":"fn/0000:03:00.0","grantee":"nobody","rights":"use"}"#, "grantee"),
+            (br#"{"change":"delegate","resource":"fn/0000:03:00.0","grantee":"nv-stx","rights":"all"}"#, "rights"),
+            (br#"{"change":"delegate","resource":"a b","grantee":"nv-stx","rights":"use"}"#, "resource"),
+        ] {
+            assert_eq!(parse_change(body), Err(ChangeRefusal::Field(field)), "{}", String::from_utf8_lossy(body));
+        }
+        assert_eq!(parse_owner("nv-stx"), Some(1));
+        assert_eq!(parse_owner("operator-manual"), Some(2));
+        assert_eq!(parse_owner("65534"), Some(65_534));
+        assert_eq!(parse_owner("007"), None);
+        assert_eq!(UPDATE_OPERATION, "system.nodes.resource_ownership.update");
+    }
 
     const BASELINE: &str = r#"{"node_id":"nd_x","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"3","name":"platform-os"}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"3","delegations":[{"delegate_id":"1","rights":"observe","active":true}]}]}"#;
 

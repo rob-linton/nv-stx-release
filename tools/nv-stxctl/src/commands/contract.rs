@@ -163,6 +163,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.nodes.resource_ownership.update",
+        ApiCallOnly,
+        None,
+        "reachable through `api call` only (S4.13 slice 5b); a `node ownership` change verb is a later slice",
+    ),
+    allow(
+        Registry,
         "system.plugin_installations.get",
         ApiCallOnly,
         Some("slice 9"),

@@ -14,6 +14,9 @@
 //!   `capability-report.v1` offered, no answer in time, an unsolicited or other message, a report out of bounds or a
 //!   report that fails the check is 503 `ERR_DEPENDENCY_UNAVAILABLE` with one `warn!` naming the cause (never a report
 //!   byte).
+//! - **Ownership** (S4.13 slice 5b). The query carries the agent's current `OwnershipView` first (to a storage that
+//!   offers it), and an observed answer's per-device claims show as `ownership` (owner, generations, delegation); an
+//!   absent answer shows `ownership: "absent"`. A claim naming no device of the report is 503, never shown in part.
 //! - **Display only.** No decision reads the answer (R32).
 
 use std::sync::Arc;
@@ -85,6 +88,7 @@ pub(crate) async fn get(source: Option<Arc<dyn StorageCapability>>, own: String)
         CapabilityAnswer::Observed {
             report_json,
             provider_generation,
+            claims,
             ..
         } => {
             // R32a rule 3: a malformed report is refused and warned, never shown stale or in part
@@ -100,17 +104,26 @@ pub(crate) async fn get(source: Option<Arc<dyn StorageCapability>>, own: String)
                     return unavailable();
                 }
             };
-            match NodeAccelerators::observed(own, report) {
-                Some(v) => v,
-                None => {
-                    tracing::warn!(
-                        cause = "a device or engine of the report lacks a summary word",
-                        provider_generation,
-                        "node accelerators: storage's capability report refused; answered 503"
-                    );
-                    return unavailable();
-                }
-            }
+            let Some(v) = NodeAccelerators::observed(own, report) else {
+                tracing::warn!(
+                    cause = "a device or engine of the report lacks a summary word",
+                    provider_generation,
+                    "node accelerators: storage's capability report refused; answered 503"
+                );
+                return unavailable();
+            };
+            // S4.13 slice 5b: each claimed device shows its ownership; a claim naming no device of the report is
+            // refused whole, never shown in part
+            let Some(v) = v.with_claims(&claims) else {
+                tracing::warn!(
+                    cause = "a device claim names no device of the report",
+                    provider_generation,
+                    claims = claims.len(),
+                    "node accelerators: storage's capability report refused; answered 503"
+                );
+                return unavailable();
+            };
+            v
         }
     };
     serde_json::to_vec(&view).map_or_else(

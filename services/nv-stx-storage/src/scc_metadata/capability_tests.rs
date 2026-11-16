@@ -144,7 +144,8 @@ fn s413_a_query_is_answered_with_the_held_report() {
         Ok(CapabilityAnswer::Observed {
             report_json: b"{\"x\":1}".to_vec(),
             provider_generation: 1,
-            reported_at_ms: 77
+            reported_at_ms: 77,
+            claims: Vec::new(),
         })
     );
 }

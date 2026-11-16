@@ -838,6 +838,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.resource_ownership.get" => {
             node_resource_ownership(&params, row.roles, &session, host)
         }
+        // S4.13 slice 5b: one assign or delegate, node.admin, If-Match and Idempotency-Key (in memory)
+        "system.nodes.resource_ownership.update" => super::resource_ownership::update(
+            &params, row.roles, &headers, &rq.body, &session, host,
+        ),
         // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
         "system.nodes.topology.get" => node_topology(&params, row.roles, &session, host),
         // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
@@ -1356,7 +1360,7 @@ fn support_bundle(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer 
 }
 
 /// The node routes' gate (S6-R7, S6-R11): this node's own ID text when `params` names it and `v` is node.admin.
-fn own_node(
+pub(super) fn own_node(
     params: &[(&str, &str)],
     roles: &[&str],
     v: &VerifiedSession,
@@ -1748,7 +1752,7 @@ const fn delegated_rights_word(r: nv_stx_platform::ownership::DelegatedRights) -
 
 /// The view v1 of a registry snapshot: u64s as decimal strings, the records in the snapshot's (kind name, resource)
 /// byte order, and every owner a record's owner or a delegation's delegate names, ascending by number, without 0.
-fn ownership_view(
+pub(super) fn ownership_view(
     node_id: String,
     snap: &nv_stx_platform::ownership::RegistrySnapshot,
 ) -> nv_stx_mgmt_api::ownership::NodeOwnershipView {

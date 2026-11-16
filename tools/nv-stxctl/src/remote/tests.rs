@@ -7871,7 +7871,7 @@ fn s413_the_accelerators_verb_parses_and_renders() {
     );
     assert_eq!(get_target(&Command::NodeAccelerators(None)), None);
     let absent = format!(
-        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"absent","engines":"absent","counters":"absent","report":null}}"#
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"absent","engines":"absent","counters":"absent","report":null,"ownership":"absent"}}"#
     );
     let t = accelerators_table(absent.as_bytes()).unwrap();
     assert_eq!(
@@ -7880,7 +7880,7 @@ fn s413_the_accelerators_verb_parses_and_renders() {
     );
     assert!(!t.contains('0') || t.matches('0').count() == ND.matches('0').count());
     let observed = format!(
-        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"observed","engines":[{{"device":"mlx5_0","kind":"doca_dma","observed":"absent","effective":"unsupported"}}],"counters":"absent","report":{{}}}}"#
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"observed","engines":[{{"device":"mlx5_0","kind":"doca_dma","observed":"absent","effective":"unsupported"}}],"counters":"absent","report":{{}},"ownership":[]}}"#
     );
     let t = accelerators_table(observed.as_bytes()).unwrap();
     assert!(

@@ -312,7 +312,15 @@ pub(crate) struct SupervisorStorageScc {
     capability_gate: Mutex<()>,
     /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
     discovery_ids: AtomicU64,
+    /// S4.13 slice 5b: the ownership registry whose view storage gets (`super::resource_ownership::scc_view`); `None`
+    /// sends no view.
+    ownership: Mutex<Option<Arc<nv_stx_platform::ownership::RegistryGuard>>>,
 }
+
+/// Attempts of the view push when a storage launch is held (storage may not serve its socket yet), and the wait
+/// between them.
+const HOLD_PUSH_ATTEMPTS: u32 = 10;
+const HOLD_PUSH_WAIT: Duration = Duration::from_secs(1);
 
 /// One place in the queue, given back on drop.
 struct Queued<'a>(&'a AtomicUsize);
@@ -344,7 +352,102 @@ impl SupervisorStorageScc {
             lock_wait: SCC_TIMEOUT,
             capability_gate: Mutex::new(()),
             discovery_ids: AtomicU64::new(1),
+            ownership: Mutex::new(None),
         }
+    }
+
+    /// S4.13 slice 5b: storage gets the view of `registry` from now on (on hold, after each change, before each
+    /// capability query).
+    pub(crate) fn set_ownership(&self, registry: Arc<nv_stx_platform::ownership::RegistryGuard>) {
+        *self
+            .ownership
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(registry);
+    }
+
+    /// The view of the registry's current snapshot; `None` without a registry or when it cannot be sent whole.
+    fn ownership_view(&self) -> Option<nv_stx_mgmt_api::scc::OwnershipView> {
+        let registry = self
+            .ownership
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        super::resource_ownership::scc_view(&registry.snapshot())
+    }
+
+    /// One push of the current view on a fresh session of its own to the held storage launch (the capability query's
+    /// gate: storage serves at most two agent connections). `Ok` with nothing sent without a registry.
+    ///
+    /// # Errors
+    /// No launch held, the gate stayed busy, the dial failed, or `push_ownership_view`'s refusal.
+    fn push_ownership(&self) -> Result<(), nv_stx_mgmt_api::scc::PushError> {
+        use nv_stx_mgmt_api::scc::PushError;
+        let Some(view) = self.ownership_view() else {
+            return Ok(());
+        };
+        let token = self
+            .launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(PushError::Unavailable)?;
+        let Some(_one) = lock_within(&self.capability_gate, self.lock_wait) else {
+            return Err(PushError::Unavailable);
+        };
+        let mut t = (self.dial)().map_err(|_| PushError::Unavailable)?;
+        nv_stx_mgmt_api::scc::push_ownership_view(&mut *t, &token, &view)?;
+        tracing::info!(
+            registry_generation = view.registry_generation,
+            entries = view.entries.len(),
+            "ownership view pushed to storage"
+        );
+        Ok(())
+    }
+
+    /// [`Self::push_ownership`] off the caller's thread, up to `attempts` times `wait` apart until one is sent or
+    /// storage does not take views (never a retry storm: one thread per call, bounded).
+    fn push_ownership_soon(self: &Arc<Self>, attempts: u32, wait: Duration) {
+        use nv_stx_mgmt_api::scc::PushError;
+        if self
+            .ownership
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let me = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("ownership-push".to_owned())
+            .spawn(move || {
+                for attempt in 1..=attempts {
+                    match me.push_ownership() {
+                        Ok(()) => return,
+                        Err(e @ (PushError::NotOffered | PushError::Malformed(_) | PushError::Oversize)) => {
+                            tracing::warn!(error = %e, "ownership view not pushed; storage keeps the one it holds");
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, attempt, "ownership view push failed; retrying");
+                            std::thread::sleep(wait);
+                        }
+                    }
+                }
+                tracing::warn!(
+                    attempts,
+                    "ownership view not pushed; the next change or capability query sends it"
+                );
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "ownership view push thread did not start");
+        }
+    }
+
+    /// [`Self::hold`], then the current view pushed to the new launch (S4.13 slice 5b: storage's guard holds the view
+    /// from its first session on).
+    pub(crate) fn hold_and_push(self: &Arc<Self>, token: InstanceToken) {
+        self.hold(token);
+        self.push_ownership_soon(HOLD_PUSH_ATTEMPTS, HOLD_PUSH_WAIT);
     }
 
     /// A test's launch: the storage role behind `dial` was started with `token`.
@@ -502,9 +605,20 @@ impl super::accelerators::StorageCapability for SupervisorStorageScc {
         let Some(_one) = lock_within(&self.capability_gate, self.lock_wait) else {
             return Err(CapabilityFailure::Busy);
         };
+        // S4.13 slice 5b: the current view goes first (to a storage that offers it), so the claims answered are the
+        // ones made under it
+        let view = self.ownership_view();
         let mut t = (self.dial)().map_err(|_| CapabilityFailure::Dial)?;
-        nv_stx_mgmt_api::scc::query_capability_report(&mut *t, &token)
+        nv_stx_mgmt_api::scc::query_capability_report_after_view(&mut *t, &token, view.as_ref())
             .map_err(CapabilityFailure::Query)
+    }
+}
+
+/// S4.13 slice 5b: after a resource-ownership change, the view goes to the held storage launch off the request's
+/// thread (one attempt; the next change, hold or capability query sends it again).
+impl super::resource_ownership::OwnershipPush for Arc<SupervisorStorageScc> {
+    fn ownership_changed(&self) {
+        self.push_ownership_soon(1, Duration::ZERO);
     }
 }
 

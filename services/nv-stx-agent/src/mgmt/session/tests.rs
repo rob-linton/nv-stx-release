@@ -42,6 +42,8 @@ mod g1;
 mod g2;
 /// S1.6 task 5: the node platform baseline from the admitted preset (SEAM-26 §3.10).
 mod platform_baseline;
+/// S4.13 slice 5b: the resource-ownership PATCH (assign, delegate) and the view storage gets (SEAM-26 §3.26).
+mod resource_ownership;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -1009,7 +1011,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
     // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
     // 71 = S4.13 slice 1's GET /v1/system/nodes/{node_id}/accelerators (70 + 1)
-    assert_eq!(ops.len(), 71, "the routes this host serves: {ops:?}");
+    // 72 = S4.13 slice 5b's PATCH /v1/system/nodes/{node_id}/resource-ownership (71 + 1)
+    assert_eq!(ops.len(), 72, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1953,6 +1956,8 @@ fn the_ownership_view_words_and_order_are_pinned() {
                 S::Assigned,
                 OwnerId(9),
                 vec![Delegation {
+                    id: 4,
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Use,
                     active: false,
@@ -2021,6 +2026,8 @@ fn the_ownership_view_emits_exactly_its_members() {
                 state: S::Assigned,
                 owner: OwnerId(9),
                 delegations: vec![Delegation {
+                    id: 1,
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: R::Observe,
                     active: true,

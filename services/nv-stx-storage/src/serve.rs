@@ -1015,8 +1015,10 @@ pub(crate) async fn product_prestart(
                 let e = e.with_bench(bench);
                 let time = crate::time_sampler::spawn_product(&authority, &service, time_status);
                 // S4.13 slice 1 (R32a rule 1): the accelerator capability answer, decided once here, before the
-                // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery
-                let capability = crate::capability::at_activation(
+                // supervisor channel is served; a CapabilityQuery is answered from it and never re-runs discovery.
+                // S4.13 slice 5b: with it, the ownership state the discovered devices are claimed under once the agent's
+                // OwnershipView arrives (no device is opened before then)
+                let (capability, ownership) = crate::capability::activation(
                     service.issuer.node,
                     crate::node_mode::at_start().mode,
                     cfg,
@@ -1035,6 +1037,7 @@ pub(crate) async fn product_prestart(
                         .as_ref()
                         .map(crate::product_start::Checked::digest),
                     capability,
+                    ownership,
                     // (S4.18 B3a) a dev-gate build serves CP-005's repository read through this exec server, deciding
                     // with the configured CP-018 release only (none admitted: a namespace selecting it is refused)
                     |h| {

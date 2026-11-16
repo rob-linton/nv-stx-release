@@ -248,6 +248,8 @@ pub(crate) struct ClaimHost {
     mgmt_spki_sha256: Option<[u8; 32]>,
     /// The account creates' replays (S0.7 WP-M0-07 task 7, `POST /v1/system/accounts`).
     pub(crate) account_replays: super::accounts::Replays,
+    /// The resource-ownership PATCH's replays and the push to storage after a change (S4.13 slice 5b), in memory.
+    pub(crate) ownership_changes: super::resource_ownership::Changes,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -397,6 +399,8 @@ impl ClaimHost {
                 dev_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 mgmt_spki_sha256: None,
                 account_replays: super::accounts::Replays::new().ok_or(HostError::Entropy)?,
+                ownership_changes: super::resource_ownership::Changes::new()
+                    .ok_or(HostError::Entropy)?,
             },
             created,
         ))
@@ -479,6 +483,15 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host pushing storage the ownership view after each resource-ownership change (S4.13 slice 5b).
+    pub(crate) fn with_ownership_push(
+        mut self,
+        push: Option<Arc<dyn super::resource_ownership::OwnershipPush>>,
+    ) -> Self {
+        self.ownership_changes = self.ownership_changes.with_push(push);
         self
     }
 

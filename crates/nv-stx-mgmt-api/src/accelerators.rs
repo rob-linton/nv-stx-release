@@ -8,6 +8,9 @@
 //!   counter is ever shown as a number it was not observed to be.
 //! - **Observed.** `report` is the validated report (`scc::check_report_json`), `engines` one summary row per engine
 //!   the report names. `counters` stay `"absent"` in this slice (the SEAM-09 transport report is reserved, not defined).
+//! - **Ownership** (S4.13 slice 5b). `ownership` is `"absent"` with no report, else one [`DeviceOwnership`] row per
+//!   device storage holds open under an ownership proof (`scc::DeviceClaim`, [`NodeAccelerators::with_claims`]); an
+//!   unclaimed device has no row. A claim naming no device of the report is refused whole (503), never shown in part.
 //! - **Unknown.** Storage unreachable, not offering `capability-report.v1`, no answer, or a malformed report is 503
 //!   `ERR_DEPENDENCY_UNAVAILABLE`, never this view.
 //! - **Display only.** No decision reads the view.
@@ -73,6 +76,38 @@ pub enum Engines {
     Absent(Absent),
 }
 
+/// One device storage holds open under an ownership proof (S4.13 slice 5; SEAM-26 §3.8): who owns its function, and
+/// the delegation and generations the open was checked under. u64s are decimal strings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceOwnership {
+    /// The device's name (`devices[].name` of the report).
+    pub device: String,
+    /// The function the claim was checked on (`fn/<bdf>` or `sf/<bdf>/<sfnum>`).
+    pub function: String,
+    /// The function record's owner id (decimal string).
+    pub owner_id: String,
+    /// The owner's well-known name (`crate::ownership::owner_name`), or null.
+    pub owner_name: Option<String>,
+    /// The registry generation the claim was checked under (decimal string).
+    pub registry_generation: String,
+    /// The function record's generation at the check (decimal string).
+    pub generation: String,
+    /// The delegation's id.
+    pub delegation_id: u32,
+    /// The delegation's version.
+    pub delegation_version: u32,
+}
+
+/// `ownership`: `"absent"` without a report, else one row per claimed device (an unclaimed device has none).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Ownership {
+    /// The claimed devices (possibly none).
+    Observed(Vec<DeviceOwnership>),
+    /// No report.
+    Absent(Absent),
+}
+
 /// The view (`NodeAccelerators`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeAccelerators {
@@ -88,6 +123,8 @@ pub struct NodeAccelerators {
     pub counters: Absent,
     /// The validated SEAM-10 §3.12 report, or `null`.
     pub report: Option<serde_json::Map<String, serde_json::Value>>,
+    /// S4.13 slice 5: the devices storage holds open under an ownership proof, or `"absent"` without a report.
+    pub ownership: Ownership,
 }
 
 impl NodeAccelerators {
@@ -101,7 +138,41 @@ impl NodeAccelerators {
             engines: Engines::Absent(Absent::Absent),
             counters: Absent::Absent,
             report: None,
+            ownership: Ownership::Absent(Absent::Absent),
         }
+    }
+
+    /// The view with storage's device `claims` (S4.13 slice 5); `None` when a claim names a device the report does not
+    /// list, or the view has no report: an ownership is never shown without its device.
+    #[must_use]
+    pub fn with_claims(mut self, claims: &[crate::scc::DeviceClaim]) -> Option<Self> {
+        use serde_json::Value;
+        let names: Vec<&str> = self
+            .report
+            .as_ref()?
+            .get("devices")?
+            .as_array()?
+            .iter()
+            .filter_map(|d| d.get("name").and_then(Value::as_str))
+            .collect();
+        let mut rows = Vec::with_capacity(claims.len());
+        for c in claims {
+            if !names.contains(&c.device.as_str()) {
+                return None;
+            }
+            rows.push(DeviceOwnership {
+                device: c.device.clone(),
+                function: c.function.clone(),
+                owner_id: c.owner.to_string(),
+                owner_name: crate::ownership::owner_name(u64::from(c.owner)).map(str::to_owned),
+                registry_generation: c.registry_generation.to_string(),
+                generation: c.generation.to_string(),
+                delegation_id: c.delegation_id,
+                delegation_version: c.delegation_version,
+            });
+        }
+        self.ownership = Ownership::Observed(rows);
+        Some(self)
     }
 
     /// The view of a report `scc::check_report_json` passed; `None` when a device or engine of it lacks a word the
@@ -136,6 +207,7 @@ impl NodeAccelerators {
             engines: Engines::Observed(engines),
             counters: Absent::Absent,
             report: Some(report),
+            ownership: Ownership::Observed(Vec::new()),
         })
     }
 }
@@ -162,11 +234,72 @@ mod tests {
                 "state": "absent",
                 "engines": "absent",
                 "counters": "absent",
-                "report": null
+                "report": null,
+                "ownership": "absent"
             })
         );
         let back: NodeAccelerators = serde_json::from_value(v).unwrap();
         assert_eq!(back, NodeAccelerators::absent("nd_x".to_owned()));
+    }
+
+    /// S4.13 slice 5: a claim on a device of the report is one ownership row (u64s as decimal strings, the owner's
+    /// well-known name); an unclaimed device has no row; a claim on a device the report does not list, or any claim
+    /// without a report, is no view at all.
+    #[test]
+    fn s413_claims_show_per_device_and_never_without_their_device() {
+        let report = serde_json::json!({"devices": [
+            {"name": "mlx5_0", "engines": []},
+            {"name": "mlx5_1", "engines": []}
+        ]});
+        let map = report.as_object().unwrap().clone();
+        let claim = crate::scc::DeviceClaim {
+            device: "mlx5_0".to_owned(),
+            function: "fn/0000:03:00.0".to_owned(),
+            owner: 3,
+            registry_generation: 7,
+            generation: 2,
+            delegation_id: 2,
+            delegation_version: 1,
+        };
+        let v = NodeAccelerators::observed("nd_x".to_owned(), map.clone())
+            .unwrap()
+            .with_claims(std::slice::from_ref(&claim))
+            .unwrap();
+        let wire = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            wire["ownership"],
+            serde_json::json!([{
+                "device": "mlx5_0",
+                "function": "fn/0000:03:00.0",
+                "owner_id": "3",
+                "owner_name": "platform-os",
+                "registry_generation": "7",
+                "generation": "2",
+                "delegation_id": 2,
+                "delegation_version": 1
+            }])
+        );
+        let back: NodeAccelerators = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, v);
+        // no claim: an empty list, never "absent" (the report exists)
+        let none = NodeAccelerators::observed("nd_x".to_owned(), map.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&none).unwrap()["ownership"],
+            serde_json::json!([])
+        );
+        let mut stray = claim.clone();
+        stray.device = "mlx5_9".to_owned();
+        assert!(
+            NodeAccelerators::observed("nd_x".to_owned(), map)
+                .unwrap()
+                .with_claims(&[stray])
+                .is_none()
+        );
+        assert!(
+            NodeAccelerators::absent("nd_x".to_owned())
+                .with_claims(&[claim])
+                .is_none()
+        );
     }
 
     /// The observed view summarizes each engine; a device or engine without a needed word is no view at all.

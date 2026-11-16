@@ -962,7 +962,7 @@
         "type": "object"
       },
       "NodeAccelerators": {
-        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. ownership (S4.13 slice 5b): the word absent without a report, else one row per device storage holds open under an ownership proof (SEAM-26 §3.8: its function delegated use to nv-stx in the agent's registry), naming the function's owner, the registry and record generations (decimal strings) and the delegation's id and version; an unclaimed device has no row, so unknown is never shown as unowned. Display only. A response view: clients ignore members they do not know",
         "properties": {
           "counters": { "enum": ["absent"], "type": "string" },
           "engines": {
@@ -984,11 +984,42 @@
             ]
           },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "ownership": {
+            "oneOf": [
+              { "enum": ["absent"], "type": "string" },
+              {
+                "items": {
+                  "properties": {
+                    "delegation_id": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+                    "delegation_version": { "maximum": 4294967295, "minimum": 1, "type": "integer" },
+                    "device": { "type": "string" },
+                    "function": { "pattern": "^(fn|sf)/", "type": "string" },
+                    "generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                    "owner_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                    "owner_name": { "type": ["string", "null"] },
+                    "registry_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+                  },
+                  "required": [
+                    "device",
+                    "function",
+                    "owner_id",
+                    "owner_name",
+                    "registry_generation",
+                    "generation",
+                    "delegation_id",
+                    "delegation_version"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            ]
+          },
           "report": { "type": ["object", "null"] },
           "schema": { "enum": ["nv-stx.mgmt.node-accelerators/1"], "type": "string" },
           "state": { "enum": ["observed", "absent"], "type": "string" }
         },
-        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "required": ["schema", "node_id", "state", "engines", "counters", "report", "ownership"],
         "type": "object"
       },
       "NodeCapabilities": {
@@ -2683,6 +2714,29 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "ResourceOwnershipChange": {
+        "additionalProperties": false,
+        "description": "PATCH /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26; S4.13 slice 5b): nv-stx-mgmt-api `ownership::parse_change`, one change per request. assign: kind (the selector's kind name, network-function or sub-function), resource (a fn/ or sf/ selector, SEAM-26 §3.2) and owner. delegate: resource, grantee and rights (observe, use or own) for the record's owner. An owner or grantee is a well-known owner name (nv-stx, operator-manual, platform-os) or a decimal owner id 1..65534. release, transfer, revoke and resolve, and the allocate and operate rights, are unsupported_feature; an unknown member, word or malformed field is the field problem naming it",
+        "properties": {
+          "change": {
+            "enum": ["assign", "delegate", "release", "transfer", "revoke", "resolve"],
+            "type": "string"
+          },
+          "grantee": {
+            "pattern": "^(nv-stx|operator-manual|platform-os|[1-9][0-9]{0,4})$",
+            "type": "string"
+          },
+          "kind": { "enum": ["network-function", "sub-function"], "type": "string" },
+          "owner": {
+            "pattern": "^(nv-stx|operator-manual|platform-os|[1-9][0-9]{0,4})$",
+            "type": "string"
+          },
+          "resource": { "maxLength": 200, "minLength": 1, "pattern": "^[!-~]+$", "type": "string" },
+          "rights": { "maxLength": 200, "minLength": 1, "type": "string" }
+        },
+        "required": ["change"],
         "type": "object"
       },
       "RevokeRequest": {
@@ -5439,7 +5493,68 @@
           "required": true,
           "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
-      ]
+      ],
+      "patch": {
+        "operationId": "system.nodes.resource_ownership.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/ResourceOwnershipChange" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeResourceOwnership" } }
+            },
+            "description": "The node's resource-ownership records after the change (or the replay of the same key, If-Match and body, with Idempotent-Replayed: true)",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal registry generation after the change, `\"<registry_generation>\"`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One change of this node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.26; S4.13 slice 5b): assign a network-function (fn/) or sub-function (sf/) selector to an owner, or delegate observe, use or own on one to a grantee for the record's owner. The function kinds are the bluefield profile's: a generic host is ERR_UNSUPPORTED, no topology source 503. The registry is the agent's memory: a restart forgets every change (journal persistence and the change's audit record are a later slice). release, transfer, revoke, resolve and the allocate and operate rights are 501 ERR_FEATURE_PLANNED; a change the registry refuses (a second owner, no assigned record, a disputed one) is ERR_FAILED_PREREQUISITE. If-Match is required: the GET's ETag, the quoted registry generation; missing is 428 ERR_PRECONDITION_REQUIRED, stale or repeated 412 ERR_REVISION_CONFLICT. The answer is the GET's view after the change; a change that moved the registry is pushed to storage's ownership view. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404",
+        "x-nv-stx-action": "mgmt:system.nodes.resource_ownership.update",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-max-body-bytes": 16384,
+        "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/nodes/{node_id}/resource-policy": {
       "get": {

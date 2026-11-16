@@ -18,6 +18,9 @@
 //!   identifier, `claim_class` `runtime_observed` (SEAM-10 INV-FFI-23) and `node_id` the agent's own node.
 //! - **Display only.** The answer is shown by `GET /v1/system/nodes/{node_id}/accelerators`; it never feeds a
 //!   decision (R32: display only, never authority).
+//! - **Claims** (S4.13 slice 5; SEAM-26 §3.8). An observed answer also lists the devices the role holds open under an
+//!   ownership proof for `Use` on their function (owner, registry and record generation, delegation id and version);
+//!   an unclaimed device has no entry, and the explicit absent answer has none ([`CapabilityRefusal::ClaimsWithoutReport`]).
 
 use core::fmt;
 
@@ -82,7 +85,43 @@ pub struct CapabilityReport {
     /// When the role made the report (Unix milliseconds of the role's wall clock): display only.
     #[prost(uint64, tag = "3")]
     pub reported_at_ms: u64,
+    /// S4.13 slice 5 (SEAM-26 §3.8): one entry per device the role opened under a delegation of `Use` on its function,
+    /// at the time of the answer; a device the role did not claim has none. Never set in the explicit absent answer.
+    /// Field 5: field 4 stays reserved for the SEAM-09 transport report.
+    #[prost(message, repeated, tag = "5")]
+    pub claims: Vec<DeviceClaim>,
 }
+
+/// One device the role holds open under an ownership proof (`nvstx.mgmt.scc.v1.DeviceClaim`; S4.13 slice 5).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct DeviceClaim {
+    /// The device's name in the report (`devices[].name`; a hint, SEAM-26 §3.2).
+    #[prost(string, tag = "1")]
+    pub device: String,
+    /// The function the device sits on, the identity the claim was checked on: `fn/<bdf>` or `sf/<bdf>/<sfnum>`.
+    #[prost(string, tag = "2")]
+    pub function: String,
+    /// The function record's owner ordinal.
+    #[prost(uint32, tag = "3")]
+    pub owner: u32,
+    /// The registry generation of the view the claim was checked under.
+    #[prost(uint64, tag = "4")]
+    pub registry_generation: u64,
+    /// The function record's generation at the check.
+    #[prost(uint64, tag = "5")]
+    pub generation: u64,
+    /// The delegation's id.
+    #[prost(uint32, tag = "6")]
+    pub delegation_id: u32,
+    /// The delegation's version.
+    #[prost(uint32, tag = "7")]
+    pub delegation_version: u32,
+}
+
+/// Most `CapabilityReport.claims`.
+pub const MAX_CLAIMS: usize = 64;
+/// Longest `DeviceClaim.device`, in bytes.
+pub const MAX_DEVICE_NAME_BYTES: usize = 64;
 
 impl fmt::Debug for CapabilityReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,6 +132,7 @@ impl fmt::Debug for CapabilityReport {
             )
             .field("provider_generation", &self.provider_generation)
             .field("reported_at_ms", &self.reported_at_ms)
+            .field("claims", &self.claims)
             .finish()
     }
 }
@@ -105,6 +145,7 @@ impl CapabilityReport {
             report_json: Vec::new(),
             provider_generation: 0,
             reported_at_ms,
+            claims: Vec::new(),
         }
     }
 
@@ -121,6 +162,7 @@ impl CapabilityReport {
             report_json,
             provider_generation,
             reported_at_ms,
+            claims: Vec::new(),
         };
         match check_capability_report(&r)? {
             CapabilityAnswer::Observed { .. } => Ok(r),
@@ -145,6 +187,9 @@ pub enum CapabilityAnswer {
         provider_generation: u64,
         /// The role's report time (display only).
         reported_at_ms: u64,
+        /// The devices the role holds open under an ownership proof (S4.13 slice 5), within their bounds; their
+        /// devices are not yet matched to the report's (the agent's view does that).
+        claims: Vec<DeviceClaim>,
     },
 }
 
@@ -159,6 +204,7 @@ impl fmt::Debug for CapabilityAnswer {
                 report_json,
                 provider_generation,
                 reported_at_ms,
+                claims,
             } => f
                 .debug_struct("Observed")
                 .field(
@@ -167,6 +213,7 @@ impl fmt::Debug for CapabilityAnswer {
                 )
                 .field("provider_generation", provider_generation)
                 .field("reported_at_ms", reported_at_ms)
+                .field("claims", claims)
                 .finish(),
         }
     }
@@ -184,6 +231,15 @@ pub enum CapabilityRefusal {
     GenerationZero,
     /// `provider_generation` is set but `report_json` is empty (or, at the role, an observed report without JSON).
     ReportWithoutGeneration,
+    /// S4.13 slice 5: the explicit absent answer carries claims (no report, so no device to claim).
+    ClaimsWithoutReport,
+    /// More than [`MAX_CLAIMS`] claims.
+    TooManyClaims,
+    /// Claim `index` breaks a field rule ([`check_capability_report`]) or repeats an earlier claim's device.
+    ClaimMalformed {
+        /// The claim's index.
+        index: usize,
+    },
 }
 
 impl fmt::Display for CapabilityRefusal {
@@ -199,8 +255,32 @@ impl fmt::Display for CapabilityRefusal {
             Self::ReportWithoutGeneration => {
                 f.write_str("CapabilityReport has a provider_generation but no report")
             }
+            Self::ClaimsWithoutReport => {
+                f.write_str("CapabilityReport's explicit absent answer carries device claims")
+            }
+            Self::TooManyClaims => write!(f, "CapabilityReport has more than {MAX_CLAIMS} claims"),
+            Self::ClaimMalformed { index } => {
+                write!(f, "CapabilityReport claim {index} is malformed")
+            }
         }
     }
+}
+
+/// Whether one claim keeps its field rules: a device name of 1..=[`MAX_DEVICE_NAME_BYTES`] printable ASCII bytes; a
+/// function `fn/...` or `sf/...` of at most [`super::MAX_RESOURCE_BYTES`] printable ASCII bytes; an owner of
+/// 1..=[`super::MAX_OWNER`]; generations, delegation id and version not 0.
+fn claim_ok(c: &DeviceClaim) -> bool {
+    let printable = |s: &str, max: usize| {
+        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_graphic())
+    };
+    printable(&c.device, MAX_DEVICE_NAME_BYTES)
+        && printable(&c.function, super::MAX_RESOURCE_BYTES)
+        && (c.function.starts_with("fn/") || c.function.starts_with("sf/"))
+        && (1..=super::MAX_OWNER).contains(&c.owner)
+        && c.registry_generation != 0
+        && c.generation != 0
+        && c.delegation_id != 0
+        && c.delegation_version != 0
 }
 
 impl std::error::Error for CapabilityRefusal {}
@@ -216,7 +296,18 @@ pub fn check_capability_report(
     if len > MAX_REPORT_JSON_BYTES {
         return Err(CapabilityRefusal::Oversize { len });
     }
+    if r.claims.len() > MAX_CLAIMS {
+        return Err(CapabilityRefusal::TooManyClaims);
+    }
+    let mut devices = std::collections::BTreeSet::new();
+    for (index, c) in r.claims.iter().enumerate() {
+        if !claim_ok(c) || !devices.insert(c.device.as_str()) {
+            return Err(CapabilityRefusal::ClaimMalformed { index });
+        }
+    }
     match (len, r.provider_generation) {
+        // S4.13 slice 5: no report means no device, so no claim (never an ownership without its device)
+        (0, 0) if !r.claims.is_empty() => Err(CapabilityRefusal::ClaimsWithoutReport),
         (0, 0) => Ok(CapabilityAnswer::Absent {
             reported_at_ms: r.reported_at_ms,
         }),
@@ -226,6 +317,7 @@ pub fn check_capability_report(
             report_json: r.report_json.clone(),
             provider_generation: generation,
             reported_at_ms: r.reported_at_ms,
+            claims: r.claims.clone(),
         }),
     }
 }
@@ -268,10 +360,27 @@ pub fn query_capability_report<T: SccTransport + ?Sized>(
     t: &mut T,
     token: &InstanceToken,
 ) -> Result<CapabilityAnswer, QueryError> {
+    query_capability_report_after_view(t, token, None)
+}
+
+/// [`query_capability_report`], with the node's current `OwnershipView` sent first on the same session when `view` is
+/// given, passes its bounds and the role offered [`super::CAP_OWNERSHIP_VIEW_V1`] (S4.13 slice 5; SEAM-26 §3.6: the
+/// view goes to the role at its session start). A view that cannot be sent is left out; the query runs as without it.
+///
+/// # Errors
+/// [`QueryError`], as [`query_capability_report`].
+pub fn query_capability_report_after_view<T: SccTransport + ?Sized>(
+    t: &mut T,
+    token: &InstanceToken,
+    view: Option<&super::OwnershipView>,
+) -> Result<CapabilityAnswer, QueryError> {
     let hello =
         encode_packet(ScBody::Hello(Hello::current())).map_err(|_| QueryError::Unavailable)?;
     let query = encode_packet(ScBody::CapabilityQuery(CapabilityQuery {}))
         .map_err(|_| QueryError::Unavailable)?;
+    let view = view
+        .filter(|v| super::check_ownership_view(v).is_ok())
+        .and_then(|v| encode_packet(ScBody::OwnershipView(v.clone())).ok());
     t.send(&hello).map_err(|_| QueryError::Unavailable)?;
     let ack = match next(t)? {
         ScBody::HelloAck(ack) => ack,
@@ -281,6 +390,9 @@ pub fn query_capability_report<T: SccTransport + ?Sized>(
     // R32a rule 2: only a storage session whose HelloAck offered capability-report.v1 is asked
     if !may_query_capability(&checked) {
         return Err(QueryError::NotOffered);
+    }
+    if let Some(v) = view.filter(|_| super::may_push_ownership_view(&checked)) {
+        t.send(&v).map_err(|_| QueryError::Unavailable)?;
     }
     t.send(&query).map_err(|_| QueryError::Unavailable)?;
     match next(t)? {

@@ -418,3 +418,117 @@ d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e3042186d
 # expect: reject
 # why: provider_generation 1 with no report
 620910011880b0e7b9a533
+
+# name: ownership-view
+# op: packet
+# expect: ok
+# why: OwnershipView generation 7: fn/0000:03:00.0 owned by platform-os, use delegated (2 v1, active); clock observe
+723b0807121f0820120f666e2f303030303a30333a30302e301803200228023001380248011216084012067379737465
+6d180320012801300138014801
+
+# name: ownership-view-empty
+# op: packet
+# expect: ok
+# why: OwnershipView generation 1 with no entry (nothing delegated)
+72020801
+
+# name: capability-report-claimed
+# op: packet
+# expect: ok
+# why: CapabilityReport observed, generation 1, mlx5_0 claimed on fn/0000:03:00.0 (owner 3, registry 7, record 2, delegation 2 v1)
+625b0a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+011880b0e7b9a5332a230a066d6c78355f30120f666e2f303030303a30333a30302e3018032007280230023801
+
+# name: hello-ack-storage-ownership
+# op: packet
+# expect: ok
+# why: HelloAck storage offering capability-report.v1 and ownership-view.v1
+127b080118022092212a200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f203220d1d1d1
+d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a05302e312e3042146361706162696c697479
+2d7265706f72742e763142116f776e6572736869702d766965772e7631
+
+# name: view-ok
+# op: ownership_view
+# expect: ok
+# why: the two-entry view
+723b0807121f0820120f666e2f303030303a30333a30302e301803200228023001380248011216084012067379737465
+6d180320012801300138014801
+
+# name: view-ok-allocate-revoking
+# op: ownership_view
+# expect: ok
+# why: a revoking allocate delegation with quota 4
+722c0807122808221216712f666e2f303030303a30333a30302e302f72646d611803200228023001380340044802
+
+# name: view-generation-zero
+# op: ownership_view
+# expect: reject
+# why: registry_generation 0
+7239121f0820120f666e2f303030303a30333a30302e3018032002280230013802480112160840120673797374656d18
+0320012801300138014801
+
+# name: view-rights-zero
+# op: ownership_view
+# expect: reject
+# why: an entry with rights 0
+72210807121d0820120f666e2f303030303a30333a30302e3018032002280230014801
+
+# name: view-state-revoked
+# op: ownership_view
+# expect: reject
+# why: an entry in state 3 (revoked delegations are never listed)
+72230807121f0820120f666e2f303030303a30333a30302e30180320022802300138024803
+
+# name: view-allocate-no-quota
+# op: ownership_view
+# expect: reject
+# why: allocate without its quota
+72230807121f0820120f666e2f303030303a30333a30302e30180320022802300138034801
+
+# name: view-use-with-quota
+# op: ownership_view
+# expect: reject
+# why: a quota on a use delegation
+7225080712210820120f666e2f303030303a30333a30302e301803200228023001380240024801
+
+# name: view-owner-ffff
+# op: ownership_view
+# expect: reject
+# why: owner 0xFFFF (SEAM-26 §3.4: invalid)
+7225080712210820120f666e2f303030303a30333a30302e3018ffff0320022802300138024801
+
+# name: view-duplicate
+# op: ownership_view
+# expect: reject
+# why: one (kind, resource) twice
+72440807121f0820120f666e2f303030303a30333a30302e30180320022802300138024801121f0820120f666e2f3030
+30303a30333a30302e30180320022803300138024801
+
+# name: cap-observed-claimed
+# op: capability
+# expect: ok
+# why: a report with one claimed device
+625b0a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+011880b0e7b9a5332a230a066d6c78355f30120f666e2f303030303a30333a30302e3018032007280230023801
+
+# name: cap-absent-with-claim
+# op: capability
+# expect: reject
+# why: the explicit absent answer carrying a claim
+622c1880b0e7b9a5332a230a066d6c78355f30120f666e2f303030303a30333a30302e3018032007280230023801
+
+# name: cap-claim-not-a-function
+# op: capability
+# expect: reject
+# why: a claim on q/... (only fn/ and sf/ are claimed)
+62620a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d10
+011880b0e7b9a5332a2a0a066d6c78355f301216712f666e2f303030303a30333a30302e302f72646d61180320072802
+30023801
+
+# name: cap-claim-twice
+# op: capability
+# expect: reject
+# why: two claims on one device
+6280010a2b7b22736368656d61223a226e762d7374782e6666692e6361706162696c6974792d7265706f72742f31227d
+10011880b0e7b9a5332a230a066d6c78355f30120f666e2f303030303a30333a30302e30180320072802300238012a23
+0a066d6c78355f30120f666e2f303030303a30333a30302e3118032007280230023801

@@ -2357,6 +2357,10 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
         "system.nodes.resource_ownership.get",
         "NodeResourceOwnership",
     ),
+    (
+        "system.nodes.resource_ownership.update",
+        "NodeResourceOwnership",
+    ),
     ("system.nodes.topology.get", "NodeTopology"),
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),

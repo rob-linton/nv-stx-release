@@ -15,9 +15,10 @@
 // Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
 // `ApplyConfig`/`ConfigApplied`, `Drain`/`Resume`/`DrainProgress`, `PrepareStop`/`StopReady`, `FenceEpoch`,
 // `StatusQuery`/`FootprintReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
-// `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
+// `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipRelease`,
 // `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) take later
-// `ScMessage.body` tags (14 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
+// `ScMessage.body` tags (15 and up) through SEAM-17's change protocol; they are not defined here yet. Tag 14 is the
+// SEAM-26 platform addition `OwnershipView` (S4.13 slice 5). Tags 7-9 are the
 // storage failpoint messages (`FaultArm`/`FaultDisarm`/`FaultResult`, S2.13 PR-3, the SEAM-17/19 owner's ruling of 13
 // November 2026). Tags 12 and 13 are the accelerator capability pair (`CapabilityReport`/`CapabilityQuery`, S4.13
 // slice 1, WP-D3-13 task 1, the SEAM-17/19 owner's rulings R32 and R32a). Field numbers are append-only and never
@@ -39,7 +40,9 @@
 // - `HelloAck.capabilities` holds at most 32 entries, each 1..=64 bytes of printable ASCII without spaces. An entry
 //   the agent does not know is ignored; `mgmt-handler.v1:<role>` (SEAM-17 §3.2.1), `kms-admin.v1` (a KMS role that
 //   accepts `KmsAdmin`), `dev.faults.v1` (a storage role built with dev-failpoints that accepts `FaultArm` and
-//   `FaultDisarm`) and `capability-report.v1` (a storage role that answers `CapabilityQuery`) are defined. The agent
+//   `FaultDisarm`), `capability-report.v1` (a storage role that answers `CapabilityQuery`) and `ownership-view.v1` (a
+//   storage role that holds the agent's `OwnershipView`) are defined. The agent sends `OwnershipView` only to a storage
+//   role that offered `ownership-view.v1` in that session's HelloAck. The agent
 //   relays `KmsAdmin` only to a KMS role that offered `kms-admin.v1`, the fault messages only to a storage role that
 //   offered `dev.faults.v1`, and `CapabilityQuery` only to a storage role that offered `capability-report.v1` in that
 //   session's HelloAck.
@@ -97,7 +100,8 @@ message ScMessage {
     StorageDiscoveryReport storage_discovery_report = 11;  // nv-stx-storage -> agent
     CapabilityReport capability_report = 12;               // nv-stx-storage -> agent (S4.13 slice 1)
     CapabilityQuery capability_query = 13;                 // agent -> nv-stx-storage (S4.13 slice 1)
-    // 14 and up: reserved for the other §3.21.1 messages (see the header).
+    OwnershipView ownership_view = 14;                     // agent -> nv-stx-storage (S4.13 slice 5; SEAM-26 §3.6)
+    // 15 and up: reserved for the other §3.21.1 messages (see the header).
   }
 }
 
@@ -195,11 +199,61 @@ message CapabilityQuery {}
 //   belongs to. A report without a generation, or a generation without a report, is malformed.
 // - `reported_at_ms`: Unix milliseconds of storage's wall clock when the report was made; display only.
 // - Field 4 is reserved for the SEAM-09 transport report (not defined yet).
+// - `claims` (S4.13 slice 5; SEAM-26 §3.8): one DeviceClaim per device storage holds open under an OwnershipGuard proof
+//   for `Use` on its function, at the time of the answer; a device it did not claim has none. At most 64, one per
+//   device; the explicit absent answer carries none. The agent shows a claim only on a device the report names.
 message CapabilityReport {
   bytes report_json = 1;
   uint64 provider_generation = 2;
   uint64 reported_at_ms = 3;
   reserved 4;
+  repeated DeviceClaim claims = 5;
+}
+
+// One claimed device (S4.13 slice 5). Field rules: `device` 1..=64 printable ASCII bytes, a `devices[].name` of the
+// report (a hint); `function` the identity the claim was checked on, `fn/<bdf>` or `sf/<bdf>/<sfnum>` (SEAM-26 §3.2),
+// at most 200 bytes; `owner` the function record's owner ordinal, 1..=0xFFFE; `registry_generation` the
+// OwnershipView's the claim was checked under, `generation` the record's, `delegation_id` and `delegation_version` the
+// delegation's: none 0.
+message DeviceClaim {
+  string device = 1;
+  string function = 2;
+  uint32 owner = 3;
+  uint64 registry_generation = 4;
+  uint64 generation = 5;
+  uint32 delegation_id = 6;
+  uint32 delegation_version = 7;
+}
+
+// The node's ownership view a role's local guard runs on (S4.13 slice 5; SEAM-26 §3.6-§3.8; SEAM-17 §3.21.1 platform
+// additions), agent -> role, on the role's session start and after every change of the node's resource-ownership
+// registry. No answer message: the agent sends Hello, checks the HelloAck, sends the view and closes; it may also send
+// it right after the HelloAck of its capability query session.
+// - Only a storage role that offers `ownership-view.v1` in HelloAck.capabilities gets it (lb and kms: later slices).
+// - `registry_generation` is the node registry's, not 0. A role applies only a view newer than the one it holds.
+// - `entries`: one per record with a delegation to the role (Active or Revoking; a Revoked delegation has left the
+//   record), at most 128, no (kind, resource) twice.
+message OwnershipView {
+  uint64 registry_generation = 1;
+  repeated OwnerRefEntry entries = 2;
+}
+
+// One record with a delegation to the role. Field rules (a violation refuses the whole view): `kind` the SEAM-26 §3.2
+// registry code, 1..=0xFFFF; `resource` the registry's resource text (the §3.2 selector for the BlueField kinds,
+// without a node prefix: the view never leaves the node), 1..=200 printable ASCII bytes; `owner` the record's owner
+// ordinal, 1..=0xFFFE (SEAM-26 §3.4); `generation`, `delegation_id` and `delegation_version` not 0; `rights` 1 observe,
+// 2 use, 3 allocate, 4 operate, 5 own (the SEAM-03 protobuf mirror's numbering of §3.5 DelegatedRights), with `quota`
+// set exactly for allocate; `state` 1 active, 2 revoking.
+message OwnerRefEntry {
+  uint32 kind = 1;
+  bytes resource = 2;
+  uint32 owner = 3;
+  uint64 generation = 4;
+  uint32 delegation_id = 5;
+  uint32 delegation_version = 6;
+  uint32 rights = 7;
+  uint32 quota = 8;
+  uint32 state = 9;
 }
 
 // Session start, agent -> role.

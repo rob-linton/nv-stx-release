@@ -24,6 +24,9 @@
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
+// SEAM-26 INV-NVP-02: a role's guard over the agent's OwnershipView (§3.6, §3.8; S4.13 slice 5)
+pub mod view;
+
 /// The resource kinds the registry holds (SEAM-26 §3.3): the generic core's three, and the `bluefield`-profile
 /// function and queue kinds CP-015 claims at device open (§3.8, §3.31: no subject on a generic host). The other
 /// BlueField kinds have no subject here yet.
@@ -53,6 +56,20 @@ impl PlatformResourceKind {
             Self::NetworkFunction => "network-function",
             Self::SubFunction => "sub-function",
             Self::QueueAllocation => "queue-allocation",
+        }
+    }
+
+    /// The kind of a SEAM-26 §3.2 registry code ([`Self::code`]'s inverse); `None` for a code this registry holds no
+    /// subject of.
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0x0020 => Some(Self::NetworkFunction),
+            0x0021 => Some(Self::SubFunction),
+            0x0022 => Some(Self::QueueAllocation),
+            0x0030 => Some(Self::WritableDisk),
+            0x0031 => Some(Self::StorageController),
+            0x0040 => Some(Self::ClockServo),
+            _ => None,
         }
     }
 
@@ -130,6 +147,11 @@ pub enum DelegatedRights {
 /// its release ([`Registry::release_delegation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delegation {
+    /// §3.5 `DelegationId`: drawn by the registry from one counter, so never reused (S4.13 slice 5: the SCC
+    /// `OwnerRefEntry.delegation_id` and the claimed device's ownership carry it).
+    pub id: u32,
+    /// §3.5 delegation version: 1 at the grant, +1 on any change of its rights (a re-grant to the same delegate).
+    pub version: u32,
     pub delegate: OwnerId,
     pub rights: DelegatedRights,
     pub active: bool,
@@ -232,13 +254,19 @@ pub struct RegistrySnapshot {
 pub struct Registry {
     records: BTreeMap<(PlatformResourceKind, ResourceId), ResourceOwnershipRecord>,
     generation: u64,
+    /// The last [`Delegation::id`] drawn (0: none yet); a new grant takes the next one, so an id is never reused.
+    last_delegation_id: u32,
 }
 
 impl Registry {
-    /// A registry loaded with `records` (for example [`m0_baseline`]); a later duplicate replaces an earlier one.
+    /// A registry loaded with `records` (for example [`m0_baseline`]); a later duplicate replaces an earlier one. New
+    /// delegation ids continue after the highest one loaded.
     pub fn with_records(records: impl IntoIterator<Item = ResourceOwnershipRecord>) -> Self {
         let mut r = Self::default();
         for rec in records {
+            for d in &rec.delegations {
+                r.last_delegation_id = r.last_delegation_id.max(d.id);
+            }
             r.records.insert((rec.kind, rec.resource.clone()), rec);
             r.generation = r.generation.saturating_add(1);
         }
@@ -350,12 +378,13 @@ impl Registry {
         self.records.get(&key).ok_or(NvpError::NotDelegated)
     }
 
-    /// The owner `granted_by` delegates `rights` on `(kind, resource)` to `delegate` (replacing any delegation to the
-    /// same delegate).
+    /// The owner `granted_by` delegates `rights` on `(kind, resource)` to `delegate`. A first grant takes a new
+    /// [`Delegation::id`] at version 1; a re-grant to the same delegate keeps its id and moves its version by one.
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] with no assigned record; [`NvpError::Conflict`] when `granted_by` is not the owner
-    /// (nv-stx never self-delegates) or delegates to itself, or while `delegate`'s earlier delegation is `Revoking`.
+    /// (nv-stx never self-delegates) or delegates to itself, while `delegate`'s earlier delegation is `Revoking`, or when
+    /// the id or version space is spent (never wrapped).
     pub fn delegate(
         &mut self,
         kind: PlatformResourceKind,
@@ -364,6 +393,7 @@ impl Registry {
         delegate: OwnerId,
         rights: DelegatedRights,
     ) -> Result<(), NvpError> {
+        let next_id = self.last_delegation_id.checked_add(1);
         let r = self
             .records
             .get_mut(&(kind, resource.clone()))
@@ -379,13 +409,27 @@ impl Registry {
         {
             return Err(NvpError::Conflict);
         }
+        // §3.5: a delegation id is per record and never reused; its version moves on any change of rights
+        let (id, version, fresh) = match r.delegations.iter().find(|d| d.delegate == delegate) {
+            Some(d) => (
+                d.id,
+                d.version.checked_add(1).ok_or(NvpError::Conflict)?,
+                false,
+            ),
+            None => (next_id.ok_or(NvpError::Conflict)?, 1, true),
+        };
         r.delegations.retain(|d| d.delegate != delegate);
         r.delegations.push(Delegation {
+            id,
+            version,
             delegate,
             rights,
             active: true,
         });
         r.generation = r.generation.saturating_add(1);
+        if fresh {
+            self.last_delegation_id = id;
+        }
         self.generation = self.generation.saturating_add(1);
         Ok(())
     }
@@ -736,6 +780,8 @@ pub fn m0_baseline() -> Vec<ResourceOwnershipRecord> {
                 state: OwnershipState::Assigned,
                 owner: OwnerId::PLATFORM_OS,
                 delegations: vec![Delegation {
+                    id: 1,
+                    version: 1,
                     delegate: OwnerId::NVSTX,
                     rights: DelegatedRights::Observe,
                     active: true,
@@ -763,6 +809,50 @@ mod tests {
 
     fn guard() -> RegistryGuard {
         RegistryGuard::new(Registry::with_records(m0_baseline()))
+    }
+
+    /// S4.13 slice 5 (§3.5): a first grant takes the next delegation id at version 1, continuing after the ids loaded;
+    /// a re-grant to the same delegate keeps its id and moves its version; another record's grant takes a new id.
+    #[test]
+    fn delegation_ids_are_never_reused_and_versions_move_on_a_regrant() {
+        let mut r = Registry::with_records(m0_baseline());
+        let (fn0, fn1) = (id("fn/0000:03:00.0"), id("fn/0000:03:00.1"));
+        let k = PlatformResourceKind::NetworkFunction;
+        let of = |r: &Registry, res: &ResourceId| {
+            r.get(k, res)
+                .and_then(|x| x.delegations.first().copied())
+                .map(|d| (d.id, d.version, d.rights))
+        };
+        r.assign(k, &fn0, OwnerId::PLATFORM_OS).unwrap();
+        r.assign(k, &fn1, OwnerId::PLATFORM_OS).unwrap();
+        r.delegate(
+            k,
+            &fn0,
+            OwnerId::PLATFORM_OS,
+            OwnerId::NVSTX,
+            DelegatedRights::Observe,
+        )
+        .unwrap();
+        // the baseline's clock delegation is id 1
+        assert_eq!(of(&r, &fn0), Some((2, 1, DelegatedRights::Observe)));
+        r.delegate(
+            k,
+            &fn0,
+            OwnerId::PLATFORM_OS,
+            OwnerId::NVSTX,
+            DelegatedRights::Use,
+        )
+        .unwrap();
+        assert_eq!(of(&r, &fn0), Some((2, 2, DelegatedRights::Use)));
+        r.delegate(
+            k,
+            &fn1,
+            OwnerId::PLATFORM_OS,
+            OwnerId::NVSTX,
+            DelegatedRights::Use,
+        )
+        .unwrap();
+        assert_eq!(of(&r, &fn1), Some((3, 1, DelegatedRights::Use)));
     }
 
     /// The M0 baseline: one platform-owned clock servo that nv-stx may observe only.

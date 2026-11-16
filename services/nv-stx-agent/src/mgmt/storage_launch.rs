@@ -199,8 +199,9 @@ impl StorageLauncher {
         }
         match self.helper.submit(&req) {
             Answered::Executed => {
-                // only the launch the helper ran is held, so only its process is used (SEAM-19 §3.7)
-                self.scc.hold(token);
+                // only the launch the helper ran is held, so only its process is used (SEAM-19 §3.7); S4.13 slice 5b:
+                // it gets the ownership view as soon as it serves its socket
+                self.scc.hold_and_push(token);
                 tracing::info!(unit = STORAGE_UNIT, op = op.as_str(), release = %artifact,
                     "storage launch: launched; its instance token is held");
                 Launched::Held
@@ -252,7 +253,8 @@ impl StorageLauncher {
         }
         match self.scc.proves(&token) {
             Ok(()) => {
-                self.scc.hold(token);
+                // S4.13 slice 5b: an adopted storage gets the view too (it applies only a newer generation)
+                self.scc.hold_and_push(token);
                 tracing::info!(unit = STORAGE_UNIT, release = %artifact,
                     "storage launch: the running storage proved the earlier launch's token; adopted, not restarted");
                 true

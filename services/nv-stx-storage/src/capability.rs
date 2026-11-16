@@ -1,7 +1,7 @@
 //! The node's accelerator capability report storage holds for the agent (S4.13 slice 1, WP-D3-13 task 1; SEAM-17
 //! §3.21.1 `CapabilityQuery`/`CapabilityReport`; the SEAM-17/19 owner's rulings R32 and R32a).
 //!
-//! - **Once, at start.** [`at_activation`] runs before the supervisor channel is served and its [`Held`] answer is kept
+//! - **Once, at start.** [`activation`] runs before the supervisor channel is served and its [`Held`] answer is kept
 //!   for the process's life (an `Arc` in the SCC launch). A `CapabilityQuery` is answered from it; it never runs
 //!   discovery again and never touches hardware (R32a rule 1).
 //! - **With CP-015** (feature `provider-cp-015`), S4.13 slice 2 (the SEAM-19 owner's ruling R34 of nv-stx3 and the
@@ -57,18 +57,57 @@ impl Held {
 }
 
 /// The held answer of CP-015's discovery, computed once at start for this node in `mode` with storage's configuration
-/// `cfg` (module docs).
-#[cfg(feature = "provider-cp-015")]
+/// `cfg` (module docs). The start runs [`activation`], which also gives the ownership state; the tests ask this alone.
+#[cfg(test)]
 pub(crate) fn at_activation(
     node: nv_stx_types::id::NodeId,
     mode: nv_stx_config::devmode::NodeMode,
     cfg: &crate::config::StorageConfig,
 ) -> Arc<Held> {
+    activation(node, mode, cfg).0
+}
+
+/// [`at_activation`] with the ownership state the activation's devices are claimed under (S4.13 slice 5b,
+/// `crate::ownership`): an observed CP-015 activation keeps its native context and its discovered devices for the
+/// claims; every other outcome (and the generic build) holds the view with nothing to claim.
+#[cfg(feature = "provider-cp-015")]
+pub(crate) fn activation(
+    node: nv_stx_types::id::NodeId,
+    mode: nv_stx_config::devmode::NodeMode,
+    cfg: &crate::config::StorageConfig,
+) -> (Arc<Held>, Arc<crate::ownership::Ownership>) {
+    use nv_stx_cp_015_nvidia_transport::claim::DeviceClaims;
+    use nv_stx_cp_015_nvidia_transport::discovery;
+    let (held, retained) = activated(node, mode, cfg);
+    // S4.13 slice 5b: discovery's own open/close probe stays as it is; the claims are later opens on the same context,
+    // each under an ownership proof (crate::ownership)
+    let claimer = retained.map(|r: discovery::Retained| {
+        let devices = r.devices.into_iter().map(|d| (d.name, d.pci_bdf)).collect();
+        Box::new(crate::ownership::Cp015Claims(DeviceClaims::new(
+            r.context, devices,
+        ))) as Box<dyn crate::ownership::Claimer>
+    });
+    (held, Arc::new(crate::ownership::Ownership::new(claimer)))
+}
+
+/// The held answer and what an observed activation keeps (`discovery::Retained`).
+#[cfg(feature = "provider-cp-015")]
+fn activated(
+    node: nv_stx_types::id::NodeId,
+    mode: nv_stx_config::devmode::NodeMode,
+    cfg: &crate::config::StorageConfig,
+) -> (
+    Arc<Held>,
+    Option<nv_stx_cp_015_nvidia_transport::discovery::Retained>,
+) {
     use nv_stx_cp_015_nvidia_transport::discovery;
     let mode = cp015_mode(mode);
     let Some(selected) = cfg.shim_release else {
         // no shim selected: the definite absent answer; the admitted-native document is never read
-        return Arc::new(held_of(discovery::activate(None, node, mode)));
+        return (
+            Arc::new(held_of(discovery::activate(None, node, mode))),
+            None,
+        );
     };
     let root = std::path::Path::new(nv_stx_mgmt_api::service_upgrade::NATIVE_DEPS_ROOT)
         .join(nv_stx_config::admitted_native::SHIM_NAME);
@@ -80,7 +119,10 @@ pub(crate) fn at_activation(
         mode,
         &root,
     ) {
-        Ok(src) => Arc::new(held_of(discovery::activate(Some(&src), node, mode))),
+        Ok(src) => {
+            let (d, retained) = discovery::activate_retained(Some(&src), node, mode);
+            (Arc::new(held_of(d)), retained)
+        }
         Err(reason) => {
             tracing::warn!(
                 reason,
@@ -89,7 +131,7 @@ pub(crate) fn at_activation(
                 "storage: the selected shim release is not admitted (agent's admitted-native document); the \
                  accelerator report is unavailable (503 at the agent), never absent"
             );
-            Arc::new(Held::Unavailable)
+            (Arc::new(Held::Unavailable), None)
         }
     }
 }
@@ -202,15 +244,19 @@ pub(crate) fn source(
 }
 
 /// The held answer of the generic build: no CP-015, so the explicit absent answer, decided at start; nothing is read.
+/// The ownership view is still held (no device to claim).
 #[cfg(not(feature = "provider-cp-015"))]
-pub(crate) fn at_activation(
+pub(crate) fn activation(
     _node: nv_stx_types::id::NodeId,
     _mode: nv_stx_config::devmode::NodeMode,
     _cfg: &crate::config::StorageConfig,
-) -> Arc<Held> {
-    Arc::new(Held::Absent {
-        reported_at_ms: now_ms(),
-    })
+) -> (Arc<Held>, Arc<crate::ownership::Ownership>) {
+    (
+        Arc::new(Held::Absent {
+            reported_at_ms: now_ms(),
+        }),
+        Arc::new(crate::ownership::Ownership::new(None)),
+    )
 }
 
 /// The SCC answer of a CP-015 discovery result.

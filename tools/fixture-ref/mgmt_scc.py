@@ -20,6 +20,10 @@ Each block names its check (`op`):
   cases pass (the explicit absent answer: empty report and generation 0; an observed one: report and generation set);
   `reject` cases break one rule each (`why` names it) and are refused. The 61,440-byte report bound is exercised in the
   Rust tests (a case would make this file 120 KiB larger).
+  S4.13 slice 5 adds the claims (field 5; 4 stays reserved): one claim per device on `fn/` or `sf/`, none in the
+  absent answer.
+- `ownership_view` (S4.13 slice 5): a packet that decodes to an `OwnershipView` (tag 14), then `check_ownership_view`;
+  `ok` cases pass, `reject` cases break one rule each (`why` names it).
 - `hello_ack`: a packet that decodes to a `HelloAck`, then `check_hello_ack` with the expected token TOKEN below and
   the expected role KMS. `ok` cases pass; `reject` cases break one rule each (`why` names it) and are refused.
 
@@ -170,13 +174,47 @@ REPORT = b'{"schema":"nv-stx.ffi.capability-report/1"}'   # opaque report bytes 
 AT_MS = 1762400000000                   # reported_at_ms (display only)
 
 
-def capability_report(report=REPORT, generation=1, at_ms=AT_MS):
-    return f_msg(12, f_bytes(1, report) + f_varint(2, generation) + f_varint(3, at_ms))
+def device_claim(device=b"mlx5_0", function=b"fn/0000:03:00.0", owner=3, registry_generation=7, generation=2,
+                 delegation_id=2, delegation_version=1):
+    """DeviceClaim, fields 1..7 in tag order (S4.13 slice 5)."""
+    return (f_bytes(1, device) + f_bytes(2, function) + f_varint(3, owner) + f_varint(4, registry_generation)
+            + f_varint(5, generation) + f_varint(6, delegation_id) + f_varint(7, delegation_version))
+
+
+def capability_report(report=REPORT, generation=1, at_ms=AT_MS, claims=()):
+    """CapabilityReport; each claim is a repeated message field 5 (4 stays reserved), written even when empty."""
+    return f_msg(12, f_bytes(1, report) + f_varint(2, generation) + f_varint(3, at_ms)
+                 + b"".join(f_msg(5, c) for c in claims))
 
 
 def capability_query():
     """CapabilityQuery {}: an empty message field, written because it is set."""
     return f_msg(13, b"")
+
+
+KIND_NETWORK_FUNCTION, KIND_QUEUE_ALLOCATION, KIND_CLOCK_SERVO = 0x0020, 0x0022, 0x0040
+RIGHTS_OBSERVE, RIGHTS_USE, RIGHTS_ALLOCATE, RIGHTS_OWN = 1, 2, 3, 5
+STATE_ACTIVE, STATE_REVOKING = 1, 2
+
+
+def owner_ref_entry(kind=KIND_NETWORK_FUNCTION, resource=b"fn/0000:03:00.0", owner=3, generation=2, delegation_id=2,
+                    delegation_version=1, rights=RIGHTS_USE, quota=0, state=STATE_ACTIVE):
+    """OwnerRefEntry, fields 1..9 in tag order (S4.13 slice 5; SEAM-26 §3.6)."""
+    return (f_varint(1, kind) + f_bytes(2, resource) + f_varint(3, owner) + f_varint(4, generation)
+            + f_varint(5, delegation_id) + f_varint(6, delegation_version) + f_varint(7, rights) + f_varint(8, quota)
+            + f_varint(9, state))
+
+
+def clock_entry():
+    """The M0 baseline's clock-servo/system record, nv-stx delegated observe (delegation 1)."""
+    return owner_ref_entry(kind=KIND_CLOCK_SERVO, resource=b"system", generation=1, delegation_id=1,
+                           rights=RIGHTS_OBSERVE)
+
+
+def ownership_view(generation=7, entries=None):
+    """OwnershipView (tag 14): registry_generation, then each entry as a repeated message field 2."""
+    es = [owner_ref_entry(), clock_entry()] if entries is None else entries
+    return f_msg(14, f_varint(1, generation) + b"".join(f_msg(2, e) for e in es))
 
 
 CASES = [
@@ -272,6 +310,44 @@ CASES = [
      capability_report(generation=0)),
     ("cap-gen-without-report", "capability", "reject", "provider_generation 1 with no report",
      capability_report(report=b"", generation=1)),
+    # S4.13 slice 5: OwnershipView (tag 14) and the claimed devices of a CapabilityReport (field 4)
+    ("ownership-view", "packet", "ok",
+     "OwnershipView generation 7: fn/0000:03:00.0 owned by platform-os, use delegated (2 v1, active); clock observe",
+     ownership_view()),
+    ("ownership-view-empty", "packet", "ok", "OwnershipView generation 1 with no entry (nothing delegated)",
+     ownership_view(generation=1, entries=[])),
+    ("capability-report-claimed", "packet", "ok",
+     "CapabilityReport observed, generation 1, mlx5_0 claimed on fn/0000:03:00.0 (owner 3, registry 7, record 2, "
+     "delegation 2 v1)", capability_report(claims=[device_claim()])),
+    ("hello-ack-storage-ownership", "packet", "ok",
+     "HelloAck storage offering capability-report.v1 and ownership-view.v1",
+     hello_ack(role=ROLE_STORAGE, caps=(b"capability-report.v1", b"ownership-view.v1"))),
+    ("view-ok", "ownership_view", "ok", "the two-entry view", ownership_view()),
+    ("view-ok-allocate-revoking", "ownership_view", "ok", "a revoking allocate delegation with quota 4",
+     ownership_view(entries=[owner_ref_entry(kind=KIND_QUEUE_ALLOCATION, resource=b"q/fn/0000:03:00.0/rdma",
+                                             rights=RIGHTS_ALLOCATE, quota=4, state=STATE_REVOKING)])),
+    ("view-generation-zero", "ownership_view", "reject", "registry_generation 0",
+     ownership_view(generation=0)),
+    ("view-rights-zero", "ownership_view", "reject", "an entry with rights 0",
+     ownership_view(entries=[owner_ref_entry(rights=0)])),
+    ("view-state-revoked", "ownership_view", "reject", "an entry in state 3 (revoked delegations are never listed)",
+     ownership_view(entries=[owner_ref_entry(state=3)])),
+    ("view-allocate-no-quota", "ownership_view", "reject", "allocate without its quota",
+     ownership_view(entries=[owner_ref_entry(rights=RIGHTS_ALLOCATE)])),
+    ("view-use-with-quota", "ownership_view", "reject", "a quota on a use delegation",
+     ownership_view(entries=[owner_ref_entry(quota=2)])),
+    ("view-owner-ffff", "ownership_view", "reject", "owner 0xFFFF (SEAM-26 §3.4: invalid)",
+     ownership_view(entries=[owner_ref_entry(owner=0xFFFF)])),
+    ("view-duplicate", "ownership_view", "reject", "one (kind, resource) twice",
+     ownership_view(entries=[owner_ref_entry(), owner_ref_entry(delegation_id=3)])),
+    ("cap-observed-claimed", "capability", "ok", "a report with one claimed device",
+     capability_report(claims=[device_claim()])),
+    ("cap-absent-with-claim", "capability", "reject", "the explicit absent answer carrying a claim",
+     capability_report(report=b"", generation=0, claims=[device_claim()])),
+    ("cap-claim-not-a-function", "capability", "reject", "a claim on q/... (only fn/ and sf/ are claimed)",
+     capability_report(claims=[device_claim(function=b"q/fn/0000:03:00.0/rdma")])),
+    ("cap-claim-twice", "capability", "reject", "two claims on one device",
+     capability_report(claims=[device_claim(), device_claim(function=b"fn/0000:03:00.1")])),
 ]
 
 

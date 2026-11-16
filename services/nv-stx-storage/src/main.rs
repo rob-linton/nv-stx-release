@@ -55,6 +55,9 @@ mod scc_metadata;
 // S4.13 slice 1 (WP-D3-13 T1): the accelerator capability report decided once at start and answered on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod capability;
+// S4.13 slice 5b: the agent's ownership view held on that channel and the CP-015 device claims made under it
+#[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
+mod ownership;
 // S1.18 verifier step 4: the Authorization role's `internal.auz.session_resolve` on that channel
 #[cfg(all(feature = "provider-cp-019", feature = "data-path"))]
 mod scc_session;
