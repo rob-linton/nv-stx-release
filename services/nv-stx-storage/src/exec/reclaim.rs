@@ -530,7 +530,6 @@ impl Reclaimer {
                 run.referenced += 1;
                 self.hold([t.segment]);
                 tracing::error!(
-                    metric = "nvstx_storage_torn_tail_referenced",
                     segment = %seg,
                     offset = t.offset,
                     "exec: CORRUPTION: a RecordDirectory entry references the torn tail's offset (an answered record is \

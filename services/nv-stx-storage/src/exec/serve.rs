@@ -2775,7 +2775,6 @@ pub(super) fn note_torn_tails(
         if referenced {
             reclaim.hold([t.segment_id]);
             tracing::error!(
-                metric = "nvstx_storage_torn_tail_referenced",
                 namespace = %scope.namespace,
                 segment = %segment_hex(&t.segment_id),
                 offset = t.offset,
