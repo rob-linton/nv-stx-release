@@ -283,6 +283,14 @@ pub(crate) const DEV: Genesis = Genesis {
     scope: None,
 };
 
+impl Genesis {
+    /// The genesis a test starts from ([`DEV`]); a test names only the fields it is about, with
+    /// `..Genesis::test_default()`, so a new field is added in [`DEV`] alone. Const, as the tests' genesis consts need.
+    pub(crate) const fn test_default() -> Self {
+        DEV
+    }
+}
+
 /// The entries a `manifest_auth` genesis adds: the domain's policy, the KEK lineage and version, the working-key
 /// lineage and version, and with `revoke_v1` the working key's revocation.
 pub(crate) const fn manifest_auth_entries(manifest_auth: bool, revoke_v1: bool) -> u64 {

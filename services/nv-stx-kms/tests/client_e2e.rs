@@ -115,7 +115,7 @@ const MV: Genesis = Genesis {
 const POOL: Genesis = Genesis {
     software: true,
     pool: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// (S4.3) A pool genesis whose key was rotated: version 1 `DecryptOnly` (its KEK bytes known to the test), version 2
 /// `Active`.
@@ -142,7 +142,7 @@ const MANIFEST_AUTH_REVOKED: Genesis = Genesis {
 /// The development genesis with version 1 revoked and version 2 active.
 const REVOKED_V1: Genesis = Genesis {
     revoke_v1: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// SEAM-15 §3.11.1: `drift_margin_ms = max(1 000, ttl_ms / 1 000)`.
 fn drift_margin_ms(ttl_ms: u32) -> u64 {
