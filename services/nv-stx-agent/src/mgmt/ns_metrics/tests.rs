@@ -213,7 +213,10 @@ fn s422_slice2_past_the_recorder_cap_an_absent_namespace_is_not_recorded() {
     let s = store(&scc, CACHE_FOR);
     assert_eq!(
         s.exposition(&ns(3)),
-        Some(NsExposition::NotRecorded { series_dropped: 3 })
+        Some(NsExposition::NotRecorded {
+            series_dropped: 3,
+            unrecorded: 0
+        })
     );
     assert_eq!(NOT_RECORDED, "not recorded (recorder cap)");
     assert_eq!(s.render(&ns(3)), None, "never rendered as a series");
@@ -230,6 +233,41 @@ fn s422_slice2_past_the_recorder_cap_an_absent_namespace_is_not_recorded() {
     let (_lb, scc) = Lb::new(Script::good(4));
     launched(&scc);
     assert_eq!(store(&scc, CACHE_FOR).exposition(&ns(3)), None);
+}
+
+/// XO ruling on #2692 review M2: past the lb recorder's namespace limit (the report's `unrecorded` > 0, `series_dropped`
+/// 0), a namespace the snapshot holds no series of shows "not recorded", never "no data"; a namespace it holds still
+/// renders.
+#[test]
+fn s422_slice2_past_the_namespace_limit_an_absent_namespace_is_not_recorded() {
+    let mut parts = pack_reports(4, 4, 0, &namespaces(4)).parts;
+    for p in &mut parts {
+        p.unrecorded = 1;
+    }
+    let script = Script {
+        parts,
+        ..Script::good(4)
+    };
+    let (_lb, scc) = Lb::new(script);
+    launched(&scc);
+    let s = store(&scc, CACHE_FOR);
+    assert_eq!(
+        s.exposition(&ns(3)),
+        Some(NsExposition::NotRecorded {
+            series_dropped: 0,
+            unrecorded: 1
+        })
+    );
+    assert_eq!(s.render(&ns(3)), None, "never rendered as a series");
+    match s.exposition(&ns(1)) {
+        Some(NsExposition::Rendered(text)) => assert!(
+            text.contains(
+                "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 7\n"
+            ),
+            "{text}"
+        ),
+        other => panic!("namespace A renders: {other:?}"),
+    }
 }
 
 /// A refresh after the cache window replaces the snapshot whole (a new epoch, new counts) on the same session.

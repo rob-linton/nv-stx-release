@@ -14,7 +14,7 @@
 //! - **Redaction.** `Debug` of `HelloAck`, `KmsAdmin` and `KmsAdminResult` prints no token or payload byte.
 //! - **Namespace metrics** (S4.22 slice 1b, ruling R9). Golden query and report packets; `ns_report` cases taken by
 //!   `NsMetricsAssembler` as a one-part fetch, an unknown metric name, label key or value tag, a non-canonical
-//!   namespace and a left-out count (ruling R22) refused; a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
+//!   namespace and a left-out count (ruling R22) refused, the recorder's `unrecorded` carried (#2692 M2); a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -248,6 +248,7 @@ fn report(last: bool) -> NamespaceMetricsReport {
         }],
         families_left_out: 0,
         samples_left_out: 0,
+        unrecorded: 0,
     }
 }
 
@@ -380,7 +381,7 @@ fn ct_mgt_64_golden_fixtures() {
     assert_eq!(count("fault_packet", true), 4);
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
-    assert_eq!(count("ns_report", true), 1);
+    assert_eq!(count("ns_report", true), 2);
     assert_eq!(count("ns_report", false), 5);
     let expected = expected_token();
     for c in &all {
@@ -469,6 +470,13 @@ fn ct_mgt_64_golden_fixtures() {
                         c.name
                     );
                     assert_eq!(s.namespaces[&ns_a()], want, "{}", c.name);
+                    // XO ruling, #2692 M2: the recorder's namespace-limit count crosses as laid
+                    let unrecorded = match c.name.as_str() {
+                        "ns-report-one-part" => 0,
+                        "ns-report-unrecorded" => 2,
+                        other => panic!("no expected unrecorded for ns_report case {other}"),
+                    };
+                    assert_eq!(s.unrecorded, unrecorded, "{}", c.name);
                 } else {
                     assert_eq!(got, Err(expected_ns_refusal(&c.name)), "{}", c.name);
                 }

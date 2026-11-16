@@ -3,13 +3,13 @@
 //!
 //! - **Messages.** `NamespaceMetricsQuery` (agent → nv-stx-lb: `request_id`, `part`, `snapshot_id`) and
 //!   `NamespaceMetricsReport` (lb → agent: `request_id`, `snapshot_id`, `part`, `last`, `total_families`, `epoch`,
-//!   `series_dropped`, `families`, `families_left_out`, `samples_left_out`). A family travels as SEAM-18's telemetry-channel shape
+//!   `series_dropped`, `families`, `families_left_out`, `samples_left_out`, `unrecorded`). A family travels as SEAM-18's telemetry-channel shape
 //!   (`nv_stx_telemetry::export::channel::FamilyValue`) beside its namespace's canonical ID text ([`NamespaceFamily`]).
 //! - **Pull on demand.** Part 0 carries `snapshot_id` 0: the lb takes one snapshot, packs it ([`pack_reports`]), answers
 //!   part 0 with a non-zero `snapshot_id` and keeps the packed parts as session state; the agent then asks parts 1, 2,
 //!   … with that `snapshot_id` until the part marked `last`. The agent ([`NsMetricsAssembler`]) abandons the fetch when
 //!   a report's `request_id`, part number, `snapshot_id`, `epoch`, `series_dropped`, `total_families`,
-//!   `families_left_out` or `samples_left_out` is not the expected one.
+//!   `families_left_out`, `samples_left_out` or `unrecorded` is not the expected one.
 //! - **Paging.** Each report is packed to at most [`PACK_TARGET_BYTES`] (under the 64 KiB packet bound). A family too
 //!   large for one report continues in the next: an entry with the same namespace and name as the one before it is a
 //!   continuation and the agent appends its samples. `total_families` counts the distinct families of the snapshot.
@@ -116,6 +116,10 @@ pub struct NamespaceMetricsReport {
     /// the fetch ([`NsMetricsRefusal::Incomplete`]).
     #[prost(uint64, tag = "10")]
     pub samples_left_out: u64,
+    /// Requests the lb recorder could not record since its start because it held its namespace limit; the same in
+    /// every part.
+    #[prost(uint64, tag = "11")]
+    pub unrecorded: u64,
 }
 
 /// A whole fetched snapshot, every family rebuilt from the registry under its namespace's scope.
@@ -127,6 +131,8 @@ pub struct NsMetricsSnapshot {
     pub epoch: u64,
     /// The lb recorder's dropped points.
     pub series_dropped: u64,
+    /// The lb recorder's requests not recorded at its namespace limit.
+    pub unrecorded: u64,
     /// Per namespace, its families; every sample in `ExportScope::Namespace(<that namespace's ID text>)`.
     pub namespaces: BTreeMap<NamespaceId, Vec<Family>>,
 }
@@ -145,8 +151,8 @@ pub enum NsMetricsRefusal {
     },
     /// Part 0 carries `snapshot_id` 0.
     SnapshotIdZero,
-    /// A later part's `snapshot_id`, `epoch`, `series_dropped`, `total_families`, `families_left_out` or
-    /// `samples_left_out` is not part 0's.
+    /// A later part's `snapshot_id`, `epoch`, `series_dropped`, `total_families`, `families_left_out`,
+    /// `samples_left_out` or `unrecorded` is not part 0's.
     SnapshotChanged,
     /// Part 0 says the lb left families or samples out of the snapshot: the fetch fails closed rather than read a cut
     /// namespace as one without traffic.
@@ -424,6 +430,8 @@ pub fn pack_reports(
                 families,
                 families_left_out: left_fam,
                 samples_left_out: left_samples,
+                // the caller sets the recorder's count on every part (the lb's `take_snapshot`)
+                unrecorded: 0,
             })
             .collect(),
         families_left_out,
@@ -440,6 +448,7 @@ struct Head {
     total_families: u32,
     families_left_out: u64,
     samples_left_out: u64,
+    unrecorded: u64,
 }
 
 /// The agent's side of one fetch: the next query to send ([`NsMetricsAssembler::query`]) and each report taken in order
@@ -507,6 +516,7 @@ impl NsMetricsAssembler {
             total_families: r.total_families,
             families_left_out: r.families_left_out,
             samples_left_out: r.samples_left_out,
+            unrecorded: r.unrecorded,
         };
         match self.head {
             None if head.snapshot_id == 0 => return Err(NsMetricsRefusal::SnapshotIdZero),
@@ -543,6 +553,7 @@ impl NsMetricsAssembler {
             snapshot_id: head.snapshot_id,
             epoch: head.epoch,
             series_dropped: head.series_dropped,
+            unrecorded: head.unrecorded,
             namespaces: std::mem::take(&mut self.namespaces),
         }))
     }

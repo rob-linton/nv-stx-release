@@ -190,6 +190,8 @@ pub(crate) struct Snapshot {
     pub(crate) epoch: u64,
     /// Points dropped since start because their new series would pass the total series cap.
     pub(crate) series_dropped: u64,
+    /// Requests not recorded since start because [`MAX_NAMESPACES`] namespaces were held.
+    pub(crate) unrecorded: u64,
     /// Per namespace.
     pub(crate) namespaces: Vec<NamespaceSnapshot>,
 }
@@ -429,7 +431,6 @@ impl S3RequestMetrics {
     }
 
     /// Requests not recorded past [`MAX_NAMESPACES`] since start.
-    #[cfg(test)]
     pub(crate) fn unrecorded(&self) -> u64 {
         self.unrecorded.load(Ordering::Relaxed)
     }
@@ -470,6 +471,7 @@ impl S3RequestMetrics {
         Snapshot {
             epoch: self.epoch,
             series_dropped: self.series_dropped(),
+            unrecorded: self.unrecorded(),
             namespaces,
         }
     }

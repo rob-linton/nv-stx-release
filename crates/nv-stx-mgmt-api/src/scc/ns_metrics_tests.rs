@@ -342,6 +342,8 @@ fn parts_out_of_order_or_a_changed_snapshot_abandon_the_fetch() {
         // ruling R22: a later part's left-out counts differ from part 0's
         |r: &mut NamespaceMetricsReport| r.families_left_out = 1,
         |r: &mut NamespaceMetricsReport| r.samples_left_out = 1,
+        // XO ruling, #2692 M2: a later part's recorder `unrecorded` differs from part 0's
+        |r: &mut NamespaceMetricsReport| r.unrecorded = 1,
     ] {
         let mut r = at(1);
         change(&mut r);
