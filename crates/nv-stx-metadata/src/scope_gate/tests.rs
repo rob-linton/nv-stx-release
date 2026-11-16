@@ -1251,6 +1251,7 @@ const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::BackupPolicyAdmin,
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
+    ScopePurpose::ParityScrub,
     ScopePurpose::RetireCensus,
 ];
 const fn listed(p: ScopePurpose) -> bool {
@@ -1281,6 +1282,7 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::BackupPolicyAdmin
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
+        | ScopePurpose::ParityScrub
         | ScopePurpose::RetireCensus => true,
     }
 }
@@ -1299,7 +1301,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
         let s = scope(p, 2);
         let g = ScopeGate::new(&s).unwrap();
         let (old, new) = (g.unchecked().is_ok(), g.scan(fam).is_ok());
-        if p == ScopePurpose::NamespaceProfileAdmin {
+        // (S4.12b M3) ParityScrub reads every family of its namespace by range, and refuses the unchecked operations
+        if p == ScopePurpose::NamespaceProfileAdmin || p == ScopePurpose::ParityScrub {
             assert!(!old && new, "{p:?}: unchecked {old}, scan {new}");
         } else {
             assert_eq!(old, new, "{p:?}: unchecked {old}, scan {new}");

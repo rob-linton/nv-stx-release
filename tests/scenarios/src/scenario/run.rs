@@ -1261,6 +1261,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             card: "s3-endpoint".to_owned(),
             role: "s3-endpoint".to_owned(),
             fabric: None,
+            ..Default::default()
         }],
         health_pre,
         health_post,

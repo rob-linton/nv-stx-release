@@ -53,9 +53,15 @@ pub mod read;
 pub mod reclaim;
 pub mod reconcile;
 pub mod removed_event;
+// S4.12b R1a: the on-demand repair of a lost erasure-coded data member
+#[cfg(feature = "ec-provisional")]
+pub mod repair;
 pub mod retention;
 // S4.3 PR-B: a same-profile rewrap's SupersedingEnvelope rows (the key half stays with the caller)
 pub mod rewrap;
+// S4.12b C2: the stripe descriptor's authentication tag (SEAM-15 manifest-auth), checked both ways
+#[cfg(feature = "ec-provisional")]
+pub mod stripe_auth;
 // WP-M0-20 4c slice 2b: the record sealer and opener an encrypted bucket's PUT and GET take (implemented outside the core)
 pub mod seal;
 pub mod stage;

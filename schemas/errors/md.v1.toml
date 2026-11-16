@@ -326,3 +326,16 @@ message        = "The bucket holds objects or multipart uploads and cannot be de
 status         = "active"
 since          = "0.32"
 source         = "SEAM-03 §6, §3.6.1 (0.32: DeleteBucket on a bucket with an object head or a multipart upload; S3 409 BucketNotEmpty); SEAM-20 §3.6"
+
+[[code]]
+name           = "MD_SELECTION_MOVED"
+ordinal        = 25
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "md.selection_moved"
+message        = "The object version changed while the request was authorized; retry."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED] SEAM-03 §3.16 ResolveRead (S4.7 task 3, the orchestrator's MAJOR M1; pin shape and a code of its own agreed with the SEAM-03 owners nv-stx5 and nv-stx; the §6 and SEAM-20 §3.6 rows are owed in the daily docs PR): ResolveReadRequest.expected_generation differs from the generation the head selects in CP-019's own snapshot (a concurrent write moved it after ReadPolicyState evaluated the owner); nothing is served, never the pinned older version. nv-stx-lb re-runs the policy read and ResolveRead once, then answers it (SlowDown 503 by the kind)"
