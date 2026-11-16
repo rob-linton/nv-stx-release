@@ -20,6 +20,13 @@
 //! been applied (nothing can be applied before the apply slice). An export never carries a secret value: once the
 //! apply slice adds the typed document, certificates stay references and every secret field is replaced by its
 //! reference (SEAM-17 INV-MGT-13). It takes no body and has no side effect.
+//!
+//! S1.6 part 3 adds `POST /v1/system/config/apply` ([`APPLY_PATH`], `system.config.apply`): the node administrator's
+//! [`DesiredDocumentView`] (SEAM-17 §3.22 interim: the `services` section only, every other §3.22 section refused as
+//! planned), under `If-Match` on the current generation (`"<generation>"`, `"0"` before the first apply) and an
+//! `Idempotency-Key`, persisted as the `0x8081` `NodeDesiredConfig` record; it answers [`ConfigApplied`]. From then on
+//! `GET /v1/system/config` reports the applied generation and `desired` is the applied document, and the export's
+//! `document` is the same document (it holds no secret: apply refuses one). An unreadable journal is 503, never `"0"`.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -34,6 +41,50 @@ pub const CONFIG_PATH: &str = "/v1/system/config";
 
 /// `POST /v1/system/config/export` (SEAM-17 §3.22).
 pub const CONFIG_EXPORT_PATH: &str = "/v1/system/config/export";
+
+/// `POST /v1/system/config/apply` (SEAM-17 §3.22).
+pub const APPLY_PATH: &str = "/v1/system/config/apply";
+/// The apply's operation name (SEAM-17 §3.2).
+pub const APPLY_OPERATION: &str = "system.config.apply";
+/// The apply's body bound: the registry row's `max_bytes`, equal to the `0x8081` record's document ceiling
+/// (`nv_stx_config::desired_config::MAX_DOCUMENT`), so an accepted document always fits one journal frame.
+pub const MAX_APPLY_BYTES: usize = 61_440;
+
+/// One `services` entry of the desired document (SEAM-17 §3.22 interim): a role the helper launches and its values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceDesiredView {
+    /// The role: `kms`, `storage` or `lb`.
+    pub service: String,
+    /// The role's desired values (the role's own schema checks them at its start).
+    pub values: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The node's desired document (SEAM-17 §3.22 interim, apply slice 1): the `services` section only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesiredDocumentView {
+    /// The `services` entries, in document order.
+    pub services: Vec<ServiceDesiredView>,
+}
+
+/// `desired` and `document`: JSON `null` while no document has been applied, else the applied document. The member is
+/// always present: a missing one is refused (never read as `null`).
+fn present_or_null<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<DesiredDocumentView>, D::Error> {
+    Option::<DesiredDocumentView>::deserialize(d)
+}
+
+/// `POST /v1/system/config/apply`'s answer: the generation now in force and the roles the document names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigApplied {
+    /// The applied document's generation (from 1).
+    pub generation: DesiredGeneration,
+    /// The roles the document has a `services` entry for, in document order.
+    pub services: Vec<String>,
+}
 
 /// The request `nv-stxctl config export` sends: `POST` [`CONFIG_EXPORT_PATH`] with an empty body.
 ///
@@ -54,10 +105,8 @@ pub fn export_request(
     )
 }
 
-/// The generation reported while no desired document has been applied. Until the apply slice persists
-/// `NodeDesiredConfig` (journal type 0x8081) nothing can have been applied, so this constant is the only value the
-/// route sends; once apply exists, an unreadable journal must answer 503 dependency_unavailable, never this value
-/// (SEAM-17 INV-MGT-04).
+/// The generation reported while no desired document has been applied (no `NodeDesiredConfig` 0x8081 record); an
+/// unreadable journal answers 503 dependency_unavailable, never this value (SEAM-17 INV-MGT-04).
 pub const NO_DESIRED_GENERATION: DesiredGeneration = DesiredGeneration(0);
 
 /// A refused wire value of this module.
@@ -154,8 +203,9 @@ impl From<EpochText> for String {
     }
 }
 
-/// `desired` in v1: no desired document has been applied. It has one value, [`NoDesiredDocument::NONE`], which
-/// encodes as JSON `null`; decoding accepts `null` only (a missing member, `{}` or any document is refused).
+/// The `null` of a desired document that has not been applied. It has one value, [`NoDesiredDocument::NONE`], which
+/// encodes as JSON `null`; decoding accepts `null` only (a missing member, `{}` or any document is refused). Since
+/// apply, the views carry `Option<DesiredDocumentView>` instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoDesiredDocument(());
 
@@ -200,8 +250,9 @@ pub struct NodeConfigView {
     pub authority_scope: AuthorityScopeWire,
     /// The applied desired document's generation; [`NO_DESIRED_GENERATION`] while none has been applied.
     pub generation: DesiredGeneration,
-    /// The applied desired document: always `null` in v1.
-    pub desired: NoDesiredDocument,
+    /// The applied desired document; `null` while none has been applied. Always present.
+    #[serde(deserialize_with = "present_or_null")]
+    pub desired: Option<DesiredDocumentView>,
     /// The read-only development-mode projection, as `/v1/readiness` carries it.
     pub development: DevelopmentSummary,
     /// The package verification policy in force.
@@ -211,8 +262,8 @@ pub struct NodeConfigView {
 }
 
 /// `POST /v1/system/config/export`, body v1: the redacted desired document (SEAM-17 §3.22). It never carries a secret
-/// value (SEAM-17 INV-MGT-13): with the apply slice's typed document, certificates stay references and every secret
-/// field is replaced by its reference.
+/// value (SEAM-17 INV-MGT-13): the interim document's `services` values never hold one (apply refuses a secret-looking
+/// key or value); a later section's certificates stay references and every secret field is replaced by its reference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfigExport {
@@ -222,12 +273,18 @@ pub struct NodeConfigExport {
     pub authority_scope: AuthorityScopeWire,
     /// The exported document's generation; [`NO_DESIRED_GENERATION`] while none has been applied.
     pub generation: DesiredGeneration,
-    /// The exported document: always `null` in v1, since nothing can have been applied.
-    pub document: NoDesiredDocument,
+    /// The exported document; `null` while none has been applied. Always present.
+    #[serde(deserialize_with = "present_or_null")]
+    pub document: Option<DesiredDocumentView>,
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod tests {
     use super::*;
 
@@ -243,7 +300,7 @@ mod tests {
             node_id: "nd_0000000000000000000000000r".to_owned(),
             authority_scope: AuthorityScopeWire::Node,
             generation: NO_DESIRED_GENERATION,
-            desired: NoDesiredDocument::NONE,
+            desired: None,
             development: DevelopmentSummary {
                 mode: "production".to_owned(),
                 development_epoch: "1".to_owned(),
@@ -286,10 +343,22 @@ mod tests {
         assert!(decode(&missing).is_err(), "desired is always present");
     }
 
-    /// `desired` decodes from `null` only.
+    /// `desired` decodes from `null` or a strict interim document only (S1.6 part 3): an applied document round-trips;
+    /// `{}`, a non-object, an unknown member at either level and a planned section are refused.
     #[test]
-    fn a_non_null_desired_is_refused() {
-        for bad in ["{}", "[]", "0", "false", r#""none""#, r#"{"sections":[]}"#] {
+    fn desired_is_null_or_a_strict_document() {
+        for bad in [
+            "{}",
+            "[]",
+            "0",
+            "false",
+            r#""none""#,
+            r#"{"sections":[]}"#,
+            r#"{"services":[],"network":{}}"#,
+            r#"{"services":[{"service":"kms"}]}"#,
+            r#"{"services":[{"service":"kms","values":{},"x":1}]}"#,
+            r#"{"services":[{"service":"kms","values":[]}]}"#,
+        ] {
             let s = PRODUCTION.replacen(r#""desired":null"#, &format!(r#""desired":{bad}"#), 1);
             assert_ne!(s, PRODUCTION);
             assert!(decode(&s).is_err(), "{bad}");
@@ -297,6 +366,62 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&NoDesiredDocument::NONE).unwrap(),
             "null"
+        );
+        let doc =
+            r#"{"services":[{"service":"kms","values":{"client_uids":[7],"state_dir":"/s"}}]}"#;
+        let applied = PRODUCTION
+            .replacen(r#""generation":"0""#, r#""generation":"2""#, 1)
+            .replacen(r#""desired":null"#, &format!(r#""desired":{doc}"#), 1);
+        let v = decode(&applied).unwrap();
+        assert_eq!(v.generation.get(), 2);
+        let d = v.desired.as_ref().unwrap();
+        assert_eq!(d.services[0].service, "kms");
+        assert_eq!(serde_json::to_string(&v).unwrap(), applied);
+    }
+
+    /// S1.6 part 3: the apply path resolves to its registry row (a node.admin, If-Match-guarded, idempotent, audited
+    /// POST bounded by the record's ceiling, not channel-delegable), and its answer's wire form is pinned and strict.
+    #[test]
+    fn the_apply_route_and_answer_are_pinned() {
+        use crate::route::{ActionName, ActionSelector, BodyKind, IdempotencyRule, RevisionRule};
+        assert_eq!(APPLY_PATH, "/v1/system/config/apply");
+        assert_eq!(APPLY_OPERATION, "system.config.apply");
+        assert_eq!(MAX_APPLY_BYTES, 61_440);
+        let (row, params) = crate::route::resolve("POST", APPLY_PATH).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(row.operation.0, APPLY_OPERATION);
+        assert_eq!(
+            row.action,
+            ActionSelector::Fixed(ActionName("mgmt:system.config.apply"))
+        );
+        assert_eq!(row.roles, ["node.admin"].as_slice());
+        assert!(row.authorities.node && !row.authorities.cluster);
+        assert_eq!(
+            row.body,
+            BodyKind::Json {
+                max_bytes: u32::try_from(MAX_APPLY_BYTES).unwrap()
+            }
+        );
+        assert_eq!(row.idempotency, IdempotencyRule::Required);
+        assert_eq!(row.revision, RevisionRule::IfMatchRequired);
+        assert_eq!(row.audit_code, Some(97));
+        assert!(!row.channel_delegable);
+        for m in ["GET", "PUT", "DELETE", "PATCH"] {
+            assert!(crate::route::resolve(m, APPLY_PATH).is_none(), "{m}");
+        }
+        let a = ConfigApplied {
+            generation: DesiredGeneration::new(1),
+            services: vec!["kms".to_owned()],
+        };
+        let text = r#"{"generation":"1","services":["kms"]}"#;
+        assert_eq!(serde_json::to_string(&a).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ConfigApplied>(text).unwrap(), a);
+        assert!(
+            serde_json::from_str::<ConfigApplied>(r#"{"generation":"1","services":[],"x":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ConfigApplied>(r#"{"generation":1,"services":[]}"#).is_err()
         );
     }
 
@@ -383,10 +508,25 @@ mod tests {
             node_id: "nd_0000000000000000000000000r".to_owned(),
             authority_scope: AuthorityScopeWire::Node,
             generation: NO_DESIRED_GENERATION,
-            document: NoDesiredDocument::NONE,
+            document: None,
         };
         assert_eq!(serde_json::to_string(&e).unwrap(), EXPORT);
         assert_eq!(serde_json::from_str::<NodeConfigExport>(EXPORT).unwrap(), e);
+        // S1.6 part 3: an applied document is exported as it was applied
+        let applied = EXPORT.replacen(
+            r#""document":null"#,
+            r#""document":{"services":[{"service":"lb","values":{}}]}"#,
+            1,
+        );
+        assert_eq!(
+            serde_json::from_str::<NodeConfigExport>(&applied)
+                .unwrap()
+                .document
+                .unwrap()
+                .services[0]
+                .service,
+            "lb"
+        );
         for bad in [
             EXPORT.replacen(r#""generation""#, r#""x":1,"generation""#, 1),
             EXPORT.replacen(r#""generation""#, r#""secrets":[],"generation""#, 1),

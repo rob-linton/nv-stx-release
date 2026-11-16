@@ -1277,3 +1277,75 @@ fn requalify_leaves_only_production_ineligible() {
     assert_eq!(refused.len(), 2);
     assert!(refused.iter().all(|e| e.action == audit::ACTION_REQUALIFY));
 }
+
+/// S5.5 (WP-D4-05 task 5; CT-ID-20, CT-DEP-18, the local half): an interrupted restoration stays fail-closed and is
+/// recoverable. A card disabled, restored and MK-rotated (`credentials_rotated`), with a fresh production admission at
+/// the rotated key epoch, has every requirement met.
+/// DENY: its requalification's one batch fails to write. The answer is `ERR_OUTCOME_UNKNOWN`, the state stays
+/// `ProductionIneligible` at the same epoch, the view fails closed (the floors latched on the unknown outcome) and a
+/// retry before a restart is refused, and no `0x8050` record and no `dev.mode.requalify` audit record are written.
+/// After a restart the card is still `ProductionIneligible` and not production-eligible.
+/// ALLOW (recoverable): after the restart, the same requalification with the same facts reaches `Production`, the view
+/// is production-eligible, and a second restart still reads `Production`.
+#[test]
+fn an_interrupted_requalification_stays_ineligible_and_a_retry_after_restart_reaches_production() {
+    use nv_stx_telemetry::audit::kinds::DEV_MODE_REQUALIFY;
+    let facts = || {
+        Arc::new(FakeFacts {
+            packages: RESTORED,
+            decision: Some(decision(2)),
+        })
+    };
+    let (d, c) = disabled_card(
+        "requalify-interrupted",
+        FakeFacts {
+            packages: RESTORED,
+            decision: Some(decision(2)),
+        },
+    );
+    assert_eq!(
+        c.dev.rotate_mk(ROOT, "dev exit").unwrap().key_epoch.get(),
+        2
+    );
+    let modes = c.mode_frames();
+    c.journal.lock().unwrap().fail_next = true;
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Err(Refused::Code(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN))
+    );
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+    // the floors latched on the unknown outcome: the view fails closed (never a production-eligible answer) and a
+    // retry before the restart is refused, until the restart refolds the journal
+    assert_eq!(
+        c.dev.view().map(|v| v.production_eligible),
+        Err(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN)
+    );
+    assert!(matches!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Err(Refused::Code(_))
+    ));
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert_eq!(c.mode_frames(), modes, "no 0x8050 record written");
+    assert!(audit_events(&c, DEV_MODE_REQUALIFY).is_empty());
+    drop(c);
+    // restart: the interruption left nothing to resume and nothing that reads as production
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(!c.dev.view().unwrap().production_eligible);
+    assert_eq!(c.mode_frames(), modes);
+    // ALLOW: the retry, with every requirement still met live, completes
+    c.dev.set_requalification_facts(facts());
+    assert_eq!(
+        c.dev.requalify(ROOT, "re-entry"),
+        Ok(state(NodeMode::Production, 3))
+    );
+    let v = c.dev.view().unwrap();
+    assert!(v.production_eligible);
+    assert_eq!(c.mode_frames(), modes + 1);
+    assert_eq!(audit_events(&c, DEV_MODE_REQUALIFY).len(), 1);
+    drop(c);
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Production, 3));
+    assert!(c.dev.view().unwrap().production_eligible);
+}

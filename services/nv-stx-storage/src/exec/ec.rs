@@ -4,11 +4,12 @@
 //!
 //! Rob q125 (14 November 2026): under an EC layout no body is acknowledged as one copy. A body the layout does not code
 //! (more records than its publication holds, a multipart part over one stripe or of at most the inline size, a sealed
-//! session, one that cuts into fewer than `k` records, an inline-sized body PD does not keep `m + 1` replicas of, or a
-//! node where fewer than `k + m` pools take the namespace's writes) is written as `m + 1` full copies on `m + 1` distinct
-//! pools ([`EcWiring::copies`]); with fewer than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503
-//! SlowDown`) before any byte, never written with fewer copies. An empty body writes no record, and an inline body PD
-//! keeps `m + 1` replicas of stays inline. S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is.
+//! session of a namespace below StorageFormatVersion 2 or over one page (S4.12b C1), one that cuts into fewer than `k`
+//! records, an inline-sized body PD does not keep `m + 1` replicas of, or a node where fewer than `k + m` pools take the
+//! namespace's writes) is written as `m + 1` full copies on `m + 1` distinct pools ([`EcWiring::copies`]); with fewer
+//! than `m + 1` such pools it is refused `IO_ADMISSION_REJECTED` (S3 `503 SlowDown`) before any byte, never written
+//! with fewer copies. An empty body writes no record, and an inline body PD keeps `m + 1` replicas of stays inline.
+//! S4.12 B1: an UploadPart of one stripe is coded as a whole PUT is.
 
 use std::sync::Arc;
 
