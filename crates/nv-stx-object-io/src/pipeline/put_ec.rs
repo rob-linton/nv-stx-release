@@ -35,7 +35,7 @@ use super::super::drive_io::{DriveId, DynDriveIo};
 use super::super::ec::{CoderBufs, EcPlain, EcPlan, EcRows, EcStripeRows, ParityCoder};
 use super::{
     EC_BUDGET_WAIT, GatherHold, InFlight, OwnedRecord, PutSession, RAW, RecordIds, WriteJob,
-    answered_all, bind_store_scope, refuse, seal_record_with,
+    answered_all, bind_store_scope, oldest_deadline, refuse, seal_record_with,
 };
 
 /// An EC session's plan and the stripes written so far, in object order.
@@ -245,6 +245,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
             sealer,
             scope,
             key_refs,
+            oldest_lease_deadline_ns,
             ..
         } = self;
         let Some(s) = ec.as_mut() else {
@@ -287,6 +288,11 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
                     if let Some(k) = sealer.last_key_ref() {
                         key_refs.push((record_id, k));
                     }
+                    // S4.3 C2 (R-S43C1-c): and its lease deadline, folded into the session's oldest
+                    oldest_deadline(
+                        oldest_lease_deadline_ns,
+                        sealer.last_lease_deadline_boottime_ns(),
+                    );
                     sealed.push(SealedMember {
                         record_id,
                         representation,

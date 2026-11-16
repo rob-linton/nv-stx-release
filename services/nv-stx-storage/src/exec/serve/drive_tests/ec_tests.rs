@@ -383,6 +383,7 @@ async fn publish_ready(
     publish(
         &md,
         &PublishRequest {
+            lease_guard: None,
             tso_ordered: false,
             ctx,
             put: req,
@@ -1147,6 +1148,7 @@ async fn put_into_with(
     publish(
         md,
         &PublishRequest {
+            lease_guard: None,
             tso_ordered: false,
             ctx: &ctx,
             put: &req,
@@ -3019,6 +3021,7 @@ async fn put_copied_into(
     publish(
         md,
         &PublishRequest {
+            lease_guard: None,
             tso_ordered: false,
             ctx: &ctx,
             put: &req,
@@ -4367,6 +4370,7 @@ async fn b1_commit(
         .verdict(commit, [0x5A; 16], p.req.len, &sha)
         .unwrap();
     let staged = PublishRequest {
+        lease_guard: None,
         tso_ordered: false,
         ctx: &ctx,
         put: &p.req,
