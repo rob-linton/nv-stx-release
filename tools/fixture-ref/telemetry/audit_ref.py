@@ -1675,7 +1675,12 @@ def goldens():
             ("kind-ext-binding-enabled", 85, K_BINDING_ENABLED, BUCKET_PLUGIN_BINDINGS_ENABLE, "ext_binding_enabled",
              (1, 2, 2)),
             ("kind-ext-binding-disabled", 86, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
-             "ext_binding_disabled", (2, 6, 3))):
+             "ext_binding_disabled", (2, 6, 3)),
+            # (#2685 L1, nv-stx3 ruling R26) the owner disables a binding the host holds Suspended: only the desired
+            # state moves (to Disabled, Drain); effective stays Suspended (5 -> 5) with the host's reason kept, which
+            # this event never carries (generation 4, set 4)
+            ("kind-ext-binding-disabled-suspended", 88, K_BINDING_DISABLED, BUCKET_PLUGIN_BINDINGS_DISABLE,
+             "ext_binding_disabled", (5, 5, 4))):
         ev = base(n, kind)
         ev.update(stream={"scope": dict(profile_ns), "stream_kind": 1, "partition": b"\x00\x00"},
                   source={"live": {"node_id": NODE, "service": "storage", "boot_epoch": 2}},
@@ -2327,6 +2332,9 @@ def refusals(g):
                lambda e, w=w: e["details"][w].update(binding_generation=0))
         mutate(f"refuse-{short}-set-generation-zero", v, "Invalid(details.binding_set_generation)",
                lambda e, w=w: e["details"][w].update(binding_set_generation=0))
+    # (R26) a disabled to_state still undefined (7) stays refused next to the admitted 5
+    mutate("refuse-binding-disabled-to-state-7", "kind-ext-binding-disabled", "Invalid(details.to_state)",
+           lambda e: e["details"]["ext_binding_disabled"].update(to_state=7))
     tcv, tcw = "kind-ext-tenant-installation-created", "ext_tenant_installation_created"
     mutate("refuse-tenant-installation-created-id-zero", tcv, "Invalid(details.installation_id)",
            lambda e: e["details"][tcw].update(installation_id=bytes(16)))

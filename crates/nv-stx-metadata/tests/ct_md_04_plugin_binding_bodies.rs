@@ -169,6 +169,15 @@ fn ct_md_04_states_and_their_couplings() {
             "suspended with cancel",
         ),
         (
+            with(
+                DesiredState::Disabled,
+                0,
+                EffectiveState::Suspended,
+                revoked,
+            ),
+            "suspended while disabled without a mode",
+        ),
+        (
             with(DesiredState::Disabled, drain, EffectiveState::Suspended, 0),
             "disabled suspended without a reason",
         ),
