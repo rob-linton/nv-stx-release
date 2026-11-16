@@ -558,7 +558,7 @@ pub(super) async fn scrub_read<S: EncodedStore>(
         let Some(scope) = scope else {
             continue;
         };
-        if read_member(store, scope, member).await.is_none() {
+        if read_member(store, scope, member, stripe, i).await.is_none() {
             bad.push(i);
         }
     }
@@ -572,7 +572,7 @@ pub(super) async fn scrub_read<S: EncodedStore>(
     );
     let live = std::sync::atomic::AtomicBool::new(true);
     let data = stripe.data(store, first, None, &live).await?;
-    stripe.offer_unreadable(&data, &bad);
+    stripe.offer_unreadable(&data.frags, &bad);
     Ok(bad)
 }
 
