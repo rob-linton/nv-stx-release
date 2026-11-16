@@ -72,7 +72,8 @@ pub const ROLES: [Role; 2] = [
 pub const UNIT_DIR: &str = "units";
 /// The configless descriptor, as `package-core` packs it.
 pub const CONFIG_PATH: &str = "share/config.schema.json";
-const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
+/// The configless descriptor's bytes (also `package-profile`'s).
+pub const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
 
 /// The row of `name`, if [`ROLES`] has one.
 pub fn role(name: &str) -> Option<&'static Role> {
