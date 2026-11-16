@@ -2009,13 +2009,18 @@ fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHel
         .with(Feature::EXEC_DELETE_VERSION)
         // S4.6 Object Lock slice 2: a lock-enabled CreateBucket (BucketTarget.object_lock_enabled) and bucket ops 8/9
         // (exec::serve `put_lock_config` / `get_lock_config`); with no lock provider bound each is answered 501 here
-        .with(Feature::EXEC_OBJECT_LOCK_CONFIG);
+        .with(Feature::EXEC_OBJECT_LOCK_CONFIG)
+        // S4.7 folder ACL slice B: a PutTarget's expected_head is decoded and held by the publication's G3 HeadIs
+        // (exec `admit`, object-io `publication`), refused IO_SELECTION_MOVED on a moved head
+        .with(Feature::EXEC_PUT_PIN);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode
+        // S4.7 task 3: bit 24 too, since its CP-019 holds ResolveRead to a pinned expected_generation
         supported = supported
             .with(Feature::META_POLICY_STATE)
-            .with(Feature::META_LIST_VERSIONS);
+            .with(Feature::META_LIST_VERSIONS)
+            .with(Feature::META_RESOLVE_PIN);
         // SEAM-08 INV-RPC-05 OD-RPC-19: (S4.20 slice 1) bit 14 only from a host whose adapter has meter ports, so a
         // product storage (no meter ports) never offers it and an lb never sends it method 7
         if meter {
@@ -4983,19 +4988,23 @@ mod tests {
         assert!(s.contains(Feature::EXEC_COMPLETE_CONTINUATION));
         // S4.6 Object Lock slice 2: bit 23 (lock-enabled create, bucket ops 8/9) is supported, never required
         assert!(s.contains(Feature::EXEC_OBJECT_LOCK_CONFIG));
+        // S4.7 folder ACL slice B: bit 25 (the PutTarget head pin) is supported, never required
+        assert!(s.contains(Feature::EXEC_PUT_PIN));
         assert!(!s.contains(Feature::META_POLICY_STATE));
         assert!(!s.contains(Feature::META_LIST_VERSIONS));
+        assert!(!s.contains(Feature::META_RESOLVE_PIN));
         assert_eq!(o.role, ServiceRole::Storage);
-        // PRESERVE (Q8): with a META host, bits 15 and 21 (the versions-mode ListObjects the host answers) are
-        // supported and still never required; nothing else changes
+        // PRESERVE (Q8): with a META host, bits 15, 21 (the versions-mode ListObjects the host answers) and (S4.7
+        // task 3) 24 (the ResolveRead pin) are supported and still never required; nothing else changes
         let m = local_hello(true).expect("offer");
         assert!(m.offer.supported().contains(Feature::META_POLICY_STATE));
         assert_eq!(m.offer.required(), FeatureSet::EMPTY.with(Feature::CORE_V1));
         assert_eq!(
             m.offer.supported(),
             s.with(Feature::META_POLICY_STATE)
-                .with(Feature::META_LIST_VERSIONS),
-            "bits 15 and 21 are the only difference"
+                .with(Feature::META_LIST_VERSIONS)
+                .with(Feature::META_RESOLVE_PIN),
+            "bits 15, 21 and 24 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
         // S4.20 slice 1: DENY a META host without meter ports never offers bit 14 (above); ALLOW one with them offers

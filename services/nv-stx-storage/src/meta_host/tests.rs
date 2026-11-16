@@ -233,6 +233,7 @@ fn policy_state(guard_keys: Vec<PolicyGuardKey>) -> Vec<u8> {
         guard_keys,
         bucket: None,
         folder_chain: nv_stx_metadata::lb_adapter::FolderChain::default(),
+        version_id: None,
     })
     .unwrap()
 }
@@ -262,6 +263,7 @@ fn resolve_absent() -> Vec<u8> {
         range: None,
         window_pages: 1,
         lineage_aware: true,
+        expected_selection: None,
     })
     .unwrap()
 }

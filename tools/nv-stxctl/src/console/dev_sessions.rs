@@ -76,7 +76,7 @@ pub(crate) const FLAGS: [&str; 5] = [
     "--ttl",
 ];
 
-const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
+pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
                      <a,b,…> [--endpoint-allow <e>]… [--ttl <s>]`, `list`, `show <ds>`, `readiness <ds>`, \
                      `capabilities <ds> <nd>`, `state <ds> <nd>`, `start <ds>`, `stop <ds>`, `reset <ds>` and \
                      `reseed <ds>`";

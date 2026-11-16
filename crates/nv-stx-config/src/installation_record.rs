@@ -8,10 +8,10 @@
 //! | Key | Field | Rule |
 //! |---|---|---|
 //! | 1 | `installation_id` | bstr, 16 bytes: a SEAM-02 `InstallationId` (kind 0x0042), never all-zero |
-//! | 2 | `instance` | tstr, an entry of the closed `HOSTABLE_PROVIDERS` list ([`HostedInstance`]) |
+//! | 2 | `instance` | tstr, an entry of the closed `HOSTABLE_PROVIDERS` list ([`HostedInstance`]), or (`payload_version` 3, 4 and 5 only) the literal [`PLUGIN_INSTANCE`] ([`Instance`]) |
 //! | 3 | `artifact` | bstr, 32 bytes: the release's `ArtifactDigest` |
 //! | 4 | `generation` | uint in 1..=[`MAX_GENERATION`] |
-//! | 5 | `state` | uint, an [`InstallationState`] code 1..5 |
+//! | 5 | `state` | uint, an [`InstallationState`] code 1..6 (6 `installed` a plugin record's only) |
 //! | 6 | `dep_code` | tstr, a registered SEAM-20 code name, present if and only if the state is `failed` |
 //! | 7 | `floor` | uint ≥ 1, the revocation floor, present if and only if the state is `revoked` (and required there in `payload_version` 4), or (`payload_version` 3) key 24 is `revoked`: the revoked record's floor, copied byte for byte |
 //! | 8 | `desired` | `payload_version` 2 only, and there required: uint 2, desired state `disabled`; never in `payload_version` 3, where `removed` implies the desired state |
@@ -85,6 +85,26 @@
 //! [`RecordError::UnknownPayloadVersion`]`(4)` before reading a byte (a reader of versions 1..3, 1..2 or 1 alike); its
 //! journal store then opens `ReadOnly`, never unclaimed and never skipping the frame.
 //!
+//! **Version 5** (S2.7 3e "B1", a plugin package installed on a shipped node; code first, the shape ruled by nv-stx3,
+//! SEAM-19 co-owner, 15 November 2026, the rows in the daily docs PR): the record of a plugin installation, and only of
+//! it. It is version 2's map except that key 2 is the tstr literal [`PLUGIN_INSTANCE`] (`"plugin"`: no hosted instance;
+//! the artifact is key 3's digest, the release) and key 5 is 6 `installed` (the release staged, never activated) or 3
+//! `failed` (key 6 `dep_code` present exactly then); key 8 is refused (enable and disable live on the binding). The
+//! exact shape, one encoding per record:
+//! - a version-5 frame whose key 2 is not the tstr `"plugin"`, that carries key 8 (any value), or whose key 5 is 4
+//!   (`removed`) or 5 (`revoked`, both written as versions 3 and 4) is [`RecordError::VersionShape`], checked right
+//!   after the key table and before every field rule; keys 20..25 are [`RecordError::UnknownKey`] there;
+//! - a plugin record never takes state 1 `activating` or 2 `active`, and a provider record never state 6, in any
+//!   version: [`RecordError::PluginState`] (a record rule, [`InstallationRecord::validate`]);
+//! - a plugin's removal is version 3 and its revoke version 4, with key 2 `"plugin"`; a plugin removal's key 24 is one
+//!   of [`PLUGIN_REMOVABLE_PRIOR`] (6 `installed`, 3 `failed`, 5 `revoked`), a provider removal's one of
+//!   [`REMOVABLE_PRIOR`] (prior 6 with a provider instance, or 2 with `"plugin"`, is [`RecordError::RemovalShape`]);
+//! - versions 1 and 2 keep refusing `"plugin"` as an unknown instance ([`RecordError::Rule`]).
+//!
+//! **Downgrade:** an older core reading a plugin record refuses it, as an unknown instance (a version-3 or version-4
+//! frame with key 2 `"plugin"`) or as [`RecordError::UnknownPayloadVersion`]`(5)` before reading a byte; its journal
+//! store then opens `ReadOnly`, never unclaimed and never skipping the frame, until compaction drops it.
+//!
 //! The golden vectors come from the independent reference `tools/fixture-ref/installation_record_ref.py`, never from
 //! this codec (CT-DEP-76's method).
 
@@ -92,6 +112,59 @@ use nv_stx_dcbor::{DValue, DcborError, MAX_CAP};
 use nv_stx_types::id::{InstallationId, PrincipalId};
 
 use crate::helper::{HostedInstance, MAX_GENERATION};
+
+/// Key 2's literal in a plugin installation's record (payload versions 3, 4 and 5 only): the record names no hosted
+/// instance.
+pub const PLUGIN_INSTANCE: &str = "plugin";
+
+/// Key 2 of a record: the hosted provider instance an installation is keyed by, or (payload versions 3, 4 and 5 only)
+/// [`PLUGIN_INSTANCE`], a plugin installation. A provider path reads only [`Instance::hosted`], so a plugin record is
+/// never a provider's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instance {
+    /// An entry of the closed `HOSTABLE_PROVIDERS` list.
+    Hosted(HostedInstance),
+    /// A plugin installation: `"plugin"`.
+    Plugin,
+}
+
+impl Instance {
+    /// Key 2's text: the hosted instance's name, or `"plugin"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Instance::Hosted(h) => h.as_str(),
+            Instance::Plugin => PLUGIN_INSTANCE,
+        }
+    }
+
+    /// The hosted provider instance, or `None` for a plugin installation.
+    #[must_use]
+    pub const fn hosted(self) -> Option<HostedInstance> {
+        match self {
+            Instance::Hosted(h) => Some(h),
+            Instance::Plugin => None,
+        }
+    }
+
+    /// Whether this is a plugin installation's record.
+    #[must_use]
+    pub const fn is_plugin(self) -> bool {
+        matches!(self, Instance::Plugin)
+    }
+
+    /// Whether this is the hosted provider instance named `name` (never true for a plugin record).
+    #[must_use]
+    pub fn is_hosted(self, name: &str) -> bool {
+        self.hosted().is_some_and(|h| h.as_str() == name)
+    }
+}
+
+impl From<HostedInstance> for Instance {
+    fn from(h: HostedInstance) -> Self {
+        Instance::Hosted(h)
+    }
+}
 
 /// The host-journal record type of this payload (SEAM-19 §3.20; critical, bit 15 set).
 pub const RECORD_TYPE: u16 = 0x8032;
@@ -104,6 +177,9 @@ pub const PAYLOAD_VERSION_DESIRED: u16 = 2;
 pub const PAYLOAD_VERSION_REMOVED: u16 = 3;
 /// The payload version of a revoked record carrying its reason (key 25), and only of it (module doc, "Version 4").
 pub const PAYLOAD_VERSION_REVOKED: u16 = 4;
+/// The payload version of a plugin installation's `installed` or `failed` record, and only of it (module doc,
+/// "Version 5").
+pub const PAYLOAD_VERSION_PLUGIN: u16 = 5;
 /// Key 22's one value in version 3: the release files are kept, their reclaim pending.
 pub const RELEASE_KEPT: u64 = 1;
 /// The longest key 25 `reason`, in bytes of UTF-8.
@@ -205,17 +281,36 @@ pub struct Removal {
     /// Key 24: the effective state the installation was removed from, read inside the removing transaction (the
     /// `ext.installation.removed` details' field 3, the same code table as key 5). Only a removable state:
     /// [`InstallationState::Active`] (desired disabled), [`InstallationState::Failed`] or
-    /// [`InstallationState::Revoked`] ([`REMOVABLE_PRIOR`]).
+    /// [`InstallationState::Revoked`] ([`REMOVABLE_PRIOR`]); for a plugin record [`InstallationState::Installed`],
+    /// failed or revoked ([`PLUGIN_REMOVABLE_PRIOR`]).
     pub prior: InstallationState,
 }
 
-/// Key 24's closed set: the states the removal route removes from (active with desired disabled, failed, revoked);
-/// never `activating` or `removed`.
+/// Key 24's closed set for a provider installation: the states the removal route removes from (active with desired
+/// disabled, failed, revoked); never `activating`, `removed` or `installed`.
 pub const REMOVABLE_PRIOR: [InstallationState; 3] = [
     InstallationState::Active,
     InstallationState::Failed,
     InstallationState::Revoked,
 ];
+
+/// Key 24's closed set for a plugin installation (key 2 `"plugin"`; module doc, "Version 5"): installed, failed,
+/// revoked; never `activating`, `active` or `removed`.
+pub const PLUGIN_REMOVABLE_PRIOR: [InstallationState; 3] = [
+    InstallationState::Installed,
+    InstallationState::Failed,
+    InstallationState::Revoked,
+];
+
+/// Key 24's closed set for a record of `instance`: [`PLUGIN_REMOVABLE_PRIOR`] for a plugin, else [`REMOVABLE_PRIOR`].
+#[must_use]
+pub const fn removable_prior(instance: Instance) -> &'static [InstallationState; 3] {
+    if instance.is_plugin() {
+        &PLUGIN_REMOVABLE_PRIOR
+    } else {
+        &REMOVABLE_PRIOR
+    }
+}
 
 /// The operator's desired state of an installation (SEAM-17 §3.14.3 `desired_state`; key 8). The record's `state` is
 /// the effective one, which follows the provider unit; this is only what was asked for.
@@ -261,16 +356,19 @@ pub enum InstallationState {
     Removed,
     /// 5: revoked; carries the revocation `floor` (SEAM-17 §3.13.1).
     Revoked,
+    /// 6: a plugin installation's release staged, never activated (module doc, "Version 5"). Plugin records only.
+    Installed,
 }
 
 impl InstallationState {
     /// Every state, in code order.
-    pub const ALL: [InstallationState; 5] = [
+    pub const ALL: [InstallationState; 6] = [
         InstallationState::Activating,
         InstallationState::Active,
         InstallationState::Failed,
         InstallationState::Removed,
         InstallationState::Revoked,
+        InstallationState::Installed,
     ];
 
     /// The state's code in the payload.
@@ -282,6 +380,7 @@ impl InstallationState {
             InstallationState::Failed => 3,
             InstallationState::Removed => 4,
             InstallationState::Revoked => 5,
+            InstallationState::Installed => 6,
         }
     }
 
@@ -303,6 +402,7 @@ impl InstallationState {
             InstallationState::Failed => "failed",
             InstallationState::Removed => "removed",
             InstallationState::Revoked => "revoked",
+            InstallationState::Installed => "installed",
         }
     }
 }
@@ -312,8 +412,9 @@ impl InstallationState {
 pub struct InstallationRecord {
     /// Key 1: never all-zero (SEAM-02 INV-DM-24).
     pub installation_id: InstallationId,
-    /// Key 2: the hosted provider instance the installation is keyed by.
-    pub instance: HostedInstance,
+    /// Key 2: the hosted provider instance the installation is keyed by, or (versions 3, 4 and 5) a plugin's
+    /// `"plugin"`.
+    pub instance: Instance,
     /// Key 3: the release's `ArtifactDigest` bytes.
     pub artifact: [u8; 32],
     /// Key 4: in 1..=[`MAX_GENERATION`].
@@ -357,8 +458,16 @@ pub enum RecordError {
     /// keys 20 to 24: version 4 holds only a revoked record with its reason, refused before any field rule (module doc,
     /// "Version 4").
     RevokedShape,
+    /// A version-5 frame whose key 2 is not the tstr `"plugin"`, with key 8, or whose key 5 is 4 or 5: version 5 holds
+    /// only a plugin installation's `installed` or `failed` record, refused before any field rule (module doc,
+    /// "Version 5").
+    VersionShape,
+    /// A plugin record in state 1 (`activating`) or 2 (`active`), or a provider record in state 6 (`installed`), in any
+    /// version (module doc, "Version 5").
+    PluginState,
     /// A `payload_version` the reader does not read: other than [`PAYLOAD_VERSION`], [`PAYLOAD_VERSION_DESIRED`],
-    /// [`PAYLOAD_VERSION_REMOVED`] and [`PAYLOAD_VERSION_REVOKED`], or above the reader's maximum ([`decode_up_to`]).
+    /// [`PAYLOAD_VERSION_REMOVED`], [`PAYLOAD_VERSION_REVOKED`] and [`PAYLOAD_VERSION_PLUGIN`], or above the reader's
+    /// maximum ([`decode_up_to`]).
     UnknownPayloadVersion(u16),
     /// A payload rule is broken; the text names it.
     Rule(&'static str),
@@ -374,6 +483,8 @@ impl RecordError {
             RecordError::DesiredShape => "DesiredShape",
             RecordError::RemovalShape => "RemovalShape",
             RecordError::RevokedShape => "RevokedShape",
+            RecordError::VersionShape => "VersionShape",
+            RecordError::PluginState => "PluginState",
             RecordError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
             RecordError::Rule(_) => "Rule",
         }
@@ -391,11 +502,19 @@ impl std::fmt::Display for RecordError {
             ),
             RecordError::RemovalShape => write!(
                 f,
-                "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5, key 7 exactly with key 24 = 5, no key 8)"
+                "0x8032 payload: payload_version 3 holds only a removal record (key 5 = 4, keys 20 to 24 with key 22 = 1, key 23 = 1 or 2 and key 24 = 2, 3 or 5 (3, 5 or 6 for a plugin), key 7 exactly with key 24 = 5, no key 8)"
             ),
             RecordError::RevokedShape => write!(
                 f,
                 "0x8032 payload: payload_version 4 holds only a revoked record with its reason (key 5 = 5, keys 7 and 25, no key 8, no keys 20 to 24)"
+            ),
+            RecordError::VersionShape => write!(
+                f,
+                "0x8032 payload: payload_version 5 holds only a plugin installation record (key 2 = \"plugin\", key 5 = 6 or 3, no key 8)"
+            ),
+            RecordError::PluginState => write!(
+                f,
+                "0x8032 payload: a plugin record never takes state 1 or 2, and a provider record never state 6"
             ),
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8032 payload: unknown payload_version {v}")
@@ -423,27 +542,46 @@ const K_PRIOR_STATE: u64 = 24;
 const K_REASON: u64 = 25;
 
 /// Decodes a `0x8032` payload of the given `payload_version`: [`decode_up_to`] with this build's newest version,
-/// [`PAYLOAD_VERSION_REVOKED`].
+/// [`PAYLOAD_VERSION_PLUGIN`].
 ///
 /// # Errors
 /// As [`decode_up_to`].
 pub fn decode(bytes: &[u8], payload_version: u16) -> Result<InstallationRecord, RecordError> {
-    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_REVOKED)
+    decode_up_to(bytes, payload_version, PAYLOAD_VERSION_PLUGIN)
 }
 
-/// Whether `key` is in the top-level key table of `payload_version` (1..7; 1..8; 1..8 and 20..24; 1..8 and 20..25).
-/// Version 3's table keeps key 8 so that a version-3 frame carrying it is the shape refusal
+/// Whether `key` is in the top-level key table of `payload_version` (1..7; 1..8; 1..8 and 20..24; 1..8 and 20..25;
+/// 1..8). Version 3's table keeps key 8 so that a version-3 frame carrying it is the shape refusal
 /// ([`RecordError::RemovalShape`]), never an unknown key; version 4's keeps keys 8 and 20..24 so that a version-4 frame
-/// carrying one is [`RecordError::RevokedShape`].
+/// carrying one is [`RecordError::RevokedShape`]; version 5's keeps key 8 so that it is [`RecordError::VersionShape`].
 fn known_key(key: u64, payload_version: u16) -> bool {
     match payload_version {
         PAYLOAD_VERSION => (1..=K_FLOOR).contains(&key),
-        PAYLOAD_VERSION_DESIRED => (1..=K_DESIRED).contains(&key),
         PAYLOAD_VERSION_REMOVED => {
             (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_PRIOR_STATE).contains(&key)
         }
-        _ => (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_REASON).contains(&key),
+        PAYLOAD_VERSION_REVOKED => {
+            (1..=K_DESIRED).contains(&key) || (K_REMOVED_BY..=K_REASON).contains(&key)
+        }
+        // versions 2 and 5
+        _ => (1..=K_DESIRED).contains(&key),
     }
+}
+
+/// Whether a frame's key 2 is the tstr `"plugin"` (module doc, "Version 5").
+fn names_plugin<'a>(field: impl Fn(u64) -> Option<&'a DValue>) -> bool {
+    matches!(field(K_INSTANCE), Some(DValue::Text(t)) if t == PLUGIN_INSTANCE)
+}
+
+/// Whether a version-5 frame (its top-level `field`s) has the plugin record's exact shape (module doc, "Version 5"):
+/// key 2 the tstr `"plugin"`, no key 8, and key 5 not 4 (`removed`) or 5 (`revoked`), which a plugin record writes as
+/// versions 3 and 4. Key 5 = 1 or 2 is [`RecordError::PluginState`], an unknown code a [`RecordError::Rule`], both
+/// after this.
+fn v5_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue> + Copy) -> bool {
+    let elsewhere = [InstallationState::Removed, InstallationState::Revoked];
+    names_plugin(field)
+        && field(K_DESIRED).is_none()
+        && !matches!(field(K_STATE), Some(DValue::Uint(n)) if elsewhere.iter().any(|s| u64::from(s.code()) == *n))
 }
 
 /// Decodes a `0x8032` payload of the given `payload_version` as a reader of versions 1..=`max_version` does: the one
@@ -456,14 +594,16 @@ fn known_key(key: u64, payload_version: u16) -> bool {
 /// version 2; 1..8 and 20..24 in version 3; 1..8 and 20..25 in version 4); [`RecordError::DesiredShape`] for a
 /// version-2 frame without key 8 or with key 8 = 1; [`RecordError::RemovalShape`] for a version-3 frame outside the
 /// removal shape ([`v3_shape_ok`]); [`RecordError::RevokedShape`] for a version-4 frame outside the revoked shape
-/// ([`v4_shape_ok`]); otherwise [`RecordError::Rule`] for the first rule broken.
+/// ([`v4_shape_ok`]); [`RecordError::VersionShape`] for a version-5 frame outside the plugin shape ([`v5_shape_ok`]);
+/// otherwise [`RecordError::Rule`] for the first field rule broken, or [`RecordError::PluginState`]
+/// ([`InstallationRecord::validate`]).
 pub fn decode_up_to(
     bytes: &[u8],
     payload_version: u16,
     max_version: u16,
 ) -> Result<InstallationRecord, RecordError> {
     // SEAM-19 INV-DEP-62: an unknown payload_version is a typed refusal, before any byte is parsed
-    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_REVOKED)).contains(&payload_version) {
+    if !(PAYLOAD_VERSION..=max_version.min(PAYLOAD_VERSION_PLUGIN)).contains(&payload_version) {
         return Err(RecordError::UnknownPayloadVersion(payload_version));
     }
     let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecordError::Malformed)?;
@@ -493,6 +633,12 @@ pub fn decode_up_to(
     if payload_version == PAYLOAD_VERSION_REVOKED && !v4_shape_ok(field) {
         return Err(RecordError::RevokedShape);
     }
+    // SEAM-19 INV-DEP-62: one encoding per record (nv-stx3's ruling on the plugin record, 15 November 2026): version 5
+    // holds only a plugin installation's installed or failed record, refused as VersionShape outside it before any
+    // field rule
+    if payload_version == PAYLOAD_VERSION_PLUGIN && !v5_shape_ok(field) {
+        return Err(RecordError::VersionShape);
+    }
     // SEAM-19 INV-DEP-62: one encoding per record (SEAM-19 owner ruling, S2.2 task 5b): desired enabled is written
     // only as version 1, so a version-2 frame without key 8, or with key 8 = 1 (enabled), is a second encoding of a
     // version-1 record, refused as DesiredShape before any field rule
@@ -511,10 +657,17 @@ pub fn decode_up_to(
         )?)
         .map_err(|_| RecordError::Rule("installation_id is all-zero, not an InstallationId"))?,
         instance: match need(K_INSTANCE, "instance is missing")? {
+            // nv-stx3's ruling: "plugin" from version 3 on only; versions 1 and 2 keep refusing it as unknown below
+            DValue::Text(t)
+                if t == PLUGIN_INSTANCE && payload_version >= PAYLOAD_VERSION_REMOVED =>
+            {
+                Instance::Plugin
+            }
             // SEAM-19 INV-DEP-62: the instance is an entry of the compiled hostable list, never free text or a path
-            DValue::Text(t) => t
-                .parse::<HostedInstance>()
-                .map_err(|_| RecordError::Rule("instance is not a hostable provider"))?,
+            DValue::Text(t) => Instance::Hosted(
+                t.parse::<HostedInstance>()
+                    .map_err(|_| RecordError::Rule("instance is not a hostable provider"))?,
+            ),
             _ => return Err(RecordError::Rule("instance is not a tstr")),
         },
         artifact: fixed(
@@ -591,13 +744,19 @@ fn v4_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue>) -> bool {
 
 /// Whether a version-3 frame (its top-level `field`s) has the removal record's exact shape (module doc, "Version 3"):
 /// keys 20 and 21 present; key 5 = 4 (`removed`); no key 8 (removed implies the desired state); key 22 = 1; key 23 = 1
-/// or 2; key 24 one of [`REMOVABLE_PRIOR`]'s codes (2, 3, 5); and key 7 present exactly when key 24 is 5 (`revoked`:
-/// the revoked record's floor is kept). Value rules of keys 7, 20 and 21 are field rules, checked after this.
-fn v3_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue>) -> bool {
+/// or 2; key 24 one of [`REMOVABLE_PRIOR`]'s codes (2, 3, 5), or of [`PLUGIN_REMOVABLE_PRIOR`]'s (6, 3, 5) when key 2
+/// is `"plugin"` (module doc, "Version 5"); and key 7 present exactly when key 24 is 5 (`revoked`: the revoked record's
+/// floor is kept). Value rules of keys 7, 20 and 21 are field rules, checked after this.
+fn v3_shape_ok<'a>(field: impl Fn(u64) -> Option<&'a DValue> + Copy) -> bool {
     let uint_is =
         |key: u64, ok: &dyn Fn(u64) -> bool| matches!(field(key), Some(DValue::Uint(n)) if ok(*n));
+    let removable = if names_plugin(field) {
+        &PLUGIN_REMOVABLE_PRIOR
+    } else {
+        &REMOVABLE_PRIOR
+    };
     let prior = match field(K_PRIOR_STATE) {
-        Some(DValue::Uint(n)) => REMOVABLE_PRIOR
+        Some(DValue::Uint(n)) => removable
             .iter()
             .copied()
             .find(|s| u64::from(s.code()) == *n),
@@ -721,25 +880,59 @@ pub fn encode(record: &InstallationRecord) -> Result<Vec<u8>, RecordError> {
 impl InstallationRecord {
     /// The frame `payload_version` this record is written and read under: [`PAYLOAD_VERSION_REMOVED`] for a removal
     /// record (module doc, "Version 3"), else [`PAYLOAD_VERSION_REVOKED`] for a record carrying a reason (module doc,
-    /// "Version 4"), else [`PAYLOAD_VERSION_DESIRED`] for desired [`DesiredState::Disabled`], [`PAYLOAD_VERSION`]
-    /// otherwise (module doc, "Version 2").
+    /// "Version 4"), else [`PAYLOAD_VERSION_PLUGIN`] for any other plugin record (module doc, "Version 5"), else
+    /// [`PAYLOAD_VERSION_DESIRED`] for desired [`DesiredState::Disabled`], [`PAYLOAD_VERSION`] otherwise (module doc,
+    /// "Version 2").
     #[must_use]
     pub fn payload_version(&self) -> u16 {
-        match (&self.removal, &self.reason, self.desired) {
-            (Some(_), _, _) => PAYLOAD_VERSION_REMOVED,
-            (None, Some(_), _) => PAYLOAD_VERSION_REVOKED,
-            (None, None, DesiredState::Disabled) => PAYLOAD_VERSION_DESIRED,
-            (None, None, DesiredState::Enabled) => PAYLOAD_VERSION,
+        match (&self.removal, &self.reason, self.instance, self.desired) {
+            (Some(_), _, _, _) => PAYLOAD_VERSION_REMOVED,
+            (None, Some(_), _, _) => PAYLOAD_VERSION_REVOKED,
+            (None, None, Instance::Plugin, _) => PAYLOAD_VERSION_PLUGIN,
+            (None, None, Instance::Hosted(_), DesiredState::Disabled) => PAYLOAD_VERSION_DESIRED,
+            (None, None, Instance::Hosted(_), DesiredState::Enabled) => PAYLOAD_VERSION,
         }
     }
 
-    /// The rules the types cannot hold: the generation range, `dep_code` presence and registration, `floor`
-    /// presence and range, and a removal only in state `removed`, with no desired state, a removable prior state and
-    /// a key within the bound.
+    /// The rules the types cannot hold: a plugin record's states and the provider record's (module doc, "Version 5"),
+    /// the generation range, `dep_code` presence and registration, `floor` presence and range, and a removal only in
+    /// state `removed`, with no desired state, a removable prior state and a key within the bound.
     ///
     /// # Errors
+    /// [`RecordError::PluginState`] for a plugin record in state 1 or 2, or a provider record in state 6; otherwise
     /// [`RecordError::Rule`] for the first rule broken.
     pub fn validate(&self) -> Result<(), RecordError> {
+        // SEAM-19 INV-DEP-62: a plugin is never activating or active, and only a plugin is installed, in any version
+        // (nv-stx3's ruling, 15 November 2026)
+        let plugin = self.instance.is_plugin();
+        if matches!(
+            (plugin, self.state),
+            (
+                true,
+                InstallationState::Activating | InstallationState::Active
+            ) | (false, InstallationState::Installed)
+        ) {
+            return Err(RecordError::PluginState);
+        }
+        // SEAM-19 INV-DEP-62: one encoding per plugin record: no key 8 (enable and disable live on the binding), its
+        // removal is the version-3 record and its revoke the version-4 record (version 5 holds neither state)
+        if plugin {
+            if self.desired != DesiredState::Enabled {
+                return Err(RecordError::Rule(
+                    "a plugin record carries no desired state (key 8)",
+                ));
+            }
+            if self.state == InstallationState::Removed && self.removal.is_none() {
+                return Err(RecordError::Rule(
+                    "a plugin record in state removed is a version-3 removal",
+                ));
+            }
+            if self.state == InstallationState::Revoked && self.reason.is_none() {
+                return Err(RecordError::Rule(
+                    "a plugin record in state revoked carries its reason (version 4)",
+                ));
+            }
+        }
         // SEAM-19 INV-DEP-62: generation is in 1..=2^53-1, the helper's ActivateGeneration bound (narrowest choice)
         if !(1..=MAX_GENERATION).contains(&self.generation) {
             return Err(RecordError::Rule("generation is not in 1..2^53-1"));
@@ -813,9 +1006,11 @@ impl InstallationRecord {
             Some(_) if self.desired != DesiredState::Enabled => Err(RecordError::Rule(
                 "a removal carries no desired state (key 8): removed implies it",
             )),
-            Some(r) if !REMOVABLE_PRIOR.contains(&r.prior) => Err(RecordError::Rule(
-                "prior_state is not a removable state (active, failed or revoked)",
-            )),
+            Some(r) if !removable_prior(self.instance).contains(&r.prior) => {
+                Err(RecordError::Rule(
+                    "prior_state is not a removable state (active, failed or revoked; a plugin's installed, failed or revoked)",
+                ))
+            }
             Some(r) if !key_ok(&r.key) => Err(RecordError::Rule(
                 "removal_key is not 16..128 bytes of [A-Za-z0-9._~-]",
             )),

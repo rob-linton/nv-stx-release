@@ -289,6 +289,24 @@ impl Mem {
             .map(|(_, (_, b))| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
             .collect()
     }
+    /// Rewrites every stored row of record type `R` with `f` (a test's "the row was tampered with"); answers how many.
+    pub(crate) fn replace_all<R: Record>(&self, f: impl Fn(R) -> R) -> usize {
+        let want = core::any::type_name::<R>();
+        let types = self.types.lock().unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        let mut n = 0;
+        for (k, (_, b)) in rows.iter_mut() {
+            if types.get(k) == Some(&want) {
+                let mut body = Vec::new();
+                f(R::decode_body(b, R::SCHEMA_VERSION).unwrap())
+                    .encode_body(&mut body)
+                    .unwrap();
+                *b = body;
+                n += 1;
+            }
+        }
+        n
+    }
     /// Removes every stored row of record type `R` (a test's "the row is gone"); answers how many went.
     pub(crate) fn remove_all<R: Record>(&self) -> usize {
         let want = core::any::type_name::<R>();
