@@ -11,15 +11,21 @@
 //!   and its `canonical()` bytes are what CP-019 stores; MD never interprets the ACEs.
 //! - An absent bucket or record is `ERR_CONCEALED_NOT_FOUND` on every operation; another namespace's bucket of the same
 //!   name is another key, so it is simply absent (SEAM-14 INV-AUZ-26).
+//! - (S4.7 folder ACL slice A) A put that committed, and every delete, is answered only after this broker's writers that
+//!   started before its commit have ended ([`FolderStore::drain_writers_before`]; SEAM-05 G2, OD-IO-05 option 2, as a
+//!   bucket-policy change is): a guarded DELETE (or later a PUT) decided under the old descriptor commits, or is
+//!   refused, before the change is acknowledged. A drain that does not finish by the deadline is `MD_DEADLINE` with
+//!   effect `committed`, never a success.
 //!
 //! Bucket names, prefixes and descriptors are tenant data: nothing here logs them (SEAM-18 INV-TEL-10).
 
 use nv_stx_auth::windows::SecurityDescriptor;
+use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::folder_admin::{
     DeleteFolderSecurityRequest, PutFolderSecurityRequest, StoredFolderSecurity,
     delete_folder_security, get_folder_security, put_folder_security,
 };
-use nv_stx_errors::{NvStxError, auz, err};
+use nv_stx_errors::{Deadline, NvStxError, auz, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope};
 use nv_stx_metadata::records::folder_security::MAX_DESCRIPTOR_BYTES;
@@ -28,10 +34,13 @@ use nv_stx_types::id::{CommitId, CommitKind, DescriptorId, DescriptorKind};
 
 use super::entropy::OsEntropy;
 
-/// The three CP-019 calls one folder-security operation makes; [`Cp019Store`] in the product.
+/// The CP-019 calls one folder-security operation makes; [`Cp019Store`] in the product.
 pub(crate) trait FolderStore {
-    /// CP-019's `put_folder_security`.
-    fn put(&self, req: &PutFolderSecurityRequest<'_>) -> Result<StoredFolderSecurity, NvStxError>;
+    /// CP-019's `put_folder_security`: the stored rows and the commit timestamp (none for the bytes already stored).
+    fn put(
+        &self,
+        req: &PutFolderSecurityRequest<'_>,
+    ) -> Result<(StoredFolderSecurity, Option<u64>), NvStxError>;
     /// CP-019's `get_folder_security`.
     fn get(
         &self,
@@ -39,11 +48,15 @@ pub(crate) trait FolderStore {
         bucket_name: &[u8],
         prefix: &[u8],
     ) -> Result<Option<StoredFolderSecurity>, NvStxError>;
-    /// CP-019's `delete_folder_security`.
-    fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<(), NvStxError>;
+    /// CP-019's `delete_folder_security`: the commit timestamp.
+    fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<u64, NvStxError>;
+    /// (S4.7 folder ACL slice A) CP-019's `TikvAuthority::drain_writers_before`: returns once every guarded transaction
+    /// of this broker that started before `commit_ts` has ended, bounded by `deadline`.
+    fn drain_writers_before(&self, commit_ts: u64, deadline: Deadline) -> Result<(), NvStxError>;
 }
 
-/// The product's store: CP-019 over the worker's metadata authority, driven on the worker's runtime.
+/// The product's store: CP-019 over the worker's metadata authority (the TiKV broker, whose writer drain it calls),
+/// driven on the worker's runtime.
 pub(crate) struct Cp019Store<'a, A: MetadataAuthority> {
     /// The worker's metadata authority.
     pub(crate) authority: &'a A,
@@ -51,8 +64,11 @@ pub(crate) struct Cp019Store<'a, A: MetadataAuthority> {
     pub(crate) rt: &'a tokio::runtime::Handle,
 }
 
-impl<A: MetadataAuthority> FolderStore for Cp019Store<'_, A> {
-    fn put(&self, req: &PutFolderSecurityRequest<'_>) -> Result<StoredFolderSecurity, NvStxError> {
+impl FolderStore for Cp019Store<'_, TikvAuthority> {
+    fn put(
+        &self,
+        req: &PutFolderSecurityRequest<'_>,
+    ) -> Result<(StoredFolderSecurity, Option<u64>), NvStxError> {
         self.rt.block_on(put_folder_security(self.authority, req))
     }
 
@@ -70,9 +86,14 @@ impl<A: MetadataAuthority> FolderStore for Cp019Store<'_, A> {
         ))
     }
 
-    fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<(), NvStxError> {
+    fn delete(&self, req: &DeleteFolderSecurityRequest<'_>) -> Result<u64, NvStxError> {
         self.rt
             .block_on(delete_folder_security(self.authority, req))
+    }
+
+    fn drain_writers_before(&self, commit_ts: u64, deadline: Deadline) -> Result<(), NvStxError> {
+        self.rt
+            .block_on(self.authority.drain_writers_before(commit_ts, deadline))
     }
 }
 
@@ -164,7 +185,7 @@ pub(crate) fn serve(
         px::FOLDER_SECURITY_OP_PUT => {
             let bytes = canonical(&t.descriptor)?;
             let commit_id = commit_id()?;
-            let stored = store.put(&PutFolderSecurityRequest {
+            let (stored, commit_ts) = store.put(&PutFolderSecurityRequest {
                 scope: md_scope,
                 bucket_name: &t.bucket,
                 prefix: &t.prefix,
@@ -172,6 +193,12 @@ pub(crate) fn serve(
                 new_descriptor: descriptor_id()?,
                 commit_id,
             })?;
+            // SEAM-05 OD-IO-05: G2 option 2, as a bucket-policy change: the change is answered only after every guarded
+            // transaction this broker started before its commit has ended. Bytes already stored commit nothing, yet they
+            // may be a client's retry after this drain missed its deadline (MD_DEADLINE, effect committed): with no
+            // timestamp to place it, wait for every writer open now (0: fail closed), so the retry never acknowledges a
+            // change while a writer decided under the old descriptor may still commit (pilot review M1)
+            store.drain_writers_before(commit_ts.unwrap_or(0), md_scope.deadline())?;
             tracing::info!("exec: PutFolderSecurity committed");
             done_of(&stored, false, commit_id.as_bytes().to_vec())
         }
@@ -190,12 +217,14 @@ pub(crate) fn serve(
                 return Err(malformed());
             }
             let commit_id = commit_id()?;
-            store.delete(&DeleteFolderSecurityRequest {
+            let commit_ts = store.delete(&DeleteFolderSecurityRequest {
                 scope: md_scope,
                 bucket_name: &t.bucket,
                 prefix: &t.prefix,
                 commit_id,
             })?;
+            // SEAM-05 OD-IO-05: G2 option 2, as for a put
+            store.drain_writers_before(commit_ts, md_scope.deadline())?;
             tracing::info!("exec: DeleteFolderSecurity committed");
             px::FolderSecurityDone {
                 descriptor: Vec::new(),
