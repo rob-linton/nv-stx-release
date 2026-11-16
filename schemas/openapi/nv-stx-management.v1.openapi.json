@@ -448,6 +448,18 @@
         "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)",
         "type": "object"
       },
+      "FrontendConfigView": {
+        "additionalProperties": false,
+        "description": "One CustomerManaged frontend's rendered HAProxy configuration (S5.8 slice 1; SEAM-12 L1183 pull, INV-NET-07 lint-clean before delivery): text the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision it renders, as a decimal string",
+        "properties": {
+          "digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "frontend": { "pattern": "^[a-z][a-z0-9_-]{0,31}$", "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "text": { "type": "string" }
+        },
+        "required": ["frontend", "revision", "digest", "text"],
+        "type": "object"
+      },
       "HealthView": {
         "additionalProperties": false,
         "properties": { "status": { "enum": ["pass", "fail"], "type": "string" } },
@@ -487,6 +499,84 @@
           }
         },
         "required": ["indexes"],
+        "type": "object"
+      },
+      "IngressGroupView": {
+        "additionalProperties": false,
+        "description": "One ingress group's network desired state (S5.8 slice 1; SEAM-12 IngressGroupNet v1, the IngressGroup 0x0B record): IDs and addresses in their text forms, codes as lowercase names. revision is the group's SEAM-11 IngressRevision (the semantic desired-state revision agents converge on) as a decimal string; etag is the quoted stored record revision, \"r<record_revision>\", which moves independently of revision",
+        "properties": {
+          "drain_bound_s": { "minimum": 0, "type": "integer" },
+          "endpoints": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "aliases": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } },
+                    "required": ["name", "virtual_hosted"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "endpoint_id": { "type": "string" }
+              },
+              "required": ["endpoint_id", "aliases"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "etag": { "type": "string" },
+          "frontends": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "enum": ["managed", "customer_managed"], "type": "string" },
+                "vips": { "items": { "type": "string" }, "type": "array" }
+              },
+              "required": ["frontend_id", "mode", "vips"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "group_id": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "members": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "desired": { "enum": ["serve", "drain", "remove"], "type": "string" },
+                "name": { "type": "string" },
+                "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "readiness_port": { "maximum": 65535, "minimum": 0, "type": "integer" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "weight": { "maximum": 65535, "minimum": 0, "type": "integer" }
+              },
+              "required": ["name", "node_id", "s3", "s3_proxied", "readiness_port", "weight", "desired"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "proxy_protocol": { "enum": ["off", "v2"], "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "schema_version": { "minimum": 1, "type": "integer" },
+          "slow_start_s": { "minimum": 0, "type": "integer" },
+          "weights": { "enum": ["equal", "capacity"], "type": "string" }
+        },
+        "required": [
+          "schema_version",
+          "group_id",
+          "endpoints",
+          "members",
+          "weights",
+          "slow_start_s",
+          "proxy_protocol",
+          "frontends",
+          "drain_bound_s",
+          "revision",
+          "etag"
+        ],
         "type": "object"
       },
       "InstallationAccepted": {
@@ -4670,6 +4760,106 @@
         "x-nv-stx-roles": [],
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/system/ingress-groups/{ingress_group_id}": {
+      "get": {
+        "operationId": "system.ingress_groups.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/IngressGroupView" } }
+            },
+            "description": "The group's desired state",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<record_revision>\"`, the stored record's revision (not the IngressRevision)",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One ingress group's network desired state (S5.8 slice 1, WP-D4-08 task 1; SEAM-12 IngressGroupNet v1 from the IngressGroup 0x0B record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.ingress_group.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The target chain is [System(cluster)]; the agent asks storage's internal.auz.evaluate for mgmt:system.ingress_groups.read on the system target first and dispatches only on its explicit allow (built-in system.infrastructure-admin, SEAM-14): a tenant principal and an unbound system principal are 403. An unknown, unparseable or non-canonical group ID is the concealed 404. No query parameters (any query is 422 MGT_FIELD_INVALID). revision is the group's SEAM-11 IngressRevision as a decimal string; the ETag is the record's revision, \"r<record_revision>\"",
+        "x-nv-stx-action": "mgmt:system.ingress_groups.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B19",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "ingress_group_id",
+          "required": true,
+          "schema": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/ingress-groups/{ingress_group_id}/frontend-config": {
+      "get": {
+        "operationId": "system.ingress_groups.frontend_config",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "frontend",
+            "required": true,
+            "schema": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/FrontendConfigView" } }
+            },
+            "description": "The frontend's rendered configuration, its digest and the IngressRevision it renders"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The rendered HAProxy configuration of one CustomerManaged frontend of an ingress group, the SEAM-12 L1183 pull (S5.8 slice 1, WP-D4-08 task 1; nv_stx_net::ingress::render_frontend, lint-clean before delivery, INV-NET-07). Cluster authority only (421 on agent.mgmt, INV-MGT-03); the agent authorizes mgmt:system.ingress_groups.read on the system target through storage's internal.auz.evaluate, as for the group's GET (403 otherwise). frontend is required, a SEAM-12 Token (1-32 bytes of [a-z0-9_-] starting with a letter); a missing or invalid one, or any other query, is 422 MGT_FIELD_INVALID. text is the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision as a decimal string. A Managed frontend (agent-managed reload, a later slice) is 501 ERR_FEATURE_PLANNED; an unknown frontend or a group that does not render (no endpoint, no serving member) is 422 NET_FRONTEND_RENDER_INVALID; neither carries text. An unknown, unparseable or non-canonical group ID is the concealed 404",
+        "x-nv-stx-action": "mgmt:system.ingress_groups.frontend_config",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B19",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "ingress_group_id",
+          "required": true,
+          "schema": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/system/kms/admin-requests": {
       "post": {
