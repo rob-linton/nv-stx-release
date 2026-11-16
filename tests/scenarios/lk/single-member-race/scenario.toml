@@ -1,0 +1,176 @@
+# A writer-lock owner pauses, its orphaned lock is broken, and the stale owner resumes (S5.12 slice 1, WP-D4-12; the
+# single-member fsp01 subset of SEAM-07 CT-S3-22 and SEAM-08 CT-RPC-41: one lb member, no partition and no member
+# failure during multipart completion). Format: tests/scenarios/src/scenario/mod.rs. Actors `a` and `b` are two
+# principals of the same namespace on the same endpoint and bucket. `a` acquires the key's writer lock and writes under
+# its token; `b` cannot acquire, write without a token, or break the lock while it is fresh (SEAM-06 INV-LK-36: a
+# first sight never orphans early). After 61 s without a heartbeat (orphan delay 60 s,
+# crates/nv-stx-object-io/src/pipeline/writer_lock.rs `DEFAULT_ORPHAN_AFTER_MS`, counted from storage's own sight of
+# the lock, which `b`'s first break refreshes) `b`'s break releases it (counter + 1). The stale owner's old token then
+# never publishes (INV-LK-05) and never heartbeats, `a` still reads its own bytes, and `b` acquires anew and writes.
+#
+# Guards, as main renders them: LK_LOCK_HELD (kind lock_conflict) and LK_FENCED (kind fenced) have no per-code `s3`
+# override in schemas/errors/lk.v1.toml, so both render their kind default from schemas/errors/s3-mapping.v1.toml
+# (crates/nv-stx-errors/src/generated/s3_mapping.rs): 409 OperationAborted, the first with `Retry-After`, the second
+# without. Neither is in CP-021's `x-nv-stx-error-code` exposed list (providers/cp-021-s3/src/adapter.rs
+# `EXPOSED_CODES`), so the wire's <Code> cannot tell the two apart; which one refused is in the lb's log.
+#   - acquire by `b` while `a` holds it: LK_LOCK_HELD (crates/nv-stx-locks/src/writer.rs `acquire`)
+#   - PUT by `b` without a token: LK_LOCK_HELD (crates/nv-stx-metadata/src/records/writer_lock.rs `publish_refusal`,
+#     SEAM-06 §3.9 rows 5-6)
+#   - break of a fresh lock: LK_LOCK_HELD (writer_lock.rs `orphaned_now`)
+#   - PUT and heartbeat with `a`'s old token after the break: LK_FENCED (§3.9 row 4, a released lock)
+#
+# Actor `b` needs the `nvstx:WriterLockBreak` permission on the bucket at run time; `a` needs only the ordinary write
+# and lock permissions. Run:
+#   nv-stx-scenarios scenario run <this file> --ca <ca.pem> --out <dir>
+#     --actor a=<ip:port>,<sni>,<creds-a 0600 file>,<bucket> --actor b=<ip:port>,<sni>,<creds-b 0600 file>,<bucket>
+schema  = "nv-stx.scenario.v1"
+code    = "lk"
+name    = "single-member-race"
+seed    = 20261117
+purpose = "A paused writer-lock owner's orphaned lock is broken by another principal, and the stale owner's old token then neither publishes nor heartbeats while the new holder writes."
+
+[health]
+probes = ["s3-endpoint-reachable"]
+
+[[actor]]
+name = "a"
+
+[[actor]]
+name = "b"
+
+# 1. a acquires the key's writer lock
+[[step]]
+actor = "a"
+id    = "a-acquire"
+op    = "lock"
+lock  = "acquire"
+key   = "scenarios/lk/single-member-race/object-1"
+save  = { a_token = "LockToken", a_counter = "FencingCounter" }
+
+# 2. b's acquire is refused while a holds it
+[[step]]
+actor    = "b"
+id       = "b-acquire-held"
+op       = "lock"
+lock     = "acquire"
+key      = "scenarios/lk/single-member-race/object-1"
+expect   = { status = 409 }
+negative = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+# 4. a writes under its token (before b's PUT, so that the PUT's refusal pairs with an earlier positive)
+[[step]]
+actor      = "a"
+id         = "a-put"
+op         = "put"
+key        = "scenarios/lk/single-member-race/object-1"
+size       = 4096
+lock_token = "{a_token}"
+
+# 3. b's PUT without a token is refused while a holds the lock
+[[step]]
+actor    = "b"
+id       = "b-put-no-token"
+op       = "put"
+key      = "scenarios/lk/single-member-race/object-1"
+size     = 4096
+expect   = { status = 409 }
+negative = { paired_positive = "a-put", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "deliberate-omission" }
+
+# 5. b's break of the fresh lock is refused: storage's sight of it is younger than the orphan delay (INV-LK-36)
+[[step]]
+actor            = "b"
+id               = "b-break-fresh"
+op               = "lock"
+lock             = "break"
+key              = "scenarios/lk/single-member-race/object-1"
+expected_counter = "{a_counter}"
+reason           = "s5.12 scenario: break of a fresh lock"
+expect           = { status = 409 }
+negative         = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+# 6. a is paused: no heartbeat for longer than the 60 s orphan delay, counted from b's refused break
+[[step]]
+actor = "a"
+op    = "wait"
+ms    = 61000
+
+# 7. b breaks the orphaned lock: released, counter + 1
+[[step]]
+actor            = "b"
+id               = "b-break"
+op               = "lock"
+lock             = "break"
+key              = "scenarios/lk/single-member-race/object-1"
+expected_counter = "{a_counter}"
+reason           = "s5.12 scenario: break of the orphaned lock"
+save             = { broken_state = "State", broken_counter = "FencingCounter" }
+
+# 8. the stale owner resumes: its old token never publishes (a different size, so a published body would not match
+# step 9's read)
+[[step]]
+actor      = "a"
+id         = "a-put-stale"
+op         = "put"
+key        = "scenarios/lk/single-member-race/object-1"
+size       = 8192
+lock_token = "{a_token}"
+expect     = { status = 409 }
+negative   = { paired_positive = "a-put", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+# ... and the key still holds the bytes of step 4 (a refused put is never `same-as-put`)
+[[step]]
+actor  = "a"
+id     = "a-get-after-stale"
+op     = "get"
+key    = "scenarios/lk/single-member-race/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+# 9. the stale owner's heartbeat is refused
+[[step]]
+actor      = "a"
+id         = "a-heartbeat-stale"
+op         = "lock"
+lock       = "heartbeat"
+key        = "scenarios/lk/single-member-race/object-1"
+lock_token = "{a_token}"
+expect     = { status = 409 }
+negative   = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
+
+# 10. b acquires anew (a new counter) and writes under its token; the key returns b's bytes
+[[step]]
+actor = "b"
+id    = "b-acquire"
+op    = "lock"
+lock  = "acquire"
+key   = "scenarios/lk/single-member-race/object-1"
+save  = { b_token = "LockToken", b_counter = "FencingCounter" }
+
+[[step]]
+actor      = "b"
+id         = "b-put"
+op         = "put"
+key        = "scenarios/lk/single-member-race/object-1"
+size       = 16384
+lock_token = "{b_token}"
+
+[[step]]
+actor  = "b"
+id     = "b-get"
+op     = "get"
+key    = "scenarios/lk/single-member-race/object-1"
+expect = { status = 200, body = "same-as-put" }
+
+# cleanup: b releases its lock and deletes the key (a scenario deletes what it creates)
+[[step]]
+actor      = "b"
+id         = "b-release"
+op         = "lock"
+lock       = "release"
+key        = "scenarios/lk/single-member-race/object-1"
+lock_token = "{b_token}"
+
+[[step]]
+actor  = "b"
+op     = "delete"
+key    = "scenarios/lk/single-member-race/object-1"
+expect = { status = 204 }
