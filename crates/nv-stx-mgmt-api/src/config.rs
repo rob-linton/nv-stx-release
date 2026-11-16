@@ -27,6 +27,12 @@
 //! `Idempotency-Key`, persisted as the `0x8081` `NodeDesiredConfig` record; it answers [`ConfigApplied`]. From then on
 //! `GET /v1/system/config` reports the applied generation and `desired` is the applied document, and the export's
 //! `document` is the same document (it holds no secret: apply refuses one). An unreadable journal is 503, never `"0"`.
+//!
+//! S1.6 task 5 adds `POST /v1/system/config/validate` ([`VALIDATE_PATH`], `system.config.validate`): the same candidate
+//! bytes apply takes, checked by apply's own document check, with no side effect (no `If-Match`, no `Idempotency-Key`,
+//! no journal record, no audit). A valid candidate answers [`ConfigValidation`]: the current generation and the
+//! candidate's redacted diff against the applied document, field paths and change kinds only, never a value; an
+//! invalid one is the problem apply answers for it.
 
 use std::fmt;
 use std::num::NonZeroU64;
@@ -84,6 +90,64 @@ pub struct ConfigApplied {
     pub generation: DesiredGeneration,
     /// The roles the document has a `services` entry for, in document order.
     pub services: Vec<String>,
+}
+
+/// `POST /v1/system/config/validate` (SEAM-17 §3.22).
+pub const VALIDATE_PATH: &str = "/v1/system/config/validate";
+/// The validate's operation name (SEAM-17 §3.2).
+pub const VALIDATE_OPERATION: &str = "system.config.validate";
+/// The most `changes` a validation answer lists; a longer diff sets `truncated`.
+pub const MAX_CHANGES: usize = 256;
+
+/// What a candidate does to one field of the applied desired document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    /// The candidate has the field and the applied document does not (every field before the first apply).
+    Added,
+    /// The applied document has the field and the candidate does not.
+    Removed,
+    /// Both have the field, with different values.
+    Changed,
+}
+
+/// One entry of a validation's redacted diff: a field's dotted path and what changes there, never a value (SEAM-17
+/// INV-MGT-13).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigChange {
+    /// `services.<role>.values[.<key>...]`.
+    pub path: String,
+    /// What the candidate does there.
+    pub change: ChangeKind,
+}
+
+/// `POST /v1/system/config/validate`'s answer for a valid candidate (S1.6 task 5): the current generation and the
+/// redacted diff of the candidate against the applied document, sorted by path. A refused candidate is the problem
+/// `config apply` answers for the same document, never this body.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigValidation {
+    /// Always `true`: an invalid candidate is answered by a problem.
+    #[serde(deserialize_with = "only_true")]
+    pub valid: bool,
+    /// The applied document's generation, [`NO_DESIRED_GENERATION`] before the first apply.
+    pub generation: DesiredGeneration,
+    /// At most [`MAX_CHANGES`] field changes, sorted by path.
+    pub changes: Vec<ConfigChange>,
+    /// The diff had more than [`MAX_CHANGES`] entries; `changes` holds the first of them.
+    pub truncated: bool,
+}
+
+/// `valid` decodes from `true` only.
+fn only_true<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if bool::deserialize(d)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "valid is true: a refusal is a problem",
+        ))
+    }
 }
 
 /// The request `nv-stxctl config export` sends: `POST` [`CONFIG_EXPORT_PATH`] with an empty body.
@@ -423,6 +487,73 @@ mod tests {
         assert!(
             serde_json::from_str::<ConfigApplied>(r#"{"generation":1,"services":[]}"#).is_err()
         );
+    }
+
+    /// S1.6 task 5: the validate path resolves to its registry row (a node.admin POST of the apply's document within
+    /// the apply's bound, with no Idempotency-Key, no If-Match and no audit, not channel-delegable), and its answer's
+    /// wire form is pinned and strict: `valid` is `true` only, a change kind is one of three words, no unknown member.
+    #[test]
+    fn the_validate_route_and_answer_are_pinned() {
+        use crate::route::{ActionName, ActionSelector, BodyKind, IdempotencyRule, RevisionRule};
+        assert_eq!(VALIDATE_PATH, "/v1/system/config/validate");
+        assert_eq!(VALIDATE_OPERATION, "system.config.validate");
+        let (row, params) = crate::route::resolve("POST", VALIDATE_PATH).unwrap();
+        assert!(params.is_empty());
+        assert_eq!(row.operation.0, VALIDATE_OPERATION);
+        assert_eq!(
+            row.action,
+            ActionSelector::Fixed(ActionName("mgmt:system.config.validate"))
+        );
+        assert_eq!(row.roles, ["node.admin"].as_slice());
+        assert!(row.authorities.node && !row.authorities.cluster);
+        assert_eq!(
+            row.body,
+            BodyKind::Json {
+                max_bytes: u32::try_from(MAX_APPLY_BYTES).unwrap()
+            }
+        );
+        assert_eq!(row.idempotency, IdempotencyRule::NotApplicable);
+        assert_eq!(row.revision, RevisionRule::None);
+        assert_eq!(row.audit_code, None);
+        assert!(!row.channel_delegable);
+        for m in ["GET", "PUT", "DELETE", "PATCH"] {
+            assert!(crate::route::resolve(m, VALIDATE_PATH).is_none(), "{m}");
+        }
+        let v = ConfigValidation {
+            valid: true,
+            generation: DesiredGeneration::new(3),
+            changes: vec![
+                ConfigChange {
+                    path: "services.kms.values.a".to_owned(),
+                    change: ChangeKind::Added,
+                },
+                ConfigChange {
+                    path: "services.kms.values.b".to_owned(),
+                    change: ChangeKind::Removed,
+                },
+                ConfigChange {
+                    path: "services.lb.values.c".to_owned(),
+                    change: ChangeKind::Changed,
+                },
+            ],
+            truncated: false,
+        };
+        let text = r#"{"valid":true,"generation":"3","changes":[{"path":"services.kms.values.a","change":"added"},{"path":"services.kms.values.b","change":"removed"},{"path":"services.lb.values.c","change":"changed"}],"truncated":false}"#;
+        assert_eq!(serde_json::to_string(&v).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ConfigValidation>(text).unwrap(), v);
+        for bad in [
+            r#"{"valid":false,"generation":"3","changes":[],"truncated":false}"#,
+            r#"{"valid":true,"generation":3,"changes":[],"truncated":false}"#,
+            r#"{"valid":true,"generation":"3","changes":[]}"#,
+            r#"{"valid":true,"generation":"3","changes":[],"truncated":false,"x":1}"#,
+            r#"{"valid":true,"generation":"3","changes":[{"path":"p","change":"moved"}],"truncated":false}"#,
+            r#"{"valid":true,"generation":"3","changes":[{"path":"p","change":"added","value":1}],"truncated":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ConfigValidation>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// `generation` is a canonical decimal string: `"0"` and `"12"` pass; `"05"`, `"-1"`, `""`, `"+1"`, `"1.0"`, a

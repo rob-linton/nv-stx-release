@@ -105,7 +105,7 @@ pub(crate) use enrollment::{
     FaultCleanup, FaultLifetime, FaultProbability, FaultSelector, FaultState, FaultTarget,
     FaultTrigger, GrantState, HeartbeatSource, OsAction, OsActionKind, PendingDelegation,
     ProfileDeployment, ProfileFailure, ProfileStep, Rec, ReceiptState, RegisteredDevice,
-    RunHeartbeat, RunOutcome, RunState, TargetWarning, TxnError, WorkspaceReset,
+    RunHeartbeat, RunOutcome, RunState, SshRecoveryScope, TargetWarning, TxnError, WorkspaceReset,
     WorkspaceResetKind,
 };
 
