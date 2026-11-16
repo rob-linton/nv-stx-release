@@ -2449,7 +2449,7 @@ async fn ec_plain_case_c_sealed_session() {
     .unwrap();
     assert!(
         !s.set_ec(&enc, w.coded.unwrap()).unwrap(),
-        "harness: a sealed session is not coded"
+        "S4.12b C1 DENY: a sealed session of a StorageFormatVersion 1 namespace is not coded"
     );
     assert!(
         s.set_copies(&enc, w.copies.unwrap()).unwrap(),
@@ -2480,6 +2480,276 @@ async fn ec_plain_case_c_sealed_session() {
     let md = publish_ready(&enc, &req, &ready).await;
     let m = ec_plain_measure_with(&bed, &md, key, &body, Some(EC_PLAIN_XOR)).await;
     assert_three_copies(&m, 4, "(c-session) sealed");
+}
+
+/// S4.12b C1: a stand-in for CP-011's sealer that binds the SEAM-04 §3.11 AAD as an AEAD does: it sets the suite 0x0202,
+/// appends KEY_CONTEXT (IN_AAD, naming the record), computes the AAD of the header so far, and keeps
+/// `crc32c(aad ‖ plaintext)` as the "tag" in AEAD_PARAMS; the payload is XORed with the record ID. Its opener
+/// ([`AadXorOpener`]) recomputes the tag over the AAD of the header it is handed, so a rebuilt member opens only when it
+/// is framed with exactly the header its seal bound (identity, lengths, codes and IN_AAD TLVs in header order).
+struct AadXorSealer;
+
+/// The tag [`AadXorSealer`] keeps: CRC32C of the header's AAD then the plaintext.
+fn aad_tag(header: &nv_stx_format::record::RecordHeaderV1, plain: &[u8]) -> Option<[u8; 4]> {
+    let mut aad = Vec::new();
+    nv_stx_format::record::record_aad_into(header, &mut aad).ok()?;
+    aad.extend_from_slice(plain);
+    Some(nv_stx_format::crc32c::crc32c(&aad).to_le_bytes())
+}
+
+/// XORs `buf` with the record ID, repeated.
+fn xor_with(buf: &mut [u8], id: &[u8; 16]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= id[i % 16];
+    }
+}
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for AadXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv,
+        };
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: [&header.record_id[..], &header.record_id[..], &[0x4B; 8]].concat(),
+        });
+        let tag = aad_tag(header, buf)
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())?;
+        xor_with(buf, &header.record_id);
+        header.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            // the tag, then nonce bytes; reserved bytes 28..32 zero (SEAM-04 §3.9)
+            value: [&tag[..], &[0x33; 24], &[0; 4]].concat(),
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+/// [`AadXorSealer`]'s opener: undoes the XOR and checks the tag over the AAD of the header it is handed; on a mismatch
+/// it zeroes the buffer and refuses (`Authentication`), as an AEAD open does.
+struct AadXorOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for AadXorOpener {
+    fn open(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        use nv_stx_object_io::pipeline::seal::OpenError;
+        let kept = header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::record::TLV_AEAD_PARAMS)
+            .and_then(|t| t.value.get(..4));
+        xor_with(buf, &header.record_id);
+        if kept.is_none() || kept != aad_tag(header, buf).as_ref().map(|t| &t[..]) {
+            buf.fill(0);
+            return Err(OpenError::Authentication);
+        }
+        Ok(())
+    }
+}
+
+/// S4.12b C1, ALLOW (a namespace at StorageFormatVersion 2): a sealed one-stripe PUT is coded 4+2, encrypt then code:
+/// the 4 data records are sealed (0x0202) and the 2 parity records raw kind 3 with the members' escrow. A GET reads the
+/// same bytes healthy, and with any one or two pools lost: every lost data record is rebuilt as ciphertext, checked
+/// against the descriptor, framed from a parity record's escrow and opened through the AAD-checking opener (so the
+/// escrow reproduces the sealed header, its IN_AAD TLVs in header order). DENY: three pools lost (beyond m) is refused
+/// with `IO_INTEGRITY_FAILURE` and no byte. (The StorageFormatVersion 1 DENY, still m + 1 sealed copies, is
+/// [`ec_plain_case_c_sealed_session`].)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses_a_third() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-sealed");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"ec-c1-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(
+        s.set_ec(&enc, w.coded.unwrap()).unwrap(),
+        "a sealed session of a StorageFormatVersion 2 namespace is coded"
+    );
+    let mut rids = EcIds(Ids(0xC7, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready.ec().is_some() && ready.copies().is_none(),
+        "coded, not copied"
+    );
+    assert!(
+        ready.receipts().len() == 4
+            && ready
+                .receipts()
+                .iter()
+                .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    // the SEAM-04 owner's ruling on #2514: the one sealed stripe's group is its stored ciphertext's digest (CP-014's own
+    // reads), never the body's plaintext digest
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), 1);
+    let group = decode_stripe_descriptor(descriptors[0].as_bytes())
+        .unwrap()
+        .group_sha256;
+    assert_eq!(group, ciphertext_groups(&bed, &ready, 1).await[0]);
+    assert_ne!(group, sha256_of(&body), "never the plaintext digest");
+    // the directory: 4 sealed data entries and 2 raw parity entries, all naming the stripe
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let enc_of = |e: &RecordDirectoryEntry| {
+        e.representation
+            .as_ref()
+            .and_then(|r| r.encryption.as_ref())
+            .map(|t| t.code)
+    };
+    let index = |e: &RecordDirectoryEntry| e.stripe.as_ref().map(|s| s.member_index);
+    assert_eq!(entries.len(), 6);
+    for e in &entries {
+        let i = index(e).expect("every record names the stripe");
+        let want = if i < 4 { 0x0202 } else { 0x0201 };
+        assert_eq!(enc_of(e), Some(want), "member {i}: data sealed, parity raw");
+    }
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [
+        &[0][..],
+        &[3],
+        &[4],
+        &[0, 1],
+        &[0, 4],
+        &[2, 3],
+        &[1, 5],
+        &[4, 5],
+    ] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    for lost in [&[0, 4, 5][..], &[0, 1, 4], &[1, 2, 3]] {
+        for range in [None, Some((RS - 3000, RS + 5000))] {
+            let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
+            refused(&format!("{lost:?} {range:?}"), &got, e);
+        }
+    }
+}
+
+/// S4.12b C1 on A1's multi-stripe cut, ALLOW: a sealed 16 MiB + 1 PUT of a StorageFormatVersion 2 namespace is 2 sealed
+/// 4+2 stripes (A1's oracle: placement, 1.5x, each stripe's own descriptor and plaintext group digest), each stripe's
+/// parity escrowing its own 4 members; a GET through the AAD-checking opener reads it whole, across the stripe boundary
+/// and with every pair of pools lost. DENY: three pools lost releases nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_two_stripe_put_reads_with_every_pair_of_pools_lost() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-2s");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body_of((16 << 20) + 1);
+    let req = put_req(body.len() as u64, b"ec-c1-2s");
+    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(tokio::task::block_in_place(|| s.set_ec(&enc, ec_plan_of(&bed, &enc))).unwrap());
+    let ready = feed(s, &body, 0xC2).await;
+    assert!(
+        ready
+            .receipts()
+            .iter()
+            .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    assert_striped(
+        &bed,
+        &md,
+        &ready,
+        &body,
+        2,
+        Some(&ciphertext_groups(&bed, &ready, 2).await),
+    )
+    .await;
+    let rs = body.len().div_ceil(8);
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    let edge = 4 * rs;
+    for range in [None, Some((edge - 4321, edge + 5000))] {
+        let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, &[])).await;
+        let want = range.map_or(&body[..], |(a, b)| &body[a..b]);
+        assert!(e.is_none() && got == want, "{range:?}: {e:?}");
+    }
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == body,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("[0, 1, 4]", &got, e);
 }
 
 /// A whole-object PUT of `body` at `key` written as 3 copies (Rob q125: `exec::ec::copy_plan` from home pool 0, so on
@@ -2764,6 +3034,45 @@ fn sha256_of(b: &[u8]) -> [u8; 32] {
     out
 }
 
+/// S4.12b C1's oracle for a sealed body's group digests: per stripe, the SHA-256 of its 4 data records' bytes as
+/// CP-014 stored them (read back through the drive set under a READ scope, so the ciphertext, unpadded), in member order.
+async fn ciphertext_groups(
+    bed: &Bed,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    stripes: usize,
+) -> Vec<[u8; 32]> {
+    let ctx = ctx();
+    let mut out = Vec::with_capacity(stripes);
+    for j in 0..stripes {
+        let mut group = Vec::new();
+        for r in &ready.receipts()[j * 4..j * 4 + 4] {
+            let pool = bed
+                .pools
+                .iter()
+                .find(|p| p.id.as_slice() == r.locator.pool_id.as_slice())
+                .expect("a receipt names one of the bed's pools");
+            let mut buf = vec![0u8; usize::try_from(r.stored_length).unwrap()];
+            let rec = nv_stx_encoded_store::store::EncodedStore::read_record(
+                &*bed.set,
+                &store_scope_only(pool, &ctx),
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .await
+            .unwrap();
+            assert_ne!(rec.header.encryption_code, 0x0201, "a sealed member");
+            group.extend_from_slice(rec.payload);
+        }
+        out.push(sha256_of(&group));
+    }
+    out
+}
+
 /// A1's oracle for a body of `stripes` 4+2 stripes, each from its own source: the even cut's record size; the
 /// receipts (data record `i` on pool `i mod 4`) and each stripe's rows (parity on pools 4 and 5; a descriptor of k 4,
 /// m 2, its own 4 data records then its parity, its data length, and its `group_sha256` the SHA-256 of exactly its
@@ -2777,13 +3086,25 @@ async fn assert_striped(
     ready: &nv_stx_object_io::pipeline::put::PutReady,
     body: &[u8],
     stripes: usize,
+    sealed_groups: Option<&[[u8; 32]]>,
 ) {
-    assert_stripes(bed, md, ready, body, stripes, 4, &EngineLimits::DEFAULT).await;
+    assert_stripes(
+        bed,
+        md,
+        ready,
+        body,
+        stripes,
+        4,
+        &EngineLimits::DEFAULT,
+        sealed_groups,
+    )
+    .await;
 }
 
 /// [`assert_striped`] for a layout `k + m` with `m` = the bed's pools beyond `k` (data record `i` on pool `i mod k`,
 /// parity `i` on pool `k + i`), cut from engine `limits`; bytes stored `(k + m) / k` of the body by the receipts and by
 /// the non-zero bytes on disk (and, at the product's record size, by the files' lengths as A1 measured).
+#[allow(clippy::too_many_arguments)]
 async fn assert_stripes(
     bed: &Bed,
     md: &Mem,
@@ -2792,6 +3113,7 @@ async fn assert_stripes(
     stripes: usize,
     k8: u8,
     limits: &EngineLimits,
+    sealed_groups: Option<&[[u8; 32]]>,
 ) {
     let k = usize::from(k8);
     let n = bed.pools.len();
@@ -2834,12 +3156,23 @@ async fn assert_stripes(
         assert_eq!(d.fragment_length, rs as u64, "stripe {j}");
         let (a, b) = (j * k * rs, ((j + 1) * k * rs).min(len));
         assert_eq!(d.stripe_data_length, (b - a) as u64, "stripe {j}");
-        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice
-        assert_eq!(
-            d.group_sha256,
-            sha256_of(&body[a..b]),
-            "stripe {j}'s group digest"
-        );
+        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice; S4.12b C1: a sealed
+        // stripe's is of its stored ciphertext (the caller's, from CP-014's own reads), never the plaintext slice's
+        match sealed_groups {
+            None => assert_eq!(
+                d.group_sha256,
+                sha256_of(&body[a..b]),
+                "stripe {j}'s group digest"
+            ),
+            Some(g) => {
+                assert_eq!(d.group_sha256, g[j], "stripe {j}'s ciphertext group digest");
+                assert_ne!(
+                    d.group_sha256,
+                    sha256_of(&body[a..b]),
+                    "stripe {j}: never the plaintext digest"
+                );
+            }
+        }
         if stripes > 1 {
             assert_ne!(
                 d.group_sha256, whole,
@@ -3021,7 +3354,7 @@ async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_
     let bed = bed("s412b-a1-16m1");
     let body = body_of((16 << 20) + 1);
     let (md, req, ready) = put_striped(&bed, b"s412b-a1-16m1", &body, 0xB1).await;
-    assert_striped(&bed, &md, &ready, &body, 2).await;
+    assert_striped(&bed, &md, &ready, &body, 2, None).await;
     reads_striped(&bed, md, &req, &body, 2).await;
 }
 
@@ -3047,7 +3380,7 @@ async fn s412b_a1_64_mib_is_four_4_2_stripes_and_reads_with_every_pair_of_pools_
         (16, 8),
         "16 data and 8 parity records"
     );
-    assert_striped(&bed, &md, &ready, &body, 4).await;
+    assert_striped(&bed, &md, &ready, &body, 4, None).await;
     reads_striped(&bed, md, &req, &body, 4).await;
 }
 
@@ -3302,7 +3635,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
     let bed = bed("s412b-a3");
     let body = body_of(33 << 20);
     let (md, req, ready) = put_striped(&bed, b"s412b-a3", &body, 0xB5).await;
-    assert_striped(&bed, &md, &ready, &body, 3).await;
+    assert_striped(&bed, &md, &ready, &body, 3, None).await;
     let rs = (33usize << 20).div_ceil(12);
     let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
     let rows = ready.ec().unwrap();
@@ -3452,7 +3785,7 @@ async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with
         (20, 10),
         "20 data and 10 parity records"
     );
-    assert_striped(&bed, &md, &ready, &body, 5).await;
+    assert_striped(&bed, &md, &ready, &body, 5, None).await;
     assert_chunked(&md, 20, 2);
     reads_striped(&bed, md, &req, &body, 5).await;
 }
@@ -3539,7 +3872,7 @@ async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_
     let body = body_of((10 << 20) + 7);
     let (md, req, ready) = put_coded(&bed, b"s412b-a2-5p2", &body, 0xC3, 5, &limits).await;
     assert_eq!(ready.receipts().len(), 45);
-    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits).await;
+    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits, None).await;
     assert_chunked(&md, 45, 3);
     let engine3 = engine(&bed, rows_copy(&md));
     reads_stripes(&bed, md, &req, &body, 9, 5).await;
