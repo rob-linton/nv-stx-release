@@ -29,7 +29,7 @@
 use core::future::Future;
 use std::time::Duration;
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::{Deadline, NvStxError, err, md};
 use nv_stx_metadata::authority::{
     BackupPolicyKey, BackupStateKey, CheckpointKey, GuardedTxn, IdempotencyRecordKey, MdError,
     MetadataAuthority, MetadataScope, OUTBOX_PARTITIONS, OutboxEventDraft, OutboxPosition,
@@ -62,11 +62,13 @@ pub const T21_ATTEMPT: u32 = 1;
 /// Registers and releases a ticket's namespace snapshot lease: `TikvAuthority` through its `BrokerLease`, an
 /// in-memory store in unit tests.
 pub(crate) trait ReaderLeases: Send + Sync {
-    /// A `BackupReader` lease of `(t, n)` at one fresh timestamp, for [`TICKET_LEASE_TTL`].
+    /// A `BackupReader` lease of `(t, n)` at one fresh timestamp, for [`TICKET_LEASE_TTL`], registered within
+    /// `deadline`.
     fn register_reader(
         &self,
         t: &TenantId,
         n: &NamespaceId,
+        deadline: Deadline,
     ) -> impl Future<Output = Result<NamespaceLease, MdError>> + Send;
     /// Ends `lease` (a lease already gone is done).
     fn release_reader(
@@ -82,6 +84,7 @@ impl ReaderLeases for TikvAuthority {
         &self,
         t: &TenantId,
         n: &NamespaceId,
+        deadline: Deadline,
     ) -> Result<NamespaceLease, MdError> {
         let gc = self
             .gc_lease()
@@ -92,6 +95,7 @@ impl ReaderLeases for TikvAuthority {
             n.as_bytes(),
             LeaseKind::BackupReader,
             TICKET_LEASE_TTL,
+            deadline,
         )
         .await
     }
@@ -274,7 +278,9 @@ where
         return Err(violation());
     }
     within(scope.deadline())?;
-    let lease = store.register_reader(&t, &n).await?;
+    let lease = store.register_reader(&t, &n, scope.deadline()).await.inspect_err(|e| {
+        tracing::warn!(step = "register_reader", code = %e.code(), err = ?e, "cp-019: a backup ticket open failed");
+    })?;
     let r = opened_under(store, scope, &t, &n, &lease, req, audit).await;
     // SEAM-24 INV-BAK-05: only a newly opened ticket keeps its lease; every other answer releases it now
     if !matches!(r, Ok(TicketOpen::Opened(o)) if !o.replayed) {
@@ -326,14 +332,19 @@ where
         .await?;
     match stage(&mut txn, scope, ticket, req, audit).await {
         // the commit is self-marked (the scope's CommitId): no marker row
-        Ok(TicketOpen::Opened(o)) if !o.replayed => {
-            txn.commit(None).await.map(|_| TicketOpen::Opened(o))
-        }
+        Ok(TicketOpen::Opened(o)) if !o.replayed => txn
+            .commit(None)
+            .await
+            .map(|_| TicketOpen::Opened(o))
+            .inspect_err(|e| {
+                tracing::warn!(step = "commit", code = %e.code(), err = ?e, "cp-019: a backup ticket open failed");
+            }),
         Ok(o) => {
             let _ = txn.rollback().await;
             Ok(o)
         }
         Err(e) => {
+            tracing::warn!(step = "stage", code = %e.code(), err = ?e, "cp-019: a backup ticket open failed");
             let _ = txn.rollback().await;
             Err(e)
         }

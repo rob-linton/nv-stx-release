@@ -77,6 +77,7 @@ impl crate::backup_ticket::ReaderLeases for Mem {
         &self,
         t: &TenantId,
         n: &NamespaceId,
+        _deadline: nv_stx_errors::Deadline,
     ) -> Result<NamespaceLease, MdError> {
         let ts = mem_tso();
         let mut id = [0x1E; 16];

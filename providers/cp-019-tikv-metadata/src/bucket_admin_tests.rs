@@ -246,6 +246,21 @@ impl MemTxn<'_> {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
         let key = k.encode(&self.scope)?;
+        // TikvTxn's rule for a ticket scope (S4.18 T2-1b): every put passes the real ScopeGate, which admits a `0xB0`
+        // row only by insert-if-absent or compare-and-set (s43 concurrent-accept: a plain put of 0x0C was refused there)
+        if self.scope.purpose() == ScopePurpose::BackupTicket
+            && let Some(v) = v
+        {
+            nv_stx_metadata::scope_gate::ScopeGate::new(&self.scope)?.put(
+                &key,
+                v,
+                match expect {
+                    Expect::Any => None,
+                    Expect::Absent => Some(None),
+                    Expect::Revision(r) => Some(Some(r)),
+                },
+            )?;
+        }
         // CP-019's header_of: a system-scope administrative value's owner is all-zero, (P9 9b-3) the bootstrap scope's
         // system rows too, whatever tenant the scope carries; a tenant one's names no namespace (WP-D3-19 task 2, a
         // limits scope's 0x09 document)

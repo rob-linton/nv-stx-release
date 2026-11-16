@@ -1,7 +1,7 @@
 //! S4.18 T2-1b: the `BackupTicket` scope (purpose 35). One deny and one allow per rule: its own namespace's `0xB0`
-//! kinds `0x03`, `0x04` and `0x0C` read and written by insert-if-absent or compare-and-set only, `0x01` and `0x0E` read
-//! only, never another `0xB0` kind or another namespace's row; its own actor's `0x0B` rows and partition 0 inserted;
-//! no range read, delete, plain put, marker, other family or domain.
+//! kinds `0x03`, `0x04`, `0x0B` and `0x0C` read and written by insert-if-absent or compare-and-set only, `0x01` and
+//! `0x0E` read only, never another `0xB0` kind or another namespace's row; its own actor's Idempotency `0x0B` rows and
+//! partition 0 inserted; no range read, delete, plain put, marker, other family or domain.
 
 use super::*;
 use crate::authority::{
@@ -103,17 +103,15 @@ fn t21b_backup_ticket_reaches_only_its_own_backup_rows() {
         g.put(&dest, &Destination::default(), Some(None)),
         "0x0E write",
     );
-    // DENY: a key-dependency 0x0B kind, read or written (no T2-1 checkpoint has one)
-    let dep = BackupKeyDependencyKey {
-        key_id: [0x0D; 16],
-        key_version: 1,
-    }
-    .encode(&s)
-    .unwrap();
-    scope_violation(g.get::<BackupKeyDependency>(&dep), "0xB0 kind 0x0B get");
+    // SEAM-03 INV-MD-02: DENY: any other 0xB0 kind (here 0x05), read or written (the kind byte precedes the 16-byte id)
+    let mut other_kind = coverage.clone();
+    let at = other_kind.len() - 17;
+    assert_eq!(other_kind[at], 0x0C);
+    other_kind[at] = 0x05;
+    scope_violation(g.get::<BackupCoverage>(&other_kind), "0xB0 kind 0x05 get");
     scope_violation(
-        g.put(&dep, &BackupKeyDependency::default(), Some(None)),
-        "0xB0 kind 0x0B put",
+        g.put(&other_kind, &BackupCoverage::default(), Some(None)),
+        "0xB0 kind 0x05 put",
     );
     // DENY: another namespace's rows of the same kinds
     let foreign = bt_scope(3, Some(actor()));
@@ -132,6 +130,138 @@ fn t21b_backup_ticket_reaches_only_its_own_backup_rows() {
     scope_violation(g.get::<NamespaceSecurityProfile>(&profile), "0xC0 get");
     scope_violation(g.scan(0xC0), "0xC0 range read");
     scope_violation(g.unchecked(), "unchecked");
+}
+
+// Owner ruling of 17 November 2026 (SEAM-03, SEAM-24): the acceptance's key-dependency `0xB0` kind `0x0B` rows (SEAM-24
+// INV-BAK-28) under the coverage `0x0C` rules, each case through the real `ScopeGate`.
+
+fn dep_key(s: &MetadataScope) -> Vec<u8> {
+    BackupKeyDependencyKey {
+        key_id: [0x0D; 16],
+        key_version: 1,
+    }
+    .encode(s)
+    .unwrap()
+}
+fn dep_row(revision: u64) -> Versioned<BackupKeyDependency> {
+    Versioned {
+        record: BackupKeyDependency::default(),
+        revision,
+    }
+}
+
+#[test]
+fn t21b_kd_allow_own_namespace_point_get_insert_if_absent_and_cas() {
+    let s = bt_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let dep = dep_key(&s);
+    // SEAM-03 INV-MD-02: ALLOW: a 0xB0/0x0B point get, an insert-if-absent and a compare-and-set
+    g.get::<BackupKeyDependency>(&dep).unwrap();
+    g.put(&dep, &BackupKeyDependency::default(), Some(None))
+        .unwrap();
+    g.put(&dep, &BackupKeyDependency::default(), Some(Some(2)))
+        .unwrap();
+    // SEAM-03 INV-MD-02: ALLOW: insert-if-absent of a row this transaction read absent
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.read::<BackupKeyDependency>(&dep, None);
+    g.put(&dep, &BackupKeyDependency::default(), Some(None))
+        .unwrap();
+    // SEAM-03 INV-MD-02: ALLOW: compare-and-set at the revision this transaction read
+    let mut g = ScopeGate::new(&s).unwrap();
+    g.read::<BackupKeyDependency>(&dep, Some(&dep_row(4)));
+    g.put(&dep, &BackupKeyDependency::default(), Some(Some(4)))
+        .unwrap();
+}
+
+#[test]
+fn t21b_kd_deny_another_namespaces_row() {
+    let s = bt_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    // SEAM-03 INV-MD-02: DENY: another namespace's 0x0B, read, inserted or compare-and-set
+    let foreign = dep_key(&bt_scope(3, None));
+    scope_violation(
+        g.get::<BackupKeyDependency>(&foreign),
+        "another namespace's 0x0B get",
+    );
+    scope_violation(
+        g.put(&foreign, &BackupKeyDependency::default(), Some(None)),
+        "another namespace's 0x0B insert",
+    );
+    scope_violation(
+        g.put(&foreign, &BackupKeyDependency::default(), Some(Some(1))),
+        "another namespace's 0x0B compare-and-set",
+    );
+}
+
+#[test]
+fn t21b_kd_deny_plain_put() {
+    let s = bt_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let dep = dep_key(&s);
+    // SEAM-03 INV-MD-02: DENY: a plain put of 0x0B, read first or not
+    scope_violation(
+        g.put(&dep, &BackupKeyDependency::default(), None),
+        "plain put of 0xB0 kind 0x0B",
+    );
+    g.read::<BackupKeyDependency>(&dep, Some(&dep_row(4)));
+    scope_violation(
+        g.put(&dep, &BackupKeyDependency::default(), None),
+        "plain put of a read 0xB0 kind 0x0B",
+    );
+}
+
+#[test]
+fn t21b_kd_deny_range_scan() {
+    let s = bt_scope(2, None);
+    let g = ScopeGate::new(&s).unwrap();
+    // SEAM-03 INV-MD-02: DENY: a range read of 0x0B (typed or by family)
+    scope_violation(
+        g.scan_of::<BackupKeyDependency>(),
+        "range read of 0xB0 kind 0x0B",
+    );
+    scope_violation(g.scan(FAMILY_BACKUP_RECORD), "range read of 0xB0");
+}
+
+#[test]
+fn t21b_kd_deny_overwrite_of_an_existing_row_without_cas() {
+    let s = bt_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    let dep = dep_key(&s);
+    // the row exists: this transaction read it at revision 4
+    g.read::<BackupKeyDependency>(&dep, Some(&dep_row(4)));
+    // SEAM-03 INV-MD-02: DENY: a write at an absent revision (insert-if-absent over the existing row)
+    scope_violation(
+        g.put(&dep, &BackupKeyDependency::default(), Some(None)),
+        "insert-if-absent over an existing 0xB0 kind 0x0B",
+    );
+    // SEAM-03 INV-MD-02: DENY: a write at a stale revision
+    scope_violation(
+        g.put(&dep, &BackupKeyDependency::default(), Some(Some(3))),
+        "compare-and-set of an existing 0xB0 kind 0x0B at a stale revision",
+    );
+    // SEAM-03 INV-MD-02: DENY: a row read absent is never compare-and-set at a revision
+    let other = BackupKeyDependencyKey {
+        key_id: [0x0E; 16],
+        key_version: 1,
+    }
+    .encode(&s)
+    .unwrap();
+    g.read::<BackupKeyDependency>(&other, None);
+    scope_violation(
+        g.put(&other, &BackupKeyDependency::default(), Some(Some(1))),
+        "compare-and-set of a 0xB0 kind 0x0B read absent",
+    );
+}
+
+#[test]
+fn t21b_kd_deny_delete() {
+    let s = bt_scope(2, None);
+    let mut g = ScopeGate::new(&s).unwrap();
+    // SEAM-03 INV-MD-02: DENY: a delete of 0x0B (the dependency index outlives the acceptance, SEAM-24 INV-BAK-28)
+    scope_violation(
+        g.delete::<BackupKeyDependency>(&dep_key(&s)),
+        "delete of 0xB0 kind 0x0B",
+    );
 }
 
 #[test]

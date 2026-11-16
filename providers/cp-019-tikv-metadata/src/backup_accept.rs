@@ -155,6 +155,14 @@ fn malformed(why: &'static str) -> MdError {
     MdError::from(nv_stx_metadata::error::MdCodecError::ValueMalformed(why))
 }
 
+/// Logs which step of an accept failed (the error keeps no reason text), and passes the error on.
+fn at(step: &'static str) -> impl Fn(MdError) -> MdError {
+    move |e| {
+        tracing::warn!(step, code = %e.code(), err = ?e, "cp-019: a checkpoint accept failed");
+        e
+    }
+}
+
 fn id16(b: &[u8], why: &'static str) -> Result<[u8; 16], MdError> {
     <[u8; 16]>::try_from(b).map_err(|_| malformed(why))
 }
@@ -213,10 +221,11 @@ where
     within(scope.deadline())?;
     let mut txn = store
         .begin(scope, TxnOptions::publication(scope.deadline()))
-        .await?;
+        .await
+        .map_err(at("begin"))?;
     match stage(store, &mut txn, scope, (&t, &n), req, acceptance, audit).await {
         Ok(Accepting::Written { answer, lease }) => {
-            txn.commit(None).await?;
+            txn.commit(None).await.map_err(at("commit"))?;
             // SEAM-24 INV-BAK-04: the lease is released only after the verdict has committed
             release(store, &t, &n, &lease).await;
             Ok(answer)
@@ -294,7 +303,7 @@ where
             match recount_at(store, t, n, o, deadline).await {
                 Ok(r) => (true, r),
                 Err(e) if e.code() == md::MD_LEASE_FENCED => (false, NO_RECOUNT),
-                Err(e) => return Err(e),
+                Err(e) => return Err(at("recount")(e)),
             }
         }
         _ => (false, NO_RECOUNT),
@@ -302,7 +311,9 @@ where
     let reads = MdReads {
         state: state_view(t, n, p.policy, &state)?,
         policy: policy_view(n, p.policy, &policy, durability)?,
-        profile_version: profile_version_at(store, t, n, start, deadline).await?,
+        profile_version: profile_version_at(store, t, n, start, deadline)
+            .await
+            .map_err(at("profile_version"))?,
         // none is recorded in MD yet (the ticket stored 0 too)
         provider_profile_generation: 0,
         lease_active,
@@ -346,7 +357,9 @@ where
             c.manifest_digest = Some(digest.to_vec());
             c.bytes = Some(bytes);
             txn.put_if_revision(&ck, &c, Some(row.revision))?;
-            cover(txn, *n, &policy, p, req.key_provider, open.seq).await?;
+            cover(txn, *n, &policy, p, req.key_provider, open.seq)
+                .await
+                .map_err(at("cover"))?;
             Verdict::Accepted(AcceptedFacts {
                 checkpoint: p.checkpoint_id,
                 policy: p.policy,
@@ -386,7 +399,8 @@ where
     let draft = audit(&facts)?;
     let audit = txn
         .emit_all(vec![draft])
-        .await?
+        .await
+        .map_err(at("emit"))?
         .into_iter()
         .next()
         .ok_or_else(|| malformed("outbox emit gave no position"))?;
@@ -445,16 +459,19 @@ async fn cover<T: GuardedTxn>(
     // SEAM-24 INV-BAK-28: the coverage says accepted even with no key listed, so an empty 0x0B range is authoritative
     if p.key_dependencies.is_empty() {
         let ck = BackupCoverageKey { namespace: n };
-        let first = txn
-            .get_for_update::<BackupCoverage>(&ck)
-            .await?
+        let held = txn.get_for_update::<BackupCoverage>(&ck).await?;
+        let first = held
+            .as_ref()
             .and_then(|v| v.record.first_accepted_seq)
             .unwrap_or(seq);
-        return txn.put(
+        // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by compare-and-set at the revision this transaction
+        // read, or insert-if-absent; never a plain put (the scope gate refuses one, s43 concurrent-accept)
+        return txn.put_if_revision(
             &ck,
             &BackupCoverage {
                 first_accepted_seq: Some(first),
             },
+            held.map(|v| v.revision),
         );
     }
     for k in &p.key_dependencies {
@@ -462,14 +479,17 @@ async fn cover<T: GuardedTxn>(
             key_id: k.key_id,
             key_version: k.key_version,
         };
-        let mut dep = match txn.get_for_update::<BackupKeyDependency>(&dk).await? {
-            Some(v) => v.record,
-            None => BackupKeyDependency {
-                security_domain: k.security_domain.to_vec(),
-                purpose: u32::from(k.purpose),
-                provider: provider.to_vec(),
-                repositories: Vec::new(),
-            },
+        let (mut dep, rev) = match txn.get_for_update::<BackupKeyDependency>(&dk).await? {
+            Some(v) => (v.record, Some(v.revision)),
+            None => (
+                BackupKeyDependency {
+                    security_domain: k.security_domain.to_vec(),
+                    purpose: u32::from(k.purpose),
+                    provider: provider.to_vec(),
+                    repositories: Vec::new(),
+                },
+                None,
+            ),
         };
         match dep
             .repositories
@@ -488,7 +508,8 @@ async fn cover<T: GuardedTxn>(
                     .sort_by(|a, b| a.repository_id.cmp(&b.repository_id));
             }
         }
-        upsert_key_dependency(txn, n, &dk, &dep, accepted).await?;
+        // SEAM-03 INV-MD-02: the 0x0B row by compare-and-set at the revision read above, or insert-if-absent
+        upsert_key_dependency(txn, n, &dk, &dep, rev, accepted).await?;
     }
     Ok(())
 }

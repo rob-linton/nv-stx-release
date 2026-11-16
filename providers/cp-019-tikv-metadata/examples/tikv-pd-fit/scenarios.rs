@@ -4420,7 +4420,7 @@ async fn s43_cases(
     };
     let opened = |r: Result<TicketOpen, MdError>, what: &str| match r {
         Ok(TicketOpen::Opened(o)) if !o.replayed => Ok(o),
-        other => Err(format!("{what}: {:?}", other.map_err(|e| e.code()))),
+        other => Err(format!("{what}: {other:?}")),
     };
 
     // expiry (early half): the lease protects T, so an Expired abandon writes nothing
@@ -4762,12 +4762,7 @@ async fn s43_concurrent_accept(
             Ok(CheckpointAccept::Accepted { .. }) => accepted += 1,
             Ok(CheckpointAccept::Replayed { .. }) => {}
             Err(e) if e.code() == md::MD_CONFLICT => {}
-            other => {
-                return Err(format!(
-                    "concurrent-accept: {:?}",
-                    other.map_err(|e| e.code())
-                ));
-            }
+            other => return Err(format!("concurrent-accept: {other:?}")),
         }
     }
     if accepted != 1 {

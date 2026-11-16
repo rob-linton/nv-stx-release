@@ -43,7 +43,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nv_stx_errors::{NvStxError, err, md};
+use nv_stx_errors::backoff::{BackoffPolicy, Jitter};
+use nv_stx_errors::{Deadline, NvStxError, err, md};
 use nv_stx_metadata::authority::{MAX_SNAPSHOT_HOLD, MdError};
 use nv_stx_metadata::records::deployment_gc::{
     self as dg, GcCallOutcome, GcCoordinatorLease, InstanceRef, LeaseKind, LeaseState,
@@ -178,6 +179,25 @@ fn too_old() -> MdError {
 
 fn client_err(e: &tikv_client::Error) -> MdError {
     map_client_error(e, None)
+}
+
+/// SEAM-20 §3.12 `md.txn_conflict` (SEAM-03 §3.8): 5 ms doubling to 50 ms, full jitter, 4 attempts (3 retries).
+pub(crate) const MD_TXN_CONFLICT: BackoffPolicy = BackoffPolicy {
+    initial: Duration::from_millis(5),
+    multiplier: 2,
+    cap: Duration::from_millis(50),
+    max_attempts: 4,
+    jitter: Jitter::Full,
+};
+
+/// One uniform draw for a backoff delay ([`BackoffPolicy::delay`]).
+fn random_draw() -> Result<u64, MdError> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 8];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())?;
+    Ok(u64::from_le_bytes(b))
 }
 
 fn random_id() -> Result<[u8; 16], MdError> {
@@ -618,9 +638,49 @@ impl BrokerLease {
     /// with every advancement as the broker lease's registration does, and writes the Active row ([`namespace_lease`]).
     /// Nothing renews it: a holder that dies leaves a row the coordinator fences after its expiry and sweeps.
     ///
+    /// Every registration in the deployment writes the one RegistrationEpoch row, so concurrent registrations (four
+    /// backup tickets opened at once, s43) conflict at prewrite. A conflict commits nothing, and the next attempt is
+    /// a fresh transaction with a fresh lease ID, so the broker retries it itself under `md.txn_conflict`
+    /// ([`MD_TXN_CONFLICT`]) within `deadline`; only the last conflict reaches the caller.
+    ///
     /// # Errors
-    /// `MD_SNAPSHOT_TOO_OLD`; the client's class (a conflict with an advancement included: retry).
+    /// `MD_SNAPSHOT_TOO_OLD`; `MD_CONFLICT` after the bounded retries; the client's class.
     pub async fn register_namespace(
+        &self,
+        client: &TransactionClient,
+        tenant: &[u8; 16],
+        namespace: &[u8; 16],
+        kind: LeaseKind,
+        ttl: Duration,
+        deadline: Deadline,
+    ) -> Result<NamespaceLease, MdError> {
+        let mut attempts = 1;
+        loop {
+            let r = self
+                .register_namespace_once(client, tenant, namespace, kind, ttl)
+                .await;
+            match r {
+                // SEAM-20 INV-ERR-21: the broker is the one layer that retries an idempotent closure's conflict
+                Err(e)
+                    if e.code() == md::MD_CONFLICT && attempts < MD_TXN_CONFLICT.max_attempts =>
+                {
+                    let wait = MD_TXN_CONFLICT.delay(attempts, random_draw()?);
+                    if deadline
+                        .remaining(Instant::now())
+                        .is_none_or(|left| left <= wait)
+                    {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(wait).await;
+                    attempts += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::register_namespace`].
+    async fn register_namespace_once(
         &self,
         client: &TransactionClient,
         tenant: &[u8; 16],
