@@ -986,6 +986,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: node.node_id,
             epoch: std::sync::Arc::new(move || mode.as_ref().map(|d| d.state().epoch)),
             config: Some(role_config.clone()),
+            // S4.13 slice 2 (R34 (2)): the admitted-native document beside storage's configuration, derived from the
+            // journal and the native-dependency store the helper installs into (<state>/releases/native-deps, beside
+            // <state>/services)
+            native: Some(mgmt::admitted_native::NativeAdmission {
+                packages: packages.clone(),
+                services_root: role_config.services_root.clone(),
+                native_deps_root: root.parent().map_or_else(
+                    || root.join("releases/native-deps"),
+                    |p| p.join("releases/native-deps"),
+                ),
+            }),
         }
     });
     if storage_launcher.is_none() {

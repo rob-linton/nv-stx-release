@@ -204,6 +204,12 @@ fn card(admitted: Result<ArtifactDigest, String>) -> Card {
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        // S4.13 slice 2: no packages store, so a selected shim never resolves; no selector writes nothing
+        native: Some(crate::mgmt::admitted_native::NativeAdmission {
+            packages: None,
+            services_root: rt.0.join("services"),
+            native_deps_root: rt.0.join("native-deps"),
+        }),
     };
     Card {
         rt,
@@ -530,6 +536,7 @@ fn storage_token_deny_no_launch_yet_is_unavailable_and_nothing_dialled() {
         node: NodeId::from_bytes([0x4e; 16]).unwrap(),
         epoch: Arc::new(|| DevelopmentEpoch::new(1)),
         config: None,
+        native: None,
     };
     assert!(matches!(launcher.launch(A), Launched::NotHeld(_)));
     assert!(c.requests().is_empty());
@@ -745,4 +752,49 @@ fn adopt_storage_deny_untrusted_copy_restarts_with_a_fresh_token() {
         assert_eq!(conns.len(), 1, "{case}: {conns:?}");
         hello_only(&conns[0]);
     }
+}
+
+/// S4.13 slice 2 (R34 (2)), DENY: a launch whose storage configuration selects a shim the agent cannot resolve (here no
+/// packages store) removes the document an earlier launch left, names what is missing in one warn, and still launches
+/// storage (whose accelerator report is then unavailable, never absent); PRESERVE: with no selector the launch writes
+/// nothing and removes a stale document.
+#[test]
+fn s413_a_launch_removes_an_unresolved_admitted_native_document() {
+    let c = card(Ok(A));
+    let dir = c.rt.0.join("services/storage");
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = dir.join(nv_stx_config::admitted_native::FILE_NAME);
+    let config = |generation: u64, values: serde_json::Value| {
+        let provenance = values
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), "desired".to_owned()))
+            .collect();
+        let bytes = nv_stx_config::effective::render(
+            "storage",
+            generation,
+            &"ab".repeat(32),
+            "empty-core@2",
+            values,
+            &provenance,
+        )
+        .unwrap();
+        nv_stx_runtime::effective_file::install(&dir, generation, &bytes, 0o440, None).unwrap();
+    };
+    config(
+        1,
+        serde_json::json!({ "accelerators": { "shim_release": format!("sha256:{}", "5e".repeat(32)) } }),
+    );
+    std::fs::write(&doc, b"an earlier launch's document").unwrap();
+    let (out, logs) = captured(|| c.launcher.start());
+    assert_eq!(out, AtStart::Launch(Launched::Held));
+    assert!(!doc.exists(), "the unresolved document is removed");
+    assert!(logs.contains("did not resolve"), "{logs}");
+    assert!(logs.contains("packages store"), "{logs}");
+    assert_eq!(unit_ops(&c.requests()), [UnitOp::Restart]);
+    config(2, serde_json::json!({ "pools": [] }));
+    std::fs::write(&doc, b"stale").unwrap();
+    assert_eq!(c.launcher.launch(A), Launched::Held);
+    assert!(!doc.exists(), "no selector: no document");
 }
