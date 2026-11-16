@@ -302,6 +302,9 @@ pub(crate) struct Script {
     pub(crate) object_lock: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
+    /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
+    /// a storage that would answer method 7 `ERR_FEATURE_DISABLED` (every product host).
+    pub(crate) meter_checkpoint: bool,
 }
 
 /// (S5.6-3a slice 1c) The instance a conformant acceptor asserts in its HELLO_ACK.
@@ -350,6 +353,7 @@ impl Script {
             delete_version: true,
             object_lock: true,
             instance_id: STORAGE_INSTANCE,
+            meter_checkpoint: false,
         }
     }
 
@@ -440,6 +444,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.reserve_inline {
         supported = supported.with(Feature::EXEC_RESERVE_INLINE);
+    }
+    if s.meter_checkpoint {
+        supported = supported.with(Feature::META_METER_CHECKPOINT);
     }
     LocalHello {
         role: nv_stx_types::topology::ServiceRole::Storage,
@@ -1200,7 +1207,9 @@ fn meta(
                 | Body::ListObjects(b)
                 | Body::ListBuckets(b)
                 | Body::ListUploads(b)
-                | Body::ListParts(b),
+                | Body::ListParts(b)
+                // S4.20: method 7's body, so a test double sees the checkpoint the lb sent
+                | Body::AppendMeterCheckpoint(b),
             ) => b.clone(),
             _ => Vec::new(),
         };

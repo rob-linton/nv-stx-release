@@ -403,6 +403,15 @@ fn load(cfg: &config::LbConfig, start: &Start) -> Result<Loaded, u8> {
     let front = front_end_inputs(cfg, &id, start).map_err(|e| config_refused(&e))?;
     // E4b: one set of inputs per storage target (node)
     let mut targets = session::Inputs::load_targets(cfg).map_err(|e| config_refused(&e))?;
+    // SEAM-08 INV-RPC-05: (S4.20) bit 14 is offered only by an lb whose producer appends (`metering.append` with an
+    // admitted producer assignment), on every session it forms
+    #[cfg(feature = "provider-cp-021")]
+    if front.metering_append && front.metering.is_some() {
+        targets = targets
+            .into_iter()
+            .map(session::Inputs::with_meter_checkpoint)
+            .collect();
+    }
     // WP-D3-17 L2b (SEAM-13 INV-ID-10): the feed starts before any HELLO, so every session checks storage's decision
     // against it; a stale feed is an alert, never a refusal; without the table the bed's dev-* domain has the advisory
     let (feed, feed_unconfigured) = session::configure_feed(
@@ -1304,6 +1313,9 @@ struct FrontInputs {
     /// counter; `None`: no producer, nothing counted (SEAM-25 owner ruling B2).
     #[cfg(feature = "bed-file-identity")]
     metering: Option<(config::MeteringConfig, std::path::PathBuf)>,
+    /// S4.20: `metering.append` (inert without `metering`).
+    #[cfg(feature = "bed-file-identity")]
+    metering_append: bool,
     /// The head-time producer: the bed clock in a bed build, the synchronised kernel clock in a product build (S1.23).
     clock: pipeline::HeadClock,
     config_generation: core::num::NonZeroU64,
@@ -1361,6 +1373,23 @@ impl FrontInputs {
             match pipeline::metering::LbMetering::open(*m, dir, Some(self.clock)) {
                 Ok(lm) => {
                     let lm = std::sync::Arc::new(lm);
+                    // S4.20: with metering.append, before the first cut, the appender over this pipeline's META
+                    // client; off, owner ruling B1 (sealed, inspected, discarded)
+                    if self.metering_append {
+                        match tokio::runtime::Handle::try_current() {
+                            Ok(handle) => {
+                                let sink = pipeline::metering::append::MetaSink {
+                                    meta: meta.clone(),
+                                    endpoints: self.endpoints.clone(),
+                                    config_generation: self.config_generation,
+                                };
+                                lm.attach(std::sync::Arc::new(sink), handle);
+                            }
+                            Err(_) => tracing::error!(
+                                "lb metering: metering.append is on but no runtime is current; checkpoints are discarded"
+                            ),
+                        }
+                    }
                     let period = std::time::Duration::from_millis(
                         u64::try_from(nv_stx_billing::producer::CHECKPOINT_PERIOD_MS).unwrap_or(60_000),
                     );
@@ -1545,6 +1574,8 @@ fn front_end_inputs(
         stage_spool,
         #[cfg(feature = "bed-file-identity")]
         metering,
+        #[cfg(feature = "bed-file-identity")]
+        metering_append: cfg.metering_append,
         clock,
         config_generation,
         cluster,

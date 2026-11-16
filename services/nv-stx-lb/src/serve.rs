@@ -548,15 +548,41 @@ pub(crate) async fn run(
 /// The orderly end of `lb.s3`, after [`run`] was dropped (the listener closed): every connection task in `tasks` is
 /// aborted and joined, as dropping the set would, but awaited, so none still runs; only then does the producer seal
 /// its `final` checkpoints (SEAM-25 §3.9 rule 3), which are returned. A request whose answer was being computed when
-/// the stop came is counted before the seal; an aborted one was never answered and is not counted.
+/// the stop came is counted before the seal; an aborted one was never answered and is not counted. (S4.20) With
+/// `metering.append` on, the `final` checkpoints are then flushed, within
+/// [`FINAL_FLUSH_TIMEOUT`](crate::pipeline::metering::append::FINAL_FLUSH_TIMEOUT); what is not appended by then is
+/// kept unsent, and intake records the restart's gap.
 #[cfg(feature = "provider-cp-021")]
 pub(crate) async fn close(
     tasks: &mut JoinSet<()>,
     metering: Option<&crate::pipeline::metering::LbMetering>,
 ) -> Vec<nv_stx_billing::producer::SealedCheckpoint> {
+    use crate::pipeline::metering::append::FINAL_FLUSH_TIMEOUT;
     // SEAM-25 INV-BIL-04: final is sealed only after every connection task has finished
     tasks.shutdown().await;
-    metering.map_or_else(Vec::new, crate::pipeline::metering::LbMetering::drain)
+    let Some(m) = metering else {
+        return Vec::new();
+    };
+    let sealed = m.drain();
+    if m.appends() {
+        // SEAM-25 §3.9 rule 3: the `final` checkpoints go out before the process ends, within a bound
+        match tokio::time::timeout(FINAL_FLUSH_TIMEOUT, m.flush()).await {
+            Ok(f) => tracing::info!(
+                scope = "node",
+                committed = f.committed,
+                duplicate = f.duplicate,
+                rejected = f.rejected,
+                kept = f.kept,
+                "lb metering: the final flush ran"
+            ),
+            Err(_) => tracing::warn!(
+                scope = "node",
+                timeout_ms = u64::try_from(FINAL_FLUSH_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+                "lb metering: the final flush did not finish in time; unsent checkpoints are not appended"
+            ),
+        }
+    }
+    sealed
 }
 
 // The S3 front end's TLS tests (`pipeline/tests.rs`) reuse this module's fixture acceptor and client (the bed's

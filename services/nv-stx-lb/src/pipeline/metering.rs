@@ -1,8 +1,10 @@
 // A product build has no way to start the producer (the `metering` table is the bed's only input), so most of this
 // module is unreachable there; it is the same code, counted nowhere.
 #![cfg_attr(not(feature = "bed-file-identity"), allow(dead_code, unused_imports))]
-//! WP-D3-20 (S4.20) task 1: the lb's `LbRelay` producer checkpoints, sealed and inspected, never appended (SEAM-25
-//! §3.9, §9 DEV-2 "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). Bed build only.
+//! WP-D3-20 (S4.20) task 1: the lb's `LbRelay` producer checkpoints, sealed and inspected (SEAM-25 §3.9, §9 DEV-2
+//! "sealed checkpoints inspected, not appended"; SEAM-18 §3.18). Bed build only. S4.20 slice 1: with `metering.append`
+//! on, an appender ([`append`]) replaces B1 and appends them through C2 `AppendMeterCheckpoint`; off (the default), B1
+//! holds exactly as below.
 //!
 //! Owner rulings (SEAM-25 and SEAM-18 owner nv-stx3; recorded in the PR body, seam text owed to the docs PR):
 //! - B1: metering stays disabled and the lb has no `metering_enabled` input. The producer counts and seals but never
@@ -29,7 +31,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
@@ -193,7 +195,16 @@ pub(crate) struct LbMetering {
     /// Adds refused because they came after the `final` seal, for their warning.
     after_final: AtomicU64,
     stop: Stop,
+    /// S4.20: the appender, when `metering.append` is on ([`LbMetering::attach`]); without it, B1.
+    appender: OnceLock<append::Appender>,
+    /// Tests only: a pinned clock (now in ms, its `TimeQuality` code, monotonic ms), so a checkpoint's bytes are fixed.
+    #[cfg(test)]
+    pinned: Option<Pinned>,
 }
+
+/// Tests only: the pinned clock of [`LbMetering::open_pinned`]: (now in ms, its SEAM-06 `TimeQuality` code, monotonic
+/// ms since the producer opened).
+pub(crate) type Pinned = Arc<Mutex<(i64, u32, u64)>>;
 
 impl LbMetering {
     /// The producer for `m`, its epoch taken from the counter in `state_dir`; `clock` is the bed's qualified time.
@@ -211,14 +222,38 @@ impl LbMetering {
         SystemRandom::new()
             .fill(&mut nonce)
             .map_err(|_| io::Error::other("entropy"))?;
+        let epoch = ProducerEpoch {
+            boot_seq,
+            boot_nonce: u32::from_be_bytes(nonce),
+        };
+        Self::build(m, epoch, reset_seen, clock, None)
+    }
+
+    /// Tests only: the producer for `m` at a fixed `epoch`, on the pinned clock `pinned` (no boot-seq file, no
+    /// entropy), so its checkpoints are byte-for-byte reproducible.
+    #[cfg(all(test, feature = "bed-file-identity"))]
+    pub(crate) fn open_pinned(
+        m: MeteringConfig,
+        epoch: ProducerEpoch,
+        pinned: Pinned,
+    ) -> io::Result<Self> {
+        Self::build(m, epoch, false, None, Some(pinned))
+    }
+
+    #[cfg(feature = "bed-file-identity")]
+    fn build(
+        m: MeteringConfig,
+        epoch: ProducerEpoch,
+        reset_seen: bool,
+        clock: Option<HeadClock>,
+        #[cfg_attr(not(test), allow(unused_variables))] pinned: Option<Pinned>,
+    ) -> io::Result<Self> {
+        let boot_seq = epoch.boot_seq;
         let producer = Producer {
             id: m.producer_id,
             kind: ProducerKind::LbRelay,
             index: m.producer_index,
-            epoch: ProducerEpoch {
-                boot_seq,
-                boot_nonce: u32::from_be_bytes(nonce),
-            },
+            epoch,
         };
         let set = MeterCounterSet::new(producer, CounterLimits::DEFAULT)
             .map_err(|e| io::Error::other(e.code()))?;
@@ -238,6 +273,9 @@ impl LbMetering {
             sealed_final: AtomicBool::new(false),
             after_final: AtomicU64::new(0),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
+            appender: OnceLock::new(),
+            #[cfg(test)]
+            pinned,
         };
         let (now, _) = me.now();
         lock(&me.cut).interval_start_ms = me.align(now);
@@ -248,7 +286,7 @@ impl LbMetering {
             boot_seq,
             reset_seen,
             time_quality = me.now().1,
-            "lb metering: producer started (metering disabled: checkpoints are sealed and inspected, never appended)"
+            "lb metering: producer started (checkpoints are sealed and inspected; appended only with metering.append)"
         );
         Ok(me)
     }
@@ -260,11 +298,20 @@ impl LbMetering {
     }
 
     fn monotonic_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(p) = &self.pinned {
+            return lock(p).2;
+        }
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Now, and its SEAM-06 `TimeQuality` code: the bed's qualified time, else monotonic milliseconds (B5).
     fn now(&self) -> (i64, u32) {
+        #[cfg(test)]
+        if let Some(p) = &self.pinned {
+            let g = lock(p);
+            return (g.0, g.1);
+        }
         match self.clock.as_ref().and_then(HeadClock::now) {
             Some(q) => (
                 q.lower().as_millis(),
@@ -349,9 +396,21 @@ impl LbMetering {
         }
     }
 
-    /// Seals a checkpoint per active namespace (every namespace seen, with `fin`), logs each (B6) and releases it
-    /// unappended (B1). `periodic`: the period task's cut, which re-arms the forced seal.
+    /// Seals a checkpoint per active namespace (every namespace seen, with `fin`) and logs each (B6). Without an
+    /// appender it releases each unappended (B1); with one (S4.20) it keeps them and, after releasing the cut lock,
+    /// kicks a flush. `periodic`: the period task's cut, which re-arms the forced seal.
     pub(crate) fn cut(&self, fin: bool, periodic: bool) -> Vec<SealedCheckpoint> {
+        let sealed = self.cut_locked(fin, periodic);
+        // S4.20: the flush runs on the runtime, never under the cut lock
+        if let Some(a) = self.appender.get()
+            && !sealed.is_empty()
+        {
+            a.kick();
+        }
+        sealed
+    }
+
+    fn cut_locked(&self, fin: bool, periodic: bool) -> Vec<SealedCheckpoint> {
         let mut c = lock(&self.cut);
         if c.drained {
             return Vec::new();
@@ -380,6 +439,15 @@ impl LbMetering {
             }
         };
         let epoch = self.set.producer().epoch;
+        let appender = self.appender.get();
+        let disposition = if appender.is_some() {
+            "pending-append"
+        } else {
+            "inspected-not-appended"
+        };
+        if let Some(a) = appender {
+            a.note(&sealed);
+        }
         for s in &sealed {
             // SEAM-18 INV-TEL-10: namespace scope; counts and sizes only, no bucket, principal or series value
             tracing::info!(
@@ -395,11 +463,14 @@ impl LbMetering {
                 bytes = s.byte_len(),
                 is_final = s.r#final,
                 time_quality,
-                disposition = "inspected-not-appended",
+                disposition,
                 "lb metering: checkpoint sealed"
             );
-            // SEAM-25 INV-BIL-31: never acknowledged without an append; released unappended while disabled (B1)
-            self.set.discard_unappended(s.namespace, s.seq);
+            // SEAM-25 INV-BIL-31: never acknowledged without an append; released unappended while disabled (B1). With
+            // the appender it stays pending until its append commits (S4.20)
+            if appender.is_none() {
+                self.set.discard_unappended(s.namespace, s.seq);
+            }
         }
         c.interval_start_ms = end;
         c.last_monotonic_ms = mono;
@@ -475,6 +546,8 @@ impl Drop for LbMetering {
         self.drain();
     }
 }
+
+pub(crate) mod append;
 
 // the tests build the bed's `MeteringConfig`, which a product build does not have
 #[cfg(feature = "bed-file-identity")]

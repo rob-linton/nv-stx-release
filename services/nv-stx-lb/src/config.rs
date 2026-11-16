@@ -118,11 +118,11 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-worker")]
     #[serde(default)]
     dev_worker: Option<DevWorkerValues>,
-    /// WP-D3-20 task 1 (bed only, XO GO; the stage-meter bed-key precedent): this lb's SEAM-18 producer assignment, a
-    /// stand-in for the installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet.
-    /// Absent: no producer is built and nothing is counted (SEAM-25 owner ruling B2). Refused outside a dev trust
-    /// domain at load.
-    #[cfg(feature = "bed-file-identity")]
+    /// `[metering]` (every build since S4.20; [`Metering`]): `append`, a product key, and in a bed build also this lb's
+    /// SEAM-18 producer assignment (WP-D3-20 task 1, XO GO; the stage-meter bed-key precedent), a stand-in for the
+    /// installed telemetry assignment (SEAM-03 `0x11`) that the product path does not have yet. Without an assignment
+    /// no producer is built and nothing is counted (SEAM-25 owner ruling B2); the assignment is refused outside a dev
+    /// trust domain at load.
     #[serde(default)]
     metering: Option<Metering>,
 }
@@ -200,14 +200,26 @@ fn dev_worker(v: Option<DevWorkerValues>) -> Result<Option<DevWorkerConfig>, LbC
     }))
 }
 
-/// WP-D3-20 task 1: `metering.producer_id` (the canonical `tp_` text of a SEAM-02 `ProducerId`, minted by the bed's
-/// seed tool from OS entropy, never derived) and `metering.producer_index` (the SEAM-18 index, 0-65535).
-#[cfg(feature = "bed-file-identity")]
+/// `[metering]`. Bed builds only (WP-D3-20 task 1): `metering.producer_id` (the canonical `tp_` text of a SEAM-02
+/// `ProducerId`, minted by the bed's seed tool from OS entropy, never derived) and `metering.producer_index` (the
+/// SEAM-18 index, 0-65535), both or neither. A product build has no such fields, so `deny_unknown_fields` refuses them
+/// there (SEAM-25 owner ruling B2: no producer without an installed assignment).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metering {
-    producer_id: String,
-    producer_index: u32,
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    producer_id: Option<String>,
+    #[cfg(feature = "bed-file-identity")]
+    #[serde(default)]
+    producer_index: Option<u32>,
+    /// S4.20 (XO ruling, 16 November 2026; a product key, every build): whether the producer appends its sealed
+    /// checkpoints through C2 `AppendMeterCheckpoint` (SEAM-03 §3.16, SEAM-25 §3.9) instead of discarding them (owner
+    /// ruling B1). Default **false**: appending puts a C2 write on the lb's META sessions every checkpoint period, and
+    /// it stays off until a measured hot-path A/B shows its cost (later work). Without a producer assignment it is
+    /// inert (one warning at load), never a refusal.
+    #[serde(default)]
+    append: bool,
 }
 
 /// The validated `metering` table.
@@ -896,6 +908,9 @@ pub(crate) struct LbConfig {
     /// WP-D3-20 task 1: the bed's producer assignment (`metering`), if any.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) metering: Option<MeteringConfig>,
+    /// S4.20: `metering.append` (every build, default false): sealed checkpoints are appended, not discarded. Inert
+    /// without a producer assignment.
+    pub(crate) metering_append: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -1330,26 +1345,51 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
     };
     #[cfg(feature = "dev-worker")]
     let dev_worker = dev_worker(v.dev_worker)?;
+    let metering_append = v.metering.as_ref().is_some_and(|m| m.append);
     #[cfg(feature = "bed-file-identity")]
-    let metering = match v.metering {
-        None => None,
-        Some(m) => {
+    let metering = match v.metering.map(|m| (m.producer_id, m.producer_index)) {
+        None | Some((None, None)) => None,
+        Some((Some(id), Some(index))) => {
             // SEAM-25 INV-BIL-30: the ProducerId is taken as assigned, a canonical SEAM-02 `tp_` ID, never derived
-            let producer_id =
-                nv_stx_types::id::ProducerId::parse_text(&m.producer_id).map_err(|_| {
-                    field(
-                        "metering.producer_id",
-                        "must be a canonical ProducerId (tp_ + 26 base32)",
-                    )
-                })?;
-            let producer_index = u16::try_from(m.producer_index)
+            let producer_id = nv_stx_types::id::ProducerId::parse_text(&id).map_err(|_| {
+                field(
+                    "metering.producer_id",
+                    "must be a canonical ProducerId (tp_ + 26 base32)",
+                )
+            })?;
+            let producer_index = u16::try_from(index)
                 .map_err(|_| field("metering.producer_index", "must be 0-65535"))?;
             Some(MeteringConfig {
                 producer_id,
                 producer_index,
             })
         }
+        Some((Some(_), None)) => {
+            return Err(field(
+                "metering.producer_index",
+                "producer_id and producer_index come together",
+            ));
+        }
+        Some((None, Some(_))) => {
+            return Err(field(
+                "metering.producer_id",
+                "producer_id and producer_index come together",
+            ));
+        }
     };
+    #[cfg(feature = "bed-file-identity")]
+    let assigned = metering.is_some();
+    // a product build has no producer assignment input (SEAM-25 owner ruling B2)
+    #[cfg(not(feature = "bed-file-identity"))]
+    let assigned = false;
+    if metering_append && !assigned {
+        // SEAM-25 INV-BIL-30: no producer without an installed assignment, so nothing is counted or appended; a
+        // warning, never a refusal (XO ruling, 16 November 2026)
+        tracing::warn!(
+            key = "metering.append",
+            "lb metering: append is on but this lb has no producer assignment; it is inert (nothing is counted or appended)"
+        );
+    }
     let placement = v.placement.validate().map_err(placement_refused)?;
     Ok(LbConfig {
         placement,
@@ -1392,6 +1432,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         dev_worker,
         #[cfg(feature = "bed-file-identity")]
         metering,
+        metering_append,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
