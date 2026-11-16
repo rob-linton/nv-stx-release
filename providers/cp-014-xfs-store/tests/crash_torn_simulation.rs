@@ -1674,7 +1674,7 @@ fn ct_pf_12_b5_11_a_tail_cut_inside_its_header_is_truncated_and_sealed_at_the_cu
     let size = bytes.len();
     assert_eq!(sealed, TornSeal::Sealed(size as u64));
     assert!(
-        size >= 8192 && size % 4096 == 0,
+        size >= 8192 && size.is_multiple_of(4096),
         "the cut segment is not sealed, {size} bytes long; cut record at {}",
         cut.locator.offset
     );
