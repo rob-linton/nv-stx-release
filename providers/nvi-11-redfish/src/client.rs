@@ -1,0 +1,621 @@
+//! The Redfish client: GET only, a closed allowlist of six documents ([`Document`]), one configured BMC, bounded in
+//! size and time.
+//!
+//! No code path can send another method, host or path: the paths are constants of [`Document`], the host is the
+//! configured IP literal, and [`RedfishClient::request`] (the only entry point taking text) refuses any method but
+//! [`METHOD`] and any path that is not exactly one of the six, before any byte is sent. The request is HTTP/1.1 with
+//! `Connection: close` and `Accept-Encoding: identity`.
+//!
+//! Every status but `200` ends the request as [`FetchError::Status`] with the code alone: a redirect is never
+//! followed, and the answer's body is never parsed, logged or kept (this BMC echoes a rejected password in its error
+//! body: evidence `bf3-bmc-readonly-20261112`). A `200`'s body is read by `Content-Length`, by chunked framing, or to
+//! a clean TLS close, within [`Bounds::max_response`] and the request deadline.
+//!
+//! The service root is read without credentials (it answers unauthenticated: same evidence); the other five carry the
+//! basic-authentication header from the referenced credential.
+
+use std::fmt;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, StreamOwned};
+use zeroize::Zeroizing;
+
+use crate::config::{BaseUrl, CertPin};
+use crate::credential::Credential;
+use crate::tls::{TlsConfigError, client_config};
+
+/// The one method the client sends.
+pub const METHOD: &str = "GET";
+
+/// The largest answer read, head and body together.
+pub const MAX_RESPONSE: usize = 512 * 1024;
+/// The largest answer head.
+pub const MAX_HEAD: usize = 16 * 1024;
+/// The connect deadline.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// The deadline of one request, connect and handshake included.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// The deadline of one poll (every request of it).
+pub const POLL_DEADLINE: Duration = Duration::from_secs(30);
+/// The most requests one poll sends: one per [`Document`].
+pub const MAX_REQUESTS_PER_POLL: usize = Document::ALL.len();
+
+/// The allowlisted documents, in poll order. Closed: there is no way to name another path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Document {
+    /// `/redfish/v1/`, the service root (read without credentials).
+    ServiceRoot,
+    /// `/redfish/v1/Systems/Bluefield`.
+    System,
+    /// `/redfish/v1/Managers`.
+    Managers,
+    /// `/redfish/v1/Chassis`.
+    Chassis,
+    /// `/redfish/v1/UpdateService/FirmwareInventory`.
+    FirmwareInventory,
+    /// `/redfish/v1/TaskService/Tasks`.
+    Tasks,
+}
+
+impl Document {
+    /// Every document, in poll order.
+    pub const ALL: [Self; 6] = [
+        Self::ServiceRoot,
+        Self::System,
+        Self::Managers,
+        Self::Chassis,
+        Self::FirmwareInventory,
+        Self::Tasks,
+    ];
+
+    /// The request path.
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::ServiceRoot => "/redfish/v1/",
+            Self::System => "/redfish/v1/Systems/Bluefield",
+            Self::Managers => "/redfish/v1/Managers",
+            Self::Chassis => "/redfish/v1/Chassis",
+            Self::FirmwareInventory => "/redfish/v1/UpdateService/FirmwareInventory",
+            Self::Tasks => "/redfish/v1/TaskService/Tasks",
+        }
+    }
+
+    /// The short label reports and logs use.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ServiceRoot => "service_root",
+            Self::System => "system",
+            Self::Managers => "managers",
+            Self::Chassis => "chassis",
+            Self::FirmwareInventory => "firmware_inventory",
+            Self::Tasks => "tasks",
+        }
+    }
+
+    /// The document whose path is exactly `path`, if any (byte equality: no normalisation, no prefix match).
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|d| d.path() == path)
+    }
+
+    /// Whether the request carries the credential: every document but the service root.
+    #[must_use]
+    pub const fn authenticated(self) -> bool {
+        !matches!(self, Self::ServiceRoot)
+    }
+}
+
+/// Why [`RedfishClient::request`] refused before sending anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not [`METHOD`].
+    Method,
+    /// Not exactly one of the [`Document`] paths.
+    Path,
+}
+
+/// Which TLS step failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsFailure {
+    /// The presented certificate does not match the pin (or does not parse).
+    Certificate,
+    /// Any other TLS failure.
+    Handshake,
+}
+
+/// Why one request failed. Its [`fmt::Display`] is the reason reports and logs carry: short, and never a body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchError {
+    /// Refused before sending.
+    Refused(Refusal),
+    /// The connect failed.
+    Connect(ErrorKind),
+    /// TLS failed.
+    Tls(TlsFailure),
+    /// The request could not be written.
+    Write(ErrorKind),
+    /// A read failed.
+    Read(ErrorKind),
+    /// The deadline passed.
+    Timeout,
+    /// The answer was larger than the bound.
+    TooLarge,
+    /// The status was not 200 (a redirect included: it is never followed). The body is not read.
+    Status(u16),
+    /// The answer was not the expected HTTP or document shape.
+    Malformed(&'static str),
+    /// The poll's request budget was spent.
+    Budget,
+}
+
+impl fmt::Display for FetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(Refusal::Method) => f.write_str("refused: method"),
+            Self::Refused(Refusal::Path) => f.write_str("refused: path"),
+            Self::Connect(k) => write!(f, "connect: {k}"),
+            Self::Tls(TlsFailure::Certificate) => f.write_str("tls: certificate_not_pinned"),
+            Self::Tls(TlsFailure::Handshake) => f.write_str("tls: handshake"),
+            Self::Write(k) => write!(f, "write: {k}"),
+            Self::Read(k) => write!(f, "read: {k}"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::TooLarge => f.write_str("response_too_large"),
+            Self::Status(s) => write!(f, "http_status: {s}"),
+            Self::Malformed(w) => write!(f, "malformed: {w}"),
+            Self::Budget => f.write_str("request_budget_spent"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+/// The client's bounds. [`RedfishClient::with_bounds`] only tightens them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// The largest answer, head and body.
+    pub max_response: usize,
+    /// One request's deadline.
+    pub request_deadline: Duration,
+    /// One poll's deadline.
+    pub poll_deadline: Duration,
+    /// The most requests one poll sends.
+    pub max_requests: usize,
+}
+
+impl Bounds {
+    /// The production bounds.
+    pub const DEFAULT: Self = Self {
+        max_response: MAX_RESPONSE,
+        request_deadline: REQUEST_DEADLINE,
+        poll_deadline: POLL_DEADLINE,
+        max_requests: MAX_REQUESTS_PER_POLL,
+    };
+}
+
+/// The Redfish client for one BMC (module doc).
+pub struct RedfishClient {
+    base: BaseUrl,
+    tls: Arc<ClientConfig>,
+    credential: Credential,
+    bounds: Bounds,
+}
+
+impl fmt::Debug for RedfishClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedfishClient")
+            .field("base", &self.base)
+            .field("credential", &self.credential)
+            .field("bounds", &self.bounds)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedfishClient {
+    /// A client for `base`, trusting only `pin`, authenticating with `credential`.
+    ///
+    /// # Errors
+    /// [`TlsConfigError`].
+    pub fn new(
+        base: BaseUrl,
+        pin: CertPin,
+        credential: Credential,
+    ) -> Result<Self, TlsConfigError> {
+        Ok(Self {
+            base,
+            tls: client_config(pin)?,
+            credential,
+            bounds: Bounds::DEFAULT,
+        })
+    }
+
+    /// This client with tighter bounds (each never looser than [`Bounds::DEFAULT`]).
+    #[must_use]
+    pub fn with_bounds(mut self, b: Bounds) -> Self {
+        self.bounds = Bounds {
+            max_response: b.max_response.min(MAX_RESPONSE),
+            request_deadline: b.request_deadline.min(REQUEST_DEADLINE),
+            poll_deadline: b.poll_deadline.min(POLL_DEADLINE),
+            max_requests: b.max_requests.min(MAX_REQUESTS_PER_POLL),
+        };
+        self
+    }
+
+    /// The bounds in force.
+    #[must_use]
+    pub const fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+
+    /// One request by method and path text: refused unless `method` is [`METHOD`] and `path` is exactly one of the
+    /// [`Document`] paths, before anything is sent; then [`RedfishClient::get`].
+    ///
+    /// # Errors
+    /// [`FetchError::Refused`], else as [`RedfishClient::get`].
+    pub fn request(&self, method: &str, path: &str) -> Result<Vec<u8>, FetchError> {
+        // SEAM-26 INV-NVP-35: a read-only adapter has no request but GET; there is no vendor-command path
+        if method != METHOD {
+            return Err(FetchError::Refused(Refusal::Method));
+        }
+        // SEAM-26 INV-NVP-35: only the allowlisted documents; no passthrough of a caller's path
+        let doc = Document::from_path(path).ok_or(FetchError::Refused(Refusal::Path))?;
+        self.get(doc, Instant::now() + self.bounds.request_deadline)
+    }
+
+    /// The request head for `doc`: built from constants, the configured address and (for an authenticated document)
+    /// the credential, in a buffer wiped on drop.
+    fn request_head(&self, doc: Document) -> Zeroizing<Vec<u8>> {
+        let host = match self.base.ip {
+            std::net::IpAddr::V4(a) => format!("{a}:{}", self.base.port),
+            std::net::IpAddr::V6(a) => format!("[{a}]:{}", self.base.port),
+        };
+        let mut h = Zeroizing::new(Vec::with_capacity(512));
+        h.extend_from_slice(
+            format!(
+                "{METHOD} {} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nOData-Version: 4.0\r\nConnection: close\r\n",
+                doc.path()
+            )
+            .as_bytes(),
+        );
+        if doc.authenticated() {
+            h.extend_from_slice(b"Authorization: ");
+            h.extend_from_slice(self.credential.header_value().as_bytes());
+            h.extend_from_slice(b"\r\n");
+        }
+        h.extend_from_slice(b"\r\n");
+        h
+    }
+
+    /// One GET of `doc`, finished by `deadline` (and by the request deadline, whichever is first): the body of a `200`.
+    ///
+    /// # Errors
+    /// [`FetchError`]; a non-200 is [`FetchError::Status`] and its body is dropped unread.
+    pub fn get(&self, doc: Document, deadline: Instant) -> Result<Vec<u8>, FetchError> {
+        let deadline = deadline.min(Instant::now() + self.bounds.request_deadline);
+        let left = || {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(FetchError::Timeout)
+        };
+        let addr = SocketAddr::new(self.base.ip, self.base.port);
+        let sock =
+            TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT.min(left()?)).map_err(|e| match e
+                .kind()
+            {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => FetchError::Timeout,
+                k => FetchError::Connect(k),
+            })?;
+        let conn = ClientConnection::new(
+            Arc::clone(&self.tls),
+            ServerName::IpAddress(self.base.ip.into()),
+        )
+        .map_err(|_| FetchError::Tls(TlsFailure::Handshake))?;
+        let mut tls = StreamOwned::new(conn, sock);
+        tls.sock
+            .set_write_timeout(Some(left()?))
+            .map_err(|e| FetchError::Write(e.kind()))?;
+        tls.sock
+            .set_read_timeout(Some(left()?))
+            .map_err(|e| FetchError::Read(e.kind()))?;
+        // the handshake runs here; a certificate that does not match the pin fails it before the head is sent
+        let head = self.request_head(doc);
+        tls.write_all(&head)
+            .and_then(|()| tls.flush())
+            .map_err(|e| io_error(&e, FetchError::Write))?;
+        drop(head);
+        let mut reader = Response::new(self.bounds.max_response);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if let Some(body) = reader.complete()? {
+                return Ok(body);
+            }
+            tls.sock
+                .set_read_timeout(Some(left()?))
+                .map_err(|e| FetchError::Read(e.kind()))?;
+            match tls.read(&mut chunk) {
+                Ok(0) => return reader.eof(),
+                Ok(n) => reader.push(chunk.get(..n).unwrap_or_default())?,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error(&e, FetchError::Read)),
+            }
+        }
+    }
+}
+
+/// An I/O error of the TLS stream: a rustls error inside is a TLS failure (a certificate one when the pin refused),
+/// a timeout is [`FetchError::Timeout`], anything else is `phase(kind)`.
+fn io_error(e: &std::io::Error, phase: fn(ErrorKind) -> FetchError) -> FetchError {
+    if let Some(r) = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
+        return match r {
+            rustls::Error::InvalidCertificate(_) => FetchError::Tls(TlsFailure::Certificate),
+            _ => FetchError::Tls(TlsFailure::Handshake),
+        };
+    }
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => FetchError::Timeout,
+        k => phase(k),
+    }
+}
+
+/// How a `200`'s body ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    Length(usize),
+    Chunked,
+    Close,
+}
+
+/// The incremental answer reader: the head first (status before any header is trusted), then the body by its framing.
+struct Response {
+    buf: Vec<u8>,
+    max: usize,
+    /// The body's start and framing, once the head is read and its status is 200.
+    body: Option<(usize, Framing)>,
+}
+
+impl Response {
+    fn new(max: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(16 * 1024),
+            max,
+            body: None,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), FetchError> {
+        if self.buf.len().saturating_add(bytes.len()) > self.max {
+            return Err(FetchError::TooLarge);
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    /// The body when complete; `None` while more bytes are needed.
+    fn complete(&mut self) -> Result<Option<Vec<u8>>, FetchError> {
+        if self.body.is_none() {
+            let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if self.buf.len() > MAX_HEAD {
+                    return Err(FetchError::Malformed("head"));
+                }
+                return Ok(None);
+            };
+            if end > MAX_HEAD {
+                return Err(FetchError::Malformed("head"));
+            }
+            let framing = parse_head(self.buf.get(..end).unwrap_or_default(), self.max)?;
+            self.body = Some((end.saturating_add(4), framing));
+        }
+        let Some((start, framing)) = self.body else {
+            return Ok(None);
+        };
+        let body = self.buf.get(start..).unwrap_or_default();
+        match framing {
+            Framing::Length(n) => match body.len().cmp(&n) {
+                std::cmp::Ordering::Less => Ok(None),
+                std::cmp::Ordering::Equal => Ok(Some(body.to_vec())),
+                std::cmp::Ordering::Greater => Err(FetchError::Malformed("body_past_length")),
+            },
+            Framing::Chunked => decode_chunked(body),
+            Framing::Close => Ok(None),
+        }
+    }
+
+    /// A clean close: the end of a close-delimited body; for any other framing (or no head yet) a truncation.
+    fn eof(&mut self) -> Result<Vec<u8>, FetchError> {
+        match self.body {
+            Some((start, Framing::Close)) => Ok(self.buf.get(start..).unwrap_or_default().to_vec()),
+            _ => Err(FetchError::Malformed("truncated")),
+        }
+    }
+}
+
+/// The head of an answer: the status (anything but 200 ends the request, unread), then the framing headers.
+fn parse_head(head: &[u8], max: usize) -> Result<Framing, FetchError> {
+    let head = std::str::from_utf8(head).map_err(|_| FetchError::Malformed("head"))?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next().unwrap_or_default();
+    let mut parts = status.splitn(3, ' ');
+    let version = parts.next().unwrap_or_default();
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(FetchError::Malformed("status_line"));
+    }
+    let code: u16 = parts
+        .next()
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|c| c.parse().ok())
+        .ok_or(FetchError::Malformed("status_line"))?;
+    // a redirect is a status like any other: never followed; no header of a non-200 is read
+    if code != 200 {
+        return Err(FetchError::Status(code));
+    }
+    let mut length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or(FetchError::Malformed("header"))?;
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if !value.eq_ignore_ascii_case("chunked") || chunked {
+                return Err(FetchError::Malformed("transfer_encoding"));
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            if !value.eq_ignore_ascii_case("identity") {
+                return Err(FetchError::Malformed("content_encoding"));
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let n = value
+                .parse::<usize>()
+                .map_err(|_| FetchError::Malformed("content_length"))?;
+            if length.is_some_and(|l| l != n) {
+                return Err(FetchError::Malformed("content_length"));
+            }
+            length = Some(n);
+        }
+    }
+    match (chunked, length) {
+        (true, Some(_)) => Err(FetchError::Malformed("transfer_encoding")),
+        (true, None) => Ok(Framing::Chunked),
+        (false, Some(n)) if n > max => Err(FetchError::TooLarge),
+        (false, Some(n)) => Ok(Framing::Length(n)),
+        (false, None) => Ok(Framing::Close),
+    }
+}
+
+/// Decodes a chunked body (RFC 9112 §7.1): `Some(body)` once the last chunk and the trailer section are read, `None`
+/// while incomplete. Chunk extensions are ignored; trailers are skipped, never interpreted.
+fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, FetchError> {
+    let crlf = |d: &[u8]| d.windows(2).position(|w| w == b"\r\n");
+    let mut out = Vec::new();
+    loop {
+        let Some(eol) = crlf(data) else {
+            return Ok(None);
+        };
+        let line = data.get(..eol).unwrap_or_default();
+        let size_text = line.split(|b| *b == b';').next().unwrap_or_default();
+        let size_text = std::str::from_utf8(size_text)
+            .map_err(|_| FetchError::Malformed("chunk_size"))?
+            .trim();
+        if size_text.is_empty() || size_text.len() > 8 {
+            return Err(FetchError::Malformed("chunk_size"));
+        }
+        let size = usize::from_str_radix(size_text, 16)
+            .map_err(|_| FetchError::Malformed("chunk_size"))?;
+        data = data.get(eol.saturating_add(2)..).unwrap_or_default();
+        if size == 0 {
+            // the trailer section: lines until an empty one
+            loop {
+                let Some(eol) = crlf(data) else {
+                    return Ok(None);
+                };
+                if eol == 0 {
+                    return Ok(Some(out));
+                }
+                data = data.get(eol.saturating_add(2)..).unwrap_or_default();
+            }
+        }
+        let Some(chunk) = data.get(..size) else {
+            return Ok(None);
+        };
+        match data.get(size..size.saturating_add(2)) {
+            None => return Ok(None),
+            Some(b"\r\n") => {}
+            Some(_) => return Err(FetchError::Malformed("chunk_end")),
+        }
+        out.extend_from_slice(chunk);
+        data = data.get(size.saturating_add(2)..).unwrap_or_default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn allowlist_is_exact() {
+        for d in Document::ALL {
+            assert_eq!(Document::from_path(d.path()), Some(d));
+        }
+        // byte equality only: no normalisation, no prefix, no case folding
+        for p in [
+            "/redfish/v1",
+            "/redfish/v1/Systems/Bluefield/",
+            "/redfish/v1/Systems/Bluefield/Actions/ComputerSystem.Reset",
+            "/redfish/v1/Managers/../AccountService/Accounts",
+            "/redfish/v1/managers",
+            "/redfish/v1/Chassis?$expand=*",
+            "/redfish/v1/UpdateService",
+            "http://192.0.2.1/redfish/v1/",
+            "",
+        ] {
+            assert_eq!(Document::from_path(p), None, "{p}");
+        }
+        assert!(!Document::ServiceRoot.authenticated());
+        assert!(Document::ALL.iter().skip(1).all(|d| d.authenticated()));
+    }
+
+    #[test]
+    fn head_status_first_and_framing() {
+        assert_eq!(
+            parse_head(
+                b"HTTP/1.1 301 Moved\r\nLocation: /redfish/v1/AccountService",
+                100
+            ),
+            Err(FetchError::Status(301))
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 5", 100),
+            Ok(Framing::Length(5))
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nContent-Length: 500", 100),
+            Err(FetchError::TooLarge)
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked", 100),
+            Ok(Framing::Chunked)
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked", 100),
+            Err(FetchError::Malformed("transfer_encoding"))
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip", 100),
+            Err(FetchError::Malformed("content_encoding"))
+        );
+        assert_eq!(
+            parse_head(b"HTTP/1.1 200 OK\r\nServer: x", 100),
+            Ok(Framing::Close)
+        );
+    }
+
+    #[test]
+    fn chunked_decoding() {
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\n\r\n"),
+            Ok(Some(b"Wikipedia".to_vec()))
+        );
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n0\r\nX-T: 1\r\n\r\n"),
+            Ok(Some(b"Wiki".to_vec()))
+        );
+        assert_eq!(decode_chunked(b"4\r\nWi"), Ok(None));
+        assert_eq!(decode_chunked(b"4\r\nWiki\r\n0\r\n"), Ok(None));
+        assert_eq!(
+            decode_chunked(b"4\r\nWikiXX"),
+            Err(FetchError::Malformed("chunk_end"))
+        );
+        assert_eq!(
+            decode_chunked(b"zz\r\n"),
+            Err(FetchError::Malformed("chunk_size"))
+        );
+    }
+}

@@ -2811,6 +2811,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-nvi-11-redfish"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-net",
+ "nv-stx-platform",
+ "rcgen",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [

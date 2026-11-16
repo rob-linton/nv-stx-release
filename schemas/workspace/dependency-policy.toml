@@ -369,7 +369,7 @@ num-bigint    = ["nv-stx-cp-023-admin", "nv-stx-mgmt-api"]
 # behind its own safe checks (LISTEN_PID, one fd named by LISTEN_FDNAMES, a listening AF_UNIX SOCK_STREAM)
 listenfd      = ["nv-stx-provider-sdk"]
 # P3a: nv-stx-storage's and nv-stx-lb's dev edges, for the product-identity tests (a cluster PKI signing the §3.4 bundle)
-rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-006-telemetry-export", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb"] }
+rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-006-telemetry-export", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios", "nv-stx-storage", "nv-stx-lb", "nv-stx-nvi-11-redfish"] }
 # The services' stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber: nv-stx-lb
 # in every build since S1.23 (the XO ruling of 10 November 2026), nv-stx-storage in every build since the XO's S1.23
 # e2e finding (11 November 2026); libraries never do (SEAM-18 §3.3). loom still brings it transitively, under cfg(loom), as a
