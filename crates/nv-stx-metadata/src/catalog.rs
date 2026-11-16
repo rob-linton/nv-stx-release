@@ -1087,7 +1087,7 @@ impl Catalog {
     /// (S4.20 slice 1, bed only) The `ProducerId` the document's `producers[]` rows name for `(node, kind, index)`, or
     /// `None` when no row does (always `None` from the product door, which refuses the rows). `kind` is the SEAM-18
     /// `ProducerKind` code; only `LbRelay` (1) rows exist.
-    // SEAM-25 INV-BIL-30 OD-MD-29: an exact row, never a guess, a hash or a fallback
+    // SEAM-25 INV-BIL-30: an exact row, never a guess, a hash or a fallback (SEAM-03 OD-MD-29)
     pub fn producer_of(&self, node: &NodeId, kind: u8, index: u16) -> Option<ProducerId> {
         self.producers
             .iter()

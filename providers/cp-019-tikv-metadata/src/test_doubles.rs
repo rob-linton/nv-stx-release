@@ -649,7 +649,7 @@ impl MeterFixture {
 
 impl crate::lb_adapter::seal::Sealed for MeterFixture {}
 
-// SEAM-25 INV-BIL-30 OD-MD-29: exact rows, as the catalog's (SEAM-11 and SEAM-18 records replace them)
+// SEAM-25 INV-BIL-30: exact rows (SEAM-03 OD-MD-29), as the catalog's (SEAM-11 and SEAM-18 records replace them)
 impl crate::lb_adapter::MeterAcceptance for MeterFixture {
     fn assigned_scope(
         &self,
