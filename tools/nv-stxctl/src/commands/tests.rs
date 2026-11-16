@@ -841,7 +841,26 @@ fn schema_prints_one_deterministic_document() {
         "result_schema",
         "args",
         "examples",
+        // S2.19 slice 3
+        "exits",
     ];
+    // every command's own exit is a row of SEAM-20 §3.26's table, as `schema` prints it
+    let table: BTreeSet<u64> = doc["exit_codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].as_u64().unwrap())
+        .collect();
+    for c in commands {
+        for e in c["exits"].as_array().unwrap() {
+            assert!(
+                table.contains(&e["code"].as_u64().unwrap()),
+                "{}: {e}",
+                c["id"]
+            );
+            assert!(!e["when"].as_str().unwrap().is_empty(), "{}", c["id"]);
+        }
+    }
     for c in commands {
         let keys: BTreeSet<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, BTreeSet::from(members), "{}", c["id"]);
@@ -892,8 +911,43 @@ fn schema_entry_is_pinned() {
                 {"name": "--wait", "kind": "attached", "value": "wait_seconds", "required": false,
                  "repeat": false, "conditional": false, "secret_source": false}
             ],
-            "examples": [["operations", "show", "op_00000000000000000000000001"]]
+            "examples": [["operations", "show", "op_00000000000000000000000001"]],
+            "exits": [
+                {"code": 0, "when": "read; with --wait, succeeded"},
+                {"code": 2, "when": "--wait above 3600 s or below 1 s"},
+                {"code": 13, "when": "--wait: cancelled"},
+                {"code": 17, "when": "--wait: still not terminal at the limit (awaiting_reconciliation included); \
+        result is the last view and error.state its state"}
+            ]
         })
+    );
+    // S2.19 slice 3: the declarative apply lists --dry-run, its read, validate and write, and its own exits
+    let apply = entry("system.observability.apply");
+    assert!(
+        apply["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "--dry-run" && a["kind"] == "switch")
+    );
+    assert_eq!(
+        apply["operations"],
+        json!([
+            {"source": "registry", "id": "system.observability.config.get"},
+            {"source": "registry", "id": "system.observability.config.validate"},
+            {"source": "registry", "id": "system.observability.config.update"}
+        ])
+    );
+    let codes: Vec<u64> = apply["exits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["code"].as_u64().unwrap())
+        .collect();
+    assert_eq!(codes, [0, 2, 6, 12, 13]);
+    assert_eq!(
+        entry("system.observability.get")["operations"],
+        json!([{"source": "registry", "id": "system.observability.config.get"}])
     );
     let claim_info = entry("node.claim-info");
     assert_eq!(claim_info["transport"], "local");
