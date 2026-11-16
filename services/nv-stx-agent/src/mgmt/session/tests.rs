@@ -2719,12 +2719,13 @@ fn the_node_capabilities_are_self_only_and_need_a_node_role() {
     }
 }
 
-/// Ruling R24: the capabilities' development projection is the state machine's, and a `production_ineligible` node
-/// lists `fresh_admission` as its one re-entry requirement (SEAM-17 §3.18). ALLOW: before the enable `production`
-/// with none; in development none; after the disable `production_ineligible` at the disable's epoch with
-/// `["fresh_admission"]`; each `development` equals readiness's.
+/// Ruling R24 (amended): the capabilities' development projection is the state machine's, and its re-entry list is
+/// exactly the local development view's `reentry_requirements` (one source, `reentry_states`; SEAM-17 §3.18.3).
+/// ALLOW: before the enable `production` with none; in development all four requirements owed (`pending`), the same as
+/// the local view; after the disable `production_ineligible` at the disable's epoch with the local view's list; each
+/// `development` equals readiness's.
 #[test]
-fn the_node_capabilities_list_fresh_admission_when_production_ineligible() {
+fn the_node_capabilities_reentry_is_the_local_views() {
     use nv_stx_mgmt_api::node::capabilities_path;
     let d = tmp("nodecaps-dev");
     let card = crate::devmode::tests::dev_card(&d.0.join("dev"), true);
@@ -2740,9 +2741,20 @@ fn the_node_capabilities_list_fresh_admission_when_production_ineligible() {
         assert_eq!(v["development"], json(&ready)["development"]);
         v
     };
+    // the local development view's re-entry list, as the capabilities body carries it
+    let local = || {
+        let view = card.dev.view().unwrap();
+        serde_json::Value::Array(
+            view.reentry_requirements
+                .iter()
+                .map(|r| serde_json::json!({"requirement": r.requirement, "state": r.state}))
+                .collect(),
+        )
+    };
     let v = caps();
     assert_eq!(v["development"]["mode"], "production");
     assert_eq!(v["production_reentry"], serde_json::json!([]));
+    assert_eq!(v["production_reentry"], local());
 
     card.dev
         .enable(
@@ -2752,7 +2764,17 @@ fn the_node_capabilities_list_fresh_admission_when_production_ineligible() {
         .unwrap();
     let v = caps();
     assert_eq!(v["development"]["mode"], "development");
-    assert_eq!(v["production_reentry"], serde_json::json!([]));
+    // a development node owes all four, remotely as locally (never `[]`)
+    assert_eq!(
+        v["production_reentry"],
+        serde_json::json!([
+            {"requirement": "verified_core_restored", "state": "pending"},
+            {"requirement": "unsigned_artifacts_removed", "state": "pending"},
+            {"requirement": "credentials_rotated", "state": "pending"},
+            {"requirement": "fresh_admission", "state": "pending"}
+        ])
+    );
+    assert_eq!(v["production_reentry"], local());
 
     let after = card
         .dev
@@ -2770,9 +2792,11 @@ fn the_node_capabilities_list_fresh_admission_when_production_ineligible() {
             "development_epoch": after.epoch.get().to_string()
         })
     );
+    assert_eq!(v["production_reentry"], local());
     assert_eq!(
-        v["production_reentry"],
-        serde_json::json!(["fresh_admission"])
+        v["production_reentry"].as_array().map(Vec::len),
+        Some(4),
+        "{v}"
     );
     assert_eq!(v["integrations"], serde_json::json!([]));
 }

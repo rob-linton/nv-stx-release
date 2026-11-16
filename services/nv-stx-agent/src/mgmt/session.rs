@@ -1313,8 +1313,26 @@ fn node_capabilities(
     if host.packages.is_none() {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     }
+    // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
+    // second rule; a node with no development state machine never entered development and owes nothing
+    let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
+        None => Vec::new(),
+        Some(Ok(view)) => view
+            .reentry_requirements
+            .iter()
+            .map(|r| node::ReentryState {
+                requirement: r.requirement.to_owned(),
+                state: r.state.to_owned(),
+            })
+            .collect(),
+        Some(Err(code)) => return Answer::Refused(Refusal::problem(code)),
+    };
     // no hostable provider is an NVIDIA integration (bootstrap::HOSTABLE_PROVIDERS), so the list is empty
-    json_200(&node::NodeCapabilities::new(own, development_summary(host)))
+    json_200(&node::NodeCapabilities::new(
+        own,
+        development_summary(host),
+        production_reentry,
+    ))
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
