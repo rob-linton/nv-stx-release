@@ -1355,6 +1355,58 @@ fn serve_meta_dispatches_the_served_methods_and_refuses_the_rest_before_any_read
     );
 }
 
+/// S6.23 M9-1, the SEAM-03 owner's D3-a condition 2 as amended to (i) (nv-stx, 16 Nov 2026). The member methods of
+/// families `0x21` (MemberLease) and `0x22` (ClusterMembership) became product API, and they take no request scope.
+/// DENY pin: sweeping every method ID, the scoped dispatch answers only the closed C2 set below, and none of those
+/// methods reads or writes `0x21`/`0x22`. Every other ID is METHOD_UNSUPPORTED before any read. A new method has to
+/// be added here deliberately, and that is where its families get checked. Product builds only: the bed-only
+/// ReadClusterMembership relay (S6.23 M5a) is outside this pin.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s623_m9_scoped_dispatch_reaches_no_member_family() {
+    let fx = fixture();
+    let a = LbAdapter::new(AdapterPorts {
+        endpoints: &fx,
+        assignments: &fx,
+        store: fixture_store_with_stripe0(&fx, 4),
+        guards: &fx,
+        opener: &fx,
+        clock: &fx,
+        ring: &fx,
+        holders: &fx,
+        cluster: fx.cluster(),
+    });
+    // The closed C2 set. None of these touches 0x21 or 0x22:
+    // - 1 ResolveRead, 10 ListObjects, 12 ListUploads and 13 ListParts read namespace families.
+    // - 4 LookupCredential, 6 LookupLimits, 8 ReadPolicyState and 11 ListBuckets read the credential, limit, policy
+    //   and bucket families.
+    // - 2, 3, 7 and 9 are refused before any read.
+    let known: [u16; 12] = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13];
+    let req = request(0x45, 7, AKID);
+    let before = a.ports().store.snapshots();
+    let mut answered = Vec::new();
+    for m in 0..=u16::MAX {
+        if known.contains(&m) {
+            continue;
+        }
+        if !matches!(
+            run(a.serve_meta(&lb(), m, &req)),
+            Err(ServeMetaError::MethodUnsupported)
+        ) {
+            answered.push(m);
+        }
+    }
+    assert!(
+        answered.is_empty(),
+        "methods outside the pinned C2 set: {answered:?}"
+    );
+    assert_eq!(
+        a.ports().store.snapshots(),
+        before,
+        "no unsupported method read the store"
+    );
+}
+
 #[test]
 fn follow_up_an_unencodable_answer_is_internal() {
     // an answer no real CredentialRestriction can produce (65 buckets): the encoder refuses it

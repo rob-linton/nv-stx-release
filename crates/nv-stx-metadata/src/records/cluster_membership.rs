@@ -448,6 +448,25 @@ mod tests {
     const Y: [u8; 16] = [0x59; 16];
     const Z: [u8; 16] = [0x5A; 16];
 
+    /// S6.23 M9-1, the SEAM-03 owner's D3-a condition 2 (ii): neither member family has a `Record` impl, so no
+    /// MetadataScope transaction can build their keys.
+    #[test]
+    fn s623_m9_member_families_have_no_record_impl() {
+        for (name, src) in [
+            (
+                "cluster_membership.rs",
+                include_str!("cluster_membership.rs"),
+            ),
+            ("member_lease.rs", include_str!("member_lease.rs")),
+        ] {
+            let found = src.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("impl") && l.contains(" Record for ")
+            });
+            assert!(!found, "{name} gained a Record impl");
+        }
+    }
+
     fn joining(node: [u8; 16], generation: u64) -> Member {
         Member {
             node: node.to_vec(),
