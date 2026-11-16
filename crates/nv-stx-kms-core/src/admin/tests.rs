@@ -415,7 +415,7 @@ impl Bed {
             roles: [AdminRole::NamespaceKeyAdmin].into_iter().collect(),
             scope: scope_a(),
             entry: self.entry(lower),
-            clearance: Some(KeyRetentionClearanceView {
+            clearance: Ok(KeyRetentionClearanceView {
                 namespace: scope_a(),
                 key_version: kref(scope_a(), kid_a(), n),
                 checked_protection_generation_watermark: 17,
@@ -1092,7 +1092,7 @@ fn deny_guard_1_version_state() {
 fn deny_guard_2_clearance() {
     let mut bed = Bed::new("g2");
     let mut none = bed.ctx(requester(), 1, T0);
-    none.clearance = None;
+    none.clearance = Err(crate::destroy::ClearanceRefusal::NotIssued);
     let err = bed.denied(&none, request_op(1, 7), 1, "KMS_RETENTION_BLOCKED");
     assert_eq!(err, AdminRefusal::Guard(DestroyRefusal::NoClearance));
     // a clearance for another KeyRef (v2) covers nothing here
@@ -1103,7 +1103,7 @@ fn deny_guard_2_clearance() {
     // and at completion: the kernel's clearance is checked again
     bed.commit(1);
     let mut late = bed.ctx(requester(), 1, AFTER_COOLING);
-    late.clearance = None;
+    late.clearance = Err(crate::destroy::ClearanceRefusal::NotIssued);
     let err = bed.denied(&late, complete_op(1), 1, "KMS_RETENTION_BLOCKED");
     assert_guard(&err, 2);
 }
@@ -1328,7 +1328,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
     for (foreign, missing) in ops(kid_b(), 1).into_iter().zip(ops(unknown, 1)) {
         // The caller is a key admin of namespace A; even a clearance naming B's version does not reveal it.
         let mut c = bed.ctx(requester(), 1, T0);
-        c.clearance = Some(KeyRetentionClearanceView {
+        c.clearance = Ok(KeyRetentionClearanceView {
             namespace: scope_b(),
             key_version: kref(scope_b(), kid_b(), 1),
             checked_protection_generation_watermark: 1,
@@ -1352,7 +1352,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
     // PRESERVE: B's own key admin reaches B's version.
     let mut own = bed.ctx(requester(), 1, T0);
     own.scope = scope_b();
-    own.clearance = Some(KeyRetentionClearanceView {
+    own.clearance = Ok(KeyRetentionClearanceView {
         namespace: scope_b(),
         key_version: kref(scope_b(), kid_b(), 1),
         checked_protection_generation_watermark: 1,

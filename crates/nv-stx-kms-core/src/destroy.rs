@@ -72,6 +72,26 @@ pub enum BackupDependencyRead {
     Unknown,
 }
 
+/// Why the kernel issued no `KeyRetentionClearance` (SEAM-06 §3.18, nv-stx8's ruling of 17 Nov 2026 on #2826): the
+/// issuer answers `Result<clearance, ClearanceRefusal>`, and any retained dependency means no clearance. Guard 2 maps
+/// the cause to its code, so a backup dependency still reads `KMS_BACKUP_DEPENDENCY` (CT-BAK-45).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClearanceRefusal {
+    /// No clearance reached the KMS (no issuer wired yet, or none passed for this evaluation).
+    NotIssued,
+    /// CP-019 `backup_dependency_in` answered `Found`: a `0xB0` kind `0x0B` row names the `KeyRef` (no override).
+    BackupDependency,
+    /// CP-019 `backup_dependency_in` answered `Unknown`: no BackupCoverage row, or a row that does not read.
+    BackupCoverageUnknown,
+    /// A RecordDirectory entry or a SupersedingEnvelope still depends on the `KeyRef`.
+    RetainedRecords,
+    /// The namespace's `protection_state` is `uncertain` (SEAM-06 §3.17).
+    Uncertain,
+}
+
+/// The issuer's answer for one evaluation: the clearance, or why none was issued.
+pub type ClearanceAnswer = Result<KeyRetentionClearanceView, ClearanceRefusal>;
+
 /// The KMS-side view of a SEAM-06 `KeyRetentionClearance` (SEAM-22 §3.20 guard 2; SEAM-06 §3.18).
 ///
 /// The SEAM-06 type (`nv-stx-locks::retention::KeyRetentionClearance`) does not exist in code yet; this view is its
@@ -86,7 +106,9 @@ pub struct KeyRetentionClearanceView {
     pub key_version: KeyRef,
     /// The highest `ProtectionGeneration` change the kernel's check observed (carried for the audit record).
     pub checked_protection_generation_watermark: u64,
-    /// Guard 3: the issuer's read of this exact `KeyRef`'s data-backup dependency, in the clearance's snapshot.
+    /// Guard 3 (defence in depth): the issuer's read of this exact `KeyRef`'s data-backup dependency, in the
+    /// clearance's snapshot. An issued clearance only ever carries `None` (a dependency means no clearance); any other
+    /// value refuses, never passes.
     pub data_backups: BackupDependencyRead,
 }
 
@@ -97,9 +119,9 @@ pub struct DestroyFacts {
     pub key: KeyRef,
     /// The version's current state (guard 1).
     pub state: KeyVersionState,
-    /// The clearance the kernel issued for this evaluation, `None` when it issued none (guard 2). The caller passes a
-    /// newly computed clearance at each phase (SEAM-06 §3.18).
-    pub clearance: Option<KeyRetentionClearanceView>,
+    /// The kernel's answer for this evaluation: the clearance it issued, or why it issued none (guard 2). The caller
+    /// passes a newly computed answer at each phase (SEAM-06 §3.18).
+    pub clearance: ClearanceAnswer,
     /// SEAM-24 `BackupKeyDependency` entries naming the version (guard 3).
     pub data_backup_dependencies: u32,
     /// Retained KMS backups that must stay restorable and hold the version (guard 3, §3.21).
@@ -141,6 +163,8 @@ pub enum DestroyRefusal {
     NoClearance,
     /// Guard 2: the clearance names another namespace or another `KeyRef`.
     ClearanceMismatch,
+    /// Guard 2: the kernel refused the clearance for a named cause (other than [`ClearanceRefusal::NotIssued`]).
+    ClearanceRefused(ClearanceRefusal),
     /// Guard 3: a data backup or a retained KMS backup depends on the version. No override exists.
     BackupDependency {
         /// SEAM-24 `BackupKeyDependency` entries.
@@ -183,7 +207,9 @@ impl DestroyRefusal {
     pub const fn guard(&self) -> u8 {
         match self {
             DestroyRefusal::VersionState(_) => 1,
-            DestroyRefusal::NoClearance | DestroyRefusal::ClearanceMismatch => 2,
+            DestroyRefusal::NoClearance
+            | DestroyRefusal::ClearanceMismatch
+            | DestroyRefusal::ClearanceRefused(_) => 2,
             DestroyRefusal::BackupDependency { .. }
             | DestroyRefusal::BackupDependencyUnknown
             | DestroyRefusal::DescriptorReferences(_) => 3,
@@ -204,6 +230,12 @@ impl DestroyRefusal {
             DestroyRefusal::NoClearance
             | DestroyRefusal::ClearanceMismatch
             | DestroyRefusal::RetentionStrict => "KMS_RETENTION_BLOCKED",
+            // a backup dependency, or one that cannot be read, keeps its own code (CT-BAK-45): the operator path is to
+            // retire the backups first (or backfill the coverage row), never an override
+            DestroyRefusal::ClearanceRefused(
+                ClearanceRefusal::BackupDependency | ClearanceRefusal::BackupCoverageUnknown,
+            ) => "KMS_BACKUP_DEPENDENCY",
+            DestroyRefusal::ClearanceRefused(_) => "KMS_RETENTION_BLOCKED",
             DestroyRefusal::BackupDependency { .. } | DestroyRefusal::BackupDependencyUnknown => {
                 "KMS_BACKUP_DEPENDENCY"
             }
@@ -286,7 +318,11 @@ fn version_state(phase: DestroyPhase, s: KeyVersionState) -> Result<(), DestroyR
 fn clearance(f: &DestroyFacts) -> Result<(), DestroyRefusal> {
     // SEAM-22 INV-KMS-19: no destruction without a kernel KeyRetentionClearance for this exact KeyRef (SEAM-06
     // INV-LK-45); a clearance for another version, key or namespace covers nothing here.
-    let c = f.clearance.as_ref().ok_or(DestroyRefusal::NoClearance)?;
+    let c = match &f.clearance {
+        Ok(c) => c,
+        Err(ClearanceRefusal::NotIssued) => return Err(DestroyRefusal::NoClearance),
+        Err(cause) => return Err(DestroyRefusal::ClearanceRefused(*cause)),
+    };
     if c.namespace != *f.key.domain().scope() || c.key_version != f.key {
         return Err(DestroyRefusal::ClearanceMismatch);
     }
@@ -297,12 +333,12 @@ fn clearance(f: &DestroyFacts) -> Result<(), DestroyRefusal> {
 fn backups(f: &DestroyFacts) -> Result<(), DestroyRefusal> {
     // SEAM-22 INV-KMS-20: versions stay recoverable while backups depend on them. No operator override: a
     // data-backup dependency ends only when SEAM-24 thinning removes its BackupKeyDependency entry.
-    // The clearance carries the issuer's CP-019 read (SEAM-24 §3.12.1). No clearance is guard 2's refusal, which runs
-    // first; here it counts as unknown, never as "no dependency".
+    // Defence in depth: an issued clearance carries the issuer's CP-019 read (SEAM-24 §3.12.1) and only ever says
+    // `None`. Anything else, or no clearance (guard 2's refusal, which runs first), refuses here, never passes.
     let data_backups = match f.clearance.as_ref().map(|c| c.data_backups) {
-        Some(BackupDependencyRead::None) => f.data_backup_dependencies,
-        Some(BackupDependencyRead::Found) => f.data_backup_dependencies.max(1),
-        Some(BackupDependencyRead::Unknown) | None => {
+        Ok(BackupDependencyRead::None) => f.data_backup_dependencies,
+        Ok(BackupDependencyRead::Found) => f.data_backup_dependencies.max(1),
+        Ok(BackupDependencyRead::Unknown) | Err(_) => {
             return Err(DestroyRefusal::BackupDependencyUnknown);
         }
     };
