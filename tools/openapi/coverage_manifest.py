@@ -6,17 +6,21 @@ The canonical form is `json.dumps(ordered, indent=2, ensure_ascii=False)` plus a
 line, two-space indent, every object's keys in sorted order except that the top level starts with the schema header
 `x-nv-stx-seam`, `x-nv-stx-seam-version` (SEAM-01 §3.18: check-schemas and the seam stamp read the header in the
 first 15 lines). `cargo xtask coverage-check` renders the same form independently and compares
-(tools/xtask/src/coverage.rs, `layout`). A feature's `notes` is a list of
-sentences (one per line); a `notes` string is split after each ". " or "; " (lossless: the sentences joined with " " give the
-string back).
+(tools/xtask/src/coverage.rs, `layout`). The order-free string lists (`operations`, `tests`, `cli_commands`,
+`requirement_refs`) are sorted, so two PRs that each add one land at different places instead of both appending after
+the old last line. A feature's `notes` is a list of sentences (one per line, in reading order); a `notes` string is
+split after each ". " or "; " (lossless: the sentences joined with " " give the string back).
 
 Usage (stdlib only; run with `python3 -I`):
   coverage_manifest.py --write   [--root DIR]   rewrite the manifest in the canonical form
   coverage_manifest.py --check   [--root DIR]   exit 1 if it is not in the canonical form
   coverage_manifest.py --resolve [--root DIR]   during a merge that conflicts on the manifest: put the base, ours and
-                                                theirs (index stages 1, 2, 3) in the canonical form, merge them line
-                                                by line (`git merge-file`), write the result and `git add` it when
-                                                clean; exit 1 with conflict markers left in the file otherwise
+                                                theirs (index stages 1, 2, 3) in the canonical form and merge them as
+                                                JSON: features by `feature_id`, the sorted lists as sets (both sides'
+                                                additions kept, either side's removals applied), `notes` when both
+                                                sides only appended; write the result and `git add` it. Any other
+                                                clash falls back to a line merge (`git merge-file`) and exits 1 with
+                                                the conflict markers left in the file
 """
 
 import argparse
@@ -36,6 +40,7 @@ def split_notes(text):
 
 
 HEADER = ("x-nv-stx-seam", "x-nv-stx-seam-version")
+SORTED_LISTS = ("cli_commands", "operations", "requirement_refs", "tests")
 
 
 def ordered(value, top=False):
@@ -44,10 +49,15 @@ def ordered(value, top=False):
         keys = sorted(value)
         if top:
             keys = [k for k in HEADER if k in value] + [k for k in keys if k not in HEADER]
-        return {k: ordered(value[k]) for k in keys}
+        return {k: sorted(value[k]) if k in SORTED_LISTS and is_strings(value[k]) else ordered(value[k])
+                for k in keys}
     if isinstance(value, list):
         return [ordered(v) for v in value]
     return value
+
+
+def is_strings(v):
+    return isinstance(v, list) and all(isinstance(e, str) for e in v)
 
 
 def canonical(doc):
@@ -62,6 +72,51 @@ def git(root, *args, check=True):
     return subprocess.run(["git", "-C", str(root), *args], check=check, capture_output=True, text=True)
 
 
+class Clash(Exception):
+    pass
+
+
+def merge3(key, b, o, t):
+    """The three-way merge of one value: one side's change wins over an unchanged other; otherwise by shape."""
+    if o == t:
+        return o
+    if o == b:
+        return t
+    if t == b:
+        return o
+    if isinstance(o, dict) and isinstance(t, dict):
+        b = b if isinstance(b, dict) else {}
+        out = {}
+        for k in list(o) + [k for k in t if k not in o]:
+            v = merge3(k, b.get(k), o.get(k), t.get(k))
+            if v is not None:
+                out[k] = v
+        return out
+    if key in SORTED_LISTS and is_strings(o) and is_strings(t) and (b is None or is_strings(b)):
+        base = set(b or [])
+        return sorted((set(o) | set(t)) - (base - set(o)) - (base - set(t)))
+    if key == "notes" and is_strings(o) and is_strings(t) and is_strings(b):
+        if o[: len(b)] == b and t[: len(b)] == b:
+            return o + t[len(b):]
+    if key == "features" and all(isinstance(x, list) for x in (o, t)) and isinstance(b, list):
+        return merge_features(b, o, t)
+    raise Clash(key)
+
+
+def merge_features(b, o, t):
+    """Features by `feature_id`, in ours' order then theirs' new ones; one removed by either side stays removed."""
+    by = lambda fs: {f.get("feature_id"): f for f in fs}
+    bb, ob, tb = by(b), by(o), by(t)
+    if len(bb) != len(b) or len(ob) != len(o) or len(tb) != len(t):
+        raise Clash("features: repeated feature_id")
+    out = []
+    for fid in [f.get("feature_id") for f in o] + [f.get("feature_id") for f in t if f.get("feature_id") not in ob]:
+        v = merge3(None, bb.get(fid), ob.get(fid), tb.get(fid))
+        if v is not None:
+            out.append(v)
+    return out
+
+
 def resolve(root):
     stages = {}
     for n in (1, 2, 3):
@@ -69,6 +124,15 @@ def resolve(root):
         if r.returncode != 0:
             sys.exit(f"coverage_manifest: no stage {n} of {PATH}: not in a conflicted merge")
         stages[n] = canonical(json.loads(r.stdout))
+    try:
+        merged = merge3(None, *(json.loads(stages[n]) for n in (1, 2, 3)))
+    except Clash as c:
+        print(f"coverage_manifest: a JSON merge clash at {c.args[0]}; falling back to a line merge")
+    else:
+        (root / PATH).write_text(canonical(merged), encoding="utf-8")
+        git(root, "add", PATH)
+        print(f"coverage_manifest: {PATH} merged (JSON three-way) and staged")
+        return 0
     with tempfile.TemporaryDirectory() as d:
         files = []
         for n, name in ((2, "ours"), (1, "base"), (3, "theirs")):

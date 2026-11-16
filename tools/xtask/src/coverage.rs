@@ -13,7 +13,7 @@
 //! cluster authority (SEAM-17 work packages); they are reported as not applicable, never as passed.
 //!
 //! The manifest's layout is checked too ([`layout`]): one array element per line, keys sorted with the schema header
-//! first, plus a final newline, and each `notes` is a list, so two PRs that each add a test or
+//! first, the order-free lists (`operations`, `tests`, `cli_commands`, `requirement_refs`) sorted, plus a final newline, and each `notes` is a list, so two PRs that each add a test or
 //! a note to one feature merge line by line. `tools/openapi/coverage_manifest.py --write` writes that form, and its
 //! `--resolve` merges a conflicted manifest in it.
 
@@ -264,8 +264,12 @@ pub fn layout(text: &str) -> Findings {
 /// The schema header keys, first at the top level so check-schemas' 15-line header window sees them (SEAM-01 §3.18).
 const HEADER: [&str; 2] = ["x-nv-stx-seam", "x-nv-stx-seam-version"];
 
+/// A feature's order-free string lists, rendered sorted.
+const SORTED_LISTS: [&str; 4] = ["cli_commands", "operations", "requirement_refs", "tests"];
+
 /// The canonical rendering of `v` at `depth`: two-space indent, one array element or object member per line, keys
-/// sorted (the top level's [`HEADER`] keys first), scalars as serde_json writes them; `{}` and `[]` when empty.
+/// sorted (the top level's [`HEADER`] keys first), the [`SORTED_LISTS`] sorted, scalars as serde_json writes them;
+/// `{}` and `[]` when empty.
 fn pretty(v: &Value, depth: usize, top: bool, out: &mut String) -> serde_json::Result<()> {
     let pad = |out: &mut String, d: usize| out.extend(std::iter::repeat_n(' ', d * 2));
     match v {
@@ -280,7 +284,18 @@ fn pretty(v: &Value, depth: usize, top: bool, out: &mut String) -> serde_json::R
                 pad(out, depth + 1);
                 out.push_str(&serde_json::to_string(k)?);
                 out.push_str(": ");
-                pretty(&m[k.as_str()], depth + 1, false, out)?;
+                let member = &m[k.as_str()];
+                match member.as_array() {
+                    // the order-free lists, sorted so two additions land apart instead of both after the last line
+                    Some(a)
+                        if SORTED_LISTS.contains(&k.as_str()) && a.iter().all(Value::is_string) =>
+                    {
+                        let mut sorted = a.clone();
+                        sorted.sort_by(|x, y| x.as_str().cmp(&y.as_str()));
+                        pretty(&Value::Array(sorted), depth + 1, false, out)?;
+                    }
+                    _ => pretty(member, depth + 1, false, out)?,
+                }
                 out.push_str(if i + 1 < keys.len() { ",\n" } else { "\n" });
             }
             pad(out, depth);
@@ -498,6 +513,8 @@ mod tests {
             "[\"t1\", \"t2\"]",
         );
         assert!(layout(&inline).has("one array element per line"));
+        let unsorted_tests = good.replace("\"t1\",\n        \"t2\"", "\"t2\",\n        \"t1\"");
+        assert!(layout(&unsorted_tests).has("one array element per line"));
         let unsorted = "{\n  \"x\": 1,\n  \"features\": []\n}\n";
         assert!(layout(unsorted).has("sorted keys"));
         let header_last = "{\n  \"features\": [],\n  \"x-nv-stx-seam\": \"SEAM-17\"\n}\n";
