@@ -102,6 +102,7 @@ fn request(body: &str, if_match: Option<u64>) -> DispatchRequest {
         principal_state_generation: PSG,
         path_params: Vec::new(),
         kms_admin: None,
+        query: Vec::new(),
     }
 }
 

@@ -1,0 +1,261 @@
+//! S5.8 slice 1 part H (WP-D4-08 task 1): the agent's `[System(cluster)]` chain for the cluster's system rows,
+//! `system.ingress_groups.get` and `system.ingress_groups.frontend_config` (nv-stx3's SEAM-17 rulings of 15 and 16
+//! November 2026; nv-stx7's SEAM-14 part I ruling; CP-023's handler is `nv_stx_cp_023_admin::ingress_groups`).
+//!
+//! - **Who.** A session of another audience than `ClusterMgmt` is misdirected, 421 `MGT_AUTHORITY_MISMATCH`, the
+//!   established answer for a route of the other authority (SEAM-17 INV-MGT-03). Only a system principal is served: a
+//!   tenant-home principal is `AUZ_DENIED` with nothing sent. The tenant and namespace rows keep their own
+//!   system-principal deny ([`super::outer_request`]).
+//! - **Target.** The chain is exactly `[System(cluster)]` (`ScopeKind::System`), the cluster of the session's
+//!   `Audience::ClusterMgmt`, never a path or body value.
+//! - **Params.** Field 6 is exactly `ingress_group_id`, whose text must parse as an `ig_` ID and round-trip to the very
+//!   text sent: anything else is the concealed not-found with nothing sent. A row matched with any other path
+//!   parameter is 501 `ERR_FEATURE_PLANNED`. Field 7 is the row's query, checked against the row's query schema (the
+//!   registry's `openapi.query`: `frontend_config` takes exactly `frontend`, a SEAM-12 `Token`; `get` takes none), then
+//!   [`dispatch::check_params`]: a violation is `MGT_FIELD_INVALID` naming [`ParamsField::path`], never the value, with
+//!   nothing sent.
+//! - **Authorization.** Storage's `internal.auz.evaluate` for `mgmt:system.ingress_groups.read` on the System target
+//!   ([`evaluate::authorize_system`]); its request carries no path parameter and no query. Only an explicit `ALLOW`
+//!   whose echo matched dispatches. `CONCEALED` is rendered exactly as the tenant-principal deny, the same
+//!   `AUZ_DENIED` 403 problem byte for byte (nv-stx7's addition (b)): the log row keeps the real cause, never the
+//!   client. `STALE` re-resolves the session once and asks once more (a second is 401 `AUZ_TOKEN_INVALID`), as the
+//!   racks route does; `UNAVAILABLE` is its 503.
+//! - **Dispatch.** Then one `DISPATCH` to CP-023, a read: field 3 the cluster authority, field 4 the principal, field 14
+//!   the state generation the `ALLOW` answered for, no idempotency binding, no `If-Match`, no body. CP-023's nested
+//!   `metadata.dispatch` is relayed under the same inner-hop check as every cluster row.
+
+use nv_stx_auth::catalogue::ACTION_SYSTEM_INGRESS_GROUPS_READ;
+use nv_stx_mgmt_api::dispatch::{ParamsField, PathParam};
+use nv_stx_types::action::ActionId;
+use nv_stx_types::id::IngressGroupId;
+
+use super::super::cluster_session::evaluate::{self, SystemRefused};
+use super::*;
+
+/// `GET S/ingress-groups/{ingress_group_id}` (CP-023's `ingress_groups::OP_GET`).
+pub(crate) const OP_GET: &str = "system.ingress_groups.get";
+/// `GET S/ingress-groups/{ingress_group_id}/frontend-config?frontend=<fe>` (CP-023's
+/// `ingress_groups::OP_FRONTEND_CONFIG`).
+pub(crate) const OP_FRONTEND_CONFIG: &str = "system.ingress_groups.frontend_config";
+/// The System rows' one path parameter (CP-023's `PARAM_INGRESS_GROUP_ID`).
+pub(crate) const PARAM_INGRESS_GROUP_ID: &str = "ingress_group_id";
+/// `frontend_config`'s one query parameter (CP-023's `QUERY_FRONTEND`).
+pub(crate) const QUERY_FRONTEND: &str = "frontend";
+
+/// A System row's query schema (the registry row's `openapi.query`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryRule {
+    /// No query parameter.
+    Empty,
+    /// Exactly `frontend=<Token>` (SEAM-12 `Token`: 1-32 bytes, `^[a-z][a-z0-9_-]{0,31}$`).
+    Frontend,
+}
+
+/// The query rule of a System row, `None` for any other row.
+fn query_rule(operation: &str) -> Option<QueryRule> {
+    match operation {
+        OP_GET => Some(QueryRule::Empty),
+        OP_FRONTEND_CONFIG => Some(QueryRule::Frontend),
+        _ => None,
+    }
+}
+
+/// Whether `row` is a System row this module serves.
+pub(crate) fn is_system_row(row: &RouteSpec) -> bool {
+    query_rule(row.operation.0).is_some()
+}
+
+/// What a System request checked before anything is sent.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SystemCall {
+    /// The `[System]` target: the session's cluster.
+    pub(crate) cluster: nv_stx_types::id::ClusterId,
+    /// Field 6.
+    pub(crate) path_params: Vec<PathParam>,
+    /// Field 7.
+    pub(crate) query: Vec<PathParam>,
+}
+
+/// The query string's parameters checked against `rule` (module docs, "Params").
+fn query_params(raw: Option<&str>, rule: QueryRule) -> Result<Vec<PathParam>, Refused> {
+    let invalid = || Refused::Field(ParamsField::Query.path());
+    let mut out = Vec::new();
+    for seg in raw
+        .filter(|q| !q.is_empty())
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+    {
+        // never more than the field's bound is collected, whatever the query holds
+        if out.len() >= dispatch::MAX_PARAMS {
+            return Err(invalid());
+        }
+        let (name, value) = seg.split_once('=').ok_or_else(invalid)?;
+        out.push(PathParam {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let ok = match rule {
+        QueryRule::Empty => out.is_empty(),
+        QueryRule::Frontend => matches!(
+            out.as_slice(),
+            [p] if p.name == QUERY_FRONTEND && nv_stx_net::haproxy::Token::new(&p.value).is_some()
+        ),
+    };
+    if ok { Ok(out) } else { Err(invalid()) }
+}
+
+/// The checks of a System row before anything is sent (module docs: who, target, params).
+///
+/// # Errors
+/// [`Refused`]: 412 (several `If-Match`), 421, `AUZ_DENIED`, the concealed not-found, 501, `MGT_FIELD_INVALID`.
+pub(crate) fn system_call(
+    session: &VerifiedClusterSession,
+    input: &RouteInput<'_>,
+) -> Result<SystemCall, Refused> {
+    let rule = query_rule(input.row.operation.0).ok_or(Refused::Code(err::ERR_FEATURE_PLANNED))?;
+    // SEAM-17 INV-MGT-11: several tags are 412 on every row; the row has no revision rule, so a single one is not read
+    if input.if_match.is_err() {
+        return Err(Refused::Code(err::ERR_REVISION_CONFLICT));
+    }
+    // SEAM-17 INV-MGT-03: a session of the other authority is misdirected (the established 421)
+    let Audience::ClusterMgmt(cluster) = session.audience else {
+        tracing::info!("cluster dispatch: a non-cluster session on a system row; misdirected");
+        return Err(Refused::Code(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
+    };
+    // SEAM-14 INV-AUZ-17: the cluster's system scope is never a tenant's (nv-stx3's ruling: system principals only)
+    if session.principal_home != PrincipalHome::System {
+        tracing::info!(
+            cause = "tenant_principal",
+            code = %auz::AUZ_DENIED,
+            "cluster dispatch: a tenant principal on a system row; refused"
+        );
+        return Err(Refused::Code(auz::AUZ_DENIED));
+    }
+    // SEAM-17 INV-MGT-34: exactly the group's ID; any other path parameter is planned, never ignored
+    let group = match input.params {
+        [(PARAM_INGRESS_GROUP_ID, text)] => IngressGroupId::parse_text(text)
+            .ok()
+            .filter(|g| g.to_text() == *text)
+            // SEAM-20 INV-ERR-06: an unparseable or non-canonical ID answers as an unknown group does
+            .ok_or(Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?,
+        _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+    };
+    let path_params = vec![PathParam {
+        name: PARAM_INGRESS_GROUP_ID.to_owned(),
+        value: group.to_text(),
+    }];
+    let query = query_params(input.query, rule)?;
+    dispatch::check_params(&path_params, &query).map_err(|f| Refused::Field(f.path()))?;
+    Ok(SystemCall {
+        cluster,
+        path_params,
+        query,
+    })
+}
+
+impl ClusterDispatch {
+    /// A System row for the verified `session` (module docs); `reresolve` verifies the session again after a `STALE`.
+    ///
+    /// # Errors
+    /// [`Refused`].
+    pub(super) fn run_system(
+        &self,
+        session: &VerifiedClusterSession,
+        reresolve: impl FnOnce() -> Result<VerifiedClusterSession, ErrorCode>,
+        input: &RouteInput<'_>,
+        request: &RequestId,
+    ) -> Result<Routed, Refused> {
+        let call = system_call(session, input)?;
+        let action: ActionId = ACTION_SYSTEM_INGRESS_GROUPS_READ
+            .parse()
+            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+        // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission; nothing goes to CP-023
+        // before it
+        let permit = match evaluate::authorize_system(
+            &*self.storage,
+            request,
+            session,
+            reresolve,
+            &action,
+            call.cluster,
+        ) {
+            Ok(p) => p,
+            Err(SystemRefused::Concealed) => {
+                // nv-stx7's addition (b): the client sees the tenant-principal deny byte for byte; the cause stays here
+                tracing::info!(
+                    cause = "evaluate_concealed",
+                    evaluate_outcome = "CONCEALED",
+                    action = %action.as_str(),
+                    code = %auz::AUZ_DENIED,
+                    "cluster dispatch: storage refused the system row; answered as the deny"
+                );
+                return Err(Refused::Code(auz::AUZ_DENIED));
+            }
+            Err(SystemRefused::Code(code)) if is_session_refusal(code) => {
+                return Err(Refused::Unauthenticated(code));
+            }
+            Err(SystemRefused::Code(code)) => return Err(Refused::Code(code)),
+        };
+        tracing::debug!(
+            snapshot_ts = permit.snapshot_ts(),
+            "cluster dispatch: storage allowed the system row; dispatching to CP-023"
+        );
+        let authority = AuthorityScope::Cluster(call.cluster);
+        let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
+            .ok_or(Refused::Code(err::ERR_INTERNAL))?;
+        let principal = PrincipalContext {
+            principal: session.principal_id,
+            kind: session.principal_kind,
+            home: session.principal_home,
+            credential: CredentialRef {
+                id: session.session_id,
+                generation,
+            },
+            authority,
+        };
+        let outer = DispatchRequest {
+            request_id: request.as_bytes().to_vec(),
+            operation: input.row.operation.0.to_owned(),
+            target_chain: vec![ScopeRef {
+                kind: ScopeKind::System as i32,
+                id: call.cluster.as_bytes().to_vec(),
+            }],
+            authority: Some(dispatch::AuthorityScope::from_domain(&authority)),
+            principal: Some(dispatch::PrincipalContext::from_domain(&principal)),
+            if_match: None,
+            idempotency: None,
+            body: Vec::new(),
+            // the agent has no wall clock (XO ruling TT-A1): the handler's and storage's own caps bound it
+            deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
+            development_epoch: self.development_epoch(),
+            principal_state_generation: permit.principal_state_generation(),
+            path_params: call.path_params,
+            query: call.query,
+            // S4.14: the KMS hop rides only on the namespace key routes (keys_dispatch), never on a System row
+            kms_admin: None,
+        };
+        if dispatch::check_request(&outer).is_err() {
+            tracing::error!(
+                "cluster dispatch: the system row's dispatch breaks its own schema; refused"
+            );
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        self.send(session, input.row, &outer)
+    }
+}
+
+/// A re-resolve's refusal of the session, or a second `STALE`: the 401 of its code, as the session check's own.
+fn is_session_refusal(code: ErrorCode) -> bool {
+    [
+        auz::AUZ_TOKEN_INVALID,
+        auz::AUZ_TOKEN_EXPIRED,
+        auz::AUZ_SESSION_REVOKED,
+        auz::AUZ_PRINCIPAL_INACTIVE,
+    ]
+    .contains(&code)
+}
+
+#[cfg(test)]
+#[path = "cluster_dispatch_system_tests.rs"]
+mod tests;
