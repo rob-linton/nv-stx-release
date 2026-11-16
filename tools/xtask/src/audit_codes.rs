@@ -115,6 +115,9 @@ pub const CODES: &[(u32, &str)] = &[
     // local.development.requalify, so the binding create takes 107 per nv-stx3's allocation)
     (106, "tenants.plugin_installations.create"),
     (107, "namespaces.buckets.plugin_bindings.create"),
+    // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
+    // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
+    (110, "local.audit.external_evidence.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
