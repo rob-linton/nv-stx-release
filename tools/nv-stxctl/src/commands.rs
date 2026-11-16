@@ -247,6 +247,9 @@ pub(crate) struct Command {
     /// Explicit example argv (from the command words on), printed instead of the synthesized one: for arguments that
     /// apply only together, or a command whose minimal form is not enough.
     pub(crate) examples: &'static [&'static [&'static str]],
+    /// S2.19 slice 3: the exits this command gives for its own outcomes (code, when), beyond a problem's, which every
+    /// command exits by (the document's `exit_codes`).
+    pub(crate) exits: &'static [(u8, &'static str)],
 }
 
 /// A named value form: what an argument takes.
@@ -353,6 +356,15 @@ struct CommandDoc {
     result_schema: Option<String>,
     args: Vec<ArgDoc>,
     examples: Vec<Vec<&'static str>>,
+    /// S2.19 slice 3: the command's own exits.
+    exits: Vec<ExitDoc>,
+}
+
+/// One of a command's own exits.
+#[derive(Serialize)]
+struct ExitDoc {
+    code: u8,
+    when: &'static str,
 }
 
 /// An operation as printed.
@@ -488,6 +500,11 @@ pub(crate) fn schema_json() -> String {
                 result_schema: c.result_schema(),
                 args: c.args.iter().map(ArgDoc::of).collect(),
                 examples: c.printed_examples(),
+                exits: c
+                    .exits
+                    .iter()
+                    .map(|&(code, when)| ExitDoc { code, when })
+                    .collect(),
             })
             .collect(),
     };

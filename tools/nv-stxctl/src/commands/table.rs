@@ -129,6 +129,7 @@ const fn with(
         args,
         summary,
         examples: &[],
+        exits: &[],
     }
 }
 
@@ -136,6 +137,10 @@ impl Command {
     /// The same command with explicit examples, printed instead of the synthesized one.
     const fn ex(self, examples: &'static [&'static [&'static str]]) -> Self {
         Self { examples, ..self }
+    }
+    /// The same command with its own exits (S2.19 slice 3).
+    const fn exits(self, exits: &'static [(u8, &'static str)]) -> Self {
+        Self { exits, ..self }
     }
 }
 
@@ -346,11 +351,32 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's inventory report.",
     ),
     node(
+        "node.storage-discoveries.show",
+        &["node", "storage-discoveries", "show"],
+        &[READINESS, R("system.nodes.storage_discoveries.get")],
+        &[NODE_OPT],
+        "What storage's read-only discovery pass found on a node.",
+    ),
+    node(
+        "platform.baseline.show",
+        &["platform", "baseline", "show"],
+        &[READINESS, R("system.nodes.platform_baseline.get")],
+        &[NODE_OPT],
+        "The admitted preset's platform baseline on a node.",
+    ),
+    node(
         "system.health.show",
         &["system", "health", "show"],
         &[R("discovery.system_health.get")],
         &[],
         "The node-authority health inventory.",
+    ),
+    node(
+        "system.diagnostics.show",
+        &["system", "diagnostics", "show"],
+        &[R("system.diagnostics.get")],
+        &[],
+        "The node's diagnostics: services, roles, health, providers and the storage SCC in one list.",
     ),
     node(
         "system.support-bundle.create",
@@ -407,20 +433,46 @@ pub(crate) const COMMANDS: &[Command] = &[
     node(
         "system.observability.apply",
         &["system", "observability", "apply"],
-        &[R("system.observability.config.update")],
+        &[
+            R("system.observability.config.get"),
+            R("system.observability.config.validate"),
+            R("system.observability.config.update"),
+        ],
         &[
             Arg::req("--file", "path"),
+            Arg::switch("--dry-run"),
             Arg::opt("--if-match", "generation"),
             KEY,
         ],
-        "Stores the export-sink document (--if-match once a configuration is stored).",
-    ),
+        "Stores the export-sink document declaratively: reads it first; nothing is sent when it is unchanged \
+         (result.changed false); else a PUT with If-Match = the generation read (an explicit --if-match wins) and an \
+         Idempotency-Key (the caller's or generated, echoed). A sink endpoint is never served, so a document with any \
+         sink is always written: re-applying an unchanged one is a write (new generation), not a no-op, and \
+         result.unverifiable lists the endpoint paths, never their values. --dry-run: no write; the RFC 6902 \
+         diff and the node's validation \
+         (validated_by server, or none when the route gave no answer). --output json|table without --dry-run: the \
+         single PUT, as before.",
+    )
+    .exits(&[
+        (0, "written, or unchanged with nothing sent (result.changed); a dry run's diff"),
+        (2, "the node refused the document (validation_failed), or the file is unreadable or too large"),
+        (6, "the generation read (or --if-match) is stale (412): re-run apply, which reads again"),
+        (12, "the write's answer was lost: replay with the same key (error.replay)"),
+        (13, "no connection, or the read got no answer: nothing was written"),
+    ]),
     node(
         "system.observability.show",
         &["system", "observability", "show"],
         &[R("system.observability.config.get")],
         &[],
         "The stored export-sink configuration and its provider's state.",
+    ),
+    node(
+        "system.observability.get",
+        &["system", "observability", "get"],
+        &[R("system.observability.config.get")],
+        &[],
+        "The declarative read: the stored export-sink configuration with its generation (the If-Match apply sends).",
     ),
     node(
         "system.observability.alerts",
@@ -453,6 +505,13 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY,
         ],
         "Applies the node's desired configuration document (--if-match 0 before the first apply).",
+    ),
+    node(
+        "config.validate",
+        &["config", "validate"],
+        &[R("system.config.validate")],
+        &[Arg::req("--file", "path")],
+        "Validates a candidate desired configuration document (no side effects).",
     ),
     node(
         "accounts.list",
@@ -585,7 +644,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[R("operations.get")],
         &[Arg::pos("op_id"), Arg::attached("--wait", "wait_seconds")],
         "One operation; --wait polls until it is terminal (a limit reached first exits 17).",
-    ),
+    )
+    .exits(&[
+        (0, "read; with --wait, succeeded"),
+        (2, "--wait above 3600 s or below 1 s"),
+        (13, "--wait: cancelled"),
+        (
+            17,
+            "--wait: still not terminal at the limit (awaiting_reconciliation included); result is the last view \
+             and error.state its state",
+        ),
+    ]),
     node(
         "plugins.upload",
         &["plugins", "upload"],
@@ -2268,9 +2337,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("me.get", "MeView"),
     ("discovery.health.get", "HealthView"),
     ("system.footprint.get", "FootprintReport"),
+    ("system.diagnostics.get", "NodeDiagnostics"),
     ("system.config.get", "NodeConfigView"),
     ("system.config.export", "NodeConfigExport"),
     ("system.config.apply", "NodeConfigApplied"),
+    ("system.config.validate", "NodeConfigValidation"),
     ("system.nodes.get", "NodeView"),
     ("system.nodes.roles.list", "NodeRoles"),
     ("system.nodes.services.list", "NodeServices"),
@@ -2283,6 +2354,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    (
+        "system.nodes.storage_discoveries.get",
+        "NodeStorageDiscoveries",
+    ),
+    ("system.nodes.platform_baseline.get", "NodePlatformBaseline"),
     ("system.audit.list", "AuditEventList"),
     ("system.logs.list", "LogRecordList"),
     ("system.support_bundles.create", "SupportBundle"),
@@ -2363,6 +2439,11 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
     ("tenants.usage.get", "UsageView"),
+    ("system.ingress_groups.get", "IngressGroupView"),
+    (
+        "system.ingress_groups.frontend_config",
+        "FrontendConfigView",
+    ),
 ];
 
 /// A value form.

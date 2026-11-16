@@ -714,6 +714,10 @@ pub struct CompleteTarget {
     /// only on a session with feature bit 25 `exec.put-pin`.
     #[prost(oneof = "complete_target::ExpectedHead", tags = "7, 8")]
     pub expected_head: Option<complete_target::ExpectedHead>,
+    /// S3 `If-None-Match: *`, held as `PutTarget.if_none_match_any` is. Sent `true` only on a session with feature bit
+    /// 26 `exec.put-if-none-match`.
+    #[prost(bool, tag = "9")]
+    pub if_none_match_any: bool,
 }
 
 /// Nested types of [`CompleteTarget`].
@@ -879,6 +883,11 @@ pub struct PutTarget {
     /// wire bytes). Sent only on a session that negotiated feature bit 25 `exec.put-pin`.
     #[prost(oneof = "put_target::ExpectedHead", tags = "9, 10")]
     pub expected_head: Option<put_target::ExpectedHead>,
+    /// S3 `If-None-Match: *` (SEAM-07 §3.11): publish only when the key has no current object (SEAM-05 G3
+    /// `IfNoneMatchAny`); `false` is unconditional (zero wire bytes). Sent `true` only on a session that negotiated
+    /// feature bit 26 `exec.put-if-none-match`.
+    #[prost(bool, tag = "11")]
+    pub if_none_match_any: bool,
 }
 
 /// `PutTarget` oneofs.
@@ -917,6 +926,7 @@ impl core::fmt::Debug for PutTarget {
                     Some(put_target::ExpectedHead::ExpectedNone(_)) => "no-version",
                 },
             )
+            .field("if_none_match_any", &self.if_none_match_any)
             .finish()
     }
 }

@@ -9,12 +9,15 @@
 //
 // This file defines the session start (`Hello`/`HelloAck`), the KMS administration relay (`KmsAdmin`/`KmsAdminResult`)
 // and product dispatch to handlers linked into a role service (`ProductDispatch`/`ProductDispatchResult`, tags 5 and 6,
-// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026). The other §3.21.1 messages (`Readiness`,
+// §3.2.1; KMS slice 2e (ii-a1), the owners' assignment of 13 November 2026), and the storage discovery query and its
+// `StorageDiscoveryReport` (`StorageDiscoveryQuery`/`StorageDiscoveryReport`, tags 10 and 11, behind node
+// `GET /v1/system/nodes/{node_id}/storage-discoveries`; S1.6 task 5, the SEAM-17 co-owner's ruling of 16 November 2026).
+// Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
 // `ApplyConfig`/`ConfigApplied`, `Drain`/`Resume`/`DrainProgress`, `PrepareStop`/`StopReady`, `FenceEpoch`,
-// `StatusQuery`/`FootprintReport`, `CapabilityReport`, `StorageDiscoveryReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
+// `StatusQuery`/`FootprintReport`, `CapabilityReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
 // `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
 // `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) take later
-// `ScMessage.body` tags (10 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
+// `ScMessage.body` tags (12 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
 // storage failpoint messages (`FaultArm`/`FaultDisarm`/`FaultResult`, S2.13 PR-3, the SEAM-17/19 owner's ruling of 13
 // November 2026). Field numbers are append-only and never reused.
 //
@@ -48,6 +51,25 @@
 //   repeated or out-of-order part, a part of an unknown or closed request, a reassembled total above the bound (1 MiB +
 //   64 KiB request, 4 MiB + 64 KiB response), more than 32 dispatches open on one session, or a role this service does
 //   not answer.
+// - `StorageDiscoveryQuery` goes only to the storage role; `request_id` is not 0. nv-stx-storage answers it with one
+//   `StorageDiscoveryReport` carrying the same `request_id`, after one read-only discovery pass (SEAM-04 §3.2,
+//   CT-PF-30): it never writes, formats or claims anything to answer. A role that does not serve the query closes the
+//   session (a message the role does not accept).
+// - `StorageDiscoveryReport`: either `error` is empty and the report holds the pass's records, or `error` names the
+//   SEAM-20 code of a failed pass (1..=64 bytes, `[A-Z0-9_]`) and `discoveries` is empty, `truncated` false and
+//   `observed_unix_ms` 0; the agent answers that as unavailable, never as an empty list. `discoveries` holds at most
+//   64 entries, sorted by `mount_ref`: storage sends the first 64 (or fewer, when 64 would not fit one packet) and
+//   then sets `truncated`. `observed_unix_ms` is storage's synchronised clock at the pass (0 when it has none).
+// - `StorageDiscoveryEntry` mirrors one SEAM-04 §3.2 `StorageDiscovery`, one field per member, as text: every string
+//   is at most 256 bytes with no control character, and the enumerated fields carry the SEAM-04 names:
+//   `fs_uuid` the canonical lowercase 8-4-4-4-12 UUID, empty when discovery found none (never guessed), with
+//   `fs_uuid_source` `udev` (empty with it); `device_id_kind` `none`, `nguid`, `eui64` or `wwn`, `device_id` the
+//   identity bytes in lowercase hex (empty for `none`) and `device_serial` the serial; `attachment` `dpu-pcie`,
+//   `dpu-hba`, `host-exported` or `unknown`, with `transport` `rdma`, `tcp`, `fc` or `loop` for `host-exported` only
+//   (else empty); `media_class` `nvme`, `hdd`, `ssd` or `emmc`; `descriptor` the state found at `nv-stx/POOL.desc`
+//   only, `none`, `ours` or `foreign`, never its bytes or IDs; `qualification` `production`, `development-only` or
+//   `unqualified`; `excluded` empty, or the reason `root-or-os-state`, `tray-cache-or-boot`,
+//   `not-enrolled-for-co-hosting` or `other-owner`. A report breaking a rule is refused whole by the agent.
 //
 // The Rust mirror is `nv_stx_mgmt_api::scc`, hand-written from this file and held to it by the golden fixtures in
 // `schemas/rpc/fixtures/mgmt-scc/v1/` (laid by `tools/fixture-ref/mgmt_scc.py`).
@@ -67,7 +89,9 @@ message ScMessage {
     FaultArm fault_arm = 7;                  // agent -> nv-stx-storage, dev-failpoints builds only (§3.18.6)
     FaultDisarm fault_disarm = 8;            // agent -> nv-stx-storage, dev-failpoints builds only (§3.18.6)
     FaultResult fault_result = 9;            // nv-stx-storage -> agent (§3.18.6)
-    // 10 and up: reserved for the other §3.21.1 messages (see the header).
+    StorageDiscoveryQuery storage_discovery_query = 10;    // agent -> nv-stx-storage
+    StorageDiscoveryReport storage_discovery_report = 11;  // nv-stx-storage -> agent
+    // 12 and up: reserved for the other §3.21.1 messages (see the header).
   }
 }
 
@@ -215,4 +239,37 @@ message ProductDispatchResult {
   uint32 part = 2;
   bool last = 3;
   bytes fragment = 4;
+}
+
+// One read-only storage discovery pass, agent -> nv-stx-storage (node /storage-discoveries).
+message StorageDiscoveryQuery {
+  uint64 request_id = 1;
+}
+
+// The pass's SEAM-04 StorageDiscovery records, or the error that failed it, nv-stx-storage -> agent.
+message StorageDiscoveryReport {
+  repeated StorageDiscoveryEntry discoveries = 1;
+  bool truncated = 2;
+  uint64 observed_unix_ms = 3;
+  uint64 request_id = 4;
+  string error = 5;
+}
+
+// One SEAM-04 §3.2 StorageDiscovery, as text (see the header).
+message StorageDiscoveryEntry {
+  string mount_ref = 1;
+  string fs_uuid = 2;
+  string fs_uuid_source = 3;
+  string device_id_kind = 4;
+  string device_id = 5;
+  string device_serial = 6;
+  string attachment = 7;
+  string transport = 8;
+  uint64 size_bytes = 9;
+  uint64 free_bytes = 10;
+  string media_class = 11;
+  string descriptor = 12;
+  bool occupied = 13;
+  string qualification = 14;
+  string excluded = 15;
 }

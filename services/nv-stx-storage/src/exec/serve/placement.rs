@@ -20,7 +20,10 @@
 //! `Active` once opened, and its capacity is the pool root's `statvfs`. The proposal and the validation read the same
 //! snapshot, so in this build checks 1, 2 and 6 hold by construction and check 5 (capacity) is the live one; the
 //! tests below drive the others by changing the snapshot between proposal and validation. An allocation once placed
-//! is not re-checked as the pool fills; per-write placement is owed with the TOP records.
+//! is re-validated as the pool fills (S4.5 slice 2): when the capacity thread's fresh reading puts one more slot past
+//! high-water, the next write, at most once per [`RECHECK_INTERVAL`] per allocation, runs the same capacity read,
+//! proposal and validation, and a refusal it gives is then the capacity refusal above. A stale or missing reading
+//! keeps the placement. Full per-write placement is owed with the TOP records.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,9 +36,9 @@ use nv_stx_kernel::placement::KernelPlacementGuard;
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_topology::placement::{
     AllocationRequest, NamespaceGrantView, NamespacePlacement, NodeLifecycle, NodeView,
-    OpaqueNamespaceRef, OpaquePoolRef, PlacementError, PlacementGuard, PlacementPolicy,
-    PlacementReject, PoolCapacityView, PoolState, ProtectionPolicyId, ProtectionPolicyRef,
-    ScopedInventory, TopologySnapshot, WriteClass, ha_claim,
+    OpaqueNamespaceRef, OpaquePoolRef, POOL_HIGH_WATER_PCT, PlacementError, PlacementGuard,
+    PlacementPolicy, PlacementReject, PoolCapacityView, PoolState, ProtectionPolicyId,
+    ProtectionPolicyRef, ScopedInventory, TopologySnapshot, WriteClass, ha_claim,
 };
 use nv_stx_types::generation::{
     ClusterEpoch, NodePlacementEpoch, PlacementGeneration, TopologyGeneration,
@@ -257,6 +260,23 @@ impl PoolPlacement {
         })
     }
 
+    /// Whether the last reading, fresh at `now`, puts one more slot past high-water: the kernel guard's check 5
+    /// arithmetic. Atomic loads only: no capacity read, lock or allocation.
+    fn over_high_water(&self, now: Instant) -> bool {
+        // A stale or missing reading is not over: the guard validated this placement, and the home pick already
+        // treats an unknown pool as having no room, so a placed allocation is never refused on missing data.
+        let Some((usable, free)) = self.last.fresh(now) else {
+            return false;
+        };
+        // free above usable is an inconsistent view: the kernel assumes no capacity from it
+        let Some(used) = usable.checked_sub(free) else {
+            return true;
+        };
+        usable == 0
+            || (u128::from(used) + u128::from(SLOT_BYTES)) * 100
+                > u128::from(usable) * u128::from(POOL_HIGH_WATER_PCT)
+    }
+
     /// A fresh placement of one slot for `namespace`: the capacity read now, CP-013's proposal and the kernel's
     /// verdict.
     fn place(&self, namespace: [u8; 16]) -> Result<(), Refused> {
@@ -325,10 +345,13 @@ fn place_one(
 struct GateState {
     verdict: Result<(), Refused>,
     checked_at: Instant,
+    /// Whether the kernel has validated a placement of this allocation (its verdict was `Ok` once).
+    placed: bool,
 }
 
-/// One allocation's write verdict. A capacity refusal is re-evaluated at most once per [`RECHECK_INTERVAL`]; the lock
-/// is held only to read or store the verdict, never across the capacity read or the placement.
+/// One allocation's write verdict. A capacity refusal, and a placement whose pool's fresh reading is past high-water,
+/// is re-evaluated at most once per [`RECHECK_INTERVAL`]; the lock is held only to read or store the verdict, never
+/// across the capacity read or the placement.
 #[derive(Debug)]
 pub(super) struct WriteGate {
     state: Mutex<GateState>,
@@ -340,6 +363,7 @@ impl WriteGate {
             state: Mutex::new(GateState {
                 verdict,
                 checked_at: at,
+                placed: verdict.is_ok(),
             }),
         }
     }
@@ -366,8 +390,29 @@ impl WriteGate {
         self.lock().verdict
     }
 
+    /// Whether the reclaimer may compact into the allocation (copy its live records into the same allocation): while
+    /// it takes writes, and while a placement the kernel validated is refused only for being past high-water. Compaction
+    /// nets space, and the high-water mark leaves it headroom, so a pool kept past the mark by partly-live segments
+    /// after deletes can still drop below it and clear the capacity 503 without an operator. Any other refusal, an
+    /// unreadable capacity or an allocation never placed takes no compaction write.
+    pub(super) fn compacts(&self) -> bool {
+        let s = self.lock();
+        match s.verdict {
+            Ok(()) => true,
+            Err(r) => {
+                s.placed
+                    && matches!(
+                        r.by,
+                        Refuser::Cp013(PlacementError::OverHighWater)
+                            | Refuser::Kernel(PlacementReject::OverHighWater)
+                    )
+            }
+        }
+    }
+
     /// The verdict a write for `namespace` sees at `now`, re-evaluating a capacity refusal once it is
-    /// [`RECHECK_INTERVAL`] old. A concurrent write meanwhile sees the stored refusal.
+    /// [`RECHECK_INTERVAL`] old, and a placement once its pool's fresh reading is past high-water and its last check
+    /// that old. A concurrent write meanwhile sees the stored verdict.
     fn verdict_at(
         &self,
         placement: &PoolPlacement,
@@ -377,7 +422,14 @@ impl WriteGate {
         {
             let mut s = self.lock();
             match s.verdict {
-                Ok(()) => return Ok(()),
+                Ok(())
+                    if !placement.over_high_water(now)
+                        || now.saturating_duration_since(s.checked_at) < RECHECK_INTERVAL =>
+                {
+                    return Ok(());
+                }
+                // SEAM-11 INV-TOP-11: a pool past high-water takes no new slot, also for an allocation placed before
+                Ok(()) => s.checked_at = now,
                 // sticky: nothing in this build can clear it without a restart
                 Err(r) if !r.is_capacity() => return Err(r),
                 Err(r) if now.saturating_duration_since(s.checked_at) < RECHECK_INTERVAL => {
@@ -389,14 +441,32 @@ impl WriteGate {
         }
         let fresh = placement.place(namespace);
         let mut s = self.lock();
-        if fresh.is_ok() && s.verdict.is_err() {
-            tracing::info!(
+        match (s.verdict, fresh) {
+            (Err(_), Ok(())) => tracing::info!(
                 policy = LOCAL_DEV.id.as_str(),
                 ha_claim = "none",
                 "exec: an allocation's capacity refusal cleared; it takes writes again"
-            );
+            ),
+            (Ok(()), Err(r)) => {
+                let (by, reject, check) = r.fields();
+                tracing::warn!(
+                    err.code = %r.code(),
+                    policy = LOCAL_DEV.id.as_str(),
+                    by,
+                    reject,
+                    check = ?check,
+                    capacity = r.is_capacity(),
+                    usable_bytes = r.usable_bytes,
+                    free_bytes = r.free_bytes,
+                    needed_bytes = r.needed_bytes,
+                    "exec: a placed allocation is refused as its pool filled (SEAM-11 §3.20); it takes no write until \
+                     space frees, its data stays readable"
+                );
+            }
+            _ => {}
         }
         s.verdict = fresh;
+        s.placed |= fresh.is_ok();
         fresh
     }
 }

@@ -539,7 +539,9 @@ fn drive_plan<'a>(
 
 /// S4.3 slice 2: the reclaimer's second store scope over `allocations`: RECLAIM, plus RELOCATE, READ and WRITE (object-io
 /// `reclaim::COMPACTION_OPS`, compaction copies live records into the same allocation) only while the allocation's write
-/// placement admits a write; plain RECLAIM otherwise, so the sweep still runs and nothing is compacted.
+/// placement admits a write, or a validated placement is refused only for being past high-water (S4.5: compaction is
+/// how such a pool drops below the mark again, `WriteGate::compacts`); plain RECLAIM otherwise, so the sweep still runs
+/// and nothing is compacted.
 fn reclaim_scope(
     allocations: &[Allocation],
     ctx: &RequestContext,
@@ -551,7 +553,7 @@ fn reclaim_scope(
     // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
     let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = match (a.gate.current().is_ok(), scrub) {
+    let ops = match (a.gate.compacts(), scrub) {
         (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
         (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
         (false, false) => StoreOps::RECLAIM,
@@ -3858,7 +3860,7 @@ impl<S: ExecSource> SessionExec<S> {
                 h,
                 a.placement,
                 |pool| data.store_scope_on(pool, &a.ctx, cap, StoreOps::RECLAIM),
-                self.host.descriptor_auth.clone(),
+                self.host.descriptor_auth.as_ref(),
             )
         });
         let stripe = data
@@ -5876,13 +5878,15 @@ impl<S: ExecSource> SessionExec<S> {
         // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
+        // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
         if super::complete_sync::may_try_one_sync(
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
-            expected_head.is_some(),
+            expected_head.is_some() || t.if_none_match_any,
         ) {
             let tmpl = CompleteRequest {
                 expected_head: None,
+                if_none_match_any: false,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -5943,6 +5947,8 @@ impl<S: ExecSource> SessionExec<S> {
         let req = CompleteRequest {
             // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
             expected_head,
+            // S3 If-None-Match (SEAM-08 CompleteTarget field 9): G3 IfNoneMatchAny in C7, a miss 412
+            if_none_match_any: t.if_none_match_any,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6356,6 +6362,7 @@ impl<S: ExecSource> SessionExec<S> {
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             committed_at_ns,
             ..tmpl
         };
