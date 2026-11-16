@@ -107,6 +107,13 @@
 //! every range read must lie inside one partition of the family under that header ([`ScopeGate::scan_range`]): an
 //! unbounded or foreign-prefix range is refused before the store sees it. Every other family and domain, every marker
 //! (both scopes are self-marked) and the unchecked operations are refused.
+//!
+//! (S4.3 PR-C slice C1; SEAM-03 owner nv-stx5's ruling R-S43C1 of 16 November 2026) [`ScopePurpose::RetireCensus`] is
+//! read-only: point gets and range reads of its own namespace's RecordDirectory `0x22` (plain and in its ObjectGroup
+//! `0xE7` form), StagingLease `0x24` and SupersedingEnvelope `0x26` rows. Every write, delete, marker and unchecked
+//! operation, every other family and every other domain is refused. It is the one restricted purpose a read snapshot
+//! serves (`authority::snapshot_scope`); the snapshot's reads check this same table (`authority::snapshot_key`,
+//! `snapshot_range`, and the census pages' `directory_census_range` and `staging_lease_range`).
 
 use nv_stx_errors::{NvStxError, md};
 
@@ -121,7 +128,8 @@ use crate::authority::{
     FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
     FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
     FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-    FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
+    FAMILY_PRODUCT_REALM, FAMILY_RECORD_DIRECTORY, FAMILY_SESSION, FAMILY_STAGING_LEASE,
+    FAMILY_SUPERSEDING_ENVELOPE, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
     FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError,
     MetadataScope, OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record,
     RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
@@ -184,6 +192,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::RetireCensus
     )
 }
 
@@ -307,6 +316,19 @@ pub fn family_admitted(
             ),
             _ => false,
         };
+    }
+    if purpose == ScopePurpose::RetireCensus {
+        // SEAM-03 INV-MD-02: (S4.3 PR-C C1, nv-stx5's ruling R-S43C1) read only: its own namespace's RecordDirectory
+        // 0x22 (plain, and grouped under 0xE7, whose logical family this is), StagingLease 0x24 and SupersedingEnvelope
+        // 0x26 rows, point get and range read; no write, no delete, no other family or domain
+        return domain == DomainClass::Namespace
+            && matches!(
+                (family, op),
+                (
+                    FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
+                    Get | Scan
+                )
+            );
     }
     if namespace_admin(purpose) && domain == DomainClass::Administrative {
         // SEAM-03 INV-MD-02: (KMS 2e (ii-a2), nv-stx5's ruling B) the owner check's point gets only: its own tenant's
@@ -1058,6 +1080,8 @@ impl ScopeGate {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            // (S4.3 PR-C C1) the retirement census is read-only
+            | ScopePurpose::RetireCensus
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal => Err(violation()),
