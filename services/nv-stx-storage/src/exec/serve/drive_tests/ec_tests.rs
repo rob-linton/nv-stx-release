@@ -4,7 +4,10 @@
 //! lost by leaving it out of the GET's scopes and open pools (as a pool not open on this node is), or by corrupting its
 //! segment file on disk. The key-off control writes plain on the same pools.
 
-use nv_stx_format::stripe::{CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor};
+use nv_stx_format::stripe::{
+    CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, decode_stripe_descriptor,
+    decode_stripe_descriptor_authenticated,
+};
 use nv_stx_metadata::records::record_directory::{RecordDirectoryEntry, StripeDescriptorBody};
 use nv_stx_object_io::pipeline::ec::ec_limits;
 use nv_stx_object_io::pipeline::get::Integrity;
@@ -60,11 +63,16 @@ pub(in crate::exec) fn bed(tag: &str) -> Bed {
 
 /// [`bed`] whose segments roll over past `target` bytes.
 fn bed_sized(tag: &str, target: u64) -> Bed {
+    bed_of(tag, 6, target)
+}
+
+/// [`bed_sized`] with `n` pools (S4.12b A2: 7 for a 5+2 layout).
+fn bed_of(tag: &str, n: u8, target: u64) -> Bed {
     let ids = Arc::new(SegIds(AtomicU64::new(0)));
     let mut roots = Vec::new();
     let mut stores = Vec::new();
     let mut pools = Vec::new();
-    for i in 0..6u8 {
+    for i in 0..n {
         let (p, a) = ([0x90 + i; 16], [0xA0 + i; 16]);
         let (root, store) = real_pool_sized(&format!("{tag}-{i}"), p, a, &ids, target);
         roots.push(root);
@@ -357,6 +365,23 @@ async fn publish_ready(
     let sha = *ready.sha256();
     let commit = CommitId::from_bytes([0x61; 16]).unwrap();
     let verdict = ready.verdict(commit, [0x5A; 16], req.len, &sha).unwrap();
+    // S4.12b A2: a body over one page is published in chunks of 16 records, each its own commit and manifest
+    let chunks: Vec<nv_stx_object_io::pipeline::publication::ChunkIds> = (0
+        ..nv_stx_object_io::pipeline::publication::chunk_count(ready.receipts().len()))
+        .map(|i| {
+            let i = u8::try_from(i).unwrap();
+            nv_stx_object_io::pipeline::publication::ChunkIds {
+                commit_id: CommitId::from_bytes([
+                    0x62, i, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                ])
+                .unwrap(),
+                manifest_id: ManifestId::from_bytes([
+                    0x72, i, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                ])
+                .unwrap(),
+            }
+        })
+        .collect();
     let md = Mem::default();
     publish(
         &md,
@@ -372,7 +397,7 @@ async fn publish_ready(
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
-            chunks: &[],
+            chunks: &chunks,
             audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
             handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
@@ -430,7 +455,53 @@ fn engine_with(
         },
     );
     assert!(engine.set_parity_coder(coder));
+    // S4.12b C2: a sealed stripe's tagged descriptor is checked with the test authenticator (a raw one needs none)
+    assert!(engine.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
     engine
+}
+
+/// S4.12b C2: a test-only manifest-auth authenticator (this module is `cfg(test)`, never a product build):
+/// HMAC-SHA-384 under a fixed key per key version, standing in for the lease-backed one storage injects (C2b-2).
+struct TestDescriptorAuth;
+
+impl TestDescriptorAuth {
+    fn key(version: u32) -> aws_lc_rs::hmac::Key {
+        let mut k = [0x40u8; 48];
+        k[0] = u8::try_from(version).unwrap_or(u8::MAX);
+        aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA384, &k)
+    }
+}
+
+impl nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth for TestDescriptorAuth {
+    fn signing_key(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+    ) -> Result<nv_stx_format::stripe::StripeAuthKey, nv_stx_errors::NvStxError> {
+        Ok(nv_stx_format::stripe::StripeAuthKey {
+            key_id: [0x7E; 16],
+            key_version: 1,
+        })
+    }
+    fn mac(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+        k: &nv_stx_format::stripe::StripeAuthKey,
+        input: &[u8],
+    ) -> Result<[u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN], nv_stx_errors::NvStxError> {
+        let t = aws_lc_rs::hmac::sign(&Self::key(k.key_version), input);
+        let mut out = [0u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN];
+        out.copy_from_slice(t.as_ref());
+        Ok(out)
+    }
+    fn verify(
+        &self,
+        _d: &nv_stx_format::stripe::StripeDescriptorV1,
+        k: &nv_stx_format::stripe::StripeAuthKey,
+        input: &[u8],
+        tag: &[u8; nv_stx_format::stripe::STRIPE_AUTH_TAG_LEN],
+    ) -> Result<bool, nv_stx_errors::NvStxError> {
+        Ok(aws_lc_rs::hmac::verify(&Self::key(k.key_version), input, tag).is_ok())
+    }
 }
 
 /// The GET's READ scopes and open pools without the pools `lost` (a pool not open on this node).
@@ -530,6 +601,42 @@ fn refused(lost: &str, got: &[u8], e: Option<GetError>) {
         e.into_error().code(),
         nv_stx_errors::io::IO_INTEGRITY_FAILURE
     );
+}
+
+/// S4.12b C2 (the SEAM-04 owner's C2 condition 1, the injection direction), DENY: a raw stripe whose StripeDescriptor
+/// row is replaced by a tagged (v2) descriptor of the same stripe, CRC-valid, is refused `IO_INTEGRITY_FAILURE` at open
+/// with no byte, healthy and with a data pool lost: a raw stripe never carries a tag. ALLOW: the same write with its own
+/// v1 descriptor reads back exact, healthy and degraded ([`s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_third`],
+/// unchanged by C2). The sealed direction (a v1 descriptor on a sealed stripe, a tampered tag) needs C1's sealed
+/// stripes; its DENY/ALLOW are object-io's `stripe_auth` tests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c2_a_raw_stripe_with_an_injected_tagged_descriptor_is_refused_before_any_byte() {
+    use nv_stx_format::stripe::{
+        StripeAuthKey, decode_stripe_descriptor, encode_stripe_descriptor_v2,
+    };
+    let bed = bed("ec-c2-inject");
+    let body = body();
+    let (md, req) = put(&bed, b"ec-c2", &body, true).await;
+    // DENY: the same stripe's descriptor re-encoded as v2 (any key and tag: a raw stripe refuses a tag outright)
+    let replaced = md.replace_all::<StripeDescriptorBody>(|row| {
+        let d = decode_stripe_descriptor(row.as_bytes()).unwrap();
+        let key = StripeAuthKey {
+            key_id: [0x7E; 16],
+            key_version: 1,
+        };
+        let v2 = encode_stripe_descriptor_v2(&d, key, |_| Ok::<_, ()>([0x5A; 48]))
+            .unwrap()
+            .unwrap();
+        StripeDescriptorBody::new(v2).unwrap()
+    });
+    assert_eq!(replaced, 1);
+    let engine = engine(&bed, md);
+    for lost in [&[][..], &[0]] {
+        for range in [None, Some((RS - 3000, RS + 5000))] {
+            let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
+            refused(&format!("injected tag, lost {lost:?} {range:?}"), &got, e);
+        }
+    }
 }
 
 /// ALLOW: a 4+2 PUT lands its 4 data records on 4 distinct pools and its 2 parity records on the other 2, its descriptor
@@ -1427,8 +1534,17 @@ fn ec_plan_of<'b>(
     bed: &'b Bed,
     ctx: &nv_stx_types::context::RequestContext,
 ) -> nv_stx_object_io::pipeline::ec::EcPlan<'b> {
+    ec_plan_with(bed, ctx, "4+2")
+}
+
+/// [`ec_plan_of`] under `layout` (`"k+m"`).
+fn ec_plan_with<'b>(
+    bed: &'b Bed,
+    ctx: &nv_stx_types::context::RequestContext,
+    layout: &str,
+) -> nv_stx_object_io::pipeline::ec::EcPlan<'b> {
     let scopes = write_scopes(&bed.pools, ctx, CAP).unwrap();
-    let layout = crate::ec::parse_layout("4+2", true, bed.pools.len()).unwrap();
+    let layout = crate::ec::parse_layout(layout, true, bed.pools.len()).unwrap();
     let setup = crate::ec::setup(Some(layout), Some(crate::ec::tests::test_coder()))
         .unwrap()
         .unwrap();
@@ -2223,8 +2339,8 @@ pub(in crate::exec) fn assert_three_copies(m: &Measured, records: usize, what: &
 /// plan is taken with `ec_limits`' even cut (2 stripes of 4 records of 2 MiB + 1), and the same independent
 /// measurement as the copies cases reads it as coded: 2 StripeDescriptor rows, 8 data and 4 parity records with one
 /// placement each, two records per pool by CP-014's scan, one copy of its bytes on disk (not 3), read back whole and
-/// with its first data record's pool lost. Bodies over one page of stripes (over 64 MiB) are still copied
-/// (`put_tests`' `ec_plain_case_a_route_multistripe`, through the route at a scaled record size).
+/// with its first data record's pool lost. S4.12b A2: bodies over one page of stripes (over 64 MiB) are coded too, in
+/// chunks (`put_tests`' `ec_plain_case_a_route_multistripe`, through the route at a scaled record size).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ec_plain_case_a_full_size_session_multistripe() {
     const BIG: usize = (16 << 20) + 1;
@@ -2418,7 +2534,7 @@ async fn ec_plain_case_c_sealed_session() {
     .unwrap();
     assert!(
         !s.set_ec(&enc, w.coded.unwrap()).unwrap(),
-        "harness: a sealed session is not coded"
+        "S4.12b C1 DENY: a sealed session of a StorageFormatVersion 1 namespace is not coded"
     );
     assert!(
         s.set_copies(&enc, w.copies.unwrap()).unwrap(),
@@ -2449,6 +2565,281 @@ async fn ec_plain_case_c_sealed_session() {
     let md = publish_ready(&enc, &req, &ready).await;
     let m = ec_plain_measure_with(&bed, &md, key, &body, Some(EC_PLAIN_XOR)).await;
     assert_three_copies(&m, 4, "(c-session) sealed");
+}
+
+/// S4.12b C1: a stand-in for CP-011's sealer that binds the SEAM-04 §3.11 AAD as an AEAD does: it sets the suite 0x0202,
+/// appends KEY_CONTEXT (IN_AAD, naming the record), computes the AAD of the header so far, and keeps
+/// `crc32c(aad ‖ plaintext)` as the "tag" in AEAD_PARAMS; the payload is XORed with the record ID. Its opener
+/// ([`AadXorOpener`]) recomputes the tag over the AAD of the header it is handed, so a rebuilt member opens only when it
+/// is framed with exactly the header its seal bound (identity, lengths, codes and IN_AAD TLVs in header order).
+struct AadXorSealer;
+
+/// The tag [`AadXorSealer`] keeps: CRC32C of the header's AAD then the plaintext.
+fn aad_tag(header: &nv_stx_format::record::RecordHeaderV1, plain: &[u8]) -> Option<[u8; 4]> {
+    let mut aad = Vec::new();
+    nv_stx_format::record::record_aad_into(header, &mut aad).ok()?;
+    aad.extend_from_slice(plain);
+    Some(nv_stx_format::crc32c::crc32c(&aad).to_le_bytes())
+}
+
+/// XORs `buf` with the record ID, repeated.
+fn xor_with(buf: &mut [u8], id: &[u8; 16]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= id[i % 16];
+    }
+}
+
+impl nv_stx_object_io::pipeline::seal::RecordSealer for AadXorSealer {
+    fn seal(
+        &mut self,
+        header: &mut nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), NvStxError> {
+        use nv_stx_format::record::{
+            TLV_AEAD_PARAMS, TLV_CRITICAL, TLV_IN_AAD, TLV_KEY_CONTEXT, TLV_WRAPPED_DEK, Tlv,
+        };
+        header.encryption_code = 0x0202;
+        header.encryption_version = 1;
+        header.tlvs.push(Tlv {
+            typ: TLV_KEY_CONTEXT,
+            flags: TLV_CRITICAL | TLV_IN_AAD,
+            value: [&header.record_id[..], &header.record_id[..], &[0x4B; 8]].concat(),
+        });
+        let tag = aad_tag(header, buf)
+            .ok_or_else(|| NvStxError::builder(nv_stx_errors::err::ERR_INTERNAL).build())?;
+        xor_with(buf, &header.record_id);
+        header.tlvs.push(Tlv {
+            typ: TLV_AEAD_PARAMS,
+            flags: TLV_CRITICAL,
+            // the tag, then nonce bytes; reserved bytes 28..32 zero (SEAM-04 §3.9)
+            value: [&tag[..], &[0x33; 24], &[0; 4]].concat(),
+        });
+        header.tlvs.push(Tlv {
+            typ: TLV_WRAPPED_DEK,
+            flags: TLV_CRITICAL,
+            value: vec![0x77; 60],
+        });
+        Ok(())
+    }
+}
+
+/// [`AadXorSealer`]'s opener: undoes the XOR and checks the tag over the AAD of the header it is handed; on a mismatch
+/// it zeroes the buffer and refuses (`Authentication`), as an AEAD open does.
+struct AadXorOpener;
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for AadXorOpener {
+    fn open(
+        &self,
+        _ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        use nv_stx_object_io::pipeline::seal::OpenError;
+        let kept = header
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::record::TLV_AEAD_PARAMS)
+            .and_then(|t| t.value.get(..4));
+        xor_with(buf, &header.record_id);
+        if kept.is_none() || kept != aad_tag(header, buf).as_ref().map(|t| &t[..]) {
+            buf.fill(0);
+            return Err(OpenError::Authentication);
+        }
+        Ok(())
+    }
+}
+
+/// S4.12b C1, ALLOW (a namespace at StorageFormatVersion 2): a sealed one-stripe PUT is coded 4+2, encrypt then code:
+/// the 4 data records are sealed (0x0202) and the 2 parity records raw kind 3 with the members' escrow. A GET reads the
+/// same bytes healthy, and with any one or two pools lost: every lost data record is rebuilt as ciphertext, checked
+/// against the descriptor, framed from a parity record's escrow and opened through the AAD-checking opener (so the
+/// escrow reproduces the sealed header, its IN_AAD TLVs in header order). DENY: three pools lost (beyond m) is refused
+/// with `IO_INTEGRITY_FAILURE` and no byte. (The StorageFormatVersion 1 DENY, still m + 1 sealed copies, is
+/// [`ec_plain_case_c_sealed_session`].)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_4_2_stripe_reads_back_with_two_pools_lost_and_refuses_a_third() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-sealed");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"ec-c1-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(
+        s.set_ec(&enc, w.coded.unwrap()).unwrap(),
+        "a sealed session of a StorageFormatVersion 2 namespace is coded"
+    );
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(0xC7, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready.ec().is_some() && ready.copies().is_none(),
+        "coded, not copied"
+    );
+    assert!(
+        ready.receipts().len() == 4
+            && ready
+                .receipts()
+                .iter()
+                .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    // the SEAM-04 owner's ruling on #2514: the one sealed stripe's group is its stored ciphertext's digest (CP-014's own
+    // reads), never the body's plaintext digest
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), 1);
+    // S4.12b C2: a sealed stripe's descriptor is v2 (tagged)
+    let group = decode_stripe_descriptor_authenticated(descriptors[0].as_bytes())
+        .unwrap()
+        .0
+        .group_sha256;
+    assert_eq!(group, ciphertext_groups(&bed, &ready, 1).await[0]);
+    assert_ne!(group, sha256_of(&body), "never the plaintext digest");
+    // the directory: 4 sealed data entries and 2 raw parity entries, all naming the stripe
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    let enc_of = |e: &RecordDirectoryEntry| {
+        e.representation
+            .as_ref()
+            .and_then(|r| r.encryption.as_ref())
+            .map(|t| t.code)
+    };
+    let index = |e: &RecordDirectoryEntry| e.stripe.as_ref().map(|s| s.member_index);
+    assert_eq!(entries.len(), 6);
+    for e in &entries {
+        let i = index(e).expect("every record names the stripe");
+        let want = if i < 4 { 0x0202 } else { 0x0201 };
+        assert_eq!(enc_of(e), Some(want), "member {i}: data sealed, parity raw");
+    }
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [
+        &[0][..],
+        &[3],
+        &[4],
+        &[0, 1],
+        &[0, 4],
+        &[2, 3],
+        &[1, 5],
+        &[4, 5],
+    ] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
+    }
+    for lost in [&[0, 4, 5][..], &[0, 1, 4], &[1, 2, 3]] {
+        for range in [None, Some((RS - 3000, RS + 5000))] {
+            let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
+            refused(&format!("{lost:?} {range:?}"), &got, e);
+        }
+    }
+}
+
+/// S4.12b C1 on A1's multi-stripe cut, ALLOW: a sealed 16 MiB + 1 PUT of a StorageFormatVersion 2 namespace is 2 sealed
+/// 4+2 stripes (A1's oracle: placement, 1.5x, each stripe's own descriptor and plaintext group digest), each stripe's
+/// parity escrowing its own 4 members; a GET through the AAD-checking opener reads it whole, across the stripe boundary
+/// and with every pair of pools lost. DENY: three pools lost releases nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_c1_a_sealed_two_stripe_put_reads_with_every_pair_of_pools_lost() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("ec-c1-2s");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body_of((16 << 20) + 1);
+    let req = put_req(body.len() as u64, b"ec-c1-2s");
+    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x43; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(tokio::task::block_in_place(|| s.set_ec(&enc, ec_plan_of(&bed, &enc))).unwrap());
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let ready = feed(s, &body, 0xC2).await;
+    assert!(
+        ready
+            .receipts()
+            .iter()
+            .all(|r| r.representation.encryption.code == 0x0202),
+        "every data record is sealed"
+    );
+    let md = publish_ready(&enc, &req, &ready).await;
+    assert_striped(
+        &bed,
+        &md,
+        &ready,
+        &body,
+        2,
+        Some(&ciphertext_groups(&bed, &ready, 2).await),
+    )
+    .await;
+    let rs = body.len().div_ceil(8);
+    let engine = engine(&bed, md);
+    assert!(engine.set_record_opener(Arc::new(AadXorOpener)));
+    let edge = 4 * rs;
+    for range in [None, Some((edge - 4321, edge + 5000))] {
+        let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, &[])).await;
+        let want = range.map_or(&body[..], |(a, b)| &body[a..b]);
+        assert!(e.is_none() && got == want, "{range:?}: {e:?}");
+    }
+    for a in 0..6 {
+        for b in a + 1..6 {
+            let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == body,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[0, 1, 4])).await;
+    refused("[0, 1, 4]", &got, e);
 }
 
 /// A whole-object PUT of `body` at `key` written as 3 copies (Rob q125: `exec::ec::copy_plan` from home pool 0, so on
@@ -2680,9 +3071,23 @@ async fn put_striped(
     body: &[u8],
     tag: u8,
 ) -> (Mem, PutRequest, nv_stx_object_io::pipeline::put::PutReady) {
+    put_coded(bed, key, body, tag, 4, &EngineLimits::DEFAULT).await
+}
+
+/// [`put_striped`] under the layout `k + (pools - k)` with engine `limits` before the cut (S4.12b A2: 5+2 on seven
+/// pools at a scaled record size). A body over one page takes the stream lane at `begin` and, once coded, writes
+/// nothing on its stream.
+async fn put_coded(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    tag: u8,
+    k: u8,
+    limits: &EngineLimits,
+) -> (Mem, PutRequest, nv_stx_object_io::pipeline::put::PutReady) {
     let ctx = ctx();
     let req = put_req(body.len() as u64, key);
-    let limits = ec_limits(req.len, 4, &EngineLimits::DEFAULT).unwrap();
+    let limits = ec_limits(req.len, k, limits).unwrap();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
     let mut s = PutSession::begin(
         &ctx,
@@ -2693,7 +3098,20 @@ async fn put_striped(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
-    assert!(tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_of(bed, &ctx))).unwrap());
+    let over_one_page = s.planned() > 16;
+    assert_eq!(
+        s.stream().is_some(),
+        over_one_page,
+        "harness: the stream lane"
+    );
+    let layout = format!("{k}+{}", bed.pools.len() - usize::from(k));
+    assert!(
+        tokio::task::block_in_place(|| s.set_ec(&ctx, ec_plan_with(bed, &ctx, &layout))).unwrap()
+    );
+    assert!(
+        s.stream().is_none(),
+        "a coded PUT writes nothing on a stream"
+    );
     let ready = feed(s, body, tag).await;
     let md = publish_ready(&ctx, &req, &ready).await;
     (md, req, ready)
@@ -2703,6 +3121,45 @@ async fn put_striped(
 fn sha256_of(b: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref());
+    out
+}
+
+/// S4.12b C1's oracle for a sealed body's group digests: per stripe, the SHA-256 of its 4 data records' bytes as
+/// CP-014 stored them (read back through the drive set under a READ scope, so the ciphertext, unpadded), in member order.
+async fn ciphertext_groups(
+    bed: &Bed,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    stripes: usize,
+) -> Vec<[u8; 32]> {
+    let ctx = ctx();
+    let mut out = Vec::with_capacity(stripes);
+    for j in 0..stripes {
+        let mut group = Vec::new();
+        for r in &ready.receipts()[j * 4..j * 4 + 4] {
+            let pool = bed
+                .pools
+                .iter()
+                .find(|p| p.id.as_slice() == r.locator.pool_id.as_slice())
+                .expect("a receipt names one of the bed's pools");
+            let mut buf = vec![0u8; usize::try_from(r.stored_length).unwrap()];
+            let rec = nv_stx_encoded_store::store::EncodedStore::read_record(
+                &*bed.set,
+                &store_scope_only(pool, &ctx),
+                nv_stx_encoded_store::store::ReadRequest {
+                    record_id: r.record_id,
+                    security_domain: r.security_domain,
+                    locator: r.locator,
+                    range: None,
+                },
+                &mut buf,
+            )
+            .await
+            .unwrap();
+            assert_ne!(rec.header.encryption_code, 0x0201, "a sealed member");
+            group.extend_from_slice(rec.payload);
+        }
+        out.push(sha256_of(&group));
+    }
     out
 }
 
@@ -2719,20 +3176,46 @@ async fn assert_striped(
     ready: &nv_stx_object_io::pipeline::put::PutReady,
     body: &[u8],
     stripes: usize,
+    sealed_groups: Option<&[[u8; 32]]>,
 ) {
-    let len = body.len();
-    let rs = usize::try_from(
-        ec_limits(len as u64, 4, &EngineLimits::DEFAULT)
-            .unwrap()
-            .record_size,
+    assert_stripes(
+        bed,
+        md,
+        ready,
+        body,
+        stripes,
+        4,
+        &EngineLimits::DEFAULT,
+        sealed_groups,
     )
-    .unwrap();
-    assert_eq!(len.div_ceil(rs), stripes * 4, "the even cut: n x k records");
+    .await;
+}
+
+/// [`assert_striped`] for a layout `k + m` with `m` = the bed's pools beyond `k` (data record `i` on pool `i mod k`,
+/// parity `i` on pool `k + i`), cut from engine `limits`; bytes stored `(k + m) / k` of the body by the receipts and by
+/// the non-zero bytes on disk (and, at the product's record size, by the files' lengths as A1 measured).
+#[allow(clippy::too_many_arguments)]
+async fn assert_stripes(
+    bed: &Bed,
+    md: &Mem,
+    ready: &nv_stx_object_io::pipeline::put::PutReady,
+    body: &[u8],
+    stripes: usize,
+    k8: u8,
+    limits: &EngineLimits,
+    sealed_groups: Option<&[[u8; 32]]>,
+) {
+    let k = usize::from(k8);
+    let n = bed.pools.len();
+    let m = n - k;
+    let len = body.len();
+    let rs = usize::try_from(ec_limits(len as u64, k8, limits).unwrap().record_size).unwrap();
+    assert_eq!(len.div_ceil(rs), stripes * k, "the even cut: n x k records");
     assert!(ready.copies().is_none(), "never copied");
     let pool = |i: usize| [0x90 + u8::try_from(i).unwrap(); 16];
-    assert_eq!(ready.receipts().len(), stripes * 4);
+    assert_eq!(ready.receipts().len(), stripes * k);
     for (i, r) in ready.receipts().iter().enumerate() {
-        assert_eq!(r.locator.pool_id, pool(i % 4), "data record {i}");
+        assert_eq!(r.locator.pool_id, pool(i % k), "data record {i}");
     }
     let rows = ready.ec().expect("acknowledged with its stripes");
     assert_eq!(rows.stripes().len(), stripes);
@@ -2745,38 +3228,57 @@ async fn assert_striped(
                 .iter()
                 .map(|r| r.locator.pool_id)
                 .collect::<Vec<_>>(),
-            vec![pool(4), pool(5)],
+            (k..n).map(pool).collect::<Vec<_>>(),
             "stripe {j}'s parity"
         );
-        let d = decode_stripe_descriptor(s.descriptor()).unwrap();
+        // S4.12b C2: v1 for a raw stripe, v2 (tagged) for a sealed one
+        let d = decode_stripe_descriptor_authenticated(s.descriptor())
+            .unwrap()
+            .0;
         assert_eq!(
-            (d.coding_scheme, d.k, d.m, d.members.len()),
-            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, 4, 2, 6),
+            (
+                d.coding_scheme,
+                usize::from(d.k),
+                usize::from(d.m),
+                d.members.len()
+            ),
+            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, m, n),
             "stripe {j}"
         );
         assert_eq!(d.stripe_id, *s.stripe_id().as_bytes(), "stripe {j}");
         assert_eq!(d.fragment_length, rs as u64, "stripe {j}");
-        let (a, b) = (j * 4 * rs, ((j + 1) * 4 * rs).min(len));
+        let (a, b) = (j * k * rs, ((j + 1) * k * rs).min(len));
         assert_eq!(d.stripe_data_length, (b - a) as u64, "stripe {j}");
-        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice
-        assert_eq!(
-            d.group_sha256,
-            sha256_of(&body[a..b]),
-            "stripe {j}'s group digest"
-        );
+        // the group is this stripe's data (owner ruling 1(c)), by the test's own digest of its slice; S4.12b C1: a sealed
+        // stripe's is of its stored ciphertext (the caller's, from CP-014's own reads), never the plaintext slice's
+        match sealed_groups {
+            None => assert_eq!(
+                d.group_sha256,
+                sha256_of(&body[a..b]),
+                "stripe {j}'s group digest"
+            ),
+            Some(g) => {
+                assert_eq!(d.group_sha256, g[j], "stripe {j}'s ciphertext group digest");
+                assert_ne!(
+                    d.group_sha256,
+                    sha256_of(&body[a..b]),
+                    "stripe {j}: never the plaintext digest"
+                );
+            }
+        }
         if stripes > 1 {
             assert_ne!(
                 d.group_sha256, whole,
                 "stripe {j}: never the whole object's"
             );
         }
-        let members: Vec<RecordId> = ready.receipts()[j * 4..j * 4 + 4]
+        let members: Vec<RecordId> = ready.receipts()[j * k..j * k + k]
             .iter()
             .chain(s.parity())
             .map(|r| r.record_id)
             .collect();
-        for (i, (m, id)) in d.members.iter().zip(&members).enumerate() {
-            assert_eq!(m.record_id, *id.as_bytes(), "stripe {j} member {i}");
+        for (i, (mm, id)) in d.members.iter().zip(&members).enumerate() {
+            assert_eq!(mm.record_id, *id.as_bytes(), "stripe {j} member {i}");
         }
         stored += s
             .parity()
@@ -2791,25 +3293,45 @@ async fn assert_striped(
         .sum::<usize>();
     assert_eq!(
         stored,
-        len + stripes * 2 * rs,
-        "data plus 2 parity per stripe"
+        len + stripes * m * rs,
+        "data plus m parity per stripe"
     );
+    let want = n as f64 / k as f64;
     let ratio = stored as f64 / len as f64;
-    assert!((1.5..1.6).contains(&ratio), "receipts: {ratio} x the body");
-    let disk: u64 = bed.roots.iter().map(|r| walk(&r.0)).sum();
-    let ratio = disk as f64 / len as f64;
-    assert!((1.5..1.6).contains(&ratio), "on disk: {ratio} x the body");
+    assert!(
+        (want..want + 0.1).contains(&ratio),
+        "receipts: {ratio} x the body"
+    );
+    // A1's file-length oracle, at the product's record size (a small body's ratio is dominated by CP-014's zero-ahead
+    // tail, zeros the lane writes past its last record: 6.2 MiB per pool for the 10 MiB 5+2 case)
+    if limits.record_size == EngineLimits::DEFAULT.record_size {
+        let disk: u64 = bed.roots.iter().map(|r| walk(&r.0)).sum();
+        let ratio = disk as f64 / len as f64;
+        assert!(
+            (want..want + 0.1).contains(&ratio),
+            "on disk: {ratio} x the body"
+        );
+    }
+    // S4.12b A2, at any record size: the non-zero bytes on disk (the pseudo-random body and its parity, plus record
+    // framing; padding and zero-ahead tails are zeros) are (k + m) / k of the body, less its own zero bytes (1 in 256)
+    let nonzero: u64 = bed.roots.iter().map(|r| nonzero_bytes(&r.0)).sum();
+    let ratio = nonzero as f64 / len as f64;
+    assert!(
+        (want * 0.99..want + 0.1).contains(&ratio),
+        "non-zero bytes on disk: {ratio} x the body"
+    );
     // CP-014's own scan: every pool holds one member of each stripe, and the members are where the receipts say
     let scanned = on_pools(bed).await;
     for (p, held) in scanned.iter().enumerate() {
         assert_eq!(held.len(), stripes, "pool {p}: one member per stripe");
     }
     for (i, r) in ready.receipts().iter().enumerate() {
-        assert!(scanned[i % 4].contains(&r.record_id), "data record {i}");
+        assert!(scanned[i % k].contains(&r.record_id), "data record {i}");
     }
     for s in rows.stripes() {
-        assert!(scanned[4].contains(&s.parity()[0].record_id));
-        assert!(scanned[5].contains(&s.parity()[1].record_id));
+        for (i, p) in s.parity().iter().enumerate() {
+            assert!(scanned[k + i].contains(&p.record_id));
+        }
     }
     // the published rows
     let descriptors = md.rows_of::<StripeDescriptorBody>();
@@ -2823,8 +3345,8 @@ async fn assert_striped(
     let entries = md.rows_of::<RecordDirectoryEntry>();
     assert_eq!(
         entries.len(),
-        stripes * 6,
-        "4 data and 2 parity entries per stripe"
+        stripes * n,
+        "k data and m parity entries per stripe"
     );
     for s in rows.stripes() {
         let mut on: Vec<(u32, Vec<u8>)> = entries
@@ -2847,25 +3369,57 @@ async fn assert_striped(
         on.sort_unstable();
         assert_eq!(
             on,
-            (0..6usize)
+            (0..n)
                 .map(|i| (u32::try_from(i).unwrap(), pool(i).to_vec()))
                 .collect::<Vec<_>>(),
-            "member i on pool i: six distinct pools"
+            "member i on pool i: k + m distinct pools"
         );
     }
+}
+
+/// The non-zero bytes of every file under `dir`.
+fn nonzero_bytes(dir: &std::path::Path) -> u64 {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            if e.metadata().unwrap().is_dir() {
+                nonzero_bytes(&e.path())
+            } else {
+                std::fs::read(e.path())
+                    .unwrap()
+                    .iter()
+                    .filter(|b| **b != 0)
+                    .count() as u64
+            }
+        })
+        .sum()
 }
 
 /// A1 GET oracle: the whole object reads back exact; a range across each stripe boundary reads back exact; and with
 /// every pair of the six pools lost (15 pairs: each stripe loses the same two members) the whole object reads back
 /// exact, rebuilt stripe by stripe.
 async fn reads_striped(bed: &Bed, md: Mem, req: &PutRequest, body: &[u8], stripes: usize) {
+    reads_stripes(bed, md, req, body, stripes, 4).await;
+}
+
+/// [`reads_striped`] for stripes of `k` data records, with every pair of the bed's pools lost.
+async fn reads_stripes(
+    bed: &Bed,
+    md: Mem,
+    req: &PutRequest,
+    body: &[u8],
+    stripes: usize,
+    k: usize,
+) {
     let len = body.len();
-    let rs = len.div_ceil(stripes * 4);
+    let rs = len.div_ceil(stripes * k);
+    let n = bed.pools.len();
     let engine = engine(bed, md);
     let (got, e) = read(&engine, req, None, scopes_without(&bed.pools, &[])).await;
     assert!(e.is_none() && got == body, "whole: {e:?}");
     for j in 1..stripes {
-        let edge = j * 4 * rs;
+        let edge = j * k * rs;
         let range = (edge - 4321, edge + 5000);
         let (got, e) = read(&engine, req, Some(range), scopes_without(&bed.pools, &[])).await;
         assert!(
@@ -2873,8 +3427,8 @@ async fn reads_striped(bed: &Bed, md: Mem, req: &PutRequest, body: &[u8], stripe
             "across stripe boundary {j}: {e:?}"
         );
     }
-    for a in 0..6 {
-        for b in a + 1..6 {
+    for a in 0..n {
+        for b in a + 1..n {
             let (got, e) = read(&engine, req, None, scopes_without(&bed.pools, &[a, b])).await;
             assert!(
                 e.is_none() && got == body,
@@ -2893,7 +3447,7 @@ async fn s412b_a1_16_mib_plus_1_is_two_4_2_stripes_and_reads_with_every_pair_of_
     let bed = bed("s412b-a1-16m1");
     let body = body_of((16 << 20) + 1);
     let (md, req, ready) = put_striped(&bed, b"s412b-a1-16m1", &body, 0xB1).await;
-    assert_striped(&bed, &md, &ready, &body, 2).await;
+    assert_striped(&bed, &md, &ready, &body, 2, None).await;
     reads_striped(&bed, md, &req, &body, 2).await;
 }
 
@@ -2919,7 +3473,7 @@ async fn s412b_a1_64_mib_is_four_4_2_stripes_and_reads_with_every_pair_of_pools_
         (16, 8),
         "16 data and 8 parity records"
     );
-    assert_striped(&bed, &md, &ready, &body, 4).await;
+    assert_striped(&bed, &md, &ready, &body, 4, None).await;
     reads_striped(&bed, md, &req, &body, 4).await;
 }
 
@@ -3066,6 +3620,21 @@ impl CountingStore {
         }
         Ok(())
     }
+    /// Waits (at most 5 s) until no read has reached the store for 200 ms: a refused degraded GET's rebuild may still
+    /// issue member reads after the GET returned its error (seen once in A3's PRESERVE: stripe 1's parity reads counted
+    /// with the next range's), so a count taken right after it would charge them to the next GET.
+    async fn settle(&self) {
+        let mut seen = self.reads.lock().unwrap().len();
+        for _ in 0..25 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let now = self.reads.lock().unwrap().len();
+            if now == seen {
+                return;
+            }
+            seen = now;
+        }
+    }
+
     /// The distinct records read since the last call, and resets the count; `lost` becomes the next GET's losses.
     fn take(&self, lost: &[RecordId]) -> std::collections::BTreeSet<[u8; 16]> {
         *self.lost.lock().unwrap() = lost.to_vec();
@@ -3111,39 +3680,8 @@ impl EncodedStore for CountingStore {
     }
 }
 
-/// S4.12b A3 (H1: multi-stripe GET and range rebuild need no change), on a 3-stripe body (33 MiB: 12 records of
-/// 2.75 MiB), the GET's every record read counted by its store:
-/// - ALLOW (1): a range inside stripe 1 reads exactly the stripe-1 data records it touches, and no member of stripe 0
-///   or 2;
-/// - ALLOW (2): a degraded range (stripe 1's data member 1 lost) reads the lost record, then only stripe 1's members it
-///   needs (data 0, 2 and 3 and the first parity: k = 4 of them, no second parity), and returns the exact bytes;
-/// - DENY (3): with m + 1 = 3 members of stripe 1 lost (data 0 and 1, parity 0), a GET of stripe 1 is refused
-///   `IO_INTEGRITY_FAILURE` with 0 bytes, having read only stripe 1's members; PRESERVE: ranges confined to the intact
-///   stripes 0 and 2 of the same object, and one across their boundaries with stripe 1's healthy data, still read exact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_lost_is_refused() {
-    let bed = bed("s412b-a3");
-    let body = body_of(33 << 20);
-    let (md, req, ready) = put_striped(&bed, b"s412b-a3", &body, 0xB5).await;
-    assert_striped(&bed, &md, &ready, &body, 3).await;
-    let rs = (33usize << 20).div_ceil(12);
-    let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
-    let rows = ready.ec().unwrap();
-    let parity: Vec<Vec<RecordId>> = rows
-        .stripes()
-        .iter()
-        .map(|s| s.parity().iter().map(|r| r.record_id).collect())
-        .collect();
-    let members_of = |j: usize| -> std::collections::BTreeSet<[u8; 16]> {
-        data[j * 4..j * 4 + 4]
-            .iter()
-            .chain(&parity[j])
-            .map(|r| *r.as_bytes())
-            .collect()
-    };
-    let set = |ids: &[RecordId]| -> std::collections::BTreeSet<[u8; 16]> {
-        ids.iter().map(|r| *r.as_bytes()).collect()
-    };
+/// A GET engine over `md`'s rows whose store is a [`CountingStore`] over `bed`'s drives, with the test coder injected.
+fn counting_engine(bed: &Bed, md: Mem) -> (GetEngine<Snaps>, Arc<CountingStore>) {
     let store = Arc::new(CountingStore {
         inner: Arc::clone(&bed.set),
         reads: Mutex::new(Vec::new()),
@@ -3173,6 +3711,43 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
         },
     );
     assert!(engine.set_parity_coder(crate::ec::tests::test_coder()));
+    (engine, store)
+}
+
+/// S4.12b A3 (H1: multi-stripe GET and range rebuild need no change), on a 3-stripe body (33 MiB: 12 records of
+/// 2.75 MiB), the GET's every record read counted by its store:
+/// - ALLOW (1): a range inside stripe 1 reads exactly the stripe-1 data records it touches, and no member of stripe 0
+///   or 2;
+/// - ALLOW (2): a degraded range (stripe 1's data member 1 lost) reads the lost record, then only stripe 1's members it
+///   needs (data 0, 2 and 3 and the first parity: k = 4 of them, no second parity), and returns the exact bytes;
+/// - DENY (3): with m + 1 = 3 members of stripe 1 lost (data 0 and 1, parity 0), a GET of stripe 1 is refused
+///   `IO_INTEGRITY_FAILURE` with 0 bytes, having read only stripe 1's members; PRESERVE: ranges confined to the intact
+///   stripes 0 and 2 of the same object, and one across their boundaries with stripe 1's healthy data, still read exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_lost_is_refused() {
+    let bed = bed("s412b-a3");
+    let body = body_of(33 << 20);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a3", &body, 0xB5).await;
+    assert_striped(&bed, &md, &ready, &body, 3, None).await;
+    let rs = (33usize << 20).div_ceil(12);
+    let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    let rows = ready.ec().unwrap();
+    let parity: Vec<Vec<RecordId>> = rows
+        .stripes()
+        .iter()
+        .map(|s| s.parity().iter().map(|r| r.record_id).collect())
+        .collect();
+    let members_of = |j: usize| -> std::collections::BTreeSet<[u8; 16]> {
+        data[j * 4..j * 4 + 4]
+            .iter()
+            .chain(&parity[j])
+            .map(|r| *r.as_bytes())
+            .collect()
+    };
+    let set = |ids: &[RecordId]| -> std::collections::BTreeSet<[u8; 16]> {
+        ids.iter().map(|r| *r.as_bytes()).collect()
+    };
+    let (engine, store) = counting_engine(&bed, md);
     let all = || scopes_without(&bed.pools, &[]);
     store.take(&[]);
 
@@ -3208,6 +3783,7 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
     let range = (4 * rs, 8 * rs);
     let (got, e) = read(&engine, &req, Some(range), all()).await;
     refused("(3) m + 1 of stripe 1 lost", &got, e);
+    store.settle().await;
     let read3 = store.take(&lost3);
     assert!(
         read3.is_subset(&members_of(1)),
@@ -3232,6 +3808,170 @@ async fn s412b_a3_range_and_degraded_reads_touch_only_their_stripe_and_m_plus_1_
             read.is_disjoint(&set(&lost3)),
             "(3) PRESERVE {what}: a lost member was read: {read:?}"
         );
+    }
+}
+
+// ---- S4.12b A2: an erasure-coded body over one page (the stream lane), published in chunks of 16 records ----
+
+/// `md`'s rows in a fresh [`Mem`] (a second GET engine over the same publication).
+fn rows_copy(md: &Mem) -> Mem {
+    let m = Mem::default();
+    *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    m
+}
+
+/// The version is published in chunks: one ASSEMBLY root over `chunks` chunk entries, and `chunks` leaf pages of 16
+/// records each but the last, `records` in all (CP-019's rows, decoded by SEAM-04's own page codec).
+fn assert_chunked(md: &Mem, records: usize, chunks: usize) {
+    use nv_stx_format::manifest::{AuthTagPolicy, Entries, decode_manifest_page};
+    let pages: Vec<_> = md
+        .rows_of::<nv_stx_metadata::records::record_directory::ManifestPageBody>()
+        .iter()
+        .map(|p| decode_manifest_page(p.as_bytes(), AuthTagPolicy::Absent).unwrap())
+        .collect();
+    assert_eq!(pages.len(), chunks + 1, "the chunks' leaves and the root");
+    let roots: Vec<_> = pages.iter().filter(|p| p.assembly).collect();
+    assert_eq!(roots.len(), 1, "one ASSEMBLY root");
+    assert!(
+        matches!(&roots[0].entries, Entries::Part(e) if e.len() == chunks),
+        "the root names every chunk"
+    );
+    let mut leaves: Vec<usize> = pages
+        .iter()
+        .filter(|p| !p.assembly)
+        .map(|p| match &p.entries {
+            Entries::Leaf(e) => e.len(),
+            _ => panic!("a chunk is a leaf page"),
+        })
+        .collect();
+    leaves.sort_unstable();
+    let mut want = vec![16; chunks - 1];
+    want.push(records - 16 * (chunks - 1));
+    want.sort_unstable();
+    assert_eq!(leaves, want, "16 records per chunk, the last the rest");
+}
+
+/// S4.12b A2 ALLOW (plan row A2, Rob q125): 64 MiB + 1 at 4+2 on six real pools, one byte past one page, is no longer
+/// copied: `ec_limits`' even cut makes 5 stripes of 20 records of 3355444 bytes; the session takes the stream lane at
+/// `begin` and, coded, writes nothing on it; publication stages 2 chunks (16 + 4 records) under one ASSEMBLY root. A1's
+/// oracle holds per stripe: member `i` on pool `i` (receipts, directory placements, CP-014's scan), one placement each
+/// (0 copies), 1.5x bytes by the receipts and in [1.5, 1.6) on disk, its own group digest by the test's SHA-256 of its
+/// slice, 5 descriptor rows verbatim. GET whole, across every stripe boundary (the chunk boundary at record 16 among
+/// them) and with every one of the 15 pool pairs lost: exact bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_64_mib_plus_1_is_five_4_2_stripes_in_two_chunks_and_reads_with_every_pair_of_pools_lost()
+ {
+    let bed = bed("s412b-a2-64m1");
+    let body = body_of((64 << 20) + 1);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a2-64m1", &body, 0xC1).await;
+    assert_eq!(
+        (
+            ready.receipts().len(),
+            ready
+                .ec()
+                .unwrap()
+                .stripes()
+                .iter()
+                .map(|s| s.parity().len())
+                .sum::<usize>()
+        ),
+        (20, 10),
+        "20 data and 10 parity records"
+    );
+    assert_striped(&bed, &md, &ready, &body, 5, None).await;
+    assert_chunked(&md, 20, 2);
+    reads_striped(&bed, md, &req, &body, 5).await;
+}
+
+/// S4.12b A2 DENY (SEAM-05 INV-IO-12; plan row A3's rule over pages), on 64 MiB + 1 at 4+2 (5 stripes, 2 chunks):
+/// - (1) three pools lost (m + 1 members of every stripe): a whole GET and a GET of the second chunk's stripe 4 alone
+///   are refused `IO_INTEGRITY_FAILURE` with 0 bytes;
+/// - (2) with only stripe 4 (records 16..20, the second chunk) losing m + 1 = 3 members (data 0 and 1, parity 0, by a
+///   counting store), a GET of stripe 4 is refused `IO_INTEGRITY_FAILURE` with 0 bytes, having read only stripe 4's
+///   members; PRESERVE: ranges in stripe 0, in stripe 3 (the end of the first chunk) and over stripe 4's healthy data
+///   records read exact, reading no lost member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_deny_m_plus_1_members_of_a_second_chunk_stripe_lost_is_refused_with_no_byte() {
+    let bed = bed("s412b-a2-deny");
+    let len = (64usize << 20) + 1;
+    let body = body_of(len);
+    let (md, req, ready) = put_striped(&bed, b"s412b-a2-deny", &body, 0xC2).await;
+    assert_chunked(&md, 20, 2);
+    let rs = len.div_ceil(20);
+
+    // (1) three pools lost
+    let engine3 = engine(&bed, rows_copy(&md));
+    for lost in [[0, 1, 2], [0, 4, 5], [3, 4, 5]] {
+        for (what, range) in [("whole", None), ("stripe 4", Some((16 * rs, len)))] {
+            let (got, e) = read(&engine3, &req, range, scopes_without(&bed.pools, &lost)).await;
+            refused(&format!("(1) pools {lost:?} lost, {what}"), &got, e);
+        }
+    }
+
+    // (2) m + 1 members of stripe 4 lost
+    let data: Vec<RecordId> = ready.receipts().iter().map(|r| r.record_id).collect();
+    let parity: Vec<RecordId> = ready.ec().unwrap().stripes()[4]
+        .parity()
+        .iter()
+        .map(|r| r.record_id)
+        .collect();
+    let set = |ids: &[RecordId]| -> std::collections::BTreeSet<[u8; 16]> {
+        ids.iter().map(|r| *r.as_bytes()).collect()
+    };
+    let members4 = set(&[data[16], data[17], data[18], data[19], parity[0], parity[1]]);
+    let lost = [data[16], data[17], parity[0]];
+    let (engine, store) = counting_engine(&bed, md);
+    let all = || scopes_without(&bed.pools, &[]);
+    store.take(&lost);
+    let (got, e) = read(&engine, &req, Some((16 * rs, len)), all()).await;
+    refused("(2) m + 1 of stripe 4 lost", &got, e);
+    store.settle().await;
+    let read4 = store.take(&lost);
+    assert!(read4.is_subset(&members4), "(2) only stripe 4: {read4:?}");
+    for (what, range) in [
+        ("inside stripe 0", (5, 4 * rs - 5)),
+        (
+            "inside stripe 3, the first chunk's end",
+            (12 * rs + 7, 16 * rs - 3),
+        ),
+        ("stripe 4's healthy data", (18 * rs + 1, len)),
+    ] {
+        let (got, e) = read(&engine, &req, Some(range), all()).await;
+        assert!(
+            e.is_none() && got == body[range.0..range.1],
+            "(2) PRESERVE {what}: {e:?}"
+        );
+        let r = store.take(&lost);
+        assert!(
+            r.is_disjoint(&set(&lost)),
+            "(2) PRESERVE {what}: a lost member was read: {r:?}"
+        );
+    }
+}
+
+/// S4.12b A2 ALLOW, k that does not divide 16 (plan row A2's 5+2), at a scaled record size (256 KiB, so the debug
+/// build stays quick) on seven real pools: 10 MiB + 7 is 9 stripes of 45 records of 233018 bytes, published in 3 chunks
+/// (16, 16, 13 records), so stripes 3 (records 15..19) and 6 (30..34) span two chunks. Per stripe: member `i` on pool
+/// `i`, 0 copies, 1.4x bytes, its own group digest, 9 descriptor rows; GET whole, across every stripe boundary and with
+/// every one of the 21 pairs of the 7 pools lost: exact. DENY: three pools lost is refused with 0 bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_a2_5_2_spans_chunks_at_a_scaled_record_size_and_reads_with_every_pair_of_seven_pools_lost()
+ {
+    let bed = bed_of("s412b-a2-5p2", 7, 1 << 26);
+    let limits = EngineLimits {
+        record_size: 256 << 10,
+        ..EngineLimits::DEFAULT
+    };
+    let body = body_of((10 << 20) + 7);
+    let (md, req, ready) = put_coded(&bed, b"s412b-a2-5p2", &body, 0xC3, 5, &limits).await;
+    assert_eq!(ready.receipts().len(), 45);
+    assert_stripes(&bed, &md, &ready, &body, 9, 5, &limits, None).await;
+    assert_chunked(&md, 45, 3);
+    let engine3 = engine(&bed, rows_copy(&md));
+    reads_stripes(&bed, md, &req, &body, 9, 5).await;
+    for lost in [[0, 1, 2], [4, 5, 6], [0, 3, 6]] {
+        let (got, e) = read(&engine3, &req, None, scopes_without(&bed.pools, &lost)).await;
+        refused(&format!("pools {lost:?} lost"), &got, e);
     }
 }
 
@@ -3561,6 +4301,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
     complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),
@@ -4170,4 +4911,1811 @@ async fn s412_b1_allow_a_get_pinned_before_the_descriptor_drop_rebuilds_after_it
         got.len()
     );
     reads_back(&bed, &engine, &new_req, &new_body, "the current version").await;
+}
+
+// ---- S4.12b R1a: a lost data member is repaired on demand (a degraded GET queues it, the reclaimer's pass repairs) -----
+
+/// S4.12b R1a (plan S4.12b R1; SEAM-05 INV-IO-35, SEAM-04 §3.18 `rewrite_record`). Data member 1's bytes on disk are
+/// corrupt. A GET reads the object back exact, rebuilding member 1, and queues it for repair. DENY: the same repair with
+/// one rebuilt byte wrong writes nothing and leaves the row as it was. ALLOW: the product reclaimer's pass repairs it: the
+/// row names a new copy on member 1's own pool, in another segment, with the same record ID and placement generation;
+/// and the object then reads back exact with two OTHER pools lost (members 0 and 2), which needs the repaired member
+/// (before the repair, that was three losses of a 4+2 stripe).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1a_a_corrupt_data_member_is_repaired_on_its_own_pool_and_survives_two_more_losses()
+{
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS;
+    use nv_stx_object_io::pipeline::repair::{RepairQueue, Repaired, repair_member};
+
+    let bed = bed("r1a-repair");
+    let body = body();
+    let (md, req) = put(&bed, b"r1a-repair", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    // a GET engine reads its own copy of the rows (the snapshot double owns them)
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    // the oracle the repair is judged by: before it, members 0 and 2 lost besides the corrupt 1 is three losses
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[0, 2])).await;
+    refused("before the repair: [0, 2] + corrupt 1", &got, e);
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1 once");
+
+    // DENY: a rebuilt fragment that is not the descriptor's bytes is never written
+    let c = ctx();
+    let rc = super::super::reclaim_scope(&bed.pools[1].allocations, &c, CAP).unwrap();
+    assert!(
+        rc.ops.contains(COMPACTION_OPS),
+        "harness: a writable allocation"
+    );
+    let mut taken = queue.take_all();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].replaces.allocation_id, old.allocation_id);
+    let good = taken.pop().unwrap();
+    let mut bad = good.clone();
+    bad.payload[7] ^= 1;
+    let bytes = walk(&bed.roots[1].0);
+    let scope = MetadataScope::for_maintenance(
+        &c,
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(30)),
+    );
+    let mut mint = || Ok(CommitId::from_bytes(id16(0x7A, 0x01)).unwrap());
+    let refused = repair_member(&md, &*bed.set, &scope, &rc, &bad, &mut mint)
+        .await
+        .unwrap();
+    assert_eq!(refused, Repaired::NotSwitched);
+    assert_eq!(walk(&bed.roots[1].0), bytes, "DENY: nothing written");
+    assert_eq!(member(&md, 1), before, "DENY: the row is unchanged");
+
+    // ALLOW: the reclaimer's pass repairs it
+    assert!(queue.offer(good));
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    reclaim.note(&c, CAP);
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(after.stripe, before.stripe, "the same stripe member");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept (INV-IO-35 reading)"
+    );
+    // members 0 and 2 lost as well: only the repaired member 1, member 3 and the parity are left
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1a (XO MAJOR, 16 November 2026). After a restart the reclaimer has noted no namespace, and a namespace that
+/// only serves GETs is never noted. A degraded GET of such a namespace queues its lost data member, and the reclaimer's
+/// next pass still repairs it, under the relocation scope minted for the intent's own context and capability: the
+/// queue never waits on a namespace the pass did not see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1a_b_after_a_restart_a_get_only_namespace_member_is_still_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1a-restart");
+    let body = body();
+    let (md, req) = put(&bed, b"r1a-restart", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    let old = decode_locator(&before.placements[0].locator).unwrap();
+    corrupt(&bed.roots[1]);
+
+    // the restarted process: a fresh queue and a fresh reclaimer that has noted nothing (no PUT since the start)
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 1);
+    let new = decode_locator(&after.placements[0].locator).unwrap();
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1b (plan S4.12b R1). Data member 1 and PARITY member 4 are corrupt on disk. A GET reads the object back
+/// exact: it rebuilds member 1 from members 0, 2, 3 and 5, finding parity member 4 unreadable on the way, and queues
+/// both: member 1 with its rebuilt bytes, member 4 with its parity re-encoded by the stripe's coder. Before the repair,
+/// members 0 and 2 lost besides the corrupt 1 and 4 is refused (four losses of a 4+2 stripe). The reclaimer's pass
+/// repairs both, each on its own pool in another segment under the same record ID; the object then reads back exact
+/// with members 0 and 2 lost, which needs both repaired members (1, 3, 4 and 5 are the only ones left).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1b_a_corrupt_parity_member_found_by_a_rebuild_is_re_encoded_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1b-parity");
+    let body = body();
+    let (md, req) = put(&bed, b"r1b-parity", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before: Vec<_> = [1, 4].map(|i| member(&md, i)).into();
+    corrupt(&bed.roots[1]);
+    corrupt(&bed.roots[4]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[0, 2])).await;
+    refused("before the repair: [0, 2] + corrupt 1 and 4", &got, e);
+    assert_eq!(
+        queue.len(),
+        2,
+        "the degraded GET queued data member 1 and parity member 4"
+    );
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 2, "{run:?}");
+    assert!(queue.is_empty());
+    for (i, b) in [1u32, 4].into_iter().zip(&before) {
+        let after = member(&md, i);
+        let (old, new) = (
+            decode_locator(&b.placements[0].locator).unwrap(),
+            decode_locator(&after.placements[0].locator).unwrap(),
+        );
+        assert_eq!(after.record_id, b.record_id, "member {i}: the same record");
+        assert_eq!(new.pool_id, old.pool_id, "member {i}: on its own pool");
+        assert_ne!(
+            new.segment_id, old.segment_id,
+            "member {i}: in another segment"
+        );
+        assert_eq!(
+            after.placements[0].placement_generation, b.placements[0].placement_generation,
+            "member {i}: the placement generation is kept"
+        );
+    }
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1c (plan S4.12b R1; Rob q125). A one-record object written as 3 copies (pools 0, 1, 2) whose first copy is
+/// corrupt on disk. A GET reads it back exact from the second copy and queues the first for repair from it. Before the
+/// repair, the object with pools 1 and 2 lost is refused (only the corrupt copy is left). The reclaimer's pass reads the
+/// second copy whole and rewrites the first under the same record ID on its own pool, in another segment; only that
+/// placement of the row changes. The object then reads back exact with pools 1 and 2 lost, from the repaired copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1c_a_corrupt_copy_is_rewritten_from_the_copy_read_and_survives_losing_the_others() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1c-copy");
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body_of((2 << 20) + 777);
+    let (req, records) = put_copied_into(&bed, &md, b"r1c-copy", &body, 4 << 20, 0xE7, 0x33).await;
+    assert_eq!(records.len(), 1, "harness: one record");
+    let entry = |md: &Mem| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.record_id.as_slice() == records[0].as_bytes().as_slice())
+            .expect("the record's entry")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = entry(&md);
+    assert_eq!(before.placements.len(), 3, "harness: three copies");
+    corrupt(&bed.roots[0]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(e.is_none() && got == body, "the next copy serves it: {e:?}");
+    assert_eq!(queue.len(), 1, "the GET queued the corrupt copy");
+    // the oracle: before the repair, copies 1 and 2 lost leaves only the corrupt copy 0, refused as q125's last copy
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[1, 2])).await;
+    assert!(got.is_empty(), "{} bytes released", got.len());
+    let e = e.expect("before the repair: copies 1 and 2 lost, copy 0 corrupt: refused");
+    assert_eq!(
+        e.into_error().code(),
+        nv_stx_errors::pf::PF_CHECKSUM_MISMATCH
+    );
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    assert!(queue.is_empty());
+    let after = entry(&md);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    assert_eq!(
+        after.placements[1..],
+        before.placements[1..],
+        "the other copies are untouched"
+    );
+    // copies 1 and 2 lost: only the repaired copy 0 is left, read whole and by a range
+    let get = engine(&bed, copy(&md));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[1, 2])).await;
+    assert!(e.is_none() && got == body, "after the repair, whole: {e:?}");
+    let at = 65536 + 100;
+    let (got, e) = read(
+        &get,
+        &req,
+        Some((at, at + 4096)),
+        scopes_without(&bed.pools, &[1, 2]),
+    )
+    .await;
+    assert!(
+        e.is_none() && got == body[at..at + 4096],
+        "after the repair, a range: {e:?}"
+    );
+}
+
+/// S4.12b R1e (XO MAJOR, 16 November 2026). Parity member 4 of a 4+2 stripe is corrupt on disk and every data member
+/// reads, so a GET reads the object back exact without reading parity and finds nothing (the silent loss of redundancy
+/// R1b left). Before the repair, data members 0 and 1 lost (which needs both parity members) is refused. The
+/// reclaimer's first pass scrubs the stripe's parity, finds member 4 unreadable, re-encodes it from the data and queues
+/// it; its next pass repairs it on its own pool in another segment under the same record ID and placement generation.
+/// The object then reads back exact with data members 0 and 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e_a_corrupt_parity_member_no_get_reads_is_found_by_the_scrub_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1e-scrub");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e-scrub", &body, true).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 4);
+    corrupt(&bed.roots[4]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(
+        queue.len(),
+        0,
+        "a GET that reads every data member never reads parity"
+    );
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[0, 1])).await;
+    refused("before the repair: [0, 1] + corrupt parity 4", &got, e);
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    reclaim.note(&ctx(), CAP);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the scrub found parity member 4: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let after = member(&md, 4);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.placements[0].placement_generation, before.placements[0].placement_generation,
+        "the placement generation is kept"
+    );
+    let get = engine(&bed, copy(&md));
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}
+
+/// S4.12b R1e (XO MAJOR M2, 16 November 2026; SEAM-04 INV-PF-06, SEAM-03 INV-MD-07). The scrub is namespace-bound.
+/// Parity member 4 is corrupt, so a scrub that reaches the stripe finds it.
+/// - DENY: the scrub under another namespace's context (same tenant), even holding the owner's READ store scopes,
+///   reads nothing of the stripe and queues nothing (its metadata scope does not reach the stripe's rows).
+/// - ALLOW: the same scrub under the owner's context finds parity member 4 and queues it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1e_b_the_scrub_of_another_namespace_reaches_no_stripe() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for, tid};
+    use nv_stx_object_io::pipeline::get::scrub_stripe;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+
+    let bed = bed("r1e-deny");
+    let body = body();
+    let (md, req) = put(&bed, b"r1e-deny", &body, true).await;
+    let parity = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == 4))
+        .expect("parity member 4");
+    let stripe = nv_stx_types::id::EcGroupId::from_bytes(
+        <[u8; 16]>::try_from(parity.stripe.unwrap().stripe_id.as_slice()).unwrap(),
+    )
+    .unwrap();
+    corrupt(&bed.roots[4]);
+
+    let owner = ctx();
+    let mut other_ns = *owner.scope();
+    other_ns.namespace = tid(0x77);
+    let other = ctx_for(
+        other_ns,
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    );
+    // the owner's READ scopes on every pool: the worst case, a scrub holding store scopes it should not
+    let reads: Vec<Arc<StoreScope>> = bed
+        .pools
+        .iter()
+        .filter_map(|p| super::super::store_scope(&p.allocations, &owner, CAP, StoreOps::READ))
+        .map(Arc::new)
+        .collect();
+    let coder = crate::ec::tests::test_coder();
+    let queue = Arc::new(RepairQueue::new());
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(30));
+
+    // DENY
+    let denied = scrub_stripe(
+        &md,
+        &*bed.set,
+        &MetadataScope::for_maintenance(&other, deadline()),
+        &coder,
+        &queue,
+        &other,
+        &reads,
+        req.bucket,
+        &req.key,
+        stripe,
+        None,
+    )
+    .await;
+    assert!(
+        !matches!(denied, Ok(Some(_))),
+        "DENY: another namespace's scrub reached the stripe: {denied:?}"
+    );
+    assert!(queue.is_empty(), "DENY: nothing queued");
+
+    // ALLOW
+    let found = scrub_stripe(
+        &md,
+        &*bed.set,
+        &MetadataScope::for_maintenance(&owner, deadline()),
+        &coder,
+        &queue,
+        &owner,
+        &reads,
+        req.bucket,
+        &req.key,
+        stripe,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        found,
+        Some(vec![4]),
+        "ALLOW: the owner's scrub finds parity member 4"
+    );
+    assert_eq!(queue.len(), 1, "ALLOW: and queues it");
+}
+
+/// S4.12b M3 (nv-stx7's M1, M2): the kernel's own scrub context for [`ctx`]'s namespace, minted by
+/// `mint_scrub_context` from a live view of this test's storage instance (admitted now, the namespace Active).
+fn scrub_ctx() -> Arc<nv_stx_types::context::RequestContext> {
+    use nv_stx_kernel::authority::{LiveNamespace, LocalService, mint_scrub_context};
+    let base = ctx();
+    let local = LocalService {
+        issuer: base.issuer(),
+        admission: *base.admission(),
+    };
+    let live = crate::exec::bench_replay::RecoveryLive {
+        local,
+        admission: Some(local.admission),
+        scope: *base.scope(),
+        namespace: Some(LiveNamespace {
+            profile: *base.profile(),
+            policy_generation: base.policy_generation(),
+            storage_format: base.storage_format(),
+            namespace_epoch: base.fencing().namespace_epoch,
+        }),
+        buckets: std::collections::HashMap::new(),
+    };
+    mint_scrub_context(
+        &live,
+        &local,
+        *base.scope(),
+        nv_stx_types::id::ClusterId::from_bytes([0x12; 16]).unwrap(),
+        nv_stx_types::id::RequestId::from_bytes([0x5C; 16]).unwrap(),
+        nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(600)),
+    )
+    .expect("the kernel mints the scrub context")
+}
+
+/// S4.12b M3: a scrub mint that answers `ctx` (the kernel's, in the product) for every seed, or refuses every one.
+struct SeedMint {
+    seeds: Vec<nv_stx_types::scope::NamespaceScope>,
+    ctx: Option<Arc<nv_stx_types::context::RequestContext>>,
+    minted: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::exec::reclaim::ScrubMint for SeedMint {
+    fn seeds(&self) -> Vec<nv_stx_types::scope::NamespaceScope> {
+        self.seeds.clone()
+    }
+    fn mint(
+        &self,
+        _scope: nv_stx_types::scope::NamespaceScope,
+    ) -> crate::exec::reclaim::ScrubMinted<'_> {
+        self.minted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let got = self
+            .ctx
+            .clone()
+            .map(|ctx| crate::exec::reclaim::ScrubSpace {
+                ctx,
+                capability: CAP,
+            });
+        Box::pin(async move { got })
+    }
+}
+
+/// S4.12b M3 (XO ruling option A, 16 November 2026). The namespace is never noted (no PUT, GET or DELETE reaches this
+/// reclaimer, as for an archival namespace after a restart), and parity member 4 of its 4+2 stripe is corrupt. DENY:
+/// while the kernel refuses its scrub context, a pass scrubs nothing and queues nothing. ALLOW: with the kernel's scrub
+/// context for the namespace with pools (minted by the kernel; its maintenance scope is the restricted ParityScrub, which
+/// the harness's scope gate enforces), the first pass scrubs the stripe and queues member 4, the next repairs it
+/// (no compaction, sweep or orphan: the namespace is scrubbed only), and the object then reads back exact with data
+/// members 0 and 1 lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_m3_an_unnoted_namespace_with_pools_is_scrubbed_and_repaired() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("m3-seed");
+    let body = body();
+    let (md, req) = put(&bed, b"m3-seed", &body, true).await;
+    corrupt(&bed.roots[4]);
+    let scopes = |ctx: &nv_stx_types::context::RequestContext,
+                  cap: [u8; 16]|
+     -> Vec<(StoreScope, StoreScope)> {
+        bed.pools
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                    super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                ))
+            })
+            .collect()
+    };
+    let seeds = vec![*ctx().scope()];
+
+    // DENY: the kernel refuses the namespace's scrub context this pass
+    let queue = Arc::new(RepairQueue::new());
+    let refused_reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(refused_reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(refused_reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(refused_reclaim.set_scrub_mint(Box::new(SeedMint {
+        seeds: seeds.clone(),
+        ctx: None,
+        minted: std::sync::atomic::AtomicUsize::new(0),
+    })));
+    let run = refused_reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(run.scrub_bad, 0, "a refused mint scrubs nothing: {run:?}");
+    assert!(queue.is_empty(), "and queues nothing");
+
+    // ALLOW: the kernel's scrub context for the un-noted namespace
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    assert!(reclaim.set_parity_coder(crate::ec::tests::test_coder()));
+    assert!(reclaim.set_scrub_mint(Box::new(SeedMint {
+        seeds,
+        ctx: Some(scrub_ctx()),
+        minted: std::sync::atomic::AtomicUsize::new(0),
+    })));
+    let first = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(
+        first.scrub_bad, 1,
+        "the un-noted namespace's scrub found parity member 4: {first:?}"
+    );
+    assert_eq!(queue.len(), 1, "and queued it");
+    assert_eq!(
+        (
+            first.unlinked_segments,
+            first.relocated_records,
+            first.compact_candidates
+        ),
+        (0, 0, 0),
+        "scrubbed only"
+    );
+    let second = reclaim.run_once(&md, &*bed.set, scopes).await;
+    assert_eq!(second.repaired_members, 1, "{second:?}");
+    assert!(queue.is_empty());
+    let copy = Mem::default();
+    *copy.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    let get = engine(&bed, copy);
+    reads_exact(&get, &req, &body, &bed.pools, &[0, 1]).await;
+}
+
+/// S4.12b M3 DENY (SEAM-14 owner nv-stx7's ruling M1, 16 November 2026): read-only is enforced at the scope, not by the
+/// reclaimer's scrub-only flag. Under the kernel's scrub context, every destructive step of the reclaimer called
+/// directly (handoff retire, outbox trim, sweep, compaction) is MD_SCOPE_VIOLATION; its relocation scope carries no
+/// RECLAIM (the pool refuses every unlink); its maintenance scope's gate refuses a delete and any write but a repair's
+/// placement switch; and noted as an ordinary namespace (no scrub-only flag), a pass deletes, retires and relocates
+/// nothing. PRESERVE: the same steps under the PUT's own context are not refused by the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_m3_a_scrub_context_deletes_nothing_whatever_the_reclaimer_flag() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_encoded_store::store::SegmentRef;
+    use nv_stx_metadata::authority::{
+        FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_EVENT, FAMILY_PUBLICATION_MARKER,
+        FAMILY_RECORD_DIRECTORY, MetadataScope, ScopePurpose,
+    };
+    use nv_stx_metadata::key::DomainClass;
+    use nv_stx_metadata::scope_gate::{FamilyOp, family_admitted};
+    use nv_stx_object_io::pipeline::reclaim::{
+        CompactSegment, DeadSegment, LiveLeases, apply_compaction, apply_sweep, consume_handoffs,
+        trim_outbox,
+    };
+
+    let bed = bed("m3-deny");
+    let body = body();
+    let (md, _req) = put(&bed, b"m3-deny", &body, true).await;
+    let rows_before = md.rows.lock().unwrap().clone();
+    let scrub = scrub_ctx();
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let scope = MetadataScope::for_maintenance(&scrub, deadline());
+    assert_eq!(scope.purpose(), ScopePurpose::ParityScrub);
+    let violation = nv_stx_errors::md::MD_SCOPE_VIOLATION;
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x3C; 16]).unwrap());
+    let bucket = ctx().bucket().unwrap().bucket;
+    let live = LiveLeases::default();
+    let e = consume_handoffs(&md, &scope, 0, bucket, &live, 1, 1, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "retire (handoffs)");
+    let e = trim_outbox(&md, &scope, 0, &[], bucket, i64::MAX, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "outbox trim");
+    let rc = super::super::reclaim_scope(&bed.pools[0].allocations, &scrub, CAP)
+        .expect("the scrub's relocation scope");
+    assert!(
+        !rc.ops.contains(StoreOps::RECLAIM),
+        "a scrub relocation scope never unlinks: {:?}",
+        rc.ops
+    );
+    let segment = SegmentRef {
+        segment_id: [0x5E; 16],
+        segment_generation: 1,
+    };
+    let dead = DeadSegment {
+        segment,
+        records: vec![],
+        leases: vec![],
+    };
+    let e = apply_sweep(&md, &*bed.set, &scope, &rc, &dead, u64::MAX, 0, None)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "sweep");
+    let compact = CompactSegment {
+        segment,
+        live: vec![],
+        dead: 1,
+        live_bytes: 0,
+    };
+    let e = apply_compaction(&md, &*bed.set, &scope, &rc, &compact, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), violation, "compaction");
+    // the gate of its maintenance scope: reads, and a repair's switch and marker; nothing else
+    let ns = DomainClass::Namespace;
+    let p = ScopePurpose::ParityScrub;
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Put
+    ));
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_PUBLICATION_MARKER,
+        FamilyOp::Put
+    ));
+    assert!(family_admitted(p, ns, FAMILY_OBJECT_VERSION, FamilyOp::Get));
+    assert!(family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Scan
+    ));
+    assert!(!family_admitted(
+        p,
+        ns,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Delete
+    ));
+    assert!(!family_admitted(
+        p,
+        ns,
+        FAMILY_OBJECT_VERSION,
+        FamilyOp::Put
+    ));
+    assert!(!family_admitted(p, ns, FAMILY_OUTBOX_EVENT, FamilyOp::Put));
+    assert!(!family_admitted(
+        p,
+        DomainClass::Administrative,
+        FAMILY_RECORD_DIRECTORY,
+        FamilyOp::Get
+    ));
+    // noted as an ordinary namespace (scrub-only flag false): a pass changes no row
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    reclaim.note(&scrub, CAP);
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(
+        (
+            run.retired_rows,
+            run.unlinked_segments,
+            run.relocated_records,
+            run.trimmed
+        ),
+        (0, 0, 0, 0),
+        "{run:?}"
+    );
+    assert!(*md.rows.lock().unwrap() == rows_before, "no row changed");
+    // PRESERVE: under the PUT's own context the scope refuses none of these steps
+    let put_scope = MetadataScope::for_maintenance(&ctx(), deadline());
+    assert_eq!(put_scope.purpose(), ScopePurpose::GcPlanning);
+    assert!(nv_stx_object_io::pipeline::reclaim::refuse_scrub(&put_scope).is_ok());
+}
+
+/// S4.12b R1d / R1d-2: one reclaimer pass with pool `lost` not open (every other pool's READ and relocation scopes).
+async fn pass_without(
+    bed: &Bed,
+    md: &Mem,
+    reclaim: &crate::exec::reclaim::Reclaimer,
+    lost: Option<usize>,
+) -> crate::exec::reclaim::ReclaimRun {
+    reclaim
+        .run_once(md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != lost)
+                .filter_map(|(_, p)| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await
+}
+
+/// S4.12b R1d / R1d-2: the stripe member rows of stripe `stripe` (all striped rows when `None`), by member index.
+fn stripe_rows(md: &Mem, stripe: Option<[u8; 16]>) -> Vec<RecordDirectoryEntry> {
+    let mut rows: Vec<RecordDirectoryEntry> = md
+        .rows_of::<RecordDirectoryEntry>()
+        .into_iter()
+        .filter(|e| {
+            e.stripe
+                .as_ref()
+                .is_some_and(|s| stripe.is_none_or(|t| s.stripe_id.as_slice() == t.as_slice()))
+        })
+        .collect();
+    rows.sort_by_key(|e| e.stripe.as_ref().map(|s| s.member_index));
+    rows
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, 16 November 2026, rules 1, 2 and (b)). Data member 1 is lost and its pool is
+/// not open (no spare). A degraded GET queues it; the reclaimer's pass (the GET's context: GcPlanning) marks member 1's
+/// own row UnderProtected and nothing else (no member moves onto another member's pool, every other row unchanged, the
+/// stripe's descriptor untouched). A second degraded GET and pass is a no-op (already marked). Once the pool is open
+/// again, the next degraded GET's repair rewrites member 1 on its own pool and its switch writes it back to Protected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_a_lost_member_is_marked_under_protected_and_a_repair_restores_protected() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::records::record_directory::{ProtectionState, StripeDescriptorBody};
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed("r1d2-mark");
+    let body = body();
+    let (md, req) = put(&bed, b"r1d2-mark", &body, true).await;
+    let before = stripe_rows(&md, None);
+    assert_eq!(before.len(), 6, "a 4+2 stripe");
+    let descriptors = md.rows_of::<StripeDescriptorBody>().len();
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let degraded_get = || async {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+        assert_eq!(queue.len(), 1, "the degraded GET queued member 1");
+    };
+
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!(
+        (run.under_protected, run.unrecoverable, run.repaired_members),
+        (1, 0, 0),
+        "{run:?}"
+    );
+    let marked = stripe_rows(&md, None);
+    for (i, (b, a)) in before.iter().zip(&marked).enumerate() {
+        if i == 1 {
+            assert_eq!(
+                a.protection_state,
+                ProtectionState::UnderProtected as i32,
+                "member 1 marked"
+            );
+            assert_eq!(
+                a.placements, b.placements,
+                "member 1 keeps its placement (no spare)"
+            );
+        } else {
+            assert_eq!(a, b, "member {i} unchanged");
+        }
+    }
+    assert_eq!(
+        md.rows_of::<StripeDescriptorBody>().len(),
+        descriptors,
+        "0x25 untouched"
+    );
+
+    // already marked: a no-op
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!(run.under_protected, 1, "{run:?}");
+    assert_eq!(stripe_rows(&md, None), marked, "nothing written");
+
+    // the pool is open again: the repair restores Protected
+    degraded_get().await;
+    let run = pass_without(&bed, &md, &reclaim, None).await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    let after = stripe_rows(&md, None);
+    assert_eq!(
+        after[1].protection_state,
+        ProtectionState::Protected as i32,
+        "back to Protected"
+    );
+    assert_ne!(after[1].placements, before[1].placements, "on a new copy");
+    let m = Mem::default();
+    *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+    reads_exact(&engine(&bed, m), &req, &body, &bed.pools, &[0, 2]).await;
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, rule 3). An overwritten version whose data member 1 is UnderProtected (its pool
+/// was lost) is retired exactly as a Protected one. DENY: after the overwrite and the reclaimer's passes, no row of the
+/// old stripe is left Protected or UnderProtected (none left behind), and its 0x25 row is dropped. ALLOW: member 1's
+/// row went to Retiring with the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_an_under_protected_member_is_retired_with_its_version() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+
+    let bed = bed_sized("r1d2-retire", M3_SEGMENT);
+    let md = Mem::default();
+    seed_unversioned_bucket(&md);
+    let body = body();
+    let key: &[u8] = b"r1d2-retire";
+    let (old_req, _old) = put_into(&bed, &md, key, &body, true, 0xEB, 0x53).await;
+    let old_stripe = b1_stripe(0xEB);
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    let reclaim = Reclaimer::new(Duration::from_secs(3600), crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &old_req, &body, &bed.pools, &[]).await;
+    }
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!(run.under_protected, 1, "{run:?}");
+    assert_eq!(
+        stripe_rows(&md, Some(old_stripe))[1].protection_state,
+        ProtectionState::UnderProtected as i32,
+        "harness: member 1 of the old version is UnderProtected"
+    );
+
+    let new_body: Vec<u8> = body.iter().rev().copied().collect();
+    let _ = put_into(&bed, &md, key, &new_body, true, 0xEC, 0x54).await;
+    // as the PUT arm does after its commit (serve.rs `put`)
+    reclaim.note(&ctx(), CAP);
+    let _ = reclaim_passes(&bed, &md, &reclaim).await;
+    let old_rows = stripe_rows(&md, Some(old_stripe));
+    let held = |s: i32| {
+        s == ProtectionState::Protected as i32 || s == ProtectionState::UnderProtected as i32
+    };
+    assert!(
+        old_rows.iter().all(|r| !held(r.protection_state)),
+        "no row of the old version is left behind: {:?}",
+        old_rows
+            .iter()
+            .map(|r| r.protection_state)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        old_rows
+            .get(1)
+            .is_none_or(|r| r.protection_state == ProtectionState::Retiring as i32),
+        "member 1 went to Retiring with the others"
+    );
+    assert!(
+        !b1_descriptors(&md).contains(&old_stripe),
+        "the old 0x25 row is dropped"
+    );
+}
+
+/// S4.12b R1d-2 (SEAM-03 ruling, nv-stx5, condition (b)). Parity members 4 and 5 are already UnderProtected (marked by
+/// the object-io mark, under the reclaimer's GcPlanning scope), and data member 1's pool is lost too: a 4+2 stripe with
+/// three members lost can no longer be rebuilt. The pass still marks member 1, and counts it apart as unrecoverable
+/// (logged at ERROR), never hidden among the under-protected. PRESERVE: the first two marks (2 lost, m = 2) are not.
+/// DENY: the same mark under the kernel's scrub context is MD_SCOPE_VIOLATION and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1d2_more_lost_members_than_parity_is_counted_unrecoverable() {
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::record_directory::ProtectionState;
+    use nv_stx_object_io::pipeline::repair::{Marked, RepairQueue, mark_under_protected};
+
+    let bed = bed("r1d2-unrecoverable");
+    let body = body();
+    let (md, req) = put(&bed, b"r1d2-unrecoverable", &body, true).await;
+    corrupt(&bed.roots[1]);
+    let queue = Arc::new(RepairQueue::new());
+    {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        let get = engine(&bed, m);
+        assert!(get.set_repair_queue(Arc::clone(&queue)));
+        reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    }
+    let mut taken = queue.take_all();
+    assert_eq!(taken.len(), 1, "member 1's intent");
+    let one = taken.pop().unwrap();
+    let rows = stripe_rows(&md, None);
+    let deadline =
+        || nv_stx_errors::Deadline::after(std::time::Instant::now(), Duration::from_secs(60));
+    let mut mint = || Ok(nv_stx_types::id::CommitId::from_bytes([0x4D; 16]).unwrap());
+    for (n, member) in [4usize, 5].into_iter().enumerate() {
+        let r = &rows[member];
+        let intent = nv_stx_object_io::pipeline::repair::RepairIntent {
+            member_index: u32::try_from(member).unwrap(),
+            record_id: RecordId::from_bytes(<[u8; 16]>::try_from(r.record_id.as_slice()).unwrap())
+                .unwrap(),
+            replaces: decode_locator(&r.placements[0].locator).unwrap(),
+            ..one.clone()
+        };
+        let scope = MetadataScope::for_maintenance(&ctx(), deadline());
+        let got = mark_under_protected(&md, &scope, &intent, &mut mint)
+            .await
+            .unwrap();
+        assert_eq!(got, Marked::Marked { lost: n + 1, m: 2 }, "member {member}");
+    }
+    // DENY (the SEAM-14 rule of #2670): the mark under the kernel's own scrub context is refused at entry, nothing
+    // written
+    let marked_before = stripe_rows(&md, None);
+    let scrub = MetadataScope::for_maintenance(&scrub_ctx(), deadline());
+    let e = mark_under_protected(&md, &scrub, &one, &mut mint)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        e.code(),
+        nv_stx_errors::md::MD_SCOPE_VIOLATION,
+        "a scrub scope never marks"
+    );
+    assert_eq!(
+        stripe_rows(&md, None),
+        marked_before,
+        "nothing written under the scrub scope"
+    );
+    assert!(queue.offer(one), "member 1 queued again");
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = pass_without(&bed, &md, &reclaim, Some(1)).await;
+    assert_eq!((run.under_protected, run.unrecoverable), (1, 1), "{run:?}");
+    let after = stripe_rows(&md, None);
+    assert_eq!(
+        after[1].protection_state,
+        ProtectionState::UnderProtected as i32,
+        "still marked"
+    );
+}
+
+/// S4.12b R1g (XO, 16 November 2026: the lost member's header comes from the parity's escrow, never from a sibling). A
+/// sealed 4+2 stripe (StorageFormatVersion 2, encrypt then code): sealed data member 1 and parity member 4 are corrupt
+/// on disk. A GET reads the object back exact (member 1 rebuilt as ciphertext, framed from the escrow and opened), and
+/// queues member 1 only. DENY: the sealed parity member is never offered (its header is not escrowed); before the repair,
+/// pool 0 lost as well is refused (three losses). ALLOW: the reclaimer's pass rewrites member 1 on its own pool under the
+/// same record ID with its escrowed suite and TLVs; the object then reads back exact with pool 0 lost, member 1 read
+/// healthy and opened from its rewritten header by the AAD-checking opener (the independent check that the header is the
+/// one its seal bound).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1g_a_sealed_data_member_is_repaired_with_its_escrowed_header() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("r1g-sealed");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"r1g-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap());
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(0xC8, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    corrupt(&bed.roots[1]);
+    corrupt(&bed.roots[4]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(
+        queue.len(),
+        1,
+        "member 1 queued; the sealed parity member 4 never is"
+    );
+    for range in [None, Some((RS - 3000, RS + 5000))] {
+        let (got, e) = read(&get, &req, range, scopes_without(&bed.pools, &[0])).await;
+        refused(
+            &format!("before the repair, [0] + corrupt 1 and 4, {range:?}"),
+            &got,
+            e,
+        );
+    }
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    let after = member(&md, 1);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.representation, before.representation,
+        "the same sealed representation"
+    );
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&get, &req, &body, &bed.pools, &[0]).await;
+}
+
+/// S4.12b R1g (XO MAJOR): an opener that refuses the one record `0` (its escrow-framed header does not authenticate:
+/// a tampered escrow entry) and opens every other as [`AadXorOpener`] does.
+struct TamperedFor([u8; 16]);
+
+impl nv_stx_object_io::pipeline::seal::RecordOpener for TamperedFor {
+    fn open(
+        &self,
+        ctx: &nv_stx_types::context::RequestContext,
+        header: &nv_stx_format::record::RecordHeaderV1,
+        buf: &mut [u8],
+    ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
+        if header.record_id == self.0 {
+            buf.fill(0);
+            return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
+        }
+        AadXorOpener.open(ctx, header, buf)
+    }
+}
+
+/// Flips one byte of the record header (past its magic) of the one record on the pool under `root`: its header no
+/// longer verifies, so nothing of it can be compared with a rewrite.
+fn corrupt_header(root: &Root) {
+    use std::os::unix::fs::FileExt;
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            if e.metadata().unwrap().is_dir() {
+                files(&e.path(), out);
+            } else if e.metadata().unwrap().len() > 1 << 20 {
+                out.push(e.path());
+            }
+        }
+    }
+    let mut segs = Vec::new();
+    files(&root.0, &mut segs);
+    assert_eq!(segs.len(), 1, "{}: {segs:?}", root.0.display());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&segs[0])
+        .unwrap();
+    let at = 4096 + 40;
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, at).unwrap();
+    f.write_all_at(&[b[0] ^ 0x5A], at).unwrap();
+    f.sync_all().unwrap();
+}
+
+/// S4.12b R1g DENY (XO MAJOR, 16 November 2026; SEAM-15 INV-KEY-28, verify before act). Sealed data member 1's header is
+/// unreadable (so no rewrite can be compared with it) and its escrow entry is tampered (its escrow-framed header does
+/// not authenticate: modelled by an opener that refuses that one record). A GET rebuilds member 1's ciphertext but its
+/// open fails, so it releases nothing, and NO repair is offered: the queue stays empty, and the reclaimer's pass
+/// switches no row (member 1's row still names its old copy). PRESERVE: the other members still open (the GET fails on
+/// member 1 alone).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1g_a_tampered_escrow_offers_no_repair_and_switches_no_row() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("r1g-tampered");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"r1g-tampered";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap());
+    // S4.12b C2: a sealed stripe's descriptor is tagged (v2), so the session needs an authenticator
+    assert!(s.set_descriptor_auth(Arc::new(TestDescriptorAuth)));
+    let mut rids = EcIds(Ids(0xC9, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let before = member(&md, 1);
+    let target = <[u8; 16]>::try_from(before.record_id.as_slice()).unwrap();
+    corrupt_header(&bed.roots[1]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        engine(&bed, m)
+    };
+    assert!(get.set_record_opener(Arc::new(TamperedFor(target))));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    let (got, e) = read(&get, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(
+        got.len() < body.len() && e.is_some(),
+        "the GET releases no whole body: {e:?}"
+    );
+    assert!(
+        queue.is_empty(),
+        "no repair is offered from an unverified escrow"
+    );
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 0, "{run:?}");
+    assert_eq!(
+        member(&md, 1),
+        before,
+        "no row switch: member 1 still names its old copy"
+    );
+}
+
+// ---- S4.12 D1: a narrower stripe k' = n - m when fewer than k + m pools take the namespace's writes ----------------
+
+/// S4.12 D1: pool `i` of `bed` on the placement tests' `Disk` capacity fake at the 80 % high-water (100 GiB, 20 GiB
+/// free), its allocations placed through CP-013 and the kernel guard as `place_pool` places them at open: the capacity
+/// refusal (`PF_NO_CAPACITY`) is stored on the allocation, so `write_scopes` leaves the pool out while it stays open and
+/// readable, and re-checks it at most once per `RECHECK_INTERVAL`. Returns the free-bytes knob (freeing space clears
+/// the refusal on the next re-check).
+pub(in crate::exec) fn past_high_water(bed: &mut Bed, i: usize) -> Arc<AtomicU64> {
+    use super::super::placement::tests::{AT_HIGH_WATER, Disk, node};
+    let free = Arc::new(AtomicU64::new(AT_HIGH_WATER));
+    let disk = Disk {
+        free: Arc::clone(&free),
+        reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let p = placement::PoolPlacement::new(
+        node(),
+        nv_stx_topology::placement::OpaquePoolRef::new(bed.pools[i].id),
+        Box::new(disk),
+    );
+    let allocations = std::mem::take(&mut bed.pools[i].allocations);
+    bed.pools[i].allocations = placement::place_pool(&p, allocations, std::time::Instant::now());
+    bed.pools[i].placement = Some(p);
+    let ctx = ctx();
+    let gate = placement::write_allocation(
+        &bed.pools[i].allocations,
+        bed.pools[i].placement.as_ref(),
+        *ctx.scope().tenant.as_bytes(),
+        *ctx.scope().namespace.as_bytes(),
+        std::time::Instant::now(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.code());
+    assert_eq!(
+        gate,
+        Err(nv_stx_errors::pf::PF_NO_CAPACITY),
+        "harness: pool {i} is refused for capacity"
+    );
+    free
+}
+
+/// S4.12 D1: a whole-object PUT of `body` at `key` on the pools of `bed` that take the namespace's writes now
+/// (`write_scopes`, each placement gate consulted as the PUT arm consults it), under `ec_layout = "4+2"` with the test
+/// coder, through the arm's own EC wiring (`exec::ec::wiring`, home `h = 0`) and the stripe sizing `exec::ec::limits`
+/// asks for (`ec_limits` with the PLAN's `k`), published into a fresh [`Mem`]. The plan must code it. Returns the
+/// rows, the request, the write pools (indexes of `bed`) and the plan's `k`.
+async fn d1_put(bed: &Bed, key: &[u8], body: &[u8], tag: u8) -> (Mem, PutRequest, Vec<usize>, u8) {
+    let ctx = ctx();
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let writable: Vec<usize> = scopes
+        .iter()
+        .map(|(id, _)| bed.pools.iter().position(|p| p.id == *id).unwrap())
+        .collect();
+    let w = ec_wiring(bed, &ctx, &scopes, 0, 1, None);
+    let plan = w.coded.expect("the EC wiring codes this PUT");
+    let k = plan.k;
+    assert_eq!(plan.m, 2, "parity is never reduced below m");
+    assert_eq!(plan.pools.len(), usize::from(k) + 2);
+    let req = put_req(body.len() as u64, key);
+    let limits = ec_limits(body.len() as u64, k, &EngineLimits::DEFAULT).unwrap();
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.set_ec(&ctx, plan).unwrap(),
+        "the session takes the stripe"
+    );
+    let mut rids = EcIds(Ids(tag, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(ready.copies().is_none(), "coded, never copied");
+    let md = publish_ready(&ctx, &req, &ready).await;
+    (md, req, writable, k)
+}
+
+/// The bytes each of `bed`'s pool roots holds on disk (every file, from the filesystem's own sizes).
+fn d1_disk(bed: &Bed) -> Vec<u64> {
+    bed.roots.iter().map(|r| walk(&r.0)).collect()
+}
+
+/// S4.12 D1 oracle of a `k + 2` stripe of `body` published into `md` on `bed`'s pools `writable` (member `i` on
+/// `writable[i]`, home 0): the decoded descriptor (`k`, m 2, `k + 2` members, `ceil(len / k)` fragments), one directory
+/// entry per member with one placement on its pool, CP-014's own scan (each writable pool holds exactly its member's
+/// record, every other pool nothing), and the filesystem's bytes the PUT added (`before` to now): at least `(k + 2) /
+/// k` of the body and at most 3 % above it (segment headers and record framing), nothing on any other pool.
+async fn d1_assert_stripe(
+    bed: &Bed,
+    md: &Mem,
+    body: &[u8],
+    writable: &[usize],
+    k: u8,
+    before: &[u64],
+    what: &str,
+) {
+    let scanned = on_pools(bed).await;
+    let len = body.len() as u64;
+    let n = usize::from(k) + 2;
+    assert_eq!(writable.len(), n, "{what}: k' + m = n write pools");
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), 1, "{what}: one StripeDescriptor row");
+    let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+    assert_eq!(
+        (d.coding_scheme, d.k, d.m),
+        (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2),
+        "{what}: the descriptor carries k'"
+    );
+    assert_eq!(d.members.len(), n, "{what}");
+    assert_eq!(d.stripe_data_length, len, "{what}");
+    let rs = len.div_ceil(u64::from(k));
+    assert_eq!(d.fragment_length, rs, "{what}: fragments of ceil(len / k')");
+    // the stored bytes by the descriptor: k' data members cut the body, m parity members of rs each
+    let spans: u64 = d.members.iter().map(|m| u64::from(m.span)).sum();
+    assert_eq!(spans, len + 2 * rs, "{what}: the members' spans");
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(entries.len(), n, "{what}: k' data and m parity entries");
+    for e in &entries {
+        let s = e.stripe.as_ref().expect("every member names its stripe");
+        let i = s.member_index as usize;
+        assert_eq!(
+            e.record_id,
+            d.members[i].record_id.to_vec(),
+            "{what}: member {i}"
+        );
+        assert_eq!(e.placements.len(), 1, "{what}: member {i}: one placement");
+        assert_eq!(
+            e.placements[0].pool_id,
+            bed.pools[writable[i]].id.to_vec(),
+            "{what}: member {i} on write pool {}",
+            writable[i]
+        );
+    }
+    // CP-014's own scan, no metadata read: each write pool holds its member's record, every other pool nothing, so no
+    // two members share a pool
+    for (p, held) in scanned.iter().enumerate() {
+        match writable.iter().position(|w| *w == p) {
+            Some(i) => {
+                assert_eq!(
+                    held.len(),
+                    1,
+                    "{what}: pool {p} holds one record: {scanned:?}"
+                );
+                assert_eq!(
+                    held[0].as_bytes(),
+                    &d.members[i].record_id,
+                    "{what}: pool {p}"
+                );
+            }
+            None => assert!(
+                held.is_empty(),
+                "{what}: pool {p} takes no write: {scanned:?}"
+            ),
+        }
+    }
+    // the filesystem's own sizes: what the PUT added on each pool, against the body (per mille)
+    let after = d1_disk(bed);
+    let added: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    for (p, a) in added.iter().enumerate() {
+        if !writable.contains(&p) {
+            assert_eq!(*a, 0, "{what}: pool {p} gained bytes: {added:?}");
+        }
+    }
+    let total: u64 = added.iter().sum();
+    let want = (n as u64) * 1000 / u64::from(k);
+    let got = total * 1000 / len;
+    assert!(
+        got >= want && got <= want + want * 3 / 100,
+        "{what}: {total} bytes on disk for {len}: {got} per mille, want {want} (k' + m over k'): {added:?}"
+    );
+}
+
+/// The whole object and a range across its first two data records read back exact with the pools `lost` gone.
+async fn d1_reads_exact(
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    body: &[u8],
+    k: u8,
+    pools: &[PoolData],
+    lost: &[usize],
+) {
+    let rs = body.len().div_ceil(usize::from(k));
+    for range in [None, Some((rs - 3000, rs + 5000))] {
+        let (got, e) = read(engine, req, range, scopes_without(pools, lost)).await;
+        assert!(e.is_none(), "lost {lost:?}, {range:?}: {e:?}");
+        let want = range.map_or(body, |(a, b)| &body[a..b]);
+        assert!(
+            got == want,
+            "lost {lost:?}, {range:?}: {} bytes back, not the PUT's",
+            got.len()
+        );
+    }
+}
+
+/// S4.12 D1 (operator q127, XO 15 November 2026), ALLOW and GET-LOSS: under `ec_layout = "4+2"` on six real CP-014 pool
+/// roots, pool 5 is past its 80 % high-water (the placement tests' `Disk` fake: CP-013 refuses it, `PF_NO_CAPACITY`), so
+/// `write_scopes` gives five write pools. A 10 MiB + 12345-byte PUT is coded as a narrower 3+2 stripe: the descriptor
+/// carries k 3 and m 2, 3 data and 2 parity records on the five write pools, one each (CP-014's scan: pool 5 holds
+/// nothing), and the filesystem holds 5/3 of the body (1.67x, never 3 copies' 3.0x). A GET reads it back with EVERY pair
+/// of the five pools lost (any 2 of the 5). DENY: three of the five lost (beyond m) is refused `IO_INTEGRITY_FAILURE`
+/// with no byte. Before D1 this PUT was 3 copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_five_write_pools_code_3_plus_2_at_five_thirds_and_read_back_with_any_two_lost() {
+    let mut bed = bed("d1-five");
+    let _free = past_high_water(&mut bed, 5);
+    let body = ec_plain_body(LEN, 0xD1D1_0000_0000_0005);
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, b"d1-five", &body, 0xD5).await;
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..5).collect::<Vec<_>>(), 3),
+        "3+2 on pools 0..5"
+    );
+    d1_assert_stripe(&bed, &md, &body, &writable, k, &before, "five write pools").await;
+    let engine = engine(&bed, md);
+    d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[]).await;
+    for a in 0..5 {
+        for b in a + 1..5 {
+            d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[a, b]).await;
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[2, 3, 4], &[0, 3, 4], &[1, 2, 4, 5]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("3+2, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1, ALLOW and GET-LOSS: pools 4 and 5 past high-water, so four write pools: a 6 MiB + 12345-byte PUT is coded
+/// 2+2 (k 2, m 2; 2 data and 2 parity records on pools 0..4, one each by CP-014's scan, 2.0x on disk), and reads back
+/// with every pair of the four lost. DENY: three of them lost is refused `IO_INTEGRITY_FAILURE`, no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_four_write_pools_code_2_plus_2_and_read_back_with_any_two_lost() {
+    const LEN6: usize = (6 << 20) + 12345;
+    let mut bed = bed("d1-four");
+    let _f4 = past_high_water(&mut bed, 4);
+    let _f5 = past_high_water(&mut bed, 5);
+    let body = ec_plain_body(LEN6, 0xD1D1_0000_0000_0004);
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, b"d1-four", &body, 0xD4).await;
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..4).collect::<Vec<_>>(), 2),
+        "2+2 on pools 0..4"
+    );
+    d1_assert_stripe(&bed, &md, &body, &writable, k, &before, "four write pools").await;
+    let engine = engine(&bed, md);
+    d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[]).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[a, b]).await;
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[1, 2, 3], &[0, 2, 3]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("2+2, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1, recovery: pool 5 past high-water, a PUT is coded 3+2 on pools 0..5. Space is freed on pool 5 (its `Disk`
+/// reports 50 GiB free) and, after the gate's `RECHECK_INTERVAL`, the next PUT's `write_scopes` re-places the
+/// allocation (CP-013 and the kernel guard, a fresh capacity read) and takes all six pools: that PUT is coded 4+2 again,
+/// member 5 on pool 5. Both objects read back with two of their own pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_when_the_refused_pool_frees_space_the_next_put_is_4_plus_2_again() {
+    let mut bed = bed("d1-recover");
+    let free = past_high_water(&mut bed, 5);
+    let first = ec_plain_body(LEN, 0xD1D1_0000_0000_00A1);
+    let (md1, req1, writable1, k1) = d1_put(&bed, b"d1-first", &first, 0xA1).await;
+    assert_eq!(
+        (writable1.len(), k1),
+        (5, 3),
+        "3+2 while pool 5 is past high-water"
+    );
+    free.store(50 * super::super::placement::tests::GIB, Ordering::SeqCst);
+    tokio::time::sleep(placement::RECHECK_INTERVAL).await;
+    let second = ec_plain_body(LEN, 0xD1D1_0000_0000_00A2);
+    let (md2, req2, writable2, k2) = d1_put(&bed, b"d1-second", &second, 0xA2).await;
+    assert_eq!(
+        (writable2.clone(), k2),
+        ((0..6).collect::<Vec<_>>(), 4),
+        "4+2 once pool 5 has room"
+    );
+    let d = decode_stripe_descriptor(md2.rows_of::<StripeDescriptorBody>()[0].as_bytes()).unwrap();
+    assert_eq!((d.k, d.m, d.members.len()), (4, 2, 6));
+    // CP-014's scan: pool 5 holds only the second PUT's member 5 (parity), pools 0..5 one record of each PUT
+    let scanned = on_pools(&bed).await;
+    assert_eq!(
+        scanned.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![2, 2, 2, 2, 2, 1]
+    );
+    assert_eq!(scanned[5][0].as_bytes(), &d.members[5].record_id);
+    let e1 = engine(&bed, md1);
+    for lost in [&[][..], &[0, 4], &[3, 4], &[1, 2]] {
+        d1_reads_exact(&e1, &req1, &first, k1, &bed.pools, lost).await;
+    }
+    let e2 = engine(&bed, md2);
+    for lost in [&[][..], &[0, 5], &[4, 5], &[2, 3]] {
+        d1_reads_exact(&e2, &req2, &second, k2, &bed.pools, lost).await;
+    }
+}
+
+/// S4.12 D1 x S4.12b A1 (merge of #2511): a 16 MiB + 1-byte whole-object PUT on `bed` with the pools `refused` past
+/// high-water, so `n = 6 - refused.len()` write pools and `k' = n - 2`. The even cut takes the PLAN's k: `stripes`
+/// stripes of `k'` records of `rs = ceil(len / (stripes x k'))` bytes. Oracle (from the body the test sent and the
+/// filesystem, never the session's own digests): `stripes` StripeDescriptor rows, EVERY one k' and m 2 with `k' + 2`
+/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly the test's own SHA-256 of each
+/// stripe's slice of the body, never the whole object's; `stripes x (k' + 2)` directory entries, one placement each,
+/// member `i` of every stripe on write pool `i`; CP-014's scan finds `stripes` records on each write pool and nothing on
+/// a refused one; the disk holds `(k' + 2) / k'` of the body (+3 % framing). GET: whole, across every stripe boundary,
+/// and with every pair of the write pools lost, exact. DENY: three of them lost is refused, no byte.
+async fn d1_multi_stripe(tag: &str, refused_pools: &[usize], want_k: u8, stripes: usize) {
+    let mut bed = bed(tag);
+    let _free: Vec<_> = refused_pools
+        .iter()
+        .map(|&i| past_high_water(&mut bed, i))
+        .collect();
+    let body = body_of((16 << 20) + 1);
+    let len = body.len();
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, tag.as_bytes(), &body, 0xD7).await;
+    let n = 6 - refused_pools.len();
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..n).collect::<Vec<_>>(), want_k),
+        "k' = n - m on pools 0..n"
+    );
+    let kk = usize::from(k);
+    let rs = len.div_ceil(stripes * kk);
+    assert_eq!(
+        len.div_ceil(rs),
+        stripes * kk,
+        "the even cut: stripes x k' records"
+    );
+    // every stripe's descriptor carries the same narrowed k' and keeps m
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), stripes, "one 0x25 row per stripe");
+    let whole = sha256_of(&body);
+    let mut got: Vec<(u64, [u8; 32])> = Vec::new();
+    let mut stripe_ids = Vec::new();
+    for raw in &descriptors {
+        let d = decode_stripe_descriptor(raw.as_bytes()).unwrap();
+        assert_eq!(
+            (d.coding_scheme, d.k, d.m, d.members.len()),
+            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2, kk + 2),
+            "every stripe is k' + m"
+        );
+        assert_eq!(d.fragment_length, rs as u64, "fragments of the even cut");
+        assert_ne!(d.group_sha256, whole, "never the whole object's digest");
+        got.push((d.stripe_data_length, d.group_sha256));
+        stripe_ids.push(d.stripe_id.to_vec());
+    }
+    let mut want: Vec<(u64, [u8; 32])> = (0..stripes)
+        .map(|j| {
+            let (a, b) = (j * kk * rs, ((j + 1) * kk * rs).min(len));
+            ((b - a) as u64, sha256_of(&body[a..b]))
+        })
+        .collect();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "each stripe's length and group digest, by the test's own SHA-256"
+    );
+    // member i of every stripe on write pool i: k' + m distinct pools per stripe
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(
+        entries.len(),
+        stripes * (kk + 2),
+        "k' data and m parity per stripe"
+    );
+    for id in &stripe_ids {
+        let mut on: Vec<(u32, Vec<u8>)> = entries
+            .iter()
+            .filter(|e| {
+                e.stripe
+                    .as_ref()
+                    .expect("every entry names its stripe")
+                    .stripe_id
+                    == *id
+            })
+            .map(|e| {
+                assert_eq!(e.placements.len(), 1, "one placement: no copies");
+                (
+                    e.stripe.as_ref().unwrap().member_index,
+                    e.placements[0].pool_id.clone(),
+                )
+            })
+            .collect();
+        on.sort_unstable();
+        assert_eq!(
+            on,
+            (0..kk + 2)
+                .map(|i| (
+                    u32::try_from(i).unwrap(),
+                    bed.pools[writable[i]].id.to_vec()
+                ))
+                .collect::<Vec<_>>(),
+            "member i on write pool i"
+        );
+    }
+    // CP-014's own scan and the filesystem's sizes: nothing on a refused pool
+    let scanned = on_pools(&bed).await;
+    for (p, held) in scanned.iter().enumerate() {
+        let want = if p < n { stripes } else { 0 };
+        assert_eq!(held.len(), want, "pool {p}: {scanned:?}");
+    }
+    let added: Vec<u64> = d1_disk(&bed)
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| a - b)
+        .collect();
+    for (p, a) in added.iter().enumerate().skip(n) {
+        assert_eq!(*a, 0, "refused pool {p} gained bytes: {added:?}");
+    }
+    let total: u64 = added.iter().sum();
+    let want = ((kk + 2) * 1000 / kk) as u64;
+    let per_mille = total * 1000 / len as u64;
+    assert!(
+        per_mille >= want && per_mille <= want + want * 3 / 100,
+        "{total} bytes on disk for {len}: {per_mille} per mille, want {want}: {added:?}"
+    );
+    // GET
+    let engine = engine(&bed, md);
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(e.is_none() && got == body, "whole: {e:?}");
+    for j in 1..stripes {
+        let edge = j * kk * rs;
+        let range = (edge - 4321, edge + 5000);
+        let (got, e) = read(&engine, &req, Some(range), scopes_without(&bed.pools, &[])).await;
+        assert!(
+            e.is_none() && got == body[range.0..range.1],
+            "across stripe boundary {j}: {e:?}"
+        );
+    }
+    for a in 0..n {
+        for b in a + 1..n {
+            let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == body,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[n - 3, n - 2, n - 1]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("{k}+2 x {stripes}, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1 x S4.12b A1, ALLOW, GET-LOSS and DENY: pool 5 past high-water, five write pools: 16 MiB + 1 is TWO 3+2
+/// stripes (6 records, 12 MiB per stripe at 4 MiB records), both k' = 3 ([`d1_multi_stripe`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes() {
+    d1_multi_stripe("d1-a1-five", &[5], 3, 2).await;
+}
+
+/// S4.12 D1 x S4.12b A1, ALLOW, GET-LOSS and DENY: pools 4 and 5 past high-water, four write pools: 16 MiB + 1 is
+/// THREE 2+2 stripes (6 records, 8 MiB per stripe), every one k' = 2 ([`d1_multi_stripe`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
+    d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }

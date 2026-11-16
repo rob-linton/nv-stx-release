@@ -56,7 +56,7 @@ fn put(mem: &Mem, ns: u8, prefix: &[u8], bytes: &[u8], d: u8) -> Result<(u64, u6
             commit_id: commit(d),
         },
     ))
-    .map(|r| (r.folder.descriptor_generation, r.folder.guard_generation))
+    .map(|(r, _)| (r.folder.descriptor_generation, r.folder.guard_generation))
 }
 
 fn get(mem: &Mem, ns: u8, prefix: &[u8]) -> Result<Option<Vec<u8>>, MdError> {
@@ -75,6 +75,7 @@ fn delete(mem: &Mem, ns: u8, prefix: &[u8], c: u8) -> Result<(), MdError> {
             commit_id: commit(c),
         },
     ))
+    .map(|_| ())
 }
 
 fn folder(mem: &Mem, ns: u8, prefix: &[u8]) -> Option<FolderSecurity> {
@@ -372,4 +373,43 @@ fn an_absent_bucket_is_concealed_and_another_namespace_never_sees_a_record() {
     assert_eq!(put(&mem, B, b"a/", &sd(2), 0xD2).unwrap(), (1, 1));
     assert_eq!(get(&mem, A, b"a/").unwrap(), Some(sd(1)));
     assert_eq!(get(&mem, B, b"a/").unwrap(), Some(sd(2)));
+}
+
+/// (S4.7 folder ACL slice A) A committed change returns its commit timestamp, which the storage caller drains writers
+/// before (SEAM-05 G2, as a bucket-policy change): a create and a replace return the authority's `commit_ts`, a put of
+/// the bytes already stored commits nothing and returns none (nothing to drain), and a delete returns its own.
+#[test]
+fn s47_folder_delete_a_folder_change_returns_its_commit_timestamp() {
+    let mem = with_bucket(A);
+    let s = scope(A, OWNER, Some(OP_PUT_FOLDER_SECURITY));
+    let put_ts = |bytes: Vec<u8>, d: u8| {
+        block_on(put_folder_security(
+            &mem,
+            &PutFolderSecurityRequest {
+                scope: &s,
+                bucket_name: NAME,
+                prefix: b"a/",
+                canonical: &bytes,
+                new_descriptor: did(d),
+                commit_id: commit(d),
+            },
+        ))
+        .unwrap()
+        .1
+    };
+    // the in-memory authority commits at 2 (`Mem::commit`)
+    assert_eq!(put_ts(sd(1), 0xD1), Some(2), "a create");
+    assert_eq!(put_ts(sd(1), 0xD2), None, "the bytes already stored");
+    assert_eq!(put_ts(sd(2), 0xD3), Some(2), "a replace");
+    let d = scope(A, OWNER, Some(OP_DELETE_FOLDER_SECURITY));
+    let deleted = block_on(delete_folder_security(
+        &mem,
+        &DeleteFolderSecurityRequest {
+            scope: &d,
+            bucket_name: NAME,
+            prefix: b"a/",
+            commit_id: commit(0x61),
+        },
+    ));
+    assert_eq!(deleted.unwrap(), 2, "a delete");
 }

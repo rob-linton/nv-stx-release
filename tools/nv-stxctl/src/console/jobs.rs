@@ -265,7 +265,7 @@ fn deploy_action(f: &DeployFlags<'_>) -> Result<DeployAction, String> {
     })
 }
 
-const USAGE: &str = "console jobs serves `list`, `show <dj_…>` and `devices <dj_…>`";
+pub(super) const USAGE: &str = "console jobs serves `list`, `show <dj_…>` and `devices <dj_…>`";
 
 pub(crate) fn dj(s: &str) -> Result<String, String> {
     DeploymentJobId::parse_text(s)

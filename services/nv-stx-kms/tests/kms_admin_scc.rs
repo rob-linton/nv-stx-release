@@ -100,6 +100,8 @@ const REVOKED: Genesis = Genesis {
     revoke_v1: true,
     software: false,
     pool: false,
+    manifest_auth: false,
+    rotated: false,
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -2130,6 +2132,8 @@ const POOL: Genesis = Genesis {
     revoke_v1: false,
     software: true,
     pool: true,
+    manifest_auth: false,
+    rotated: false,
 };
 /// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
 const REGISTRAR: &str = "namespace.key-domain-registrar";

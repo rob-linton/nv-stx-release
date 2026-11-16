@@ -368,6 +368,55 @@ fn internal(rule: &'static str) -> ExecFail {
     fail(err::ERR_INTERNAL, rule)
 }
 
+/// (S4.7 folder ACL slice B) The rule a pinned PUT is refused by on a session without bit 25 `exec.put-pin` (a session
+/// to an older storage): never sent unpinned instead.
+pub(crate) const PUT_PIN_UNNEGOTIATED: &str =
+    "a pinned PutTarget needs bit 25 exec.put-pin negotiated";
+
+/// (S4.7 folder ACL slice B) `PutTarget.expected_head` for the folder decision's `pin` on a session where bit 25 is
+/// `negotiated`. No pin is no field. A pin the session cannot carry is the retryable 503 `AUZ_DEPENDENCY_UNAVAILABLE`
+/// (as an unnegotiated ResolveRead pin is, `MetaError::resolve_code`), never an unpinned PUT: a folder decision is
+/// never published unpinned.
+fn put_pin(
+    pin: Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>,
+    negotiated: bool,
+) -> Result<Option<px::put_target::ExpectedHead>, ExecFail> {
+    use nv_stx_metadata::lb_adapter::EvaluatedSelection;
+    use px::put_target::ExpectedHead;
+    let Some(pin) = pin else {
+        return Ok(None);
+    };
+    if !negotiated {
+        // SEAM-18 INV-TEL-10: the rule only, never the key or the pinned generation
+        tracing::warn!(
+            rule = PUT_PIN_UNNEGOTIATED,
+            "a folder decision's PUT pin cannot be carried; refused, never sent unpinned"
+        );
+        return Err(fail(
+            nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            PUT_PIN_UNNEGOTIATED,
+        ));
+    }
+    Ok(Some(match pin {
+        EvaluatedSelection::Version(g) => ExpectedHead::ExpectedGeneration(g.as_bytes().to_vec()),
+        EvaluatedSelection::NoVersion => ExpectedHead::ExpectedNone(true),
+    }))
+}
+
+/// (S4.7 folder ACL slice B) `CompleteTarget.expected_head` (fields 7/8) for the fresh Complete-time folder decision's
+/// `pin`, by [`put_pin`]'s rules (bit 25 carries both targets' pins; they ship together).
+pub(crate) fn complete_pin(
+    pin: Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>,
+    negotiated: bool,
+) -> Result<Option<px::complete_target::ExpectedHead>, ExecFail> {
+    use px::complete_target::ExpectedHead as Complete;
+    use px::put_target::ExpectedHead as Put;
+    Ok(put_pin(pin, negotiated)?.map(|h| match h {
+        Put::ExpectedGeneration(g) => Complete::ExpectedGeneration(g),
+        Put::ExpectedNone(n) => Complete::ExpectedNone(n),
+    }))
+}
+
 /// Whether `body` is a CompleteMultipartUpload Dispatch.
 fn is_complete(body: &proto::envelope::Body) -> bool {
     matches!(
@@ -1662,6 +1711,11 @@ impl ExecClient {
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
     /// The returned [`PutStream`] takes the body. A PutObject [`ExecPool::pick_put`] placed on this session runs under
     /// the route it left ([`Self::place_next`], S6.29-AIS-L1 option C); any other under [`RouteTry::FIRST`].
+    ///
+    /// (S4.7 folder ACL slice B) `pin` is the selection the request's folder decision was made on
+    /// (`Decided::evaluated_selection`), sent as `PutTarget.expected_head` so storage publishes only while the head still
+    /// selects it (SEAM-05 G3 `HeadIs`); `None` sends no field (byte-identical to before). A pin on a session that did
+    /// not negotiate bit 25 `exec.put-pin` is refused here, before anything is sent: never sent unpinned instead.
     // each argument is one PutTarget field or one stream input; a builder would only rename them
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_put(
@@ -1673,7 +1727,9 @@ impl ExecClient {
         declared_len: u64,
         generation: [u8; 16],
         metadata: PutMetadata,
+        pin: Option<nv_stx_metadata::lb_adapter::EvaluatedSelection>,
     ) -> Result<PutStream, ExecFail> {
+        let expected_head = put_pin(pin, self.negotiated(Feature::EXEC_PUT_PIN))?;
         let route = self.take_placed(&h.request_id).unwrap_or(RouteTry::FIRST);
         let target = px::target_identity::Kind::Put(px::PutTarget {
             bucket,
@@ -1686,6 +1742,7 @@ impl ExecClient {
             tags: metadata.tags,
             // S4.6 slice 3: the token the capability's io fingerprint names; storage compares the two before opening it
             lock_token: metadata.lock_token,
+            expected_head,
         });
         self.begin_stream(
             h,
@@ -4825,6 +4882,55 @@ mod abandoned_stream_slot_tests {
         assert!(
             matches!(held, Held::Lost(SessionError::Local(_))),
             "the session was retired: {held:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod put_pin_tests {
+    use super::*;
+    use nv_stx_metadata::lb_adapter::EvaluatedSelection;
+    use px::put_target::ExpectedHead;
+
+    /// (S4.7 folder ACL slice B) Both halves of `PutTarget.expected_head`:
+    /// - ALLOW: no pin is no field, on either session (byte-identical to before); a version pin is its 16 bytes and "no
+    ///   version" is `expected_none = true` on a session with bit 25;
+    /// - DENY: a pin on a session without bit 25 is the retryable `AUZ_DEPENDENCY_UNAVAILABLE`, never sent unpinned.
+    #[test]
+    fn s47_folder_put_the_pin_is_carried_only_where_negotiated() {
+        let g =
+            nv_stx_types::id::InternalGenerationId::from_bytes([0x5A; 16]).expect("a generation");
+        for negotiated in [true, false] {
+            assert_eq!(put_pin(None, negotiated).expect("no pin"), None);
+        }
+        assert_eq!(
+            put_pin(Some(EvaluatedSelection::Version(g)), true).expect("pinned"),
+            Some(ExpectedHead::ExpectedGeneration(vec![0x5A; 16]))
+        );
+        assert_eq!(
+            put_pin(Some(EvaluatedSelection::NoVersion), true).expect("pinned"),
+            Some(ExpectedHead::ExpectedNone(true))
+        );
+        for pin in [
+            EvaluatedSelection::Version(g),
+            EvaluatedSelection::NoVersion,
+        ] {
+            let refused = put_pin(Some(pin), false).expect_err("never sent unpinned");
+            assert_eq!(refused.code, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE);
+            assert_eq!(refused.rule, PUT_PIN_UNNEGOTIATED);
+            // CompleteTarget's pin by the same rules (bit 25 carries both)
+            let refused = complete_pin(Some(pin), false).expect_err("never sent unpinned");
+            assert_eq!(refused.code, nv_stx_errors::auz::AUZ_DEPENDENCY_UNAVAILABLE);
+        }
+        use px::complete_target::ExpectedHead as Complete;
+        assert_eq!(complete_pin(None, false).expect("no pin"), None);
+        assert_eq!(
+            complete_pin(Some(EvaluatedSelection::Version(g)), true).expect("pinned"),
+            Some(Complete::ExpectedGeneration(vec![0x5A; 16]))
+        );
+        assert_eq!(
+            complete_pin(Some(EvaluatedSelection::NoVersion), true).expect("pinned"),
+            Some(Complete::ExpectedNone(true))
         );
     }
 }

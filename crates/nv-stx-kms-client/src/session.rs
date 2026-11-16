@@ -19,11 +19,16 @@
 //!
 //! 5. (WP-M0-20 task 4c slice 2a) [`KmsSession::issue_dek_batch`] and [`KmsSession::unwrap_deks`]: pool-mode DEKs
 //!    (SEAM-15 §3.6 mode 2), landed in the caller's [`DekArena`] ([`crate::pool`]).
+//! 6. (S4.12b C2b-1) [`KmsSession::acquire_working_key`]: a mode-1 (`leased-working-key`) lease and its working key,
+//!    landed in a locked slot of the purpose's length ([`crate::secret::WorkingKey`]); [`KmsSession::acquire`] refuses
+//!    mode 1 before any frame.
+//! 7. (S4.3) [`KmsSession::rewrap_envelopes`]: same-profile rewrap of record envelopes to a later key version inside
+//!    the KMS; the answer carries new WRAPPED_DEK values only, never a DEK, so it is never read as a secret frame.
 //!
 //! Frames go through `nv_stx_kms_proto::frame` (header checked before the body is read). A `SECRET_BODY` frame is
-//! refused before its body is read except as the answer to `IssueDekBatch` or `UnwrapDeks`, whose body is read into a
-//! locked buffer and whose DEKs are copied into arena slots taken before the request was sent (SEAM-15 INV-KEY-12).
-//! `leased-working-key` is still not requested (a working key's consumer arrives later). Any failure past the filter
+//! refused before its body is read except as the answer to `IssueDekBatch`, `UnwrapDeks` or a mode-1 `AcquireLease`,
+//! whose body is read into a locked buffer and whose keys are copied into slots taken before the request was sent
+//! (SEAM-15 INV-KEY-12). Any failure past the filter
 //! and the local checks leaves the session unusable; the caller opens a new one.
 
 use std::io::{self, Read, Write};
@@ -41,10 +46,10 @@ use nv_stx_kms_proto::envelope::KeyContext;
 use nv_stx_kms_proto::frame::{
     ALPN, DEFAULT_MAX_BODY, Flags, FrameError, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
-use nv_stx_kms_proto::keyref::KeyDomain;
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, TransportMismatch};
 use nv_stx_kms_proto::messages::{
-    self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN,
+    self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN, working_key_len,
 };
 use nv_stx_kms_proto::registry::{
     KeyOps, KeyPurpose, KeyStatus, KmsClientRole, ReleaseMode, TransportProfile,
@@ -59,8 +64,8 @@ use rustls::{ClientConnection, StreamOwned};
 use crate::KeyError;
 use crate::filter::{ClientRoleFilter, FilterError, LbKeyPath};
 use crate::lease::{GrantFacts, Lease, LeaseRequest, MonoInstant};
-use crate::pool::{DekBatch, UnwrapRequest, Unwrapped};
-use crate::secret::{Dek, DekArena, SecretArena};
+use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
+use crate::secret::{Dek, DekArena, SecretArena, WorkingKey, land_working_key, working_key_slot};
 
 /// The name the colocated client dials (SEAM-12 `kms.local`). Never the KMS's identity: the pinned-URI verifier
 /// ignores it.
@@ -448,6 +453,10 @@ impl KmsSession {
         self.filter
             .check(req.domain.purpose(), req.ops)
             .map_err(filter_refusal)?;
+        // a mode-1 grant carries a working key: only acquire_working_key reads it into a locked slot
+        if req.mode == ReleaseMode::LeasedWorkingKey {
+            return Err(ClientError::Key(KeyError::ModeNotSupported));
+        }
         if !self.usable {
             return Err(ClientError::Unusable);
         }
@@ -457,6 +466,65 @@ impl KmsSession {
             close(&mut self.tls);
         }
         r
+    }
+
+    /// `AcquireLease` in mode 1 (`leased-working-key`, SEAM-15 §3.13): the lease and its working key, landed in a
+    /// locked slot of exactly the purpose's length taken before the request is sent. The answer is the only
+    /// `AcquireLease` answer read as a `SECRET_BODY` frame. The deadline is anchored as for [`KmsSession::acquire`];
+    /// the key is the caller's to drop when the lease ends.
+    ///
+    /// # Errors
+    /// Before any frame: the role filter's refusal; [`KeyError::ModeNotSupported`] for a request in another mode;
+    /// [`KeyError::SecretMemory`] when no locked slot can be had (the session stays usable). After: a refusal
+    /// ([`ClientError::Refused`]: `MODE_NOT_PERMITTED` when export is not permitted, `KEY_REVOKED` for a revoked
+    /// version), a grant that does not answer `req` or carries no working key of the right length, a stale
+    /// authority, or a failed session; each leaves the session unusable.
+    pub fn acquire_working_key(
+        &mut self,
+        req: &mut LeaseRequest,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        clock: &dyn MonotonicClock,
+    ) -> Result<(Lease, WorkingKey), ClientError> {
+        // SEAM-15 INV-KEY-09: the role filter first; a refused request never reaches the wire
+        self.filter
+            .check(req.domain.purpose(), req.ops)
+            .map_err(filter_refusal)?;
+        if req.mode != ReleaseMode::LeasedWorkingKey {
+            return Err(ClientError::Key(KeyError::ModeNotSupported));
+        }
+        let len = working_key_len(req.domain.purpose())
+            .ok_or(ClientError::Key(KeyError::ModeNotSupported))?;
+        // SEAM-15 INV-KEY-12: the key's locked slot exists before the request leaves
+        let slot = working_key_slot(len).map_err(|_| ClientError::Key(KeyError::SecretMemory))?;
+        let body = wire::request::Body::AcquireLease(wire::AcquireLease::new(
+            &req.domain,
+            &req.selector,
+            req.ops,
+            req.mode,
+            req.requested_ttl_ms,
+            "",
+        ));
+        self.guarded(|s| {
+            let request_id = req.request_id.as_bytes().to_vec();
+            let (mut resp, anchor) = s.call_secret(
+                Method::AcquireLease,
+                request_id,
+                body,
+                trace_context,
+                Some((&mut *req, clock)),
+            )?;
+            let anchor = anchor.ok_or(ClientError::Unexpected("anchor"))?;
+            let g = resp
+                .lease_grant_mut()
+                .ok_or(ClientError::Unexpected("LeaseGrant"))?;
+            let facts = s.check_grant(req, g, true)?;
+            let key = g
+                .take_working_key()
+                .ok_or(ClientError::Unexpected("grant.material"))?;
+            let key = land_working_key(slot, &key)
+                .ok_or(ClientError::Unexpected("grant.material.length"))?;
+            Ok((Lease::from_grant(facts, req.requested_ttl_ms, anchor), key))
+        })
     }
 
     fn acquire_once(
@@ -525,6 +593,19 @@ impl KmsSession {
         trace_context: [u8; TRACE_CONTEXT_LEN],
         anchor: Option<(&mut LeaseRequest, &dyn MonotonicClock)>,
     ) -> Result<(wire::Response, Option<MonoInstant>), ClientError> {
+        self.call(method, request_id, body, trace_context, anchor, true)
+    }
+
+    /// [`Self::call_secret`], with a `SECRET_BODY` answer refused before its body is read unless `secret_ok`.
+    fn call(
+        &mut self,
+        method: Method,
+        request_id: Vec<u8>,
+        body: wire::request::Body,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        anchor: Option<(&mut LeaseRequest, &dyn MonotonicClock)>,
+        secret_ok: bool,
+    ) -> Result<(wire::Response, Option<MonoInstant>), ClientError> {
         let stream = self.next_stream;
         self.next_stream = stream
             .checked_add(2)
@@ -542,7 +623,7 @@ impl KmsSession {
         let anchor = anchor.map(|(req, clock)| req.mark_sent(MonoInstant::now(clock)));
         self.tls.write_all(frame.wire())?;
         self.tls.flush()?;
-        let resp = match self.recv_frame(true)? {
+        let resp = match self.recv_frame(secret_ok)? {
             (h, Message::Response(r)) if h.stream_id == stream => r,
             (_, Message::SessionError(e)) => return Err(ClientError::SessionClosed(e.status)),
             _ => return Err(ClientError::Unexpected("RESPONSE")),
@@ -741,6 +822,87 @@ impl KmsSession {
                 });
             }
             Ok(out)
+        })
+    }
+
+    /// `RewrapEnvelopes` (SEAM-15 §3.13; SEAM-22 §3.10 "Same-profile rewrap"): each record envelope's DEK moved by the
+    /// KMS to version `to` of its key; one outcome per item, in order: the new WRAPPED_DEK value (stored by the caller
+    /// as a SEAM-03 superseding envelope with the record's unchanged KEY_CONTEXT) or the KMS's refusal status. No DEK
+    /// reaches the client: a `SECRET_BODY` answer is refused before its body is read.
+    ///
+    /// # Errors
+    /// Before any frame: the role filter's refusal (`WRAP | UNWRAP`), [`ClientError::Frame`] for 0 or more than 64
+    /// items or an envelope out of bounds. After: a refusal ([`ClientError::Refused`]), an answer with another number
+    /// of outcomes ([`ClientError::Unexpected`]), or a failed session; each leaves the session unusable.
+    pub fn rewrap_envelopes(
+        &mut self,
+        domain: KeyDomain,
+        to: KeyVersion,
+        items: &[RewrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<Rewrapped>, ClientError> {
+        let ops = KeyOps::WRAP.union(KeyOps::UNWRAP);
+        self.filter
+            .check(domain.purpose(), ops)
+            .map_err(filter_refusal)?;
+        let body = wire::RewrapEnvelopes {
+            domain: {
+                let mut w = nv_stx_types::canon::Writer::new();
+                nv_stx_types::canon::Cbe::encode(&domain, &mut w);
+                w.into_bytes()
+            },
+            to_version: to.get(),
+            items: items
+                .iter()
+                .map(|i| wire::RewrapItem {
+                    key_context: i.key_context.to_vec(),
+                    wrapped_dek_value: i.wrapped_dek_value.clone(),
+                })
+                .collect(),
+        };
+        wire::Body::check(&body)?;
+        // a fresh request ID from the OS generator (SEAM-15 INV-KEY-07); the call is safe to repeat
+        let request_id = LeaseRequest::new(
+            domain,
+            KeySelector::CurrentForWrite,
+            ops,
+            ReleaseMode::PrewrappedPool,
+            1,
+        )
+        .map_err(ClientError::Key)?
+        .request_id();
+        self.guarded(|s| {
+            // SEAM-15 INV-KEY-12: this answer never carries key material, so a secret frame is refused unread
+            let (resp, _) = s.call(
+                Method::RewrapEnvelopes,
+                request_id.as_bytes().to_vec(),
+                wire::request::Body::RewrapEnvelopes(body),
+                trace_context,
+                None,
+                false,
+            )?;
+            let result = resp
+                .rewrapped_envelopes()
+                .ok_or(ClientError::Unexpected("RewrapEnvelopesResult"))?;
+            if result.items.len() != items.len() {
+                return Err(ClientError::Unexpected("rewrapped.count"));
+            }
+            result
+                .items
+                .iter()
+                .map(|item| match &item.outcome {
+                    Some(wire::rewrapped_envelope::Outcome::WrappedDekValue(w)) => {
+                        Ok(Ok(w.clone()))
+                    }
+                    Some(wire::rewrapped_envelope::Outcome::Status(code)) => {
+                        Ok(Err(u8::try_from(*code)
+                            .ok()
+                            .and_then(KeyStatus::from_code)
+                            .ok_or(ClientError::Unexpected("rewrapped.status"))?))
+                    }
+                    None => Err(ClientError::Unexpected("rewrapped.outcome")),
+                })
+                .collect()
         })
     }
 

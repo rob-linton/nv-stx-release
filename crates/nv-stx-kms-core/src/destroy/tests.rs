@@ -101,6 +101,7 @@ fn allow(phase: DestroyPhase) -> DestroyFacts {
         clearance: Some(clearance_for(key())),
         data_backup_dependencies: 0,
         retained_kms_backups: 0,
+        tagged_descriptor_refs: None,
         // the last lease's bound is one second before the request
         leases_possibly_live_until: Some(UnixMillis::from_millis(T0 - 1_000)),
         requester: requester(),
@@ -497,5 +498,41 @@ fn the_lowest_failing_guard_is_reported() {
         break_guard(&mut f, phase, 8);
         break_guard(&mut f, phase, 3);
         assert_eq!(refused(phase, &f, 3, "KMS_BACKUP_DEPENDENCY").guard(), 3);
+    }
+}
+
+// ---- S4.12b C2b-1: a manifest-auth version keying stored v2 stripe descriptors -------------------------------
+
+fn manifest_auth_key() -> KeyRef {
+    let k = key();
+    let domain = KeyDomain::new(
+        *k.domain().scope(),
+        k.domain().security_domain(),
+        KeyPurpose::ManifestAuth,
+    )
+    .unwrap();
+    KeyRef::new(*k.authority(), domain, *k.key_id(), k.version())
+}
+
+/// DENY: a manifest-auth version is not destroyed while v2 descriptors reference it, nor while no count is available
+/// (guard 3, `KMS_RETENTION_BLOCKED`), at every phase; ALLOW: with a count of 0 every guard passes, and the count is
+/// ignored for another purpose.
+#[test]
+fn a_manifest_auth_version_is_not_destroyed_while_v2_descriptors_reference_it() {
+    for phase in PHASES {
+        let mut f = allow(phase);
+        f.key = manifest_auth_key();
+        f.clearance = Some(clearance_for(f.key));
+        for refs in [None, Some(1), Some(u64::MAX)] {
+            f.tagged_descriptor_refs = refs;
+            let r = refused(phase, &f, 3, "KMS_RETENTION_BLOCKED");
+            assert_eq!(r, DestroyRefusal::DescriptorReferences(refs), "{phase:?}");
+        }
+        f.tagged_descriptor_refs = Some(0);
+        assert_eq!(evaluate(phase, &f), Ok(()), "{phase:?}");
+        // an object-record version never reads the count
+        let mut g = allow(phase);
+        g.tagged_descriptor_refs = Some(7);
+        assert_eq!(evaluate(phase, &g), Ok(()), "{phase:?}");
     }
 }

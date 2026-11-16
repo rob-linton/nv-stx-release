@@ -95,6 +95,7 @@ fn a_valid_file_with_two_profiles_parses() {
             ca_file: Some("/etc/nv-stx/lab-mk.pem".into()),
             pin: None,
             output: Some(Output::Json),
+            ssm_helper: None,
         })
     );
     assert_eq!(
@@ -105,6 +106,7 @@ fn a_valid_file_with_two_profiles_parses() {
             ca_file: None,
             pin: Some([0xab; 32]),
             output: None,
+            ssm_helper: None,
         })
     );
     assert_eq!(parse_config("version = 1\n").unwrap(), Config::default());
@@ -148,7 +150,14 @@ fn a_bad_file_is_refused_naming_the_key_never_the_value() {
             "profiles.lab.ca_file is required for authority node",
             "https://h:1",
         ),
-        (format!("version = 1\n{P}output = \"yaml-value\"\n"), "profiles.lab.output must be table or json", "yaml-value"),
+        // S2.19 slice 2: agent (the default) and raw join table and json
+        (format!("version = 1\n{P}output = \"yaml-value\"\n"), "profiles.lab.output must be agent, table, json or raw", "yaml-value"),
+        // S2.19 slice 2 (D3): the SSM helper is an absolute path, so it never depends on the working directory
+        (
+            format!("version = 1\n{P}ssm_helper = \"bin/ssm-value.py\"\n"),
+            "profiles.lab.ssm_helper must be an absolute path",
+            "ssm-value",
+        ),
         // S7-R1 as amended (review MED-2): the trust anchor never depends on the working directory
         (
             format!("version = 1\n{}", P.replace("/c.pem", "mgmt-ca-value.pem")),
@@ -220,7 +229,8 @@ fn selection_by_flag_default_and_explicit_overrides() {
             443,
             Path::new("/other.pem"),
             Some(state.join("other.token").as_path()),
-            Output::Table,
+            // S2.19 slice 2 (D1): a profile without `output` and no flag resolve to `agent`, the default
+            Output::Agent,
             &Command::NodeFootprint
         )
     );
@@ -640,9 +650,9 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
         );
         (code, o)
     };
-    // no file: an empty list
+    // no file: an empty list (S2.19 slice 2: the table is asked for; `agent` is the default)
     assert_eq!(
-        call(&["profile", "list"]),
+        call(&["profile", "list", "--output", "table"]),
         (0, "NAME  AUTHORITY  ENDPOINT  DEFAULT\n".to_owned())
     );
 
@@ -653,7 +663,7 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
         .display()
         .to_string();
     assert_eq!(
-        call(&["profile", "list"]),
+        call(&["profile", "list", "--output", "table"]),
         (
             0,
             "NAME       AUTHORITY  ENDPOINT                 DEFAULT\n\
@@ -683,10 +693,13 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
          TOKEN-FILE  {tok}\n\
          TOKEN       present\n"
     );
-    assert_eq!(call(&["profile", "show", "lab"]), (0, lab.clone()));
-    assert_eq!(call(&["profile", "show"]), (0, lab));
     assert_eq!(
-        call(&["profile", "show", "console-1"]),
+        call(&["profile", "show", "lab", "--output", "table"]),
+        (0, lab.clone())
+    );
+    assert_eq!(call(&["--output", "table", "profile", "show"]), (0, lab));
+    assert_eq!(
+        call(&["profile", "show", "console-1", "--output", "table"]),
         (
             0,
             format!(
