@@ -252,5 +252,8 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-#[cfg(all(test, feature = "provider-cp-015"))]
+// the CP-015 admission half (`#[cfg(test)]` right above the declaration: check-layers and the pools test read it
+// to class the file test-only)
+#[cfg(feature = "provider-cp-015")]
+#[cfg(test)]
 mod tests;

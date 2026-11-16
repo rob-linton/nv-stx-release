@@ -981,7 +981,17 @@ fn s16_the_role_starts_from_the_current_json_the_writer_installs() {
     assert_eq!(read, gen4);
     let c4 = parse_t(&read).expect("the role starts from the written file");
     #[cfg(not(feature = "bed-file-identity"))]
-    assert_eq!(load(&current).expect("load"), c4);
+    {
+        // S4.13 slice 2: `load` also records where the agent's admitted-native document is, beside the path it read
+        #[cfg(feature = "provider-cp-015")]
+        let want = StorageConfig {
+            admitted_native: Some(d.join(nv_stx_config::admitted_native::FILE_NAME)),
+            ..c4.clone()
+        };
+        #[cfg(not(feature = "provider-cp-015"))]
+        let want = c4.clone();
+        assert_eq!(load(&current).expect("load"), want);
+    }
     let mut v5 = values("s16");
     v5["pools"] = json!(["/mnt/nvme1"]);
     let gen5 =
