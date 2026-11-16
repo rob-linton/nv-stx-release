@@ -256,6 +256,9 @@ pub(crate) struct Genesis {
     /// (S4.15 MV-a; needs `software`) After the manifest-auth entries, the genesis namespace's `metadata-value` domain
     /// ([`MetadataValueFixture`]) in [`METADATA_VALUE_ENTRIES`] more entries (its working key is never revoked).
     pub(crate) metadata_value: bool,
+    /// The domain's namespace scope, (tenant, namespace), when a caller pins it (S4.12b C2b-2: storage's route test
+    /// admits one fixed namespace); `None`, every other caller: a fresh random scope.
+    pub(crate) scope: Option<([u8; 16], [u8; 16])>,
 }
 
 /// The entries a [`Genesis::metadata_value`] genesis adds: the `metadata-value` policy, its KEK lineage and version 1,
@@ -277,6 +280,7 @@ pub(crate) const DEV: Genesis = Genesis {
     manifest_auth: false,
     rotated: false,
     metadata_value: false,
+    scope: None,
 };
 
 /// The entries a `manifest_auth` genesis adds: the domain's policy, the KEK lineage and version, the working-key
@@ -388,9 +392,10 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         &manifest.to_cbe_bytes().unwrap(),
         0o600,
     );
+    let (tenant, namespace) = g.scope.unwrap_or_else(|| (random16(), random16()));
     let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(random16()).unwrap(),
-        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(namespace).unwrap(),
     };
     let mut f = Fixture {
         authority: authority_id.0,
