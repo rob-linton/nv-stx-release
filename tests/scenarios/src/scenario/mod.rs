@@ -105,6 +105,10 @@
 //! request, and needs no `actor` when `[[actor]]` is declared. A negative `put` wrote nothing, so `same-as-put` never
 //! names one.
 //!
+//! `expect.retry_after = true | false`, optional on every S3 step (`lock` and `put` included) and refused on `mgmt`:
+//! the answer must carry a `Retry-After` header (`true`) or none (`false`). It tells two refusals with the same status
+//! and `<Code>` apart where the renderer sends `Retry-After` for one kind only.
+//!
 //! [`run`] executes a scenario against a real S3 endpoint and builds its `nv-stx.evidence.run.v1` record.
 
 pub mod run;
@@ -382,6 +386,9 @@ pub struct Expect {
     /// `mgmt` only: JSON Pointer -> the value the answer holds there (with placeholders).
     #[serde(default)]
     pub json: BTreeMap<String, String>,
+    /// S3 steps only: the answer carries a `Retry-After` header (`true`) or none (`false`); absent, not checked.
+    #[serde(default)]
+    pub retry_after: Option<bool>,
 }
 
 /// What a GET's body must be.
@@ -1003,6 +1010,11 @@ fn mgmt_errors(n: usize, s: &Step, e: &mut Vec<String>) {
             ));
         }
     }
+    if x.retry_after.is_some() {
+        e.push(format!(
+            "step {n}: `expect.retry_after` is for S3 steps, not mgmt"
+        ));
+    }
     if let Some(p) = &x.pointer
         && !valid_pointer(p)
     {
@@ -1281,5 +1293,44 @@ expect = { status = 200, body = "same-as-put" }
         assert!(!valid_element("") && !valid_element("1A") && !valid_element("a-b"));
         assert!(!valid_element(&"a".repeat(65)));
         assert!(valid_header_text("a b ~") && !valid_header_text("") && !valid_header_text("a\nb"));
+    }
+
+    /// `expect.retry_after` parses on S3 steps (lock, put and get) and is absent by default; DENY: refused on mgmt.
+    #[test]
+    fn retry_after_parses_on_s3_steps_and_is_refused_on_mgmt() {
+        let sc = parse(&format!(
+            r#"{ACQUIRE}
+[[step]]
+op       = "lock"
+lock     = "acquire"
+key      = "k"
+expect   = {{ status = 409, retry_after = true }}
+negative = {{ paired_positive = "acq", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }}
+
+[[step]]
+op     = "put"
+key    = "k"
+size   = 1
+expect = {{ status = 200, retry_after = false }}
+
+[[step]]
+op  = "get"
+key = "k"
+"#
+        ))
+        .unwrap();
+        let ra = |i: usize| sc.steps[i].expect.as_ref().and_then(|x| x.retry_after);
+        assert_eq!(
+            (ra(0), ra(1), ra(2), ra(3)),
+            (None, Some(true), Some(false), None)
+        );
+        refused(
+            "[[step]]\nop = \"mgmt\"\nmethod = \"GET\"\npath = \"/v1/x\"\nexpect = { status = 503, retry_after = true }\n",
+            "step 1: `expect.retry_after` is for S3 steps, not mgmt",
+        );
+        refused(
+            "[[step]]\nop = \"get\"\nkey = \"k\"\nexpect = { retry_after = \"yes\" }\n",
+            "not a valid",
+        );
     }
 }

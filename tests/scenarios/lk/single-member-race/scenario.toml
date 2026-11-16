@@ -10,9 +10,12 @@
 #
 # Guards, as main renders them: LK_LOCK_HELD (kind lock_conflict) and LK_FENCED (kind fenced) have no per-code `s3`
 # override in schemas/errors/lk.v1.toml, so both render their kind default from schemas/errors/s3-mapping.v1.toml
-# (crates/nv-stx-errors/src/generated/s3_mapping.rs): 409 OperationAborted, the first with `Retry-After`, the second
-# without. Neither is in CP-021's `x-nv-stx-error-code` exposed list (providers/cp-021-s3/src/adapter.rs
-# `EXPOSED_CODES`), so the wire's <Code> cannot tell the two apart; which one refused is in the lb's log.
+# (crates/nv-stx-errors/src/generated/s3_mapping.rs): 409 OperationAborted for both. Neither is in CP-021's
+# `x-nv-stx-error-code` exposed list (providers/cp-021-s3/src/adapter.rs `EXPOSED_CODES`), so <Code> cannot tell them
+# apart; `Retry-After` does (`expect.retry_after`). schemas/errors/s3-mapping.v1.toml:102 gives lock_conflict
+# `retry_after = "always"` and :120 gives fenced `"never"`; CP-021's `render_error` applies the rule at
+# providers/cp-021-s3/src/adapter.rs:1999-2003 (`Never` -> no header whatever the hint; `Always` -> the hint, else 1 s)
+# and adds the header at :2008. So LK_LOCK_HELD answers carry `Retry-After` and LK_FENCED answers never do.
 #   - acquire by `b` while `a` holds it: LK_LOCK_HELD (crates/nv-stx-locks/src/writer.rs `acquire`)
 #   - PUT by `b` without a token: LK_LOCK_HELD (crates/nv-stx-metadata/src/records/writer_lock.rs `publish_refusal`,
 #     SEAM-06 §3.9 rows 5-6)
@@ -54,7 +57,7 @@ id       = "b-acquire-held"
 op       = "lock"
 lock     = "acquire"
 key      = "scenarios/lk/single-member-race/object-1"
-expect   = { status = 409 }
+expect   = { status = 409, retry_after = true }
 negative = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
 
 # 4. a writes under its token (before b's PUT, so that the PUT's refusal pairs with an earlier positive)
@@ -73,7 +76,7 @@ id       = "b-put-no-token"
 op       = "put"
 key      = "scenarios/lk/single-member-race/object-1"
 size     = 4096
-expect   = { status = 409 }
+expect   = { status = 409, retry_after = true }
 negative = { paired_positive = "a-put", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "deliberate-omission" }
 
 # 5. b's break of the fresh lock is refused: storage's sight of it is younger than the orphan delay (INV-LK-36)
@@ -85,7 +88,7 @@ lock             = "break"
 key              = "scenarios/lk/single-member-race/object-1"
 expected_counter = "{a_counter}"
 reason           = "s5.12 scenario: break of a fresh lock"
-expect           = { status = 409 }
+expect           = { status = 409, retry_after = true }
 negative         = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
 
 # 6. a is paused: no heartbeat for longer than the 60 s orphan delay, counted from b's refused break
@@ -114,7 +117,7 @@ op         = "put"
 key        = "scenarios/lk/single-member-race/object-1"
 size       = 8192
 lock_token = "{a_token}"
-expect     = { status = 409 }
+expect     = { status = 409, retry_after = false }
 negative   = { paired_positive = "a-put", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
 
 # ... and the key still holds the bytes of step 4 (a refused put is never `same-as-put`)
@@ -133,7 +136,7 @@ op         = "lock"
 lock       = "heartbeat"
 key        = "scenarios/lk/single-member-race/object-1"
 lock_token = "{a_token}"
-expect     = { status = 409 }
+expect     = { status = 409, retry_after = false }
 negative   = { paired_positive = "a-acquire", pairing = "denied-vs-permitted-same-fixture", guard = "OperationAborted", falsified_by = "known-invalid" }
 
 # 10. b acquires anew (a new counter) and writes under its token; the key returns b's bytes

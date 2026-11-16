@@ -53,7 +53,9 @@
 //! INV-S3-25: an unsigned `x-nv-stx-*` header is refused before lookup); a placeholder with no value sends nothing
 //! and is `HarnessFailure` ([`StepResult::NotSent`]). A lock step answered as expected takes each `save` from the
 //! answer's `<WriterLockResult>` element of that name, else `ProductFailure`. `steps.json.raw` records the names a
-//! `save` set, never a token or any other filled value. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
+//! `save` set, never a token or any other filled value. On any S3 step, `expect.retry_after` is checked once the
+//! status and guard (or body) held: a `Retry-After` header present when it says `false`, or absent when `true`, is
+//! `ProductFailure`. Wait steps (`op = "wait"`) sleep `ms` and record no assertion.
 //!
 //! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
 //! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
@@ -293,6 +295,11 @@ pub struct StepReport {
     /// A `lock` step's operation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock: Option<&'static str>,
+    /// `expect.retry_after`, and whether the answer carried `Retry-After` (S3 steps that got an answer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_retry_after: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_retry_after: Option<bool>,
 }
 
 /// One cleanup `DELETE`, a line of `steps.json.raw`'s `cleanup`.
@@ -499,6 +506,8 @@ struct Answer {
     code: Option<String>,
     /// The body's first [`ERROR_BODY_KEPT`] bytes (a `<WriterLockResult>`, an error document).
     head: Vec<u8>,
+    /// The answer carries a `Retry-After` header.
+    retry_after: bool,
 }
 
 /// Why a step got no answer.
@@ -643,6 +652,7 @@ async fn talk(
         not_implemented,
         code,
         head: kept,
+        retry_after: http1::header(&r.headers, "retry-after").is_some(),
     })
 }
 
@@ -770,6 +780,20 @@ fn judge_negative(
             )),
             a.code.clone(),
         ),
+    }
+}
+
+/// `expect.retry_after` against the answer: why it does not hold, or `None` (also when the step names none).
+fn retry_after_mismatch(want: Option<bool>, a: &Answer) -> Option<String> {
+    match want {
+        Some(w) if w != a.retry_after => Some(format!(
+            "status {} {}: Retry-After {}, expected {}",
+            a.status,
+            a.code.as_deref().unwrap_or("(no error code)"),
+            if a.retry_after { "present" } else { "absent" },
+            if w { "present" } else { "absent" }
+        )),
+        _ => None,
     }
 }
 
@@ -1001,6 +1025,7 @@ async fn mgmt_step(
                 not_implemented: false,
                 code,
                 head: Vec::new(),
+                retry_after: false,
             };
             let (result, detail, observed) = judge_negative(r.expected_status, &neg.guard, &answer);
             r.observed_guard = observed;
@@ -1120,6 +1145,8 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             observed_pointers: Vec::new(),
             saved: Vec::new(),
             lock: s.lock.map(LockAction::as_str),
+            expected_retry_after: s.expect.as_ref().and_then(|x| x.retry_after),
+            observed_retry_after: None,
         })
         .collect();
     // the placeholder values: `--var`, then each `save`
@@ -1188,6 +1215,13 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                             (result, detail)
                         }
                     };
+                    // `expect.retry_after`, once the status and guard (or body) held
+                    if result == StepResult::AsExpected
+                        && let Some(d) = retry_after_mismatch(r.expected_retry_after, &a)
+                    {
+                        result = StepResult::Mismatch;
+                        detail = Some(d);
+                    }
                     // a lock step's saves come from the answer it was judged on (a negative one saves nothing)
                     if result == StepResult::AsExpected && s.op == Op::Lock && !s.save.is_empty() {
                         match lock_saves(s, &a.head) {
@@ -1203,6 +1237,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
                     }
                     r.observed_status = Some(a.status);
                     r.observed_body_bytes = Some(a.body_bytes);
+                    r.observed_retry_after = Some(a.retry_after);
                     r.result = result;
                     r.detail = detail;
                 }
@@ -1671,5 +1706,64 @@ mod tests {
                 (409, "OperationAborted")
             );
         }
+    }
+
+    fn answer(status: u16, retry_after: bool) -> Answer {
+        Answer {
+            status,
+            body_bytes: 0,
+            body_sha256: [0; 32],
+            not_implemented: false,
+            code: Some("OperationAborted".to_owned()),
+            head: Vec::new(),
+            retry_after,
+        }
+    }
+
+    /// `expect.retry_after`: ALLOW when the header's presence is the expected one or none is expected; DENY when a
+    /// lock_conflict-style answer (header present) meets `false`, or a fenced-style one (absent) meets `true`.
+    #[test]
+    fn retry_after_is_asserted() {
+        assert_eq!(retry_after_mismatch(None, &answer(409, true)), None);
+        assert_eq!(retry_after_mismatch(None, &answer(409, false)), None);
+        assert_eq!(retry_after_mismatch(Some(true), &answer(409, true)), None);
+        assert_eq!(retry_after_mismatch(Some(false), &answer(409, false)), None);
+        assert_eq!(
+            retry_after_mismatch(Some(false), &answer(409, true)).as_deref(),
+            Some("status 409 OperationAborted: Retry-After present, expected absent")
+        );
+        assert_eq!(
+            retry_after_mismatch(Some(true), &answer(409, false)).as_deref(),
+            Some("status 409 OperationAborted: Retry-After absent, expected present")
+        );
+    }
+
+    /// The race scenario tells lock_conflict (LK_LOCK_HELD, `Retry-After` always) from fenced (LK_FENCED, never).
+    #[test]
+    fn the_lk_race_scenario_tells_held_from_fenced() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("lk/single-member-race/scenario.toml");
+        let sc = Scenario::load(&path).unwrap();
+        let got: Vec<(&str, Option<bool>)> = sc
+            .steps
+            .iter()
+            .filter(|s| s.negative.is_some())
+            .map(|s| {
+                (
+                    s.id.as_deref().unwrap(),
+                    s.expect.as_ref().and_then(|x| x.retry_after),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("b-acquire-held", Some(true)),
+                ("b-put-no-token", Some(true)),
+                ("b-break-fresh", Some(true)),
+                ("a-put-stale", Some(false)),
+                ("a-heartbeat-stale", Some(false)),
+            ]
+        );
     }
 }
