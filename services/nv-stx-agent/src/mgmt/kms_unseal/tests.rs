@@ -568,3 +568,257 @@ fn unseal_share_deny_a_supervisor_socket_peer_that_is_not_the_kms_account_receiv
         "the impostor received a packet"
     );
 }
+
+/// Every `kms.unseal.share_submitted` record the host journal holds, oldest first: its exact bytes and the decoded event.
+fn unseal_records(
+    h: &Arc<ClaimHost>,
+) -> Vec<(Vec<u8>, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    h.store
+        .audit_records(None, 10_000)
+        .unwrap()
+        .records
+        .into_iter()
+        .filter_map(|(_, bytes)| {
+            let ev = nv_stx_telemetry::audit::decode(&bytes)
+                .ok()?
+                .event()
+                .clone();
+            (ev.kind_code == nv_stx_telemetry::audit::kinds::KMS_UNSEAL_SHARE_SUBMITTED)
+                .then_some((bytes, ev))
+        })
+        .collect()
+}
+
+/// The record's details member.
+fn unseal_details(
+    ev: &nv_stx_telemetry::audit::proto::AuditEvent,
+) -> nv_stx_telemetry::audit::proto::KmsUnsealShareSubmitted {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(Details::KmsUnsealShareSubmitted(m)) => m.clone(),
+        other => panic!("not the unseal details: {other:?}"),
+    }
+}
+
+/// The administrator account's principal, from the store (an oracle beside the session).
+fn admin_principal(h: &Arc<ClaimHost>) -> Vec<u8> {
+    h.store
+        .accounts()
+        .unwrap()
+        .iter()
+        .find(|a| a.login.as_str() == "admin")
+        .unwrap()
+        .record
+        .principal_id
+        .as_bytes()
+        .to_vec()
+}
+
+/// Whether any window of 4 consecutive share bytes occurs in `bytes`, raw or as lowercase hex in its text.
+fn holds_a_share_window(bytes: &[u8], share: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes).to_lowercase();
+    share.windows(4).any(|w| {
+        let hex: String = w.iter().map(|b| format!("{b:02x}")).collect();
+        bytes.windows(4).any(|b| b == w) || text.contains(&hex)
+    })
+}
+
+/// ALLOW (XO ruling on #2723; SEAM-22 §3.14; SEAM-18 INV-TEL-02): an accepted submission writes exactly one J1
+/// `kms.unseal.share_submitted` record before its 200: actor the administrator's principal (checked against the account
+/// store) with its session, action 116 (the registry row's audit_code), outcome succeeded, the request ID set, details
+/// outcome 1 (accepted) with the KMS's held 1 of threshold 3, sealed. DENY on the same host first: a refused caller
+/// (read-only) writes no record and sends nothing.
+#[test]
+fn unseal_share_allow_an_accepted_submission_writes_exactly_one_audit_record() {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    let d = tmp("audit-allow");
+    let rec = Recorder::answering(Ok(progress(1, 3, SealState::Sealed, UnsealRefusal::None)));
+    let h = host(&d.0, Some(rec.clone() as Arc<dyn KmsUnseal>));
+    let c = callers(&h);
+    let (status, _) = ask(&h, &post(Some(&c.read_only), &share()));
+    assert_eq!(status, 403);
+    assert!(
+        unseal_records(&h).is_empty(),
+        "a refused caller is not a submission"
+    );
+    assert!(rec.seen().is_empty());
+    let (status, body) = ask(&h, &post(Some(&c.admin), &share()));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let row = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .find(|r| r.operation.0 == nv_stx_mgmt_api::kms::OPERATION)
+        .unwrap();
+    assert_eq!(
+        row.audit_code.map(u32::from),
+        Some(ACTION_UNSEAL_SHARES_CREATE)
+    );
+    let records = unseal_records(&h);
+    assert_eq!(records.len(), 1, "exactly one record per submission");
+    let ev = &records[0].1;
+    let Some(A::Principal(actor)) = ev.actor.as_ref().and_then(|a| a.actor.clone()) else {
+        panic!("not a principal actor");
+    };
+    assert_eq!(actor.principal_id, admin_principal(&h));
+    assert_eq!(actor.session_id.len(), 16);
+    assert_eq!(ev.action, ACTION_UNSEAL_SHARES_CREATE);
+    assert_eq!(ev.request_id.len(), 16);
+    assert!(matches!(
+        ev.outcome.as_ref().and_then(|o| o.outcome.clone()),
+        Some(Outcome::Succeeded(_))
+    ));
+    let m = unseal_details(ev);
+    assert_eq!(
+        (m.outcome, m.held, m.threshold, m.seal_state),
+        (1, 1, 3, 1),
+        "accepted, 1 of 3 held, sealed"
+    );
+    assert!(m.member_id.is_empty(), "no member ID is known on this path");
+    assert_eq!(
+        m.common.unwrap().operation_name,
+        nv_stx_mgmt_api::kms::OPERATION
+    );
+}
+
+/// DENY (SEAM-22 §3.14, INV-KMS-13: shares are never audited): the record's encoded bytes and its rendered form
+/// (`GET /v1/system/audit`'s JSON, and the decoded event's full `Debug`) hold no window of 4 consecutive share bytes,
+/// raw or as hex. And nothing derived from the share: two submissions of different shares and lengths (33 and 40 bytes)
+/// with the same KMS answer give records equal in every field but the event ID, the time and the request ID.
+#[test]
+fn unseal_share_deny_the_audit_record_holds_no_byte_of_the_share() {
+    let d = tmp("audit-no-share");
+    let rec = Recorder::answering(Ok(progress(1, 3, SealState::Sealed, UnsealRefusal::None)));
+    let h = host(&d.0, Some(rec as Arc<dyn KmsUnseal>));
+    let c = callers(&h);
+    let a = share();
+    let b: Vec<u8> = (0..40u8).map(|i| 0x5a ^ i.wrapping_mul(7)).collect();
+    for s in [&a, &b] {
+        let (status, _) = ask(&h, &post(Some(&c.admin), s));
+        assert_eq!(status, 200);
+    }
+    let records = unseal_records(&h);
+    assert_eq!(records.len(), 2);
+    for ((bytes, ev), s) in records.iter().zip([&a, &b]) {
+        assert!(!holds_a_share_window(bytes, s), "encoded record");
+        assert!(
+            !holds_a_share_window(format!("{ev:?}").as_bytes(), s),
+            "decoded Debug"
+        );
+    }
+    let req = format!(
+        "GET /v1/system/audit HTTP/1.1\r\nhost: node\r\nauthorization: {}\r\n\r\n",
+        c.admin
+    );
+    let (status, rendered) = ask(&h, req.as_bytes());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&rendered));
+    assert!(
+        String::from_utf8_lossy(&rendered).contains("kms.unseal.share_submitted"),
+        "the rendered page holds the records"
+    );
+    for s in [&a, &b] {
+        assert!(!holds_a_share_window(&rendered, s), "rendered page");
+        assert!(!leaks(&rendered, s));
+    }
+    let strip = |ev: &nv_stx_telemetry::audit::proto::AuditEvent| {
+        let mut e = ev.clone();
+        e.event_id.clear();
+        e.occurred_unix_ns = 0;
+        e.request_id.clear();
+        e
+    };
+    assert_eq!(
+        strip(&records[0].1),
+        strip(&records[1].1),
+        "nothing in the record depends on the share"
+    );
+}
+
+/// ALLOW (XO ruling on #2723: refusals are audited, as the agent's refused logins are): a share the KMS refused
+/// (already_submitted) writes one record with outcome 4 and the counts the KMS answered, the envelope outcome succeeded
+/// (the KMS answered; the route's 200); an unreachable KMS writes outcome 8 (dependency_unavailable) with no counts and
+/// the envelope outcome failed `ERR_DEPENDENCY_UNAVAILABLE` (the route's 503); an unreadable answer writes outcome 9
+/// (answer_invalid), ambiguous (the route's 500: the KMS may hold the share).
+#[test]
+fn unseal_share_a_refused_or_unanswered_submission_writes_its_outcome() {
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome;
+    for (tag, answer, status, want, outcome) in [
+        (
+            "already",
+            Ok(progress(
+                2,
+                3,
+                SealState::Sealed,
+                UnsealRefusal::AlreadySubmitted,
+            )),
+            200,
+            (4, 2, 3, 1),
+            "succeeded",
+        ),
+        (
+            "unavailable",
+            Err(UnsealError::Unavailable),
+            503,
+            (8, 0, 0, 0),
+            "failed",
+        ),
+        (
+            "unreadable",
+            Ok(vec![0xff, 0x01]),
+            500,
+            (9, 0, 0, 0),
+            "ambiguous",
+        ),
+    ] {
+        let d = tmp(&format!("audit-{tag}"));
+        let h = host(
+            &d.0,
+            Some(Recorder::answering(answer) as Arc<dyn KmsUnseal>),
+        );
+        let c = callers(&h);
+        let (got, body) = ask(&h, &post(Some(&c.admin), &share()));
+        assert_eq!(got, status, "{tag}: {}", String::from_utf8_lossy(&body));
+        let records = unseal_records(&h);
+        assert_eq!(records.len(), 1, "{tag}");
+        let ev = &records[0].1;
+        let m = unseal_details(ev);
+        assert_eq!(
+            (m.outcome, m.held, m.threshold, m.seal_state),
+            want,
+            "{tag}"
+        );
+        match (ev.outcome.as_ref().and_then(|o| o.outcome.clone()), outcome) {
+            (Some(Outcome::Succeeded(_)), "succeeded")
+            | (Some(Outcome::Ambiguous(_)), "ambiguous") => {}
+            (Some(Outcome::Failed(f)), "failed") => {
+                assert_eq!(f.error_code, "ERR_DEPENDENCY_UNAVAILABLE");
+            }
+            (other, _) => panic!("{tag}: envelope outcome {other:?}"),
+        }
+        assert!(!holds_a_share_window(&records[0].0, &share()), "{tag}");
+    }
+    // every KMS refusal word has its own outcome code, in the proto's order
+    let words = [
+        (UnsealRefusalView::None, 1, "accepted"),
+        (UnsealRefusalView::MalformedShare, 2, "malformed_share"),
+        (UnsealRefusalView::NotAnOfficer, 3, "not_an_officer"),
+        (UnsealRefusalView::AlreadySubmitted, 4, "already_submitted"),
+        (
+            UnsealRefusalView::CommitmentMismatch,
+            5,
+            "commitment_mismatch",
+        ),
+        (UnsealRefusalView::AlreadyUnsealed, 6, "already_unsealed"),
+        (UnsealRefusalView::UnsealFailed, 7, "unseal_failed"),
+    ];
+    for (refusal, code, word) in words {
+        let s = Submitted::Answered(UnsealProgressView {
+            state: SealStateView::Sealed,
+            held: 0,
+            threshold: 2,
+            refusal,
+        });
+        assert_eq!((s.code(), s.word()), (code, word));
+    }
+    assert_eq!(Submitted::Unavailable.word(), "dependency_unavailable");
+    assert_eq!(Submitted::Unreadable.word(), "answer_invalid");
+}

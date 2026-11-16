@@ -693,7 +693,7 @@ async fn route<S: AsyncRead + Unpin>(
     };
     // WP-D3-14 task 5: the officer unseal share checks node.admin and the KMS role before it reads its secret body
     if super::kms_unseal::is_route(&head) {
-        return super::kms_unseal::route(s, head, &session, host).await;
+        return super::kms_unseal::route(s, head, &session, host, request).await;
     }
     // WP-D0-07 S1.7: the upload routes bound their own bodies (a chunk is larger than 16 KiB)
     if head.target == UPLOADS_PATH || head.target.starts_with(&format!("{UPLOADS_PATH}/")) {
