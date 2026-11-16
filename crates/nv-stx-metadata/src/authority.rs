@@ -17,8 +17,9 @@ use core::future::Future;
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
     BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
-    ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
-    NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
+    ClusterSessionReadGrant, IngressGroupReadGrant, LimitsAdminGrant, NamespaceAdminOp,
+    NamespaceAuthzReadGrant, NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass,
+    RequestContext, RoleBindingReadGrant,
 };
 use nv_stx_types::generation::{NamespaceEpoch, PolicyGeneration};
 use nv_stx_types::id::{
@@ -346,6 +347,20 @@ pub enum ScopePurpose {
     /// home; every write, delete, other family, other namespace, other principal or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
     NamespaceAuthzRead = 28,
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4: the number reserved since 14 November, its
+    /// gate rule added here) One dispatch's read-only System role-binding read under a kernel-minted
+    /// [`RoleBindingReadGrant`] ([`MetadataScope::for_role_binding_read`]): administrative, System scope only. It reaches
+    /// the System administrative RoleBinding `0x06` rows by exact point get and by one bounded, paged range read (never a
+    /// tenant's `0x06`), and the exact Principal `0x04` row of its subject at the system home; every write, delete,
+    /// marker, other family, other scope or staging key is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Which bindings
+    /// are `Active` is the reader's question, not the gate's.
+    RoleBindingRead = 25,
+    /// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; nv-stx5's SEAM-03 ruling of 15 November
+    /// 2026, item 3; 31 is held by another lane) CP-023's read-only ingress-group read under a kernel-minted
+    /// [`IngressGroupReadGrant`] ([`MetadataScope::for_ingress_groups`]): exact point gets of infrastructure
+    /// IngressGroup `0x0B` rows only; every range read, write, delete, marker, other family or other domain is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    IngressGroups = 32,
     /// (S4.12b M3; SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026; 22-28 held by open PRs, so 31) The
     /// maintenance scope of a kernel-minted scrub context (`OP_PARITY_SCRUB`, [`MetadataScope::for_maintenance`]): its
     /// own namespace's rows read by point get or range, and only RecordDirectory `0x22` and PublicationMarker `0x16`
@@ -1268,6 +1283,58 @@ impl MetadataScope {
             binding_subject: Some(subject),
             limits_namespace: None,
             meter_producer: None,
+        }
+    }
+
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) The read-only `IngressGroups` scope of a
+    /// kernel-minted [`IngressGroupReadGrant`] (consumed: one grant, one dispatch): infrastructure domain, no tenant,
+    /// namespace or principal (the actor is the grant's minting instance), the grant's deadline, not self-marked (it
+    /// writes nothing). The store admits under it only exact point gets of IngressGroup `0x0B` rows
+    /// ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_ingress_groups(grant: IngressGroupReadGrant) -> Self {
+        Self::ingress_groups(grant.deadline())
+    }
+
+    /// (S5.8 slice 1) A test `IngressGroups` scope that no kernel minted, as [`MetadataScope::for_ingress_groups`]
+    /// builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_ingress_groups(deadline: Deadline) -> Self {
+        Self::ingress_groups(deadline)
+    }
+
+    fn ingress_groups(deadline: Deadline) -> Self {
+        Self {
+            domain: DomainClass::Infrastructure,
+            purpose: ScopePurpose::IngressGroups,
+            ..Self::cluster_session_read(deadline)
+        }
+    }
+
+    /// (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) The read-only `RoleBindingRead` scope of a
+    /// kernel-minted [`RoleBindingReadGrant`] (consumed: one grant, one dispatch): administrative System scope, no
+    /// tenant or namespace, the grant's subject as the one principal whose `0x04` row it reaches (at the system home),
+    /// the grant's deadline, not self-marked (it writes nothing). The store admits under it only what
+    /// [`crate::scope_gate`] lists for the purpose.
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_role_binding_read(grant: RoleBindingReadGrant) -> Self {
+        Self::role_binding_read(grant.subject(), grant.deadline())
+    }
+
+    /// (S5.8 slice 1) A test `RoleBindingRead` scope that no kernel minted, as
+    /// [`MetadataScope::for_role_binding_read`] builds one. `test-doubles` only.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_role_binding_read(subject: PrincipalId, deadline: Deadline) -> Self {
+        Self::role_binding_read(subject, deadline)
+    }
+
+    fn role_binding_read(subject: PrincipalId, deadline: Deadline) -> Self {
+        Self {
+            purpose: ScopePurpose::RoleBindingRead,
+            binding_subject: Some(subject),
+            ..Self::cluster_session_read(deadline)
         }
     }
 
@@ -3053,9 +3120,19 @@ impl RecordKey for PrincipalKey {
             && scope.domain == DomainClass::Namespace
             && scope.binding_subject() == Some(&self.principal)
             && (self.home.is_none() || self.home == scope.tenant);
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (c)) a RoleBindingRead scope
+        // names exactly its subject's row at the system home: one exact key, never another principal or home
+        let system_subject = self.home.is_none()
+            && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+            && scope.binding_subject() == Some(&self.principal);
         // SEAM-03 INV-MD-02: (S1.18 issuer, nv-stx5's rulings Q2 and Q3) the account lookup and the session issue read
         // the principal's 0x04 row under the home the 0x05 entry names; the gate pins each read to one exact key
-        if !own_actor && !bootstrap_root && !account_lookup_scope(scope) && !authz_subject {
+        if !own_actor
+            && !bootstrap_root
+            && !account_lookup_scope(scope)
+            && !authz_subject
+            && !system_subject
+        {
             cluster_session_scope(scope)?;
         }
         let admin = match self.home {
@@ -5425,11 +5502,22 @@ impl<R: Record> ScopedRange<R> {
     /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
     /// resume key outside the range (INV-MD-07: refused, never clamped).
     pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
-        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
-        if R::DOMAIN != DomainClass::Namespace {
+        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named); (S5.8 slice 1,
+        // nv-stx5's ruling of 15 November 2026, item 4 (b)) the one administrative range: a RoleBindingRead scope's
+        // System RoleBinding 0x06 rows, never a tenant's, with no lead
+        let system_bindings = R::DOMAIN == DomainClass::Administrative
+            && R::FAMILY == crate::records::role_binding::FAMILY_ROLE_BINDING
+            && cluster_admin_of(scope, &[ScopePurpose::RoleBindingRead])
+            && self.lead.is_none()
+            && self.lead_byte.is_none();
+        if R::DOMAIN != DomainClass::Namespace && !system_bindings {
             return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
         }
-        let mut p = scope.key(R::FAMILY)?;
+        let mut p = if system_bindings {
+            KeyBuf::administrative(crate::key::AdminScope::System, R::FAMILY)?
+        } else {
+            scope.key(R::FAMILY)?
+        };
         if let Some(lead) = &self.lead {
             // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
             p.id_or_zero(lead.as_ref())?;
@@ -6965,7 +7053,12 @@ pub trait ReadSnapshot: Send {
 // S4.7 (WP-D3-07): the NamespaceRoleBinding 0x43 key and its Record impl
 #[path = "authority_authz.rs"]
 mod authz;
-pub use authz::NamespaceRoleBindingKey;
+pub use authz::{NamespaceRoleBindingKey, RoleBindingKey};
+
+// S5.8 slice 1: the infrastructure IngressGroup 0x0B key and its Record impl
+#[path = "authority_ingress.rs"]
+mod ingress;
+pub use ingress::IngressGroupKey;
 
 #[cfg(test)]
 #[path = "authority_tests.rs"]
