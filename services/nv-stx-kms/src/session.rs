@@ -709,7 +709,7 @@ impl Session<'_> {
                 let version_state = view
                     .version(&scope, *record.key.key_id(), record.key.version())
                     .map(|v| v.state);
-                // SEAM-15 mode 1: the working key is unwrapped before the lease record commits, so a grant never
+                // per SEAM-15 mode 1: the working key is unwrapped before the lease record commits, so a grant never
                 // exists without its material and no material leaves without a committed grant
                 let material = if record.mode == ReleaseMode::LeasedWorkingKey {
                     match self.working_key(&view, &record.key) {
