@@ -2203,6 +2203,13 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("tenants.limits.get", "LimitsView"),
     ("tenants.limits.update", "LimitsWritten"),
     ("tenants.usage.get", "UsageView"),
+    ("system.membership.get", "MembershipView"),
+    ("system.membership.members.declare", "MembershipDeclared"),
+    ("system.membership.members.drain", "MembershipMemberChanged"),
+    (
+        "system.membership.members.remove",
+        "MembershipMemberChanged",
+    ),
 ];
 
 /// A value form.

@@ -246,6 +246,35 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("slice 11"),
         "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
     ),
+    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03)
+    allow(
+        Registry,
+        "system.membership.get",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.declare",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.drain",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.membership.members.remove",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
     allow(
         Registry,
         "namespaces.limits.get",
