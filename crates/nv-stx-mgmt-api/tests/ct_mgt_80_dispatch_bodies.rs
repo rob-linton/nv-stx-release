@@ -448,12 +448,12 @@ fn ct_mgt_80_bucket_chain() {
 
 /// S2.7 task 3 slice 3 (nv-stx3's SEAM-17 ruling of 16 November 2026): the target chain is the authorization resource
 /// chain and ends at the bucket; a plugin binding is a sub-resource of it, not a scope. DENY: no scope kind follows the
-/// bucket (wire value 4 is unknown, anywhere in a chain). ALLOW: the binding's ID travels as field 6 beside the
+/// bucket (the first undeclared wire value, 5 since S5.8 declared System = 4, is unknown anywhere in a chain). ALLOW: the binding's ID travels as field 6 beside the
 /// `[tenant, namespace, bucket]` chain, and reads back by its name.
 #[test]
 fn ct_mgt_80_a_binding_is_a_path_param_never_a_scope() {
-    let four = |id: Vec<u8>| ScopeRef { kind: 4, id };
-    assert!(ScopeKind::try_from(4).is_err());
+    let four = |id: Vec<u8>| ScopeRef { kind: 5, id };
+    assert!(ScopeKind::try_from(5).is_err());
     for chain in [
         vec![
             tenant(),
