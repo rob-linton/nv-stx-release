@@ -206,6 +206,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             OperationArgs::CompleteMultipartUpload => {
                 let upload = upload_id(r.p)?;
+                // S4.7 folder ACL slice B: the fresh Complete-time folder decision's selection (never the Create's),
+                // which storage holds Complete's publication to (SEAM-05 G3 HeadIs); no folder, no pin. A pin this
+                // session cannot carry (no bit 25) refuses the Complete here, before the body is read: never unpinned
+                let expected_head = super::exec::complete_pin(
+                    r.decided.evaluated_selection,
+                    m.exec
+                        .negotiated(nv_stx_rpc::features::Feature::EXEC_PUT_PIN),
+                )
+                .map_err(exec_err)?;
                 // the part list: a body signed as any payload (a Content-Length one, or #819's HTTP-chunked aws-chunked
                 // one), at most BODY_MAX decoded bytes
                 let left = body_left(r).map_err(|_| code(s3_codes::S3_MISSING_BODY))?;
@@ -255,6 +264,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         })
                         .collect(),
                     continued: false,
+                    expected_head,
                 };
                 let plan =
                     plan_complete(target, m.exec.request_cap(), m.exec.complete_continuation())?;
@@ -427,6 +437,7 @@ mod tests {
                 })
                 .collect(),
             continued: false,
+            expected_head: None,
         }
     }
 
