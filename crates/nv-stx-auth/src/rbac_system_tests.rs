@@ -1,0 +1,277 @@
+//! S5.8 slice 1, SEAM-14 part I (nv-stx7's owner ruling of 15 November 2026): [`system_permission`], each refusal
+//! paired with the allow it is the boundary of (INV-AUZ-16, INV-AUZ-17; the OD-AUZ-30-style implicit system root).
+//!
+//! - ALLOW: an Active System-scope `system.infrastructure-admin` binding; the system-home root with no binding
+//!   ([`Grounds::ImplicitSystemRoot`]); a time-limited binding inside its window.
+//! - DENY: a tenant-home principal (with the binding, and flagged root: the tenant root included); a system principal
+//!   with no binding and not root; a Revoked binding; an expired one; another principal's; a Tenant-scope binding; a
+//!   namespace role bound at System; another action (a namespace action, an unknown one); a `RequireReason` or
+//!   higher-assurance condition; a synthetic action above the evaluate's assurance is a step-up, never an allow.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use super::*;
+use crate::catalogue::{
+    ACTION_NAMESPACE_RACKS_READ, ACTION_SYSTEM_INGRESS_GROUPS_READ, ACTIONS, ActionRow,
+    BUILTIN_ROLES, BuiltinRole, ROLE_NAMESPACE_ADMIN, ROLE_SYSTEM_INFRASTRUCTURE_ADMIN, ScopeKind,
+};
+
+const NOW: u64 = 1_800_000_000_000_000_000;
+
+fn who(b: u8) -> PrincipalId {
+    PrincipalId::from_bytes([b; 16]).unwrap()
+}
+fn read() -> ActionId {
+    ACTION_SYSTEM_INGRESS_GROUPS_READ.parse().unwrap()
+}
+fn infra() -> RoleId {
+    RoleId::from_bytes(ROLE_SYSTEM_INFRASTRUCTURE_ADMIN).unwrap()
+}
+fn held(scope: ResourceScope) -> HeldBinding {
+    HeldBinding {
+        binding: RoleBindingId::from_bytes([0xC1; 16]).unwrap(),
+        principal: who(0x50),
+        role: infra(),
+        scope,
+        conditions: Vec::new(),
+        active: true,
+        not_after_ns: None,
+    }
+}
+fn by_binding() -> Permission {
+    Permission::Allow(Grounds::Binding(
+        RoleBindingId::from_bytes([0xC1; 16]).unwrap(),
+    ))
+}
+const DENIED: Permission = Permission::Deny(Denied::NotPermitted);
+const SYS: PrincipalHome = PrincipalHome::System;
+
+fn ask(home: PrincipalHome, root: bool, action: &ActionId, b: &[HeldBinding]) -> Permission {
+    system_permission(who(0x50), home, root, action, b, NOW)
+}
+
+/// ALLOW: an Active System-scope binding of `system.infrastructure-admin` grants the ingress-group read. DENY on the
+/// same fixture: no binding, and the principal is not the system root.
+#[test]
+fn allow_a_system_scope_infrastructure_admin_binding_and_deny_without_one() {
+    assert_eq!(
+        ask(SYS, false, &read(), &[held(ResourceScope::System)]),
+        by_binding()
+    );
+    assert_eq!(ask(SYS, false, &read(), &[]), DENIED);
+}
+
+/// ALLOW: the system-home root holds the read implicitly, with no binding. A binding of its own is named first when
+/// it has one. DENY: the same principal not flagged root.
+#[test]
+fn allow_the_system_root_implicitly_and_no_one_else() {
+    assert_eq!(
+        ask(SYS, true, &read(), &[]),
+        Permission::Allow(Grounds::ImplicitSystemRoot)
+    );
+    assert_eq!(
+        ask(SYS, true, &read(), &[held(ResourceScope::System)]),
+        by_binding()
+    );
+    assert_eq!(ask(SYS, false, &read(), &[]), DENIED);
+}
+
+/// DENY (INV-AUZ-17): a tenant-home principal never holds a System action: not with an Active System binding, and not
+/// flagged as a root (the tenant root is a root of its tenant, never of the system). ALLOW: the same binding for a
+/// System-home principal.
+#[test]
+fn deny_a_tenant_home_principal_the_tenant_root_included() {
+    let home = PrincipalHome::Tenant(TenantId::from_bytes([0x61; 16]).unwrap());
+    let b = [held(ResourceScope::System)];
+    assert_eq!(
+        ask(home, false, &read(), &b),
+        Permission::Deny(Denied::SystemOnly)
+    );
+    assert_eq!(
+        ask(home, true, &read(), &[]),
+        Permission::Deny(Denied::SystemOnly)
+    );
+    assert_eq!(ask(SYS, false, &read(), &b), by_binding());
+}
+
+/// DENY: a Revoked binding, one at or past `not_after_ns` (ALLOW one nanosecond before), another principal's, a
+/// Tenant- or Namespace-scope binding of the role, and a namespace role bound at System.
+#[test]
+fn deny_a_revoked_expired_foreign_or_misscoped_binding() {
+    let revoked = HeldBinding {
+        active: false,
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &read(), &[revoked]), DENIED);
+    let expiring = HeldBinding {
+        not_after_ns: Some(NOW),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(
+        ask(SYS, false, &read(), std::slice::from_ref(&expiring)),
+        DENIED
+    );
+    assert_eq!(
+        system_permission(who(0x50), SYS, false, &read(), &[expiring], NOW - 1),
+        by_binding()
+    );
+    let foreign = HeldBinding {
+        principal: who(0x51),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &read(), &[foreign]), DENIED);
+    let t = TenantId::from_bytes([0x61; 16]).unwrap();
+    let n = NamespaceId::from_bytes([0x81; 16]).unwrap();
+    for scope in [ResourceScope::Tenant(t), ResourceScope::Namespace(t, n)] {
+        assert_eq!(ask(SYS, false, &read(), &[held(scope)]), DENIED);
+    }
+    let ns_role = HeldBinding {
+        role: RoleId::from_bytes(ROLE_NAMESPACE_ADMIN).unwrap(),
+        ..held(ResourceScope::System)
+    };
+    assert_eq!(ask(SYS, false, &read(), &[ns_role]), DENIED);
+}
+
+/// DENY: another action: a namespace action held by a namespace role, even with an Active System binding and for the
+/// root; an action the catalogue does not hold. ALLOW: the ruled action on the same fixture.
+#[test]
+fn deny_another_action() {
+    let racks: ActionId = ACTION_NAMESPACE_RACKS_READ.parse().unwrap();
+    let b = [held(ResourceScope::System)];
+    assert_eq!(
+        ask(SYS, true, &racks, &b),
+        Permission::Deny(Denied::UnknownAction)
+    );
+    let update: ActionId = "mgmt:system.ingress_groups.update".parse().unwrap();
+    assert_eq!(
+        ask(SYS, true, &update, &b),
+        Permission::Deny(Denied::UnknownAction)
+    );
+    assert_eq!(ask(SYS, true, &read(), &b), by_binding());
+}
+
+/// DENY: a `RequireReason` condition (the evaluate carries no reason), an assurance condition above the evaluate's,
+/// and a window not yet open; ALLOW: an assurance condition at the evaluate's level and an open window.
+#[test]
+fn conditions_hold_at_the_evaluates_assurance_with_no_reason() {
+    let with = |cs: Vec<Condition>| HeldBinding {
+        conditions: cs,
+        ..held(ResourceScope::System)
+    };
+    let now_ms = NOW / 1_000_000;
+    for cs in [
+        vec![Condition::RequireReason],
+        vec![Condition::MinAssurance(EVALUATE_ASSURANCE + 1)],
+        vec![Condition::NotBefore(now_ms + 1)],
+        vec![Condition::NotAfter(now_ms)],
+    ] {
+        assert_eq!(
+            ask(SYS, false, &read(), &[with(cs.clone())]),
+            DENIED,
+            "{cs:?}"
+        );
+    }
+    assert_eq!(
+        ask(
+            SYS,
+            false,
+            &read(),
+            &[with(vec![
+                Condition::MinAssurance(EVALUATE_ASSURANCE),
+                Condition::NotBefore(now_ms),
+                Condition::NotAfter(now_ms + 1),
+            ])]
+        ),
+        by_binding()
+    );
+}
+
+/// A System action above the evaluate's assurance is a step-up, never an allow, for a binding and for the root; a
+/// `requires_reason` System action is refused (synthetic catalogue rows).
+#[test]
+fn a_step_up_or_reason_action_is_never_an_allow() {
+    const HIGH: &str = "mgmt:system.ingress_groups.high";
+    const REASON: &str = "mgmt:system.ingress_groups.reason";
+    let row = |id: &'static str, min_assurance: u8, requires_reason: bool| ActionRow {
+        id,
+        scope_kind: ScopeKind::System,
+        system_only: true,
+        requires_reason,
+        min_assurance,
+        separation_of_duties: false,
+        data_access: false,
+    };
+    let actions: Vec<ActionRow> = ACTIONS
+        .iter()
+        .copied()
+        .chain([row(HIGH, 3, false), row(REASON, 1, true)])
+        .collect();
+    let roles: Vec<BuiltinRole> = BUILTIN_ROLES
+        .iter()
+        .map(|r| {
+            if r.id == ROLE_SYSTEM_INFRASTRUCTURE_ADMIN {
+                BuiltinRole {
+                    actions: &[HIGH, REASON],
+                    ..*r
+                }
+            } else {
+                *r
+            }
+        })
+        .collect();
+    let b = [held(ResourceScope::System)];
+    for root in [false, true] {
+        let bound: &[HeldBinding] = if root { &[] } else { &b };
+        assert_eq!(
+            system_permission_over(
+                &actions,
+                &roles,
+                who(0x50),
+                SYS,
+                root,
+                &HIGH.parse().unwrap(),
+                bound,
+                NOW
+            ),
+            Permission::StepUp(3)
+        );
+        assert_eq!(
+            system_permission_over(
+                &actions,
+                &roles,
+                who(0x50),
+                SYS,
+                root,
+                &REASON.parse().unwrap(),
+                bound,
+                NOW
+            ),
+            Permission::Deny(Denied::ReasonRequired)
+        );
+    }
+}
+
+/// The catalogue as ruled: the action is System, system-only, at assurance 1, held by `system.infrastructure-admin`
+/// alone; the role is System, system-only, at its reserved ID, and holds exactly that action.
+#[test]
+fn the_catalogue_rows_are_as_ruled() {
+    let a = crate::catalogue::action(ACTION_SYSTEM_INGRESS_GROUPS_READ).unwrap();
+    assert_eq!(a.scope_kind, ScopeKind::System);
+    assert!(a.system_only && !a.requires_reason && !a.data_access && !a.separation_of_duties);
+    assert_eq!(a.min_assurance, 1);
+    let holders: Vec<&str> = BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(ACTION_SYSTEM_INGRESS_GROUPS_READ))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["system.infrastructure-admin"]);
+    let r = crate::catalogue::builtin_role(&infra()).unwrap();
+    assert_eq!(r.name, "system.infrastructure-admin");
+    assert_eq!(r.scope_kind, ScopeKind::System);
+    assert!(r.system_only);
+    assert_eq!(r.actions, [ACTION_SYSTEM_INGRESS_GROUPS_READ]);
+    assert!(
+        ROLE_SYSTEM_INFRASTRUCTURE_ADMIN[..14]
+            .iter()
+            .all(|b| *b == 0)
+    );
+}

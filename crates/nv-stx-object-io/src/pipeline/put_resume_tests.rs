@@ -42,35 +42,12 @@ fn case() -> Case {
 
 fn req(c: &Case) -> PublishRequest<'_> {
     PublishRequest {
-        tso_ordered: false,
-        ctx: &c.ctx,
-        put: &c.put,
-        verdict: &c.verdict,
         commit_id: commit(),
-        manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: c.ready.receipts(),
-        key_refs: &[],
-        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
-        placement_generation: 1,
-        quota: None,
         chunks: &c.chunks,
-        audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-        outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-        staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-        answered: false,
-        committed_event_id: None,
-        metering_event_id: None,
-        gate: None,
-        job: None,
-        versioning: None,
-        retention: Default::default(),
-        writer: None,
-        ec: None,
-        copies: None,
-        release: None,
+        ..PublishRequest::test_default(&c.ctx, &c.put, &c.verdict)
     }
 }
 

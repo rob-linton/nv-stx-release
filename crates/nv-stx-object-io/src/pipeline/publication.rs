@@ -206,6 +206,50 @@ pub struct PublishRequest<'a> {
     pub release: Option<&'a ReleaseRecord>,
 }
 
+#[cfg(test)]
+impl<'a> PublishRequest<'a> {
+    /// The one full literal of a request in the tests: fixed non-zero test IDs, no records, `None` and `false` for
+    /// every optional input. A test overrides only the fields it is about with `..PublishRequest::test_default(..)`,
+    /// so a new field breaks this function and nothing else.
+    pub(crate) fn test_default(
+        ctx: &'a RequestContext,
+        put: &'a PutRequest,
+        verdict: &'a PermitVerdict,
+    ) -> Self {
+        Self {
+            ctx,
+            put,
+            verdict,
+            commit_id: CommitId::from_bytes([0x61; 16]).unwrap(),
+            manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            receipts: &[],
+            key_refs: &[],
+            inline: None,
+            etag: Vec::new(),
+            committed_at_ns: 0,
+            tso_ordered: false,
+            answered: false,
+            placement_generation: 1,
+            quota: None,
+            chunks: &[],
+            audit_event_id: AuditEventId::from_bytes([0xA3; 16]).unwrap(),
+            outbox_event_id: OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(OutboxEventId::from_bytes([0x24; 16]).unwrap()),
+            committed_event_id: None,
+            metering_event_id: None,
+            gate: None,
+            job: None,
+            versioning: None,
+            retention: RetentionJudgement::default(),
+            writer: None,
+            ec: None,
+            copies: None,
+            release: None,
+        }
+    }
+}
+
 /// S3.3 (WP-D2-03; SEAM-05 §3.13 `ReleaseDecision`, E5): what a gated publication writes into its version release row
 /// (SEAM-03 ProcessingState `0x81`), taken from the kernel's release decision by the caller. object-io writes it as
 /// given, sorted; SEAM-03 R6 refuses the row, so nothing commits, unless the refs are unique, at most 32, under a
@@ -532,7 +576,7 @@ fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
 }
 
 /// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
-fn precondition_failed() -> NvStxError {
+pub(crate) fn precondition_failed() -> NvStxError {
     let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
     match GuardId::new("io.g3") {
         Some(g) => b.guard(g).build(),
@@ -1806,7 +1850,7 @@ pub(crate) fn version_rows(
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
-fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
         // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so

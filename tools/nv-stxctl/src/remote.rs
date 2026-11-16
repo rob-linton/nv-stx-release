@@ -44,7 +44,12 @@
 //! - `system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]` (S4.22 S1):
 //!   `PUT /v1/system/observability/config` of the file's exact bytes (at most 61440), under the key given (checked by
 //!   the §3.14 validator) or one the OS CSPRNG makes, and `If-Match: "<generation>"` when given (the node needs it
-//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr;
+//!   once a configuration is stored: take the generation from `show`); a failed apply names its key on stderr. That is
+//!   `--output json|table`; under `--output agent` (the default) and with `--dry-run [--output …]` it is declarative
+//!   (S2.19 slice 3, [`declarative`]): read, compare, `changed:false` with nothing sent when equal, else the `PUT` with
+//!   `If-Match` set to the generation read; `--dry-run` sends no write, only the validate route, and prints the RFC
+//!   6902 diff;
+//! - `system observability get` (S2.19 slice 3): the same read as `show`, the stored configuration and its generation;
 //! - `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`, the three built-in alerts with
 //!   their state (`firing`, `ok` or `not_evaluated`), since and detail, printed as the JSON body;
 //! - `system observability show` (S4.22 S1): `GET /v1/system/observability/config`, the stored generation and sinks
@@ -148,6 +153,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
+mod declarative;
 pub(crate) mod idem;
 mod import_dir;
 pub(crate) mod upload;
@@ -228,8 +234,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      events watch [--last-event-id <n>] [--max-seconds <s>]   (one line per event; 1..=300 s, default 300)\n          \
      system metrics\n          \
      system observability validate --file <sinks.json>\n          \
-     system observability apply --file <sinks.json> [--if-match <generation>] [--idempotency-key <key>]   (--if-match once a configuration is stored)\n          \
+     system observability apply --file <sinks.json> [--dry-run] [--if-match <generation>] [--idempotency-key <key>]   (agent output: reads first, writes only a change under If-Match = the generation read; --dry-run: diff and server validation, no write)\n          \
      system observability show\n          \
+     system observability get\n          \
      system observability alerts\n          \
      config show\n          \
      config export\n          \
@@ -332,12 +339,25 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system observability validate",
         "system.observability.config.validate",
     ),
+    // S2.19 slice 3: the declarative apply reads first, and its dry run validates
+    (
+        "system observability apply",
+        "system.observability.config.get",
+    ),
+    (
+        "system observability apply",
+        "system.observability.config.validate",
+    ),
     (
         "system observability apply",
         "system.observability.config.update",
     ),
     (
         "system observability show",
+        "system.observability.config.get",
+    ),
+    (
+        "system observability get",
         "system.observability.config.get",
     ),
     (
@@ -580,8 +600,10 @@ pub(crate) enum Command {
         if_match: Option<u64>,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes.
         key: Option<String>,
+        /// `--dry-run` (S2.19 slice 3): no write, the validate route and the diff ([`declarative`]).
+        dry_run: bool,
     },
-    /// `system observability show` (S4.22 S1): `GET /v1/system/observability/config`.
+    /// `system observability show` (S4.22 S1) and `get` (S2.19 slice 3): `GET /v1/system/observability/config`.
     ObservabilityShow,
     /// `system observability alerts` (S4.22 S6): `GET /v1/system/observability/alerts`.
     ObservabilityAlerts,
@@ -1703,6 +1725,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut file, mut if_match, mut key) = (None, None, None);
     // WP-D1-14: `trust update`'s `--retry`, a bare flag
     let mut retry = false;
+    // S2.19 slice 3: `system observability apply`'s `--dry-run`, a bare flag
+    let mut dry_run = false;
     // F3 of #2150: `trust update`'s trust timestamp envelope file
     let mut timestamp = None;
     let mut node_flag = None;
@@ -1818,6 +1842,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 retry = true;
                 continue;
             }
+            "--dry-run" => {
+                if dry_run {
+                    return Err("--dry-run given twice".to_owned());
+                }
+                dry_run = true;
+                continue;
+            }
             "--content-type" => &mut content_type,
             "--size-min" => &mut size_min,
             "--size-max" => &mut size_max,
@@ -1929,6 +1960,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if timestamp.is_some() && !matches!(words.as_slice(), ["trust", "update"]) {
         return Err("--timestamp belongs to `trust update` only".to_owned());
     }
+    if dry_run && !apply {
+        return Err("--dry-run belongs to `system observability apply` only".to_owned());
+    }
     let command = match (words.as_slice(), resume) {
         // WP-D3-22 task 3: the candidate sink document is sent as the file's exact bytes
         (["system", "observability", "validate"], None) => {
@@ -1956,9 +1990,11 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
                 if_match,
                 key: valid_key(key)?,
+                dry_run,
             }
         }
-        (["system", "observability", "show"], None) => Command::ObservabilityShow,
+        // S2.19 slice 3: `get` is the declarative read, the same request as `show`
+        (["system", "observability", "show" | "get"], None) => Command::ObservabilityShow,
         (["system", "observability", "alerts"], None) => Command::ObservabilityAlerts,
         // S1.6 part 3: the document is sent as the file's exact bytes; --if-match is always required (the generation
         // `config show` reports, 0 before the first apply), a decimal u64
@@ -3371,7 +3407,22 @@ pub(crate) fn run_paced(
             file,
             if_match,
             key,
+            dry_run,
         } => {
+            // S2.19 slice 3 (plan §2 rule 9): declarative under `agent` output and for every dry run; `json` and
+            // `table` keep the single PUT below, byte for byte
+            if *dry_run || crate::agent::local_output() == Output::Agent {
+                return declarative::observability_apply(
+                    r,
+                    pin,
+                    &client,
+                    &host,
+                    token.as_deref(),
+                    (file, *if_match, key.as_deref(), *dry_run),
+                    out,
+                    err,
+                );
+            }
             payload = match std::fs::read(file) {
                 Ok(b) => b,
                 Err(e) => {
