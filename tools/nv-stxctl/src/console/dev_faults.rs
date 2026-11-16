@@ -85,7 +85,7 @@ pub(crate) const FLAGS: [&str; 9] = [
     "--fault-cleanup",
 ];
 
-const USAGE: &str = "console dev faults serves `create <ds> --failpoint <a.b.c> --fault-card <nd_…> --fault-service \
+pub(super) const USAGE: &str = "console dev faults serves `create <ds> --failpoint <a.b.c> --fault-card <nd_…> --fault-service \
                      <svc> [--fault-instance <inst>] --fault-action <ACTION> --fault-trigger <TRIGGER> \
                      --fault-max-hits <1-1000000> --fault-expires <1-3600000> [--fault-cleanup \
                      auto|on_session_stop]`, `list <ds>`, `show <ds> <seq>` and `remove <ds> <seq>`";
