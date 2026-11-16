@@ -272,7 +272,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority; a cluster session ends when it expires)\n          \
-     at --authority cluster (agent.mgmt.cluster, pinned by the node's --ca-file): login --username and api call <operation> of a cluster row (tenants|namespaces limits get|update, usage get)\n          \
+     (at --authority cluster, agent.mgmt.cluster pinned by the node's --ca-file: login --username and api call <operation> of a cluster row, tenants|namespaces limits get|update and usage get)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
