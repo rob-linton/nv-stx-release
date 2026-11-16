@@ -923,7 +923,7 @@ pub(crate) const CONFIG_UPDATE_OPERATION: &str = "namespaces.buckets.plugin_bind
 
 /// The PATCH route's registry `audit_code`, the `ext.binding.config_updated` event's `action` (proposed; the SEAM-17/18
 /// owner nv-stx3's confirmation pending: one constant to swap, held to the registry row by a test).
-pub(crate) const CONFIG_UPDATE_ACTION: u32 = 110;
+pub(crate) const CONFIG_UPDATE_ACTION: u32 = 117;
 
 /// A checked `GET …/config`: nothing granted or read yet.
 #[derive(Debug, PartialEq)]

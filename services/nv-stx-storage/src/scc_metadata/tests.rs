@@ -2342,7 +2342,7 @@ fn s27g_the_config_event_passes_the_audit_codec_with_the_registrys_action() {
         (ev.kind_code, ev.action),
         (
             nv_stx_telemetry::audit::kinds::EXT_BINDING_CONFIG_UPDATED,
-            110
+            117
         )
     );
     match ev.details.as_ref().and_then(|x| x.details.as_ref()) {

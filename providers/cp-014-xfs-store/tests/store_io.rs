@@ -2440,6 +2440,116 @@ mod recycling {
         let n = write(&st, 2, d, &pattern(2, 9_000), &tlvs(b"b"));
         assert!(!header_of(&pool, &n.locator.segment_id).is_recycled());
     }
+
+    /// S4.12b R1c (XO MAJOR, 16 November 2026; SEAM-04 INV-PF-18, INV-PF-20). One record stored as two copies, each in a
+    /// RECYCLED segment of its own pool, so each prefix carries its own segment's SEGMENT_BINDING. Copy 1 loses one
+    /// payload byte (its prefix still verifies). The repair rewrites it from copy 2's header as read, whose TLVs differ
+    /// from copy 1's only in SEGMENT_BINDING (physical: per segment, set by the store, never in the AAD).
+    /// - DENY: copy 2's TLVs with any other tag's value changed are still `PF_OWNERSHIP_MISMATCH`; nothing written.
+    /// - ALLOW: rewritten under the same ID; it reads back exact, and its prefix carries its own segment's binding (or
+    ///   none), never copy 2's.
+    #[test]
+    fn a_repair_from_a_copy_in_another_recycled_segment_ignores_only_segment_binding() {
+        fn rewrite<'a>(
+            r: &nv_stx_encoded_store::receipt::DurabilityReceipt,
+            payload: &'a [u8],
+            tlvs: &'a [Tlv],
+        ) -> RewriteRecord<'a> {
+            RewriteRecord {
+                record_id: r.record_id,
+                kind: RecordKind::DataChunk,
+                security_domain: r.security_domain,
+                representation: raw_rep(),
+                logical_length: payload.len() as u64,
+                payload,
+                tlvs,
+                staging_lease: StagingLeaseId::from_bytes(STAGING).unwrap(),
+                replaces: r.locator,
+                expected_payload_crc32c: crc32c_table(0, payload),
+                media: MediaClass::Nvme,
+            }
+        }
+        let binding_of = |h: &RecordHeaderV1| {
+            h.tlvs
+                .iter()
+                .find(|x| x.typ == TLV_SEGMENT_BINDING)
+                .map(|x| x.value.clone())
+        };
+        let d = OWNER.security_domain_id;
+        let payload = pattern(81, 30_000);
+        let t = tlvs(b"copied");
+        // each pool: `rounds` dead segments reclaimed onto the free list in turn, then the record (ID 9) written into
+        // that file (the test's segment IDs count up, so different rounds give the two copies different IDs)
+        let in_recycled = |pool: &Pool, rounds: u64| {
+            let st = recycling(pool);
+            for i in 0..rounds {
+                let f = write(&st, i + 1, d, &pattern(80, 65_536), &t);
+                reclaim(&st, SegmentRef::of(&f), &[i + 1]).unwrap();
+            }
+            let r = write(&st, 9, d, &payload, &t);
+            assert!(
+                header_of(pool, &r.locator.segment_id).is_recycled(),
+                "harness: the copy is in a recycled segment"
+            );
+            (st, r)
+        };
+        let (p1, p2) = (
+            pool_with(AllocationState::Active),
+            pool_with(AllocationState::Active),
+        );
+        let (st1, lost) = in_recycled(&p1, 1);
+        let (st2, good) = in_recycled(&p2, 2);
+        assert_ne!(lost.locator.segment_id, good.locator.segment_id);
+        let sc = scope(&OWNER, rw());
+        let header = |st: &XfsStore, r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            let mut buf = vec![0u8; r.stored_length as usize];
+            let req = ReadRequest {
+                record_id: r.record_id,
+                security_domain: r.security_domain,
+                locator: r.locator,
+                range: None,
+            };
+            block_on(st.read_record(&sc, req, &mut buf)).unwrap().header
+        };
+        // copy 2's header as the repair reads it: the PUT's TLVs plus its own segment's binding
+        let src = header(&st2, &good);
+        assert_eq!(binding_of(&src), Some(good.locator.segment_id.to_vec()));
+        assert_eq!(
+            binding_of(&header(&st1, &lost)),
+            Some(lost.locator.segment_id.to_vec())
+        );
+        flip_payload(&p1, &lost, 11);
+        let mv = scope(&OWNER, rw().union(StoreOps::RELOCATE));
+        let n = segments(&p1);
+
+        // DENY: another tag than SEGMENT_BINDING differs (one PROFILE_CONTEXT byte): still an ownership mismatch
+        let mut other = src.tlvs.clone();
+        let x = other
+            .iter_mut()
+            .find(|x| x.typ != TLV_SEGMENT_BINDING && !x.value.is_empty())
+            .expect("harness: a non-binding TLV");
+        x.value[0] ^= 1;
+        let e = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &other))).unwrap_err();
+        assert_eq!(code(&e), pf::PF_OWNERSHIP_MISMATCH);
+        assert_eq!(segments(&p1), n, "DENY: nothing written");
+
+        // ALLOW: only the binding differs
+        let fixed = block_on(st1.rewrite_record(&mv, rewrite(&lost, &payload, &src.tlvs)))
+            .unwrap_or_else(|e| panic!("ALLOW refused: {:?}", code(&e)));
+        assert_eq!(fixed.copy.record_id, lost.record_id);
+        assert_ne!(fixed.copy.locator.segment_id, lost.locator.segment_id);
+        assert_eq!(read_all(&st1, &sc, &fixed.copy), payload);
+        let b = binding_of(&header(&st1, &fixed.copy));
+        assert_ne!(
+            b,
+            Some(good.locator.segment_id.to_vec()),
+            "never the source's binding"
+        );
+        assert!(
+            b.is_none() || b == Some(fixed.copy.locator.segment_id.to_vec()),
+            "its own segment's binding or none: {b:?}"
+        );
+    }
 }
 
 /// S6.29 (XO-approved design): the data-file read modes and write `DONTNEED` (`nv_stx_cp_014_xfs_store::data_io`).
