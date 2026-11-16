@@ -7,6 +7,7 @@ use nv_stx_types::id::TypedId;
 
 use super::*;
 use crate::destination::ObjectLockMode;
+use crate::inventory::{RecObject, ServedRecord, ServedSet};
 
 fn sha(b: &[u8]) -> [u8; 32] {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
@@ -64,6 +65,8 @@ struct Fx {
     protection_generation: Option<u64>,
     recount: Recount,
     needed: Vec<KeyDependency>,
+    /// (S4.18 T2-1e) The kernel's served set (`None`: a caller without one).
+    served: Option<(Vec<ServedRecord>, Vec<RecObject>)>,
 }
 
 const KEY: KeyDependency = KeyDependency {
@@ -108,6 +111,10 @@ impl Fx {
 
     fn run(&self) -> Result<(), BakRefusal> {
         let release = ArtifactDigest([0xCC; 32]);
+        let set = self
+            .served
+            .as_ref()
+            .map(|(records, rec)| ServedSet { records, rec });
         let i = AcceptanceInputs {
             admitted_session: self.admitted_session,
             admitted_release: release,
@@ -122,6 +129,7 @@ impl Fx {
             manifest: self.read.as_ref(),
             recount: self.recount,
             needed_keys: &self.needed,
+            served: set.as_ref(),
             mac: &MAC,
             sha256: &sha,
         };
@@ -231,6 +239,7 @@ fn fx() -> Fx {
             stored_bytes: 4_096,
         },
         needed: vec![KEY],
+        served: None,
     };
     f.reseal();
     f
@@ -469,6 +478,100 @@ fn deny_a13_a_recount_mismatch_or_a_missing_key_version() {
     f.p.inventory.added = 1;
     f.reseal();
     assert_eq!(refused(&f), (Check::A13, BakCode::ProposalGap));
+}
+
+/// The kernel's served set of two records (record 1 in two chunks, record 2 in one), every part put; and `fx()` with a
+/// proposal whose inventory and data commit to exactly that set.
+fn served_fx() -> Fx {
+    use crate::inventory::{Entry, OP_PRESENT, data_commitment, merkle_root};
+    use crate::verify::data_record_key;
+    let entry = |rid: u8, len: u64| Entry {
+        record_id: [rid; 16],
+        stored_len: len,
+        sha256: [rid ^ 0x40; 32],
+        representation: 0x0201,
+        security_domain: [0x5D; 16],
+        op: OP_PRESENT,
+    };
+    let records = vec![
+        ServedRecord {
+            entry: entry(1, 3_000),
+            parts: 2,
+            complete: true,
+        },
+        ServedRecord {
+            entry: entry(2, 1_096),
+            parts: 1,
+            complete: true,
+        },
+    ];
+    let mut rec: Vec<RecObject> = vec![
+        (data_record_key(&[1; 16], 0), [0x10; 32], 2_000),
+        (data_record_key(&[1; 16], 1), [0x11; 32], 1_200),
+        (data_record_key(&[2; 16], 0), [0x20; 32], 1_300),
+    ];
+    rec.sort();
+    let mut f = fx();
+    let entries: Vec<Entry> = records.iter().map(|r| r.entry).collect();
+    f.p.inventory.merkle_root = merkle_root(&entries, &sha).unwrap();
+    f.p.inventory.records = 2;
+    f.p.inventory.stored_bytes = 4_096;
+    f.recount = Recount {
+        records: 2,
+        stored_bytes: 4_096,
+    };
+    f.p.data = data_commitment(&rec, &sha).unwrap();
+    f.served = Some((records, rec));
+    f.reseal();
+    f
+}
+
+/// S4.18 T2-1e (R-e5): A13 holds the inventory and data to the kernel's served set. ALLOW the equal proposal; DENY,
+/// each `BAK_PROPOSAL_GAP`, an inventory or data commitment that differs from the kernel's, a record not served whole,
+/// a part never put, and records proposed that were never served.
+#[test]
+fn a13_the_inventory_and_data_are_the_kernels_served_set() {
+    assert_eq!(served_fx().run(), Ok(()));
+    // the empty set takes the empty roots (CP-005's builder for an inline namespace)
+    let mut f = fx();
+    let empty = sha(b"NXBK-empty");
+    f.p.inventory.merkle_root = empty;
+    (f.p.inventory.records, f.p.inventory.stored_bytes) = (0, 0);
+    f.recount = Recount {
+        records: 0,
+        stored_bytes: 0,
+    };
+    f.p.data = ReceiptCommitment {
+        merkle_root: empty,
+        objects: 0,
+        bytes: 0,
+    };
+    f.served = Some((Vec::new(), Vec::new()));
+    f.reseal();
+    assert_eq!(f.run(), Ok(()));
+    let gap = (Check::A13, BakCode::ProposalGap);
+    // another image digest than the one the kernel computed
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().0[1].entry.sha256[0] ^= 1;
+    assert_eq!(refused(&f), gap);
+    // a rec/ part whose stored digest is not the one the proposal's data commits to
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().1[0].1[0] ^= 1;
+    assert_eq!(refused(&f), gap);
+    // a record not served whole
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().0[0].complete = false;
+    assert_eq!(refused(&f), gap);
+    // a part never put (the kernel's data and the proposal's both without it)
+    let mut f = served_fx();
+    f.served.as_mut().unwrap().1.remove(1);
+    f.p.data = crate::inventory::data_commitment(&f.served.as_ref().unwrap().1, &sha).unwrap();
+    f.reseal();
+    assert_eq!(refused(&f), gap);
+    // the proposal names records the kernel never served (its recount agrees, its served set is empty)
+    let mut f = served_fx();
+    f.served = Some((Vec::new(), Vec::new()));
+    assert_eq!(refused(&f), gap);
 }
 
 #[test]

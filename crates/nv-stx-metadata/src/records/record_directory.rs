@@ -199,6 +199,22 @@ impl RecordDirectoryEntry {
             "protection_state unspecified or unknown",
         )
     }
+
+    /// (S4.18 T2-1e, SEAM-24 §3.7.4 and the SEAM-24 owner's ruling R-e6) The body a backup snapshot carries for this
+    /// row: identity, representation, lengths, state and `key_ref` as stored, with `placements` empty and no `stripe`
+    /// (a restore re-places the record under its RecordId). Canonical protobuf, but never a storable value: it breaks
+    /// R11 (placements 1..=8) on purpose, so it is only ever framed into a snapshot part, never written to the store.
+    #[must_use]
+    pub fn snapshot_body(&self) -> Vec<u8> {
+        use prost::Message as _;
+        // never a locator or stripe (a place on a pool) in a backup: only what restore keeps
+        Self {
+            placements: Vec::new(),
+            stripe: None,
+            ..self.clone()
+        }
+        .encode_to_vec()
+    }
 }
 
 impl Body for RecordDirectoryEntry {

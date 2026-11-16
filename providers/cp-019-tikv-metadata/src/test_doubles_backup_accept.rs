@@ -175,6 +175,8 @@ impl CheckpointAcceptance for Kernel {
             manifest: self.read.as_ref(),
             recount: md.recount,
             needed_keys: &md.needed_keys,
+            // the double hosts no FetchRecords
+            served: None,
             mac: &KeyedMac,
             sha256: &sha256,
         };

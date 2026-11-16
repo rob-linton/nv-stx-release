@@ -235,6 +235,14 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
             .insert(input.key.clone(), input.bytes.clone());
         *self.binding.lock().unwrap() = Some(b.clone());
         let (ctx, key, rows) = self.target(b, &input.key);
+        // SEAM-21 INV-ADM-02: the loopback bucket's limits decision, as `RepositoryWriter::put` takes it (V3')
+        let bucket = ctx.bucket().unwrap().bucket;
+        let quota = self
+            .rt
+            .block_on(nv_stx_object_io::pipeline::quota::derived(
+                &self.md, &ctx, bucket,
+            ))
+            .map_err(|e| e.code())?;
         let publisher = MdPublisher(&self.md, None, None, None, None, None, Metering::Disabled);
         let mut entropy = OsEntropy::new();
         let stored = self.rt.block_on(Box::pin(publish_object(
@@ -248,7 +256,7 @@ impl<S: EncodedStore> RepositoryPut for Real<S> {
                 key: &key,
                 rows: &rows,
                 input,
-                quota: None,
+                quota,
                 committed_at_ns: 1_000,
                 tso_ordered: false,
             },
@@ -307,6 +315,24 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
     }
     fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
         self.fake.abandon(b, code)
+    }
+    fn development(&self) -> bool {
+        self.fake.development()
+    }
+    fn record_at(
+        &self,
+        b: &AttemptBinding,
+        key: &[u8],
+    ) -> Result<Option<nv_stx_metadata::records::record_directory::RecordDirectoryEntry>, ErrorCode>
+    {
+        self.fake.record_at(b, key)
+    }
+    fn read_record(
+        &self,
+        b: &AttemptBinding,
+        e: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+    ) -> Result<(nv_stx_format::record::RecordHeaderV1, Vec<u8>), ErrorCode> {
+        self.fake.read_record(b, e)
     }
 }
 
@@ -573,4 +599,95 @@ fn e2e_on_a_real_cp014_pool_open_put_propose_is_accepted_and_the_pool_takes_no_r
     let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
     // SEAM-05 INV-IO-04: (B4) an inline repository object is durable in its publication commit; the pool takes nothing
     assert_eq!(open_put_propose_accepted(bed.drives(), home), 0);
+}
+
+/// The loopback bucket's limits document with `logical_total_bytes` at `ceiling` bytes (as PutBucketLimits writes it).
+fn seed_limit(md: &Mem, ceiling: u64) {
+    use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
+    let bucket = home_ctx().bucket().unwrap().bucket;
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let doc = BucketLimitsDocument {
+        bucket: bucket.as_bytes().to_vec(),
+        limits_generation: 1,
+        entries: vec![BucketLimitEntry {
+            dimension: 0x0004,
+            ceiling: nv_stx_admission::LimitValue::Max(ceiling).to_bytes(),
+            guaranteed: 0,
+            burst: vec![1],
+        }],
+    };
+    put_row(
+        md,
+        &s,
+        &nv_stx_metadata::authority::BucketLimitsKey { bucket },
+        &doc,
+    );
+}
+
+/// The methods over `real` in a fresh process (no attempt held), the ticket adopted and record `RID` served whole: its
+/// `rec/` part objects, in order.
+fn served_in(real: Real<Refuse>) -> (StorageRecoveryMethods<Real<Refuse>>, Vec<Vec<u8>>) {
+    use crate::recovery_methods::fetch::tests as ft;
+    let s = *home_ctx().scope();
+    let attempts = Arc::new(OpenAttempts::default());
+    attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+    let m = StorageRecoveryMethods::new(attempts, real, RELEASE, None);
+    m.handle(
+        nv_stx_backup::recovery_family::OPEN_CHECKPOINT,
+        &rm::open_body(0),
+    )
+    .unwrap();
+    let r = ft::record_ref_of(&m);
+    let parts = ft::fetch_all(&m, &r)
+        .into_iter()
+        .map(|a| ft::part_object_in(s, rm::REPO, 0, &a.bytes))
+        .collect();
+    (m, parts)
+}
+
+/// S4.18 T2-1e-1a, the XO's V3' ruling: the per-namespace `rec/` cap is the loopback bucket's durable E8 quota. ALLOW:
+/// a part within the quota is stored through the real publication. DENY: the next part past it is
+/// `ADM_QUOTA_EXCEEDED`, nothing published; after a restart (a fresh process over the same metadata, the attempt
+/// re-adopted and the record served again) the same part is still refused, the usage durable.
+#[test]
+fn v3_a_rec_part_past_the_loopback_buckets_quota_is_refused_and_still_refused_after_a_restart() {
+    use crate::recovery_methods::fetch::tests as ft;
+    let s = *home_ctx().scope();
+    let mut real = Real::in_memory("t21e1a-v3-quota");
+    ft::seed(&mut real.fake, s);
+    // room for part 0 (312 bytes: a 200-byte chunk in its NXBK kind-6 container), not for part 1 beside it
+    seed_limit(&real.md, 400);
+    let (m, parts) = served_in(real);
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0].len(), 312);
+    let key0 = nv_stx_backup::verify::data_record_key(&ft::RID, 0);
+    let key1 = nv_stx_backup::verify::data_record_key(&ft::RID, 1);
+    ft::put(&m, &key0, &parts[0]).unwrap();
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(
+        ft::put(&m, &key1, &parts[1]),
+        Err(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED)
+    );
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+    assert_eq!(m.writer.read_stored(&b, &key1).unwrap(), None);
+
+    // restart: the in-memory attempts are gone; the metadata (and the bucket's usage) is what survives
+    let StorageRecoveryMethods { writer, .. } = m;
+    let mut again = Real::in_memory("t21e1a-v3-quota-2");
+    again.md = writer.md;
+    ft::seed(&mut again.fake, s);
+    let (m, parts) = served_in(again);
+    let commits = m.writer.md.markers.lock().unwrap().len();
+    assert_eq!(
+        ft::put(&m, &key1, &parts[1]),
+        Err(nv_stx_errors::adm::ADM_QUOTA_EXCEEDED)
+    );
+    assert_eq!(m.writer.md.markers.lock().unwrap().len(), commits);
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+    assert_eq!(
+        m.writer.read_stored(&b, &key0).unwrap(),
+        Some(parts[0].clone())
+    );
+    assert_eq!(m.writer.read_stored(&b, &key1).unwrap(), None);
 }
