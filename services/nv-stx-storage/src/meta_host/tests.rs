@@ -56,6 +56,11 @@ use nv_stx_types::{
 };
 use prost::Message;
 
+// S4.20 slice 1: the storage half of AppendMeterCheckpoint end to end (the pinned method-7 golden replayed)
+#[cfg(test)]
+#[path = "tests_meter.rs"]
+mod meter;
+
 // the binary tests' bed fixtures and in-process lb, unchanged; declared here (a test-only file) so check-layers reads
 // the included `BedCa::new` as test code (SEAM-01 INV-WS-40)
 #[path = "../../tests/support/mod.rs"]
@@ -268,10 +273,13 @@ fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
     proto::Envelope {
         service: nv_stx_rpc::exec::service::META,
         method,
-        required: Some(if method == meta::method::READ_POLICY_STATE {
-            core.with(Feature::META_POLICY_STATE).into()
-        } else {
-            core.into()
+        required: Some(match method {
+            meta::method::READ_POLICY_STATE => core.with(Feature::META_POLICY_STATE).into(),
+            // S4.20 slice 1: method 7 requires bit 14
+            meta::method::APPEND_METER_CHECKPOINT => {
+                core.with(Feature::META_METER_CHECKPOINT).into()
+            }
+            _ => core.into(),
         }),
         ids: Some(proto::RequestIds {
             request_id: vec![0x44; 16],
@@ -295,6 +303,7 @@ fn envelope(method: u32, body: Vec<u8>) -> proto::Envelope {
         body: Some(match method {
             meta::method::RESOLVE_READ => Body::ResolveRead(body),
             meta::method::LOOKUP_CREDENTIAL => Body::LookupCredential(body),
+            meta::method::APPEND_METER_CHECKPOINT => Body::AppendMeterCheckpoint(body),
             _ => Body::ReadPolicyState(body),
         }),
     }

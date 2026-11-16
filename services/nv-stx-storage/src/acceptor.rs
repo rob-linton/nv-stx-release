@@ -1605,6 +1605,12 @@ pub(crate) trait MetaServe: Send + Sync {
     ) {
         done(self.serve_meta(&peer, method, &body, budget));
     }
+
+    /// (S4.20 slice 1) True when the host serves `AppendMeterCheckpoint` (meter ports wired): only then is META bit 14
+    /// offered. The default, and every product host, serves none.
+    fn serves_meter(&self) -> bool {
+        false
+    }
 }
 
 /// Where a [`MetaServe::spawn_meta`] call's outcome goes.
@@ -1982,11 +1988,12 @@ pub(crate) fn early_windows_cap() -> u32 {
 /// supported only when this process has a META host (`meta_host`), and is never required.
 #[cfg(test)]
 fn local_hello(meta_host: bool) -> Option<LocalHello> {
-    local_hello_for(meta_host, relay_offered())
+    local_hello_for(meta_host, false, relay_offered())
 }
 
-/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session).
-fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
+/// [`local_hello`] with bit 19 offered only when `relay` (S5.6-3a: never on a `storage.rpc` TCP session), and (S4.20
+/// slice 1) bit 14 only when the META host serves `AppendMeterCheckpoint` (`meter`).
+fn local_hello_for(meta_host: bool, meter: bool, relay: bool) -> Option<LocalHello> {
     let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
@@ -2009,6 +2016,11 @@ fn local_hello_for(meta_host: bool, relay: bool) -> Option<LocalHello> {
         supported = supported
             .with(Feature::META_POLICY_STATE)
             .with(Feature::META_LIST_VERSIONS);
+        // SEAM-08 INV-RPC-05 OD-RPC-19: (S4.20 slice 1) bit 14 only from a host whose adapter has meter ports, so a
+        // product storage (no meter ports) never offers it and an lb never sends it method 7
+        if meter {
+            supported = supported.with(Feature::META_METER_CHECKPOINT);
+        }
     }
     // operator q44 R-E: bit 19 is offered unless NVSTX_IPC_RELAY=0; a session then binds the lb's pool after Ready
     if relay {
@@ -3323,7 +3335,11 @@ fn handshake<S: Wire>(
         }
     };
     // S5.6-3a: a TCP session never offers bit 19 (the lb's relay pool is a local descriptor)
-    let Some(ours) = local_hello_for(ctx.meta.is_some(), mtls.is_none() && relay_offered()) else {
+    let Some(ours) = local_hello_for(
+        ctx.meta.is_some(),
+        ctx.meta.as_ref().is_some_and(|m| m.serves_meter()),
+        mtls.is_none() && relay_offered(),
+    ) else {
         conn.refuse(internal(), "local offer");
         return None;
     };
@@ -3710,9 +3726,11 @@ fn meta_call(
         | MetaRequest::ListObjects(b)
         | MetaRequest::ListBuckets(b)
         | MetaRequest::ListUploads(b)
-        | MetaRequest::ListParts(b) => b,
+        | MetaRequest::ListParts(b)
+        // S4.20 slice 1: only with bit 14 negotiated and required (validate_meta_envelope)
+        | MetaRequest::AppendMeterCheckpoint(b) => b,
     };
-    // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
+    // only 1, 4, 7, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
     // (L1)
     let method = u16::try_from(env.method).map_err(|_| {
         (
@@ -3774,6 +3792,15 @@ fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroi
                 // pilot multipart listing: one page each; no feature bit
                 meta::method::LIST_UPLOADS => (Body::ListUploadsAnswer(bytes), None),
                 meta::method::LIST_PARTS => (Body::ListPartsAnswer(bytes), None),
+                // S4.20 slice 1 (SEAM-08 OD-RPC-19): the meter answer under bit 14, never the PolicyStateAnswer member
+                meta::method::APPEND_METER_CHECKPOINT => (
+                    Body::AppendMeterCheckpointAnswer(bytes),
+                    Some(
+                        FeatureSet::EMPTY
+                            .with(Feature::META_METER_CHECKPOINT)
+                            .into(),
+                    ),
+                ),
                 _ => (
                     Body::PolicyStateAnswer(bytes),
                     Some(FeatureSet::EMPTY.with(Feature::META_POLICY_STATE).into()),
@@ -4971,6 +4998,26 @@ mod tests {
             "bits 15 and 21 are the only difference"
         );
         assert_eq!(m.role, ServiceRole::Storage);
+        // S4.20 slice 1: DENY a META host without meter ports never offers bit 14 (above); ALLOW one with them offers
+        // it, supported and never required, and nothing else changes; DENY no META host offers it even when asked
+        assert!(!m.offer.supported().contains(Feature::META_METER_CHECKPOINT));
+        let metered = local_hello_for(true, true, relay_offered()).expect("offer");
+        assert_eq!(
+            metered.offer.supported(),
+            m.offer.supported().with(Feature::META_METER_CHECKPOINT),
+            "bit 14 is the only difference"
+        );
+        assert_eq!(
+            metered.offer.required(),
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        );
+        let no_host = local_hello_for(false, true, relay_offered()).expect("offer");
+        assert!(
+            !no_host
+                .offer
+                .supported()
+                .contains(Feature::META_METER_CHECKPOINT)
+        );
     }
 
     /// One recorded call: the peer, the method, the body and the budget.
