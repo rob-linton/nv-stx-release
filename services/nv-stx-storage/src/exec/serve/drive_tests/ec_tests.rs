@@ -4400,6 +4400,7 @@ async fn b1_complete(md: &Mem, key: &[u8], n: u8, parts: &[(u16, u8)]) -> u64 {
     complete_upload(
         md,
         &CompleteRequest {
+            expected_head: None,
             ctx: &c,
             bucket: bucket(),
             key: &ObjectKey::from_wire_bytes(key).unwrap(),
@@ -6347,4 +6348,473 @@ async fn s412b_r1g_a_tampered_escrow_offers_no_repair_and_switches_no_row() {
         before,
         "no row switch: member 1 still names its old copy"
     );
+}
+
+// ---- S4.12 D1: a narrower stripe k' = n - m when fewer than k + m pools take the namespace's writes ----------------
+
+/// S4.12 D1: pool `i` of `bed` on the placement tests' `Disk` capacity fake at the 80 % high-water (100 GiB, 20 GiB
+/// free), its allocations placed through CP-013 and the kernel guard as `place_pool` places them at open: the capacity
+/// refusal (`PF_NO_CAPACITY`) is stored on the allocation, so `write_scopes` leaves the pool out while it stays open and
+/// readable, and re-checks it at most once per `RECHECK_INTERVAL`. Returns the free-bytes knob (freeing space clears
+/// the refusal on the next re-check).
+pub(in crate::exec) fn past_high_water(bed: &mut Bed, i: usize) -> Arc<AtomicU64> {
+    use super::super::placement::tests::{AT_HIGH_WATER, Disk, node};
+    let free = Arc::new(AtomicU64::new(AT_HIGH_WATER));
+    let disk = Disk {
+        free: Arc::clone(&free),
+        reads: Arc::new(AtomicUsize::new(0)),
+    };
+    let p = placement::PoolPlacement::new(
+        node(),
+        nv_stx_topology::placement::OpaquePoolRef::new(bed.pools[i].id),
+        Box::new(disk),
+    );
+    let allocations = std::mem::take(&mut bed.pools[i].allocations);
+    bed.pools[i].allocations = placement::place_pool(&p, allocations, std::time::Instant::now());
+    bed.pools[i].placement = Some(p);
+    let ctx = ctx();
+    let gate = placement::write_allocation(
+        &bed.pools[i].allocations,
+        bed.pools[i].placement.as_ref(),
+        *ctx.scope().tenant.as_bytes(),
+        *ctx.scope().namespace.as_bytes(),
+        std::time::Instant::now(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.code());
+    assert_eq!(
+        gate,
+        Err(nv_stx_errors::pf::PF_NO_CAPACITY),
+        "harness: pool {i} is refused for capacity"
+    );
+    free
+}
+
+/// S4.12 D1: a whole-object PUT of `body` at `key` on the pools of `bed` that take the namespace's writes now
+/// (`write_scopes`, each placement gate consulted as the PUT arm consults it), under `ec_layout = "4+2"` with the test
+/// coder, through the arm's own EC wiring (`exec::ec::wiring`, home `h = 0`) and the stripe sizing `exec::ec::limits`
+/// asks for (`ec_limits` with the PLAN's `k`), published into a fresh [`Mem`]. The plan must code it. Returns the
+/// rows, the request, the write pools (indexes of `bed`) and the plan's `k`.
+async fn d1_put(bed: &Bed, key: &[u8], body: &[u8], tag: u8) -> (Mem, PutRequest, Vec<usize>, u8) {
+    let ctx = ctx();
+    let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
+    let writable: Vec<usize> = scopes
+        .iter()
+        .map(|(id, _)| bed.pools.iter().position(|p| p.id == *id).unwrap())
+        .collect();
+    let w = ec_wiring(bed, &ctx, &scopes, 0, 1, None);
+    let plan = w.coded.expect("the EC wiring codes this PUT");
+    let k = plan.k;
+    assert_eq!(plan.m, 2, "parity is never reduced below m");
+    assert_eq!(plan.pools.len(), usize::from(k) + 2);
+    let req = put_req(body.len() as u64, key);
+    let limits = ec_limits(body.len() as u64, k, &EngineLimits::DEFAULT).unwrap();
+    let mut s = PutSession::begin(
+        &ctx,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.set_ec(&ctx, plan).unwrap(),
+        "the session takes the stripe"
+    );
+    let mut rids = EcIds(Ids(tag, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(ready.copies().is_none(), "coded, never copied");
+    let md = publish_ready(&ctx, &req, &ready).await;
+    (md, req, writable, k)
+}
+
+/// The bytes each of `bed`'s pool roots holds on disk (every file, from the filesystem's own sizes).
+fn d1_disk(bed: &Bed) -> Vec<u64> {
+    bed.roots.iter().map(|r| walk(&r.0)).collect()
+}
+
+/// S4.12 D1 oracle of a `k + 2` stripe of `body` published into `md` on `bed`'s pools `writable` (member `i` on
+/// `writable[i]`, home 0): the decoded descriptor (`k`, m 2, `k + 2` members, `ceil(len / k)` fragments), one directory
+/// entry per member with one placement on its pool, CP-014's own scan (each writable pool holds exactly its member's
+/// record, every other pool nothing), and the filesystem's bytes the PUT added (`before` to now): at least `(k + 2) /
+/// k` of the body and at most 3 % above it (segment headers and record framing), nothing on any other pool.
+async fn d1_assert_stripe(
+    bed: &Bed,
+    md: &Mem,
+    body: &[u8],
+    writable: &[usize],
+    k: u8,
+    before: &[u64],
+    what: &str,
+) {
+    let scanned = on_pools(bed).await;
+    let len = body.len() as u64;
+    let n = usize::from(k) + 2;
+    assert_eq!(writable.len(), n, "{what}: k' + m = n write pools");
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), 1, "{what}: one StripeDescriptor row");
+    let d = decode_stripe_descriptor(descriptors[0].as_bytes()).unwrap();
+    assert_eq!(
+        (d.coding_scheme, d.k, d.m),
+        (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2),
+        "{what}: the descriptor carries k'"
+    );
+    assert_eq!(d.members.len(), n, "{what}");
+    assert_eq!(d.stripe_data_length, len, "{what}");
+    let rs = len.div_ceil(u64::from(k));
+    assert_eq!(d.fragment_length, rs, "{what}: fragments of ceil(len / k')");
+    // the stored bytes by the descriptor: k' data members cut the body, m parity members of rs each
+    let spans: u64 = d.members.iter().map(|m| u64::from(m.span)).sum();
+    assert_eq!(spans, len + 2 * rs, "{what}: the members' spans");
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(entries.len(), n, "{what}: k' data and m parity entries");
+    for e in &entries {
+        let s = e.stripe.as_ref().expect("every member names its stripe");
+        let i = s.member_index as usize;
+        assert_eq!(
+            e.record_id,
+            d.members[i].record_id.to_vec(),
+            "{what}: member {i}"
+        );
+        assert_eq!(e.placements.len(), 1, "{what}: member {i}: one placement");
+        assert_eq!(
+            e.placements[0].pool_id,
+            bed.pools[writable[i]].id.to_vec(),
+            "{what}: member {i} on write pool {}",
+            writable[i]
+        );
+    }
+    // CP-014's own scan, no metadata read: each write pool holds its member's record, every other pool nothing, so no
+    // two members share a pool
+    for (p, held) in scanned.iter().enumerate() {
+        match writable.iter().position(|w| *w == p) {
+            Some(i) => {
+                assert_eq!(
+                    held.len(),
+                    1,
+                    "{what}: pool {p} holds one record: {scanned:?}"
+                );
+                assert_eq!(
+                    held[0].as_bytes(),
+                    &d.members[i].record_id,
+                    "{what}: pool {p}"
+                );
+            }
+            None => assert!(
+                held.is_empty(),
+                "{what}: pool {p} takes no write: {scanned:?}"
+            ),
+        }
+    }
+    // the filesystem's own sizes: what the PUT added on each pool, against the body (per mille)
+    let after = d1_disk(bed);
+    let added: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    for (p, a) in added.iter().enumerate() {
+        if !writable.contains(&p) {
+            assert_eq!(*a, 0, "{what}: pool {p} gained bytes: {added:?}");
+        }
+    }
+    let total: u64 = added.iter().sum();
+    let want = (n as u64) * 1000 / u64::from(k);
+    let got = total * 1000 / len;
+    assert!(
+        got >= want && got <= want + want * 3 / 100,
+        "{what}: {total} bytes on disk for {len}: {got} per mille, want {want} (k' + m over k'): {added:?}"
+    );
+}
+
+/// The whole object and a range across its first two data records read back exact with the pools `lost` gone.
+async fn d1_reads_exact(
+    engine: &GetEngine<Snaps>,
+    req: &PutRequest,
+    body: &[u8],
+    k: u8,
+    pools: &[PoolData],
+    lost: &[usize],
+) {
+    let rs = body.len().div_ceil(usize::from(k));
+    for range in [None, Some((rs - 3000, rs + 5000))] {
+        let (got, e) = read(engine, req, range, scopes_without(pools, lost)).await;
+        assert!(e.is_none(), "lost {lost:?}, {range:?}: {e:?}");
+        let want = range.map_or(body, |(a, b)| &body[a..b]);
+        assert!(
+            got == want,
+            "lost {lost:?}, {range:?}: {} bytes back, not the PUT's",
+            got.len()
+        );
+    }
+}
+
+/// S4.12 D1 (operator q127, XO 15 November 2026), ALLOW and GET-LOSS: under `ec_layout = "4+2"` on six real CP-014 pool
+/// roots, pool 5 is past its 80 % high-water (the placement tests' `Disk` fake: CP-013 refuses it, `PF_NO_CAPACITY`), so
+/// `write_scopes` gives five write pools. A 10 MiB + 12345-byte PUT is coded as a narrower 3+2 stripe: the descriptor
+/// carries k 3 and m 2, 3 data and 2 parity records on the five write pools, one each (CP-014's scan: pool 5 holds
+/// nothing), and the filesystem holds 5/3 of the body (1.67x, never 3 copies' 3.0x). A GET reads it back with EVERY pair
+/// of the five pools lost (any 2 of the 5). DENY: three of the five lost (beyond m) is refused `IO_INTEGRITY_FAILURE`
+/// with no byte. Before D1 this PUT was 3 copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_five_write_pools_code_3_plus_2_at_five_thirds_and_read_back_with_any_two_lost() {
+    let mut bed = bed("d1-five");
+    let _free = past_high_water(&mut bed, 5);
+    let body = ec_plain_body(LEN, 0xD1D1_0000_0000_0005);
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, b"d1-five", &body, 0xD5).await;
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..5).collect::<Vec<_>>(), 3),
+        "3+2 on pools 0..5"
+    );
+    d1_assert_stripe(&bed, &md, &body, &writable, k, &before, "five write pools").await;
+    let engine = engine(&bed, md);
+    d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[]).await;
+    for a in 0..5 {
+        for b in a + 1..5 {
+            d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[a, b]).await;
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[2, 3, 4], &[0, 3, 4], &[1, 2, 4, 5]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("3+2, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1, ALLOW and GET-LOSS: pools 4 and 5 past high-water, so four write pools: a 6 MiB + 12345-byte PUT is coded
+/// 2+2 (k 2, m 2; 2 data and 2 parity records on pools 0..4, one each by CP-014's scan, 2.0x on disk), and reads back
+/// with every pair of the four lost. DENY: three of them lost is refused `IO_INTEGRITY_FAILURE`, no byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_four_write_pools_code_2_plus_2_and_read_back_with_any_two_lost() {
+    const LEN6: usize = (6 << 20) + 12345;
+    let mut bed = bed("d1-four");
+    let _f4 = past_high_water(&mut bed, 4);
+    let _f5 = past_high_water(&mut bed, 5);
+    let body = ec_plain_body(LEN6, 0xD1D1_0000_0000_0004);
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, b"d1-four", &body, 0xD4).await;
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..4).collect::<Vec<_>>(), 2),
+        "2+2 on pools 0..4"
+    );
+    d1_assert_stripe(&bed, &md, &body, &writable, k, &before, "four write pools").await;
+    let engine = engine(&bed, md);
+    d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[]).await;
+    for a in 0..4 {
+        for b in a + 1..4 {
+            d1_reads_exact(&engine, &req, &body, k, &bed.pools, &[a, b]).await;
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[1, 2, 3], &[0, 2, 3]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("2+2, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1, recovery: pool 5 past high-water, a PUT is coded 3+2 on pools 0..5. Space is freed on pool 5 (its `Disk`
+/// reports 50 GiB free) and, after the gate's `RECHECK_INTERVAL`, the next PUT's `write_scopes` re-places the
+/// allocation (CP-013 and the kernel guard, a fresh capacity read) and takes all six pools: that PUT is coded 4+2 again,
+/// member 5 on pool 5. Both objects read back with two of their own pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_when_the_refused_pool_frees_space_the_next_put_is_4_plus_2_again() {
+    let mut bed = bed("d1-recover");
+    let free = past_high_water(&mut bed, 5);
+    let first = ec_plain_body(LEN, 0xD1D1_0000_0000_00A1);
+    let (md1, req1, writable1, k1) = d1_put(&bed, b"d1-first", &first, 0xA1).await;
+    assert_eq!(
+        (writable1.len(), k1),
+        (5, 3),
+        "3+2 while pool 5 is past high-water"
+    );
+    free.store(50 * super::super::placement::tests::GIB, Ordering::SeqCst);
+    tokio::time::sleep(placement::RECHECK_INTERVAL).await;
+    let second = ec_plain_body(LEN, 0xD1D1_0000_0000_00A2);
+    let (md2, req2, writable2, k2) = d1_put(&bed, b"d1-second", &second, 0xA2).await;
+    assert_eq!(
+        (writable2.clone(), k2),
+        ((0..6).collect::<Vec<_>>(), 4),
+        "4+2 once pool 5 has room"
+    );
+    let d = decode_stripe_descriptor(md2.rows_of::<StripeDescriptorBody>()[0].as_bytes()).unwrap();
+    assert_eq!((d.k, d.m, d.members.len()), (4, 2, 6));
+    // CP-014's scan: pool 5 holds only the second PUT's member 5 (parity), pools 0..5 one record of each PUT
+    let scanned = on_pools(&bed).await;
+    assert_eq!(
+        scanned.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![2, 2, 2, 2, 2, 1]
+    );
+    assert_eq!(scanned[5][0].as_bytes(), &d.members[5].record_id);
+    let e1 = engine(&bed, md1);
+    for lost in [&[][..], &[0, 4], &[3, 4], &[1, 2]] {
+        d1_reads_exact(&e1, &req1, &first, k1, &bed.pools, lost).await;
+    }
+    let e2 = engine(&bed, md2);
+    for lost in [&[][..], &[0, 5], &[4, 5], &[2, 3]] {
+        d1_reads_exact(&e2, &req2, &second, k2, &bed.pools, lost).await;
+    }
+}
+
+/// S4.12 D1 x S4.12b A1 (merge of #2511): a 16 MiB + 1-byte whole-object PUT on `bed` with the pools `refused` past
+/// high-water, so `n = 6 - refused.len()` write pools and `k' = n - 2`. The even cut takes the PLAN's k: `stripes`
+/// stripes of `k'` records of `rs = ceil(len / (stripes x k'))` bytes. Oracle (from the body the test sent and the
+/// filesystem, never the session's own digests): `stripes` StripeDescriptor rows, EVERY one k' and m 2 with `k' + 2`
+/// members and fragments of `rs`; their (data length, `group_sha256`) pairs are exactly the test's own SHA-256 of each
+/// stripe's slice of the body, never the whole object's; `stripes x (k' + 2)` directory entries, one placement each,
+/// member `i` of every stripe on write pool `i`; CP-014's scan finds `stripes` records on each write pool and nothing on
+/// a refused one; the disk holds `(k' + 2) / k'` of the body (+3 % framing). GET: whole, across every stripe boundary,
+/// and with every pair of the write pools lost, exact. DENY: three of them lost is refused, no byte.
+async fn d1_multi_stripe(tag: &str, refused_pools: &[usize], want_k: u8, stripes: usize) {
+    let mut bed = bed(tag);
+    let _free: Vec<_> = refused_pools
+        .iter()
+        .map(|&i| past_high_water(&mut bed, i))
+        .collect();
+    let body = body_of((16 << 20) + 1);
+    let len = body.len();
+    let before = d1_disk(&bed);
+    let (md, req, writable, k) = d1_put(&bed, tag.as_bytes(), &body, 0xD7).await;
+    let n = 6 - refused_pools.len();
+    assert_eq!(
+        (writable.clone(), k),
+        ((0..n).collect::<Vec<_>>(), want_k),
+        "k' = n - m on pools 0..n"
+    );
+    let kk = usize::from(k);
+    let rs = len.div_ceil(stripes * kk);
+    assert_eq!(
+        len.div_ceil(rs),
+        stripes * kk,
+        "the even cut: stripes x k' records"
+    );
+    // every stripe's descriptor carries the same narrowed k' and keeps m
+    let descriptors = md.rows_of::<StripeDescriptorBody>();
+    assert_eq!(descriptors.len(), stripes, "one 0x25 row per stripe");
+    let whole = sha256_of(&body);
+    let mut got: Vec<(u64, [u8; 32])> = Vec::new();
+    let mut stripe_ids = Vec::new();
+    for raw in &descriptors {
+        let d = decode_stripe_descriptor(raw.as_bytes()).unwrap();
+        assert_eq!(
+            (d.coding_scheme, d.k, d.m, d.members.len()),
+            (CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, k, 2, kk + 2),
+            "every stripe is k' + m"
+        );
+        assert_eq!(d.fragment_length, rs as u64, "fragments of the even cut");
+        assert_ne!(d.group_sha256, whole, "never the whole object's digest");
+        got.push((d.stripe_data_length, d.group_sha256));
+        stripe_ids.push(d.stripe_id.to_vec());
+    }
+    let mut want: Vec<(u64, [u8; 32])> = (0..stripes)
+        .map(|j| {
+            let (a, b) = (j * kk * rs, ((j + 1) * kk * rs).min(len));
+            ((b - a) as u64, sha256_of(&body[a..b]))
+        })
+        .collect();
+    got.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "each stripe's length and group digest, by the test's own SHA-256"
+    );
+    // member i of every stripe on write pool i: k' + m distinct pools per stripe
+    let entries = md.rows_of::<RecordDirectoryEntry>();
+    assert_eq!(
+        entries.len(),
+        stripes * (kk + 2),
+        "k' data and m parity per stripe"
+    );
+    for id in &stripe_ids {
+        let mut on: Vec<(u32, Vec<u8>)> = entries
+            .iter()
+            .filter(|e| {
+                e.stripe
+                    .as_ref()
+                    .expect("every entry names its stripe")
+                    .stripe_id
+                    == *id
+            })
+            .map(|e| {
+                assert_eq!(e.placements.len(), 1, "one placement: no copies");
+                (
+                    e.stripe.as_ref().unwrap().member_index,
+                    e.placements[0].pool_id.clone(),
+                )
+            })
+            .collect();
+        on.sort_unstable();
+        assert_eq!(
+            on,
+            (0..kk + 2)
+                .map(|i| (
+                    u32::try_from(i).unwrap(),
+                    bed.pools[writable[i]].id.to_vec()
+                ))
+                .collect::<Vec<_>>(),
+            "member i on write pool i"
+        );
+    }
+    // CP-014's own scan and the filesystem's sizes: nothing on a refused pool
+    let scanned = on_pools(&bed).await;
+    for (p, held) in scanned.iter().enumerate() {
+        let want = if p < n { stripes } else { 0 };
+        assert_eq!(held.len(), want, "pool {p}: {scanned:?}");
+    }
+    let added: Vec<u64> = d1_disk(&bed)
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| a - b)
+        .collect();
+    for (p, a) in added.iter().enumerate().skip(n) {
+        assert_eq!(*a, 0, "refused pool {p} gained bytes: {added:?}");
+    }
+    let total: u64 = added.iter().sum();
+    let want = ((kk + 2) * 1000 / kk) as u64;
+    let per_mille = total * 1000 / len as u64;
+    assert!(
+        per_mille >= want && per_mille <= want + want * 3 / 100,
+        "{total} bytes on disk for {len}: {per_mille} per mille, want {want}: {added:?}"
+    );
+    // GET
+    let engine = engine(&bed, md);
+    let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[])).await;
+    assert!(e.is_none() && got == body, "whole: {e:?}");
+    for j in 1..stripes {
+        let edge = j * kk * rs;
+        let range = (edge - 4321, edge + 5000);
+        let (got, e) = read(&engine, &req, Some(range), scopes_without(&bed.pools, &[])).await;
+        assert!(
+            e.is_none() && got == body[range.0..range.1],
+            "across stripe boundary {j}: {e:?}"
+        );
+    }
+    for a in 0..n {
+        for b in a + 1..n {
+            let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, &[a, b])).await;
+            assert!(
+                e.is_none() && got == body,
+                "pools {a} and {b} lost: {e:?}, {} bytes",
+                got.len()
+            );
+        }
+    }
+    for lost in [&[0, 1, 2][..], &[n - 3, n - 2, n - 1]] {
+        let (got, e) = read(&engine, &req, None, scopes_without(&bed.pools, lost)).await;
+        refused(&format!("{k}+2 x {stripes}, {lost:?} lost"), &got, e);
+    }
+}
+
+/// S4.12 D1 x S4.12b A1, ALLOW, GET-LOSS and DENY: pool 5 past high-water, five write pools: 16 MiB + 1 is TWO 3+2
+/// stripes (6 records, 12 MiB per stripe at 4 MiB records), both k' = 3 ([`d1_multi_stripe`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_a1_five_write_pools_cut_16_mib_plus_1_into_two_3_plus_2_stripes() {
+    d1_multi_stripe("d1-a1-five", &[5], 3, 2).await;
+}
+
+/// S4.12 D1 x S4.12b A1, ALLOW, GET-LOSS and DENY: pools 4 and 5 past high-water, four write pools: 16 MiB + 1 is
+/// THREE 2+2 stripes (6 records, 8 MiB per stripe), every one k' = 2 ([`d1_multi_stripe`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412_d1_a1_four_write_pools_cut_16_mib_plus_1_into_three_2_plus_2_stripes() {
+    d1_multi_stripe("d1-a1-four", &[4, 5], 2, 3).await;
 }

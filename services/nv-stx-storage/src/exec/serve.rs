@@ -1214,13 +1214,17 @@ impl<S: ExecSource> ExecHost<S> {
 
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
-    /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and
+    /// (`None` names none: every output is refused; WP-D2-05 slice D); (S4.7) `time` is the qualified time a folder
+    /// bucket's decision reads; (SEAM-14 §3.16) `authz` the authorization providers the invoking principal's product
+    /// decision may resolve (`None`: none admitted). Build it after [`Self::with_config_limits`] and
     /// [`Self::with_content_type_index`].
     #[cfg(feature = "dev-gate")]
     pub(crate) fn derived_sink(
         &self,
         grant: Option<nv_stx_types::id::DestinationGrantId>,
         ext: super::derived::ExtensionRef,
+        time: super::derived::FolderClock,
+        authz: Option<nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders>,
     ) -> Arc<super::derived::DerivedSink>
     where
         S: ExecSource<StandIns = SharedBedSource>,
@@ -1245,6 +1249,8 @@ impl<S: ExecSource> ExecHost<S> {
             stamp: self.stamp,
             ext,
             bench: self.bench.clone(),
+            time,
+            authz,
         })
     }
 
@@ -5812,8 +5818,11 @@ impl<S: ExecSource> SessionExec<S> {
         a: &Admitted,
         t: &px::CompleteTarget,
         list: &[px::CompletedPart],
-        generation: InternalGenerationId,
-        upload_id: UploadId,
+        (generation, upload_id, expected_head): (
+            InternalGenerationId,
+            UploadId,
+            Option<nv_stx_object_io::pipeline::engine::ExpectedHead>,
+        ),
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let (Some(bucket), Ok(key)) = (
@@ -5864,11 +5873,16 @@ impl<S: ExecSource> SessionExec<S> {
         // is data-path because main's product crash replay reads carriers on every build)
         // WP-D2-02 (SEAM-16 INV-EXT-18, SEAM-05 INV-IO-01): with a bound object.pre-publish gate a Complete is never
         // answered before its publication (the gate runs on the synchronous path only), as a PUT's early answer
+        // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
+        // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
-        if self.host.bench.as_ref().is_some_and(|b| b.object_meta())
-            && self.host.pre_publish.is_none()
-        {
+        if super::complete_sync::may_try_one_sync(
+            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
+            self.host.pre_publish.is_some(),
+            expected_head.is_some(),
+        ) {
             let tmpl = CompleteRequest {
+                expected_head: None,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -5927,6 +5941,8 @@ impl<S: ExecSource> SessionExec<S> {
             None => None,
         };
         let req = CompleteRequest {
+            // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
+            expected_head,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6339,6 +6355,7 @@ impl<S: ExecSource> SessionExec<S> {
         };
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
+            expected_head: None,
             committed_at_ns,
             ..tmpl
         };
@@ -6563,6 +6580,8 @@ pub(super) fn complete_gated_with<R>(
     complete: impl FnOnce(&CompleteRequest<'_>, &CompleteGate<'_>) -> Result<R, NvStxError>,
 ) -> Result<R, NvStxError> {
     let proposal = super::pre_publish::proposal_gate(req.ctx, None)?;
+    // S4.7 folder ACL slice B (pilot review H1): the request keeps its `expected_head`, so a gated Complete is held to
+    // its folder decision's pin exactly as an ungated one (SEAM-05 G3 `HeadIs` in C7)
     let req = &CompleteRequest {
         gate: Some(&proposal),
         ..*req
@@ -7110,9 +7129,16 @@ impl<S: ExecSource> SessionExec<S> {
                 AdmittedTarget::Complete {
                     generation,
                     upload_id,
+                    expected_head,
                 },
             ) => match collect_parts(t, io) {
-                Ok(parts) => self.complete(&admitted, t, &parts, generation, upload_id, io),
+                Ok(parts) => self.complete(
+                    &admitted,
+                    t,
+                    &parts,
+                    (generation, upload_id, expected_head),
+                    io,
+                ),
                 Err((status, c)) => code(status, c),
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
