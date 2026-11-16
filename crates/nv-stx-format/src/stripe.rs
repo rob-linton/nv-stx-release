@@ -238,7 +238,7 @@ pub fn encode_stripe_descriptor_v2<E>(
     key: StripeAuthKey,
     mac: impl FnOnce(&[u8]) -> Result<[u8; STRIPE_AUTH_TAG_LEN], E>,
 ) -> Result<Result<Vec<u8>, E>, FormatError> {
-    // SEAM-15: a key is a non-zero ID and its versions start at 1, as the reader requires
+    // The SEAM-15 key rule: a key is a non-zero ID and its versions start at 1, as the reader requires
     if zero(&key.key_id) || key.key_version == 0 {
         return Err(malformed("stripe auth key ID or version is zero"));
     }
@@ -432,7 +432,7 @@ pub fn decode_stripe_descriptor_authenticated(
         let reserved = c.u32()?;
         let signed = c.at;
         let tag: [u8; STRIPE_AUTH_TAG_LEN] = c.arr()?;
-        // SEAM-04 INV-PF-34 / SEAM-15: a key is a non-zero ID, and its versions start at 1 (a zero version names none)
+        // SEAM-04 INV-PF-34: a key is a non-zero ID, and its versions start at 1 (a zero version names none; SEAM-15)
         if zero(&key_id) || key_version == 0 {
             return Err(malformed("stripe auth key ID or version is zero"));
         }

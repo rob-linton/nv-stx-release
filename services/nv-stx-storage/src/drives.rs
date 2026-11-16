@@ -643,6 +643,23 @@ impl<P: EncodedStore + PoolIdOf> EncodedStore for DriveSet<P> {
         }
         out
     }
+
+    // S4.12b R1-S: forwarded like a relocation (a repair writes)
+    async fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: nv_stx_encoded_store::store::RewriteRecord<'_>,
+    ) -> Result<nv_stx_encoded_store::store::RelocatedRecord, PfError> {
+        let d = self.by_allocation(scope)?;
+        if self.writes_stopped() {
+            return Err(refusal(pf::PF_POOL_READ_ONLY));
+        }
+        let out = d.store.rewrite_record(scope, rec).await;
+        if let Err(e) = &out {
+            self.note(d, e);
+        }
+        out
+    }
 }
 
 #[cfg(test)]

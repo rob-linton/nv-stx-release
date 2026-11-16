@@ -64,7 +64,7 @@ pub fn encode_descriptor(
         return encode_stripe_descriptor(d).map_err(|_| internal());
     }
     let Some(auth) = auth else {
-        // SEAM-04 owner's C2 condition 2: a path without the manifest-auth key refuses
+        // The SEAM-04 owner's C2 condition 2: a path without the manifest-auth key refuses
         tracing::error!(
             err.code = "ERR_INTERNAL",
             "io.put: a sealed stripe's descriptor needs its manifest-auth tag and no authenticator is installed; nothing is published"
@@ -102,7 +102,7 @@ pub fn check_descriptor(
     };
     match (sealed, tag) {
         (false, None) => Ok(d),
-        // SEAM-04 owner's C2 condition 1: a mismatch either way is an integrity failure, not a format one
+        // The SEAM-04 owner's C2 condition 1: a mismatch either way is an integrity failure, not a format one
         (false, Some(_)) => Err(DescriptorRefusal::Integrity(
             "a raw stripe's descriptor carries an authentication tag",
         )),

@@ -21,6 +21,12 @@ User=nvstx-storage
 Group=nvstx-storage
 Slice=nvstx-data.slice
 # no Delegate=: workers are nvstx-worker@<uid> units in nvstx-data-workers.slice, not sub-cgroups of storage (D-9)
+# The supervisor socket directory is setgid 2750 (the release's tmpfiles line, §3.7); tmpfiles applies that line at
+# install and at boot only, so an in-place upgrade without a reboot would keep the previous release's 0750 directory and
+# the bind would fail SocketGroupDenied. Root sets the mode before each start: nvstx-storage cannot, since chmod(2)
+# clears S_ISGID for a caller outside the file's group. No "-": a failure stops the start. The parent
+# /run/nv-stx/supervisor is root's 0755, so no role can put a link at this name
+ExecStartPre=+/usr/bin/chmod 2750 /run/nv-stx/supervisor/storage
 # q121 (SEAM-19 §3.6 "pool-readahead"): before each start, the helper as root sets the configured pool disks'
 # read_ahead_kb (x86_64) from the storage config only, no argument; "-": a refusal or failure never blocks the start
 ExecStartPre=-+/usr/lib/nv-stx/core/bin/nv-stx-helper pool-readahead
