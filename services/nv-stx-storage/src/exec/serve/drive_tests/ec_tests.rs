@@ -6335,13 +6335,14 @@ impl nv_stx_object_io::pipeline::seal::RecordOpener for TamperedFor {
         &self,
         ctx: &nv_stx_types::context::RequestContext,
         header: &nv_stx_format::record::RecordHeaderV1,
+        superseding: Option<&nv_stx_object_io::pipeline::seal::Superseding>,
         buf: &mut [u8],
     ) -> Result<(), nv_stx_object_io::pipeline::seal::OpenError> {
         if header.record_id == self.0 {
             buf.fill(0);
             return Err(nv_stx_object_io::pipeline::seal::OpenError::Authentication);
         }
-        AadXorOpener.open(ctx, header, buf)
+        AadXorOpener.open(ctx, header, superseding, buf)
     }
 }
 
