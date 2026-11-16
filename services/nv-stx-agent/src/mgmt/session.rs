@@ -751,6 +751,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return config_apply_route(s, head, &session, host, request).await;
     }
+    // S1.6 task 5: the config validate checks node.admin before it reads a body that may exceed 16 KiB; a target with
+    // a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::config::VALIDATE_PATH
+    {
+        return config_validate_route(s, head, &session, host).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -840,12 +851,16 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
         "system.footprint.get" => footprint(row.roles, &session, host).await,
+        // S1.6 task 5: the facts the other routes report, in one bounded list, for the row's roles (diagnostics)
+        "system.diagnostics.get" => system_diagnostics(row.roles, &session, host),
         // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
         "system.config.get" => system_config(&session, host).await,
         // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
         "system.config.export" => system_config_export(&rq.body, &session, host),
         // served above, before the body is read (S1.6 part 3)
         "system.config.apply" => concealed(),
+        // served above, before the body is read (S1.6 task 5)
+        "system.config.validate" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -874,6 +889,14 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.reservations.get" => node_reservations(&params, row.roles, &session, host),
         // G2-R1..R3: the startup inventory report (SEAM-11 §3.5), self only, for node.admin only
         "system.nodes.inventory.get" => node_inventory(&params, row.roles, &session, host),
+        // S1.6 task 5: storage's read-only discovery pass over the SCC, self only, for node.admin only
+        "system.nodes.storage_discoveries.get" => {
+            node_storage_discoveries(&params, row.roles, &session, host).await
+        }
+        // S1.6 task 5: the admitted preset's platform baseline (SEAM-26 §3.10, §3.26), self only, for the row's roles
+        "system.nodes.platform_baseline.get" => {
+            node_platform_baseline(&params, row.roles, &session, host)
+        }
         // G2-R4/R5: the node-local support bundle, for node.admin only
         "system.support_bundles.create" => support_bundle(&rq.body, &session, host),
         // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
@@ -1225,6 +1248,72 @@ fn node_inventory(
         Some(view) => json_200(&view),
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/storage-discoveries` (SEAM-17 §3.12 node routes, §3.21.1 `StorageDiscoveryReport`;
+/// S1.6 task 5): the node's storage discoveries, self only at node.admin, the guards before the source as for the
+/// inventory. The source is one `StorageDiscoveryQuery` to the storage role over the agent's storage SCC, off the
+/// runtime and bounded as every exchange on that session is (`cluster_session::SupervisorStorageScc`). No storage
+/// role, no answer in time, a failed pass or a report that breaks a field rule is 503, never an empty list (SEAM-17
+/// INV-MGT-04). No entity tag.
+async fn node_storage_discoveries(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    let Some(scc) = host.storage_scc.clone() else {
+        return unavailable();
+    };
+    match tokio::task::spawn_blocking(move || scc.storage_discovery()).await {
+        Ok(Ok(report)) if report.error.is_empty() => json_200(
+            &nv_stx_mgmt_api::storage_discoveries::NodeStorageDiscoveriesView::from_report(
+                own, &report,
+            ),
+        ),
+        // SEAM-17 INV-MGT-04: storage's failed pass is unavailable, never an empty list
+        Ok(Ok(report)) => {
+            tracing::warn!(
+                err.code = %report.error,
+                "storage discoveries: storage's discovery pass failed; answered 503"
+            );
+            unavailable()
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "storage discoveries: no answer from storage over the SCC; answered 503");
+            unavailable()
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "storage discoveries: the SCC task did not finish; answered 503");
+            unavailable()
+        }
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/platform-baseline` (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26 view v1; S1.6
+/// task 5, the SEAM-26 owner's ruling of 16 November 2026): the admitted preset's `budget.platform_baseline`, held
+/// from the agent's start and never re-read here. Self only, then the row's roles (node.admin, node.operator,
+/// node.read-only), the guards before the source. No preset baseline held is 503, never an empty 200 (SEAM-17
+/// INV-MGT-04). No entity tag: the preset baseline has no revision.
+fn node_platform_baseline(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(held) = host.platform_baseline.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&nv_stx_mgmt_api::platform_baseline::NodePlatformBaselineView::from_preset(own, held))
 }
 
 /// `POST /v1/system/support-bundles` (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21; owner rulings G2-R4, G2-R5): the
@@ -1837,6 +1926,43 @@ fn system_health(host: &ClaimHost) -> Answer {
         &host_services(host),
         &node::empty_host_roles(),
     ))
+}
+
+/// `GET /v1/system/diagnostics` (SEAM-17 §3.12, node-scoped and bounded; S1.6 task 5, the SEAM-17 owner's ruling of 16
+/// November 2026, view v1): the row's roles (node.admin, node.operator) first, then one list built from the very
+/// values the other routes serve: [`host_services`] (as `/services`), `node::empty_host_roles` (as `/roles`), the
+/// [`system_health`] inventory over those two, the three provider supervisors' states and whether a storage SCC handle
+/// is held. No SCC message is sent and nothing is read from disk. The health source is unavailable when the display
+/// clock has no RFC 3339 form (its one fallible input); with no source at all the answer is 503, never an empty 200
+/// (SEAM-17 INV-MGT-04). No entity tag.
+fn system_diagnostics(roles: &[&str], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::diagnostics::{DiagnosticsSources, NodeDiagnosticsView};
+    if let Err(r) = host.require_any_role(v, roles) {
+        return Answer::Refused(r);
+    }
+    let now = host.now_ms();
+    let services = host_services(host);
+    let node_roles = node::empty_host_roles();
+    let health = host.wall(now).ok().map(|as_of| {
+        discovery::SystemHealth::of(host.node.to_text(), as_of, &services, &node_roles)
+    });
+    let providers = [
+        (node::CP023_PROVIDER_SERVICE, host.provider.get().as_str()),
+        (node::CP020_PROVIDER_SERVICE, host.cp020.get().as_str()),
+        (node::CP006_PROVIDER_SERVICE, host.cp006.get().as_str()),
+    ];
+    // SEAM-17 INV-MGT-04: presence only; the storage role is never queried here
+    let sources = DiagnosticsSources {
+        services: Some(services.as_slice()),
+        roles: Some(node_roles.as_slice()),
+        health: health.as_ref(),
+        providers: Some(providers.as_slice()),
+        storage_scc: Some(host.storage_scc.is_some()),
+    };
+    match NodeDiagnosticsView::build(host.node.to_text(), host.wall_unix_ms(now), &sources) {
+        Ok(view) => json_200(&view),
+        Err(_) => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
 }
 
 /// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`
@@ -2501,6 +2627,35 @@ async fn config_apply_route<S: AsyncRead + Unpin>(
             request,
         ),
         // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// `POST /v1/system/config/validate` (`system.config.validate`, S1.6 task 5; SEAM-17 §3.22), in this order: node.admin
+/// (the session is verified by the caller: 401 before this), no query, the body within apply's bound
+/// ([`nv_stx_mgmt_api::config::MAX_APPLY_BYTES`], 413), then
+/// [`super::desired_config::DesiredConfigHost::validate`]. `If-Match` and `Idempotency-Key` are never read, and
+/// nothing is journalled, audited or kept.
+async fn config_validate_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let body = match read_body(s, &head, nv_stx_mgmt_api::config::MAX_APPLY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.desired.as_deref() {
+        Some(store) => store.validate(&body),
+        // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history): no diff against a document that cannot be read
         None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
 }

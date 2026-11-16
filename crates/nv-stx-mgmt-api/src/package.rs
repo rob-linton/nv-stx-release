@@ -559,6 +559,23 @@ impl UploadClient<'_> {
         )
     }
 
+    /// The head of `POST /v1/system/config/validate` (S1.6 task 5) with a JSON body of `len` bytes; the candidate
+    /// desired-config document follows it. No `If-Match` and no `Idempotency-Key`: the route has no side effect.
+    ///
+    /// # Errors
+    /// A [`RequestError`] when the host or the bearer cannot be put in a request head.
+    pub fn config_validate_head(&self, len: usize) -> Result<String, RequestError> {
+        let len = len.to_string();
+        self.head(
+            "POST",
+            crate::config::VALIDATE_PATH,
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
+
     /// One registry route's request head (S2.14, `nv-stxctl api call`): `method` on `path` (the route's template with
     /// its parameters already filled in by the caller), with `If-Match: "<generation>"` when `generation` is given,
     /// `Idempotency-Key` when `idempotency_key` is, and a JSON `Content-Length` when `body_len` is. A body follows the
