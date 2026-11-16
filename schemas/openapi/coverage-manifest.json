@@ -264,10 +264,21 @@
       "title": "RDMA, local IPC and NVIDIA payload paths",
       "interface_class": "standard-wire",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B20"]
+      "state": "implemented-unqualified",
+      "operations": ["system.nodes.accelerators.get"],
+      "tests": [
+        "s413_accelerators_need_node_admin_and_are_self_only",
+        "s413_the_no_card_host_is_absent_never_zero",
+        "s413_an_observed_report_is_shown_checked",
+        "s413_unknown_is_503_never_absent",
+        "s413_a_malformed_report_is_503",
+        "ct_mgt_64_capability_allow_absent_and_observed",
+        "ct_mgt_64_capability_unknown_is_never_absent",
+        "ct_mgt_64_report_json_strict_check",
+        "the_absent_view_carries_no_number"
+      ],
+      "requirement_refs": ["COV API-B20", "SEAM-17 §3.20 node /accelerators", "SEAM-10 §3.12 CapabilityReport"],
+      "notes": "S4.13 slice 1 (WP-D3-13 task 1; owner rulings R32, R32a): only GET /v1/system/nodes/{node_id}/accelerators (system.nodes.accelerators.get) is served: node authority, node.admin, self only, display only. The coverage manifest had no row naming node /accelerators; SEAM-17 §3.12's Transport family (S/transport-profiles, node /accelerators; TR, FFI) is this feature's COV row, so the operation is listed here (never under API-B01). The answer is storage's CP-015 activation report over the SCC (CapabilityQuery/CapabilityReport), absent (never 0) on a build without CP-015 or with no discovery source, 503 when unknown. Planned: S/transport-profiles, negotiated-path diagnostics, the SEAM-09 transport report and counters, the payload paths themselves."
     },
     {
       "feature_id": "API-B21",
