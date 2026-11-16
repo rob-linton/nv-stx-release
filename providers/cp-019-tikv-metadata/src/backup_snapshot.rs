@@ -186,15 +186,17 @@ fn family_range(h: &ScopeHeader, f: u8) -> Result<(Vec<u8>, Vec<u8>), MdError> {
 /// What the ticket's open reads at `T` besides the barrier: whether XO R6 refuses the namespace, and its current
 /// NamespaceSecurityProfile version (0: none recorded).
 pub(crate) struct Probe {
-    /// A live `0x22` row, a non-`none` `0xC0` version or any `0xC1` row exists at `T`.
+    /// A live encrypted, keyed or striped `0x22` row, a non-`none` `0xC0` version or any `0xC1` row exists at `T`.
     pub planned: bool,
     /// The highest `0xC0` version at `T`.
     pub profile_version: u64,
 }
 
-/// XO R6 at `T`: T2-1 backs up inline, unencrypted namespaces only. Any live RecordDirectory `0x22` row (top level or
-/// in an object group), any `0xC0` version whose encryption is not `none` (an older one too: records written under it
-/// may still be encrypted) and any `0xC1` row (no codec tells `none` yet) refuse.
+/// XO R6 at `T`, narrowed by S4.18 T2-1e-1 (the SEAM-24 owner's ruling R-e7): backups cover unencrypted namespaces,
+/// their objects inline or pool-stored. A live RecordDirectory `0x22` row (top level or in an object group) that is
+/// encrypted, names a key or is striped ([`unservable`]), any `0xC0` version whose encryption is not `none` (an older
+/// one too: records written under it may still be encrypted) and any `0xC1` row (no codec tells `none` yet) refuse,
+/// until slice e-2. A plain `0x22` row opens.
 pub(crate) async fn probe<P: PolicySnapshot>(
     snap: &mut P,
     t: &TenantId,
@@ -202,7 +204,7 @@ pub(crate) async fn probe<P: PolicySnapshot>(
     deadline: Deadline,
 ) -> Result<Probe, MdError> {
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    if live_records(snap, &h, deadline, true).await?.records > 0 {
+    if sealed_record(snap, &h, deadline).await? {
         return Ok(Probe {
             planned: true,
             profile_version: 0,
@@ -267,27 +269,82 @@ pub(crate) async fn recount_at<S: SnapshotSource>(
     let (at, lease) = leased(src, t, n, ticket).await?;
     let (_, mut snap) = src.raw_snapshot(Some(at)).await?;
     let h = ScopeHeader::namespace(t.as_bytes(), n.as_bytes())?;
-    let r = live_records(&mut snap, &h, deadline, false).await?;
+    let r = live_records(&mut snap, &h, deadline).await?;
     if leased_ts(src, t, n, &lease).await? != at {
         return Err(fenced());
     }
     Ok(r)
 }
 
-/// The live RecordDirectory `0x22` rows of namespace header `h` (top level and in object groups); with `first`, it
-/// stops at the first one.
+/// The live RecordDirectory `0x22` rows of namespace header `h` (top level and in object groups), counted and their
+/// `stored_length` summed.
 async fn live_records<P: PolicySnapshot>(
     snap: &mut P,
     h: &ScopeHeader,
     deadline: Deadline,
-    first: bool,
 ) -> Result<Recount, MdError> {
     let mut r = Recount {
         records: 0,
         stored_bytes: 0,
     };
-    for f in [FAMILY_RECORD_DIRECTORY, FAMILY_OBJECT_GROUP] {
-        let (lo, hi) = family_range(h, f)?;
+    each_live_record(snap, h, deadline, |e| {
+        r.records = r.records.checked_add(1).ok_or_else(malformed)?;
+        r.stored_bytes = r
+            .stored_bytes
+            .checked_add(e.stored_length)
+            .ok_or_else(malformed)?;
+        Ok(true)
+    })
+    .await?;
+    Ok(r)
+}
+
+/// SEAM-02 §3.11 explicit `none` encryption, as a RecordDirectory row's representation names it.
+const REPR_ENCRYPTION_NONE: u32 = 0x0201;
+
+/// (S4.18 T2-1e-1, R-e7) A live `0x22` row slice e-1 cannot back up: its representation's encryption is not explicit
+/// `none` (an absent one included), it names a key (`key_ref`), or it is striped. Storage's `FetchRecords` refuses the
+/// same rows (`ERR_FEATURE_PLANNED`), and the record header is checked again when it is read.
+fn unservable(e: &RecordDirectoryEntry) -> bool {
+    let plaintext = e
+        .representation
+        .as_ref()
+        .and_then(|r| r.encryption.as_ref())
+        .is_some_and(|t| t.code == REPR_ENCRYPTION_NONE);
+    !plaintext || !e.key_ref.is_empty() || e.stripe.is_some()
+}
+
+/// Whether namespace header `h` has a live [`unservable`] `0x22` row (top level or in an object group); the walk stops
+/// at the first.
+async fn sealed_record<P: PolicySnapshot>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+) -> Result<bool, MdError> {
+    let mut found = false;
+    each_live_record(snap, h, deadline, |e| {
+        // SEAM-24 INV-BAK-08: an encrypted, keyed or striped record is refused at open, before anything is written
+        found = unservable(e);
+        Ok(!found)
+    })
+    .await?;
+    Ok(found)
+}
+
+/// Calls `f` on each live (not `Retired`) RecordDirectory `0x22` row of namespace header `h`, top level then in object
+/// groups, until it returns `false`.
+async fn each_live_record<P, F>(
+    snap: &mut P,
+    h: &ScopeHeader,
+    deadline: Deadline,
+    mut f: F,
+) -> Result<(), MdError>
+where
+    P: PolicySnapshot,
+    F: FnMut(&RecordDirectoryEntry) -> Result<bool, MdError>,
+{
+    for fam in [FAMILY_RECORD_DIRECTORY, FAMILY_OBJECT_GROUP] {
+        let (lo, hi) = family_range(h, fam)?;
         let stopped = walk(snap, lo, hi, deadline, |k, v| {
             if read_header(k)?.0.record_family != FAMILY_RECORD_DIRECTORY {
                 return Ok(true);
@@ -297,19 +354,14 @@ async fn live_records<P: PolicySnapshot>(
             if e.state()? == ProtectionState::Retired {
                 return Ok(true);
             }
-            r.records = r.records.checked_add(1).ok_or_else(malformed)?;
-            r.stored_bytes = r
-                .stored_bytes
-                .checked_add(e.stored_length)
-                .ok_or_else(malformed)?;
-            Ok(!first)
+            f(&e)
         })
         .await?;
         if stopped.is_some() {
             break;
         }
     }
-    Ok(r)
+    Ok(())
 }
 
 /// The barrier vector at `T` (SEAM-24 §3.7.2): for each of the [`OUTBOX_PARTITIONS`] partitions, the last committed

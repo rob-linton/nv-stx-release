@@ -32,7 +32,7 @@ use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use super::*;
 use crate::exec::audit_sealer::run_tests::{Mem, ctx as home_ctx, tid};
-use crate::exec::serve::drive_tests::ec_tests::{bed, route_wiring};
+use crate::exec::serve::drive_tests::ec_tests::{Bed, bed, route_wiring};
 use crate::recovery_host::RecoveryMethods as _;
 use crate::recovery_methods::tests as rm;
 use crate::recovery_methods::{
@@ -114,6 +114,11 @@ pub(crate) struct Real<S> {
     pub(crate) answers: Mutex<Vec<(String, bool)>>,
     /// (S4.18 T2-1d-3b) The binding of the last put (the M3 e2e reads back through it after the attempt ended).
     pub(crate) binding: Mutex<Option<AttemptBinding>>,
+    /// (S4.18 T2-1e-1b) The kernel READ scopes record reads go through on `store` (the product's `read_whole`); empty:
+    /// the scripted `fake` answers record reads.
+    read_scopes: Vec<StoreScope>,
+    /// (T2-1e-1b) The real pools `store` is over, kept for the port's life.
+    _bed: Option<Bed>,
 }
 
 impl<S: EncodedStore> Real<S> {
@@ -136,6 +141,8 @@ impl<S: EncodedStore> Real<S> {
             sent: Mutex::new(HashMap::new()),
             answers: Mutex::new(Vec::new()),
             binding: Mutex::new(None),
+            read_scopes: Vec::new(),
+            _bed: None,
         }
     }
 }
@@ -148,6 +155,54 @@ impl Real<Refuse> {
         let bed = bed(tag);
         let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
         Self::seeded(Arc::new(Refuse), home, *home_ctx().scope())
+    }
+}
+
+/// (S4.18 T2-1e-1b) A port over REAL CP-014 pools holding pool-stored objects.
+pub(crate) type Pooled = Real<crate::drives::DriveSet<nv_stx_cp_014_xfs_store::store::XfsStore>>;
+
+impl Pooled {
+    /// [`Real::seeded`] for the home context's namespace over six real CP-014 pools (bed `tag`, the PUT arm's drive set
+    /// and home WRITE scope), after the plain PUTs of `objects` (key, body) through the PUT path wrote their records onto
+    /// the pools (record IDs from `id_tag`). CP-019's side stays scripted as everywhere in this e2e: the snapshot names
+    /// each published RecordDirectory row under its stored key (grouped, family `0xE7`; the snapshot body), the read at
+    /// `T` answers the published row, and the recount is theirs. Record reads are the product's `read_whole` on the
+    /// pools under the namespace's kernel READ scopes. Also answers the published rows.
+    pub(crate) fn with_objects(
+        tag: &str,
+        objects: &[(&[u8], &[u8])],
+        id_tag: u8,
+    ) -> (
+        Self,
+        Vec<(
+            Vec<u8>,
+            nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
+        )>,
+    ) {
+        use nv_stx_cp_019_tikv_metadata::backup_snapshot::SnapshotRecord;
+        let bed = bed(tag);
+        let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+        let mut real = Self::seeded(bed.drives(), home, *home_ctx().scope());
+        let rows = real
+            .rt
+            .block_on(crate::exec::serve::drive_tests::ec_tests::put_rows(
+                &bed, objects, id_tag,
+            ));
+        for (k, e) in &rows {
+            real.fake.rows.push((k.clone(), e.snapshot_body()));
+            real.fake.page_records.push(SnapshotRecord {
+                record_id: e.record_id.as_slice().try_into().unwrap(),
+                stored_length: e.stored_length,
+                key: k.clone(),
+            });
+            real.fake.at_t.insert(k.clone(), e.clone());
+            real.fake.recount.0 += 1;
+            real.fake.recount.1 += e.stored_length;
+        }
+        real.fake.rows.sort();
+        real.read_scopes = crate::exec::serve::drive_tests::ec_tests::read_scopes(&bed);
+        real._bed = Some(bed);
+        (real, rows)
     }
 }
 
@@ -336,7 +391,15 @@ impl<S: EncodedStore> CheckpointPort for Real<S> {
         b: &AttemptBinding,
         e: &nv_stx_metadata::records::record_directory::RecordDirectoryEntry,
     ) -> Result<(nv_stx_format::record::RecordHeaderV1, Vec<u8>), ErrorCode> {
-        self.fake.read_record(b, e)
+        if self.read_scopes.is_empty() {
+            return self.fake.read_record(b, e);
+        }
+        // (T2-1e-1b) the product's read of the record from the real pools (SEAM-04 ruling (a))
+        self.rt.block_on(crate::recovery_methods::fetch::read_whole(
+            &self.store,
+            &self.read_scopes,
+            e,
+        ))
     }
 }
 
