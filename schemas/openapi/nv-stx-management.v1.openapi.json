@@ -4718,7 +4718,7 @@
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
-        "x-nv-stx-feature": "API-B20",
+        "x-nv-stx-feature": "API-B01",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],

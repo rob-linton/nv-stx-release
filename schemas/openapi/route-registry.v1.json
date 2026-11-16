@@ -567,7 +567,7 @@
       "idempotency": "not_applicable",
       "revision": "none",
       "async_kind": null,
-      "feature": "API-B20",
+      "feature": "API-B01",
       "channel_delegable": false,
       "channel_group": null,
       "page_bounds": null,
