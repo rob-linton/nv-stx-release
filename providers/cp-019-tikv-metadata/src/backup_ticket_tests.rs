@@ -20,7 +20,7 @@ mod accept;
 use super::namespace_profile::{actor, idem, selected};
 use super::*;
 use crate::backup_snapshot::{
-    FAMILY_BUCKET_ENCRYPTION_PROFILE, backup_recount, backup_snapshot_page,
+    FAMILY_BUCKET_ENCRYPTION_PROFILE, backup_record_at, backup_recount, backup_snapshot_page,
 };
 use crate::backup_ticket::{
     AbandonCause, ClosedFacts, OpenFacts, TicketClose, TicketOpen, TicketRequest, abandon, open,
@@ -764,4 +764,184 @@ fn t21c2_the_open_ticket_read_answers_the_policys_open_ticket_only_in_its_namesp
         TicketClose::Abandoned { .. }
     ));
     assert_eq!(read(&s).unwrap(), None);
+}
+
+/// A live (or, with `retired`, a Retired) RecordDirectory row of record `[rid; 16]`, stored on one placement.
+fn record_row(rid: u8, retired: bool) -> RecordDirectoryEntry {
+    let tag = |code| Some(ReprTag { code, version: 1 });
+    RecordDirectoryEntry {
+        record_id: vec![rid; 16],
+        security_domain: vec![0x53; 16],
+        representation: Some(RecordRepresentation {
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+            chunking: tag(0x0301),
+            representation_version: 1,
+            checksum_code: 1,
+        }),
+        logical_length: 4096,
+        stored_length: 4096,
+        placements: vec![Placement {
+            node_id: vec![0x4E; 16],
+            pool_id: vec![0x50; 16],
+            locator: vec![0xAA; 80],
+            placement_generation: 1,
+            allocation_generation: 1,
+            flush_profile: 1,
+            qualification: 2,
+            writer_epoch: 1,
+        }],
+        protection_state: if retired {
+            ProtectionState::Retired as i32
+        } else {
+            ProtectionState::Protected as i32
+        },
+        retiring_since_ts: retired.then_some(1),
+        live_generation: 1,
+        payload_crc32c: 0x1234_5678,
+        ..Default::default()
+    }
+}
+
+/// The stored key of record `[rid; 16]`'s row under object `k` of bucket 3 (grouped: physical family `0xE7`).
+fn record_key(s: &MetadataScope, rid: u8) -> Vec<u8> {
+    RecordDirectoryKey {
+        bucket: bucket(3),
+        key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+        record: RecordId::from_bytes([rid; 16]).unwrap(),
+    }
+    .encode(s)
+    .unwrap()
+}
+
+/// S4.18 T2-1e (R-e6), with grouped rows (XO: the product's `0x22` rows live in their object group, `0xE7`). ALLOW:
+/// the page carries each live record row under its own value header with the snapshot body (no placements, no
+/// stripe) and names it in `records`; the record read at `T` answers the whole stored row, placements included. DENY:
+/// a Retired row is neither carried nor named; a carried value is never a storable row (R11).
+#[test]
+fn t21e_the_page_names_live_record_rows_without_placements_and_the_read_at_t_has_them() {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    // XO R6 still refuses a live row at open: the rows land under the open ticket (the double has one timestamp)
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    for (rid, retired) in [(0x21, false), (0x22, false), (0x23, true)] {
+        plant(&mem, &s, record_key(&s, rid), &record_row(rid, retired));
+    }
+    let header = ScopeHeader::namespace(&[1; 16], &[A; 16]).unwrap();
+    assert_eq!(
+        record_key(&s, 0x21)[header.as_bytes().len()],
+        nv_stx_metadata::key::FAMILY_OBJECT_GROUP
+    );
+    let page = block_on(backup_snapshot_page(
+        &mem,
+        &s,
+        pid(1),
+        ck(0xC1),
+        None,
+        1_000,
+        1 << 20,
+    ))
+    .unwrap();
+    let named: Vec<_> = page
+        .records
+        .iter()
+        .map(|r| (r.record_id, r.stored_length, r.key.clone()))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            ([0x21; 16], 4096, record_key(&s, 0x21)),
+            ([0x22; 16], 4096, record_key(&s, 0x22)),
+        ]
+    );
+    let stored = mem.snapshot();
+    for rid in [0x21, 0x22] {
+        let k = record_key(&s, rid);
+        let (_, v) = page.rows.iter().find(|(rk, _)| *rk == k).unwrap();
+        let (kh, _) = validate_key(&k).unwrap();
+        let carried = decode_value(&kh, v, &[]).unwrap();
+        let original = decode_value(&kh, &stored[&k], &[]).unwrap();
+        assert_eq!(carried.header, original.header);
+        assert_eq!(carried.body, record_row(rid, false).snapshot_body());
+        assert_ne!(carried.body, original.body);
+        // R11: a carried row has no placement, so it can never be stored back as is
+        assert!(crate::authority::decode_record::<RecordDirectoryEntry>(&k, v).is_err());
+        // the record read at T answers the stored row whole
+        let at = block_on(backup_record_at(&mem, &s, pid(1), ck(0xC1), &k)).unwrap();
+        assert_eq!(at, Some(record_row(rid, false)));
+    }
+    let retired = record_key(&s, 0x23);
+    assert!(page.rows.iter().all(|(k, _)| *k != retired));
+    // the record read answers what is stored: the Retired row as Retired (storage refuses it), a key with no row None
+    let r = block_on(backup_record_at(&mem, &s, pid(1), ck(0xC1), &retired)).unwrap();
+    assert_eq!(r.unwrap().state().unwrap(), ProtectionState::Retired);
+    let absent = record_key(&s, 0x29);
+    assert_eq!(
+        block_on(backup_record_at(&mem, &s, pid(1), ck(0xC1), &absent)).unwrap(),
+        None
+    );
+    let n = block_on(backup_recount(&mem, &s, pid(1), ck(0xC1))).unwrap();
+    assert_eq!((n.records, n.stored_bytes), (2, 8192));
+}
+
+/// A source whose raw snapshot at `T` first removes `lease`: the lease is fenced between the read's two checks.
+struct FenceAtRead<'a> {
+    mem: &'a Mem,
+    lease: Vec<u8>,
+}
+
+impl SnapshotSource for FenceAtRead<'_> {
+    type Raw = MapSnap;
+    async fn raw_snapshot(&self, at: Option<u64>) -> Result<(u64, MapSnap), MdError> {
+        if at.is_some() {
+            self.mem.rows.lock().unwrap().remove(&self.lease);
+        }
+        self.mem.raw_snapshot(at).await
+    }
+}
+
+/// S4.18 T2-1e: the record read at `T`. DENY: another namespace's scope (its own ticket absent; A's key outside it), a
+/// key of another family, a stale checkpoint, and a lease fenced between the two checks; nothing is answered.
+#[test]
+fn t21e_the_record_read_at_t_refuses_another_scope_family_checkpoint_or_a_fence() {
+    let mem = seeded(A, 1);
+    let s = tscope(A);
+    assert!(matches!(
+        opened(&mem, &s, 1, 0xC1, 1).unwrap(),
+        TicketOpen::Opened(_)
+    ));
+    plant(&mem, &s, record_key(&s, 0x21), &record_row(0x21, false));
+    let k = record_key(&s, 0x21);
+    let at = |src_scope: &MetadataScope, c: u8, key: &[u8]| {
+        block_on(backup_record_at(&mem, src_scope, pid(1), ck(c), key))
+    };
+    assert!(at(&s, 0xC1, &k).unwrap().is_some());
+    let b = tscope(B);
+    assert_eq!(at(&b, 0xC1, &k).unwrap_err().code(), md::MD_SCOPE_VIOLATION);
+    assert_eq!(
+        at(&b, 0xC1, &record_key(&b, 0x21)).unwrap_err().code(),
+        md::MD_LEASE_FENCED
+    );
+    let policy_key = BackupPolicyKey { policy: pid(1) }.encode(&s).unwrap();
+    assert_eq!(
+        at(&s, 0xC1, &policy_key).unwrap_err().code(),
+        md::MD_SCOPE_VIOLATION
+    );
+    assert_eq!(at(&s, 0xC7, &k).unwrap_err().code(), md::MD_LEASE_FENCED);
+    // the lease protects T at the first check and is gone at the second
+    let lease: [u8; 16] = state(&mem, &s, 1)
+        .open
+        .unwrap()
+        .snapshot_lease
+        .try_into()
+        .unwrap();
+    let fence = FenceAtRead {
+        mem: &mem,
+        lease: dg::lease_key(&lease).unwrap(),
+    };
+    let r = block_on(backup_record_at(&fence, &s, pid(1), ck(0xC1), &k));
+    assert_eq!(r.unwrap_err().code(), md::MD_LEASE_FENCED);
 }

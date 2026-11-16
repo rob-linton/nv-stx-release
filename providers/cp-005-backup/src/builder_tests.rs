@@ -87,6 +87,7 @@ fn page(frames: &[Vec<u8>], next: &[u8]) -> SnapshotPage {
         frames: frames.concat(),
         next_cursor: next.to_vec(),
         done: next.is_empty(),
+        records: Vec::new(),
     }
 }
 
@@ -360,6 +361,7 @@ fn allow_the_exact_sequence_whole_parts_within_the_bound_and_the_hosts_acceptanc
             stored_bytes: 0,
         },
         needed_keys: &[],
+        served: None,
         mac: &ToyMac,
         sha256: &sha256,
     };

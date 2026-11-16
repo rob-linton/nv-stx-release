@@ -244,6 +244,53 @@ pub struct SnapshotPage {
     pub next_cursor: Vec<u8>,
     #[prost(bool, tag = "3")]
     pub done: bool,
+    /// (S4.18 T2-1e) One per live RecordDirectory `0x22` row the page's frames carry (top level or grouped), in frame
+    /// order.
+    #[prost(message, repeated, tag = "4")]
+    pub records: Vec<SnapshotRecord>,
+}
+
+/// (S4.18 T2-1e) One record a snapshot page names: its ID, its `stored_length` and the opaque `record_ref` CP-005 passes
+/// back to `FetchRecords`. The image length is not known here (the SEAM-24 owner's ruling): the first `FetchRecords`
+/// answer carries it.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SnapshotRecord {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub stored_length: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub record_ref: Vec<u8>,
+}
+
+/// `FetchRecords` (`0x0216`) request (S4.18 T2-1e): `max_len` bytes of the record image `record_ref` names, from
+/// `offset` (offsets run in order from 0).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub attempt: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub record_ref: Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub offset: u64,
+    #[prost(uint32, tag = "4")]
+    pub max_len: u32,
+}
+
+/// The `FetchRecords` answer: the chunk of the record image at `offset`, the image's length (every answer) and its
+/// SHA-256 (the last chunk's answer only; empty otherwise).
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FetchRecordsAnswer {
+    #[prost(bytes = "vec", tag = "1")]
+    pub record_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    pub bytes: Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub image_len: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub image_sha256: Vec<u8>,
 }
 
 /// `PutRepositoryObject` request (S4.18 T2-1c, the loopback put): one repository object under the attempt's prefix,
