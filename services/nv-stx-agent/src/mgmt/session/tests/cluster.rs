@@ -602,6 +602,93 @@ fn a_node_token_or_another_clusters_session_is_refused() {
     assert_reached_route(status, &body);
 }
 
+/// The interim verify route's `POST` (S4.18 B3a) with `authorization`, no Idempotency-Key and no If-Match.
+fn verify_post(authorization: Option<&str>) -> Vec<u8> {
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    let body = r#"{"seq":"1","trust_anchor":"AA=="}"#;
+    let auth = authorization.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+    format!(
+        "POST /v1/namespaces/ns_01h00000000000000000000035/backup-policies/{policy}/verify HTTP/1.1\r\n\
+         host: node\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// S4.18 B3a (the verify route ruled 15 November 2026, condition 6). DENY: on `agent.mgmt` (node authority) the verify
+/// row is misdirected, 421 `MGT_AUTHORITY_MISMATCH`, before any lookup or handler; on `agent.mgmt.cluster` a node
+/// session's token is the 401 `AUZ_TOKEN_INVALID`. ALLOW: the cluster session's token passes the check and reaches the
+/// route without an Idempotency-Key (non-mutating); with no CP-005 session attached that is 503
+/// `EXT_PROVIDER_UNAVAILABLE`, and the answer carries `cache-control: no-store`.
+#[test]
+fn s418_b3a_the_verify_route_is_cluster_only_and_needs_a_cluster_token() {
+    let d = tmp("cluster-verify");
+    let tok = access();
+    let (h, seen) = cluster_host(&d.0, 47, 0, LAUNCH, storage_with(&tok, record(&tok, 9), 3));
+    claim(&h, "admin");
+    let node_token = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask_on(&h, Authority::Node, &verify_post(Some(&node_token)));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (421, "MGT_AUTHORITY_MISMATCH"),
+        "{body}"
+    );
+    assert_eq!(
+        seen.dispatches.lock().unwrap().len(),
+        0,
+        "421 before any lookup"
+    );
+    let (status, _, body) = ask_on(&h, Authority::Cluster, &verify_post(Some(&node_token)));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (401, "AUZ_TOKEN_INVALID"),
+        "{body}"
+    );
+    let (status, head, body) = ask_on(
+        &h,
+        Authority::Cluster,
+        &verify_post(Some(&format!("Bearer {}", tok.text()))),
+    );
+    assert_reached_route(status, &body);
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    // (SEAM-17 owner nv-stx's ruling (a), 16 November 2026, condition 4) an Idempotency-Key is ignored, never recorded:
+    // the same call carrying one reaches the route alike and leaves every file of the node's state byte-identical
+    let files = |root: &std::path::Path| {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if let Ok(bytes) = std::fs::read(&p) {
+                    out.insert(p, bytes);
+                }
+            }
+        }
+        out
+    };
+    let before = files(d.0.as_path());
+    assert!(!before.is_empty());
+    let keyed = String::from_utf8(verify_post(Some(&format!("Bearer {}", tok.text()))))
+        .unwrap()
+        .replacen(
+            "content-type:",
+            &format!("idempotency-key: {KEY}\r\ncontent-type:"),
+            1,
+        );
+    let (status, head, body) = ask_on(&h, Authority::Cluster, keyed.as_bytes());
+    assert_reached_route(status, &body);
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    assert_eq!(
+        files(d.0.as_path()),
+        before,
+        "the node's state is byte-identical"
+    );
+}
+
 /// TT-A1. DENY: a stale session (access expired a minute before storage's reading) and one expiring exactly at the
 /// reading's upper bound are 401 `AUZ_TOKEN_EXPIRED`. ALLOW: the same session one millisecond past the upper bound
 /// passes, judged at the given `upper_ms` (no elapsed time).
