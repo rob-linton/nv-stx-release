@@ -499,7 +499,8 @@ fn coupling_of(before: &BTreeMap<Vec<u8>, Vec<u8>>, after: &BTreeMap<Vec<u8>, Ve
         match (before.get(k), after.get(k)) {
             (b, Some(a)) if b != Some(a) => {
                 let (kh, _) = validate_key(k).unwrap();
-                let v = decode_value(&kh, a, &[]).unwrap();
+                // with the capabilities CP-019 knows: a binding row with settings names md.binding-settings
+                let v = decode_value(&kh, a, crate::authority::KNOWN_CAPS).unwrap();
                 puts.push((
                     k.clone(),
                     v.header.schema_id,
@@ -1217,5 +1218,560 @@ fn s27c_next_binding_moves_only_on_an_effective_change() {
             active.release_digest.clone(),
             active.order
         )
+    );
+}
+
+// S2.7 task 3 slice 4: the owner's GET and PATCH P/config (`read_binding_config`, `update_binding_config`).
+
+use crate::plugin_binding::{
+    BindingConfigDone, ConfigAudit, ConfigChange, NextSettings, read_binding_config,
+    update_binding_config,
+};
+use nv_stx_metadata::records::plugin_binding::BindingChanged;
+
+/// What a config change's audit closure was given: (binding generation, binding-set generation, changed count).
+type CfgSeen = Arc<Mutex<Vec<(u64, u64, u32)>>>;
+
+fn cfg_events(seen: &CfgSeen) -> CreateEvents<impl FnOnce(&ConfigAudit<'_>) -> Draft + Send> {
+    let seen = Arc::clone(seen);
+    CreateEvents {
+        changed_id: OutboxEventId::from_bytes([0xC3; 16]).unwrap(),
+        time_ns: 3,
+        policy_generation: 4,
+        audit: move |a: &ConfigAudit<'_>| {
+            seen.lock().unwrap().push((
+                a.binding.generation,
+                a.binding_set_generation,
+                a.changed_count,
+            ));
+            Ok((
+                OutboxEventDraft {
+                    event_id: OutboxEventId::from_bytes([0xE3; 16]).unwrap(),
+                    class: EventClass::AuditRequired,
+                    partition: 0,
+                    time_ns: 3,
+                    commit_id: Some(commit(0x77)),
+                    policy_generation: 4,
+                    trace_id: None,
+                    data: b"binding config updated".to_vec(),
+                },
+                [0xB0; 16],
+            ))
+        },
+    }
+}
+
+/// A PATCH of `binding` at `if_match` whose apply step answers `settings` with a changed count of `paths`.
+#[allow(clippy::too_many_arguments)]
+fn patch(
+    mem: &Mem,
+    s: &MetadataScope,
+    binding: u8,
+    if_match: u64,
+    i: &CreateIdempotency,
+    settings: Result<Option<&[u8]>, nv_stx_errors::ErrorCode>,
+    paths: u32,
+    seen: &CfgSeen,
+) -> Result<BindingConfigDone, MdError> {
+    let next = settings.map(|o| o.map(<[u8]>::to_vec));
+    block_on(update_binding_config(
+        mem,
+        s,
+        ConfigChange {
+            binding: BindingId::from_bytes([binding; 16]).unwrap(),
+            if_match,
+        },
+        i,
+        move |_: &PluginBinding| match next {
+            Ok(settings) => Ok(NextSettings {
+                settings,
+                changed_count: paths,
+            }),
+            Err(c) => Err(nv_stx_errors::NvStxError::builder(c).build()),
+        },
+        cfg_events(seen),
+    ))
+}
+
+fn read_cfg(
+    mem: &Mem,
+    s: &MetadataScope,
+    who: u8,
+    binding: u8,
+) -> Result<crate::plugin_binding::BindingConfig, MdError> {
+    block_on(read_binding_config(
+        mem,
+        s,
+        &actor(who),
+        BindingId::from_bytes([binding; 16]).unwrap(),
+    ))
+}
+
+/// The idempotency key of a config PATCH.
+fn cfg_idem(fp: u64, d: u8) -> CreateIdempotency {
+    CreateIdempotency {
+        operation: "namespaces.buckets.plugin_bindings.config.update".into(),
+        ..idem(OWNER, fp, d)
+    }
+}
+
+/// A store with binding 0xB1 created with settings `{"mode":"observe"}` (Active, generation 1).
+fn configured() -> Mem {
+    let mem = store();
+    let r = BindingCreate {
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        ..req(0xB1, &[1])
+    };
+    run(
+        &mem,
+        &bscope([1; 16], OWNER),
+        &r,
+        &idem(OWNER, 1, 0xD1),
+        true,
+    )
+    .unwrap();
+    mem
+}
+
+/// ALLOW (S2.7 slice 4, a T0 read): the owner reads the live row's settings, generation and pinned schema digest; a
+/// configless binding reads as no settings; the read writes nothing and emits nothing.
+#[test]
+fn s27g_the_owner_reads_the_live_rows_config_and_nothing_is_written() {
+    let mem = configured();
+    let s = bscope([1; 16], OWNER);
+    run(&mem, &s, &req(0xB2, &[1]), &idem(OWNER, 2, 0xD2), true).unwrap();
+    let before = mem.snapshot();
+    let c = read_cfg(&mem, &s, OWNER, 0xB1).unwrap();
+    assert_eq!(c.binding, BindingId::from_bytes([0xB1; 16]).unwrap());
+    assert_eq!(c.generation, 1);
+    assert_eq!(c.schema_digest, SCHEMA.to_vec());
+    assert_eq!(c.settings.as_deref(), Some(&br#"{"mode":"observe"}"#[..]));
+    // Debug never shows the values (tenant data)
+    assert!(!format!("{c:?}").contains("observe"));
+    let none = read_cfg(&mem, &s, OWNER, 0xB2).unwrap();
+    assert_eq!(none.settings, None);
+    assert_eq!(mem.snapshot(), before, "a read writes nothing");
+}
+
+/// DENY (tenancy, SEAM-14 owner-only): a non-owner, an unknown binding, another bucket's binding through this bucket's
+/// scope, another tenant's scope and a store without the bucket are each the concealed 404 on the read, the same answer;
+/// a scope whose actor is not the reader is refused before any read.
+#[test]
+fn s27g_a_non_owner_or_a_foreign_binding_reads_concealed() {
+    let mem = configured();
+    let s0 = scope(A, OWNER, Some(OP_CREATE_BUCKET));
+    block_on(create_bucket(&mem, &create(&s0, 0x31, b"scans", 0x51))).unwrap();
+    let other_bucket = MetadataScope::for_test_binding_admin(
+        TenantId::from_bytes([1; 16]).unwrap(),
+        NamespaceId::from_bytes([A; 16]).unwrap(),
+        bucket(0x31),
+        commit(0x78),
+        Deadline::after(Instant::now(), Duration::from_secs(5)),
+        actor(OWNER),
+    );
+    run(
+        &mem,
+        &other_bucket,
+        &req(0xB2, &[1]),
+        &idem(OWNER, 2, 0xD2),
+        true,
+    )
+    .unwrap();
+    let before = mem.snapshot();
+    let s = bscope([1; 16], OWNER);
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    assert_eq!(
+        code(read_cfg(&mem, &bscope([1; 16], 9), 9, 0xB1)),
+        concealed
+    );
+    assert_eq!(code(read_cfg(&mem, &s, OWNER, 0xB7)), concealed);
+    assert_eq!(code(read_cfg(&mem, &s, OWNER, 0xB2)), concealed);
+    assert_eq!(
+        code(read_cfg(&mem, &bscope([2; 16], OWNER), OWNER, 0xB1)),
+        concealed
+    );
+    assert_eq!(code(read_cfg(&Mem::default(), &s, OWNER, 0xB1)), concealed);
+    assert_eq!(code(read_cfg(&mem, &s, 9, 0xB1)), md::MD_SCOPE_VIOLATION);
+    assert_eq!(mem.snapshot(), before);
+    // ALLOW pair: the owner's read of the same binding
+    assert_eq!(read_cfg(&mem, &s, OWNER, 0xB1).unwrap().generation, 1);
+}
+
+/// ALLOW (S2.7 slice 4): the owner's set moves the revision once (generation 2, head 2, one live row, binding.changed
+/// and the audit event, the record at 200 and ETag 2) and stores the new settings; an unset then moves it once more
+/// (generation 3); a PATCH whose values equal the stored ones writes no generation, head row or binding.changed (its
+/// audit event and record only, changed count 0); every write set passes CP-019's R22/R23 rule.
+#[test]
+fn s27g_a_set_then_an_unset_each_move_the_revision_once_and_a_no_op_none() {
+    let mem = configured();
+    let s = bscope([1; 16], OWNER);
+    let seen: CfgSeen = Arc::default();
+    let events = |mem: &Mem| rows_of(mem, 0x70);
+    let set = br#"{"limit":5,"mode":"observe"}"#;
+    let (before, e0) = (mem.snapshot(), events(&mem));
+    let a = patch(
+        &mem,
+        &s,
+        0xB1,
+        1,
+        &cfg_idem(10, 0xA1),
+        Ok(Some(set)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    assert!(a.changed && !a.replayed && a.values_known);
+    assert_eq!((a.config.generation, a.binding_set_generation), (2, 2));
+    assert_eq!(a.config.settings.as_deref(), Some(&set[..]));
+    assert_eq!(events(&mem), e0 + 2, "binding.changed and the audit event");
+    coupling_of(&before, &mem.snapshot());
+    let rows = bindings_of(&mem);
+    assert_eq!(rows.len(), 1, "one live row per binding");
+    assert_eq!(rows[0].generation, 2);
+    assert_eq!(rows[0].settings.as_deref(), Some(&set[..]));
+    // the state is untouched
+    assert_eq!(
+        (rows[0].desired_state, rows[0].effective_state),
+        (DesiredState::Enabled as i32, EffectiveState::Active as i32)
+    );
+    let rec = mem
+        .get::<IdempotencyRecord>(
+            &s,
+            &IdempotencyRecordKey {
+                actor_id: [OWNER; 16],
+                idem_key: idem_key_of(&10u64.to_be_bytes()),
+            },
+        )
+        .unwrap()
+        .record;
+    assert_eq!((rec.status, rec.etag_revision), (200, Some(2)));
+    assert_eq!(rec.resource_id, vec![0xB1; 16]);
+    assert_eq!(read_cfg(&mem, &s, OWNER, 0xB1).unwrap().generation, 2);
+    // unset: generation 3
+    let unset = br#"{"mode":"observe"}"#;
+    let before = mem.snapshot();
+    let u = patch(
+        &mem,
+        &s,
+        0xB1,
+        2,
+        &cfg_idem(11, 0xA2),
+        Ok(Some(unset)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    assert!(u.changed);
+    assert_eq!((u.config.generation, u.binding_set_generation), (3, 3));
+    coupling_of(&before, &mem.snapshot());
+    assert_eq!(bindings_of(&mem).len(), 1);
+    // a no-op: the same values again, at the current revision
+    let (rows, e0) = (bindings_of(&mem), events(&mem));
+    let n = patch(
+        &mem,
+        &s,
+        0xB1,
+        3,
+        &cfg_idem(12, 0xA3),
+        Ok(Some(unset)),
+        0,
+        &seen,
+    )
+    .unwrap();
+    assert!(!n.changed && !n.replayed);
+    assert_eq!((n.config.generation, n.binding_set_generation), (3, 3));
+    assert_eq!(events(&mem), e0 + 1, "the audit event only");
+    assert_eq!(bindings_of(&mem), rows);
+    let head = mem
+        .get::<BindingSetHead>(&s, &PluginBindingKey::head(bucket(BK)))
+        .unwrap();
+    assert_eq!(head.record.binding_set_generation, 3);
+    assert_eq!(*seen.lock().unwrap(), vec![(2, 2, 1), (3, 3, 1), (3, 3, 0)]);
+}
+
+/// DENY: a stale If-Match is `ERR_REVISION_CONFLICT` before the apply step runs; the apply step's refusal (a refused
+/// value) is the PATCH's; a non-owner, an unknown binding, another tenant's scope and a missing bucket are concealed; a
+/// scope whose actor is not the request's is refused before any read. Nothing is written in any case and no refusal
+/// reaches the audit closure. ALLOW pair: the owner's PATCH at the current revision commits.
+#[test]
+fn s27g_a_stale_if_match_a_refused_value_or_a_non_owner_writes_nothing() {
+    let mem = configured();
+    let s = bscope([1; 16], OWNER);
+    let seen: CfgSeen = Arc::default();
+    let set = &br#"{"limit":5,"mode":"observe"}"#[..];
+    let before = mem.snapshot();
+    let concealed = err::ERR_CONCEALED_NOT_FOUND;
+    for stale in [0, 2, u64::MAX] {
+        assert_eq!(
+            code(patch(
+                &mem,
+                &s,
+                0xB1,
+                stale,
+                &cfg_idem(20, 0xA1),
+                Ok(Some(set)),
+                1,
+                &seen
+            )),
+            err::ERR_REVISION_CONFLICT,
+            "{stale}"
+        );
+    }
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    assert_eq!(
+        code(patch(
+            &mem,
+            &s,
+            0xB1,
+            1,
+            &cfg_idem(21, 0xA1),
+            Err(invalid),
+            1,
+            &seen
+        )),
+        invalid
+    );
+    for (sc, who, b) in [
+        (bscope([1; 16], 9), 9, 0xB1),
+        (bscope([1; 16], OWNER), OWNER, 0xB7),
+        (bscope([2; 16], OWNER), OWNER, 0xB1),
+    ] {
+        let i = CreateIdempotency {
+            actor: actor(who),
+            ..cfg_idem(22, 0xA1)
+        };
+        assert_eq!(
+            code(patch(&mem, &sc, b, 1, &i, Ok(Some(set)), 1, &seen)),
+            concealed
+        );
+    }
+    assert_eq!(
+        code(patch(
+            &Mem::default(),
+            &s,
+            0xB1,
+            1,
+            &cfg_idem(23, 0xA1),
+            Ok(Some(set)),
+            1,
+            &seen
+        )),
+        concealed
+    );
+    let other = CreateIdempotency {
+        actor: actor(9),
+        ..cfg_idem(24, 0xA1)
+    };
+    assert_eq!(
+        code(patch(&mem, &s, 0xB1, 1, &other, Ok(Some(set)), 1, &seen)),
+        md::MD_SCOPE_VIOLATION
+    );
+    // settings MD refuses on write (not canonical): the write fails and nothing commits
+    assert!(
+        patch(
+            &mem,
+            &s,
+            0xB1,
+            1,
+            &cfg_idem(25, 0xA1),
+            Ok(Some(b"{ }")),
+            1,
+            &seen
+        )
+        .is_err()
+    );
+    assert_eq!(mem.snapshot(), before);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no refusal reached the audit closure"
+    );
+    // ALLOW pair
+    let ok = patch(
+        &mem,
+        &s,
+        0xB1,
+        1,
+        &cfg_idem(26, 0xA1),
+        Ok(Some(set)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    assert!(ok.changed);
+}
+
+/// ALLOW (XO condition 2): a retry under the same key and digest answers the first outcome (its revision, values and
+/// audit reference) and writes nothing; after the binding moved on, the replay still answers the first revision, with
+/// the values unknown, never the newer ones. DENY: the same key with another digest is `ERR_IDEMPOTENCY_KEY_REUSED`,
+/// with nothing written.
+#[test]
+fn s27g_a_replay_answers_the_first_revision_and_another_digest_is_refused() {
+    let mem = configured();
+    let s = bscope([1; 16], OWNER);
+    let seen: CfgSeen = Arc::default();
+    let set = &br#"{"limit":5,"mode":"observe"}"#[..];
+    let first = patch(
+        &mem,
+        &s,
+        0xB1,
+        1,
+        &cfg_idem(30, 0xA1),
+        Ok(Some(set)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    let after = mem.snapshot();
+    // the retry carries the If-Match its own commit superseded
+    let again = patch(
+        &mem,
+        &s,
+        0xB1,
+        1,
+        &cfg_idem(30, 0xA1),
+        Ok(Some(set)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    assert!(again.replayed && !again.changed && again.values_known);
+    assert_eq!(
+        (
+            again.config.generation,
+            again.config.settings.as_deref(),
+            again.audit,
+            again.audit_event_id
+        ),
+        (2, Some(set), first.audit, first.audit_event_id)
+    );
+    assert_eq!(mem.snapshot(), after);
+    assert_eq!(
+        code(patch(
+            &mem,
+            &s,
+            0xB1,
+            1,
+            &cfg_idem(30, 0xEE),
+            Ok(Some(set)),
+            1,
+            &seen
+        )),
+        err::ERR_IDEMPOTENCY_KEY_REUSED
+    );
+    assert_eq!(mem.snapshot(), after);
+    // the binding moves on; the first key still answers revision 2, its values unknown
+    patch(
+        &mem,
+        &s,
+        0xB1,
+        2,
+        &cfg_idem(31, 0xA2),
+        Ok(Some(br#"{"mode":"observe"}"#)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    let late = patch(
+        &mem,
+        &s,
+        0xB1,
+        1,
+        &cfg_idem(30, 0xA1),
+        Ok(Some(set)),
+        1,
+        &seen,
+    )
+    .unwrap();
+    assert!(late.replayed && !late.values_known);
+    assert_eq!((late.config.generation, late.config.settings), (2, None));
+}
+
+/// A configuration change never moves the binding's state (SEAM-17 §3.16.6; brief "a binding in any effective state may
+/// be patched"): a Disabled binding is patched to a new generation and stays desired Disabled with its drain mode and
+/// effective Disabled, its binding.changed carrying the same pair; a Pending one stays Pending.
+#[test]
+fn s27g_a_patch_keeps_the_desired_and_effective_state() {
+    let mem = configured();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    let cfg: CfgSeen = Arc::default();
+    change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 40, 0xD4),
+        true,
+        &seen,
+    )
+    .unwrap();
+    let set = &br#"{"limit":7,"mode":"observe"}"#[..];
+    let p = patch(
+        &mem,
+        &s,
+        0xB1,
+        2,
+        &cfg_idem(41, 0xA1),
+        Ok(Some(set)),
+        1,
+        &cfg,
+    )
+    .unwrap();
+    assert!(p.changed);
+    assert_eq!(p.config.generation, 3);
+    let row = bindings_of(&mem).remove(0);
+    assert_eq!(
+        (row.desired_state, row.disable_mode, row.effective_state),
+        (
+            DesiredState::Disabled as i32,
+            DisableMode::Drain as i32,
+            EffectiveState::Disabled as i32
+        )
+    );
+    // the binding.changed it emitted names the same desired state and mode
+    let changed: Vec<BindingChanged> = mem
+        .snapshot()
+        .values()
+        .filter_map(|v| {
+            let needle = BindingChanged {
+                bucket: bucket(BK),
+                binding: BindingId::from_bytes([0xB1; 16]).unwrap(),
+                binding_generation: 3,
+                binding_set_generation: 3,
+                desired: DesiredState::Disabled,
+                disable_mode: DisableMode::Drain,
+            };
+            let bytes = needle.encode().unwrap();
+            v.windows(bytes.len()).any(|w| w == bytes).then_some(needle)
+        })
+        .collect();
+    assert_eq!(
+        changed.len(),
+        1,
+        "one binding.changed at generation 3, Disabled with drain"
+    );
+    // a Pending binding stays Pending
+    let mem = store();
+    let r = BindingCreate {
+        settings: Some(br#"{"mode":"observe"}"#.to_vec()),
+        ..req(0xB3, &[1])
+    };
+    run(&mem, &s, &r, &idem(OWNER, 42, 0xD5), false).unwrap();
+    let p = patch(
+        &mem,
+        &s,
+        0xB3,
+        1,
+        &cfg_idem(43, 0xA2),
+        Ok(Some(set)),
+        1,
+        &cfg,
+    )
+    .unwrap();
+    assert!(p.changed);
+    let row = bindings_of(&mem).remove(0);
+    assert_eq!(
+        (row.desired_state, row.effective_state),
+        (DesiredState::Enabled as i32, EffectiveState::Pending as i32)
     );
 }

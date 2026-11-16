@@ -317,6 +317,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_TENANT_INSTALLATION_CREATED, &LEAF),
         (kinds::EXT_BINDING_ENABLED, &LEAF),
         (kinds::EXT_BINDING_DISABLED, &LEAF),
+        (kinds::EXT_BINDING_CONFIG_UPDATED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
@@ -429,6 +430,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtTenantInstallationCreated(_) => kinds::EXT_TENANT_INSTALLATION_CREATED,
         Details::ExtBindingEnabled(_) => kinds::EXT_BINDING_ENABLED,
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
+        Details::ExtBindingConfigUpdated(_) => kinds::EXT_BINDING_CONFIG_UPDATED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
@@ -986,6 +988,27 @@ fn binding_changed_ok(
     ensure(to_states.contains(&to), "details.to_state")?;
     ensure(generation >= 1, "details.binding_generation")?;
     ensure(set_generation >= 1, "details.binding_set_generation")
+}
+
+/// The most paths one configuration PATCH names (SEAM-17 §3.16.6; `nv_stx_mgmt_api::pcfg::settings::MAX_CHANGES`).
+const MAX_CONFIG_CHANGED_COUNT: u32 = 256;
+
+/// `ExtBindingConfigUpdated` (S2.7 task 3 slice 4; ruling R27): the binding and installation IDs (16 bytes, not
+/// all-zero), the release digest (32 bytes, not all-zero), both generations at least 1, and a changed count of at most
+/// 256 (0: nothing changed). Nothing else: no value, JSON Pointer or schema text has a field.
+fn binding_config_updated_ok(b: &proto::ExtBindingConfigUpdated) -> Result<(), AuditCodecError> {
+    ensure(id16(&b.binding_id), "details.binding_id")?;
+    ensure(id16(&b.installation_id), "details.installation_id")?;
+    ensure(digest32(&b.release_digest), "details.release_digest")?;
+    ensure(b.binding_generation >= 1, "details.binding_generation")?;
+    ensure(
+        b.binding_set_generation >= 1,
+        "details.binding_set_generation",
+    )?;
+    ensure(
+        b.changed_count <= MAX_CONFIG_CHANGED_COUNT,
+        "details.changed_count",
+    )
 }
 
 /// `ExtTenantInstallationCreated` (S2.7 task 3): the installation ID (16 bytes, not all-zero), the release digest (32
@@ -1573,6 +1596,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             (b.binding_generation, b.binding_set_generation),
             &[3, 4, 5, 6],
         ),
+        Details::ExtBindingConfigUpdated(b) => binding_config_updated_ok(b),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;
             ensure(error_code_ok(&c.code), "details.code")

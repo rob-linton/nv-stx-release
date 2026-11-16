@@ -97,17 +97,55 @@ impl StagedDescriptor {
     fn linted(&self) -> Option<nv_stx_mgmt_api::pcfg::LintedDescriptor<'_>> {
         nv_stx_mgmt_api::pcfg::linted_descriptor(self.byte_len, &self.value, &self.package).ok()
     }
+
+    /// (S2.7 task 3 slice 4; ruling R27 item 5) Whether this descriptor declares any secret-bearing field, read fail
+    /// closed from the raw descriptor rather than from the lint's subset: a `fields` entry whose `sensitivity` is
+    /// anything but `plain` (absent included), or anywhere in the `bucket_binding` scope's schema a `writeOnly`, a
+    /// `format` of `nv-stx-secret-ref` (SEAM-17 §3.16.3) or an `x-nv-stx-secret*` keyword. The lint refuses all of
+    /// these at admission today; this check keeps a later widening of the lint from letting a PATCH write a secret.
+    fn has_secret_field(&self) -> bool {
+        fn secret_keyword(v: &Value) -> bool {
+            match v {
+                Value::Object(m) => m.iter().any(|(k, x)| {
+                    k == "writeOnly"
+                        || k.starts_with("x-nv-stx-secret")
+                        || (k == "format" && x.as_str() == Some("nv-stx-secret-ref"))
+                        || secret_keyword(x)
+                }),
+                Value::Array(a) => a.iter().any(secret_keyword),
+                _ => false,
+            }
+        }
+        let field_secret = self
+            .value
+            .get("fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|f| f.get("sensitivity").and_then(Value::as_str) != Some("plain"))
+            });
+        let scope_secret = self
+            .value
+            .get("scopes")
+            .and_then(Value::as_array)
+            .is_some_and(|scopes| {
+                scopes
+                    .iter()
+                    .filter(|s| s.get("scope").and_then(Value::as_str) == Some(BINDING_SCOPE))
+                    .any(|s| s.get("schema").is_some_and(secret_keyword))
+            });
+        field_secret || scope_secret
+    }
 }
 
 /// The SEAM-17 code a field refusal renders as.
 fn field_code(errors: &[FieldError]) -> ErrorCode {
-    let not_integer = errors
-        .first()
-        .is_some_and(|e| e.reason.code() == "MGT_FIELD_NOT_INTEGER");
-    if not_integer {
-        nv_stx_errors::mgt::MGT_FIELD_NOT_INTEGER
-    } else {
-        nv_stx_errors::mgt::MGT_FIELD_INVALID
+    match errors.first().map(|e| e.reason.code()) {
+        Some("MGT_FIELD_NOT_INTEGER") => nv_stx_errors::mgt::MGT_FIELD_NOT_INTEGER,
+        // (slice 4) a PATCH's refused change list: a path naming nothing, a duplicate or an overlap
+        Some("MGT_PATCH_PATH_INVALID") => nv_stx_errors::mgt::MGT_PATCH_PATH_INVALID,
+        _ => nv_stx_errors::mgt::MGT_FIELD_INVALID,
     }
 }
 
@@ -155,6 +193,111 @@ pub(crate) fn binding_settings(
         })?;
     let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
     Ok((d.schema_digest, Some(bytes)))
+}
+
+/// (S2.7 task 3 slice 4) A binding's stored settings as the configuration's `values`: the object they hold, or `{}` for a
+/// configless binding.
+///
+/// # Errors
+/// `ERR_INTERNAL` for stored bytes that are not a JSON object (MD checks their canonical form on every read).
+pub(crate) fn config_values(settings: Option<&[u8]>) -> Result<Value, ErrorCode> {
+    match settings {
+        None => Ok(Value::Object(serde_json::Map::new())),
+        Some(b) => serde_json::from_slice::<Value>(b)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or(nv_stx_errors::err::ERR_INTERNAL),
+    }
+}
+
+/// (S2.7 task 3 slice 4) A `PATCH P/config`'s new settings (SEAM-17 §3.16.6 steps 3, 5 and 7, the minimal subset) for a
+/// binding pinning `pinned` whose stored settings are `current`, under `descriptor` (the staged release's; `None`: no
+/// descriptor configured): the canonical settings to store (`None` for a configless binding) and how many of the
+/// changes' paths changed value.
+///
+/// - A configless pinned schema takes no settings: an empty change list changes nothing, any change is refused.
+/// - Otherwise the staged descriptor must be the one the binding pins; `changes` merge into the stored values
+///   (`apply_changes`), and the complete candidate is validated under the `bucket_binding` scope (`validate_settings`).
+///
+/// # Errors
+/// `MGT_PATCH_PATH_INVALID` (a change list `apply_changes` refuses), `MGT_FIELD_INVALID` or `MGT_FIELD_NOT_INTEGER` (a
+/// refused value; a change of a configless binding), `MGT_VALIDATION_UNAVAILABLE` (a declared `validate` callback this
+/// broker cannot run), `EXT_PROVIDER_MISSING` (this node does not hold the pinned release's descriptor),
+/// `ERR_FEATURE_PLANNED` (the pinned descriptor declares a secret field, refused fail closed), `ERR_INTERNAL`
+/// (stored settings that do not parse). The problem never echoes a value or a path (SEAM-17 §3.8).
+pub(crate) fn binding_patch(
+    descriptor: Option<&StagedDescriptor>,
+    pinned: &[u8],
+    current: Option<&[u8]>,
+    changes: &[nv_stx_mgmt_api::pcfg::settings::Change],
+) -> Result<(Option<Vec<u8>>, u32), ErrorCode> {
+    let invalid = nv_stx_errors::mgt::MGT_FIELD_INVALID;
+    if nv_stx_metadata::records::binding_settings::is_configless(pinned) {
+        // a configless binding has no values to change
+        return if changes.is_empty() {
+            Ok((current.map(<[u8]>::to_vec), 0))
+        } else {
+            tracing::info!(
+                changes = changes.len(),
+                "binding config update: a configless binding takes no settings; refused"
+            );
+            Err(invalid)
+        };
+    }
+    // SEAM-16 INV-EXT-18: values are checked only against the descriptor the binding pins, never another release's
+    let Some(d) = descriptor.filter(|d| d.schema_digest.as_slice() == pinned) else {
+        tracing::warn!(
+            "binding config update: this node holds no descriptor of the pinned schema; refused"
+        );
+        return Err(nv_stx_errors::ext::EXT_PROVIDER_MISSING);
+    };
+    // ruling R27 item 5: a descriptor with a secret field is refused before any value is merged or validated, fail
+    // closed; secret references (SEAM-17 §3.16.6 step 6) are a later slice's, never a plain write
+    if d.has_secret_field() {
+        tracing::info!(
+            "binding config update: the pinned descriptor declares a secret field; refused (planned)"
+        );
+        return Err(nv_stx_errors::err::ERR_FEATURE_PLANNED);
+    }
+    if !d.has_binding_settings() {
+        return Err(invalid);
+    }
+    let linted = d.linted().ok_or(invalid)?;
+    // SEAM-17 INV-MGT-39: a declared validate callback must run before any value is accepted (as on create)
+    if let Some(callback) = linted.validate_callback(BINDING_SCOPE) {
+        tracing::info!(
+            scope = BINDING_SCOPE,
+            callback,
+            "binding config update: the release declares a validate callback this broker cannot run; refused"
+        );
+        return Err(nv_stx_errors::mgt::MGT_VALIDATION_UNAVAILABLE);
+    }
+    let stored = config_values(current)?;
+    let refused = |what: &'static str| {
+        move |errors: Vec<FieldError>| {
+            let pointers: Vec<&str> = errors.iter().map(|e| e.pointer.as_str()).collect();
+            tracing::info!(fields = ?pointers, what, "binding config update refused by the descriptor");
+            field_code(&errors)
+        }
+    };
+    let candidate = linted
+        .apply_changes(BINDING_SCOPE, &stored, changes)
+        .map_err(refused("changes"))?;
+    linted
+        .validate_settings(BINDING_SCOPE, &candidate)
+        .map_err(refused("values"))?;
+    let changed = changes
+        .iter()
+        .filter(|c| {
+            let path = match c {
+                nv_stx_mgmt_api::pcfg::settings::Change::Set { path, .. }
+                | nv_stx_mgmt_api::pcfg::settings::Change::Unset { path } => path.as_str(),
+            };
+            stored.pointer(path) != candidate.pointer(path)
+        })
+        .count();
+    let bytes = serde_json::to_vec(&candidate).map_err(|_| invalid)?;
+    Ok((Some(bytes), u32::try_from(changed).map_err(|_| invalid)?))
 }
 
 #[cfg(test)]

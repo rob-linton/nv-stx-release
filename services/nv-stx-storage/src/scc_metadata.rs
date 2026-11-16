@@ -94,6 +94,17 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             plugin_binding::OP_BINDING_DISABLE,
         ),
+        // S2.7 task 3 slice 4: the bucket owner's binding config read and change
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_GET,
+        ),
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            plugin_binding::OP_BINDING_CONFIG_UPDATE,
+        ),
         // S2.7 task 3 slice 1: the tenant root's installation create
         (
             HOST_METHOD_METADATA_DISPATCH,
@@ -1505,6 +1516,8 @@ impl MetadataHandler for ProductHandler {
             plugin_binding::OP_BINDING_DISABLE => {
                 self.change_binding(&id, request, plugin_binding::Change::Disable)
             }
+            plugin_binding::OP_BINDING_CONFIG_GET => self.config_get(&id, request),
+            plugin_binding::OP_BINDING_CONFIG_UPDATE => self.config_update(&id, request),
             tenant_installation::OP_INSTALLATION_CREATE => self.create_installation(&id, request),
             role_binding::OP_ROLE_BINDING_CREATE => self.role_binding(&id, request, true),
             role_binding::OP_ROLE_BINDING_REVOKE => self.role_binding(&id, request, false),

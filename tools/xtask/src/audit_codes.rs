@@ -118,6 +118,8 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
     (108, "namespaces.buckets.plugin_bindings.enable"),
     (109, "namespaces.buckets.plugin_bindings.disable"),
+    // S2.7 task 3 slice 4: the binding config PATCH (the SEAM-17/18 owner nv-stx3's ruling R27, 16 November 2026)
+    (110, "namespaces.buckets.plugin_bindings.config.update"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).
