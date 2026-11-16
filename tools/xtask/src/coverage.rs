@@ -11,6 +11,11 @@
 //! aliases: one operationId on two paths, or two paths that normalize to the same template). Rule 2 has no console
 //! call sites yet (the console calls no node route in-tree). Rules 4 and 7 need real-card capability runs and the
 //! cluster authority (SEAM-17 work packages); they are reported as not applicable, never as passed.
+//!
+//! The manifest's layout is checked too ([`layout`]): one array element per line, keys sorted with the schema header
+//! first, plus a final newline, and each `notes` is a list, so two PRs that each add a test or
+//! a note to one feature merge line by line. `tools/openapi/coverage_manifest.py --write` writes that form, and its
+//! `--resolve` merges a conflicted manifest in it.
 
 use crate::util::{Findings, read};
 use anyhow::{Context, Result};
@@ -226,6 +231,76 @@ pub fn check_registry(management: &Value, registry: &Value) -> Findings {
     f
 }
 
+/// The manifest's line layout: `text` must be [`pretty`] of its value plus a newline, and every feature's
+/// `notes` a list of strings, so additions to one feature merge line by line.
+pub fn layout(text: &str) -> Findings {
+    let mut f = Findings::default();
+    let value: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            f.err(format!("coverage manifest layout: not JSON: {e}"));
+            return f;
+        }
+    };
+    for feature in value["features"].as_array().into_iter().flatten() {
+        if feature.get("notes").is_some_and(|n| !n.is_array()) {
+            f.err(format!(
+                "coverage manifest layout: feature {} has a notes string; notes is a list of sentences (run tools/openapi/coverage_manifest.py --write)",
+                feature["feature_id"]
+            ));
+        }
+    }
+    let mut want = String::new();
+    match pretty(&value, 0, true, &mut want) {
+        Ok(()) if text.strip_suffix('\n') == Some(want.as_str()) => {}
+        Ok(()) => f.err(
+            "coverage manifest layout: not one array element per line with sorted keys, header first (run tools/openapi/coverage_manifest.py --write)",
+        ),
+        Err(e) => f.err(format!("coverage manifest layout: {e}")),
+    }
+    f
+}
+
+/// The schema header keys, first at the top level so check-schemas' 15-line header window sees them (SEAM-01 §3.18).
+const HEADER: [&str; 2] = ["x-nv-stx-seam", "x-nv-stx-seam-version"];
+
+/// The canonical rendering of `v` at `depth`: two-space indent, one array element or object member per line, keys
+/// sorted (the top level's [`HEADER`] keys first), scalars as serde_json writes them; `{}` and `[]` when empty.
+fn pretty(v: &Value, depth: usize, top: bool, out: &mut String) -> serde_json::Result<()> {
+    let pad = |out: &mut String, d: usize| out.extend(std::iter::repeat_n(' ', d * 2));
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            if top {
+                keys.sort_by_key(|k| HEADER.iter().position(|h| h == k).unwrap_or(HEADER.len()));
+            }
+            out.push_str("{\n");
+            for (i, k) in keys.iter().enumerate() {
+                pad(out, depth + 1);
+                out.push_str(&serde_json::to_string(k)?);
+                out.push_str(": ");
+                pretty(&m[k.as_str()], depth + 1, false, out)?;
+                out.push_str(if i + 1 < keys.len() { ",\n" } else { "\n" });
+            }
+            pad(out, depth);
+            out.push('}');
+        }
+        Value::Array(a) if !a.is_empty() => {
+            out.push_str("[\n");
+            for (i, e) in a.iter().enumerate() {
+                pad(out, depth + 1);
+                pretty(e, depth + 1, false, out)?;
+                out.push_str(if i + 1 < a.len() { ",\n" } else { "\n" });
+            }
+            pad(out, depth);
+            out.push(']');
+        }
+        _ => out.push_str(&serde_json::to_string(v)?),
+    }
+    Ok(())
+}
+
 /// Entry point.
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path) -> Result<bool> {
@@ -255,7 +330,9 @@ pub fn run(root: &Path) -> Result<bool> {
         .iter()
         .map(|p| serde_json::from_str(&read(p)?).with_context(|| p.display().to_string()))
         .collect::<Result<Vec<Value>>>()?;
-    let manifest: Value = serde_json::from_str(&read(&manifest_path)?)?;
+    let manifest_text = read(&manifest_path)?;
+    f.extend(layout(&manifest_text));
+    let manifest: Value = serde_json::from_str(&manifest_text)?;
     let registry: Value = serde_json::from_str(&read(&dir.join("route-registry.v1.json"))?)
         .context("route registry")?;
     // rule 1 also covers the LocalOnly rows, which no network document carries
@@ -405,6 +482,35 @@ mod tests {
         assert!(calls.len() >= 10, "{calls:?}");
         assert!(check_cli(std::slice::from_ref(&doc), &reg, &calls).ok());
         assert!(check_registry(&doc, &reg).ok());
+    }
+
+    /// The manifest on the tree is in the line layout; an inline array, unsorted keys, a missing final newline and a
+    /// notes string are each refused.
+    #[test]
+    fn the_manifest_layout_is_one_element_per_line() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let text = read(&root.join("schemas/openapi/coverage-manifest.json")).unwrap();
+        assert!(layout(&text).ok(), "{:?}", layout(&text).errors);
+        let good = "{\n  \"features\": [\n    {\n      \"feature_id\": \"F\",\n      \"notes\": [\n        \"a.\",\n        \"b.\"\n      ],\n      \"tests\": [\n        \"t1\",\n        \"t2\"\n      ]\n    }\n  ]\n}\n";
+        assert!(layout(good).ok(), "{:?}", layout(good).errors);
+        let inline = good.replace(
+            "[\n        \"t1\",\n        \"t2\"\n      ]",
+            "[\"t1\", \"t2\"]",
+        );
+        assert!(layout(&inline).has("one array element per line"));
+        let unsorted = "{\n  \"x\": 1,\n  \"features\": []\n}\n";
+        assert!(layout(unsorted).has("sorted keys"));
+        let header_last = "{\n  \"features\": [],\n  \"x-nv-stx-seam\": \"SEAM-17\"\n}\n";
+        assert!(layout(header_last).has("header first"));
+        let header_first = "{\n  \"x-nv-stx-seam\": \"SEAM-17\",\n  \"features\": []\n}\n";
+        assert!(
+            layout(header_first).ok(),
+            "{:?}",
+            layout(header_first).errors
+        );
+        assert!(layout(good.trim_end()).has("one array element per line"));
+        let notes = good.replace("[\n        \"a.\",\n        \"b.\"\n      ]", "\"a. b.\"");
+        assert!(layout(&notes).has("notes string"));
     }
 
     #[test]
