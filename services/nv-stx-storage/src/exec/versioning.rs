@@ -242,8 +242,26 @@ pub(crate) fn installed() -> Option<&'static dyn VersionLifecycleProvider> {
     policy().map(|a| a.0)
 }
 
+/// S4.6 (Rob, q140, 15 Nov 2026): `[metadata] versioning` ([`crate::config::VERSIONING_KEY`]), set once at start
+/// before any request; on until then.
+static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The start path's one write of the node's versioning switch.
+pub(crate) fn set_enabled(on: bool) {
+    ENABLED.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The installed provider as object-io asks it (`PublishRequest.versioning`, `DeleteRequest.versioning`).
 pub(crate) fn policy() -> Option<&'static Adapter> {
+    policy_for(ENABLED.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`policy`] under the switch `enabled`: off binds no provider, so a DELETE takes no stripe fence and a
+/// PutBucketVersioning is `ERR_FEATURE_NOT_INSTALLED` (501), as a build without `provider-version-lifecycle`.
+fn policy_for(enabled: bool) -> Option<&'static Adapter> {
+    if !enabled {
+        return None;
+    }
     #[cfg(feature = "provider-version-lifecycle")]
     {
         Some(&INSTALLED)
@@ -416,6 +434,27 @@ mod tests {
         let e = decider(None).err().unwrap();
         assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+    }
+
+    /// S4.6 (Rob, q140, 15 November 2026): `[metadata] versioning = "off"` binds no provider, so object-io gets
+    /// `versioning: None` (its DELETE takes no stripe fence, object-io
+    /// `a_delete_with_no_provider_reads_no_stripe_even_when_stale`) and a PutBucketVersioning is 501, as in a build
+    /// without the feature. ON (absent or `on`, the start default): the installed provider decides, as before.
+    #[test]
+    fn versioning_off_binds_no_provider_and_refuses_a_versioning_write() {
+        // DENY (off): no policy for PUT or DELETE, and the versioning write is 501 NotImplemented
+        assert!(policy_for(false).is_none());
+        let e = decider(policy_for(false).map(|a| a.0)).err().unwrap();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
+        assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+        // ALLOW (on): the start default, and the installed provider decides
+        assert!(ENABLED.load(core::sync::atomic::Ordering::Relaxed));
+        #[cfg(feature = "provider-version-lifecycle")]
+        {
+            assert!(policy_for(true).is_some());
+            assert!(decider(policy_for(true).map(|a| a.0)).is_ok());
+            assert!(policy().is_some());
+        }
     }
 
     /// S4.6 (XO, 15 November 2026), security-relevant: the default build versions a bucket and deletes a named version

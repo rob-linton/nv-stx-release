@@ -1163,6 +1163,11 @@ const MAX_TIKV_CONNECTIONS: u32 = 16;
 /// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
 pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
 
+/// S4.6: the key path of the node's S3 object versioning setting, `on` (the default) or `off`, every build. `off`
+/// disables S3 object versioning on this node: no version-lifecycle provider is bound, DELETE takes the unversioned
+/// path (no stripe fence) and PutBucketVersioning answers 501.
+pub(crate) const VERSIONING_KEY: &str = "metadata.versioning";
+
 /// S6.27: the key path of the bed's drive write variant, `record` or `batch` (bed builds only).
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_STRIPE_KEY: &str = "metadata.bed_stripe";
@@ -1189,6 +1194,9 @@ struct Metadata {
     /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
     #[serde(default)]
     tikv_link: Option<String>,
+    /// S4.6: [`VERSIONING_KEY`]; absent is `on`.
+    #[serde(default)]
+    versioning: Option<String>,
     /// S1.23 P6: [`CATALOG_KEY`], every build.
     #[serde(default)]
     catalog: Option<String>,
@@ -1582,6 +1590,8 @@ pub(crate) struct StorageConfig {
     /// `pd_endpoints` entry is a loopback IP. Mutual TLS otherwise.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) tikv_loopback_plaintext: bool,
+    /// S4.6: [`VERSIONING_KEY`]; false only for an explicit `off`.
+    pub(crate) versioning: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`registry_socket`]).
@@ -2043,6 +2053,12 @@ fn parse_inner(
         }
         Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
     };
+    // S4.6 (Rob, q140): an unknown word is refused, never read as the default
+    let versioning = match v.metadata.versioning.as_deref() {
+        None | Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err(field(VERSIONING_KEY, "must be on or off")),
+    };
     // S6.27: the bed's record-vs-batch A/B; an unknown word is refused, never read as the default
     #[cfg(feature = "bed-config-source")]
     let bed_stripe = match v.metadata.bed_stripe.as_deref() {
@@ -2270,6 +2286,7 @@ fn parse_inner(
         pd_endpoints,
         tikv_connections_per_store,
         tikv_loopback_plaintext,
+        versioning,
         runtime_dir,
         rpc_rel,
         payload_rel,
