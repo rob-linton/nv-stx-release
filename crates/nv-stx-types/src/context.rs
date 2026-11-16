@@ -1650,6 +1650,97 @@ impl core::fmt::Debug for NamespaceProfileGrant {
     }
 }
 
+/// (S4.18 B4; SEAM-03 owner nv-stx5, the shared shape agreed with nv-stx6 on 14 November 2026: one grant per purpose)
+/// A storage instance's authority to write one namespace's first BackupPolicy `0xB0` kind `0x01` row and the
+/// Destination `0x0E` row it names, for a `metadata.backup_policy.create` dispatch the agent relayed from the cp-005
+/// provider. Like [`NamespaceProfileGrant`] it is NOT a [`RequestContext`] and names no principal: the dispatch's
+/// origin attests who caused it and grants nothing; the actor of the write is [`BackupPolicyGrant::minted_by`]. The
+/// one constructor takes the kernel's [`crate::MintToken`] behind `mint-context`; the kernel mints it from its live
+/// view only (`nv_stx_kernel::authority::mint_backup_policy_grant`, kernel feature `backup-policy-mint`).
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_backup_policy`). Its `Debug` prints the namespace only.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{BackupPolicyGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &BackupPolicyGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::BackupPolicyGrant;
+/// let _ = BackupPolicyGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::BackupPolicyGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::BackupPolicyGrant>();
+/// fn ns(g: &nv_stx_types::context::BackupPolicyGrant) -> nv_stx_types::NamespaceScope { g.scope() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct BackupPolicyGrant {
+    tenant: crate::id::TenantId,
+    namespace: crate::id::NamespaceId,
+    namespace_epoch: NamespaceEpoch,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl BackupPolicyGrant {
+    /// The kernel's constructor. `scope` and `namespace_epoch` are the kernel's live view's (its caller checks them).
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        scope: NamespaceScope,
+        namespace_epoch: NamespaceEpoch,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            tenant: scope.tenant,
+            namespace: scope.namespace,
+            namespace_epoch,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The grant's tenant and namespace.
+    pub fn scope(&self) -> NamespaceScope {
+        NamespaceScope {
+            tenant: self.tenant,
+            namespace: self.namespace,
+        }
+    }
+    /// The namespace epoch the grant was minted at.
+    pub fn namespace_epoch(&self) -> NamespaceEpoch {
+        self.namespace_epoch
+    }
+    /// The storage instance that minted it: the actor of the write (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for BackupPolicyGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BackupPolicyGrant")
+            .field("namespace", &self.namespace)
+            .finish_non_exhaustive()
+    }
+}
+
 /// (WP-D3-19 task 2, S4.19 slice (b)) A storage instance's authority to read and write one tenant's or one namespace's
 /// configured limits document (SEAM-03 LimitsConfig `0x09`, administrative, under the owning tenant) for a
 /// `metadata.tenant_limits.*` or `metadata.namespace_limits.*` dispatch that CP-023 forwarded over the supervisor
@@ -2016,6 +2107,152 @@ impl NamespaceAuthzReadGrant {
 impl core::fmt::Debug for NamespaceAuthzReadGrant {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NamespaceAuthzReadGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (S5.8 slice 1, `GET S/ingress-groups/{ig}` and `.../frontend-config`; SEAM-03 owner nv-stx5's ruling of 15 November
+/// 2026, item 3) CP-023's authority to read, for ONE management dispatch, infrastructure IngressGroup `0x0B` rows by
+/// exact point get, and nothing else: no range read, no write, no other family or domain. It is NOT a
+/// [`RequestContext`], names no principal, tenant or namespace; its actor is [`IngressGroupReadGrant::minted_by`]. The
+/// kernel mints it (part C of the slice); it lives no longer than the dispatch and is never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_ingress_groups`). Its `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{IngressGroupReadGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &IngressGroupReadGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::IngressGroupReadGrant;
+/// let _ = IngressGroupReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::IngressGroupReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::IngressGroupReadGrant>();
+/// fn by(g: &nv_stx_types::context::IngressGroupReadGrant) -> nv_stx_errors::Deadline { g.deadline() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct IngressGroupReadGrant {
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl IngressGroupReadGrant {
+    /// The kernel's constructor; `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The instance that minted it: the actor of the read (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for IngressGroupReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("IngressGroupReadGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+/// (SEAM-03 owner nv-stx5's ruling of 15 November 2026, item 4; purpose 25) The authority to read, for ONE dispatch,
+/// the System administrative RoleBinding `0x06` rows (exact point gets and one bounded, paged range read of the System
+/// scope's rows; never a tenant's) and the exact Principal `0x04` row of [`RoleBindingReadGrant::subject`] at the system
+/// home, and nothing else. It grants no write and decides nothing: which bindings are `Active` and grant is the
+/// reader's question. It is NOT a [`RequestContext`]; its actor is [`RoleBindingReadGrant::minted_by`]. The kernel mints
+/// it (part C of S5.8 slice 1); it lives no longer than the dispatch and is never cached or reused.
+///
+/// It is neither `Clone` nor `Copy`, has no serde, DM-CBE or prost form, and the scope built from it consumes it
+/// (`MetadataScope::for_role_binding_read`). Its `Debug` prints nothing but its name.
+///
+/// Not passable where a request context is taken:
+/// ```compile_fail
+/// use nv_stx_types::context::{RoleBindingReadGrant, RequestContext};
+/// fn wants_ctx(_: &RequestContext) {}
+/// fn give(g: &RoleBindingReadGrant) { wants_ctx(g) }
+/// ```
+/// Not constructible outside the kernel:
+/// ```compile_fail
+/// use nv_stx_types::context::RoleBindingReadGrant;
+/// let _ = RoleBindingReadGrant::default();
+/// ```
+/// Not `Clone`:
+/// ```compile_fail
+/// fn needs_clone<T: Clone>() {}
+/// needs_clone::<nv_stx_types::context::RoleBindingReadGrant>();
+/// ```
+/// The paired positive:
+/// ```
+/// fn needs_debug<T: core::fmt::Debug>() {}
+/// needs_debug::<nv_stx_types::context::RoleBindingReadGrant>();
+/// fn by(g: &nv_stx_types::context::RoleBindingReadGrant) -> nv_stx_types::id::PrincipalId { g.subject() }
+/// ```
+// SEAM-02 INV-DM-32: kernel-minted only (the token is the seal); SEAM-14: never a principal's authority
+pub struct RoleBindingReadGrant {
+    subject: crate::id::PrincipalId,
+    minted_by: ServiceInstanceRef,
+    deadline: nv_stx_errors::Deadline,
+}
+
+impl RoleBindingReadGrant {
+    /// The kernel's constructor; `deadline` is the kernel's, already capped.
+    // SEAM-02 INV-DM-32: only the kernel mints a grant; the token is the seal, as for RequestContext::mint
+    #[cfg(feature = "mint-context")]
+    pub fn mint(
+        _seal: &crate::MintToken,
+        subject: crate::id::PrincipalId,
+        minted_by: ServiceInstanceRef,
+        deadline: nv_stx_errors::Deadline,
+    ) -> Self {
+        Self {
+            subject,
+            minted_by,
+            deadline,
+        }
+    }
+
+    /// The one principal whose system-home `0x04` row the read reaches.
+    pub fn subject(&self) -> crate::id::PrincipalId {
+        self.subject
+    }
+    /// The instance that minted it: the actor of the read (never a principal).
+    pub fn minted_by(&self) -> ServiceInstanceRef {
+        self.minted_by
+    }
+    /// The grant's deadline, no later than the dispatch's own.
+    pub fn deadline(&self) -> nv_stx_errors::Deadline {
+        self.deadline
+    }
+}
+
+impl core::fmt::Debug for RoleBindingReadGrant {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RoleBindingReadGrant")
             .finish_non_exhaustive()
     }
 }

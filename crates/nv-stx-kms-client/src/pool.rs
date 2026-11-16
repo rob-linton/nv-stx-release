@@ -121,3 +121,16 @@ pub struct UnwrapRequest {
 
 /// One `UnwrapDeks` outcome: the DEK in the locked arena, or the item's refusal.
 pub type Unwrapped = Result<Dek, KeyStatus>;
+
+/// One record's envelope for `RewrapEnvelopes` (SEAM-15 §3.13, S4.3): the KMS checks each field against its own
+/// records and moves the DEK to the requested version without releasing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewrapRequest {
+    /// The record's KEY_CONTEXT value (unchanged by the rewrap).
+    pub key_context: [u8; KEY_CONTEXT_LEN],
+    /// The WRAPPED_DEK value to rewrap (the newest superseding envelope's, or the record's own).
+    pub wrapped_dek_value: Vec<u8>,
+}
+
+/// One `RewrapEnvelopes` outcome: the new WRAPPED_DEK value (not secret), or the item's refusal.
+pub type Rewrapped = Result<Vec<u8>, KeyStatus>;

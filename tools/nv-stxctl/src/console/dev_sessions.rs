@@ -90,7 +90,7 @@ pub(crate) const FLAGS: [&str; 9] = [
 /// The OS actions an SSH recovery scope may allow (the console's `OsActionKind`).
 const OS_ACTIONS: [&str; 2] = ["inspect", "restart"];
 
-const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
+pub(super) const USAGE: &str = "console dev sessions serves `create --card nd_… [--card …] --workspace <ws> --operations \
                      <a,b,…> [--endpoint-allow <e>]… [--ttl <s>] [--ssh-recovery-host-key SHA256:… \
                      --ssh-recovery-account <acct> --ssh-recovery-actions inspect[,restart] \
                      [--ssh-recovery-card nd_…]]`, `list`, `show <ds>`, `readiness <ds>`, \

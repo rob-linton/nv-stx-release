@@ -318,6 +318,14 @@ pub(crate) enum Answer {
     /// An accepted `GET /v1/events` (SEAM-17 owner ruling G1-R9): [`super::events::run`] writes the head and the
     /// events once the request's deadline is over.
     Stream(super::events::EventStream),
+    /// An accepted racks stream (S4.21): [`super::racks_stream::run`] writes it, as [`Answer::Stream`].
+    RacksStream(Box<super::racks_stream::RacksStream>),
+}
+
+/// An accepted stream, run by [`respond_peer`] after the request's deadline.
+pub(crate) enum Streaming {
+    Events(super::events::EventStream),
+    Racks(Box<super::racks_stream::RacksStream>),
 }
 
 /// [`respond_peer`] for a client that presented no certificate (the tests' connections).
@@ -351,7 +359,10 @@ pub(crate) async fn respond_peer<S: AsyncRead + AsyncWrite + Unpin>(
     else {
         return;
     };
-    super::events::run(s, stream, host).await;
+    match stream {
+        Streaming::Events(e) => super::events::run(s, e, host).await,
+        Streaming::Racks(r) => super::racks_stream::run(s, *r).await,
+    }
     // SEAM-12 INV-NET-18: a peer that stops reading must not hold its connection slot past the stream's bounds, so
     // the close is bounded like every write (a TLS close_notify into a full send buffer otherwise waits forever)
     let _ = tokio::time::timeout(super::listener::HEAD_TIMEOUT, s.shutdown()).await;
@@ -364,7 +375,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
     peer: Option<&[CertificateDer<'static>]>,
-) -> Option<super::events::EventStream> {
+) -> Option<Streaming> {
     let src = source.clone();
     // minted before the route, so a batch's audit record and the answer's problem carry the one request ID; no ID
     // from the CSPRNG: closed, nothing run or rendered
@@ -385,7 +396,8 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
         Err(r) => (Answer::Refused(r), None),
     };
     let answer = match answer {
-        Answer::Stream(stream) => return Some(stream),
+        Answer::Stream(stream) => return Some(Streaming::Events(stream)),
+        Answer::RacksStream(stream) => return Some(Streaming::Racks(stream)),
         a => a,
     };
     // only the login routes answer these (SEAM-14 §3.5.1, INV-AUZ-41): the password login, and a challenge's
@@ -444,7 +456,7 @@ async fn respond_once<S: AsyncRead + AsyncWrite + Unpin>(
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
         // returned to `respond` above, never rendered here
-        Answer::Refused(Refusal::Close) | Answer::Stream(_) => None,
+        Answer::Refused(Refusal::Close) | Answer::Stream(_) | Answer::RacksStream(_) => None,
         Answer::Refused(Refusal::Problem {
             code,
             status,
@@ -687,6 +699,17 @@ async fn route<S: AsyncRead + Unpin>(
     {
         return super::observability::update_route(s, head, &session, host, request).await;
     }
+    // S1.6 part 3: the config apply checks node.admin, Idempotency-Key and If-Match before it reads a body that may
+    // exceed 16 KiB; a target with a query is refused there, never routed elsewhere
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::config::APPLY_PATH
+    {
+        return config_apply_route(s, head, &session, host, request).await;
+    }
     // S0.7 WP-M0-07 task 7: the account create and disable check node.admin and Idempotency-Key before the body
     if head.method == "POST"
         && (head.target == nv_stx_mgmt_api::accounts::ACCOUNTS_PATH
@@ -780,6 +803,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.config.get" => system_config(&session, host).await,
         // the redacted desired document (SEAM-17 §3.22), for node.admin only; no body, no side effect
         "system.config.export" => system_config_export(&rq.body, &session, host),
+        // served above, before the body is read (S1.6 part 3)
+        "system.config.apply" => concealed(),
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, row.roles, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -793,6 +818,8 @@ async fn route<S: AsyncRead + Unpin>(
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, row.roles, &session, host),
         "system.nodes.services.list" => node_services(&params, row.roles, &session, host),
+        // ruling R24: the mode, re-entry requirements and integrations, self only, for the row's roles
+        "system.nodes.capabilities.get" => node_capabilities(&params, row.roles, &session, host),
         "system.nodes.resource_ownership.get" => {
             node_resource_ownership(&params, row.roles, &session, host)
         }
@@ -1277,6 +1304,47 @@ fn node_services(
         }),
         Err(a) => a,
     }
+}
+
+/// `GET /v1/system/nodes/{node_id}/capabilities` (SEAM-17 §3.12, §3.18.3; SEAM-26 §3.26; ruling R24): the
+/// development mode and epoch, the production re-entry requirements and the NVIDIA integrations, self only at the
+/// row's roles. The guards run before the packages store is looked at, as for resource-policy, so a 503 never tells a
+/// restricted or foreign caller whether a store is attached.
+fn node_capabilities(
+    params: &[(&str, &str)],
+    roles: &[&str],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node(params, roles, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    // SEAM-17 INV-MGT-04: the integration list comes from the installation state the packages store holds; without
+    // one it is unavailable, never an empty list
+    if host.packages.is_none() {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    }
+    // ruling R24 (amended): the re-entry list is the local development view's (`reentry_states`, one source), never a
+    // second rule; a node with no development state machine never entered development and owes nothing
+    let production_reentry = match host.devmode.as_deref().map(crate::devmode::DevMode::view) {
+        None => Vec::new(),
+        Some(Ok(view)) => view
+            .reentry_requirements
+            .iter()
+            .map(|r| node::ReentryState {
+                requirement: r.requirement.to_owned(),
+                state: r.state.to_owned(),
+            })
+            .collect(),
+        Some(Err(code)) => return Answer::Refused(Refusal::problem(code)),
+    };
+    // no hostable provider is an NVIDIA integration (bootstrap::HOSTABLE_PROVIDERS), so the list is empty
+    json_200(&node::NodeCapabilities::new(
+        own,
+        development_summary(host),
+        production_reentry,
+    ))
 }
 
 /// The one services list `/services` and the health components derive from: the empty host's, with each provider
@@ -1836,13 +1904,24 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     host: &Arc<ClaimHost>,
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
-    // the verifier and the bearer presented, for the racks route's one re-resolve after a STALE evaluate (S4.21)
+    // the verifier and the bearer presented, for the racks route's (S4.21) and a System row's (S5.8 part H) one
+    // re-resolve after a STALE evaluate
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
 ) -> Answer {
     let (if_match, idempotency_key) = (
         one_header(&head.headers, "if-match"),
         one_header(&head.headers, "idempotency-key"),
     );
+    // S4.21: the racks stream's start; two headers are sent as the empty cursor, which CP-020 resets
+    let last_event_id = match head
+        .headers
+        .all(nv_stx_mgmt_api::events::LAST_EVENT_ID)
+        .as_slice()
+    {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => Some(String::new()),
+    };
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -1854,33 +1933,80 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     // SEAM-17 INV-MGT-05: only a compiled registry row is served; SEAM-20 INV-ERR-06: none is the concealed not_found,
     // for a verified caller only
     let Some((row, params)) = route::resolve(&rq.method, path) else {
+        // S1.18 rerun 7 triage: a verified caller's request that matched no compiled row (the path itself is never
+        // logged: it is the caller's text; only its method and length)
+        tracing::warn!(
+            f.listener = "agent.mgmt.cluster",
+            f.route = "unmatched",
+            f.method = rq.method.as_str(),
+            f.path_len = path.len(),
+            f.status = 404,
+            "cluster route: no registry row matched; concealed 404 (a true unknown route, no evaluate asked)"
+        );
         return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
     };
+    let racks = matches!(
+        row.class,
+        route::RouteClass::ProductDispatch {
+            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
+        }
+    );
+    // S1.18 rerun 7 triage: the racks rows' resolution (the route template, never the path), gated to them only; info,
+    // as it is written on every served snapshot (the 404 is triaged: rerun 10 passed); every refusal below stays warn
+    if racks {
+        tracing::info!(
+            f.listener = "agent.mgmt.cluster",
+            f.route = row.path_template,
+            f.operation = row.operation.0,
+            f.authority_cluster = row.authorities.cluster,
+            f.roles = row.roles.len(),
+            "cluster route: racks row matched"
+        );
+    }
     // SEAM-17 INV-MGT-03: a row not served at cluster authority is misdirected, before any handler
     if !row.authorities.cluster {
+        if racks {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.status = 421,
+                "cluster route: racks row misdirected"
+            );
+        }
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_AUTHORITY_MISMATCH));
     }
     // the roles column names node roles only, which never bind a cluster session. Both refuse it (SEAM-17 rulings,
     // nv-stx, 13 and 14 November 2026): the route-registry generator rejects any row with cluster authority and roles,
     // and this AUZ_DENIED stays as defence in depth
     if !row.roles.is_empty() {
+        if racks {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.status = 403,
+                "cluster route: racks row names node roles; AUZ_DENIED"
+            );
+        }
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
     // S4.21: the racks routes: storage's internal.auz.evaluate first, CP-020 only on its explicit ALLOW
-    if matches!(
-        row.class,
-        route::RouteClass::ProductDispatch {
-            role: nv_stx_mgmt_api::discovery::ProviderRole::RackTelemetry
-        }
-    ) {
-        return racks_route(host, row, params, path, session, request, reverify).await;
+    if racks {
+        return racks_route(
+            host,
+            row,
+            params,
+            path,
+            session,
+            request,
+            reverify,
+            last_event_id,
+        )
+        .await;
     }
     // SEAM-17 INV-MGT-34: a row with no cluster handler on this host is planned (501), never a silent no-op
+    // (S4.18 B4) a row is served when a hosted provider serves its role: CP-023 `product_admin`, CP-005 `backup`
     if !matches!(
         row.class,
-        route::RouteClass::ProductDispatch {
-            role: nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
-        }
+        route::RouteClass::ProductDispatch { role }
+            if super::cluster_dispatch::instance_of(role).is_some()
     ) {
         return Answer::Refused(Refusal::problem(err::ERR_FEATURE_PLANNED));
     }
@@ -1889,6 +2015,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
             nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
         ));
     };
+    // S5.8 slice 1 part H: the query string, read only by a System row against its query schema
+    let query = rq.target.split_once('?').map(|(_, q)| q.to_owned());
     let (session, request, path) = (*session, *request, path.to_owned());
     let params: Vec<(&'static str, String)> =
         params.into_iter().map(|(k, v)| (k, v.to_owned())).collect();
@@ -1908,8 +2036,16 @@ async fn cluster_route<S: AsyncRead + Unpin>(
                     .map(Option::as_deref)
                     .map_err(|_| ()),
                 body: &rq.body,
+                query: query.as_deref(),
             };
-            dispatcher.run(&session, &input, &request)
+            // a System row's one re-resolve after a STALE evaluate (as the racks route's)
+            let (verifier, presented) = reverify;
+            dispatcher.run(
+                &session,
+                || verifier.reverify(presented.as_deref(), &request),
+                &input,
+                &request,
+            )
         })
     })
     .await;
@@ -1929,6 +2065,8 @@ async fn cluster_route<S: AsyncRead + Unpin>(
         }
         Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
         Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
+        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
+        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
         Ok(Err(Refused::Unknown(fingerprint))) => Answer::Refused(Refusal::Problem {
             code: err::ERR_OUTCOME_UNKNOWN,
             status: None,
@@ -1941,7 +2079,9 @@ async fn cluster_route<S: AsyncRead + Unpin>(
 }
 
 /// S4.21: one racks route of a verified cluster session ([`super::racks_dispatch`]): the path's namespace and the
-/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW.
+/// session only (the query and any body are never read), storage's evaluate first, CP-020 on its ALLOW. The stream row
+/// is authorized the same way and answered as a stream ([`super::racks_stream`]).
+#[allow(clippy::too_many_arguments)] // the snapshot's inputs plus the stream's Last-Event-ID
 async fn racks_route(
     host: &Arc<ClaimHost>,
     row: &'static nv_stx_mgmt_api::route::RouteSpec,
@@ -1950,9 +2090,21 @@ async fn racks_route(
     session: &nv_stx_auth::cluster_session::VerifiedClusterSession,
     request: &nv_stx_types::id::RequestId,
     reverify: (Arc<super::cluster_session::ClusterVerifier>, Option<String>),
+    // the request's `Last-Event-ID` (the stream row only)
+    last_event_id: Option<String>,
 ) -> Answer {
     use super::cluster_dispatch::{Refused, Routed};
+    /// What a racks row answered: a one-shot read, or an opened stream.
+    enum Racks {
+        Routed(Routed),
+        Stream(Box<super::racks_stream::RacksStream>),
+    }
     let Some(dispatcher) = host.racks_dispatch.clone() else {
+        tracing::warn!(
+            f.route = row.path_template,
+            f.status = 503,
+            "racks route: no racks dispatcher on this host (CP-020 or storage's SCC not wired); 503 EXT_PROVIDER_UNAVAILABLE"
+        );
         return Answer::Refused(Refusal::problem(
             nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
         ));
@@ -1972,20 +2124,32 @@ async fn racks_route(
                 if_match: Ok(None),
                 idempotency_key: Ok(None),
                 body: &[],
+                query: None,
             };
             let (verifier, presented) = reverify;
-            dispatcher.run(
-                &session,
-                || verifier.reverify(presented.as_deref(), &request),
-                &input,
-                &request,
-            )
+            let reresolve = || verifier.reverify(presented.as_deref(), &request);
+            // S4.21: the stream row is authorized as the snapshot is, then answered as a stream
+            if row.operation.0 == super::racks_dispatch::STREAM_OPERATION {
+                return super::racks_stream::open(
+                    Arc::clone(&dispatcher),
+                    &session,
+                    reresolve,
+                    &input,
+                    &request,
+                    last_event_id.as_deref(),
+                )
+                .map(|st| Racks::Stream(Box::new(st)));
+            }
+            dispatcher
+                .run(&session, reresolve, &input, &request)
+                .map(Racks::Routed)
         })
     })
     .await;
     match routed {
-        Ok(Ok(Routed::Ok(status, body, _))) => Answer::Json(status, body),
-        Ok(Ok(Routed::Problem(status, body))) => {
+        Ok(Ok(Racks::Stream(stream))) => Answer::RacksStream(stream),
+        Ok(Ok(Racks::Routed(Routed::Ok(status, body, _)))) => Answer::Json(status, body),
+        Ok(Ok(Racks::Routed(Routed::Problem(status, body)))) => {
             Answer::Text(status, "application/problem+json", body)
         }
         // a re-resolve that refused the session, or a second STALE: the 401 of its code, as the session check's own
@@ -2002,9 +2166,17 @@ async fn racks_route(
         }
         Ok(Err(Refused::Code(code))) => Answer::Refused(Refusal::problem(code)),
         Ok(Err(Refused::Status(code, status))) => Answer::Refused(Refusal::status(code, status)),
-        Ok(Err(Refused::Unknown(_))) | Err(_) => Answer::Refused(Refusal::problem(
-            nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
-        )),
+        Ok(Err(Refused::Field(name))) => Answer::Refused(Refusal::field(name)),
+        Ok(Err(Refused::Unauthenticated(code))) => Answer::Unauthenticated(code),
+        Ok(Err(Refused::Unknown(_))) | Err(_) => {
+            tracing::warn!(
+                f.status = 503,
+                "racks route: the dispatch task ended without an answer; 503 EXT_PROVIDER_UNAVAILABLE"
+            );
+            Answer::Refused(Refusal::problem(
+                nv_stx_errors::ext::EXT_PROVIDER_UNAVAILABLE,
+            ))
+        }
     }
 }
 
@@ -2228,9 +2400,9 @@ async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
 }
 
 /// `GET /v1/system/config` (S5c, view v1; SEAM-17 §3.22): the node's configuration state for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
-/// the package verifier's own admission mode, and the footprint the footprint route's body.
+/// `node.admin` session: the applied desired document's `generation` and `desired` (`"0"` and `null` while none has
+/// been applied; S1.6 part 3), development as readiness's projection, the verification policy the package verifier's
+/// own admission mode, and the footprint the footprint route's body.
 async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
@@ -2241,15 +2413,60 @@ async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         host.footprint.as_ref(),
         host.devmode.as_deref(),
         host.packages.as_deref(),
+        host.desired.as_deref(),
     )
     .await
 }
 
+/// `POST /v1/system/config/apply` (`system.config.apply`, S1.6 part 3; SEAM-17 §3.22 interim), in this order:
+/// node.admin (the session is verified by the caller: 401 before this), Idempotency-Key, no query, at most one
+/// If-Match (two are 412), the body within [`nv_stx_mgmt_api::config::MAX_APPLY_BYTES`] (413), then
+/// [`super::desired_config::DesiredConfigHost::apply`]. Every refusal journals nothing.
+async fn config_apply_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    session: &VerifiedSession,
+    host: &ClaimHost,
+    request: &nv_stx_types::id::RequestId,
+) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's; checked before a byte of the body is read
+    if let Err(r) = host.require_node_admin(session) {
+        return Answer::Refused(r);
+    }
+    let key = match package::idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return Answer::Refused(r),
+    };
+    if head.target.contains('?') {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        _ => return Answer::Refused(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, nv_stx_mgmt_api::config::MAX_APPLY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    match host.desired.as_deref() {
+        Some(store) => store.apply(
+            session.principal_id,
+            &key,
+            if_match.as_deref(),
+            &body,
+            request,
+        ),
+        // SEAM-17 INV-MGT-04: no store (a damaged 0x8081 history), nothing can be made durable
+        None => Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
 /// `POST /v1/system/config/export` (SEAM-17 §3.22, export v1): the redacted desired document for an unrestricted
-/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
-/// `NO_DESIRED_GENERATION` and `document` is `null`. It takes no body (empty or `{}`) and changes nothing.
+/// `node.admin` session: the applied document's `generation` and `document` (`"0"` and `null` while none has been
+/// applied; S1.6 part 3). It takes no body (empty or `{}`) and changes nothing.
 fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    use nv_stx_mgmt_api::config::{NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigExport};
+    use nv_stx_mgmt_api::config::NodeConfigExport;
     // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
@@ -2261,13 +2478,18 @@ fn system_config_export(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> A
     if !empty {
         return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_FIELD_INVALID));
     }
-    // SEAM-17 INV-MGT-13: never a secret value; v1 has no document, so nothing to redact yet
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(store) = host.desired.as_deref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // SEAM-17 INV-MGT-13: never a secret value; the interim document holds none (apply refuses a secret-looking key
+    // or value), so it is exported as applied
+    let (generation, document) = store.view();
     json_200(&NodeConfigExport {
         node_id: host.node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        document: NoDesiredDocument::NONE,
+        generation,
+        document,
     })
 }
 
@@ -2278,11 +2500,14 @@ pub(crate) async fn config_view(
     footprint: Option<&Arc<crate::footprint::FootprintHost>>,
     devmode: Option<&crate::devmode::DevMode>,
     packages: Option<&package::PackageHost>,
+    desired: Option<&super::desired_config::DesiredConfigHost>,
 ) -> Answer {
-    use nv_stx_mgmt_api::config::{
-        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
-    };
+    use nv_stx_mgmt_api::config::{EpochText, NodeConfigView, VerificationPolicyView};
     use nv_stx_package::verify::AdmissionMode;
+    // SEAM-17 INV-MGT-04: an unreadable 0x8081 history is 503, never generation "0"
+    let Some(desired) = desired else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
     // SEAM-17 INV-MGT-34: no footprint host, or a report that cannot be built, is never an empty report (INV-MGT-44)
     let Some(f) = footprint else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
@@ -2309,12 +2534,12 @@ pub(crate) async fn config_view(
             }
         }
     };
+    let (generation, desired) = desired.view();
     json_200(&NodeConfigView {
         node_id: node.to_text(),
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
-        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
-        generation: NO_DESIRED_GENERATION,
-        desired: NoDesiredDocument::NONE,
+        generation,
+        desired,
         development: development_of(devmode),
         verification_policy,
         footprint,
