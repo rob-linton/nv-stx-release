@@ -42,6 +42,10 @@
 //! - `events watch [--last-event-id <n>] [--max-seconds <s>]` (G1-R6, G1-R7): `GET /v1/events`, one line per event
 //!   (`<id> <event> <data>`, `-` for no ID) as it arrives; exit 0 when the node ends the stream or after `<s>` seconds
 //!   (1..=300, default 300), 13 when the connection fails or stays silent for twice the heartbeat interval;
+//! - `racks snapshot --namespace <ns_…>` and `racks watch --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21,
+//!   [`racks`]): the namespace's reliable rack view and its 1 Hz event stream, served only at cluster authority
+//!   (`--authority cluster` or a cluster profile, the `agent.mgmt.cluster` endpoint; [`crate::profile`] refuses them
+//!   at node authority before any connection);
 //! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
 //!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
@@ -216,6 +220,8 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
+// S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
+pub(crate) mod racks;
 
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output agent|table|json|raw] <command>\n       \
@@ -262,6 +268,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
+     racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
+     racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -293,7 +301,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console trust set --file <policy.json> --if-match <generation> [--timestamp <envelope.dsse.json>]   (--authority console; a changed freshness needs its root-signed timestamp)\n          \
      console grants list   (--authority console)\n          \
      console grants show <eg_id>   (--authority console)\n          \
-     login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node or console authority)\n          \
+     login --username <name> --password-file <path> | --password-ssm <parameter> | --password-prompt   (one source: a 0600 file you own, the profile's ssm_helper on the operator host, or a terminal prompt with echo off only when asked for; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
      logout   (node or console authority)\n          \
      profile list\n          \
@@ -400,6 +408,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("bucket versions", "namespaces.buckets.version_counts.get"),
+    ("racks snapshot", "namespaces.observability.racks.read"),
+    ("racks watch", "namespaces.observability.racks.stream"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -605,6 +615,22 @@ pub(crate) enum Command {
         last_event_id: Option<String>,
         /// How long the watch runs at most, `1..=`[`MAX_STREAM_SECONDS`].
         max_seconds: u64,
+    },
+    /// `racks snapshot --namespace <ns_…>` (S4.21, [`racks`]): `GET
+    /// /v1/namespaces/{namespace_id}/observability/racks/snapshot`, at cluster authority.
+    RacksSnapshot {
+        /// The canonical `ns_…` text.
+        namespace: String,
+    },
+    /// `racks watch --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21, [`racks`]): `GET
+    /// /v1/namespaces/{namespace_id}/observability/racks/stream`, at cluster authority, printed as it arrives.
+    RacksWatch {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// `baseline` events to print, `1..=`[`racks::MAX_COUNT`].
+        count: u32,
+        /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
+        duration_s: u64,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
@@ -1565,6 +1591,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::CoreUpgradeShow(id) => {
             Some(format!("{}/{id}", nv_stx_mgmt_api::upgrade::UPGRADES_PATH))
         }
+        Command::RacksSnapshot { namespace } => Some(racks::snapshot_path(namespace)),
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
@@ -1641,6 +1668,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::PlatformBaseline(None)
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
+        | Command::RacksWatch { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::ImportDir { .. }
@@ -1997,10 +2025,24 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
     let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
         (None, None, None, None);
+    // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
+    let (mut count_value, mut duration) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
         if a == "--count" {
+            // a decimal right after it is `racks watch`'s value; `search --count` takes none (and no word follows it)
+            if let Some(&v) = it
+                .as_slice()
+                .first()
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                if count_value.replace(v).is_some() {
+                    return Err("--count given twice".to_owned());
+                }
+                it.next();
+                continue;
+            }
             if count {
                 return Err("--count given twice".to_owned());
             }
@@ -2067,6 +2109,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--min-level" => &mut min_level,
             "--last-event-id" => &mut last_event_id,
             "--max-seconds" => &mut max_seconds,
+            "--duration" => &mut duration,
             "--tenant" => &mut tenant,
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
@@ -2364,6 +2407,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 .transpose()?
                 .unwrap_or(MAX_STREAM_SECONDS),
         },
+        // S4.21: the namespace is the only path parameter, checked text; the scope's tenant is the caller's home
+        (["racks", "snapshot"], None) => Command::RacksSnapshot {
+            namespace: racks::namespace("snapshot", namespace)?,
+        },
+        (["racks", "watch"], None) => {
+            if count {
+                return Err(format!(
+                    "racks watch --count needs a whole number of baseline events, 1..={}",
+                    racks::MAX_COUNT
+                ));
+            }
+            Command::RacksWatch {
+                namespace: racks::namespace("watch", namespace)?,
+                count: racks::count(count_value)?,
+                duration_s: racks::duration(duration)?,
+            }
+        }
         (["search"], None) => {
             let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
                 return Err("search needs --tenant, --namespace and --bucket".to_owned());
@@ -2725,16 +2785,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err("--last-event-id and --max-seconds belong to `events watch` only".to_owned());
     }
-    if (tenant.is_some() || namespace.is_some())
+    let racks_verb = matches!(
+        command,
+        Command::RacksSnapshot { .. } | Command::RacksWatch { .. }
+    );
+    if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
             command,
             Command::Search(_) | Command::IndexList { .. } | Command::BucketVersions { .. }
         )
     {
         return Err(
-            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only"
+            "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
+             also to `racks snapshot` and `racks watch`, whose tenant is the caller's own)"
                 .to_owned(),
         );
+    }
+    if (count_value.is_some() || duration.is_some())
+        && !matches!(command, Command::RacksWatch { .. })
+    {
+        return Err("--count <n> and --duration belong to `racks watch` only".to_owned());
     }
     if (bucket.is_some()
         || prefix.is_some()
@@ -4057,6 +4127,23 @@ pub(crate) fn run_paced(
                 err,
             );
         }
+        Command::RacksWatch {
+            namespace,
+            count,
+            duration_s,
+        } => {
+            return racks::watch(
+                r,
+                pin,
+                &host,
+                token.as_deref(),
+                namespace,
+                *count,
+                *duration_s,
+                out,
+                err,
+            );
+        }
         // `--resume` never reaches here (parse refuses it): a rerun resumes through the digest-derived keys
         Command::ImportDir { dir } => {
             return import_dir::run(r, pin, &client, dir, out, err);
@@ -4099,6 +4186,9 @@ pub(crate) fn run_paced(
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),
+                    Command::RacksSnapshot { .. } => {
+                        racks::snapshot_table(&body, racks::wall_now_ms())
+                    }
                     _ => None,
                 })
                 .flatten();
