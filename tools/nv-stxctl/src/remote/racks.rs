@@ -476,10 +476,10 @@ impl Printer {
         };
         match self.output {
             // one JSON line per event: the data as received when it is one line, else its compact form
-            Output::Json if e.data.contains(['\n', '\r']) => {
+            Output::Json | Output::Agent | Output::Raw if e.data.contains(['\n', '\r']) => {
                 let _ = writeln!(out, "{data}");
             }
-            Output::Json => {
+            Output::Json | Output::Agent | Output::Raw => {
                 let _ = writeln!(out, "{}", e.data);
             }
             Output::Table => {
