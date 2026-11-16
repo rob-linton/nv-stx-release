@@ -5569,6 +5569,10 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     // S4.21 evaluate (SEAM-03 owner's ruling of 14 November 2026, item 1): the read-only namespace authorization grant,
     // built only by the kernel's `mint_namespace_authz_read_grant` (kernel feature `cluster-session-mint`)
     ("NamespaceAuthzReadGrant", "mint"),
+    // S5.8 slice 1 (SEAM-03 owner's ruling of 15 November 2026, items 3 and 4): the read-only ingress-group and
+    // system role-binding grants, built only by the kernel (its mint functions are part C of the slice)
+    ("IngressGroupReadGrant", "mint"),
+    ("RoleBindingReadGrant", "mint"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

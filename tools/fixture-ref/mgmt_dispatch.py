@@ -29,6 +29,9 @@ RID = bytes(range(0x41, 0x51))         # request_id 0x41..0x50
 TENANT = bytes(range(0x61, 0x71))      # a tenant ID 0x61..0x70
 NAMESPACE = bytes(range(0x81, 0x91))   # a namespace ID 0x81..0x90
 KIND_UNSPECIFIED, KIND_TENANT, KIND_NAMESPACE = 0, 1, 2
+# S5.8 slice 1, nv-stx3's SEAM-17 rulings (15 and 16 November 2026): System = 4; 3 is Bucket (#2394), not declared here
+KIND_BUCKET_UNDECLARED, KIND_SYSTEM = 3, 4
+GROUP_TEXT = b"ig_0123456789abcdefghjkmnpqrs"  # an ig_ text (26 Crockford digits); the decoder never parses it
 OP = b"metadata.namespace_security_profile.update"
 DEADLINE = 1_800_000_000_000           # Unix ms, 2027-01-15
 CLUSTER = bytes(range(0x21, 0x31))     # a cluster ID 0x21..0x30 (KMS 2e (ii-a2): fields 3, 4, 9; response 6)
@@ -146,6 +149,13 @@ def response(status=200, body=b'{"a":1}', etag=3, audit_ref=b""):
 
 MIN = dict(op=b"a.b", chain=(), if_match=None, body=b"", deadline=1)
 
+# S5.8 slice 1: the ingress-group read as the agent dispatches it, a [System(cluster)] chain, one path parameter and
+# one query parameter (on MIN, so each case below breaks exactly one rule of fields 5-7)
+SYSTEM = dict(MIN, chain=((KIND_SYSTEM, CLUSTER),), path=((b"ingress_group_id", GROUP_TEXT),),
+              query=((b"frontend", b"fe1"),))
+# 8 path parameters at every bound: unique names p0..p6 and one of 64 bytes, 128-byte visible values (`!~`: no space, nv-stx3's SEAM-17 ruling)
+PATH_8 = tuple((b"p%d" % i, b"!~" * 64) for i in range(7)) + ((b"a" + b"_" * 63, b"x"),)
+
 CASES = [
     # name, op, expect, why, bytes
     ("req-update", "request", "ok",
@@ -231,6 +241,34 @@ CASES = [
      caller(idem=idem_body(akd=AKD[:33]))),
     ("req-truncated", "request", "reject", "operation's length prefix 42 with 3 bytes left: malformed",
      f_bytes(1, RID) + key(2, 2) + varint(42) + b"a.b"),
+    ("req-system-params", "request", "ok",
+     "a [System(cluster)] chain (kind 4), path_params ingress_group_id, query frontend=fe1 (fields 5, 6, 7)",
+     request(**SYSTEM)),
+    ("req-path-params-8", "request", "ok",
+     "8 path parameters, unique names (one of 64 bytes), 128-byte printable values (the limits)",
+     request(**dict(SYSTEM, path=PATH_8))),
+    ("req-query-16", "request", "ok", "16 query entries, one with a 64-byte name, one with an empty value (limits)",
+     request(**dict(SYSTEM, query=((b"q", b""),) * 15 + ((b"n" * 64, b"v" * 1024),)))),
+    ("req-chain-kind-3", "request", "reject", "a scope of kind 3 (Bucket, not declared on this branch)",
+     request(**dict(SYSTEM, chain=((KIND_BUCKET_UNDECLARED, CLUSTER),)))),
+    ("req-path-params-9", "request", "reject", "9 path parameters",
+     request(**dict(SYSTEM, path=tuple((b"p%d" % i, b"v") for i in range(9))))),
+    ("req-path-param-name-digit", "request", "reject", "a path parameter name starting with a digit",
+     request(**dict(SYSTEM, path=((b"1a", GROUP_TEXT),)))),
+    ("req-path-param-name-65", "request", "reject", "a 65-byte path parameter name",
+     request(**dict(SYSTEM, path=((b"a" * 65, GROUP_TEXT),)))),
+    ("req-path-param-control", "request", "reject", "a path parameter value with a tab (not printable)",
+     request(**dict(SYSTEM, path=((b"ingress_group_id", b"ig\tx"),)))),
+    ("req-path-param-129", "request", "reject", "a 129-byte path parameter value",
+     request(**dict(SYSTEM, path=((b"ingress_group_id", b"v" * 129),)))),
+    ("req-query-17", "request", "reject", "17 query entries",
+     request(**dict(SYSTEM, query=((b"q", b"v"),) * 17))),
+    ("req-query-name-empty", "request", "reject", "a query entry with an empty name",
+     request(**dict(SYSTEM, query=((b"", b"v"),)))),
+    ("req-query-name-65", "request", "reject", "a 65-byte query name",
+     request(**dict(SYSTEM, query=((b"n" * 65, b"v"),)))),
+    ("req-query-value-1025", "request", "reject", "a 1025-byte query value",
+     request(**dict(SYSTEM, query=((b"q", b"v" * 1025),)))),
     ("resp-200", "response", "ok", "status 200, 7-byte body, revision 3", response()),
     ("resp-204", "response", "ok", "status 204, no body, no revision", response(status=204, body=b"", etag=None)),
     ("resp-100", "response", "ok", "status 100 (the lowest)", response(status=100, etag=None)),

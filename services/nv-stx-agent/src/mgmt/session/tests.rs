@@ -1047,8 +1047,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 14 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (13 + 1)
     // 15 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape; 17 with
-    // S2.7 task 3 slice 3's binding enable and disable, the same shape
-    assert_eq!(dispatch.len(), 17, "the ProductDispatch rows: {dispatch:?}");
+    // S2.7 task 3 slice 3's binding enable and disable, the same shape; 19 since S5.8 slice 1: GET
+    // S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin), the same cluster-only
+    // shape
+    assert_eq!(dispatch.len(), 19, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

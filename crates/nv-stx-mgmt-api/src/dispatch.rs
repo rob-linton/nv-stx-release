@@ -425,6 +425,9 @@ pub enum ScopeKind {
     /// A bucket (`bk_`), only as the last entry of `[tenant, namespace, bucket]` (S2.7 task 3). A sub-resource of the
     /// bucket is no scope kind: its ID is a `path_params` entry (nv-stx3's SEAM-17 ruling of 16 November 2026).
     Bucket = 3,
+    /// S5.8, nv-stx3 SEAM-17 ruling (15 November 2026; System = 4 in the ruling change of 16 November, Bucket = 3 in
+    /// #2394): the cluster's system scope; its id is the cluster ID.
+    System = 4,
 }
 
 /// The handler's answer, handler → host (`nvstx.mgmt.dispatch.v1.DispatchResponse`).
@@ -664,7 +667,7 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
     let scope_ok = |s: &ScopeRef| {
         matches!(
             ScopeKind::try_from(s.kind),
-            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::Bucket)
+            Ok(ScopeKind::Tenant | ScopeKind::Namespace | ScopeKind::Bucket | ScopeKind::System)
         ) && id_ok(&s.id)
     };
     if r.target_chain.len() > MAX_TARGET_CHAIN || !r.target_chain.iter().all(scope_ok) {

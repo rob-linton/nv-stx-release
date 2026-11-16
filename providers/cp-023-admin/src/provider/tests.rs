@@ -301,3 +301,112 @@ fn another_host_account_is_refused_and_the_loop_goes_on() {
     drop(host);
     assert_eq!(p.finish(), 1);
 }
+
+thread_local! {
+    /// The events [`Capture`] saw on this thread, as text.
+    static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A tracing subscriber that keeps each event as text in the emitting thread's own buffer (the storage harness's
+/// `exec::tests::captured` pattern). It is the process-wide default, so a callsite first reached by a parallel test is
+/// never cached as disabled; each libtest test runs on its own thread, so another test's events never appear here.
+struct Capture;
+
+fn captured<R>(f: impl FnOnce() -> R) -> (R, String) {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let installed =
+        *INSTALLED.get_or_init(|| tracing::subscriber::set_global_default(Capture).is_ok());
+    assert!(
+        installed,
+        "harness: another global tracing subscriber is set"
+    );
+    tracing::callsite::rebuild_interest_cache();
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let r = f();
+    let events = EVENTS.with(|e| e.borrow_mut().drain(..).collect::<Vec<_>>());
+    (r, events.join("\n"))
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?} ", f.name()));
+            }
+        }
+        let mut t = Text(format!("{} ", event.metadata().level()));
+        event.record(&mut t);
+        EVENTS.with(|e| e.borrow_mut().push(t.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A CP-019 stand-in that only counts: a refused request is never forwarded.
+#[derive(Default)]
+struct Counting(std::cell::Cell<usize>);
+
+impl MetadataForward for Counting {
+    fn forward(&self, _: &DispatchRequest) -> security_profile::Forwarded {
+        self.0.set(self.0.get() + 1);
+        security_profile::Forwarded::NotSent
+    }
+}
+
+/// A routed request carrying `n` path parameters, each value a distinctive marker the log must never show.
+fn with_path_params(n: usize) -> Vec<u8> {
+    let request = DispatchRequest {
+        request_id: vec![0x41; 16],
+        operation: "system.params.probe".to_owned(),
+        deadline_unix_ms: 1,
+        path_params: (0..n)
+            .map(|i| dispatch::PathParam {
+                name: format!("p{i}"),
+                value: format!("pathvaluemarker{i}"),
+            })
+            .collect(),
+        ..DispatchRequest::default()
+    };
+    prost::Message::encode_to_vec(&request)
+}
+
+/// SEAM-17 INV-MGT-42 (nv-stx3's ruling), the inner hop. DENY: nine path parameters (one past `MAX_PATH_PARAMS`)
+/// answer `ERR_MALFORMED_MESSAGE` (no 422 here), nothing is forwarded, and the one warn names the field
+/// `path_params` and the bound `count`, never a value or a parameter name. PRESERVE: eight decode, reach the
+/// operation match and log no breach.
+#[test]
+fn an_inner_hop_with_nine_path_params_is_malformed_and_its_warn_names_only_the_bound() {
+    let fwd = Counting::default();
+    let body = with_path_params(dispatch::MAX_PATH_PARAMS + 1);
+    let (answer, log) = captured(|| route(0, METHOD_ROUTE, &body, &fwd));
+    assert_eq!(answer, Err("ERR_MALFORMED_MESSAGE"));
+    assert_eq!(fwd.0.get(), 0, "a refused request is never forwarded");
+    assert!(
+        log.contains("dispatch Param bounds breached (an agent defect); refused as malformed"),
+        "{log}"
+    );
+    assert!(log.starts_with("WARN "), "{log}");
+    assert!(log.contains(r#"field="path_params""#), "{log}");
+    assert!(log.contains(r#"bound="count""#), "{log}");
+    assert!(
+        !log.contains("pathvaluemarker"),
+        "a value was logged: {log}"
+    );
+    assert!(!log.contains("p8"), "a parameter name was logged: {log}");
+
+    // PRESERVE: at the bound the request decodes and goes on to the operation match (unserved: `handle`'s answer)
+    let body = with_path_params(dispatch::MAX_PATH_PARAMS);
+    let (answer, log) = captured(|| route(0, METHOD_ROUTE, &body, &fwd));
+    assert_eq!(answer, handle(0, METHOD_ROUTE, &body));
+    assert_ne!(answer, Err("ERR_MALFORMED_MESSAGE"));
+    assert!(!log.contains("Param bounds breached"), "{log}");
+}

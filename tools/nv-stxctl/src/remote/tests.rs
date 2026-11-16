@@ -935,7 +935,17 @@ fn cli_calls_resolve_to_their_operations() {
             "system observability apply",
             client.observability_apply_head(Some(1), key, 2).unwrap(),
         ),
+        // S2.19 slice 3: the declarative apply's read and its dry run's validate (remote/declarative.rs)
+        (
+            "system observability apply",
+            get(Command::ObservabilityShow),
+        ),
+        (
+            "system observability apply",
+            client.observability_validate_head(2).unwrap(),
+        ),
         ("system observability show", get(Command::ObservabilityShow)),
+        ("system observability get", get(Command::ObservabilityShow)),
         (
             "system observability alerts",
             get(Command::ObservabilityAlerts),
@@ -6976,6 +6986,7 @@ fn the_observability_apply_and_show_verbs() {
             file: PathBuf::from("/s.json"),
             if_match: None,
             key: None,
+            dry_run: false,
         })
     );
     assert_eq!(
@@ -6997,7 +7008,22 @@ fn the_observability_apply_and_show_verbs() {
             file: PathBuf::from("/s.json"),
             if_match: Some(3),
             key: Some(key.to_owned()),
+            dry_run: false,
         })
+    );
+    // S2.19 slice 3: --dry-run is a bare flag of apply; `get` is the same read as `show`
+    assert_eq!(
+        parse(&[&apply[..], &["--dry-run", "--file", "/s.json"]].concat()),
+        Ok(Command::ObservabilityApply {
+            file: PathBuf::from("/s.json"),
+            if_match: None,
+            key: None,
+            dry_run: true,
+        })
+    );
+    assert_eq!(
+        parse(&["system", "observability", "get"]),
+        Ok(Command::ObservabilityShow)
     );
     assert_eq!(
         parse(&["system", "observability", "show"]),
@@ -7019,6 +7045,27 @@ fn the_observability_apply_and_show_verbs() {
         &[&apply[..], &["--file", "/s.json", "--retry"]].concat(),
         &["system", "observability", "show", "--file", "/s.json"],
         &["system", "observability", "show", "--if-match", "1"],
+        &[&apply[..], &["--file", "/s.json", "--dry-run", "--dry-run"]].concat(),
+        &["system", "observability", "show", "--dry-run"],
+        &["system", "observability", "get", "--dry-run"],
+        &[
+            "system",
+            "observability",
+            "validate",
+            "--file",
+            "/s.json",
+            "--dry-run",
+        ],
+        &[
+            "trust",
+            "update",
+            "--file",
+            "/p.json",
+            "--if-match",
+            "1",
+            "--dry-run",
+        ],
+        &["system", "observability", "get", "x"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -7057,6 +7104,7 @@ fn the_observability_apply_and_show_verbs() {
             file: file.clone(),
             if_match: None,
             key: Some(key.to_owned()),
+            dry_run: false,
         },
     );
     assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
@@ -7080,6 +7128,7 @@ fn the_observability_apply_and_show_verbs() {
             file: file.clone(),
             if_match: Some(1),
             key: None,
+            dry_run: false,
         },
     );
     assert_eq!(code, 0);
@@ -7098,6 +7147,7 @@ fn the_observability_apply_and_show_verbs() {
             file: file.clone(),
             if_match: Some(1),
             key: Some(key.to_owned()),
+            dry_run: false,
         },
     );
     assert!(req.is_some());
@@ -7134,6 +7184,7 @@ fn the_observability_apply_and_show_verbs() {
             file: big,
             if_match: None,
             key: None,
+            dry_run: false,
         },
     );
     assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
