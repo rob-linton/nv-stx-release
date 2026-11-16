@@ -210,10 +210,12 @@ impl JobHandle {
 
     /// (S3.2 output methods, capability `derived.create`) Opens this job invocation's one derived output at `key`
     /// (under `.nvstx-derived/`, never the source object's own key) with `content_type` (at most 256 printable ASCII
-    /// bytes; empty for none), under the destination grant the host names (method 0x0003). `Err` with code
-    /// `EXT_CAPABILITY_DENIED` for any other grant (nothing is opened), `EXT_UNSUPPORTED` when the host publishes no
-    /// derived output, `EXT_WORKER_RESOURCE_EXCEEDED` for a second output in the invocation; otherwise as
-    /// [`Self::heartbeat`].
+    /// bytes; empty for none), under the destination grant the host names (method 0x0003). `idempotency_key` is
+    /// yours: calling again with the same key, grant, key and content type in this invocation answers the same output
+    /// and opens nothing (a retry is safe); it never names the published object, whose key the host derives. `Err`
+    /// with code `EXT_CAPABILITY_DENIED` for any other grant, or one the host no longer holds (nothing is opened),
+    /// `EXT_UNSUPPORTED` when the host publishes no derived output, `EXT_WORKER_RESOURCE_EXCEEDED` for a second,
+    /// distinct output in the invocation; otherwise as [`Self::heartbeat`].
     ///
     /// [DESIGN] interim: one output per invocation; the host publishes it after the handler returns (a proposal only,
     /// SEAM-16 §3.15), and only if the handler succeeded.
@@ -222,10 +224,17 @@ impl JobHandle {
         destination_grant: &[u8; 16],
         key: &[u8],
         content_type: &str,
+        idempotency_key: &[u8; 32],
     ) -> Result<OutputHandle, HostError> {
-        rt::begin_output(&self.0, destination_grant, key, content_type)
-            .map(OutputHandle)
-            .map_err(HostError::from_rt)
+        rt::begin_output(
+            &self.0,
+            destination_grant,
+            key,
+            content_type,
+            idempotency_key,
+        )
+        .map(OutputHandle)
+        .map_err(HostError::from_rt)
     }
 
     /// Appends `data` to the open `output` (method 0x0004) and returns the output's length before it. At most
@@ -502,8 +511,13 @@ mod tests {
             Err("EXT_WORKER_RESOURCE_EXCEEDED".to_owned())
         );
         assert_eq!(
-            job.begin_output(&[0xD8; 16], b".nvstx-derived/a.txt", "text/plain")
-                .map_err(|e| e.code().to_owned()),
+            job.begin_output(
+                &[0xD8; 16],
+                b".nvstx-derived/a.txt",
+                "text/plain",
+                &[0x1D; 32]
+            )
+            .map_err(|e| e.code().to_owned()),
             Err("no_invocation".to_owned())
         );
         assert_eq!(

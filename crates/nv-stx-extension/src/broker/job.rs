@@ -39,9 +39,29 @@ pub trait JobLease: Send + Sync {
         None
     }
 
+    /// (S3.2 output methods; SEAM-16 owner's rulings Q1, Q3 and Q4 of 16 November 2026) The output port's check at
+    /// `begin_output`, after the broker has matched `grant` to [`Self::output_grant`]: the host reads the grant's
+    /// record and refuses (`EXT_CAPABILITY_DENIED`, nothing opened) unless it covers this job's output now, with `key`
+    /// inside the grant's folder prefix whenever the grant names one. `Ok` is the most bytes the output may have:
+    /// the host's share of min(sink inline bound, 1 MiB, max_output_ratio × the source's length), which the broker
+    /// clamps to `MAX_OUTPUT_BODY` again and enforces before any chunk past it is kept. The host remembers what it
+    /// read, so [`Self::stage_output`] can recheck the grant at finish. The default opens nothing and answers
+    /// `EXT_UNSUPPORTED`.
+    fn open_output(
+        &self,
+        grant: [u8; 16],
+        key: &[u8],
+        content_type: &[u8],
+    ) -> Result<usize, ExtError> {
+        let _ = (grant, key, content_type);
+        Err(ExtError::Unsupported)
+    }
+
     /// (S3.2 output methods) Stages `out`, already checked by the broker against `DerivedOutput::check`, as this job's
-    /// derived output: a proposal the host publishes after the job's answer (INV-EXT-26). The default stages nothing
-    /// and answers `EXT_UNSUPPORTED`.
+    /// derived output: a proposal the host publishes after the job's answer (INV-EXT-26). Before staging, the host
+    /// rechecks the grant it read at [`Self::open_output`] (SEAM-16 owner's ruling Q1): still live, the same generation
+    /// and the same binding, else `EXT_CAPABILITY_DENIED` and nothing is staged. The default stages nothing and
+    /// answers `EXT_UNSUPPORTED`.
     fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
         let _ = out;
         Err(ExtError::Unsupported)

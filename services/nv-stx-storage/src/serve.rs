@@ -1546,14 +1546,18 @@ async fn start_and_serve(
                                 );
                             sink
                         });
+                        // S3.2 output methods (SEAM-16 ruling Q4): the worker's outputs are bounded by the very
+                        // inline bound the sink publishes under
+                        let output = w.output_grant.map(|grant| {
+                            crate::exec::committed_feed::OutputPort::new(grant, host.inline_max())
+                        });
                         match crate::exec::committed_feed::WorkerDeliver::new(
                             s.observe,
                             w.release_digest,
                         ) {
-                            Some(d) if w.committed => host.with_committed(
-                                Box::new(d.with_output_grant(w.output_grant)),
-                                sink,
-                            ),
+                            Some(d) if w.committed => {
+                                host.with_committed(Box::new(d.with_output(output)), sink)
+                            }
                             _ => host,
                         }
                     }

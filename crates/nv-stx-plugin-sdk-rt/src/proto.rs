@@ -856,8 +856,9 @@ pub struct CheckpointArgs {
 }
 
 /// `0x0003 begin_output`'s args (S3.2; SEAM-16 §3.12.4, capability `derived.create`): at most 2,048 bytes encoded.
-/// [DESIGN] interim: one output per job invocation; the idempotency key is the job's (the host's feed), the content
-/// type stands for the schema, and lineage is the host's, so none of them is a worker argument.
+/// [DESIGN] interim: one output per job invocation (min(max_fanout, 1)); the content type stands for the schema
+/// ("schema (content_type)") and lineage is the host's. The worker's idempotency key only dedupes a repeated
+/// `begin_output` in one invocation: the published output's key is the job's, kernel-derived (SEAM-16 ruling Q2).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeginOutputArgs {
     /// The Job `HandleRef` the broker issued in this invocation's `CommittedInput.job_handle`.
@@ -872,6 +873,10 @@ pub struct BeginOutputArgs {
     /// The output's `Content-Type`, at most 256 printable ASCII bytes; empty for none.
     #[prost(string, tag = "4")]
     pub content_type: String,
+    /// 32 bytes, the worker's idempotency key: a repeated `begin_output` with it (and the same grant, key and content
+    /// type) in this invocation answers the same output handle.
+    #[prost(bytes = "vec", tag = "5")]
+    pub idempotency_key: Vec<u8>,
     /// Extensions.
     #[prost(btree_map = "string, message", tag = "100")]
     pub extensions: BTreeMap<String, Extension>,

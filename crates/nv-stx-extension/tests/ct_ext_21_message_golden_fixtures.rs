@@ -516,6 +516,8 @@ fn ct_ext_21_message_golden_fixtures() {
                     (a.key.as_slice(), a.content_type.as_str()),
                     (&b".nvstx-derived/a.txt"[..], "text/plain")
                 );
+                // the worker's 32-byte key, which only dedupes a repeated begin (SEAM-16 ruling Q2)
+                assert_eq!(a.idempotency_key, [0x1D; 32]);
                 assert!(a.extensions.is_empty());
                 let w = wp::HostCall {
                     invocation_id: m.invocation_id.clone(),
@@ -525,6 +527,7 @@ fn ct_ext_21_message_golden_fixtures() {
                         destination_grant: a.destination_grant,
                         key: a.key,
                         content_type: a.content_type,
+                        idempotency_key: a.idempotency_key,
                         extensions: Default::default(),
                     }
                     .encode_to_vec(),
@@ -1030,6 +1033,12 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                                 p.key.as_slice(),
                                 p.content_type.as_str()
                             ),
+                            "{}",
+                            f.name
+                        );
+                        assert_eq!(
+                            r.idempotency_key,
+                            p.idempotency_key.as_slice(),
                             "{}",
                             f.name
                         );

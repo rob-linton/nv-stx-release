@@ -49,7 +49,8 @@ last with `END_STREAM`. The worker's mirror encodes the same values to the same 
 same handle, offset and length from the `args` as prost does.
 
 `host-call-begin-output.hex` (0x0003 `begin_output`, args a `BeginOutputArgs`: the Job `HandleRef` kind 3, slot 0,
-generation 1, session tag 7; the grant sixteen `D8` bytes; key `.nvstx-derived/a.txt`; content type `text/plain`),
+generation 1, session tag 7; the grant sixteen `D8` bytes; key `.nvstx-derived/a.txt`; content type `text/plain`; the
+worker's idempotency key thirty-two `1D` bytes),
 `host-call-write-output.hex` (0x0004 `write_output`, args a `WriteOutputArgs`: output handle sixteen `0F` bytes, data
 `world`) and `host-call-finish-output.hex` (0x0005 `finish_output`, args a `FinishOutputArgs`: the same handle and the
 SHA-256 of `hello, world`, computed with `sha256sum`), with their OK answers `host-result-begin-output.hex` (a

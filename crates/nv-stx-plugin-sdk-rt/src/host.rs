@@ -520,13 +520,16 @@ pub const DESTINATION_GRANT_LEN: usize = 16;
 /// Host method 0x0003 `begin_output` (S3.2): opens this job invocation's one derived output at `key` (under
 /// `.nvstx-derived/`) with `content_type`, under the destination grant `destination_grant` (the 16 bytes of the
 /// `DestinationGrantId` the host publishes under; any other is `EXT_CAPABILITY_DENIED`), and returns its opaque output
-/// handle. An empty job handle or a grant that is not 16 bytes is refused before sending. The broker answers
-/// `EXT_UNSUPPORTED` when its host publishes no output, and `EXT_WORKER_RESOURCE_EXCEEDED` for a second output.
+/// handle. `idempotency_key` is the worker's: a repeated call with it (and the same grant, key and content type) in
+/// this invocation answers the same handle and opens nothing; the published output's key is the host's, never this
+/// one. An empty job handle or a grant that is not 16 bytes is refused before sending. The broker answers
+/// `EXT_UNSUPPORTED` when its host publishes no output, and `EXT_WORKER_RESOURCE_EXCEEDED` for a second, distinct output.
 pub fn begin_output(
     job_handle: &[u8],
     destination_grant: &[u8],
     key: &[u8],
     content_type: &str,
+    idempotency_key: &[u8; 32],
 ) -> Result<Vec<u8>, HostError> {
     if job_handle.is_empty() {
         return Err(HostError::Refused(
@@ -541,6 +544,7 @@ pub fn begin_output(
         destination_grant: destination_grant.to_vec(),
         key: key.to_vec(),
         content_type: content_type.to_owned(),
+        idempotency_key: idempotency_key.to_vec(),
         extensions: Default::default(),
     }
     .encode_to_vec();
@@ -1567,23 +1571,25 @@ mod tests {
 
     /// The Job `HandleRef` of the golden `host-call-begin-output.hex`: kind 3, slot 0, generation 1, session tag 7.
     const GOLDEN_JOB: [u8; 17] = [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7];
+    /// The worker idempotency key of the golden `host-call-begin-output.hex`: thirty-two `1D` bytes.
+    const IDEM: [u8; 32] = [0x1D; 32];
 
     /// A gate that tries the output calls refused before sending, then opens, writes, finishes and writes again.
     fn output_gate(_: &proto::MetadataInput) -> proto::hook_result::Result {
         let key = b".nvstx-derived/a.txt";
         seen(format!(
             "{:?}",
-            begin_output(b"", &[0xD8; 16], key, "text/plain")
+            begin_output(b"", &[0xD8; 16], key, "text/plain", &IDEM)
         ));
         seen(format!(
             "{:?}",
-            begin_output(&GOLDEN_JOB, &[0xD8; 15], key, "text/plain")
+            begin_output(&GOLDEN_JOB, &[0xD8; 15], key, "text/plain", &IDEM)
         ));
         seen(format!(
             "{:?}",
             write_output(&[0x0F; 16], &vec![0; OUTPUT_MAX + 1])
         ));
-        let out = begin_output(&GOLDEN_JOB, &[0xD8; 16], key, "text/plain");
+        let out = begin_output(&GOLDEN_JOB, &[0xD8; 16], key, "text/plain", &IDEM);
         seen(format!("{out:?}"));
         let out = out.unwrap_or_default();
         seen(format!("{:?}", write_output(&out, b"world")));
@@ -1665,7 +1671,7 @@ mod tests {
             assert_eq!(calls[i].1, golden, "{name}");
         }
         assert_eq!(
-            begin_output(&GOLDEN_JOB, &[0xD8; 16], b"k", ""),
+            begin_output(&GOLDEN_JOB, &[0xD8; 16], b"k", "", &IDEM),
             Err(HostError::NoInvocation)
         );
     }

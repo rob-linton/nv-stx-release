@@ -1199,6 +1199,14 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// (S3.2 output methods) The inline bound every PUT and derived output runs under (`EngineLimits::inline_max`):
+    /// the sink publishes inline only, so a worker's output is bounded by it too (SEAM-16 owner's ruling Q4). Read it
+    /// after [`Self::with_config_limits`].
+    #[cfg(feature = "dev-worker")]
+    pub(crate) fn inline_max(&self) -> u64 {
+        self.limits.inline_max
+    }
+
     /// (WP-D2-05 slice 1, bed `dev-gate` builds only) The derived-output sink over this host's metadata, pool, keys,
     /// limits, audit sealer, index feed and reclaimer, for the extension `ext`, under the DestinationGrant `grant` names
     /// (`None` names none: every output is refused; WP-D2-05 slice D). Build it after [`Self::with_config_limits`] and

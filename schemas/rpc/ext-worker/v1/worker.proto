@@ -384,19 +384,27 @@ message CheckpointArgs {
 // checks the bytes' SHA-256 and stages the output, which the host's feed then publishes through its PublicationSink
 // after the job's answer: the kernel rechecks the grant, authority, locks, retention, quota and the job fence inside the
 // publication transaction (INV-EXT-26/33). Staging is never publication.
-// [DESIGN] interim: one output per invocation (max_fanout 1); the idempotency key is the job's per-event key (the
-// feed's), not a worker argument; content_type stands for §3.12.4's schema; lineage is the host's (its sink's lineage
-// setting), not a worker argument. Rules, checked by the broker on every call:
-// - begin_output: args at most 2,048 bytes; only this invocation's own Job handle with a lease (any other handle, or an
+// [DESIGN] interim: at most min(the binding's max_fanout, 1) outputs per invocation, because the host's feed publishes
+// one output per job today (SEAM-16 owner's ruling Q5, 16 November 2026); content_type stands for §3.12.4's schema
+// ("schema (content_type)"); lineage is the host's (its sink's lineage setting), not a worker argument. The worker's
+// 32-byte idempotency_key only dedupes a repeated begin_output within one invocation; the published output's
+// idempotency key stays kernel-derived (the job's per-event key, ruling Q2). Rules, checked by the broker on every call:
+// - begin_output: args at most 2,048 bytes, with an idempotency_key of exactly 32 bytes (else
+//   EXT_WORKER_RESOURCE_EXCEEDED); only this invocation's own Job handle with a lease (any other handle, or an
 //   invocation that is not a job: EXT_HANDLE_INVALID); a host that names no grant: EXT_UNSUPPORTED (never a fake
-//   success); a destination_grant other than the host's: EXT_CAPABILITY_DENIED, and nothing is opened (the worker never
-//   picks its grant); a second begin_output in the invocation (open or finished): EXT_WORKER_RESOURCE_EXCEEDED.
-// - write_output: the output handle must be the open output's (else EXT_HANDLE_INVALID); a total past 1 MiB
-//   (nv-stx-extension-api publication::MAX_OUTPUT_BODY) or args over max_control_body: EXT_WORKER_RESOURCE_EXCEEDED.
+//   success); a destination_grant other than the host's, or one the host's grant record no longer covers:
+//   EXT_CAPABILITY_DENIED, and nothing is opened (the worker never picks its grant). A repeated begin_output with the
+//   same idempotency_key, grant, key and content_type answers the same output_handle and opens nothing; any other
+//   second begin_output in the invocation (open or finished): EXT_WORKER_RESOURCE_EXCEEDED.
+// - write_output: the output handle must be the open output's (else EXT_HANDLE_INVALID); a total past the output's
+//   bound, min(the host's inline bound, 1 MiB (nv-stx-extension-api publication::MAX_OUTPUT_BODY), max_output_ratio x
+//   the source's length), refused before the chunk is kept, or args over max_control_body:
+//   EXT_WORKER_RESOURCE_EXCEEDED.
 // - finish_output: the output handle as for write_output; a sha256 that is not the SHA-256 of the written bytes:
 //   EXT_HOOK_ERROR; an output outside DerivedOutput::check's bounds (a key under ".nvstx-derived/", never the source's,
-//   content type at most 256 printable ASCII bytes): EXT_PROVIDER_UNAVAILABLE, as the provider path refuses it. The
-//   output closes whatever finish answers.
+//   content type at most 256 printable ASCII bytes): EXT_PROVIDER_UNAVAILABLE, as the provider path refuses it; a
+//   grant revoked or changed (state, generation or binding) since begin_output: EXT_CAPABILITY_DENIED, nothing staged.
+//   The output closes whatever finish answers.
 // An output still open when the invocation ends is dropped; nothing is staged.
 
 // 0x0003 begin_output's args: at most 2,048 bytes encoded.
@@ -405,6 +413,7 @@ message BeginOutputArgs {
   bytes destination_grant = 2;  // 16 bytes, the SEAM-14 §3.16 DestinationGrantId (0x00D8 gt) the host names
   bytes key = 3;                // the output's object key (SEAM-02 ObjectKey bytes), under ".nvstx-derived/"
   string content_type = 4;      // at most 256 printable ASCII bytes; "" for none
+  bytes idempotency_key = 5;    // 32 bytes, the worker's: dedupes a repeated begin_output in this invocation only
   map<string, Extension> extensions = 100;
 }
 

@@ -351,6 +351,8 @@ pub struct BeginOutputArgsView<'a> {
     pub key: &'a [u8],
     /// Field 4, the output's content type, borrowed (UTF-8, as prost requires).
     pub content_type: &'a str,
+    /// Field 5, the worker's idempotency key, borrowed.
+    pub idempotency_key: &'a [u8],
     /// As [`HelloView::unknown_critical`].
     pub unknown_critical: bool,
 }
@@ -367,6 +369,7 @@ pub fn read_begin_output_args(body: &[u8]) -> R<BeginOutputArgsView<'_>> {
             2 => v.destination_grant = c.bytes(wt)?,
             3 => v.key = c.bytes(wt)?,
             4 => v.content_type = c.string(wt)?,
+            5 => v.idempotency_key = c.bytes(wt)?,
             EXTENSIONS => ext.entry(&mut c, RECURSION_LIMIT)?,
             _ => c.skip(wt, tag, RECURSION_LIMIT)?,
         }

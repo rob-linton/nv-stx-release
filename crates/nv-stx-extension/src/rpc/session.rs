@@ -30,10 +30,13 @@
 //! `CommittedInput.job_handle`; 0x0009 `heartbeat` and 0x0008 `checkpoint` are allowed only in such an invocation and
 //! act only for that handle, answered from the coordinator's record (`EXT_LEASE_FENCED` once it no longer names the
 //! lease). The S3.2 output methods (`derived.create`) stage one derived output per job invocation through the same
-//! lease: 0x0003 `begin_output` (only for the invocation's Job handle and only under the grant the lease names; another
-//! grant is `EXT_CAPABILITY_DENIED`, none `EXT_UNSUPPORTED`), 0x0004 `write_output` (at most `MAX_OUTPUT_BODY` in all)
-//! and 0x0005 `finish_output` (the bytes' SHA-256 and `DerivedOutput::check`, then `JobLease::stage_output`); an output
-//! still open when the invocation ends is dropped. A `HOST_RESULT` that would not fit the worker's
+//! lease: 0x0003 `begin_output` (only for the invocation's Job handle and only under the grant the lease names, which
+//! the port's `JobLease::open_output` checks against its record; another grant is `EXT_CAPABILITY_DENIED`, none
+//! `EXT_UNSUPPORTED`; a repeat with the same worker idempotency key and terms answers the same handle), 0x0004
+//! `write_output` (at most the output's bound in all: min(the port's bound, `MAX_OUTPUT_BODY`), refused before the
+//! chunk is kept) and 0x0005 `finish_output` (the bytes' SHA-256, `DerivedOutput::check` and the lease's grant again,
+//! then `JobLease::stage_output`, which rechecks the grant record); an output still open when the invocation ends is
+//! dropped. A `HOST_RESULT` that would not fit the worker's
 //! `max_control_body` answers `EXT_WORKER_RESOURCE_EXCEEDED` instead, never a truncated value. S4.23 slice 2 piece A
 //! adds 0x0011 `egress_request`: its allowlist target is the profile its args name (`egress:https-webhook-v1`), and an
 //! allowed call goes to the binding's [`Egress`] given by `set_egress` (without one, `EXT_UNSUPPORTED`).
@@ -288,22 +291,60 @@ struct InFlight {
     source_key: Vec<u8>,
 }
 
-/// The derived output of the invocation in flight (S3.2 output methods): one per invocation (max_fanout 1).
+/// The derived output of the invocation in flight (S3.2 output methods).
+///
+/// [DESIGN] SEAM-16 owner's ruling Q5 (16 November 2026): §3.12.4 allows "≤ max_fanout open outputs per invocation",
+/// with max_fanout clamped to 16. Slice 1 holds at most min(max_fanout, 1) = 1: the binding's `max_fanout` does not
+/// reach the broker (the dev worker's binding is a stand-in), and the storage feed publishes one output per job (one
+/// `DerivedOutput` answer, one output generation recorded on the job row), so a second distinct output could never be
+/// published. A second, distinct `begin_output` is refused with the existing `EXT_WORKER_RESOURCE_EXCEEDED`; a
+/// repeated one with the same worker key and terms answers the same handle (ruling Q2).
 enum OutputSlot {
     /// No output was opened in this invocation.
     Idle,
     /// `begin_output` opened this output; `write_output` appends to it.
     Open(OpenOutput),
-    /// The invocation's one output was opened and then finished (staged or refused): no other may be opened.
-    Used,
+    /// The invocation's one output was opened and then finished (staged or refused): no other may be opened; a
+    /// repeated `begin_output` naming it answers its (closed) handle.
+    Used(OutputTerms),
+}
+
+/// What one `begin_output` named, and the handle it was answered: a repeat with the same worker key and terms is the
+/// same output.
+#[derive(Clone, PartialEq, Eq)]
+struct OutputTerms {
+    /// The handle the worker names it by: random, compared in constant time.
+    token: [u8; OUTPUT_HANDLE_LEN],
+    /// The worker's 32-byte idempotency key: dedupes a repeated begin in this invocation only, never the published
+    /// output's key (SEAM-16 owner's ruling Q2: that one stays kernel-derived, the job's per-event key).
+    idempotency_key: [u8; 32],
+    /// The destination grant the host named and the port checked at begin; rechecked at finish (ruling Q1).
+    grant: [u8; 16],
+    key: Vec<u8>,
+    content_type: Vec<u8>,
+}
+
+impl OutputTerms {
+    /// Whether a `begin_output` naming these is a repeat of this one (the handle aside).
+    fn repeats(
+        &self,
+        idempotency_key: &[u8],
+        grant: &[u8],
+        key: &[u8],
+        content_type: &[u8],
+    ) -> bool {
+        self.idempotency_key.as_slice() == idempotency_key
+            && self.grant.as_slice() == grant
+            && self.key == key
+            && self.content_type == content_type
+    }
 }
 
 /// An output `begin_output` opened.
 struct OpenOutput {
-    /// The handle the worker names it by: random, compared in constant time.
-    token: [u8; OUTPUT_HANDLE_LEN],
-    key: Vec<u8>,
-    content_type: Vec<u8>,
+    terms: OutputTerms,
+    /// The most bytes it may have: min(the port's bound, `MAX_OUTPUT_BODY`) (ruling Q4).
+    bound: usize,
     body: Vec<u8>,
 }
 
@@ -1608,9 +1649,11 @@ fn host_output(
 }
 
 /// 0x0003 `begin_output`: opens the invocation's output under the host's grant. Args over [`BEGIN_OUTPUT_MAX_ARGS`],
-/// that do not read or carry an unknown critical extension: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the
-/// invocation's own Job handle (or an invocation that is not a job): `EXT_HANDLE_INVALID`. A host that names no grant:
-/// `EXT_UNSUPPORTED`. Another grant: `EXT_CAPABILITY_DENIED`, nothing opened. A second output in the invocation:
+/// that do not read, carry an unknown critical extension or an idempotency key that is not 32 bytes:
+/// `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the invocation's own Job handle (or an invocation that is not a job):
+/// `EXT_HANDLE_INVALID`. A host that names no grant: `EXT_UNSUPPORTED`. Another grant, or one the port's record check
+/// refuses: `EXT_CAPABILITY_DENIED`, nothing opened. A repeat of the invocation's output (the same worker key, grant,
+/// key and content type): its handle again, nothing opened. Any other second output in the invocation:
 /// `EXT_WORKER_RESOURCE_EXCEEDED`.
 fn begin_output(
     args: &[u8],
@@ -1628,6 +1671,11 @@ fn begin_output(
         Ok(a) if !a.unknown_critical => a,
         _ => return Err(ExtError::WorkerResourceExceeded),
     };
+    // §3.12.4 of SEAM-16: begin_output(destination_grant, idempotency_key: [u8; 32], schema (content_type))
+    let idempotency_key: [u8; 32] = a
+        .idempotency_key
+        .try_into()
+        .map_err(|_| ExtError::WorkerResourceExceeded)?;
     // SEAM-16 INV-EXT-32: only the invocation's own Job handle opens its job's output; a Source handle never names it
     let h = handles::parse_handle_ref(a.job_handle, HandleKind::Job, session_tag)
         .ok_or(ExtError::HandleInvalid)?;
@@ -1638,24 +1686,47 @@ fn begin_output(
     };
     // a host that publishes no derived output says so: never a fake success
     let grant = lease.output_grant().ok_or(ExtError::Unsupported)?;
-    // SEAM-14 INV-AUZ-36: the host names the destination grant (the sink rechecks its record in the publication
-    // transaction); a worker never picks it, and one naming another grant opens nothing
+    // SEAM-16 INV-EXT-14: the host names the destination grant (SEAM-14 INV-AUZ-36; the sink rechecks its record in
+    // the publication transaction); a worker never picks it, and one naming another grant opens nothing
     if a.destination_grant != grant.as_slice() {
         tracing::warn!(
             "nvwk/1: begin_output named a destination grant other than the host's; refused"
         );
         return Err(ExtError::CapabilityDenied);
     }
-    // SEAM-16 INV-EXT-35: one output per invocation, open or finished ([DESIGN] interim max_fanout 1)
-    if !matches!(slot, OutputSlot::Idle) {
-        return Err(ExtError::WorkerResourceExceeded);
+    let content_type = a.content_type.as_bytes();
+    // SEAM-16 INV-EXT-35: at most min(max_fanout, 1) outputs per invocation, open or finished ([DESIGN] on
+    // `OutputSlot`, ruling Q5). INV-EXT-34 (ruling Q2): a repeat with the same worker key and terms is the same output,
+    // answered its handle; the worker's key never reaches the proposal, whose idempotency key is the job's
+    match slot {
+        OutputSlot::Idle => {}
+        OutputSlot::Open(OpenOutput { terms, .. }) | OutputSlot::Used(terms) => {
+            if terms.repeats(&idempotency_key, &grant, a.key, content_type) {
+                return Ok(proto::BeginOutputValue {
+                    output_handle: terms.token.to_vec(),
+                    extensions: Default::default(),
+                }
+                .encode_to_vec());
+            }
+            return Err(ExtError::WorkerResourceExceeded);
+        }
     }
+    // SEAM-16 INV-EXT-14: the output port checks the grant's record at begin (rulings Q1, Q3: live, covering this
+    // job's output, the key inside its folder prefix when it names one) and answers the output's bound (ruling Q4)
+    let bound = lease
+        .open_output(grant, a.key, content_type)?
+        .min(MAX_OUTPUT_BODY);
     let mut token = [0u8; OUTPUT_HANDLE_LEN];
     aws_lc_rs::rand::fill(&mut token).map_err(|_| ExtError::DependencyUnavailable)?;
     *slot = OutputSlot::Open(OpenOutput {
-        token,
-        key: a.key.to_vec(),
-        content_type: a.content_type.as_bytes().to_vec(),
+        terms: OutputTerms {
+            token,
+            idempotency_key,
+            grant,
+            key: a.key.to_vec(),
+            content_type: content_type.to_vec(),
+        },
+        bound,
         body: Vec::new(),
     });
     Ok(proto::BeginOutputValue {
@@ -1673,7 +1744,8 @@ fn open_output<'s>(
 ) -> Result<&'s mut OpenOutput, ExtError> {
     match slot {
         OutputSlot::Open(o)
-            if aws_lc_rs::constant_time::verify_slices_are_equal(handle, &o.token).is_ok() =>
+            if aws_lc_rs::constant_time::verify_slices_are_equal(handle, &o.terms.token)
+                .is_ok() =>
         {
             Ok(o)
         }
@@ -1682,8 +1754,8 @@ fn open_output<'s>(
 }
 
 /// 0x0004 `write_output`: appends the chunk and answers its receipt. Args over `max_args`, that do not read or carry an
-/// unknown critical extension, or a total past `MAX_OUTPUT_BODY`: `EXT_WORKER_RESOURCE_EXCEEDED`, nothing appended.
-/// Any handle but the open output's: `EXT_HANDLE_INVALID`.
+/// unknown critical extension, or a total past the output's bound (min(the port's bound, `MAX_OUTPUT_BODY`)):
+/// `EXT_WORKER_RESOURCE_EXCEEDED`, nothing appended. Any handle but the open output's: `EXT_HANDLE_INVALID`.
 fn write_output(args: &[u8], slot: &mut OutputSlot, max_args: usize) -> Result<Vec<u8>, ExtError> {
     if args.len() > max_args {
         return Err(ExtError::WorkerResourceExceeded);
@@ -1694,7 +1766,9 @@ fn write_output(args: &[u8], slot: &mut OutputSlot, max_args: usize) -> Result<V
     };
     let o = open_output(slot, a.output_handle)?;
     let offset = o.body.len();
-    if offset.saturating_add(a.bytes.len()) > MAX_OUTPUT_BODY {
+    // §3.12.4 of SEAM-16 (ruling Q4): total ≤ min(sink inline bound, 1 MiB, max_output_ratio × input), refused before
+    // the buffer grows past it, never after
+    if offset.saturating_add(a.bytes.len()) > o.bound {
         return Err(ExtError::WorkerResourceExceeded);
     }
     o.body.extend_from_slice(a.bytes);
@@ -1710,7 +1784,9 @@ fn write_output(args: &[u8], slot: &mut OutputSlot, max_args: usize) -> Result<V
 /// it through the lease and answers its length. Args over [`FINISH_OUTPUT_MAX_ARGS`], that do not read or carry an
 /// unknown critical extension: `EXT_WORKER_RESOURCE_EXCEEDED`. Any handle but the open output's: `EXT_HANDLE_INVALID`.
 /// A digest that is not the bytes' SHA-256: `EXT_HOOK_ERROR`. Outside `DerivedOutput::check` (its key, never the source
-/// object's, or its content type): that check's `EXT_PROVIDER_UNAVAILABLE`. The output closes whatever this answers.
+/// object's, or its content type): that check's `EXT_PROVIDER_UNAVAILABLE`. A lease that no longer names the grant
+/// begin checked, or a port whose recheck of that grant's record refuses it: `EXT_CAPABILITY_DENIED`, nothing staged.
+/// The output closes whatever this answers.
 fn finish_output(
     args: &[u8],
     inv: &InFlight,
@@ -1724,25 +1800,36 @@ fn finish_output(
         Ok(a) if !a.unknown_critical => a,
         _ => return Err(ExtError::WorkerResourceExceeded),
     };
-    open_output(slot, a.output_handle)?;
-    let OutputSlot::Open(o) = std::mem::replace(slot, OutputSlot::Used) else {
+    let closed = OutputSlot::Used(open_output(slot, a.output_handle)?.terms.clone());
+    let OutputSlot::Open(o) = std::mem::replace(slot, closed) else {
         return Err(ExtError::HandleInvalid);
     };
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &o.body);
     if digest.as_ref() != a.bytes {
         return Err(ExtError::HookError);
     }
+    let grant = o.terms.grant;
     let out = DerivedOutput {
-        key: o.key,
-        content_type: o.content_type,
+        key: o.terms.key,
+        content_type: o.terms.content_type,
         body: o.body,
     };
     // SEAM-16 INV-EXT-35: under the generated prefix, never the source object itself, so an output never re-triggers
     out.check(&inv.source_key)?;
     let length = u64::try_from(out.body.len()).unwrap_or(u64::MAX);
-    // SEAM-16 INV-EXT-26: staged only; the host publishes it through its PublicationSink, which rechecks the grant
-    // and the job fence inside the publication transaction (INV-EXT-33)
-    lease.ok_or(ExtError::HandleInvalid)?.stage_output(out)?;
+    let lease = lease.ok_or(ExtError::HandleInvalid)?;
+    // SEAM-16 INV-EXT-14: (ruling Q1) the grant is checked again at finish, before anything is staged: the host must
+    // still name the grant begin checked, and its port rechecks that grant's record (live, the same generation, the
+    // same binding) in `stage_output`; a grant revoked between begin and finish is EXT_CAPABILITY_DENIED
+    if lease.output_grant() != Some(grant) {
+        tracing::warn!(
+            "nvwk/1: finish_output: the host no longer names the grant begin_output checked; nothing staged"
+        );
+        return Err(ExtError::CapabilityDenied);
+    }
+    // SEAM-16 INV-EXT-26: staged only, a proposal; the host publishes it through its PublicationSink, which rechecks
+    // the grant, authority and the job fence inside the publication transaction (INV-EXT-33)
+    lease.stage_output(out)?;
     Ok(proto::FinishOutputValue {
         length,
         extensions: Default::default(),
@@ -3022,24 +3109,39 @@ mod output_tests {
     const TAG: u64 = 7;
     const GRANT: [u8; 16] = [0xD8; 16];
     const KEY: &[u8] = b".nvstx-derived/a.txt";
+    /// The worker's idempotency key the tests send unless they name another.
+    const IDEM: [u8; 32] = [0x1D; 32];
 
-    /// A host lease that names `grant` and records what was staged.
+    /// A host lease that names `grant`, plays the output port's grant-record checks (at begin and again at finish)
+    /// and records what was opened and staged.
     #[derive(Default)]
     struct Staging {
-        grant: Option<[u8; 16]>,
+        grant: Mutex<Option<[u8; 16]>>,
+        /// The port's bound at begin; `None` answers `usize::MAX` (the broker clamps it to `MAX_OUTPUT_BODY`).
+        bound: Option<usize>,
+        /// The port's record check at begin refuses with this (a revoked or non-covering grant).
+        refuse_open: Option<ExtError>,
+        /// The grant's record was revoked (or changed) after begin: the port's recheck at finish refuses.
+        revoked: std::sync::atomic::AtomicBool,
+        /// The grant and key of each output the port was asked to open.
+        opened: Mutex<Vec<([u8; 16], Vec<u8>)>>,
         staged: Mutex<Vec<DerivedOutput>>,
     }
 
     impl Staging {
         fn granted() -> Staging {
             Staging {
-                grant: Some(GRANT),
+                grant: Mutex::new(Some(GRANT)),
                 ..Staging::default()
             }
         }
 
         fn staged(&self) -> Vec<DerivedOutput> {
             self.staged.lock().unwrap().clone()
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.lock().unwrap().len()
         }
     }
 
@@ -3053,10 +3155,27 @@ mod output_tests {
         }
 
         fn output_grant(&self) -> Option<[u8; 16]> {
-            self.grant
+            *self.grant.lock().unwrap()
+        }
+
+        fn open_output(
+            &self,
+            grant: [u8; 16],
+            key: &[u8],
+            content_type: &[u8],
+        ) -> Result<usize, ExtError> {
+            let _ = content_type;
+            if let Some(e) = self.refuse_open {
+                return Err(e);
+            }
+            self.opened.lock().unwrap().push((grant, key.to_vec()));
+            Ok(self.bound.unwrap_or(usize::MAX))
         }
 
         fn stage_output(&self, out: DerivedOutput) -> Result<(), ExtError> {
+            if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ExtError::CapabilityDenied);
+            }
             self.staged.lock().unwrap().push(out);
             Ok(())
         }
@@ -3083,11 +3202,22 @@ mod output_tests {
     }
 
     fn begin_args(job: &[u8], grant: &[u8], key: &[u8], content_type: &str) -> Vec<u8> {
+        begin_args_keyed(job, grant, key, content_type, &IDEM)
+    }
+
+    fn begin_args_keyed(
+        job: &[u8],
+        grant: &[u8],
+        key: &[u8],
+        content_type: &str,
+        idempotency_key: &[u8],
+    ) -> Vec<u8> {
         proto::BeginOutputArgs {
             job_handle: job.to_vec(),
             destination_grant: grant.to_vec(),
             key: key.to_vec(),
             content_type: content_type.to_owned(),
+            idempotency_key: idempotency_key.to_vec(),
             extensions: Default::default(),
         }
         .encode_to_vec()
@@ -3383,10 +3513,11 @@ mod output_tests {
         assert!(lease.staged().is_empty());
     }
 
-    /// DENY: one output per invocation: a second `begin_output` while one is open, or after it was finished, is
-    /// `EXT_WORKER_RESOURCE_EXCEEDED`.
+    /// DENY (SEAM-16 INV-EXT-35, owner's ruling Q5, [DESIGN] min(max_fanout, 1)): a second, distinct `begin_output`
+    /// while one is open, or after it was finished, is `EXT_WORKER_RESOURCE_EXCEEDED` and asks the port nothing:
+    /// another worker key, or the same worker key with another key or content type.
     #[test]
-    fn a_second_output_in_one_invocation_is_refused() {
+    fn a_second_distinct_output_in_one_invocation_is_refused() {
         let (table, inv, _, job) = issued();
         let lease = Staging::granted();
         let call = Call {
@@ -3397,21 +3528,283 @@ mod output_tests {
         let own = handles::handle_ref(job, TAG);
         let mut slot = OutputSlot::Idle;
         let out = call.begin(&own, &GRANT, &mut slot).unwrap();
-        assert_eq!(
-            call.begin(&own, &GRANT, &mut slot),
-            Err(ExtError::WorkerResourceExceeded)
-        );
+        let distinct = [
+            begin_args_keyed(&own, &GRANT, KEY, "text/plain", &[0x2E; 32]),
+            begin_args_keyed(&own, &GRANT, b".nvstx-derived/b.txt", "text/plain", &IDEM),
+            begin_args_keyed(&own, &GRANT, KEY, "text/csv", &IDEM),
+        ];
+        for args in &distinct {
+            assert_eq!(
+                call.run(METHOD_BEGIN_OUTPUT, args, &mut slot),
+                Err(ExtError::WorkerResourceExceeded)
+            );
+        }
         call.run(
             METHOD_FINISH_OUTPUT,
             &finish_args(&out, &sha256(b"")),
             &mut slot,
         )
         .unwrap();
+        for args in &distinct {
+            assert_eq!(
+                call.run(METHOD_BEGIN_OUTPUT, args, &mut slot),
+                Err(ExtError::WorkerResourceExceeded)
+            );
+        }
+        assert_eq!(lease.opened(), 1, "the port was asked once");
+        assert_eq!(lease.staged().len(), 1);
+    }
+
+    /// ALLOW (SEAM-16 owner's ruling Q2, INV-EXT-34): a repeated `begin_output` with the same worker key, grant, key
+    /// and content type is the same output: the same handle, the port asked once, the bytes written so far kept, and
+    /// one output staged. After finish, a repeat answers the same (closed) handle and opens nothing. DENY: an
+    /// idempotency key that is not 32 bytes is refused as unreadable args and opens nothing.
+    #[test]
+    fn a_repeated_begin_with_the_same_worker_key_is_the_same_output() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let own = handles::handle_ref(job, TAG);
+        let mut slot = OutputSlot::Idle;
+        for bad in [&IDEM[..31], &[][..], &[0x1D; 33][..]] {
+            assert_eq!(
+                call.run(
+                    METHOD_BEGIN_OUTPUT,
+                    &begin_args_keyed(&own, &GRANT, KEY, "text/plain", bad),
+                    &mut slot
+                ),
+                Err(ExtError::WorkerResourceExceeded),
+                "{bad:?}"
+            );
+            assert!(matches!(slot, OutputSlot::Idle), "nothing was opened");
+        }
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"ab"), &mut slot)
+            .unwrap();
         assert_eq!(
-            call.begin(&own, &GRANT, &mut slot),
+            call.begin(&own, &GRANT, &mut slot).unwrap(),
+            out,
+            "same handle"
+        );
+        call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"c"), &mut slot)
+            .unwrap();
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"abc")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(call.begin(&own, &GRANT, &mut slot).unwrap(), out);
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"d"), &mut slot),
+            Err(ExtError::HandleInvalid),
+            "the repeat opens nothing: the output stays closed"
+        );
+        assert_eq!(lease.opened(), 1);
+        assert_eq!(lease.staged().len(), 1);
+        assert_eq!(lease.staged()[0].body, b"abc");
+    }
+
+    /// SEAM-16 owner's ruling Q2: the worker's key is scoped to one invocation. Two invocations (each a fresh slot, as
+    /// `end_invocation` leaves it) whose worker sends the same key each open and stage their own output with a fresh
+    /// handle; neither staged proposal carries the worker's key (the published key is the job's, kernel-derived: the
+    /// storage half is `s32_two_events_with_one_worker_key_publish_under_different_kernel_keys`).
+    #[test]
+    fn the_same_worker_key_in_two_invocations_opens_two_outputs() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let own = handles::handle_ref(job, TAG);
+        let mut handles_seen = Vec::new();
+        for _ in 0..2 {
+            let mut slot = OutputSlot::Idle;
+            let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+            call.run(
+                METHOD_FINISH_OUTPUT,
+                &finish_args(&out, &sha256(b"")),
+                &mut slot,
+            )
+            .unwrap();
+            handles_seen.push(out);
+        }
+        assert_ne!(handles_seen[0], handles_seen[1]);
+        assert_eq!((lease.opened(), lease.staged().len()), (2, 2));
+        // a DerivedOutput is key, content type and body: no field for the worker's key to ride in
+        let DerivedOutput {
+            key,
+            content_type,
+            body,
+        } = lease.staged()[0].clone();
+        assert_eq!(
+            (key.as_slice(), content_type.as_slice(), body.len()),
+            (KEY, &b"text/plain"[..], 0)
+        );
+    }
+
+    /// DENY (SEAM-16 owner's ruling Q1, INV-EXT-14): the grant is live at begin and revoked before finish: finish is
+    /// `EXT_CAPABILITY_DENIED`, nothing is staged (so nothing can be published), and the output closes. The same when
+    /// the host stops naming the grant begin checked. ALLOW: with the grant still live, the same calls stage.
+    #[test]
+    fn a_grant_revoked_between_begin_and_finish_stages_nothing() {
+        let (table, inv, _, job) = issued();
+        let own = handles::handle_ref(job, TAG);
+        // ALLOW: live at begin and at finish
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"x"), &mut slot)
+            .unwrap();
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"x")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(lease.staged().len(), 1);
+        // DENY: the record revoked between begin and finish (the port's recheck)
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"x"), &mut slot)
+            .unwrap();
+        lease
+            .revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            call.run(
+                METHOD_FINISH_OUTPUT,
+                &finish_args(&out, &sha256(b"x")),
+                &mut slot
+            ),
+            Err(ExtError::CapabilityDenied)
+        );
+        assert!(lease.staged().is_empty(), "nothing staged");
+        assert!(matches!(slot, OutputSlot::Used(_)), "the output closed");
+        // DENY: the host's pointer moved to another grant between begin and finish (the broker's own check)
+        let lease = Staging::granted();
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        let out = call.begin(&own, &GRANT, &mut slot).unwrap();
+        *lease.grant.lock().unwrap() = Some([0xD9; 16]);
+        assert_eq!(
+            call.run(
+                METHOD_FINISH_OUTPUT,
+                &finish_args(&out, &sha256(b"")),
+                &mut slot
+            ),
+            Err(ExtError::CapabilityDenied)
+        );
+        assert!(lease.staged().is_empty());
+    }
+
+    /// DENY (ruling Q1/Q3, INV-EXT-14): the port's record check at begin refuses (a grant revoked or not covering this
+    /// output): `EXT_CAPABILITY_DENIED`, nothing opened, so a later write names nothing.
+    #[test]
+    fn a_grant_the_port_refuses_at_begin_opens_nothing() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging {
+            refuse_open: Some(ExtError::CapabilityDenied),
+            ..Staging::granted()
+        };
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        assert_eq!(
+            call.begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot),
+            Err(ExtError::CapabilityDenied)
+        );
+        assert!(matches!(slot, OutputSlot::Idle));
+        assert!(lease.staged().is_empty());
+    }
+
+    /// SEAM-16 §3.12.4 (owner's ruling Q4): the output's bound is the port's (min(sink inline bound, 1 MiB,
+    /// max_output_ratio × input)), clamped to `MAX_OUTPUT_BODY`. ALLOW: exactly the bound is written and staged.
+    /// DENY: a chunk that would pass it is refused before the buffer grows, so the body stays at the bound.
+    #[test]
+    fn writes_past_the_ports_bound_are_refused_before_the_buffer_grows() {
+        let (table, inv, _, job) = issued();
+        let lease = Staging {
+            bound: Some(10),
+            ..Staging::granted()
+        };
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&lease),
+        };
+        let mut slot = OutputSlot::Idle;
+        let out = call
+            .begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot)
+            .unwrap();
+        call.run(
+            METHOD_WRITE_OUTPUT,
+            &write_args(&out, b"01234567"),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(
+            call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"89a"), &mut slot),
             Err(ExtError::WorkerResourceExceeded)
         );
-        assert_eq!(lease.staged().len(), 1);
+        let OutputSlot::Open(o) = &slot else {
+            panic!("still open")
+        };
+        assert_eq!(
+            (o.bound, o.body.len()),
+            (10, 8),
+            "nothing of the refused chunk was kept"
+        );
+        call.run(METHOD_WRITE_OUTPUT, &write_args(&out, b"89"), &mut slot)
+            .unwrap();
+        call.run(
+            METHOD_FINISH_OUTPUT,
+            &finish_args(&out, &sha256(b"0123456789")),
+            &mut slot,
+        )
+        .unwrap();
+        assert_eq!(lease.staged()[0].body, b"0123456789");
+        // a port bound above 1 MiB is clamped to MAX_OUTPUT_BODY
+        let big = Staging {
+            bound: Some(MAX_OUTPUT_BODY * 4),
+            ..Staging::granted()
+        };
+        let call = Call {
+            table: &table,
+            inv: &inv,
+            lease: Some(&big),
+        };
+        let mut slot = OutputSlot::Idle;
+        call.begin(&handles::handle_ref(job, TAG), &GRANT, &mut slot)
+            .unwrap();
+        let OutputSlot::Open(o) = &slot else {
+            panic!("open")
+        };
+        assert_eq!(o.bound, MAX_OUTPUT_BODY);
     }
 
     /// DENY: a total past `MAX_OUTPUT_BODY`, args over the session's `max_control_body`, begin args over their bound or
@@ -3432,6 +3825,7 @@ mod output_tests {
             destination_grant: GRANT.to_vec(),
             key: KEY.to_vec(),
             content_type: String::new(),
+            idempotency_key: IDEM.to_vec(),
             extensions: [(
                 "x".to_owned(),
                 proto::Extension {
@@ -3550,9 +3944,14 @@ mod output_tests {
                 .unwrap();
             for bad in [sha256(b"abd"), sha256(b"abc")[..31].to_vec(), Vec::new()] {
                 let mut s = OutputSlot::Open(OpenOutput {
-                    token: [9; OUTPUT_HANDLE_LEN],
-                    key: KEY.to_vec(),
-                    content_type: Vec::new(),
+                    terms: OutputTerms {
+                        token: [9; OUTPUT_HANDLE_LEN],
+                        idempotency_key: IDEM,
+                        grant: GRANT,
+                        key: KEY.to_vec(),
+                        content_type: Vec::new(),
+                    },
+                    bound: MAX_OUTPUT_BODY,
                     body: b"abc".to_vec(),
                 });
                 assert_eq!(
@@ -3560,7 +3959,7 @@ mod output_tests {
                     Err(ExtError::HookError),
                     "{bad:?}"
                 );
-                assert!(matches!(s, OutputSlot::Used), "the output closed");
+                assert!(matches!(s, OutputSlot::Used(_)), "the output closed");
             }
             assert_eq!(
                 call.run(
