@@ -933,14 +933,26 @@ impl DevMode {
         true
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ns(&self) -> i64 {
+        crate::mgmt::claim_audit::unix_ns(self.now_ms()).unwrap_or(0)
+    }
+
+    /// The caller's wall clock in Unix milliseconds, from the start's wall origin and the monotonic clock (the audit
+    /// stamps' source; S2.12's evidence import bounds `original_time` by it).
+    pub(crate) fn now_ms(&self) -> u64 {
         let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.wall_origin_ms.saturating_add(ms)
     }
 
-    fn now_ns(&self) -> i64 {
-        let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
-        crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(ms)).unwrap_or(0)
+    /// This node's ID, whose `Node` scope the J1 events carry.
+    pub(crate) fn node(&self) -> [u8; 16] {
+        self.node
+    }
+
+    /// The host journal, for a `LocalOnly` batch of `agent.admin.local` outside the mode transitions (S2.12's evidence
+    /// import). Lock order: a caller holding the state's read lock takes this lock after it (module doc).
+    pub(crate) fn journal(&self) -> &Arc<Mutex<dyn Journal>> {
+        &self.journal
     }
 
     /// The eight checks in one evaluation; `area` is the enable request's disposable data area (`None` for the status

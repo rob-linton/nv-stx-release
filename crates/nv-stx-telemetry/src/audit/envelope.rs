@@ -39,6 +39,12 @@ pub const MAX_DIFF_BYTES: usize = 4 * 1024;
 pub const MAX_PERMISSIONS_BYTES: usize = 1024;
 /// Largest `reason` (field 22).
 pub const MAX_REASON_BYTES: usize = 512;
+/// Largest SSH/OS evidence body a `dev.os_action.reconciled` event names (`evidence_len`), the bound of the `0x0043`
+/// `ExternalEvidence` record that holds it (S2.12, per SEAM-17 §3.18.7: "stored bounded"): a quarter of the host
+/// journal's 64 KiB frame, so one item's batch stays far inside it and a 16-item import adds at most 256 KiB.
+pub const MAX_EVIDENCE_BYTES: usize = 16 * 1024;
+/// Largest `command` of a `dev.os_action.reconciled` event, as the development-mode text fields (SEAM-17 §3.18.2).
+pub const MAX_EVIDENCE_COMMAND_BYTES: usize = 256;
 /// Largest encoded `AuditRef` (0.15), the bound of SEAM-08 `AuditEvidence.persisted`.
 pub const MAX_AUDIT_REF_BYTES: usize = 128;
 
@@ -319,6 +325,7 @@ const DETAILS: Shape = Shape {
         (kinds::EXT_BINDING_DISABLED, &LEAF),
         (kinds::DEP_UPGRADE_PLANNED, &MGT_MEMBER),
         (kinds::DEP_UPGRADE_STARTED, &MGT_MEMBER),
+        (kinds::DEV_OS_ACTION_RECONCILED, &MGT_MEMBER),
         (kinds::MGT_CLAIM_RENEWED, &MGT_MEMBER),
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
@@ -431,6 +438,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ExtBindingDisabled(_) => kinds::EXT_BINDING_DISABLED,
         Details::DepUpgradePlanned(_) => kinds::DEP_UPGRADE_PLANNED,
         Details::DepUpgradeStarted(_) => kinds::DEP_UPGRADE_STARTED,
+        Details::DevOsActionReconciled(_) => kinds::DEV_OS_ACTION_RECONCILED,
         Details::MgtClaimRenewed(_) => kinds::MGT_CLAIM_RENEWED,
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
@@ -696,6 +704,21 @@ fn validate(ev: &AuditEvent) -> Result<(), AuditCodecError> {
             )?;
         }
         None => return Err(AuditCodecError::Invalid("source")),
+    }
+    // S2.12, per SEAM-17 §3.18.7: an imported SSH/OS action is reconciled from os or ssh at its original time, never live
+    if ev.kind_code == kinds::DEV_OS_ACTION_RECONCILED {
+        ensure(
+            matches!(
+                source.source.as_ref(),
+                Some(Source::Reconciled(r))
+                    if r.original_unix_ns > 0
+                        && matches!(
+                            proto::OriginalSource::try_from(r.original_source),
+                            Ok(proto::OriginalSource::Os | proto::OriginalSource::Ssh)
+                        )
+            ),
+            "source.reconciled",
+        )?;
     }
     let actor = ev.actor.as_ref().ok_or(Missing("actor"))?;
     match actor.actor.as_ref() {
@@ -1093,6 +1116,27 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             &m.from_digest,
             &m.to_digest,
         ),
+        // S2.12, per SEAM-17 §3.18.7: the session, the action, the command and the body's digest, never the body
+        Details::DevOsActionReconciled(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(id16(&m.dev_session), "details.dev_session")?;
+            ensure((1..=2).contains(&m.action), "details.action")?;
+            ensure(
+                (1..=MAX_EVIDENCE_COMMAND_BYTES).contains(&m.command.len())
+                    && m.command.bytes().all(|c| (0x20..=0x7E).contains(&c)),
+                "details.command",
+            )?;
+            ensure(
+                m.exit_code.is_none_or(|x| i32::try_from(x).is_ok()),
+                "details.exit_code",
+            )?;
+            ensure(m.evidence_sha256.len() == 32, "details.evidence_sha256")?;
+            ensure(
+                usize::try_from(m.evidence_len)
+                    .is_ok_and(|n| (1..=MAX_EVIDENCE_BYTES).contains(&n)),
+                "details.evidence_len",
+            )
+        }
         Details::MgtClaimRenewed(m) => {
             common_ok(m.common.as_ref())?;
             ensure(id16(&m.claim_id), "details.claim_id")?;

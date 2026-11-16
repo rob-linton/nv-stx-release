@@ -118,6 +118,9 @@ pub const CODES: &[(u32, &str)] = &[
     // S2.7 task 3 slice 3: the binding enable and disable (nv-stx3's SEAM-17/18 allocation of 15 November 2026)
     (108, "namespaces.buckets.plugin_bindings.enable"),
     (109, "namespaces.buckets.plugin_bindings.disable"),
+    // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
+    // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
+    (110, "local.audit.external_evidence.create"),
 ];
 
 /// Intended shared codes: the registry rows of one audited operation (owner rulings, 14 November 2026).

@@ -874,6 +874,25 @@ details_schema = "audit-event.v1.proto#DepUpgradeStarted"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.18.1 (0x8041 started); SEAM-17 §3.15 (POST S/upgrades/{id}/start), §3.23"
 
+# S2.12 (WP-D1-12 task 5; code 0x000A000C from the XO register, 15 Nov 2026): one SSH/OS evidence item imported after
+# a core outage through `POST /local/v1/audit/external-evidence` on agent.admin.local (SEAM-17 §3.18.7; SEAM-19
+# §3.22 "SSH/OS recovery"; SEAM-18 §3.7 sequencing). Written by the agent in the item's own LocalOnly batch,
+# after the item's 0x0043 ExternalEvidence record (its body); the journal seq is the import order, never backdated:
+# `occurred_unix_ns` is the import time and the action's own time is the source's `Reconciled.original_unix_ns`
+# (original_source os or ssh, importer the agent). `action` 110 (`local.audit.external_evidence.create`, XO 15 Nov 22:1x,
+# not a route-registry row); actor node-root (uid 0, the peer's gid and pid); target the development session; mode
+# stamp the node's mode at the import; origin_flags 0 (none of §3.5 field 24's bits applies). Details the session,
+# the action, the command, its exit and the body's SHA-256 and length, never the body. Evidence never changes
+# installation state.
+[[kind]]
+code           = 0x000A000C
+name           = "dev.os_action.reconciled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#DevOsActionReconciled"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (SSH/OS actions reconciled into host audit with original source and timestamps); ADMIN §9.5 L340-L342; SEAM-17 §3.18.7; SEAM-18 §3.7 (import order, never backdated), INV-TEL-39"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT
