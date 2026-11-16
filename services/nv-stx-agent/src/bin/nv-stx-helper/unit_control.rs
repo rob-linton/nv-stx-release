@@ -1200,6 +1200,15 @@ pub(crate) fn authorize_role(
     match row.activation {
         Activation::Required => current_activation(h, agent, req, row, &release, journal)?,
     }
+    tracing::info!(
+        svc = "agent",
+        instance = "nv-stx-helper",
+        origin = "core",
+        role = row.role,
+        f.unit = row.unit,
+        f.op = op.as_str(),
+        "drain-queue: role launch under its journalled activation"
+    );
     Ok(Plan::RoleLaunch {
         unit: row,
         restart,
