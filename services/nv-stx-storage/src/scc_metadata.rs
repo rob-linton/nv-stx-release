@@ -1389,6 +1389,8 @@ impl ProductHandler {
                 &md_scope,
                 if_match,
                 body,
+                // S4.15 MV-b: the forwarded update carries no protection selection; the stored one is kept
+                nv_stx_cp_019_tikv_metadata::namespace_profile::ProtectionRequest::Keep,
                 &idem,
                 move |from, to| event.draft(from, to),
             ),
