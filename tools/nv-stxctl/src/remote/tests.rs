@@ -7061,7 +7061,7 @@ fn the_observability_apply_and_show_verbs() {
 /// S2.14 (WP-D1-14 generated verbs): `api call <operation> [<param>...]` reaches one registry row with that row's
 /// method, path, body, `If-Match` and key rules, and the node decides who may call it.
 /// - Parse DENY (usage, nothing sent): an operation the registry lacks; a `LocalOnly` row and a `Recovery` row (never on
-///   the network endpoint); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
+///   the network endpoint); a cluster-only row at node authority (S4.21, the profile grammar's); the `auth.*` rows (a session token is never printed); a wrong parameter count; a parameter
 ///   that could leave its segment; `--file` on a bodiless row; a `Json` row without `--file`; `--if-match` missing where
 ///   required or given where not; `--idempotency-key` on a row that reads none; a `Chunk` row.
 /// - Run ALLOW: a node administrator's GET of `system.nodes.get <id>` sends `GET /v1/system/nodes/<id>` with the session
@@ -7105,14 +7105,6 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
         &["no.such.operation"][..],
         &["local.node.claim"],
         &["recovery.get"],
-        &[
-            "namespaces.security_profile.update",
-            "ns_1",
-            "--file",
-            "/p.json",
-            "--if-match",
-            "1",
-        ],
         &["auth.sessions.create", "--file", "/l.json"],
         &["auth.sessions.delete_current"],
         &["system.nodes.get"],
@@ -7140,6 +7132,28 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
     ] {
         assert!(call(bad).is_err(), "{bad:?}");
     }
+    // DENY (usage, S4.21): a cluster-only row at node authority; the authority is the profile grammar's, so the
+    // refusal is `crate::profile::parse`'s (`remote::racks::tests` has the cluster-authority pairs)
+    let e = crate::profile::parse(
+        &[
+            &g[..],
+            &[
+                "api",
+                "call",
+                "namespaces.security_profile.update",
+                "ns_1",
+                "--file",
+                "/p.json",
+                "--if-match",
+                "1",
+            ],
+        ]
+        .concat(),
+        &|_: &str| None,
+    )
+    .err()
+    .unwrap();
+    assert!(e.contains("is a cluster-authority route"), "{e}");
 
     let d = tmp("apicall");
     std::fs::create_dir_all(&d).unwrap();

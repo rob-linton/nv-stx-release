@@ -240,7 +240,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             KEY.cond(),
         ],
         "One call of any network route of the compiled registry, by operation; method, path, body, If-Match and key \
-         rules are the row's.",
+         rules are the row's, and so is the authority (a cluster row with --authority cluster).",
     )
     .ex(&[
         &["api", "call", "system.upgrades.list"],
