@@ -1399,7 +1399,7 @@ mod start_order {
                 &std::sync::Arc::new(crate::time_status::TimeStatus::new(String::new())),
                 Some(&agent.socket),
             ));
-        // the agent counts an exchange just after its answer is written: give its thread a bounded moment
+        // the agent counts an exchange before its answer is written; the bounded wait stays as a guard only
         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while agent.served() == 0 && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(5));
