@@ -357,7 +357,6 @@ impl Reclaimer {
 
     /// S4.12b C2 with the R1 fold: the authenticator the scrub checks a sealed stripe's descriptor with (the engine's,
     /// `GetEngine::set_descriptor_auth`). Set once; whether this call set it.
-    #[allow(dead_code)] // set beside the engine's when storage installs its manifest-auth authenticator (C2b-2)
     pub(crate) fn set_descriptor_auth(&self, auth: Arc<dyn DescriptorAuth>) -> bool {
         self.descriptor_auth.set(auth).is_ok()
     }

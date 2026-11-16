@@ -431,6 +431,31 @@
       }
     },
     {
+      "operation": "system.nodes.capabilities.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/capabilities",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.capabilities.get" },
+      "roles": ["node.admin", "node.operator", "node.read-only"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeCapabilities",
+      "openapi": {
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "success": { "status": 200, "description": "The node's capabilities" },
+        "problems": [401, 403, 404, 503]
+      }
+    },
+    {
       "operation": "system.nodes.resource_ownership.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}/resource-ownership",
