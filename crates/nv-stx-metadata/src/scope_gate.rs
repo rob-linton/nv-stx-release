@@ -121,10 +121,11 @@ use crate::authority::{
     FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
     FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
     FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
-    FAMILY_PRODUCT_REALM, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
-    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record,
-    RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
+    FAMILY_PRODUCT_REALM, FAMILY_PUBLICATION_MARKER, FAMILY_RECORD_DIRECTORY, FAMILY_SESSION,
+    FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
+    FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
+    STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -184,6 +185,7 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::ParityScrub
     )
 }
 
@@ -397,6 +399,14 @@ pub fn family_admitted(
                 | (FAMILY_OUTBOX_EVENT, Put)
                 | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
         ),
+        // SEAM-03 INV-MD-02: (S4.12b M3, SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026) the scrub reads its
+        // namespace's rows; a repair writes only its placement switch (RecordDirectory 0x22) and its marker (0x16);
+        // no delete and no other write (no retire, sweep, compaction cursor, outbox or publication)
+        ScopePurpose::ParityScrub => match op {
+            Get | Scan => true,
+            Put => matches!(family, FAMILY_RECORD_DIRECTORY | FAMILY_PUBLICATION_MARKER),
+            Delete => false,
+        },
         // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
         // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
         // idempotency record and outbox emit as NamespaceProfileAdmin
