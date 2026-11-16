@@ -25,6 +25,7 @@
 //!   connection that fails or stays silent past twice the server's keep-alive interval, all before either bound, exit
 //!   13 (`transport_failure`; nothing was changed). An event larger than [`MAX_EVENT_BYTES`], or one whose data is
 //!   not JSON, is refused: exit 1, an unrecognisable response.
+//! - **`racks fast`** (the 30 Hz WebTransport view) is [`fast`].
 //! - **Memory.** The stream is read line by line; one event's lines are held only up to [`MAX_EVENT_BYTES`], and a
 //!   problem body up to the response cap every verb has.
 
@@ -749,6 +750,9 @@ pub(crate) fn watch(
     };
     watch_over(r, &mut tls, Some(pin), bounds, out, err)
 }
+
+// S4.21 slice B: `racks fast`, the 30 Hz WebTransport client (the Cargo feature `fast`)
+pub(crate) mod fast;
 
 #[cfg(test)]
 mod tests;

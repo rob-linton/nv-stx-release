@@ -7,9 +7,14 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
+# S4.21 slice B (SEAM-18 OD-TEL-16, closed: the native fast client is included, feature-gated, in the core-only
+# nv-stxctl): `racks fast`, the 30 Hz WebTransport client. On by default and in `generic`, as CP-020's `quic` listener
+# (XO decision (a), 15 Nov 2026); without it `racks fast` parses and exits 9 (not supported)
+default = ["fast"]
+fast = ["dep:tokio", "dep:quinn", "dep:web-transport-quinn", "dep:url"]
 verifier = ["nv-stx-identity/verifier"]
 # SEAM-01 0.14 §3.22 (D35): the named feature set of a `generic-host` card build; nv-stxctl links no NVIDIA code
-generic = []
+generic = ["fast"]
 
 [dependencies]
 nv-stx-mgmt-api = { workspace = true, features = ["client"] }
@@ -23,7 +28,7 @@ nv-stx-telemetry = { workspace = true }
 nv-stx-errors = { workspace = true, features = ["serde"] }
 # WP-D0-05 PR-1, the remote client: rustls (a blocking `ClientConnection` over std TCP, configured only by SEAM-13's
 # `mgmt_client_config`, aws-lc-rs provider) and serde_json (the problem body). Both [library] and already in the graph
-# through nv-stx-identity and nv-stx-mgmt-api; no tokio, no openssl
+# through nv-stx-identity and nv-stx-mgmt-api; no tokio (the feature `fast` aside, below), no openssl
 rustls = { workspace = true }
 serde_json = { workspace = true }
 # S1.7 PR-3, `plugins upload`: SHA-256 of the manifest entry (the artifact digest) and of each chunk. [library], the
@@ -40,6 +45,15 @@ serde = { workspace = true }
 # `termios` (isatty, tcgetattr, tcsetattr; ECHO off, then restored), so nv-stxctl stays forbid(unsafe_code). [library]
 # and already in this package's graph (nv-stx-identity → nv-stx-net); linux_raw backend, no libc; no new crate
 rustix = { workspace = true, features = ["termios"] }
+# S4.21 slice B, feature `fast` only: the native 30 Hz client of SEAM-18 §3.22 on the one QUIC/WebTransport stack
+# (OD-TEL-06 option (B), the exact root pins; quinn and web-transport-quinn as CP-020 uses them, url for the ticket's
+# endpoint URL), on a current-thread tokio runtime inside `racks fast` only (rt, net, time; macros for `select!`). All
+# [library] and already in Cargo.lock through CP-020; no crate enters the lock file. The certificate is pinned by its
+# SHA-256, never the OS store (INV-WS-53)
+tokio               = { workspace = true, optional = true, features = ["rt", "net", "time", "macros"] }
+quinn               = { workspace = true, optional = true }
+web-transport-quinn = { workspace = true, optional = true }
+url                 = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Tests only: rustix `pty` (openpt, grantpt, unlockpt, ptsname) opens a real pseudo-terminal for the prompt's echo tests

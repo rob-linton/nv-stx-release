@@ -987,6 +987,11 @@ fn cli_calls_resolve_to_their_operations() {
             )
             .unwrap(),
         ),
+        // S4.21 slice B: the ticket request racks::fast::run sends (in every build: the head is not feature-gated)
+        (
+            "racks fast",
+            super::racks::fast::sessions_head(&client, &namespace_text()).unwrap(),
+        ),
         ("trust show", get(Command::TrustShow)),
         (
             "trust update",

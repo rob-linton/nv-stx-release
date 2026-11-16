@@ -40,6 +40,9 @@
 //!   [`racks`]): the namespace's reliable rack view and its 1 Hz event stream, served only at cluster authority
 //!   (`--authority cluster` or a cluster profile, the `agent.mgmt.cluster` endpoint; [`crate::profile`] refuses them
 //!   at node authority before any connection);
+//! - `racks fast --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21 slice B, [`racks::fast`]): a fast-session
+//!   ticket from the same cluster endpoint, then the 30 Hz WebTransport view, one line per NVTF frame (the Cargo
+//!   feature `fast`; without it the verb exits 9);
 //! - `system observability validate --file <sinks.json>` (WP-D3-22 task 3): `POST
 //!   /v1/system/observability/config/validate` of the file's exact bytes, a candidate `nv-stx.telemetry-sinks.v1`
 //!   export-sink document (node administrators only; no side effects). The file holds no secret (SEAM-18 S5 forbids
@@ -204,7 +207,7 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
-// S4.21: `racks snapshot` and `racks watch`, the commands this build serves at cluster authority
+// S4.21: `racks snapshot`, `racks watch` and `racks fast`, the commands this build serves at cluster authority
 pub(crate) mod racks;
 
 /// The usage line.
@@ -249,6 +252,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      bucket versions --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      racks snapshot --namespace <namespace_id>   (--authority cluster: the agent.mgmt.cluster endpoint, pinned by the node's MK file)\n          \
      racks watch --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; stops after n baseline events, 1..=1000, default 10, or s seconds, 1..=300, default 300)\n          \
+     racks fast --namespace <namespace_id> [--count <n>] [--duration <s>]   (--authority cluster; the 30 Hz WebTransport view; stops after n frames, 1..=1000, default 90, or s seconds, 1..=300, default 30)\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry] [--timestamp <envelope.dsse.json>]   (key generated when absent; --retry: up to 3 attempts, same key; a changed freshness needs its root-signed timestamp)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -364,6 +368,10 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("bucket versions", "namespaces.buckets.version_counts.get"),
     ("racks snapshot", "namespaces.observability.racks.read"),
     ("racks watch", "namespaces.observability.racks.stream"),
+    (
+        "racks fast",
+        "namespaces.observability.racks.sessions.create",
+    ),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -576,6 +584,17 @@ pub(crate) enum Command {
         /// `baseline` events to print, `1..=`[`racks::MAX_COUNT`].
         count: u32,
         /// How long the watch runs at most, `1..=`[`racks::MAX_DURATION_S`] seconds.
+        duration_s: u64,
+    },
+    /// `racks fast --namespace <ns_…> [--count <n>] [--duration <s>]` (S4.21 slice B, [`racks::fast`]): `POST
+    /// /v1/namespaces/{namespace_id}/observability/racks/sessions` at cluster authority, then the 30 Hz WebTransport
+    /// view.
+    RacksFast {
+        /// The canonical `ns_…` text.
+        namespace: String,
+        /// NVTF frames to print, `1..=`[`racks::fast::MAX_COUNT`].
+        count: u32,
+        /// How long frames are read after the ack at most, `1..=`[`racks::fast::MAX_DURATION_S`] seconds.
         duration_s: u64,
     },
     /// `system health show` (S6-R12): `GET /v1/system/health`.
@@ -1408,6 +1427,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::SupportBundleCreate { .. }
         | Command::EventsWatch { .. }
         | Command::RacksWatch { .. }
+        | Command::RacksFast { .. }
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
         | Command::ImportDir { .. }
@@ -1761,13 +1781,13 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S2.3 G9: `upgrades plan`'s own options (with --idempotency-key)
     let (mut expected_core, mut expected_config, mut expected_epoch, mut drain_deadline) =
         (None, None, None, None);
-    // S4.21: `racks watch`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
+    // S4.21: `racks watch`'s and `racks fast`'s own options; `--count <n>` there, where `search`'s `--count` is a bare flag
     let (mut count_value, mut duration) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
         if a == "--count" {
-            // a decimal right after it is `racks watch`'s value; `search --count` takes none (and no word follows it)
+            // a decimal right after it is `racks watch|fast`'s value; `search --count` takes none (and no word follows it)
             if let Some(&v) = it
                 .as_slice()
                 .first()
@@ -2126,6 +2146,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 namespace: racks::namespace("watch", namespace)?,
                 count: racks::count(count_value)?,
                 duration_s: racks::duration(duration)?,
+            }
+        }
+        (["racks", "fast"], None) => {
+            if count {
+                return Err(format!(
+                    "racks fast --count needs a whole number of NVTF frames, 1..={}",
+                    racks::fast::MAX_COUNT
+                ));
+            }
+            Command::RacksFast {
+                namespace: racks::namespace("fast", namespace)?,
+                count: racks::fast::count(count_value)?,
+                duration_s: racks::fast::duration(duration)?,
             }
         }
         (["search"], None) => {
@@ -2489,7 +2522,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     }
     let racks_verb = matches!(
         command,
-        Command::RacksSnapshot { .. } | Command::RacksWatch { .. }
+        Command::RacksSnapshot { .. } | Command::RacksWatch { .. } | Command::RacksFast { .. }
     );
     if (tenant.is_some() || (namespace.is_some() && !racks_verb))
         && !matches!(
@@ -2499,14 +2532,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     {
         return Err(
             "--tenant and --namespace belong to `search`, `index list` and `bucket versions` only (--namespace \
-             also to `racks snapshot` and `racks watch`, whose tenant is the caller's own)"
+             also to `racks snapshot`, `racks watch` and `racks fast`, whose tenant is the caller's own)"
                 .to_owned(),
         );
     }
     if (count_value.is_some() || duration.is_some())
-        && !matches!(command, Command::RacksWatch { .. })
+        && !matches!(
+            command,
+            Command::RacksWatch { .. } | Command::RacksFast { .. }
+        )
     {
-        return Err("--count <n> and --duration belong to `racks watch` only".to_owned());
+        return Err(
+            "--count <n> and --duration belong to `racks watch` and `racks fast` only".to_owned(),
+        );
     }
     if (bucket.is_some()
         || prefix.is_some()
@@ -3804,6 +3842,13 @@ pub(crate) fn run_paced(
                 out,
                 err,
             );
+        }
+        Command::RacksFast {
+            namespace,
+            count,
+            duration_s,
+        } => {
+            return racks::fast::run(r, pin, &client, namespace, *count, *duration_s, out, err);
         }
         // `--resume` never reaches here (parse refuses it): a rerun resumes through the digest-derived keys
         Command::ImportDir { dir } => {

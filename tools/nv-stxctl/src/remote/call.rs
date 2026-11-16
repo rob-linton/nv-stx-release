@@ -134,7 +134,7 @@ pub(crate) fn parse(
     if !route.authorities.node {
         return Err(format!(
             "{operation} is a cluster-authority route; `api call` does not reach cluster authority yet (at \
-             cluster authority nv-stxctl serves only `racks snapshot`, `racks watch` and `login`)"
+             cluster authority nv-stxctl serves only `racks snapshot`, `racks watch`, `racks fast` and `login`)"
         ));
     }
     // SEAM-17 INV-MGT-37: a session token is never printed; `login` writes it to the 0600 token file

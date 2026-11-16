@@ -20,12 +20,12 @@ use crate::profile::{self, Invocation};
 use crate::remote::tests::card;
 use crate::remote::{Command, parse_argv, run_with};
 
-const NS: &str = "ns_00000000000000000000000001";
-const TOKEN: &str = "nvx1a_racksfaketoken";
+pub(super) const NS: &str = "ns_00000000000000000000000001";
+pub(super) const TOKEN: &str = "nvx1a_racksfaketoken";
 
 static N: AtomicU32 = AtomicU32::new(0);
 
-fn tmp(tag: &str) -> PathBuf {
+pub(super) fn tmp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!(
         "nvstxctl-racks-{}-{tag}-{}",
         std::process::id(),
@@ -49,7 +49,7 @@ const SNAPSHOT: &str = r#"{"schema":"nvstx.racks.snapshot.v1","scope":{"tenant_i
 
 // ------------------------------------------------------------------------------------------------ parsing
 
-fn node_argv<'a>(words: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn node_argv<'a>(words: &[&'a str]) -> Vec<&'a str> {
     let mut v = vec!["--endpoint", "https://h:1", "--ca-file", "/c"];
     v.extend_from_slice(words);
     v
@@ -134,11 +134,11 @@ fn the_racks_verbs_parse_and_bound_their_arguments() {
         ),
         (
             &["racks", "snapshot", "--namespace", NS, "--count", "5"],
-            "belong to `racks watch` only",
+            "belong to `racks watch` and `racks fast` only",
         ),
         (
             &["health", "show", "--duration", "5"],
-            "belong to `racks watch` only",
+            "belong to `racks watch` and `racks fast` only",
         ),
         (
             &[
@@ -172,7 +172,7 @@ fn the_racks_verbs_parse_and_bound_their_arguments() {
     ));
 }
 
-fn no_env(_: &str) -> Option<OsString> {
+pub(super) fn no_env(_: &str) -> Option<OsString> {
     None
 }
 
@@ -312,7 +312,7 @@ fn the_snapshot_table_from_a_fixture() {
 }
 
 /// A token file the caller owns, mode 0600.
-fn token_file(dir: &Path) -> PathBuf {
+pub(super) fn token_file(dir: &Path) -> PathBuf {
     let p = dir.join("tok");
     std::fs::write(&p, format!("{TOKEN}\n")).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -343,7 +343,7 @@ fn serve(cfg: Arc<ServerConfig>, response: Vec<u8>) -> (u16, Receiver<String>) {
     (port, rx)
 }
 
-fn json_response(status: u16, body: &str) -> Vec<u8> {
+pub(super) fn json_response(status: u16, body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
@@ -353,7 +353,11 @@ fn json_response(status: u16, body: &str) -> Vec<u8> {
 
 /// One `racks <verb>` at cluster authority against `response`, through the real profile grammar and runner: the exit,
 /// stdout, stderr and the request head sent.
-fn run_racks(words: &[&str], output: &str, response: Vec<u8>) -> (u8, String, String, String) {
+pub(super) fn run_racks(
+    words: &[&str],
+    output: &str,
+    response: Vec<u8>,
+) -> (u8, String, String, String) {
     let d = tmp("run");
     let (cfg, ca) = card(&d);
     let tok = token_file(&d);

@@ -3166,11 +3166,15 @@ dependencies = [
  "nv-stx-telemetry",
  "nv-stx-testkit",
  "nv-stx-types",
+ "quinn",
  "rustix",
  "rustls",
  "serde",
  "serde_json",
+ "tokio",
  "toml",
+ "url",
+ "web-transport-quinn",
 ]
 
 [[package]]

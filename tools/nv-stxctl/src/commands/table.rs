@@ -774,6 +774,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
         "A namespace's 1 Hz rack stream, one line per event, until --count baseline events or --duration.",
     ),
+    // S4.21 slice B: the 30 Hz fast channel (a ticket, then WebTransport; the Cargo feature `fast`)
+    cluster(
+        "racks.fast",
+        &["racks", "fast"],
+        &[R("namespaces.observability.racks.sessions.create")],
+        &[
+            CLUSTER,
+            Arg::req("--namespace", "namespace_id"),
+            Arg::opt("--count", "frame_count"),
+            Arg::opt("--duration", "fast_seconds"),
+        ],
+        "A namespace's 30 Hz rack view over WebTransport, one line per NVTF frame, until --count frames or \
+         --duration.",
+    ),
     node(
         "logout",
         &["logout"],
@@ -1992,6 +2006,11 @@ pub(crate) const VALUES: &[Value] = &[
         "io.put.before_publish",
     ),
     v(
+        "fast_seconds",
+        "whole seconds of NVTF frames after the hello-ack, 1..=300 (default 30)",
+        "10",
+    ),
+    v(
         "fault_action",
         "delay:<1-60000>, error:<CODE>, exhaust_budget:<resource>, reorder:<1-1024>, kill_process, \
          drop_connection, withhold_destination or crash",
@@ -2013,6 +2032,7 @@ pub(crate) const VALUES: &[Value] = &[
         "a card fingerprint in its display form (nvfp1:…)",
         "nvfp1:0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000",
     ),
+    v("frame_count", "NVTF frames, 1..=1000 (default 90)", "30"),
     v("generation", "a generation, a decimal", "1"),
     v(
         "grant_id",
