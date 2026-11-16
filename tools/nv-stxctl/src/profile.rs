@@ -18,7 +18,10 @@
 //! - Authority (S7-R4): `--authority node|console|cluster` defaults to the profile's, else `node`. The endpoint fixes
 //!   the authority on the wire, so a flag that differs from the profile's is a usage error. This build serves node
 //!   and console authority ([`crate::console`], WP-D1-14; S7-R8): each takes only its own verbs, decided before any
-//!   connection; `cluster` is refused before any connection.
+//!   connection. At `cluster` authority (S4.21) it serves only `racks snapshot`, `racks watch` and the password
+//!   `login` that opens their session, over the node transport's endpoint, CA file and token rules (a cluster
+//!   profile's `ca_file` is the serving node's MK until SEAM-13 OD-ID-23's cluster leaf exists); every other verb is
+//!   refused there, and the racks verbs at node authority, before any connection.
 //! - Local verbs ignore profiles; `--profile` on one is a usage error (S7-R5).
 //! - `profile list` and `profile show [<name>]` (S7-R6) print the profiles, the token path and whether it exists,
 //!   never a token; `--output json` applies.
@@ -497,17 +500,56 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, Some((_, p))) => p.authority,
         (None, None) => Authority::Node,
     };
-    // S7-R4, S7-R8: this build serves node and console authority; cluster is refused here, before any connection
+    // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs
+    // and the login that gives their session; anything else at cluster authority is refused here, before any
+    // connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
     }
-    if authority != Authority::Node {
-        return Err(format!(
-            "authority {} is not supported by this nv-stxctl build",
-            authority.as_str()
-        ));
+    let cluster = authority == Authority::Cluster;
+    if cluster
+        && !matches!(
+            words.as_slice(),
+            ["racks", "snapshot" | "watch"] | ["login"]
+        )
+    {
+        return Err(CLUSTER_UNSUPPORTED.to_owned());
     }
-    let fallback = match profile {
+    let fallback = remote_fallback(&opts, profile, env)?;
+    let r = remote::parse_argv_with(&rest, &fallback)?;
+    // SEAM-17 INV-MGT-03: the endpoint fixes the authority on the wire, so a verb of the other authority is refused
+    // here rather than sent to be misdirected
+    match (&r.command, cluster) {
+        (remote::Command::RacksSnapshot { .. } | remote::Command::RacksWatch { .. }, false) => {
+            Err(format!(
+                "`{}` is a cluster-authority route (agent.mgmt.cluster): give --authority cluster with the cluster \
+                 endpoint, or a cluster profile",
+                words.join(" ")
+            ))
+        }
+        (
+            remote::Command::RacksSnapshot { .. }
+            | remote::Command::RacksWatch { .. }
+            | remote::Command::Login { .. },
+            true,
+        )
+        | (_, false) => Ok(Invocation::Remote(r)),
+        (_, true) => Err(CLUSTER_UNSUPPORTED.to_owned()),
+    }
+}
+
+/// The refusal of a verb this build does not serve at cluster authority.
+const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
+                                   cluster authority it serves `login --username`, `racks snapshot` and `racks watch` \
+                                   only";
+
+/// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
+fn remote_fallback(
+    opts: &[(&str, Option<&str>)],
+    profile: Option<(&str, &Profile)>,
+    env: Env<'_>,
+) -> Result<Fallback, String> {
+    Ok(match profile {
         None => Fallback::default(),
         Some((n, p)) => {
             let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
@@ -531,8 +573,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
                 output: p.output,
             }
         }
-    };
-    remote::parse_argv_with(&rest, &fallback).map(Invocation::Remote)
+    })
 }
 
 /// A console-authority command with its profile applied (S7-R8): the profile's token goes only to the profile's own
