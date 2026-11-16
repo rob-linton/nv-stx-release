@@ -156,6 +156,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.plugin_installations.list",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; its nv-stxctl command comes in a later slice (S2.7 3e's installation list, #2657, landed after slice 1)",
+    ),
+    allow(
+        Registry,
         "system.plugin_installations.update",
         ApiCallOnly,
         Some("slice 9"),

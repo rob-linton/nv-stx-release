@@ -2175,6 +2175,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.service_upgrades.create", "ServiceUpgradeView"),
     ("system.service_upgrades.get", "ServiceUpgradeView"),
     ("system.service_upgrades.start", "ServiceUpgradeView"),
+    ("system.plugin_installations.list", "InstallationList"),
     ("system.plugin_installations.create", "InstallationAccepted"),
     ("system.plugin_installations.update", "InstallationAccepted"),
     ("system.plugin_installations.get", "InstallationView"),
