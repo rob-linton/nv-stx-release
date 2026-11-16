@@ -154,7 +154,8 @@ pub(crate) mod lock_fp;
 pub(crate) mod failpoint;
 #[cfg(feature = "data-path")]
 pub(crate) mod serve;
-// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+// S4.6: the version-lifecycle provider that decides a PutBucketVersioning and object writes (installed in default
+// and generic under `provider-version-lifecycle`; a build without it answers 501)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)

@@ -622,6 +622,34 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
         need(len(m.get("key_fingerprint", b"")) == 8, "details.key_fingerprint")
+    elif name == "mgt_dev_fault":
+        # S2.13 PR-3, from the proto's field comments: an arm or disarm names one storage fault (an arm also its
+        # lifetime and hit bound, a disarm neither), a disarm-all only the count storage removed
+        common_ok(m.get("common"))
+        a = m.get("action", 0)
+        if a in (1, 2):
+            need(id16(m.get("session_id", b"")), "details.session_id")
+            need(m.get("seq", 0) >= 1, "details.seq")
+            need(failpoint_name(m.get("failpoint", "")), "details.failpoint")
+            need(id16(m.get("namespace_id", b"")), "details.namespace_id")
+            need(id16(m.get("bucket_id", b"")), "details.bucket_id")
+            need(1 <= m.get("key_prefix_len", 0) <= 1024, "details.key_prefix_len")
+            need(id16(m.get("request_id", b"")), "details.request_id")
+            need(m.get("removed", 0) == 0, "details.removed")
+            arm = a == 1
+            e, h = m.get("expires_ms", 0), m.get("max_hits", 0)
+            need(1 <= e <= 3600000 if arm else e == 0, "details.expires_ms")
+            need(1 <= h <= 1000000 if arm else h == 0, "details.max_hits")
+        elif a == 3:
+            for f in ("session_id", "namespace_id", "bucket_id", "request_id"):
+                need(not m.get(f, b""), f"details.{f}")
+            need(m.get("seq", 0) == 0, "details.seq")
+            need(not m.get("failpoint", ""), "details.failpoint")
+            for f in ("key_prefix_len", "expires_ms", "max_hits"):
+                need(m.get(f, 0) == 0, f"details.{f}")
+            need(m.get("removed", 0) >= 1, "details.removed")
+        else:
+            need(False, "details.action")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -968,11 +996,14 @@ K_RB_REVOKED, ROLE_BINDINGS_REVOKE = 0x00070013, 96
 K_BINDING_CREATED, BUCKET_PLUGIN_BINDINGS_CREATE = 0x0008000C, 107
 K_TENANT_INSTALLATION_CREATED, TENANT_PLUGIN_INSTALLATIONS_CREATE = 0x0008000D, 106
 PLUGIN_BINDING = bytes.fromhex("62640000000000000000000000000019")
+# S1.6 part 3: POST /v1/system/config/apply's J1 record, action 97 = system.config.apply; no details message
+K_CONFIG_APPLIED, SYSTEM_CONFIG_APPLY = 0x00070014, 97
 # S4.18 B4: POST /v1/namespaces/{namespace_id}/backup-policies' two T1 records in the create's transaction (SEAM-24
 # §3.19), action 98 (the route's SEAM-17 audit_code; 94 is dev.faults.disarm_all_at_start, 95/96 the role bindings)
 K_BAK_POLICY_CREATED, K_BAK_DESTINATION_GRANTED, BACKUP_POLICY_CREATE = 0x00090001, 0x00090002, 98
 # WP-D3-19 task 2: PATCH /v1/namespaces/{namespace_id}/limits's T1 record, action 101 (SEAM-17 MGT audit_code)
 K_NS_LIMITS_UPDATED, NAMESPACE_LIMITS_UPDATE = 0x00070015, 101
+K_MGT_DEV_FAULT, LOCAL_DEVELOPMENT_DISABLE = 0x00070016, 6  # S2.13 PR-3: the card's storage-fault relay
 ORIGIN_RECOVERY_ROLE = 1 << 1  # SEAM-18 §3.5 origin_flags bit 1
 # S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
 # 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
@@ -1637,6 +1668,13 @@ def goldens():
         "installation_id": INSTALLATION, "release_digest": ARTIFACT, "schema_digest": bytes(32),
         "allowed_hooks": bytes([1, 8]), "generation": 1}}
     g["kind-ext-tenant-installation-created"] = ev
+    # S1.6 part 3: a node.admin session applies the node's desired configuration document (generation 1), in the
+    # 0x8081 batch; the node's desired_config as the target, no resource ID, no details message
+    ev = base(83, K_CONFIG_APPLIED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_CONFIG_APPLY, request_id=REQ, claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "desired_config"})
+    g["kind-mgt-config-applied"] = ev
     # S4.18 B4: CP-019 creates a namespace's backup policy and its DevelopmentLoopback Destination for POST
     # /v1/namespaces/{namespace_id}/backup-policies: two T1 records in the create's own transaction, outbox partition 0;
     # actor the dispatch's principal, target the namespace, action 98, origin http-cluster
@@ -1670,6 +1708,31 @@ def goldens():
         "common": common("namespaces.limits.update", origin=2), "from_generation": 1, "to_generation": 2,
         "key_fingerprint": bytes.fromhex("a1b2c3d401020304")}}
     g["kind-mgt-namespace-limits-updated"] = ev
+    # S2.13 PR-3: the card relays a storage failpoint arm and its disarm (each recorded before the SCC send: the
+    # session and seq, the point, the selector with its key prefix by LENGTH only, an arm's lifetime and bound, the
+    # nvcc/1 request), then a disable's disarm-all that removed 2 arms (only the count; the node as the target)
+    dev_mode = {"development": {"epoch": 3, "signature_policy": 2}}
+    for n, name, act, action, extra in (
+            (79, "kind-mgt-dev-fault-arm", 1, DEV_SESSIONS_FAULTS_CREATE, {"expires_ms": 60000, "max_hits": 10}),
+            (80, "kind-mgt-dev-fault-disarm", 2, DEV_SESSIONS_FAULTS_REMOVE, {})):
+        ev = base(n, K_MGT_DEV_FAULT)
+        ev.update(source=agent, actor={"system": {"service": "agent"}}, action=action, request_id=b"",
+                  claim_class=3, mode=dict(dev_mode),
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "development_session",
+                          "resource_id": DEV_SESSION})
+        op = "dev.sessions.faults.create" if act == 1 else "dev.sessions.faults.remove"
+        ev["details"] = {"mgt_dev_fault": {
+            "common": common(op, origin=4), "action": act, "session_id": DEV_SESSION, "seq": 3,
+            "failpoint": "io.w6.before_commit", "namespace_id": NAMESPACE, "bucket_id": BUCKET,
+            "key_prefix_len": 3, "request_id": REQ, **extra}}
+        g[name] = ev
+    ev = base(81, K_MGT_DEV_FAULT)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=LOCAL_DEVELOPMENT_DISABLE,
+              request_id=b"", claim_class=3, mode=dict(dev_mode),
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node"})
+    ev["details"] = {"mgt_dev_fault": {"common": common("dev.faults.disarm_all.disable", origin=3), "action": 3,
+                                       "removed": 2}}
+    g["kind-mgt-dev-fault-disarm-all"] = ev
     # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
     # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
     # details, never its login, password or verifier
@@ -2070,6 +2133,21 @@ def refusals(g):
     mutate("refuse-namespace-limits-key-not-fingerprint", "kind-mgt-namespace-limits-updated",
            "Invalid(details.key_fingerprint)",
            lambda e: e["details"][nsl].update(key_fingerprint=b"ik_0123456789ABCDEFGHJKMNPQRS"))
+    # S2.13 PR-3: a storage-fault relay record outside its form (an unknown action, a disarm with a lifetime, an arm
+    # without its request, a raw-prefix-sized length, a disarm-all naming a session or removing nothing)
+    for n, pair, field, value in (
+            ("action-four", "kind-mgt-dev-fault-arm", "action", 4),
+            ("arm-expires-zero", "kind-mgt-dev-fault-arm", "expires_ms", 0),
+            ("arm-max-hits-over", "kind-mgt-dev-fault-arm", "max_hits", 1000001),
+            ("arm-request-empty", "kind-mgt-dev-fault-arm", "request_id", b""),
+            ("arm-prefix-len-over", "kind-mgt-dev-fault-arm", "key_prefix_len", 1025),
+            ("arm-removed", "kind-mgt-dev-fault-arm", "removed", 1),
+            ("disarm-max-hits", "kind-mgt-dev-fault-disarm", "max_hits", 10),
+            ("disarm-bucket-short", "kind-mgt-dev-fault-disarm", "bucket_id", b"\x01" * 15),
+            ("disarm-all-session", "kind-mgt-dev-fault-disarm-all", "session_id", DEV_SESSION),
+            ("disarm-all-removed-zero", "kind-mgt-dev-fault-disarm-all", "removed", 0)):
+        mutate(f"refuse-mgt-dev-fault-{n}", pair, f"Invalid(details.{field})",
+               lambda e, field=field, value=value: e["details"]["mgt_dev_fault"].update({field: value}))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))

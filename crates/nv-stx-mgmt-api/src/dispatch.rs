@@ -55,13 +55,25 @@ pub const METHOD_ROUTE: u16 = 1;
 pub const METHOD_METADATA_DISPATCH: u16 = 0x0101;
 /// (S4.18 B3a; XO GO and the SEAM-17/SEAM-16 owners, 14 November 2026) The family's second host method, `0x0102`
 /// `repository.get`: CP-005 reads one object of its namespace's development-loopback repository through the agent and
-/// storage. The agent lists it only on CP-005's session and only inside an open [`OPERATION_BACKUPS_VERIFY`]
+/// storage. The agent lists it only on CP-005's session and only inside an open [`OPERATION_BACKUP_POLICY_VERIFY`]
 /// dispatch; the SCC origin carries the same code ([`crate::scc::HOST_METHOD_REPOSITORY_GET`]).
 pub const METHOD_REPOSITORY_GET: u16 = 0x0102;
-/// The route operation inside whose dispatch [`METHOD_REPOSITORY_GET`] is served (SEAM-17 §3.20 [PROPOSED] name).
-pub const OPERATION_BACKUPS_VERIFY: &str = "namespaces.backups.verify";
+/// The route operation inside whose dispatch [`METHOD_REPOSITORY_GET`] is served: the interim
+/// `POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify` row (S4.18 B3a, the XO and the SEAM-17
+/// owners, 15 November 2026).
+pub const OPERATION_BACKUP_POLICY_VERIFY: &str = "namespaces.backup_policies.verify";
+/// Most [`DispatchRequest::path_params`] entries.
+pub const MAX_PATH_PARAMS: usize = 8;
+/// Longest [`PathParam::name`], in bytes.
+pub const MAX_PATH_PARAM_NAME_BYTES: usize = 64;
+/// Longest [`PathParam::value`], in bytes.
+pub const MAX_PATH_PARAM_VALUE_BYTES: usize = 128;
 /// The operation of a [`METHOD_REPOSITORY_GET`] request's `DispatchRequest`.
 pub const OPERATION_REPOSITORY_GET: &str = "backup.repository.get";
+/// (S4.18 B3a; nv-stx's CP-005 verify-ids ruling (A), 15 November 2026) The one [`METHOD_METADATA_DISPATCH`] operation
+/// the agent relays inside an open [`OPERATION_BACKUP_POLICY_VERIFY`] dispatch, and only there: storage's read-only,
+/// owner-checked answer naming the policy's `dest_id`, `repository_id` and public destination profile.
+pub const OPERATION_BACKUP_POLICY_GET: &str = "metadata.backup_policy.get";
 /// The longest repository-relative key a [`METHOD_REPOSITORY_GET`] request may name, in bytes.
 pub const REPOSITORY_GET_MAX_KEY_BYTES: usize = 512;
 /// The largest reply [`METHOD_REPOSITORY_GET`] carries whole: the `nvpv/1` default `max_body`, 256 KiB (no
@@ -88,6 +100,11 @@ pub struct DispatchRequest {
     /// The parsed path scopes, outermost first.
     #[prost(message, repeated, tag = "5")]
     pub target_chain: Vec<ScopeRef>,
+    /// (S4.18 B3a, the first slice to fill field 6) The route's path parameters that `target_chain` does not carry, in
+    /// template order (`policy_id` of the backup-policy verify row): the template's own names, the request's values as
+    /// matched, never parsed by the agent. Filled by the agent only; an inner hop carries none unless its method says so.
+    #[prost(message, repeated, tag = "6")]
+    pub path_params: Vec<PathParam>,
     /// The request's `If-Match` revision, when it carried one.
     #[prost(uint64, optional, tag = "8")]
     pub if_match: Option<u64>,
@@ -125,6 +142,7 @@ impl fmt::Debug for DispatchRequest {
             .field("authority", &self.authority)
             .field("principal", &self.principal)
             .field("target_chain", &self.target_chain)
+            .field("path_params", &self.path_params)
             .field("if_match", &self.if_match)
             .field("idempotency", &self.idempotency)
             .field("body", &format_args!("<{} bytes>", self.body.len()))
@@ -136,6 +154,41 @@ impl fmt::Debug for DispatchRequest {
             )
             .finish_non_exhaustive()
     }
+}
+
+/// One path parameter outside the target chain (`nvstx.mgmt.dispatch.v1.PathParam`; S4.18 B3a).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PathParam {
+    /// The template's parameter name (`snake_case`, 1 to [`MAX_PATH_PARAM_NAME_BYTES`] bytes).
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// The matched path segment (1 to [`MAX_PATH_PARAM_VALUE_BYTES`] bytes of printable ASCII other than `/`).
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+impl DispatchRequest {
+    /// The value of path parameter `name`, if the request carries it.
+    #[must_use]
+    pub fn path_param(&self, name: &str) -> Option<&str> {
+        self.path_params
+            .iter()
+            .find(|p| p.name == name)
+            .map(|p| p.value.as_str())
+    }
+}
+
+/// Whether `p` keeps field 6's rules: a `snake_case` name and a printable value without `/`, each within its bound.
+fn path_param_ok(p: &PathParam) -> bool {
+    let name = p.name.as_bytes();
+    let value = p.value.as_bytes();
+    (1..=MAX_PATH_PARAM_NAME_BYTES).contains(&name.len())
+        && name.first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+        && (1..=MAX_PATH_PARAM_VALUE_BYTES).contains(&value.len())
+        && value.iter().all(|c| c.is_ascii_graphic() && *c != b'/')
 }
 
 /// One parsed path scope (`nvstx.mgmt.dispatch.v1.ScopeRef`).
@@ -426,6 +479,9 @@ pub enum DispatchRefusal {
     Idempotency,
     /// `audit_ref` exceeds [`MAX_AUDIT_REF_BYTES`].
     AuditRef,
+    /// (S4.18 B3a) `path_params` holds more than [`MAX_PATH_PARAMS`] entries, a repeated name, or an entry breaking
+    /// field 6's rules.
+    PathParams,
 }
 
 impl fmt::Display for DispatchRefusal {
@@ -443,6 +499,7 @@ impl fmt::Display for DispatchRefusal {
             Self::Principal => f.write_str("dispatch principal is malformed"),
             Self::Idempotency => f.write_str("dispatch idempotency binding is malformed"),
             Self::AuditRef => write!(f, "dispatch audit_ref exceeds {MAX_AUDIT_REF_BYTES} bytes"),
+            Self::PathParams => f.write_str("dispatch path_params are malformed"),
         }
     }
 }
@@ -513,6 +570,18 @@ pub fn check_request(r: &DispatchRequest) -> Result<(), DispatchRefusal> {
         && !r.target_chain.iter().map(|s| s.kind).eq(bucket_chain)
     {
         return Err(DispatchRefusal::TargetChain);
+    }
+    // S4.18 B3a: each name once, so a handler reading a parameter reads the one the agent matched
+    if r.path_params.len() > MAX_PATH_PARAMS
+        || !r.path_params.iter().all(path_param_ok)
+        || r.path_params.iter().enumerate().any(|(i, p)| {
+            r.path_params
+                .iter()
+                .skip(i.saturating_add(1))
+                .any(|q| q.name == p.name)
+        })
+    {
+        return Err(DispatchRefusal::PathParams);
     }
     if r.idempotency
         .as_ref()
