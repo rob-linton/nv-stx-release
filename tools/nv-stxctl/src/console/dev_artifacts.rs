@@ -56,7 +56,7 @@ pub(crate) const FLAGS: [&str; 7] = [
     "--build-seq",
 ];
 
-const USAGE: &str = "console dev artifacts serves `record <ds> --artifact-digest sha256:… --package <p> \
+pub(super) const USAGE: &str = "console dev artifacts serves `record <ds> --artifact-digest sha256:… --package <p> \
                      --artifact-target <triple> --abi <abi> [--source-digest <hex>] [--symbol-digest <hex>] \
                      [--build-seq <n>]`, `list <ds>` and `show <ds> <artifact_digest>`";
 
