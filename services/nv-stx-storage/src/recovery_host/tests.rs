@@ -393,9 +393,13 @@ fn a_dispatch_from_another_thread_is_sent_at_once_on_an_idle_session() {
         .expect("BuildCheckpoint dispatched");
     let took = started.elapsed();
     assert_eq!(r.status, NO_METHOD_STATUS);
-    // the old 200 ms poll would have left up to 200 ms here; the wake byte leaves none
-    assert!(took <= Duration::from_millis(100), "round trip {took:?}");
+    // the proof is the count, not the clock: exactly one poll return, the wake byte's (no timer fired); the elapsed
+    // bound is only a hang guard, 10x the expected, so a loaded builder never fails it
     assert_eq!(host.wakes(), 1, "the wake byte alone woke the thread");
+    assert!(
+        took < Duration::from_secs(1),
+        "hang guard: round trip {took:?}"
+    );
     drop(host);
     provider.join().unwrap();
     let _ = std::fs::remove_dir_all(&d);
@@ -409,10 +413,13 @@ fn a_lost_provider_is_redialled_with_a_bounded_backoff_and_the_session_reopens()
     let (first, conn) = cp005_killable(UnixListener::bind(&sock).unwrap(), uid);
     let dials = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&dials);
+    let dial_times = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let timed = Arc::clone(&dial_times);
     let host = RecoveryHost::start_with(
         Some(&config(&sock, uid)),
         move |p| {
             counted.fetch_add(1, Ordering::SeqCst);
+            timed.lock().unwrap().push(Instant::now());
             HostSession::dial(p)
         },
         Arc::new(PlannedMethods),
@@ -427,10 +434,21 @@ fn a_lost_provider_is_redialled_with_a_bounded_backoff_and_the_session_reopens()
         .unwrap();
     first.join().unwrap();
     reach(&host, SessionState::Absent, WITHIN);
-    // DENY (of a storm): with no provider for 2 s, at most a few redials
-    std::thread::sleep(Duration::from_secs(2));
-    let in_window = dials.load(Ordering::SeqCst) - 1;
-    assert!((1..=3).contains(&in_window), "{in_window} redials in 2 s");
+    // DENY (of a storm): two redials happen, and each waited at least the backoff floor (0.8 s = 1 s - 20 %) after the
+    // one before. A lower bound only: load makes the gaps longer, never shorter
+    let floor = Duration::from_millis(800);
+    let until = Instant::now() + Duration::from_secs(30);
+    while dial_times.lock().unwrap().len() < 3 {
+        assert!(
+            Instant::now() < until,
+            "hang guard: fewer than 2 redials in 30 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let times = dial_times.lock().unwrap().clone();
+    for w in times.windows(2).skip(1) {
+        assert!(w[1] - w[0] >= floor, "redial after {:?}", w[1] - w[0]);
+    }
     assert!(
         host.build_checkpoint(b"", ids(12), WITHIN).is_err(),
         "no session, nothing sent"
@@ -461,18 +479,40 @@ fn the_last_handles_drop_joins_the_thread_promptly_idle_and_in_backoff() {
     let started = Instant::now();
     drop(host);
     let took = started.elapsed();
-    assert!(took < Duration::from_millis(500), "idle drop took {took:?}");
+    // idle has no timer at all: without the wake byte this drop would never return. A hang guard, not a speed bound
+    assert!(
+        took < Duration::from_secs(5),
+        "hang guard: idle drop took {took:?}"
+    );
     provider.join().unwrap();
-    // in the backoff after a refused dial (at least 800 ms long): the wake byte ends the wait
-    let host = RecoveryHost::start(Some(&config(&d.join("none.sock"), uid))).expect("a thread");
-    reach(&host, SessionState::Absent, WITHIN);
+    // in a backoff of at least 6.4 s (the 4th wait: 8 s - 20 %, after three refused dials): only the wake byte can
+    // end it before the 5 s guard, so the guard proves the wake without bounding a loaded builder's speed
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&dials);
+    let host = RecoveryHost::start_with(
+        Some(&config(&d.join("none.sock"), uid)),
+        move |p| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            HostSession::dial(p)
+        },
+        Arc::new(PlannedMethods),
+    )
+    .expect("a thread");
+    let until = Instant::now() + Duration::from_secs(60);
+    while dials.load(Ordering::SeqCst) < 4 {
+        assert!(
+            Instant::now() < until,
+            "hang guard: fewer than 4 dials in 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::thread::sleep(Duration::from_millis(50));
     let started = Instant::now();
     drop(host);
     let took = started.elapsed();
     assert!(
-        took < Duration::from_millis(300),
-        "backoff drop took {took:?}"
+        took < Duration::from_secs(5),
+        "backoff drop took {took:?}: the wake byte did not end the wait"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
