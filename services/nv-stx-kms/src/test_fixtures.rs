@@ -19,6 +19,7 @@ use std::sync::atomic::AtomicU32;
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use nv_stx_kms_core::custody::working_key_wrap_context;
 use nv_stx_kms_core::hierarchy::{
     ArrCommitContext, EscrowContext, EscrowSecret, Id16, KEY_LEN, KekWrapContext, SealContext,
     commitment, kwp_ctx_v1_unwrap, kwp_ctx_v1_wrap,
@@ -165,6 +166,24 @@ pub(crate) struct Fixture {
     pub(crate) shares: Vec<Vec<u8>>,
     /// The pool-DEK facts of a [`Genesis::pool`] genesis.
     pub(crate) pool: Option<PoolFixture>,
+    /// The manifest-auth facts of a [`Genesis::manifest_auth`] genesis.
+    pub(crate) manifest_auth: Option<ManifestAuthFixture>,
+}
+
+/// What a [`Genesis::manifest_auth`] genesis adds (S4.12b C2b-1): the `manifest-auth` domain of [`Fixture::scope`]
+/// in [`Fixture::domain`]'s security domain, its policy (storage may lease a working key, mode 1, export
+/// permitted), a KEK lineage (v1, under the NRK) and a working-key lineage below it (v1, a fresh 48-byte MAC key
+/// wrapped under the KEK with `kms-kwp-ctx-v1` and the `NXK1` 0x0302 context).
+#[derive(Clone)]
+pub(crate) struct ManifestAuthFixture {
+    /// The `manifest-auth` domain.
+    pub(crate) domain: KeyDomain,
+    /// Its KEK lineage.
+    pub(crate) kek_id: KeyId,
+    /// Its working-key lineage.
+    pub(crate) working_id: KeyId,
+    /// The working key's bytes (test only: the oracle a leased key is compared with).
+    pub(crate) working_key: Zeroizing<Vec<u8>>,
 }
 
 /// What a [`Genesis::pool`] genesis adds (WP-M0-20 task 4c slice 2a): a BEP of [`Fixture::domain`], and a second
@@ -218,10 +237,16 @@ pub(crate) struct Genesis {
     /// Pool DEKs (needs `software`): after the entries above, the domain's BEP and namespace B ([`PoolFixture`]), in
     /// [`POOL_ENTRIES`] more entries.
     pub(crate) pool: bool,
+    /// A manifest-auth working key (needs `software`): after the entries above (the rotation's included),
+    /// [`ManifestAuthFixture`] in [`manifest_auth_entries`] more entries.
+    pub(crate) manifest_auth: bool,
     /// (S4.3; needs `pool`, not `revoke_v1`) After the pool entries, rotate [`Fixture::key_id`] to version 2 (`Active`;
     /// version 1 becomes `DecryptOnly`) in [`ROTATED_ENTRIES`] more entry, and keep version 1's KEK bytes in
     /// [`PoolFixture::v1_kek`].
     pub(crate) rotated: bool,
+    /// The domain's namespace scope, (tenant, namespace), when a caller pins it (S4.12b C2b-2: storage's route test
+    /// admits one fixed namespace); `None`, every other caller: a fresh random scope.
+    pub(crate) scope: Option<([u8; 16], [u8; 16])>,
 }
 
 /// The entries a [`Genesis::rotated`] genesis adds after the pool's: the rotation to version 2.
@@ -236,8 +261,28 @@ pub(crate) const DEV: Genesis = Genesis {
     revoke_v1: false,
     software: false,
     pool: false,
+    manifest_auth: false,
     rotated: false,
+    scope: None,
 };
+
+impl Genesis {
+    /// The genesis a test starts from ([`DEV`]); a test names only the fields it is about, with
+    /// `..Genesis::test_default()`, so a new field is added in [`DEV`] alone. Const, as the tests' genesis consts need.
+    pub(crate) const fn test_default() -> Self {
+        DEV
+    }
+}
+
+/// The entries a `manifest_auth` genesis adds: the domain's policy, the KEK lineage and version, the working-key
+/// lineage and version, and with `revoke_v1` the working key's revocation.
+pub(crate) const fn manifest_auth_entries(manifest_auth: bool, revoke_v1: bool) -> u64 {
+    match (manifest_auth, revoke_v1) {
+        (false, _) => 0,
+        (true, false) => 5,
+        (true, true) => 6,
+    }
+}
 
 /// The entries a `pool` genesis adds: the domain's BEP, then namespace B's domain, policy, assignment, lineage,
 /// version and BEP.
@@ -338,9 +383,10 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         &manifest.to_cbe_bytes().unwrap(),
         0o600,
     );
+    let (tenant, namespace) = g.scope.unwrap_or_else(|| (random16(), random16()));
     let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(random16()).unwrap(),
-        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(namespace).unwrap(),
     };
     let mut f = Fixture {
         authority: authority_id.0,
@@ -358,7 +404,23 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         ausk_public: ausk.public_key().as_ref().to_vec(),
         shares: shares.iter().map(|s| s.encode().to_vec()).collect(),
         pool: None,
+        manifest_auth: None,
     };
+    if g.manifest_auth {
+        assert!(
+            g.store && g.software,
+            "harness: a manifest-auth genesis needs a software store"
+        );
+        let mut working_key = Zeroizing::new(vec![0u8; 48]);
+        rng.fill(working_key.as_mut_slice()).unwrap();
+        f.manifest_auth = Some(ManifestAuthFixture {
+            domain: KeyDomain::new(scope, f.domain.security_domain(), KeyPurpose::ManifestAuth)
+                .unwrap(),
+            kek_id: KeyId::from_bytes(random16()).unwrap(),
+            working_id: KeyId::from_bytes(random16()).unwrap(),
+            working_key,
+        });
+    }
     if g.pool {
         assert!(
             g.store && g.software,
@@ -636,12 +698,136 @@ fn populate_store(
             )
             .unwrap();
     }
-    let pool = f.pool?;
-    let arr = software.expect("harness: a pool genesis is in local-software custody");
     let mut index = if revoke_v1 { 10 } else { 8 };
+    // (rotated) version 1's KEK bytes, returned only when the rotation ran
+    let mut v1_kek = None;
+    if let Some(pool) = f.pool {
+        let arr = software.expect("harness: a pool genesis is in local-software custody");
+        populate_pool(
+            &store, f, &pool, arr, &mut index, &e, &hybrid, provider, one, &assign,
+        );
+        // the rotation's entry comes right after the pool's, before any manifest-auth entries
+        if rotated {
+            // SEAM-22 INV-KMS-20: rotation keeps version 1 readable (DecryptOnly) and makes version 2 the Active one
+            index += 1;
+            let v2 = store
+                .add_version(&e(index), &f.scope, &f.key_id, &version(2))
+                .unwrap();
+            assert_eq!(v2.version().get(), 2);
+            assert_eq!(
+                index,
+                8 + POOL_ENTRIES + ROTATED_ENTRIES,
+                "harness: ROTATED_ENTRIES counts the rotation"
+            );
+            v1_kek = Some(v1_material);
+        }
+    }
+    if let Some(m) = &f.manifest_auth {
+        let nrk = nrk.expect("harness: a manifest-auth genesis is in local-software custody");
+        let mut next = || {
+            index += 1;
+            e(index)
+        };
+        let ep = next();
+        store
+            .put_policy(&ep, &manifest_auth_policy(m.domain, &ep, hybrid.clone()))
+            .unwrap();
+        let lineage = |key_id, class, parent| LineageCreate {
+            key_id,
+            domain: m.domain,
+            class,
+            parent,
+            provider,
+            rotation: None,
+        };
+        store
+            .create_lineage(&next(), &lineage(m.kek_id, KeyClass::Kek, None))
+            .unwrap();
+        let v1 = KeyVersion::new(1).unwrap();
+        let kek_ref = KeyRef::new(authority, m.domain, m.kek_id, v1);
+        let mut kek = Zeroizing::new([0u8; KEY_LEN]);
+        SystemRandom::new().fill(kek.as_mut_slice()).unwrap();
+        let kek_version = VersionCreate {
+            material: KeyMaterialRef::Software {
+                blob: kwp_ctx_v1_wrap(&nrk, &kek_ctx(&kek_ref, &domain.nrk), kek.as_slice())
+                    .unwrap(),
+            },
+            wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+            wrapped_under: Some(domain.nrk),
+            export_permitted: false,
+        };
+        store
+            .add_version(&next(), &f.scope, &m.kek_id, &kek_version)
+            .unwrap();
+        store
+            .create_lineage(
+                &next(),
+                &lineage(m.working_id, KeyClass::WorkingKey, Some(m.kek_id)),
+            )
+            .unwrap();
+        let working_ref = KeyRef::new(authority, m.domain, m.working_id, v1);
+        let working_version = VersionCreate {
+            material: KeyMaterialRef::Software {
+                blob: kwp_ctx_v1_wrap(
+                    &kek,
+                    &working_key_wrap_context(&working_ref, &kek_ref),
+                    m.working_key.as_slice(),
+                )
+                .unwrap(),
+            },
+            wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+            wrapped_under: Some(kek_ref),
+            export_permitted: true,
+        };
+        store
+            .add_version(&next(), &f.scope, &m.working_id, &working_version)
+            .unwrap();
+        // with `revoke_v1`, the working key's only version is revoked too (no successor: nothing is current)
+        if revoke_v1 {
+            store
+                .transition_version(
+                    &next(),
+                    &f.scope,
+                    &m.working_id,
+                    v1,
+                    KeyVersionState::Revoked,
+                    Some(RevocationReason::OperatorRequest),
+                )
+                .unwrap();
+        }
+    }
+    let base = if revoke_v1 { 10 } else { 8 };
+    let want = base
+        + if f.pool.is_some() { POOL_ENTRIES } else { 0 }
+        + if v1_kek.is_some() { ROTATED_ENTRIES } else { 0 }
+        + manifest_auth_entries(f.manifest_auth.is_some(), revoke_v1);
+    assert_eq!(
+        index, want,
+        "harness: the entry constants count the entries"
+    );
+    v1_kek
+}
+
+/// The `pool` genesis's entries (namespace B and the BEPs, [`PoolFixture`]).
+#[allow(clippy::too_many_arguments)]
+fn populate_pool(
+    store: &Store,
+    f: &Fixture,
+    pool: &PoolFixture,
+    arr: &[u8; KEY_LEN],
+    index: &mut u64,
+    e: &dyn Fn(u64) -> EntryContext,
+    hybrid: &ProfileRef,
+    provider: CustodyProviderId,
+    one: RecoveryGeneration,
+    assign: &dyn Fn(&EntryContext, &NamespaceScope),
+) {
+    let pool = *pool;
+    let hybrid = hybrid.clone();
+    let authority = KeyAuthorityId::from_bytes(f.authority).unwrap();
     let mut next = || {
-        index += 1;
-        e(index)
+        *index += 1;
+        e(*index)
     };
     let bep = |security_domain| BepRecord {
         security_domain,
@@ -689,7 +875,7 @@ fn populate_store(
             .ensure_key_domain(&eb, &other, DomainCustody::LocalSoftware { arr: Some(arr) })
             .unwrap()
     );
-    let other_nrk = genesis_nrk(&store, arr, &other);
+    let other_nrk = genesis_nrk(store, arr, &other);
     let ep = next();
     store
         .put_policy(&ep, &dev_policy(pool.other_domain, &ep, hybrid))
@@ -729,26 +915,6 @@ fn populate_store(
             &bep(pool.other_domain.security_domain().unwrap()),
         )
         .unwrap();
-    assert_eq!(
-        index,
-        if revoke_v1 { 10 } else { 8 } + POOL_ENTRIES,
-        "harness: POOL_ENTRIES counts the pool entries"
-    );
-    if !rotated {
-        return None;
-    }
-    // SEAM-22 INV-KMS-20: rotation keeps version 1 readable (DecryptOnly) and makes version 2 the Active one
-    index += 1;
-    let v2 = store
-        .add_version(&e(index), &f.scope, &f.key_id, &version(2))
-        .unwrap();
-    assert_eq!(v2.version().get(), 2);
-    assert_eq!(
-        index,
-        8 + POOL_ENTRIES + ROTATED_ENTRIES,
-        "harness: ROTATED_ENTRIES counts the rotation"
-    );
-    Some(v1_material)
 }
 
 /// A version whose material is a fresh KEK wrapped under `root` (the NRK `nrk`) for `kek` (`Software` material).
@@ -772,6 +938,23 @@ fn software_version_from(
         wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
         wrapped_under: Some(nrk),
         export_permitted: true,
+    }
+}
+
+/// The manifest-auth policy of `domain` (S4.12b C2b-1): storage may lease the working key (mode 1) for `MAC` and
+/// `MAC_VERIFY`, export permitted; otherwise as [`dev_policy`].
+fn manifest_auth_policy(
+    domain: KeyDomain,
+    e: &EntryContext,
+    hybrid: ProfileRef,
+) -> KeyPolicyRecord {
+    KeyPolicyRecord {
+        allowed_roles: vec![(
+            KmsClientRole::Storage,
+            KeyOps::MAC.union(KeyOps::MAC_VERIFY),
+        )],
+        modes: vec![ReleaseMode::LeasedWorkingKey],
+        ..dev_policy(domain, e, hybrid)
     }
 }
 

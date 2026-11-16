@@ -106,7 +106,10 @@ mod kms;
 // WP-M0-20 task 4c slice 2b: CP-011 seal and open of an encrypted bucket's records (off by default)
 #[cfg(feature = "provider-cp-011")]
 mod cp011;
+// S4.12b C2b-2: the manifest-auth stripe-descriptor authenticator over the data-KMS working-key lease
 mod serve;
+#[cfg(feature = "provider-cp-011")]
+mod stripe_auth;
 // TrustedTime T2b-3 (SEAM-06 §3.15.4): the time sampler and the STATUS `time=` cell; since XO ruling TT-A1 in every
 // build with a data path (the bed's metadata source and the product start alike)
 #[cfg(feature = "data-path")]
@@ -216,8 +219,22 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
                 rpc = %cfg.rpc_socket().display(),
                 payload = %cfg.payload_socket().display(),
                 subtrees = ?cfg.pool_subtrees().collect::<Vec<_>>(),
+                versioning = cfg.versioning,
                 "configuration valid"
             );
+            // S4.6 (Rob, q140): `[metadata] versioning`, set before the first request is served
+            #[cfg(feature = "data-path")]
+            exec::versioning::set_enabled(cfg.versioning);
+            // S4.6 (XO, 15 Nov 2026, F5 MINOR): an off node is named in the log, so a cluster whose nodes disagree shows
+            // there (set it the same on every node)
+            if !cfg.versioning {
+                tracing::warn!(
+                    key = config::VERSIONING_KEY,
+                    value = "off",
+                    "versioning is off on this node: no version-lifecycle provider is bound, DELETE takes no versioning \
+                     fence and PutBucketVersioning answers 501; set the same value on every node of the cluster"
+                );
+            }
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
             // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request

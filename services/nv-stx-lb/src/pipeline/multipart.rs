@@ -83,6 +83,8 @@ pub(super) struct Step<'a, 'r, 'p> {
     pub(super) r: &'a Relay<'r, 'p>,
     pub(super) eh: &'a MetaHeader,
     pub(super) normalized: &'a NormalizedOperation,
+    /// S3 If-None-Match: `*` on a Complete, from the conditions the relay took off `normalized` before encoding it
+    pub(super) if_none_match_any: bool,
     pub(super) bucket: BucketId,
     pub(super) key: &'a [u8],
     pub(super) issue: &'a Issue<'a>,
@@ -206,6 +208,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             OperationArgs::CompleteMultipartUpload => {
                 let upload = upload_id(r.p)?;
+                // S4.7 folder ACL slice B: the fresh Complete-time folder decision's selection (never the Create's),
+                // which storage holds Complete's publication to (SEAM-05 G3 HeadIs); no folder, no pin. A pin this
+                // session cannot carry (no bit 25) refuses the Complete here, before the body is read: never unpinned
+                let expected_head = super::exec::complete_pin(
+                    r.decided.evaluated_selection,
+                    m.exec
+                        .negotiated(nv_stx_rpc::features::Feature::EXEC_PUT_PIN),
+                )
+                .map_err(exec_err)?;
+                // S3 If-None-Match: `*` publishes only over an absent key (CompleteTarget field 9, storage's G3); a
+                // session without bit 26 refuses it here, before the body is read: never an unconditional Complete
+                let if_none_match_any = super::exec::put_if_none_match(
+                    m.if_none_match_any,
+                    m.exec
+                        .negotiated(nv_stx_rpc::features::Feature::EXEC_PUT_IF_NONE_MATCH),
+                )
+                .map_err(exec_err)?;
                 // the part list: a body signed as any payload (a Content-Length one, or #819's HTTP-chunked aws-chunked
                 // one), at most BODY_MAX decoded bytes
                 let left = body_left(r).map_err(|_| code(s3_codes::S3_MISSING_BODY))?;
@@ -255,6 +274,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                         })
                         .collect(),
                     continued: false,
+                    expected_head,
+                    if_none_match_any,
                 };
                 let plan =
                     plan_complete(target, m.exec.request_cap(), m.exec.complete_continuation())?;
@@ -427,6 +448,8 @@ mod tests {
                 })
                 .collect(),
             continued: false,
+            expected_head: None,
+            if_none_match_any: false,
         }
     }
 

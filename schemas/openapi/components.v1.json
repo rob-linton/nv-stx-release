@@ -532,8 +532,8 @@
       "InstallationCreate": {
         "type": "object",
         "additionalProperties": false,
-        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
-        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance is required exactly when the staged release is a provider and must then be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); a plugin release takes none, and one present is validation_failed naming target_instance, as is a provider release without one (S2.7 3e B1); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation, and always \"0\" for a plugin, which is never activated), below 2^53 - 1. A provider create answers 202 (activation follows); a plugin create answers 201 with state installed, no target_instance and the installation's path as Location, and queues the release's install only",
+        "required": ["release", "expected_generation", "desired_state"],
         "properties": {
           "release": {
             "type": "object",
@@ -545,7 +545,7 @@
               "release_id": { "description": "Refused (unsupported_feature): registration is not served" }
             }
           },
-          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$", "description": "A provider release's hosted instance; absent for a plugin release (S2.7 3e B1)" },
           "expected_generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "desired_state": { "type": "string" },
           "initial_config": { "description": "Refused (unsupported_feature)" },
@@ -565,30 +565,31 @@
       "InstallationAccepted": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "description": "The 202 of POST /v1/system/plugin-installations for a provider release, and its 201 for a plugin release (SEAM-17 §3.14.3; S2.7 3e B1): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
         "required": ["installation_id", "operation", "warnings"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "warnings": { "type": "array", "items": { "$ref": "#/components/schemas/Warning" } },
-          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer" }
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$", "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer" },
+          "state": { "type": "string", "enum": ["installed"], "description": "A plugin create's 201 only (S2.7 3e B1): installed, the staged release, never activated (plugin). Absent on a provider create's 202 and on the PATCH's answer" }
         }
       },
       "InstallationView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
-        "required": ["installation_id", "target_instance", "artifact_digest", "generation", "state", "desired_state", "revision"],
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "required": ["installation_id", "artifact_digest", "generation", "state", "desired_state", "revision"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
-          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+          "target_instance": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$", "description": "The hosted provider instance; absent for a plugin installation (S2.7 3e B1)" },
           "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
-          "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
           "desired_state": { "type": "string", "enum": ["enabled", "disabled", "removed"], "description": "removed once the installation is removed (S2.2 task 5d-a)" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "dep_code": { "type": "string", "description": "failed only: the registered SEAM-20 code name that failed it" },
-          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)" },
+          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a); install_pending for an installed plugin installation while its create's operation has not settled (the helper's InstallRelease has not answered; S2.7 3e B1), absent once it succeeded" },
           "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "A revoked installation's revocation floor (0x8032 key 7, kept by its removal too): a release of its scope installs again only at a manifest security_version at or above it; absent otherwise" },
           "reason": { "type": "string", "minLength": 1, "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal" }
         }
@@ -611,7 +612,7 @@
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["revoked"] },
-          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
           "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
@@ -626,7 +627,7 @@
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
           "state": { "type": "string", "enum": ["removed"] },
-          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+          "prior_state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
           "teardown": { "type": "string", "enum": ["drain", "cancel"] },
           "state_reason": { "type": "string", "enum": ["release_kept_reclaim_pending"] },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
@@ -744,6 +745,42 @@
                 "state": { "type": "string", "enum": ["running", "not_installed", "unavailable"] }
               }
             }
+          }
+        }
+      },
+      "NodeCapabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "required": ["node_id", "development", "production_reentry", "integrations"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "development": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "development_epoch"],
+            "properties": {
+              "mode": { "type": "string", "enum": ["production", "entering_development", "development", "disabling", "production_ineligible"] },
+              "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            }
+          },
+          "production_reentry": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["requirement", "state"],
+              "properties": {
+                "requirement": { "type": "string", "enum": ["verified_core_restored", "unsigned_artifacts_removed", "credentials_rotated", "fresh_admission"] },
+                "state": { "type": "string", "enum": ["met", "pending"] }
+              }
+            }
+          },
+          "integrations": {
+            "type": "array",
+            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
+            "items": {}
           }
         }
       },
@@ -1363,7 +1400,7 @@
                         "instance": { "type": "string", "description": "a SEAM-19 HOSTABLE_PROVIDERS instance" },
                         "artifact_digest": { "type": "string" },
                         "generation": { "type": "string", "description": "a decimal string" },
-                        "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked"] },
+                        "state": { "type": "string", "enum": ["activating", "active", "failed", "removed", "revoked", "installed"], "description": "installed: staged release, never activated (plugin; S2.7 3e B1)" },
                         "dep_code": { "type": ["string", "null"], "description": "the registered code of a failed installation; null otherwise" }
                       }
                     }
@@ -2311,6 +2348,84 @@
           "assignment": { "type": "object" },
           "placement": { "type": "object" },
           "publishers": { "type": "object" }
+        }
+      },
+      "IngressGroupView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One ingress group's network desired state (S5.8 slice 1; SEAM-12 IngressGroupNet v1, the IngressGroup 0x0B record): IDs and addresses in their text forms, codes as lowercase names. revision is the group's SEAM-11 IngressRevision (the semantic desired-state revision agents converge on) as a decimal string; etag is the quoted stored record revision, \"r<record_revision>\", which moves independently of revision",
+        "required": ["schema_version", "group_id", "endpoints", "members", "weights", "slow_start_s", "proxy_protocol", "frontends", "drain_bound_s", "revision", "etag"],
+        "properties": {
+          "schema_version": { "type": "integer", "minimum": 1 },
+          "group_id": { "type": "string", "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$" },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["endpoint_id", "aliases"],
+              "properties": {
+                "endpoint_id": { "type": "string" },
+                "aliases": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "virtual_hosted"],
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } }
+                  }
+                }
+              }
+            }
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "node_id", "s3", "s3_proxied", "readiness_port", "weight", "desired"],
+              "properties": {
+                "name": { "type": "string" },
+                "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "readiness_port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "weight": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                "desired": { "type": "string", "enum": ["serve", "drain", "remove"] }
+              }
+            }
+          },
+          "weights": { "type": "string", "enum": ["equal", "capacity"] },
+          "slow_start_s": { "type": "integer", "minimum": 0 },
+          "proxy_protocol": { "type": "string", "enum": ["off", "v2"] },
+          "frontends": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["frontend_id", "mode", "vips"],
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["managed", "customer_managed"] },
+                "vips": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "drain_bound_s": { "type": "integer", "minimum": 0 },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "etag": { "type": "string" }
+        }
+      },
+      "FrontendConfigView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "One CustomerManaged frontend's rendered HAProxy configuration (S5.8 slice 1; SEAM-12 L1183 pull, INV-NET-07 lint-clean before delivery): text the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision it renders, as a decimal string",
+        "required": ["frontend", "revision", "digest", "text"],
+        "properties": {
+          "frontend": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$" },
+          "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+          "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "text": { "type": "string" }
         }
       },
       "BackupPolicyCreate": {

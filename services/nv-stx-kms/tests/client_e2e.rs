@@ -53,7 +53,7 @@ use nv_stx_kms_client::filter::{ClientRoleFilter, FilterError};
 use nv_stx_kms_client::lease::{Lease, LeaseRequest, MonoInstant};
 use nv_stx_kms_client::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, WriteKey};
 use nv_stx_kms_client::provider::{KmsProvider, ProviderHello};
-use nv_stx_kms_client::secret::KeyImportSink;
+use nv_stx_kms_client::secret::{KeyImportSink, WorkingKey};
 use nv_stx_kms_client::session::{ClientError, ClientKey, HelloParams, KmsSession, LocalKmsConfig};
 use nv_stx_kms_client::{DataKmsStatus, KeyError, KeyProviderHandle, Unavailable};
 use nv_stx_kms_core::hierarchy::key_wrap_v1_wrap;
@@ -74,8 +74,9 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{CertificateError, Error as TlsError};
 
 use test_fixtures::{
-    AdmissionFixture, DEV, Fixture, Genesis, POOL_ENTRIES, POOL_SUITE, PoolFixture,
-    ROTATED_ENTRIES, Scratch, genesis, pem, random16, write_file,
+    AdmissionFixture, DEV, Fixture, Genesis, ManifestAuthFixture, POOL_ENTRIES, POOL_SUITE,
+    PoolFixture, ROTATED_ENTRIES, Scratch, genesis, manifest_auth_entries, pem, random16,
+    write_file,
 };
 
 /// IANA code points (RFC 8446 B.4; draft-ietf-tls-ecdhe-mlkem): the only values `hybrid-kms@1` admits.
@@ -89,18 +90,19 @@ const POLICY_MAX_TTL_MS: u32 = 900_000;
 fn genesis_entries(g: Genesis) -> u64 {
     let base = if g.revoke_v1 { 10 } else { 8 };
     let pool = if g.pool { base + POOL_ENTRIES } else { base };
-    if g.rotated {
+    let rotated = if g.rotated {
         pool + ROTATED_ENTRIES
     } else {
         pool
-    }
+    };
+    rotated + manifest_auth_entries(g.manifest_auth, g.revoke_v1)
 }
 /// The development genesis in `local-software` custody with pool DEKs: the domain's BEP and a second namespace B
 /// (`src/test_fixtures.rs` `PoolFixture`).
 const POOL: Genesis = Genesis {
     software: true,
     pool: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// (S4.3) A pool genesis whose key was rotated: version 1 `DecryptOnly` (its KEK bytes known to the test), version 2
 /// `Active`.
@@ -110,12 +112,24 @@ const ROTATED: Genesis = Genesis {
 };
 /// The store's revocation sequence after genesis: one revocation with `revoke_v1`, none without.
 fn genesis_revocation_seq(g: Genesis) -> u64 {
-    u64::from(g.revoke_v1)
+    u64::from(g.revoke_v1) + u64::from(g.revoke_v1 && g.manifest_auth)
 }
+/// The development genesis in `local-software` custody with a manifest-auth working key (S4.12b C2b-1,
+/// `src/test_fixtures.rs` `ManifestAuthFixture`).
+const MANIFEST_AUTH: Genesis = Genesis {
+    software: true,
+    manifest_auth: true,
+    ..DEV
+};
+/// [`MANIFEST_AUTH`] with the working key's only version revoked (and the object-record domain's v1).
+const MANIFEST_AUTH_REVOKED: Genesis = Genesis {
+    revoke_v1: true,
+    ..MANIFEST_AUTH
+};
 /// The development genesis with version 1 revoked and version 2 active.
 const REVOKED_V1: Genesis = Genesis {
     revoke_v1: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// SEAM-15 §3.11.1: `drift_margin_ms = max(1 000, ttl_ms / 1 000)`.
 fn drift_margin_ms(ttl_ms: u32) -> u64 {
@@ -1325,6 +1339,173 @@ fn e2e_pool_unwrap_refuses_a_tampered_wrapped_dek() {
             Err(KeyStatus::EnvelopeInvalid),
             Ok(digest),
         ]
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// S4.12b C2b-1: the manifest-auth working key (SEAM-15 mode 1, `leased-working-key`)
+
+/// The digest of a working key lent to the sink (the test compares digests, never prints a key).
+struct WorkingKeySink(Option<(usize, [u8; 32])>);
+
+impl KeyImportSink for WorkingKeySink {
+    fn import(&mut self, key: &[u8]) {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key);
+        self.0 = Some((key.len(), d.as_ref().try_into().unwrap()));
+    }
+}
+
+/// HMAC-SHA-384 under a working key lent to the sink: the stripe descriptor's tag construction (S4.12b C2).
+struct TagSink<'a>(&'a [u8], Option<Vec<u8>>);
+
+impl KeyImportSink for TagSink<'_> {
+    fn import(&mut self, key: &[u8]) {
+        // SEAM-15 OD-KEY-23: the HMAC key state lives in aws-lc's heap for the call
+        let k = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA384, key);
+        self.1 = Some(aws_lc_rs::hmac::sign(&k, self.0).as_ref().to_vec());
+    }
+}
+
+impl Bed {
+    fn manifest_auth(&self) -> &ManifestAuthFixture {
+        self.fixture
+            .manifest_auth
+            .as_ref()
+            .expect("harness: a manifest-auth genesis")
+    }
+
+    /// A mode-1 request on the manifest-auth domain for MAC and MAC_VERIFY.
+    fn mac_request(&self, selector: KeySelector) -> LeaseRequest {
+        LeaseRequest::new(
+            self.manifest_auth().domain,
+            selector,
+            KeyOps::MAC.union(KeyOps::MAC_VERIFY),
+            ReleaseMode::LeasedWorkingKey,
+            600_000,
+        )
+        .unwrap()
+    }
+
+    fn working_v1(&self) -> KeySelector {
+        KeySelector::Exact {
+            key_id: self.manifest_auth().working_id,
+            version: KeyVersion::new(1).unwrap(),
+        }
+    }
+}
+
+fn refused_working_key(r: Result<(Lease, WorkingKey), ClientError>) -> KeyStatus {
+    match r {
+        Err(ClientError::Refused { status, .. }) => status,
+        Err(other) => panic!("expected serve's refusal, got {other:?}"),
+        Ok((lease, _)) => panic!("expected serve's refusal, got a lease on {:?}", lease.key()),
+    }
+}
+
+/// ALLOW: storage leases the manifest-auth working key from serve (mode 1). The grant names the domain's working-key
+/// lineage, version 1, mode 1 and the requested MAC ops; the key is the genesis key (48 bytes, compared by digest),
+/// so a descriptor tag computed under the leased key verifies against one made with the genesis key, and a second
+/// lease, by exact version, returns the same key. Only the lease is recorded in serve's entry log.
+#[test]
+fn e2e_storage_leases_the_manifest_auth_working_key() {
+    let b = bed("e2e-wk-allow", MANIFEST_AUTH);
+    let m = b.manifest_auth().clone();
+    let c = clock();
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let mut req = b.mac_request(KeySelector::CurrentForWrite);
+    let (lease, key) = s.acquire_working_key(&mut req, [1u8; 32], &c).unwrap();
+    assert_eq!(*lease.key().domain(), m.domain);
+    assert_eq!(*lease.key().key_id(), m.working_id);
+    assert_eq!(lease.key().version().get(), 1);
+    assert_eq!(lease.mode(), ReleaseMode::LeasedWorkingKey);
+    assert_eq!(lease.ops(), KeyOps::MAC.union(KeyOps::MAC_VERIFY));
+    assert_eq!(lease.stamp().commit_index(), b.applied + 1);
+    assert!(lease.check_live_on(&c).is_ok());
+    assert_eq!(format!("{key:?}"), "WorkingKey(<redacted>)");
+    let mut sink = WorkingKeySink(None);
+    key.expose_to(&mut sink).unwrap();
+    let genesis_digest: [u8; 32] =
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, m.working_key.as_slice())
+            .as_ref()
+            .try_into()
+            .unwrap();
+    assert_eq!(
+        sink.0,
+        Some((48, genesis_digest)),
+        "the genesis working key"
+    );
+    // a descriptor tag made under the leased key verifies under the genesis key
+    let input = b"NVSTXSTR-AUTH-v1 descriptor bytes";
+    let mut tag = TagSink(input, None);
+    key.expose_to(&mut tag).unwrap();
+    let genesis = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA384, m.working_key.as_slice());
+    aws_lc_rs::hmac::verify(&genesis, input, &tag.1.unwrap()).unwrap();
+    // the same version again: the same key, a new lease
+    let (second, again) = s
+        .acquire_working_key(&mut b.mac_request(b.working_v1()), [1u8; 32], &c)
+        .unwrap();
+    assert_ne!(second.lease_id(), lease.lease_id());
+    assert_eq!(second.stamp().commit_index(), b.applied + 2);
+    let mut sink2 = WorkingKeySink(None);
+    again.expose_to(&mut sink2).unwrap();
+    assert_eq!(sink2.0, sink.0);
+}
+
+/// DENY: no working key leaves serve where policy or state forbids it. The ordinary `acquire` refuses mode 1 before
+/// any frame (the session stays usable); mode 1 on the object-record domain (its policy admits only pool mode) is
+/// `MODE_NOT_PERMITTED`; a revoked working key is `KEY_REVOKED` by exact version and `KEY_UNAVAILABLE` as the current
+/// one. A refused request records no lease: the next grant on the same serve takes the entry after genesis's.
+#[test]
+fn e2e_no_working_key_leaves_serve_when_policy_or_state_refuses() {
+    let b = bed("e2e-wk-deny", MANIFEST_AUTH);
+    let c = clock();
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let mut mode1 = b.mac_request(KeySelector::CurrentForWrite);
+    assert!(matches!(
+        s.acquire(&mut mode1, [1u8; 32], &c),
+        Err(ClientError::Key(KeyError::ModeNotSupported))
+    ));
+    assert_eq!(mode1.first_sent(), None, "no frame was written");
+    let mut object_record = LeaseRequest::new(
+        b.fixture.domain,
+        KeySelector::CurrentForWrite,
+        wrap_unwrap(),
+        ReleaseMode::LeasedWorkingKey,
+        600_000,
+    )
+    .unwrap();
+    assert_eq!(
+        refused_working_key(s.acquire_working_key(&mut object_record, [1u8; 32], &c)),
+        KeyStatus::ModeNotPermitted
+    );
+    // positive control on a fresh session: serve recorded nothing for the refusal
+    let mut s = KmsSession::connect(&b.client(), b.hello(KmsClientRole::Storage)).unwrap();
+    let (lease, _key) = s
+        .acquire_working_key(
+            &mut b.mac_request(KeySelector::CurrentForWrite),
+            [1u8; 32],
+            &c,
+        )
+        .unwrap();
+    assert_eq!(lease.stamp().commit_index(), b.applied + 1);
+
+    let r = bed("e2e-wk-revoked", MANIFEST_AUTH_REVOKED);
+    let session = || KmsSession::connect(&r.client(), r.hello(KmsClientRole::Storage)).unwrap();
+    assert_eq!(
+        refused_working_key(session().acquire_working_key(
+            &mut r.mac_request(r.working_v1()),
+            [1u8; 32],
+            &c
+        )),
+        KeyStatus::KeyRevoked
+    );
+    assert_eq!(
+        refused_working_key(session().acquire_working_key(
+            &mut r.mac_request(KeySelector::CurrentForWrite),
+            [1u8; 32],
+            &c
+        )),
+        KeyStatus::KeyUnavailable
     );
 }
 

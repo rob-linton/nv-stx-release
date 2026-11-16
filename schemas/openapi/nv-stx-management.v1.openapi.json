@@ -448,6 +448,18 @@
         "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)",
         "type": "object"
       },
+      "FrontendConfigView": {
+        "additionalProperties": false,
+        "description": "One CustomerManaged frontend's rendered HAProxy configuration (S5.8 slice 1; SEAM-12 L1183 pull, INV-NET-07 lint-clean before delivery): text the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision it renders, as a decimal string",
+        "properties": {
+          "digest": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "frontend": { "pattern": "^[a-z][a-z0-9_-]{0,31}$", "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "text": { "type": "string" }
+        },
+        "required": ["frontend", "revision", "digest", "text"],
+        "type": "object"
+      },
       "HealthView": {
         "additionalProperties": false,
         "properties": { "status": { "enum": ["pass", "fail"], "type": "string" } },
@@ -489,15 +501,98 @@
         "required": ["indexes"],
         "type": "object"
       },
+      "IngressGroupView": {
+        "additionalProperties": false,
+        "description": "One ingress group's network desired state (S5.8 slice 1; SEAM-12 IngressGroupNet v1, the IngressGroup 0x0B record): IDs and addresses in their text forms, codes as lowercase names. revision is the group's SEAM-11 IngressRevision (the semantic desired-state revision agents converge on) as a decimal string; etag is the quoted stored record revision, \"r<record_revision>\", which moves independently of revision",
+        "properties": {
+          "drain_bound_s": { "minimum": 0, "type": "integer" },
+          "endpoints": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "aliases": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": { "name": { "type": "string" }, "virtual_hosted": { "type": "boolean" } },
+                    "required": ["name", "virtual_hosted"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "endpoint_id": { "type": "string" }
+              },
+              "required": ["endpoint_id", "aliases"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "etag": { "type": "string" },
+          "frontends": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "frontend_id": { "type": "string" },
+                "mode": { "enum": ["managed", "customer_managed"], "type": "string" },
+                "vips": { "items": { "type": "string" }, "type": "array" }
+              },
+              "required": ["frontend_id", "mode", "vips"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "group_id": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "members": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "desired": { "enum": ["serve", "drain", "remove"], "type": "string" },
+                "name": { "type": "string" },
+                "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+                "readiness_port": { "maximum": 65535, "minimum": 0, "type": "integer" },
+                "s3": { "type": "string" },
+                "s3_proxied": { "type": ["string", "null"] },
+                "weight": { "maximum": 65535, "minimum": 0, "type": "integer" }
+              },
+              "required": ["name", "node_id", "s3", "s3_proxied", "readiness_port", "weight", "desired"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "proxy_protocol": { "enum": ["off", "v2"], "type": "string" },
+          "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "schema_version": { "minimum": 1, "type": "integer" },
+          "slow_start_s": { "minimum": 0, "type": "integer" },
+          "weights": { "enum": ["equal", "capacity"], "type": "string" }
+        },
+        "required": [
+          "schema_version",
+          "group_id",
+          "endpoints",
+          "members",
+          "weights",
+          "slow_start_s",
+          "proxy_protocol",
+          "frontends",
+          "drain_bound_s",
+          "revision",
+          "etag"
+        ],
+        "type": "object"
+      },
       "InstallationAccepted": {
         "additionalProperties": false,
-        "description": "The 202 of POST /v1/system/plugin-installations (SEAM-17 §3.14.3): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
+        "description": "The 202 of POST /v1/system/plugin-installations for a provider release, and its 201 for a plugin release (SEAM-17 §3.14.3; S2.7 3e B1): nv-stx-mgmt-api `installation::InstallationAccepted`. The installation ID (SEAM-02 0x0042), its plugin_installation operation (poll GET /v1/operations/{operation_id}; failed carries the helper's or the agent's code) and the §3.9 plugin_change_compatibility warning, the text of MVP §20 L1456 verbatim",
         "properties": {
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "revision": {
             "description": "The PATCH's only (S2.2 task 5b): the installation's revision once the answer's desired state is recorded; \"r<revision>\" is the next If-Match. Absent on a create's answer",
             "pattern": "^[1-9][0-9]{0,19}$",
+            "type": "string"
+          },
+          "state": {
+            "description": "A plugin create's 201 only (S2.7 3e B1): installed, the staged release, never activated (plugin). Absent on a provider create's 202 and on the PATCH's answer",
+            "enum": ["installed"],
             "type": "string"
           },
           "warnings": { "items": { "$ref": "#/components/schemas/Warning" }, "type": "array" }
@@ -507,7 +602,7 @@
       },
       "InstallationCreate": {
         "additionalProperties": false,
-        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance must be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation), below 2^53 - 1",
+        "description": "POST /v1/system/plugin-installations, v1 (SEAM-17 §3.14.3; owner ruling, S1.7 PR-2): nv-stx-mgmt-api `installation::InstallationCreate`. release.package_id, release.release_id, initial_config and resources are refused unsupported_feature when present (package registration is not served); desired_state must be \"active\" (anything else is unsupported_feature); target_instance is required exactly when the staged release is a provider and must then be a hosted provider instance (SEAM-19 HOSTABLE_PROVIDERS); a plugin release takes none, and one present is validation_failed naming target_instance, as is a provider release without one (S2.7 3e B1); expected_generation is the instance's current installation generation n, a canonical decimal string (\"0\" before the first activation, and always \"0\" for a plugin, which is never activated), below 2^53 - 1. A provider create answers 202 (activation follows); a plugin create answers 201 with state installed, no target_instance and the installation's path as Location, and queues the release's install only",
         "properties": {
           "desired_state": { "type": "string" },
           "expected_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
@@ -523,9 +618,13 @@
             "type": "object"
           },
           "resources": { "description": "Refused (unsupported_feature)" },
-          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+          "target_instance": {
+            "description": "A provider release's hosted instance; absent for a plugin release (S2.7 3e B1)",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          }
         },
-        "required": ["release", "target_instance", "expected_generation", "desired_state"],
+        "required": ["release", "expected_generation", "desired_state"],
         "type": "object"
       },
       "InstallationPatch": {
@@ -549,7 +648,8 @@
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -576,7 +676,8 @@
           "installation_id": { "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "operation": { "$ref": "#/components/schemas/Operation" },
           "prior_state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "revision": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
@@ -597,7 +698,7 @@
       },
       "InstallationView": {
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
         "properties": {
           "artifact_digest": { "$ref": "#/components/schemas/ArtifactDigest" },
           "dep_code": {
@@ -623,19 +724,23 @@
             "type": "string"
           },
           "state": {
-            "enum": ["activating", "active", "failed", "removed", "revoked"],
+            "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+            "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
             "type": "string"
           },
           "state_reason": {
-            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)",
-            "enum": ["pending_unit_edge", "release_kept_reclaim_pending"],
+            "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a); install_pending for an installed plugin installation while its create's operation has not settled (the helper's InstallRelease has not answered; S2.7 3e B1), absent once it succeeded",
+            "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"],
             "type": "string"
           },
-          "target_instance": { "pattern": "^[a-z][a-z0-9-]{0,63}$", "type": "string" }
+          "target_instance": {
+            "description": "The hosted provider instance; absent for a plugin installation (S2.7 3e B1)",
+            "pattern": "^[a-z][a-z0-9-]{0,63}$",
+            "type": "string"
+          }
         },
         "required": [
           "installation_id",
-          "target_instance",
           "artifact_digest",
           "generation",
           "state",
@@ -874,6 +979,59 @@
           "state": { "enum": ["observed", "absent"], "type": "string" }
         },
         "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "type": "object"
+      },
+      "NodeCapabilities": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
+        "properties": {
+          "development": {
+            "additionalProperties": false,
+            "properties": {
+              "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+              "mode": {
+                "enum": [
+                  "production",
+                  "entering_development",
+                  "development",
+                  "disabling",
+                  "production_ineligible"
+                ],
+                "type": "string"
+              }
+            },
+            "required": ["mode", "development_epoch"],
+            "type": "object"
+          },
+          "integrations": {
+            "description": "SEAM-26 §3.12 integrations[]. Empty while no NVIDIA integration provider is hostable; entries arrive with the first nvi-* integration provider, in the SEAM-26 §3.12 facet shape",
+            "items": {},
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "production_reentry": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "requirement": {
+                  "enum": [
+                    "verified_core_restored",
+                    "unsigned_artifacts_removed",
+                    "credentials_rotated",
+                    "fresh_admission"
+                  ],
+                  "type": "string"
+                },
+                "state": { "enum": ["met", "pending"], "type": "string" }
+              },
+              "required": ["requirement", "state"],
+              "type": "object"
+            },
+            "maxItems": 4,
+            "type": "array"
+          }
+        },
+        "required": ["node_id", "development", "production_reentry", "integrations"],
         "type": "object"
       },
       "NodeConfigApplied": {
@@ -2104,7 +2262,8 @@
                         "installation_id": { "type": "string" },
                         "instance": { "description": "a SEAM-19 HOSTABLE_PROVIDERS instance", "type": "string" },
                         "state": {
-                          "enum": ["activating", "active", "failed", "removed", "revoked"],
+                          "description": "installed: staged release, never activated (plugin; S2.7 3e B1)",
+                          "enum": ["activating", "active", "failed", "removed", "revoked", "installed"],
                           "type": "string"
                         }
                       },
@@ -3771,6 +3930,49 @@
         }
       ]
     },
+    "/v1/namespaces/{namespace_id}/observability/racks/stream": {
+      "get": {
+        "operationId": "namespaces.observability.racks.stream",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The namespace's racks-stream.v1 event stream (text/event-stream)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The namespace's reliable 1 Hz rack views as server-sent events (S4.21; SEAM-18 §3.21 racks-stream.v1, [PROPOSED] event types), text/event-stream. Authorization is the snapshot's: cluster authority only (421 MGT_AUTHORITY_MISMATCH on agent.mgmt), storage's internal.auz.evaluate for the snapshot's read action mgmt:namespaces.observability.racks.read on [the caller's home tenant, the path's namespace] once per connection, CP-020 asked only on its explicit allow; a concealed namespace is the 404 of an unknown one; a cursor is never authorization. The first event is hello {schema nvstx.racks.stream.v1, baseline_epoch, scope, retained, period_ms 1000}; then every closed interval as id <cursor resuming after it>, event baseline, data the view (the ring's start as catch-up without Last-Event-ID, the entries after it with one). An expired, foreign or garbled Last-Event-ID gets event reset {reason, new_baseline_epoch, snapshot_required true} and the stream ends (take a new snapshot). ': ka' after 15 s without events. The stream ends after at most 300 s (reconnect with Last-Event-ID), on a write error, and when CP-020 stops answering (no gap event: the client reconnects, and its cursor resumes or resets). At most 8 streams per agent; another is 503 ERR_RESERVE_EXHAUSTED. 503 EXT_PROVIDER_UNAVAILABLE when CP-020's management session is down at connect. No query parameters or body are read",
+        "x-nv-stx-action": "mgmt:namespaces.observability.racks.read",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "namespace_id",
+          "required": true,
+          "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/namespaces/{namespace_id}/role-binding-revocations": {
       "parameters": [
         {
@@ -4555,6 +4757,106 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/ingress-groups/{ingress_group_id}": {
+      "get": {
+        "operationId": "system.ingress_groups.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/IngressGroupView" } }
+            },
+            "description": "The group's desired state",
+            "headers": {
+              "ETag": {
+                "description": "`\"r<record_revision>\"`, the stored record's revision (not the IngressRevision)",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "One ingress group's network desired state (S5.8 slice 1, WP-D4-08 task 1; SEAM-12 IngressGroupNet v1 from the IngressGroup 0x0B record; SEAM-17 §3.2 ProductDispatch(ProductAdmin), CP-023 forwarding to CP-019 metadata.ingress_group.get). Cluster authority only: on agent.mgmt the row is misdirected, 421 MGT_AUTHORITY_MISMATCH before any handler (INV-MGT-03). The target chain is [System(cluster)]; the agent asks storage's internal.auz.evaluate for mgmt:system.ingress_groups.read on the system target first and dispatches only on its explicit allow (built-in system.infrastructure-admin, SEAM-14): a tenant principal and an unbound system principal are 403. An unknown, unparseable or non-canonical group ID is the concealed 404. No query parameters (any query is 422 MGT_FIELD_INVALID). revision is the group's SEAM-11 IngressRevision as a decimal string; the ETag is the record's revision, \"r<record_revision>\"",
+        "x-nv-stx-action": "mgmt:system.ingress_groups.get",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B19",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "ingress_group_id",
+          "required": true,
+          "schema": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/ingress-groups/{ingress_group_id}/frontend-config": {
+      "get": {
+        "operationId": "system.ingress_groups.frontend_config",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "frontend",
+            "required": true,
+            "schema": {
+              "maxLength": 32,
+              "minLength": 1,
+              "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/FrontendConfigView" } }
+            },
+            "description": "The frontend's rendered configuration, its digest and the IngressRevision it renders"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "421": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "501": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The rendered HAProxy configuration of one CustomerManaged frontend of an ingress group, the SEAM-12 L1183 pull (S5.8 slice 1, WP-D4-08 task 1; nv_stx_net::ingress::render_frontend, lint-clean before delivery, INV-NET-07). Cluster authority only (421 on agent.mgmt, INV-MGT-03); the agent authorizes mgmt:system.ingress_groups.read on the system target through storage's internal.auz.evaluate, as for the group's GET (403 otherwise). frontend is required, a SEAM-12 Token (1-32 bytes of [a-z0-9_-] starting with a letter); a missing or invalid one, or any other query, is 422 MGT_FIELD_INVALID. text is the configuration, digest its SHA-256 in lowercase hex, revision the group's IngressRevision as a decimal string. A Managed frontend (agent-managed reload, a later slice) is 501 ERR_FEATURE_PLANNED; an unknown frontend or a group that does not render (no endpoint, no serving member) is 422 NET_FRONTEND_RENDER_INVALID; neither carries text. An unknown, unparseable or non-canonical group ID is the concealed 404",
+        "x-nv-stx-action": "mgmt:system.ingress_groups.frontend_config",
+        "x-nv-stx-authority": ["cluster"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B19",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt.cluster",
+        "x-nv-stx-roles": [],
+        "x-nv-stx-route-class": "ProductDispatch"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "ingress_group_id",
+          "required": true,
+          "schema": { "pattern": "^ig_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/system/kms/admin-requests": {
       "post": {
         "operationId": "system.kms.admin_requests.create",
@@ -4722,6 +5024,42 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/capabilities": {
+      "get": {
+        "operationId": "system.nodes.capabilities.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeCapabilities" } }
+            },
+            "description": "The node's capabilities"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.capabilities.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [
@@ -5174,10 +5512,10 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/InstallationAccepted" } }
             },
-            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+            "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning. A plugin release's create answers 201 with the same body plus state installed (S2.7 3e B1)",
             "headers": {
               "Location": {
-                "description": "the operation's URL, `/v1/operations/{operation_id}`",
+                "description": "the operation's URL, `/v1/operations/{operation_id}`; on a plugin create's 201, the installation's URL, `/v1/system/plugin-installations/{installation_id}`",
                 "schema": { "type": "string" }
               }
             }
@@ -5192,7 +5530,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A core, service, native-dependency or profile artifact is validation_failed naming release.artifact_digest before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. S2.7 3e B1: target_instance is required exactly when the staged release is a provider; a plugin release takes none (present, or absent for a provider, is validation_failed naming target_instance) and expects generation \"0\". A plugin create journals one batch (0x8032 payload_version 5 installed, the operation, its ext.installation.installed audit record, kind 0x00080011) and answers 201 with state installed, no target_instance and Location the installation's path; the helper's InstallRelease alone then runs (never ActivateGeneration, never a provider unit), its release kept at releases/<hex>/, ending in the operation succeeded, or failed with a version-5 failed record; until the operation settles the view's state_reason is install_pending. Needs an unrestricted node.admin session",
         "x-nv-stx-action": "mgmt:system.plugin_installations.create",
         "x-nv-stx-async": "plugin_installation",
         "x-nv-stx-authority": ["node"],
@@ -5275,7 +5613,7 @@
           "503": { "$ref": "#/components/responses/Problem" }
         },
         "security": [{ "session": [] }],
-        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it (release_kept_reclaim_pending once removed; install_pending while an installed plugin installation's create has not settled), and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
         "x-nv-stx-action": "mgmt:system.plugin_installations.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": true,

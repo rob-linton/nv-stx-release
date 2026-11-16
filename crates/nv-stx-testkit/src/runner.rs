@@ -2057,6 +2057,16 @@ pub fn units_stopped_probe(units: &std::collections::BTreeMap<String, String>) -
     )
 }
 
+/// The record's `dev_limitations`: the plan's, plus `clock-set-from-host` when the record states a card clock, which
+/// [`assemble`] writes as `set-from-host` (WP-D3-01 task 6: the validator refuses that clock without its label).
+fn dev_limitations(plan: &RunPlan, x: &Execution) -> Vec<String> {
+    let mut d = plan.dev_limitations.clone();
+    if x.card_offset_s.is_some() && !d.iter().any(|l| l == "clock-set-from-host") {
+        d.push("clock-set-from-host".to_owned());
+    }
+    d
+}
+
 /// The record's target: the plan's profile, with the node, mode and epoch replaced by what the pin observed
 /// (TargetProfile records observed values only; WP-D0-03 task 1). Without a pin the plan's profile is kept, as before.
 fn observed_target(plan: &RunPlan, x: &Execution) -> Option<TargetProfile> {
@@ -2274,7 +2284,7 @@ pub fn assemble(plan: &RunPlan, x: &Execution) -> RunRecord {
         artifacts: x.artifacts.clone(),
         target: observed_target(plan, x),
         dev_limitations: with_required_limitations(
-            &plan.dev_limitations,
+            &dev_limitations(plan, x),
             observed_target(plan, x).as_ref(),
         ),
         labels: x

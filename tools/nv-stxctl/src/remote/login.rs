@@ -2,7 +2,8 @@
 //! and the secret rule).
 //!
 //! `nv-stxctl [--profile <name>] [--endpoint ... --ca-file ...] [--token-file <path>] login --username <name>
-//! [--password-file <path>]` and `nv-stxctl [...] logout`, at node authority on the same verified connection the other
+//! --password-file <path>|--password-ssm <name>|--password-prompt` and `nv-stxctl [...] logout`, at node authority on
+//! the same verified connection the other
 //! remote verbs use ([`super::exchange`]), and at console authority (`--authority console --endpoint … --pin
 //! sha256:…`) on the console's pinned `console-tls-v1` connection ([`crate::console`]). Both authorities speak the same
 //! two routes, so everything below holds for each; only the connection differs ([`Wire`]).
@@ -13,9 +14,11 @@
 //!   other verb only reads it, through [`super::load_token`]'s rules.
 //! - **The password** is read from `--password-file` when it is given: opened with `O_NOFOLLOW` and `O_NONBLOCK`,
 //!   then the descriptor's own `fstat` must show a regular file the caller owns, of mode 0600 or stricter and at most
-//!   4 KiB. One trailing `\n` is stripped, and the rest must be non-empty UTF-8. Without `--password-file`, per SEAM-17
-//!   §3.24.1 it is typed at a `Password: ` prompt on stdin with the terminal's echo off ([`prompt`], rustix's safe
-//!   termios), and only when stdin is a terminal: otherwise `login` is a usage error (exit 2) before any connection.
+//!   4 KiB. One trailing `\n` is stripped, and the rest must be non-empty UTF-8. With `--password-ssm <name>` (S2.19
+//!   slice 2) it comes from the profile's `ssm_helper` over a pipe ([`crate::secrets`]). With `--password-prompt` (S2.19
+//!   D2: only when asked for), per SEAM-17 §3.24.1 it is typed at a `Password: ` prompt on stdin with the terminal's
+//!   echo off ([`prompt`], rustix's safe termios), and only when stdin is a terminal: otherwise `login` is a usage
+//!   error (exit 2) before any connection. With none of the three, `login` is a usage error (exit 2).
 //!   `--password`, `--password=…` and any argument shaped like a token (`nvx1?_…`) are usage errors (per SEAM-17
 //!   §3.24.1, INV-MGT-37). The password is never in argv, the environment, an output or a log; its buffers are zeroed
 //!   after use, best effort ([`Wiped`]).
@@ -40,8 +43,10 @@ use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::secrets::SsmRef;
 
 use nv_stx_identity::tls::mgmt::MgmtPin;
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginResponse, MECHANISM_LOCAL, SESSIONS_PATH};
@@ -56,6 +61,82 @@ mod keypair;
 mod prompt;
 
 pub(crate) use keypair::{KEY_FILE_ARGUMENT, NODE_AUDIENCE_PREFIX, run_key_login, subject};
+
+/// Where a password comes from (S2.19 slice 2; plan §2 rules 5-6, D2, D3): exactly one source, named by its flag.
+/// There is no default source, so a missing password is a usage error (2) before anything is read or sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PasswordSource {
+    /// `--password-file <path>`: a regular 0600 file the caller owns ([`read_password`]).
+    File(PathBuf),
+    /// `--password-ssm <name>`: the operator host's SSM helper, over a pipe ([`crate::secrets::fetch`]).
+    Ssm(SsmRef),
+    /// `--password-prompt`: typed on the terminal with echo off, only when asked for (D2).
+    Prompt,
+}
+
+/// The usage error for a command that needs a password and was given no source.
+pub(crate) fn no_password_source(verb: &str, prompt: bool) -> String {
+    let prompt = if prompt {
+        ", or --password-prompt to type it on a terminal"
+    } else {
+        ""
+    };
+    format!(
+        "{verb} needs its password from --password-file <path> (a regular 0600 file you own) or --password-ssm \
+         <parameter> (the operator host's SSM helper){prompt}; nothing is prompted for by default"
+    )
+}
+
+/// The one source `file`, `ssm` and `prompt` name (`prompt` only where `prompt_allowed`); `helper` is the profile's
+/// `ssm_helper`, which `--password-ssm` needs.
+///
+/// # Errors
+/// A usage message: no source, two sources, or `--password-ssm` with no helper or a malformed name.
+pub(crate) fn password_source(
+    verb: &str,
+    file: Option<&str>,
+    ssm: Option<&str>,
+    prompt: bool,
+    prompt_allowed: bool,
+    helper: Option<&Path>,
+) -> Result<PasswordSource, String> {
+    if prompt && !prompt_allowed {
+        return Err(format!("--password-prompt does not apply to `{verb}`"));
+    }
+    match (file, ssm, prompt) {
+        (Some(f), None, false) => Ok(PasswordSource::File(PathBuf::from(f))),
+        (None, Some(name), false) => {
+            // SEAM-17 INV-MGT-37: the SSM source runs on the operator host only (S2.19 D3); no helper, no source
+            let helper = helper.ok_or_else(|| crate::secrets::no_helper("--password-ssm"))?;
+            Ok(PasswordSource::Ssm(SsmRef {
+                helper: helper.to_owned(),
+                name: crate::secrets::ssm_name("--password-ssm", name)?,
+            }))
+        }
+        (None, None, true) => Ok(PasswordSource::Prompt),
+        (None, None, false) => Err(no_password_source(verb, prompt_allowed)),
+        _ => Err(format!(
+            "{verb} takes one password source: --password-file, --password-ssm or --password-prompt"
+        )),
+    }
+}
+
+/// The password `source` names; a prompt reads `terminal`.
+///
+/// # Errors
+/// A message that never holds the password.
+pub(crate) fn read_source(
+    source: &PasswordSource,
+    terminal: BorrowedFd<'_>,
+    owned: &OwnerCheck,
+    err: &mut impl Write,
+) -> Result<Wiped, String> {
+    match source {
+        PasswordSource::File(path) => read_password(path, owned),
+        PasswordSource::Ssm(r) => crate::secrets::fetch(r),
+        PasswordSource::Prompt => prompt::prompt_password(terminal, err),
+    }
+}
 
 /// The verified connection `login` and `logout` use: a node's `agent.mgmt` pinned by its `MK` ([`NodeWire`]), or a
 /// console pinned by its TLS anchor (`crate::console`).
@@ -184,8 +265,8 @@ pub(crate) fn username(s: &str) -> Result<String, String> {
 
 /// The usage error for a password given as an argument (per SEAM-17 §3.24.1, INV-MGT-37).
 pub(crate) const PASSWORD_ARGUMENT: &str = "a password is never an argument (SEAM-17 §3.24.1): give --password-file \
-     <path>, a regular 0600 file you own (one line; one trailing newline is stripped), or leave it out to be prompted \
-     on a terminal with echo off";
+     <path>, a regular 0600 file you own (one line; one trailing newline is stripped), --password-ssm <parameter> on \
+     the operator host, or --password-prompt to type it on a terminal with echo off";
 
 /// `POST /v1/auth/sessions`'s head for a JSON body of `len` bytes: no `Authorization`, as the login route is the one
 /// route served without a session (SEAM-17 OD-MGT-27).
@@ -420,7 +501,7 @@ pub(crate) fn install_token(dest: &Path, line: &[u8]) -> Result<(), String> {
 /// The session as stdout shows it: SESSION, EXPIRES and AUDIENCE rows, or the `session` object for `--output json`.
 fn session_text(resp: &LoginResponse, output: Output) -> String {
     match output {
-        Output::Json => {
+        Output::Json | Output::Agent | Output::Raw => {
             let mut s = serde_json::to_string(&resp.session).unwrap_or_default();
             s.push('\n');
             s
@@ -454,14 +535,14 @@ fn token_destination<'a>(w: &'a impl Wire, verb: &str, err: &mut impl Write) -> 
     d
 }
 
-/// `login --username <u> [--password-file <p>]`: everything that can be refused is refused before the connection.
-/// Without `password_file` the password is typed on `terminal` (stdin in the CLI) with echo off, and a `terminal`
-/// that is not a terminal is refused ([`prompt::prompt_password`]).
+/// `login --username <u> --password-file <p>|--password-ssm <name>|--password-prompt`: everything that can be refused
+/// is refused before the connection. With `--password-prompt` (S2.19 D2: opt-in) the password is typed on `terminal`
+/// (stdin in the CLI) with echo off, and a `terminal` that is not a terminal is refused ([`prompt::prompt_password`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_login(
     w: &impl Wire,
     username: &str,
-    password_file: Option<&Path>,
+    password: &PasswordSource,
     terminal: BorrowedFd<'_>,
     owned: &OwnerCheck,
     out: &mut impl Write,
@@ -470,11 +551,8 @@ pub(crate) fn run_login(
     let Some(dest) = token_destination(w, "login", err) else {
         return EXIT_USAGE;
     };
-    // per SEAM-17 §3.24.1, the file wins when given; otherwise only a terminal with echo off, never a pipe
-    let read = match password_file {
-        Some(path) => read_password(path, owned),
-        None => prompt::prompt_password(terminal, err),
-    };
+    // per SEAM-17 §3.24.1, a 0600 file, the operator host's SSM helper, or a terminal with echo off; never a pipe
+    let read = read_source(password, terminal, owned, err);
     let password = match read {
         Ok(p) => p,
         Err(e) => {
