@@ -431,6 +431,29 @@ pub struct RelocatedRecord {
     pub copy: DurabilityReceipt,
 }
 
+/// (S4.12b R1-S; §3.18 relocation, SEAM-04 owner ruling of 16 November 2026) A repair's rewrite of ONE record whose
+/// stored copy at `replaces` no longer reads, from bytes the caller rebuilt (an EC member from k others): the same
+/// record ID, kind, domain, representation, logical length, staging lease and non-physical TLVs as the lost copy, so
+/// a relocation in all but its source (INV-PF-20). `expected_payload_crc32c` is the CRC the caller holds for the record
+/// (the stripe descriptor's fragment CRC); the store recomputes it over `payload` and refuses a mismatch, so the same
+/// ID always means the same bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct RewriteRecord<'a> {
+    pub record_id: RecordId,
+    pub kind: RecordKind,
+    pub security_domain: SecurityDomainId,
+    pub representation: Representation,
+    pub logical_length: u64,
+    pub payload: &'a [u8],
+    pub tlvs: &'a [Tlv],
+    pub staging_lease: StagingLeaseId,
+    /// The lost copy: in the scope's allocation, never a stream's segment.
+    pub replaces: RecordLocatorV1,
+    pub expected_payload_crc32c: u32,
+    /// The media of the target lane.
+    pub media: MediaClass,
+}
+
 /// §3.21a `ReadRequest`: §3.21's form plus the record's security domain, which CP-014 checks on every open
 /// (INV-PF-07, INV-PF-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -602,6 +625,27 @@ pub trait EncodedStore: Send + Sync + 'static {
         plan: &RelocationPlan,
     ) -> impl Future<Output = Result<Vec<RelocatedRecord>, PfError>> + Send {
         let _ = (scope, plan);
+        async move { Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()) }
+    }
+
+    /// (S4.12b R1-S, a repair's relocation without a readable source) Writes `rec` into a compaction lane of the
+    /// scope's allocation, in a segment other than the lost copy's, and answers its [`RelocatedRecord`] only after the
+    /// copy's `fdatasync` (INV-PF-11). Before any write: the scope's checks as for [`EncodedStore::relocate`] (RELOCATE,
+    /// READ and WRITE; INV-PF-09), `replaces` in the scope's allocation, the recomputed payload CRC equal to
+    /// `expected_payload_crc32c` (INV-PF-20), when the lost copy's header still verifies its kind, representation,
+    /// logical length, staging lease and TLVs equal to `rec`'s (else `PF_OWNERSHIP_MISMATCH`), and the copy at
+    /// `replaces` must NOT read: if it opens and verifies, there
+    /// is nothing to repair and the call is refused `PF_REPAIR_NOT_NEEDED`, writing nothing. Only a missing segment
+    /// or pool, an I/O error or a failed checksum counts as lost; any other refusal of that read (another owner,
+    /// domain or format) is returned as it is. Copies go through buffers (INV-PF-08).
+    ///
+    /// The default is for stores with no segments: it refuses.
+    fn rewrite_record(
+        &self,
+        scope: &StoreScope,
+        rec: RewriteRecord<'_>,
+    ) -> impl Future<Output = Result<RelocatedRecord, PfError>> + Send {
+        let _ = (scope, rec);
         async move { Err(NvStxError::builder(pf::PF_OWNERSHIP_MISMATCH).build()) }
     }
 }

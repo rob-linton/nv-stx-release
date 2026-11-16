@@ -95,6 +95,15 @@ pub(crate) fn ctx_for(
     scope: NamespaceScope,
     encryption: BucketEncryptionSummary,
 ) -> Arc<RequestContext> {
+    ctx_for_format(scope, encryption, 1)
+}
+
+/// [`ctx_for`] for a namespace pinned at `storage_format` (S4.12b C1: a sealed stripe needs StorageFormatVersion 2).
+pub(crate) fn ctx_for_format(
+    scope: NamespaceScope,
+    encryption: BucketEncryptionSummary,
+    storage_format: u16,
+) -> Arc<RequestContext> {
     let ns = || scope;
     let issuer = ServiceInstanceRef {
         node: tid(0x1E),
@@ -130,7 +139,7 @@ pub(crate) fn ctx_for(
             trust_class: TrustClass::TrustedInfrastructure,
         },
         PolicyGeneration::new(4).unwrap(),
-        StorageFormatVersion(1),
+        StorageFormatVersion(storage_format),
         NamespaceEpoch::new(1).unwrap(),
     );
     let parts = RequestParts {
@@ -349,21 +358,39 @@ impl Mem {
     }
 }
 
-/// The double never opens a read snapshot (the sealer reads only in its transaction).
-pub(crate) struct NoSnap(MetadataScope);
+/// A read snapshot of the double (the sealer reads only in its transaction; S4.12b R1e: the reclaimer's parity scrub
+/// reads its stripe in one): the committed rows copied at open, read through the SEAM-03 §3.7b key builder, which
+/// refuses a key outside the snapshot's scope, as CP-019's `read_snapshot` does.
+pub(crate) struct MemSnap {
+    scope: MetadataScope,
+    rows: Rows,
+}
 
-impl ReadSnapshot for NoSnap {
+impl ReadSnapshot for MemSnap {
     fn scope(&self) -> &MetadataScope {
-        &self.0
+        &self.scope
     }
     fn snapshot_version(&self) -> core::num::NonZeroU64 {
         core::num::NonZeroU64::MIN
     }
     async fn get<R: SnapshotRecord>(
         &mut self,
-        _k: &R::Key,
+        k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
-        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+        let key = nv_stx_metadata::authority::snapshot_key::<R>(
+            &self.scope,
+            k,
+            std::time::Instant::now(),
+        )?;
+        self.rows
+            .get(&key)
+            .map(|(revision, body)| {
+                R::decode_body(body, R::SCHEMA_VERSION).map(|record| Versioned {
+                    record,
+                    revision: *revision,
+                })
+            })
+            .transpose()
     }
 }
 
@@ -386,13 +413,18 @@ pub(crate) struct MemTxn<'a> {
 
 impl MetadataAuthority for Mem {
     type Txn<'a> = MemTxn<'a>;
-    type Snapshot<'a> = NoSnap;
+    type Snapshot<'a> = MemSnap;
     async fn read_snapshot(
         &self,
-        _scope: &MetadataScope,
+        scope: &MetadataScope,
         _at: Option<ReadTs>,
-    ) -> Result<NoSnap, MdError> {
-        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    ) -> Result<MemSnap, MdError> {
+        let scope =
+            nv_stx_metadata::authority::snapshot_scope(scope, None, std::time::Instant::now())?;
+        Ok(MemSnap {
+            scope,
+            rows: self.rows.lock().unwrap().clone(),
+        })
     }
     fn begin(
         &self,
