@@ -1777,8 +1777,8 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
 
 /// A rotation at `T0` stops the old version at the entry's upper bound.
 const STOP: u64 = (T0 + WIDTH) as u64;
-/// `STOP` + the lease ceiling + the drift margin: the first time a census may prove the version quiet.
-const QUIET: i64 = T0 + WIDTH + 900_000 + 1_000;
+/// `STOP` + `RETIRE_QUIET_AFTER_MS`: the first time a census may prove the version quiet.
+const QUIET: i64 = T0 + WIDTH + RETIRE_QUIET_AFTER_MS as i64;
 
 /// A complete census read at `at` (Unix ms), with the oldest open staging lease created at `staging`.
 fn census_at(at: i64, staging: Option<i64>) -> Option<CompleteCensus> {
@@ -1795,12 +1795,13 @@ fn quiet_census() -> Option<CompleteCensus> {
 
 /// DENY (S4.3 C1, SEAM-22 owner ruling of 16 Nov 2026): a complete census that could predate the version's last
 /// seal is refused `KMS_APPROVAL_REQUIRED`, the version unchanged:
-/// - read at stop + 899 s, inside the lease ceiling (with the KMS's own time past it);
-/// - read at stop + 901 s, but with a staging lease created at stop + 10 s still open;
-/// - read at stop + 901 s, the KMS's own time still at stop + 899 s;
+/// - read 1 s before the quiet bound (with the KMS's own time past it);
+/// - read at the quiet bound, but with a staging lease created at stop + 10 s still open;
+/// - read at the quiet bound, the KMS's own time still 1 s short of it;
 /// - stamped after the KMS's own time (a census from the future).
 ///
-/// Then ALLOW at stop + 901 s with every staging lease closed, or open ones created after stop + 900 s.
+/// Then ALLOW at the quiet bound (stop + 900 + 3600 + 30 + 61 + 1 s) with every staging lease closed, or open ones
+/// created after stop + 900 s.
 #[test]
 fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
     let mut bed = Bed::new("retire-quiet");
@@ -1811,19 +1812,15 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
     for (now, census, why) in [
         (
             QUIET,
-            census_at(stop + 899_000, None),
-            "census at stop + 899 s",
+            census_at(QUIET - 1_000, None),
+            "census 1 s before the bound",
         ),
         (
             QUIET,
             census_at(QUIET, Some(stop + 10_000)),
             "staging lease from stop + 10 s still open",
         ),
-        (
-            stop + 899_000,
-            census_at(QUIET, None),
-            "KMS time at stop + 899 s",
-        ),
+        (QUIET - 1_000, census_at(QUIET, None), "KMS time 1 s short"),
         (
             QUIET,
             census_at(QUIET + 60_000, None),
@@ -1862,7 +1859,10 @@ fn retire_issuance_stopped_needs_a_recorded_stop() {
         !issuance_stopped(Some(u64::MAX), &census, &at),
         "no overflow"
     );
-    assert_eq!(RETIRE_DRIFT_MARGIN_MS, 1_000);
+    assert_eq!(
+        RETIRE_QUIET_AFTER_MS, 4_592_000,
+        "stop + 900 + 3600 + 30 + 61 + 1 s"
+    );
 }
 
 // ---- op 0x0220 RotateKey -------------------------------------------------------------------------------------

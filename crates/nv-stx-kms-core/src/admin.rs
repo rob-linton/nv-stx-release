@@ -77,9 +77,10 @@ pub use handlers::{
     DestroyOutcome, ErasureState, GET_KEY_MAX_VERSIONS, GetKeyOp, KeyList, KeySummaryView,
     KeyVersionTarget, KeyView, LIST_KEYS_MAX, ListKeysOp, OP_GET_KEY, OP_KEY_DESTRUCTION,
     OP_REGISTER_SECURITY_DOMAIN, OP_RETIRE_KEY, OP_REVOKE_KEY, OP_ROTATE_KEY,
-    RETIRE_DRIFT_MARGIN_MS, RetireOp, RevokeOp, RotateOp, RotationMaterial, VerifiedAdminRequest,
-    handle_admin, handle_admin_with, handle_destroy, handle_get_key, handle_list_keys,
-    handle_register_security_domain, handle_retire, handle_revoke, handle_rotate, issuance_stopped,
+    RETIRE_DRIFT_MARGIN_MS, RETIRE_QUIET_AFTER_MS, RetireOp, RevokeOp, RotateOp, RotationMaterial,
+    VerifiedAdminRequest, handle_admin, handle_admin_with, handle_destroy, handle_get_key,
+    handle_list_keys, handle_register_security_domain, handle_retire, handle_revoke, handle_rotate,
+    issuance_stopped,
 };
 pub use nv_stx_auth::assertion::ReplayCache;
 pub use verify::{

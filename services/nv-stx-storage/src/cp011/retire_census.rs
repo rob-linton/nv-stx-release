@@ -272,7 +272,7 @@ async fn under_v<Sn: ReadSnapshot>(
     want: &[u8],
 ) -> Result<Under, NvStxError> {
     if entry.key_ref.is_empty() {
-        return Ok(Under::No);
+        return unknown_key(snap, record, entry, v, want).await;
     }
     let created = key_ref_of(&entry.key_ref)?;
     // a record has one key lineage: a rewrap moves it to another version of its own key ID only
@@ -298,6 +298,47 @@ async fn under_v<Sn: ReadSnapshot>(
         Under::Yes
     } else {
         Under::Lineage
+    })
+}
+
+/// Whether a row's representation is sealed (an encryption code other than `none`). A row with no representation is
+/// treated as sealed: the census never assumes plaintext it cannot see.
+fn sealed(entry: &RecordDirectoryEntry) -> bool {
+    entry
+        .representation
+        .as_ref()
+        .and_then(|r| r.encryption.as_ref())
+        .is_none_or(|t| t.code != u32::from(nv_stx_format::record::ENCRYPTION_NONE))
+}
+
+/// A row with no `key_ref` (C1 review M1): a record sealed before S4.3 PR-B filled it, or a crash-recovered one-sync
+/// PUT, whose key is not recovered (object-io `put.rs`). A plain record holds no key. A sealed one is under v unless its
+/// newest `0x26` row names its current key: rewrapped to v counts, and a later version of v's key or another key does
+/// not. With no `0x26` row its key is unknown, so it counts (it could be v), never assumed elsewhere.
+async fn unknown_key<Sn: ReadSnapshot>(
+    snap: &mut Sn,
+    record: &RecordId,
+    entry: &RecordDirectoryEntry,
+    v: &KeyRef,
+    want: &[u8],
+) -> Result<Under, NvStxError> {
+    if !sealed(entry) {
+        return Ok(Under::No);
+    }
+    let newest = snap
+        .scan::<SupersedingEnvelope>(&ScopedRange::of_record(record), 1)
+        .await?;
+    let Some((_, row)) = newest.into_iter().next() else {
+        tracing::info!("storage: retirement census: a sealed record names no key; counted");
+        return Ok(Under::Yes);
+    };
+    let current = key_ref_of(&row.record.key_ref)?;
+    Ok(if row.record.key_ref.as_slice() == want {
+        Under::Yes
+    } else if same_lineage(&current, v) {
+        Under::Lineage
+    } else {
+        Under::No
     })
 }
 

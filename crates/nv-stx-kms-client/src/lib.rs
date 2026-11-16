@@ -31,6 +31,9 @@ pub mod provider;
 pub mod secret;
 pub mod session;
 
+/// The key-version retirement timing constants (S4.3), shared with the KMS.
+pub use nv_stx_kms_proto::retire;
+
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-15-key-provider.md`).
 pub const SEAM_VERSION: &str = "1.0";
 

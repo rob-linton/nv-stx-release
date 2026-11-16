@@ -635,9 +635,10 @@ struct KmsValues {
     call_deadline_ms: Option<u64>,
 }
 
-/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds.
+/// The bound of `kms.io_timeout_ms` and `kms.call_deadline_ms`, in milliseconds: the KMS's retirement bound counts one
+/// call of at most this long (`retire::ISSUANCE_SLACK_MS`, S4.3 R-S43C1-c).
 #[cfg(feature = "data-path")]
-const MAX_KMS_MS: u64 = 60_000;
+const MAX_KMS_MS: u64 = nv_stx_kms_client::retire::KMS_CALL_DEADLINE_MAX_MS;
 
 /// WP-M0-20 task 4c: how storage reaches and authenticates the colocated data-KMS (`kms.local`). Paths only: the client
 /// chain and key are storage's own service identity (the leaf it presents to peers, its key in the role key store) and

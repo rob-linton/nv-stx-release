@@ -49,6 +49,8 @@ const SNAP_TS: u64 = 0x0051_0000;
 const NOW_MS: i64 = 1_800_000_000_000;
 /// v's version.
 const V: u64 = 3;
+/// `aes-256-gcm` (SEAM-02 representation codes): a sealed record.
+const SEALED_SUITE: u32 = 0x0202;
 
 fn ns() -> NamespaceScope {
     NamespaceScope {
@@ -580,6 +582,35 @@ async fn s43c1_census_refuses_a_malformed_row_another_namespace_and_no_time() {
         store.opens.load(Ordering::SeqCst),
         opened,
         "no snapshot opened"
+    );
+}
+
+/// DENY (C1 review M1): a sealed record with no `key_ref` (sealed before PR-B, or a crash-recovered one-sync PUT) and
+/// no `0x26` row has an unknown key, so it is counted; one whose newest `0x26` row is v is counted; ALLOW one whose
+/// newest `0x26` row is v+1 of v's key, a plain record with no key, and a sealed one rewrapped to another key.
+#[tokio::test]
+async fn s43c1_census_counts_a_sealed_record_with_no_key_ref() {
+    let sealed = |record| {
+        let mut e = entry(record, ProtectionState::Protected, Vec::new());
+        e.representation.as_mut().unwrap().encryption = Some(ReprTag {
+            code: SEALED_SUITE,
+            version: 1,
+        });
+        e
+    };
+    let store = Store::default()
+        .plain(&sealed(0xA1))
+        .plain(&sealed(0xA2))
+        .rewrapped(0xA2, &v())
+        .plain(&sealed(0xA3))
+        .rewrapped(0xA3, &key(0xB2, V + 1))
+        .plain(&entry(0xA4, ProtectionState::Protected, Vec::new()))
+        .plain(&sealed(0xA5))
+        .rewrapped(0xA5, &key(0xC3, V));
+    let c = census(&store).await.unwrap();
+    assert_eq!(
+        c.outstanding, 2,
+        "0xA1 (unknown key) and 0xA2 (rewrapped to v)"
     );
 }
 
