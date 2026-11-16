@@ -166,7 +166,10 @@ fn page(
 ) -> Result<Page, Refused> {
     outer.body = serde_json::to_vec(&json!({ "cursor": cursor }))
         .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
-    match dispatch.send(outer)? {
+    match dispatch.send(
+        outer,
+        "/v1/namespaces/{namespace_id}/observability/racks/stream",
+    )? {
         Routed::Ok(200, body, _) => parse_page(&body).ok_or_else(|| {
             tracing::warn!("racks stream: CP-020's page does not parse; refused");
             Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE)
