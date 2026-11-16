@@ -6,7 +6,9 @@
 //! topology_generation u64 stripe_data_length u64 fragment_length u64 member_count u32 reserved u32`, then
 //! `member_count` members `record_id[16] group_offset u64 span u32 reserved u32`, then `member_count` fragments
 //! `fragment_index u8 reserved[3] fragment_crc32c u32`, then `group_sha256[32]`, then a CRC32C over every preceding byte.
-//! No authentication tag: this slice writes raw (unencrypted) security domains only.
+//! That is v1, a raw (unencrypted) security domain's. S4.12b C2: an encrypted domain's descriptor is v2
+//! ([`STRIPE_FORMAT_V2`]), the same body then `auth_key_id[16] auth_key_version u32 reserved u32 auth_tag[48]` before the
+//! CRC32C; the codec frames the tag and the caller checks it under the SEAM-15 `manifest-auth` key.
 //!
 //! Slice 1 writes the stripe's fragments as ordinary data records (kind 1, kind-1 locators) found through their
 //! RecordDirectory rows; the kind-3 EC_FRAGMENT records, their TLV and the lane-class-4 segments of §3.12 are the next
@@ -36,6 +38,33 @@ pub const STRIPE_FRAGMENT_LEN: usize = 8;
 pub const STRIPE_TAIL_LEN: usize = 36;
 /// The most members (`k + m`) of a GF(2^8) stripe.
 pub const MAX_STRIPE_MEMBERS: usize = 255;
+/// S4.12b C2: the descriptor version of an encrypted security domain's stripe (§3.12 [ARCH]: "an authentication tag over
+/// the descriptor is appended"): the v1 body, then `auth_key_id[16] auth_key_version u32 reserved u32 auth_tag[48]`,
+/// then the CRC32C over every preceding byte. Part of StorageFormatVersion 2 (sealed stripes only).
+pub const STRIPE_FORMAT_V2: u16 = 2;
+/// The bytes v2 adds before the CRC32C.
+pub const STRIPE_AUTH_LEN: usize = 72;
+/// The tag: HMAC-SHA-384 under the domain's SEAM-15 `manifest-auth` (0x0002) working key.
+pub const STRIPE_AUTH_TAG_LEN: usize = 48;
+/// The MAC input's domain-separation label, before the signed descriptor bytes.
+pub const STRIPE_AUTH_LABEL: &[u8; 16] = b"NVSTXSTR-AUTH-v1";
+
+/// The SEAM-15 `manifest-auth` key a v2 descriptor's tag is computed under: its key ID and version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripeAuthKey {
+    pub key_id: [u8; 16],
+    pub key_version: u32,
+}
+
+/// A v2 descriptor's authentication part, as decoded: its key, its tag and the MAC input the tag must cover
+/// ([`STRIPE_AUTH_LABEL`] then every descriptor byte from the magic through the reserved word before the tag). The
+/// codec only frames it; the keyed check is the caller's (SEAM-15 owns the key, as for manifest pages).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StripeAuth {
+    pub key: StripeAuthKey,
+    pub tag: [u8; STRIPE_AUTH_TAG_LEN],
+    pub mac_input: Vec<u8>,
+}
 
 /// One member: a fragment's record and where its bytes sit in the stripe's group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,18 +212,70 @@ fn validate(d: &StripeDescriptorV1) -> Result<(), FormatError> {
     Ok(())
 }
 
-/// Encodes `d` (§3.12), after the same field rules a reader applies.
+/// Encodes `d` (§3.12), after the same field rules a reader applies: a v1 descriptor (a raw security domain's).
 ///
 /// # Errors
 /// `PF_FORMAT_UNSUPPORTED` for a descriptor a reader would refuse; `PF_LENGTH_OVERFLOW` for an overflowing length.
 pub fn encode_stripe_descriptor(d: &StripeDescriptorV1) -> Result<Vec<u8>, FormatError> {
+    let mut v = encode_body(d, STRIPE_FORMAT_V1)?;
+    let crc = crc32c(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    let len =
+        encoded_len(d.member_count()).ok_or(FormatError::LengthOverflow("stripe descriptor"))?;
+    if v.len() != len {
+        return Err(torn("stripe descriptor length"));
+    }
+    Ok(v)
+}
+
+/// S4.12b C2: encodes `d` as a v2 descriptor (an encrypted security domain's): the body, `key`, and the tag `mac`
+/// returns over the MAC input ([`STRIPE_AUTH_LABEL`] then the body and key), then the CRC32C.
+///
+/// # Errors
+/// As [`encode_stripe_descriptor`]; `PF_FORMAT_UNSUPPORTED` for a zero key ID; `mac`'s own error.
+pub fn encode_stripe_descriptor_v2<E>(
+    d: &StripeDescriptorV1,
+    key: StripeAuthKey,
+    mac: impl FnOnce(&[u8]) -> Result<[u8; STRIPE_AUTH_TAG_LEN], E>,
+) -> Result<Result<Vec<u8>, E>, FormatError> {
+    // The SEAM-15 key rule: a key is a non-zero ID and its versions start at 1, as the reader requires
+    if zero(&key.key_id) || key.key_version == 0 {
+        return Err(malformed("stripe auth key ID or version is zero"));
+    }
+    let mut v = encode_body(d, STRIPE_FORMAT_V2)?;
+    v.extend_from_slice(&key.key_id);
+    v.extend_from_slice(&key.key_version.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes());
+    let mut input = Vec::with_capacity(STRIPE_AUTH_LABEL.len().saturating_add(v.len()));
+    input.extend_from_slice(STRIPE_AUTH_LABEL);
+    input.extend_from_slice(&v);
+    let tag = match mac(&input) {
+        Ok(t) => t,
+        Err(e) => return Ok(Err(e)),
+    };
+    v.extend_from_slice(&tag);
+    let crc = crc32c(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    let len = encoded_len(d.member_count())
+        .and_then(|l| l.checked_add(STRIPE_AUTH_LEN))
+        .ok_or(FormatError::LengthOverflow("stripe descriptor"))?;
+    if v.len() != len {
+        return Err(torn("stripe descriptor length"));
+    }
+    Ok(Ok(v))
+}
+
+/// The descriptor bytes before any v2 part and the CRC: magic, `version`, fixed fields, members, fragments and group.
+fn encode_body(d: &StripeDescriptorV1, version: u16) -> Result<Vec<u8>, FormatError> {
     validate(d)?;
     let n = d.member_count();
-    let len = encoded_len(n).ok_or(FormatError::LengthOverflow("stripe descriptor"))?;
+    let len = encoded_len(n)
+        .and_then(|l| l.checked_add(STRIPE_AUTH_LEN))
+        .ok_or(FormatError::LengthOverflow("stripe descriptor"))?;
     let count = u32::try_from(n).map_err(|_| FormatError::LengthOverflow("member_count"))?;
     let mut v = Vec::with_capacity(len);
     v.extend_from_slice(&STRIPE_MAGIC);
-    v.extend_from_slice(&STRIPE_FORMAT_V1.to_le_bytes());
+    v.extend_from_slice(&version.to_le_bytes());
     v.push(d.k);
     v.push(d.m);
     v.extend_from_slice(&d.coding_scheme.to_le_bytes());
@@ -229,20 +310,35 @@ pub fn encode_stripe_descriptor(d: &StripeDescriptorV1) -> Result<Vec<u8>, Forma
         v.extend_from_slice(&f.fragment_crc32c.to_le_bytes());
     }
     v.extend_from_slice(&d.group_sha256);
-    let crc = crc32c(&v);
-    v.extend_from_slice(&crc.to_le_bytes());
-    if v.len() != len {
-        return Err(torn("stripe descriptor length"));
-    }
     Ok(v)
 }
 
-/// Decodes and fully checks a stripe descriptor (§3.12): the length its `member_count` implies (torn otherwise), the
-/// CRC32C (`PF_CHECKSUM_MISMATCH`), then every field rule (`PF_FORMAT_UNSUPPORTED`).
+/// Decodes and fully checks a v1 stripe descriptor (§3.12): the length its `member_count` implies (torn otherwise), the
+/// CRC32C (`PF_CHECKSUM_MISMATCH`), then every field rule (`PF_FORMAT_UNSUPPORTED`). S4.12b C2: a v2 (authenticated)
+/// descriptor is `PF_FORMAT_UNSUPPORTED` here, so no caller reads one without its tag; it is read only through
+/// [`decode_stripe_descriptor_authenticated`].
 ///
 /// # Errors
 /// As above.
 pub fn decode_stripe_descriptor(b: &[u8]) -> Result<StripeDescriptorV1, FormatError> {
+    match decode_stripe_descriptor_authenticated(b)? {
+        (d, None) => Ok(d),
+        (_, Some(_)) => Err(FormatError::Unsupported(
+            "an authenticated (v2) stripe descriptor read without its tag check",
+        )),
+    }
+}
+
+/// S4.12b C2: decodes and fully checks a v1 or v2 stripe descriptor, returning a v2 descriptor's [`StripeAuth`] (its
+/// key, tag and MAC input) for the caller's keyed check. The length evidence that locates the checksummed span is the
+/// `member_count` and whether the length is v1's or v2's (torn otherwise); the CRC32C is verified before every field
+/// rule, then the version must be the one the length implies.
+///
+/// # Errors
+/// As [`decode_stripe_descriptor`]; a zero auth key ID or set reserved bytes are `PF_FORMAT_UNSUPPORTED`.
+pub fn decode_stripe_descriptor_authenticated(
+    b: &[u8],
+) -> Result<(StripeDescriptorV1, Option<StripeAuth>), FormatError> {
     // only the length evidence that locates the checksummed span precedes the CRC (SEAM-04 0.2 §3.8)
     let count = b
         .get(112..116)
@@ -253,11 +349,20 @@ pub fn decode_stripe_descriptor(b: &[u8]) -> Result<StripeDescriptorV1, FormatEr
     if n > MAX_STRIPE_MEMBERS {
         return Err(torn("stripe member_count above 255"));
     }
-    let want = encoded_len(n).ok_or(torn("stripe descriptor length"))?;
-    if b.len() != want {
+    let v1_len = encoded_len(n).ok_or(torn("stripe descriptor length"))?;
+    let v2_len = v1_len
+        .checked_add(STRIPE_AUTH_LEN)
+        .ok_or(torn("stripe descriptor length"))?;
+    // the length is v1's or v2's; which one is length evidence, so anything else is torn
+    let authenticated = if b.len() == v1_len {
+        false
+    } else if b.len() == v2_len {
+        true
+    } else {
         return Err(torn("stripe descriptor length disagrees with member_count"));
-    }
-    let body_len = want
+    };
+    let body_len = b
+        .len()
         .checked_sub(4)
         .ok_or(torn("stripe descriptor length"))?;
     let (body, crc) = b.split_at(body_len);
@@ -270,9 +375,14 @@ pub fn decode_stripe_descriptor(b: &[u8]) -> Result<StripeDescriptorV1, FormatEr
     if c.arr::<8>()? != STRIPE_MAGIC {
         return Err(malformed("bad stripe descriptor magic"));
     }
-    if c.u16()? != STRIPE_FORMAT_V1 {
+    let want = if authenticated {
+        STRIPE_FORMAT_V2
+    } else {
+        STRIPE_FORMAT_V1
+    };
+    if c.u16()? != want {
         return Err(FormatError::Unsupported(
-            "unknown stripe descriptor version",
+            "unknown stripe descriptor version, or not the one its length implies",
         ));
     }
     let [k, m] = c.arr::<2>()?;
@@ -316,6 +426,33 @@ pub fn decode_stripe_descriptor(b: &[u8]) -> Result<StripeDescriptorV1, FormatEr
         });
     }
     let group_sha256 = c.arr()?;
+    let auth = if authenticated {
+        let key_id: [u8; 16] = c.arr()?;
+        let key_version = c.u32()?;
+        let reserved = c.u32()?;
+        let signed = c.at;
+        let tag: [u8; STRIPE_AUTH_TAG_LEN] = c.arr()?;
+        // SEAM-04 INV-PF-34: a key is a non-zero ID, and its versions start at 1 (a zero version names none; SEAM-15)
+        if zero(&key_id) || key_version == 0 {
+            return Err(malformed("stripe auth key ID or version is zero"));
+        }
+        if reserved != 0 {
+            return Err(malformed("stripe auth reserved bytes set"));
+        }
+        let mut mac_input = Vec::with_capacity(STRIPE_AUTH_LABEL.len().saturating_add(signed));
+        mac_input.extend_from_slice(STRIPE_AUTH_LABEL);
+        mac_input.extend_from_slice(body.get(..signed).ok_or(torn("stripe auth span"))?);
+        Some(StripeAuth {
+            key: StripeAuthKey {
+                key_id,
+                key_version,
+            },
+            tag,
+            mac_input,
+        })
+    } else {
+        None
+    };
     if c.at != body.len() {
         return Err(torn("stripe descriptor trailing bytes"));
     }
@@ -337,7 +474,7 @@ pub fn decode_stripe_descriptor(b: &[u8]) -> Result<StripeDescriptorV1, FormatEr
         group_sha256,
     };
     validate(&d)?;
-    Ok(d)
+    Ok((d, auth))
 }
 
 #[cfg(test)]

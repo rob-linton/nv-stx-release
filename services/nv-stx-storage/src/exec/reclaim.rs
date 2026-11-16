@@ -44,6 +44,7 @@ use nv_stx_object_io::pipeline::reclaim::{
 use nv_stx_object_io::pipeline::repair::{
     Marked, RepairQueue, Repaired, mark_under_protected, repair_copy, repair_member,
 };
+use nv_stx_object_io::pipeline::stripe_auth::DescriptorAuth;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{CommitId, CommitKind};
 
@@ -273,6 +274,9 @@ pub(crate) struct Reclaimer {
     /// S4.12b R1e: the engine's parity coder ([`Reclaimer::set_parity_coder`]); with the repair queue, each pass scrubs
     /// the parity of the stripes its sample names.
     coder: std::sync::OnceLock<Arc<dyn ParityCoder>>,
+    /// S4.12b C2 with the R1 fold: the engine's manifest-auth authenticator ([`Reclaimer::set_descriptor_auth`]); the
+    /// scrub checks a sealed stripe's descriptor tag with it, and without it a sealed stripe's scrub is refused.
+    descriptor_auth: std::sync::OnceLock<Arc<dyn DescriptorAuth>>,
     /// S4.12b R1e (XO M1): each allocation's scrub cursor, where its next pass's sample starts (object-io
     /// `scrub_window`); in memory, so a restart starts every allocation again from its first record.
     scrub_cursor: Mutex<HashMap<[u8; 16], usize>>,
@@ -328,6 +332,7 @@ impl Reclaimer {
             compaction: Mutex::new(AllocationPlanners::new(CompactionPolicy::default())),
             repair: std::sync::OnceLock::new(),
             coder: std::sync::OnceLock::new(),
+            descriptor_auth: std::sync::OnceLock::new(),
             scrub_cursor: Mutex::new(HashMap::new()),
             scrub_mint: std::sync::OnceLock::new(),
         }
@@ -348,6 +353,13 @@ impl Reclaimer {
     /// this call set it.
     pub(crate) fn set_parity_coder(&self, coder: Arc<dyn ParityCoder>) -> bool {
         self.coder.set(coder).is_ok()
+    }
+
+    /// S4.12b C2 with the R1 fold: the authenticator the scrub checks a sealed stripe's descriptor with (the engine's,
+    /// `GetEngine::set_descriptor_auth`). Set once; whether this call set it.
+    #[allow(dead_code)] // set beside the engine's when storage installs its manifest-auth authenticator (C2b-2)
+    pub(crate) fn set_descriptor_auth(&self, auth: Arc<dyn DescriptorAuth>) -> bool {
+        self.descriptor_auth.set(auth).is_ok()
     }
 
     /// Puts every allocation's planner under compaction policy `policy`, each bucket full (tests).
@@ -727,8 +739,17 @@ impl Reclaimer {
                         scrubbed.push(t.stripe);
                         let scope = MetadataScope::for_maintenance(&ctx, deadline());
                         match scrub_stripe(
-                            md, store, &scope, coder, queue, &origin, &reads, t.bucket, &t.key,
+                            md,
+                            store,
+                            &scope,
+                            coder,
+                            queue,
+                            &origin,
+                            &reads,
+                            t.bucket,
+                            &t.key,
                             t.stripe,
+                            self.descriptor_auth.get().map(|a| &**a),
                         )
                         .await
                         {
