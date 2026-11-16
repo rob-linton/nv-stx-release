@@ -39,6 +39,9 @@ pub(crate) enum Authority {
     Node,
     /// A console (`--authority console`).
     Console,
+    /// The cluster: a node's `agent.mgmt.cluster` listener (`--authority cluster`, S4.21), reached over the node
+    /// transport.
+    Cluster,
     /// An S3 endpoint of the node's lb (SigV4).
     S3,
     /// Nothing: an offline or local effect with no route.
@@ -430,7 +433,8 @@ fn transports() -> Vec<TransportDoc> {
             "agent.mgmt",
             "the node's management listener over TLS pinned by --ca-file (the node's MK certificate); --endpoint and \
              --ca-file are needed unless a profile supplies them; the token is read from --token-file or the profile's \
-             token file",
+             token file. A command of authority cluster reaches the node's agent.mgmt.cluster listener the same way \
+             (--authority cluster, its endpoint, the node's MK file until a cluster certificate exists)",
             NODE_OPTIONS,
         ),
         doc(
