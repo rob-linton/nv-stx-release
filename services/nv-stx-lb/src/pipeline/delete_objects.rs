@@ -12,10 +12,16 @@
 //!    (`ResolveRead`, one kind `ObjectDelete` capability for the resolved generation, one unary EXEC `Dispatch`). Each
 //!    entry runs under its own `RequestId` (minted by the lb kernel), since the storage worker deduplicates dispatches
 //!    by request (SEAM-08 §3.9); the trace stays the request's (SEAM-18 INV-TEL-45: its root is the client request).
+//!    (S4.7 folder ACL slice A) Each entry sends its key's candidate folder chain and the version it names on read #2,
+//!    and is decided as a `DELETE` of that key is: `DELETE` on the object OR `FILE_DELETE_CHILD` on its parent
+//!    (SEAM-14 §3.10 L1504 [PROPOSED]), at the request's trusted-time window; a current-version entry's `ResolveRead`
+//!    carries the owner pin. A bucket that never had a folder reads and decides exactly as before.
 //! 3. The bucket gate: until one entry's decision has been accepted, a decision refusal answers the whole request.
 //!    Another owner's bucket is therefore `403 AccessDenied` and a bucket outside the endpoint's namespace `404
 //!    NoSuchBucket`, as for any request on that bucket, never a `200` listing a refusal per key. After that, a key's
-//!    refusal is its `<Error>` entry; the request is not atomic (§3.14).
+//!    refusal is its `<Error>` entry; the request is not atomic (§3.14). (S4.7 folder ACL slice A) A folder ACL deny
+//!    (SEAM-14 §3.10 L3) of an entry the product decision allowed is always that entry's own `AccessDenied`, the first
+//!    entry's included: the product layer let the caller delete in this bucket, so it passes the gate.
 //! 4. CP-021 renders `200` with the `DeleteResult` document, `Quiet` honoured.
 //!
 //! Each entry has its own deadline: the budget the request had left when its first entry started, counted again from
@@ -59,6 +65,10 @@ pub(super) struct Batch<'r, 'p> {
     pub(super) header: &'r MetaHeader,
     /// CP-021's head checks' result.
     pub(super) args: &'r DeleteArgs,
+    /// (S4.7 folder ACL slice A) The request's trusted-time window (SEAM-06 `QualifiedNow`), each entry's Windows layer's.
+    pub(super) lower_ms: u64,
+    /// See `lower_ms`.
+    pub(super) upper_ms: u64,
 }
 
 /// Why one entry was not deleted.
@@ -69,6 +79,9 @@ enum Failed {
     NotReady,
     /// Its delete, after an accepted decision.
     Delete(S3Error),
+    /// (S4.7 folder ACL slice A) The folder ACL layer denied what the product decision allowed: this entry's own
+    /// `AccessDenied`, never the bucket gate's.
+    Denied(S3Error),
 }
 
 /// The most DeleteObjects entries in flight at once after the first (the bucket gate's) entry: the lb's EXEC pool size
@@ -186,7 +199,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                 return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
             }
-            Err(Failed::Delete(e)) => results.push(Err(e)),
+            Err(Failed::Delete(e) | Failed::Denied(e)) => results.push(Err(e)),
         }
         // nv-stx2's card run (10 November 2026): 1,000 entries one after another took ~30 s (each ~32 ms of round
         // trips); the rest run ENTRY_WINDOW at a time, each on the pool's least-loaded session, answered in document order
@@ -197,7 +210,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .map(|r| match r {
                     Ok(marker) => Ok(marker),
                     Err(Failed::NotReady) => Err(S3Error::code(dep::DEP_NOT_READY)),
-                    Err(Failed::Decision(e) | Failed::Delete(e)) => Err(e),
+                    Err(Failed::Decision(e) | Failed::Delete(e) | Failed::Denied(e)) => Err(e),
                 }),
         );
         let outcomes: Vec<KeyOutcome<'_>> = doc
@@ -283,40 +296,66 @@ impl<C: MonotonicClock> Pipeline<C> {
             ..b.header.clone()
         };
         tracing::debug!(entry = %request_id.to_text(), "s3: a DeleteObjects entry");
-        let parts = authz::DecideParts {
-            endpoint: b.endpoint,
-            cluster: self.cluster,
-            op: S3OperationId::DeleteObject,
-            key: Some(key),
-            evidence: b.ev,
-            grant: b.grant,
-            restriction: b.restriction,
-            // S4.6: an entry naming a version removes it permanently, so it is decided as `DELETE ?versionId=` is:
-            // `s3:DeleteObjectVersion` (authz::action_for), never as a key DELETE
-            version_selected: entry.version.is_some(),
-            // S4.6 (SEAM-06 §3.14.2): the request's bypass header, read by CP-021, asks for the GOVERNANCE bypass on each
-            // entry naming a version, decided per entry as `DELETE ?versionId=` is
-            bypass_requested: entry.version.is_some()
-                && nv_stx_cp_021_s3::retention::bypass_governance(b.p),
-            windows: None,
-        };
         // SEAM-07 INV-S3-15: authorization per object: the entry's own decision, read at its key's policy stripe.
         // nv-stx2's card profile (10 November 2026: two serial reads per key, 41.6 ms): the entries share the PutObject
         // bucket hint, so the first entry's read #1 names the bucket and every later entry makes one read, of exactly
         // read #2's keys at its own stripe; the hint decides nothing (authz::read_policy_state_hinted)
         let refused = |code: ErrorCode| Failed::Decision(S3Error::code(code));
-        let answer = authz::read_policy_state_hinted(
-            &self.bucket_hints,
-            &self.meta,
-            &header,
-            b.ev,
-            bucket,
-            Some(key),
-            &nv_stx_metadata::lb_adapter::FolderChain::default(),
-        )
-        .await
-        .map_err(refused)?;
-        let decided = authz::decide(&parts, &answer).map_err(refused)?;
+        // (S4.7 task 3) the answer lives only until the decision, so no field it grows by (task 3's field 12) is held
+        // across the relay below, where the entry's future sits at the `large_futures` bound; (S4.7 folder ACL slice A)
+        // likewise the entry's folder ask, boxed so the future holds a pointer to it
+        let decided = {
+            // the entry's candidate folder chain and the version it names (an entry with a VersionId CP-021 refuses
+            // leaves the owner unknown; normalize_entry refuses it after the decision)
+            let (ask, too_long) = authz::folder_ask_of(
+                key,
+                delete::entry_version(entry.version.as_deref()).map(authz::FolderAsk::version_of),
+            );
+            let ask = Box::new(ask);
+            let parts = authz::DecideParts {
+                endpoint: b.endpoint,
+                cluster: self.cluster,
+                op: S3OperationId::DeleteObject,
+                key: Some(key),
+                evidence: b.ev,
+                grant: b.grant,
+                restriction: b.restriction,
+                // S4.6: an entry naming a version removes it permanently, so it is decided as `DELETE ?versionId=` is:
+                // `s3:DeleteObjectVersion` (authz::action_for), never as a key DELETE
+                version_selected: entry.version.is_some(),
+                // S4.6 (SEAM-06 §3.14.2): the request's bypass header, read by CP-021, asks for the GOVERNANCE bypass on
+                // each entry naming a version, decided per entry as `DELETE ?versionId=` is
+                bypass_requested: entry.version.is_some()
+                    && nv_stx_cp_021_s3::retention::bypass_governance(b.p),
+                // (S4.7 folder ACL slice A) the entry's Windows layer, as `DELETE /{bucket}/{key}`'s
+                windows: Some(authz::WindowsInputs {
+                    ask: &ask,
+                    too_long,
+                    lower_ms: b.lower_ms,
+                    upper_ms: b.upper_ms,
+                    access: authz::WindowsAccess::Delete,
+                }),
+            };
+            let answer = authz::read_policy_state_hinted(
+                &self.bucket_hints,
+                &self.meta,
+                &header,
+                b.ev,
+                bucket,
+                Some(key),
+                &ask,
+            )
+            .await
+            .map_err(refused)?;
+            authz::decide_marked(&parts, &answer).map_err(|r| {
+                if r.windows {
+                    // SEAM-07 INV-S3-03: the entry's AccessDenied, exactly as the product deny's renders
+                    Failed::Denied(S3Error::code(r.code))
+                } else {
+                    refused(r.code)
+                }
+            })?
+        };
         #[cfg(test)]
         self.probe
             .accepted

@@ -53,7 +53,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 /// The options of `create`; each takes a value, as `profile::parse`'s option scan assumes.
 pub(crate) const FLAGS: [&str; 3] = ["--bundle-label", "--bundle-card", "--bundle-artifact"];
 
-const USAGE: &str = "console dev bundles serves `create <ds> --bundle-label <l> [--bundle-card nd_…]… \
+pub(super) const USAGE: &str = "console dev bundles serves `create <ds> --bundle-label <l> [--bundle-card nd_…]… \
                      [--bundle-artifact sha256:…]…`, `list <ds>` and `show <ds> <seq>`";
 
 /// A `console dev bundles` command.
