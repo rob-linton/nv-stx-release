@@ -210,3 +210,50 @@ fn a_telemetry_assignment_is_written_only_over_the_generation_its_writer_read() 
     assert_eq!(e.code(), md::MD_VALUE_MALFORMED);
     assert_eq!(stored(&m), before);
 }
+
+/// Review HIGH (5a): the product store (`TikvAuthority`) refuses, before any transaction or read, every key and scan
+/// range outside the ServiceAssignment (0x0E) and TelemetryAssignment (0x11) families.
+/// - ALLOW: the two writers' keys and each family's full prefix scan (what `assign_cache` sends).
+/// - DENY: a key of a neighbour infrastructure family (0x0F TimePolicy, 0x10, 0x06 RoleBinding), the empty key, a
+///   bare family header of another family, and a scan that crosses families, runs past a family's upper bound, is
+///   empty or reversed, or starts outside both families.
+#[test]
+fn product_store_reaches_only_the_assignment_families() {
+    use nv_stx_metadata::key::{KeyBuf, strinc};
+    use nv_stx_metadata::records::service_assignment::service_assignment_prefix;
+    use nv_stx_metadata::records::telemetry_assignment::telemetry_assignment_prefix;
+    let svc = service_assignment_prefix();
+    let tel = telemetry_assignment_prefix();
+    // ALLOW
+    assert!(key_in_assignment_families(&row().encode().unwrap()));
+    assert!(key_in_assignment_families(&rack().encode().unwrap()));
+    assert!(range_in_assignment_families(&svc, &strinc(&svc).unwrap()));
+    assert!(range_in_assignment_families(&tel, &strinc(&tel).unwrap()));
+    // DENY: keys
+    for family in [0x0F_u8, 0x10, 0x06] {
+        let mut k = KeyBuf::infrastructure(family).as_bytes().to_vec();
+        k.extend_from_slice(&[0x01; 16]);
+        assert!(!key_in_assignment_families(&k), "family {family:#04x}");
+    }
+    assert!(!key_in_assignment_families(&[]));
+    // DENY: ranges
+    let past = {
+        let mut u = strinc(&svc).unwrap();
+        u.push(0);
+        u
+    };
+    let other = KeyBuf::infrastructure(0x0F).as_bytes().to_vec();
+    for (start, end) in [
+        (svc.clone(), strinc(&tel).unwrap()),
+        (svc.clone(), past),
+        (svc.clone(), svc.clone()),
+        (strinc(&svc).unwrap(), svc.clone()),
+        (other.clone(), strinc(&other).unwrap()),
+        (Vec::new(), vec![0xFF; 8]),
+    ] {
+        assert!(
+            !range_in_assignment_families(&start, &end),
+            "{start:02x?}..{end:02x?}"
+        );
+    }
+}

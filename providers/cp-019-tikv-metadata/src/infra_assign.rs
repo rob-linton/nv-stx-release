@@ -26,13 +26,14 @@ use core::future::Future;
 use nv_stx_errors::{NvStxError, md};
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::key::strinc;
 use nv_stx_metadata::records::service_assignment::{
     AssignmentState, ServiceAssignment, ServiceAssignmentKey, decode_service_assignment,
-    encode_service_assignment,
+    encode_service_assignment, service_assignment_prefix,
 };
 use nv_stx_metadata::records::telemetry_assignment::{
     Producer, TelemetryAssignment, TelemetryAssignmentKey, decode_telemetry_assignment,
-    encode_telemetry_assignment,
+    encode_telemetry_assignment, telemetry_assignment_prefix,
 };
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
@@ -148,12 +149,40 @@ pub async fn put_telemetry_assignment<S: AssignmentStore + ?Sized>(
         .await
 }
 
+/// The two infrastructure families the assignment store may touch: ServiceAssignment (0x0E) and TelemetryAssignment
+/// (0x11).
+fn assignment_prefixes() -> [Vec<u8>; 2] {
+    [service_assignment_prefix(), telemetry_assignment_prefix()]
+}
+
+fn scope_violation() -> MdError {
+    NvStxError::builder(md::MD_SCOPE_VIOLATION).build()
+}
+
+/// Whether `key` sits inside one of the two assignment families.
+pub(crate) fn key_in_assignment_families(key: &[u8]) -> bool {
+    assignment_prefixes().iter().any(|p| key.starts_with(p))
+}
+
+/// Whether `[start, end)` lies inside one assignment family: `start` in the family, `end` past `start` and no further
+/// than the family's exclusive upper bound.
+pub(crate) fn range_in_assignment_families(start: &[u8], end: &[u8]) -> bool {
+    assignment_prefixes().iter().any(|p| {
+        start.starts_with(p) && strinc(p).is_ok_and(|upper| end > start && end <= upper.as_slice())
+    })
+}
+
 impl AssignmentStore for TikvAuthority {
     async fn read_write<T, F>(&self, key: Vec<u8>, decide: F) -> Result<T, MdError>
     where
         T: Send,
         F: FnOnce(Option<&[u8]>) -> Result<(Option<Vec<u8>>, T), MdError> + Send,
     {
+        // SEAM-03 INV-MD-02: this store takes no caller scope, so it reaches only the two assignment families; any
+        // other key is refused before a transaction opens
+        if !key_in_assignment_families(&key) {
+            return Err(scope_violation());
+        }
         let active = self.gc_enter()?;
         let mut txn = self
             .client()
@@ -197,6 +226,10 @@ impl AssignmentStore for TikvAuthority {
     }
 
     async fn scan(&self, start: Vec<u8>, end: Vec<u8>, limit: u32) -> Result<ScanPairs, MdError> {
+        // SEAM-03 INV-MD-07: both bounds inside one assignment family's header, or refused before any read
+        if !range_in_assignment_families(&start, &end) {
+            return Err(scope_violation());
+        }
         // SEAM-03 INV-MD-19: one read-only snapshot at one fresh timestamp; a failure is the store's class
         let (_, mut snap) = self.snapshot_at(None).await?;
         snap.scan(start, end, limit).await
