@@ -1662,6 +1662,7 @@ fn d503_a_suspect_place_is_passed_over_but_preferred_to_an_ended_one() {
 /// node the membership routes, Joining included (C1: an absent record routes all); a re-established place takes its new
 /// node's route; when the record routes no place, every place serves (the membership read is never starved).
 #[test]
+#[cfg(feature = "provider-cp-021")]
 fn s623_m5a_meta_calls_follow_the_membership_and_fall_back_to_all_when_none_is_routed() {
     use nv_stx_metadata::records::cluster_membership::{ClusterMembership, Member, MemberState};
     let features = nv_stx_rpc::features::FeatureSet::EMPTY.with(Feature::CORE_V1);

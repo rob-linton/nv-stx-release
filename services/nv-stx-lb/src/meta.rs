@@ -358,11 +358,14 @@ pub(crate) struct MetaClient {
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
-    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start).
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start). CP-021
+    /// builds only: the membership view lives in the S3 front end.
+    #[cfg(feature = "provider-cp-021")]
     routing: Option<MetaRouting>,
 }
 
 /// S6.23 M5a: a META client's membership view and each place's storage node.
+#[cfg(feature = "provider-cp-021")]
 #[derive(Clone, Debug)]
 struct MetaRouting {
     view: std::sync::Arc<crate::membership::MembershipView>,
@@ -427,12 +430,14 @@ impl MetaClient {
                 .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
             next: std::sync::Arc::default(),
+            #[cfg(feature = "provider-cp-021")]
             routing: None,
         })
     }
 
     /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
     /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    #[cfg(feature = "provider-cp-021")]
     pub(crate) fn with_membership(
         mut self,
         view: Option<std::sync::Arc<crate::membership::MembershipView>>,
@@ -449,6 +454,7 @@ impl MetaClient {
 
     /// S6.23 M5a: place `i`'s session is now `node`'s (a re-established session); `false` when there is no place `i` or
     /// no membership.
+    #[cfg(feature = "provider-cp-021")]
     pub(crate) fn set_node(&self, i: usize, node: [u8; 16]) -> bool {
         let Some(n) = self.routing.as_ref().and_then(|r| r.nodes.get(i)) else {
             return false;
@@ -458,6 +464,7 @@ impl MetaClient {
     }
 
     /// S6.23 M5a: whether the membership routes place `i`'s node (always with no membership).
+    #[cfg(feature = "provider-cp-021")]
     fn routed(&self, i: usize) -> bool {
         let Some(r) = &self.routing else {
             return true;
@@ -466,6 +473,12 @@ impl MetaClient {
             let node = *n.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             r.view.route(&node) != crate::membership::Route::Nothing
         })
+    }
+
+    /// Without CP-021 there is no membership: every place is routed.
+    #[cfg(not(feature = "provider-cp-021"))]
+    fn routed(&self, _i: usize) -> bool {
+        true
     }
 
     /// Marks place `i`'s session lost: calls pass it over until [`MetaClient::replace`] fills it again. `false` when
