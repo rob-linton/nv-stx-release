@@ -513,10 +513,11 @@ fn a_seeded_crash_loop_finds_every_acknowledged_carrier_exactly_once() {
                 "iteration {i}: the settled segment is skipped"
             );
             // a segment with damage, quarantined records or an unverified tail is never settled (every start reports it
-            // again)
+            // again); B5-11 (pilot review M1): nor is a torn one until the storage kernel seals it
             let reported = !scan.damaged.is_empty()
                 || !scan.quarantined.is_empty()
-                || !scan.tail_unverified.is_empty();
+                || !scan.tail_unverified.is_empty()
+                || !scan.torn.is_empty();
             assert_eq!(
                 scan.scanned,
                 if reported { vec![] } else { vec![s2] },
@@ -1046,7 +1047,8 @@ fn the_tail_is_silent_only_when_the_file_ends_inside_a_span_or_is_all_zero() {
             vec![(seg, last.locator.offset)],
             "cut at {cut}"
         );
-        assert_eq!(scan.scanned, vec![seg], "cut at {cut}");
+        // B5-11 (pilot review M1): a torn segment is not settled until the storage kernel seals it
+        assert!(scan.scanned.is_empty(), "cut at {cut}");
     }
     // PRESERVE: an all-zero tail (the last record's pages never reached the medium): silent, the end of the log
     let mut img = orig.clone();

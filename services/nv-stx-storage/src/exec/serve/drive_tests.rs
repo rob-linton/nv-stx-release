@@ -1331,7 +1331,7 @@ async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_
             );
         }
         let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
-        super::note_torn_tails(&reclaim, &ctx.scope(), a0, &scan);
+        super::note_torn_tails(&reclaim, ctx.scope(), a0, &scan);
         let before = std::fs::read(&path).unwrap();
         let scopes_of = |ctx: &nv_stx_types::context::RequestContext, cap: [u8; 16]| {
             pools
