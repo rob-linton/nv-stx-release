@@ -45,13 +45,13 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
 
-use test_fixtures::{AdmissionFixture, DEV, Genesis, Scratch, genesis, pem, write_file};
+use test_fixtures::{AdmissionFixture, Genesis, Scratch, genesis, pem, write_file};
 
 /// The development genesis in `local-software` custody with pool DEKs (`tests/client_e2e.rs` `POOL`).
 const POOL: Genesis = Genesis {
     software: true,
     pool: true,
-    ..DEV
+    ..Genesis::test_default()
 };
 /// Bound on serve's start (state load, TLS inputs, bind).
 const READY_WITHIN: Duration = Duration::from_secs(30);

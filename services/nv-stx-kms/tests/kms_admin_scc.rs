@@ -94,15 +94,8 @@ use test_fixtures::{
 
 /// Genesis with version 1 revoked: a destruction request for it passes guard 1.
 const REVOKED: Genesis = Genesis {
-    k: 1,
-    n: 1,
-    store: true,
     revoke_v1: true,
-    software: false,
-    pool: false,
-    manifest_auth: false,
-    rotated: false,
-    scope: None,
+    ..Genesis::test_default()
 };
 /// [`REVOKED`] in `local-software` custody: the domain's roots under the genesis ARR, v1 and v2 each a KEK wrapped
 /// under the NRK (S4.14 CP-022).
@@ -2131,15 +2124,9 @@ fn binary_feed_client_without_a_verifier_refuses_id_revocation_feed_stale() {
 /// The `local-software` pool genesis (`src/test_fixtures.rs` `PoolFixture`): namespace A's domain and BEP, namespace B
 /// with its own domain, key and BEP, the genesis instance assigned to both; no revocation.
 const POOL: Genesis = Genesis {
-    k: 1,
-    n: 1,
-    store: true,
-    revoke_v1: false,
     software: true,
     pool: true,
-    manifest_auth: false,
-    rotated: false,
-    scope: None,
+    ..Genesis::test_default()
 };
 /// The SEAM-14 role naming the CP-023 service principal (the wire string nv-stx8's minter puts in the assertion).
 const REGISTRAR: &str = "namespace.key-domain-registrar";

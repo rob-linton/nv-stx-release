@@ -83,6 +83,19 @@
 //! marker and unchecked operation, every other family, stripe, principal or home, and every other namespace, staging or
 //! administrative key is refused.
 //!
+//! (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 3) [`ScopePurpose::IngressGroups`] is read-only
+//! and exact: point gets of infrastructure IngressGroup `0x0B` rows, each key exactly `<infrastructure> 0B ‖ group_id`
+//! with no trailing byte. Every range read, put, delete, marker and unchecked operation, every other family and every
+//! other domain is refused.
+//!
+//! (S5.8 slice 1; nv-stx5's SEAM-03 ruling of 15 November 2026, item 4) [`ScopePurpose::RoleBindingRead`] is read-only
+//! and System-scoped: point gets of the System administrative RoleBinding `0x06` rows (each key exactly `01 20 00 06 ‖
+//! binding_id`), the one typed range read of those rows (its bounds are the System `0x06` header, built by
+//! `ScopedRange::bounds` under this scope only, paged by `after` and bounded by the scan limit), and the point get of
+//! its subject's Principal `0x04` row at the system home (that exact key). A tenant's `0x06` row, any other `0x04` row
+//! or home, every write, delete, marker and unchecked operation, every other family and every namespace, staging or
+//! infrastructure key is refused. Which bindings are `Active` is the reader's question, not the gate's.
+//!
 //! (S1.18 cluster session issuer; nv-stx5's SEAM-03 rulings Q2 and Q3 of 13 November 2026) Two more purposes, each
 //! exact ([`exact_account_key`]): [`ScopePurpose::ClusterAccountLookup`] admits point gets of ProductRealm `0x03` and
 //! PrincipalByLoginName `0x05` (system scope) and Principal `0x04` and LocalCredential `0x25` (any administrative
@@ -137,9 +150,10 @@ use crate::authority::{
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
+use crate::records::ingress_group::FAMILY_INGRESS_GROUP;
 use crate::records::outbox::OutboxConsumer;
 use crate::records::role_binding::{
-    FAMILY_NAMESPACE_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
+    FAMILY_NAMESPACE_ROLE_BINDING, FAMILY_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
 
 /// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
@@ -193,6 +207,8 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
+            | ScopePurpose::RoleBindingRead
+            | ScopePurpose::IngressGroups
             | ScopePurpose::ParityScrub
             | ScopePurpose::RetireCensus
     )
@@ -330,6 +346,24 @@ pub fn family_admitted(
                     FAMILY_RECORD_DIRECTORY | FAMILY_STAGING_LEASE | FAMILY_SUPERSEDING_ENVELOPE,
                     Get | Scan
                 )
+            );
+    }
+    if purpose == ScopePurpose::IngressGroups {
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 3 (b), (c)) infrastructure
+        // IngressGroup 0x0B point gets only (`ScopeGate` pins each to one exact key); no range read, no write, no delete,
+        // no other family or domain
+        return domain == DomainClass::Infrastructure
+            && family == FAMILY_INGRESS_GROUP
+            && op == Get;
+    }
+    if purpose == ScopePurpose::RoleBindingRead {
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, nv-stx5's ruling of 15 November 2026, item 4 (b)-(d)) read only: the System
+        // RoleBinding 0x06 rows by point get and the one range read, and the subject's 0x04 by point get (`ScopeGate`
+        // pins the keys to the System header and the subject's system-home row); no write, no delete, nothing else
+        return domain == DomainClass::Administrative
+            && matches!(
+                (family, op),
+                (FAMILY_ROLE_BINDING, Get | Scan) | (FAMILY_PRINCIPAL, Get)
             );
     }
     if namespace_admin(purpose) && domain == DomainClass::Administrative {
@@ -480,7 +514,7 @@ pub struct ScopeGate {
     bindings: Vec<(Vec<u8>, BindingSeen)>,
     /// `NamespaceAuthzRead` (S4.21): the exact point-get keys besides the `0x43` rows, each with its family: the
     /// namespace's NsPolicy stripe 0, and the subject's Principal `0x04` under the scope's tenant and under the system
-    /// home.
+    /// home. `RoleBindingRead` (S5.8 slice 1): the subject's Principal `0x04` at the system home.
     authz_exact: Vec<(u8, Vec<u8>)>,
 }
 
@@ -634,6 +668,15 @@ impl ScopeGate {
                 authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
             }
         }
+        if scope.purpose() == ScopePurpose::RoleBindingRead {
+            // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (c)) the subject's system-home 0x04, built from the verified scope
+            let subject = scope.binding_subject().copied().ok_or_else(violation)?;
+            let k = PrincipalKey {
+                home: None,
+                principal: subject,
+            };
+            authz_exact.push((FAMILY_PRINCIPAL, k.encode(scope)?));
+        }
         Ok(Self {
             purpose: scope.purpose(),
             header,
@@ -770,6 +813,26 @@ impl ScopeGate {
                 .iter()
                 .any(|(f, k)| *f == family && k.as_slice() == key);
             return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, item 4 (b), (c)) a System 0x06 row by its exact key, or the subject's
+        // system-home 0x04 (that one key); a tenant's 0x06, another principal or home is refused
+        if self.purpose == ScopePurpose::RoleBindingRead {
+            let exact = match family {
+                FAMILY_ROLE_BINDING => exact_system_binding_key(key),
+                _ => self
+                    .authz_exact
+                    .iter()
+                    .any(|(f, k)| *f == family && k.as_slice() == key),
+            };
+            return if exact { Ok(()) } else { Err(violation()) };
+        }
+        // SEAM-03 INV-MD-02: (S5.8 slice 1, item 3 (b)) one group's exact infrastructure 0x0B key
+        if self.purpose == ScopePurpose::IngressGroups {
+            return if exact_ingress_group_key(key) {
+                Ok(())
+            } else {
+                Err(violation())
+            };
         }
         // SEAM-03 INV-MD-02: a grant scope reaches only its own namespace, and only the family it names
         let named = read_header(key).is_ok_and(|(h, _)| h.record_family == family);
@@ -1094,7 +1157,10 @@ impl ScopeGate {
             | ScopePurpose::RetireCensus
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row
             | ScopePurpose::AdminAudit
-            | ScopePurpose::AdminAuditSeal => Err(violation()),
+            | ScopePurpose::AdminAuditSeal
+            // (S5.8 slice 1) both read scopes write nothing
+            | ScopePurpose::RoleBindingRead
+            | ScopePurpose::IngressGroups => Err(violation()),
             ScopePurpose::FeedDelivery
                 if !self.wrote || !matches!(m.key(), PublicationMarkerKey::Standalone { .. }) =>
             {
@@ -1115,6 +1181,35 @@ pub fn refuse_grant_scope(scope: &MetadataScope) -> Result<(), MdError> {
         return Err(violation());
     }
     Ok(())
+}
+
+/// Under `IngressGroups` (S5.8 slice 1): `key` is exactly one IngressGroup `0x0B` row, `<infrastructure> 0B ‖
+/// group_id`, with nothing after the tuple, so no key names a range or prefix.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling of 15 November 2026, item 3) exact gets only
+fn exact_ingress_group_key(key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Infrastructure
+        && h.family == FAMILY_INGRESS_GROUP
+        && h.record_family == FAMILY_INGRESS_GROUP
+        && r.id().is_ok()
+        && r.finish().is_ok()
+}
+
+/// Under `RoleBindingRead` (S5.8 slice 1): `key` is exactly one System administrative RoleBinding `0x06` row, `01 20
+/// 00 06 ‖ binding_id`, with nothing after the tuple; a tenant's `0x06` key is not one.
+// SEAM-03 INV-MD-02: (nv-stx5's ruling of 15 November 2026, item 4 (b)) the System scope's rows only
+fn exact_system_binding_key(key: &[u8]) -> bool {
+    let Ok((h, mut r)) = read_header(key) else {
+        return false;
+    };
+    h.domain == DomainClass::Administrative
+        && h.admin_scope == Some(AdminScope::System)
+        && h.family == FAMILY_ROLE_BINDING
+        && h.record_family == FAMILY_ROLE_BINDING
+        && r.id().is_ok()
+        && r.finish().is_ok()
 }
 
 /// Under `ClusterSessionRead`: `key` is exactly one row of `family` (module doc). A `0x29` key is the system scope's

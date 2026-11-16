@@ -913,35 +913,13 @@ impl Case {
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
         PublishRequest {
-            tso_ordered: false,
-            ctx,
-            put: &self.put,
-            verdict: &self.verdict,
             commit_id: self.commit,
             manifest_id: self.manifest,
             receipts: &self.receipts,
-            key_refs: &[],
-            inline: None,
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,
-            quota: None,
-            chunks: &[],
-            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
-            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
-            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
-            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
-            answered: false,
-            committed_event_id: None,
-            metering_event_id: None,
-            gate: None,
-            job: None,
-            versioning: None,
-            retention: Default::default(),
-            writer: None,
-            ec: None,
-            copies: None,
-            release: None,
+            ..PublishRequest::test_default(ctx, &self.put, &self.verdict)
         }
     }
 }
