@@ -53,7 +53,8 @@
 //!   `state` is the effective one: it follows the provider unit and never claims what the node does not have (ADMIN
 //!   §3 L103; SEAM-16 owner ruling). The unit edge is the next slice.
 //! - **The view** (S2.2 task 5b): `GET …/{installation_id}` ([`view`]) answers the installation, effective and desired
-//!   state and its revision as the `ETag`.
+//!   state and its revision as the `ETag`. A plugin installation's `installed` record reads `state_reason`
+//!   `install_pending` while its create's operation has not settled ([`install_pending`]; nv-stx3's ruling M1).
 //! - **The console channel** (S2.2 task 5b): the create and the update are `channel_delegable` in group
 //!   `installations`, the view in `observe`. `console::dispatch` calls [`serve`] and [`view`] as the binding's
 //!   console delegate, after SEAM-23 §3.12 checks 6-7 put the group in the binding's effective set; the operation's
@@ -131,7 +132,7 @@ use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
     CreateRefusal, DESIRED_REMOVED, DesiredChange, INSTALLATIONS_PATH, InstallationAccepted,
     InstallationCreate, InstallationPatch, InstallationRemoved, InstallationRevoked,
-    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_INSTALLED,
+    InstallationView, REVOKE_SUFFIX, RevokeRequest, STATE_INSTALLED, STATE_REASON_INSTALL_PENDING,
     STATE_REASON_PENDING_UNIT_EDGE, STATE_REASON_RELEASE_KEPT, TEARDOWN_CANCEL, TEARDOWN_DRAIN,
     TEARDOWN_PARAM, installation_path, plugin_change_warning,
 };
@@ -749,12 +750,21 @@ fn in_flight(records: &[InstallationRecord], frames: &[Frame]) -> bool {
         latest.retain(|l| l.installation_id != r.installation_id);
         latest.push(r);
     }
-    latest.iter().any(|r| {
-        r.state == InstallationState::Activating
-            || (r.instance.is_plugin()
-                && latest_op(frames, &installation_path(&r.installation_id))
-                    .is_some_and(|o| !o.state.is_terminal()))
-    })
+    latest
+        .iter()
+        .any(|r| r.state == InstallationState::Activating || install_pending(frames, r))
+}
+
+/// Whether `latest`, an installation's latest `0x8032` record, is a plugin's `installed` record whose create operation
+/// has not settled (`running`, or `awaiting_reconciliation` until the restart reconciliation answers it): its
+/// `InstallRelease` is still pending (S2.7 3e B1). A plugin installation takes no other operation (its PATCH, removal
+/// and revoke are refused before anything is journalled), so the newest operation on its path is its create's. One
+/// rule for [`in_flight`] and the view's [`STATE_REASON_INSTALL_PENDING`] (nv-stx3's SEAM-17 ruling M1).
+fn install_pending(frames: &[Frame], latest: &InstallationRecord) -> bool {
+    latest.instance.is_plugin()
+        && latest.state == InstallationState::Installed
+        && latest_op(frames, &installation_path(&latest.installation_id))
+            .is_some_and(|o| !o.state.is_terminal())
 }
 
 /// The generation of a plugin installation's record (key 4): a plugin is never activated, so it has no generation
@@ -1228,7 +1238,9 @@ pub(crate) use nv_stx_config::provider_run::current_installation;
 /// "installed but inactive" as installed (ADMIN §5 L158), so a disabled installation counts; `activating` (not yet installed),
 /// `failed`, `removed` and `revoked` do not. An instance counts once: a replaced installation never counts beside its
 /// successor. A plugin installation (S2.7 3e B1) counts while its latest record is `installed` (its release staged,
-/// never activated: "installed but inactive"), so this is the plugin and provider count.
+/// never activated: "installed but inactive"), so this is the plugin and provider count. One whose `InstallRelease` is
+/// still pending (the view's `install_pending`) counts too: nv-stx3's ruling M1 keeps the record's write order and adds
+/// the reason to the view only, so the count follows the record.
 ///
 /// # Errors
 /// A `0x8032` frame that does not decode (A1, SEAM-19 INV-DEP-62): no count, never an invented one.
@@ -1557,6 +1569,10 @@ pub(crate) fn view(
         let removed = latest.removal.is_some();
         let state_reason = if removed {
             Some(STATE_REASON_RELEASE_KEPT.to_owned())
+        } else if install_pending(frames, latest) {
+            // nv-stx3's SEAM-17 ruling M1: the record, its audit and the 201 say installed before InstallRelease has
+            // answered; the write order stays, and the view says so until the create's operation settles
+            Some(STATE_REASON_INSTALL_PENDING.to_owned())
         } else {
             pending.then(|| STATE_REASON_PENDING_UNIT_EDGE.to_owned())
         };
@@ -2321,8 +2337,9 @@ fn revoke(p: &PackageHost, t: InstallTxn<'_>, a: &RevokeAsk<'_>) -> Result<Revok
     if latest.state == InstallationState::Removed {
         return Err(err::ERR_CONCEALED_NOT_FOUND);
     }
-    // S2.7 3e B1: a plugin installation's revoke (the version-4 record from prior state 6) needs SEAM-18's
-    // ext.installation.revoked prior_state to hold 6, which it does not yet: unsupported_feature, nothing journalled
+    // S2.7 3e B1: a plugin installation's revoke (the version-4 record from prior state 6) is a later slice (SEAM-18's
+    // InstallStateCode 6 installed exists since nv-stx3's allocation of 16 November 2026; nothing writes a plugin's
+    // revoked record yet): unsupported_feature, nothing journalled
     if latest.instance.is_plugin() {
         return Err(err::ERR_UNSUPPORTED);
     }

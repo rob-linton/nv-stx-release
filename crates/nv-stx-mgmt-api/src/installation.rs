@@ -250,6 +250,12 @@ pub const STATE_REASON_PENDING_UNIT_EDGE: &str = "pending_unit_edge";
 /// `0x8032` removal record says the same (key 22).
 pub const STATE_REASON_RELEASE_KEPT: &str = "release_kept_reclaim_pending";
 
+/// [`InstallationView::state_reason`] of a plugin installation whose `installed` record is journalled while its
+/// create's operation has not settled: the helper's `InstallRelease` has not answered yet (S2.7 3e B1; nv-stx3's
+/// SEAM-17 ruling M1 of 16 November 2026: the write order stays, the view says the release is still pending). Absent
+/// once the operation succeeded; a `failed` record supersedes the `installed` one.
+pub const STATE_REASON_INSTALL_PENDING: &str = "install_pending";
+
 /// The `?teardown=` query word of `DELETE …/{installation_id}` (SEAM-17 §3.14.3).
 pub const TEARDOWN_PARAM: &str = "teardown";
 /// `?teardown=drain`, the default.
@@ -415,8 +421,10 @@ pub struct InstallationView {
     /// `failed` only: the registered SEAM-20 code name that failed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dep_code: Option<String>,
-    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), or, for a removed
-    /// installation, that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]); absent otherwise.
+    /// Why `state` does not yet reflect `desired_state` ([`STATE_REASON_PENDING_UNIT_EDGE`]), for a removed
+    /// installation that its release files are kept ([`STATE_REASON_RELEASE_KEPT`]), or for an `installed` plugin
+    /// installation that its create's `InstallRelease` has not settled ([`STATE_REASON_INSTALL_PENDING`]); absent
+    /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_reason: Option<String>,
     /// A revoked installation's revocation floor (`0x8032` key 7, kept by its removal too); absent otherwise.

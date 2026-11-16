@@ -11,9 +11,12 @@
 //!   `target_instance`, nothing journalled or queued; a plugin expecting any generation but 0 is
 //!   `DEP_GENERATION_CONFLICT`; a refused `InstallRelease` journals the version-5 `failed` record with the helper's
 //!   code, and still nothing else is asked.
+//! - nv-stx3's ruling M1: while the create's operation has not settled the view adds `state_reason`
+//!   `install_pending` to the `installed` state; once it succeeds the reason is gone, and a `failed` record supersedes
+//!   it.
 
 use nv_stx_config::installation_record::{DesiredState, Instance, PAYLOAD_VERSION_PLUGIN};
-use nv_stx_mgmt_api::installation::STATE_INSTALLED;
+use nv_stx_mgmt_api::installation::{STATE_INSTALLED, STATE_REASON_INSTALL_PENDING};
 
 use super::*;
 
@@ -360,4 +363,81 @@ fn a_refused_plugin_install_journals_the_failed_record() {
         install_versions(&h),
         [PAYLOAD_VERSION_PLUGIN, PAYLOAD_VERSION_PLUGIN]
     );
+    // the failed record supersedes the installed one: the view reads failed with the helper's code, never pending
+    let id = json(&r)["installation_id"].as_str().unwrap().to_owned();
+    let (s, _, r) = super::updates::view(&h, &admin, &id);
+    assert_eq!(s, 200, "{r}");
+    let view = json(&r);
+    assert_eq!(
+        (&view["state"], &view["dep_code"]),
+        (
+            &serde_json::json!("failed"),
+            &serde_json::json!("DEP_ARTIFACT_DIGEST_MISMATCH")
+        ),
+        "{r}"
+    );
+    assert!(view.get("state_reason").is_none(), "{r}");
+}
+
+/// nv-stx3's SEAM-17 ruling M1 (review of #2639): the record, its audit record and the `201` say `installed` before
+/// the helper's `InstallRelease` has answered. The write order stays; while the create's operation is `running` the
+/// view (GET item, the one `view` serializer) reads state `installed` with `state_reason` `install_pending`, and the
+/// installed count already counts it (it follows the record). DENY: while it is pending another create on the node is
+/// `ERR_FAILED_PREREQUISITE`, journalling nothing. ALLOW: once `InstallRelease` executes and the operation succeeds,
+/// the view has no `state_reason` and the state is still `installed`.
+#[test]
+fn a_plugin_view_says_install_pending_until_its_operation_settles() {
+    let d = tmp("install-plugin-pending");
+    stage(&d.0);
+    // no helper yet: the worker's InstallRelease waits (up to 10 s) for an answer, so the operation stays running
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let (s, _, r) = create(&h, &admin, PLUGIN_KEY, &plugin_body(&plugin(), "0"));
+    assert_eq!(s, 201, "{r}");
+    let v = json(&r);
+    let inst = v["installation_id"].as_str().unwrap().to_owned();
+    let op = v["operation"]["id"].as_str().unwrap().to_owned();
+    let op_state = || {
+        h.packages
+            .as_ref()
+            .unwrap()
+            .operation(
+                node_principal(),
+                true,
+                &OperationId::parse_text(&op).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    // the pending window
+    let (s, _, r) = super::updates::view(&h, &admin, &inst);
+    assert_eq!(s, 200, "{r}");
+    let view = json(&r);
+    assert_eq!(view["state"], STATE_INSTALLED, "{r}");
+    assert_eq!(view["state_reason"], STATE_REASON_INSTALL_PENDING, "{r}");
+    // the view was read inside the window: the operation is still running after it
+    assert_eq!(op_state(), OperationState::Running);
+    // the count follows the record (the ruling adds the view reason only)
+    assert_eq!(installed_counts(&h, &admin), (1.into(), 1.into()));
+    // DENY: the node is in flight while the release is pending
+    let journalled = journal_frames(&h).len();
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_install_pending_0002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(detail(&r), "ERR_FAILED_PREREQUISITE", "{r}");
+    assert_eq!(journal_frames(&h).len(), journalled);
+    // ALLOW: InstallRelease executes, the operation succeeds, and the reason is gone
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
+    assert_eq!(helper.verbs(), ["install_release"]);
+    let (s, _, r) = super::updates::view(&h, &admin, &inst);
+    assert_eq!(s, 200, "{r}");
+    let view = json(&r);
+    assert_eq!(view["state"], STATE_INSTALLED, "{r}");
+    assert!(view.get("state_reason").is_none(), "{r}");
+    assert_eq!(installed_counts(&h, &admin), (1.into(), 1.into()));
 }

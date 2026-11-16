@@ -578,7 +578,7 @@
       "InstallationView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice); revision the number of the installation's journal records, also the ETag \"r<revision>\"",
+        "description": "GET /v1/system/plugin-installations/{installation_id} (S2.2 task 5b, code first): nv-stx-mgmt-api `installation::InstallationView`. state is the effective state (SEAM-19 §3.17's record state, which follows the provider unit); desired_state the one the operator recorded; state_reason pending_unit_edge while the effective state has not followed it (the unit edge is a later slice), or install_pending while an installed plugin installation's create has not settled; revision the number of the installation's journal records, also the ETag \"r<revision>\"",
         "required": ["installation_id", "artifact_digest", "generation", "state", "desired_state", "revision"],
         "properties": {
           "installation_id": { "type": "string", "pattern": "^in_[0-9a-hjkmnp-tv-z]{26}$" },
@@ -589,7 +589,7 @@
           "desired_state": { "type": "string", "enum": ["enabled", "disabled", "removed"], "description": "removed once the installation is removed (S2.2 task 5d-a)" },
           "revision": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
           "dep_code": { "type": "string", "description": "failed only: the registered SEAM-20 code name that failed it" },
-          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a)" },
+          "state_reason": { "type": "string", "enum": ["pending_unit_edge", "release_kept_reclaim_pending", "install_pending"], "description": "pending_unit_edge while the effective state has not followed the desired one; release_kept_reclaim_pending for a removed installation whose release directory and active link are kept until a later slice reclaims them (S2.2 task 5d-a); install_pending for an installed plugin installation while its create's operation has not settled (the helper's InstallRelease has not answered; S2.7 3e B1), absent once it succeeded" },
           "revocation_floor": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "A revoked installation's revocation floor (0x8032 key 7, kept by its removal too): a release of its scope installs again only at a manifest security_version at or above it; absent otherwise" },
           "reason": { "type": "string", "minLength": 1, "description": "A revoked installation's reason, exactly as its revoke received it (0x8032 key 25: 1..256 bytes of UTF-8 without a Unicode Cc or Cf character); absent otherwise, and after its removal" }
         }
