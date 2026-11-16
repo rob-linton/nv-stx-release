@@ -6,6 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test support; SEAM-01 §3.11 allows these in tests
 
 use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -22,14 +23,14 @@ use nv_stx_package::{
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
 use serde_json::{Value, json};
 
-pub const NOW: u64 = 1_793_491_200;
-pub const REV: &str = "0123456789abcdef0123456789abcdef01234567";
-pub const RUSTC: &str = "rustc 1.98.1 (48a229cea 2026-09-01)";
-pub const REPO: &str = "https://nv-stx.invalid/test/source.git";
-pub const SHIM: &[u8] = b"shim library bytes (a test payload, never loaded)\n";
-pub const PINS: &[u8] = b"[profile]\nname = \"dev-bf3-b3220-doca-3_5_0098\"\n";
+pub(crate) const NOW: u64 = 1_793_491_200;
+pub(crate) const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+pub(crate) const RUSTC: &str = "rustc 1.98.1 (48a229cea 2026-09-01)";
+pub(crate) const REPO: &str = "https://nv-stx.invalid/test/source.git";
+pub(crate) const SHIM: &[u8] = b"shim library bytes (a test payload, never loaded)\n";
+pub(crate) const PINS: &[u8] = b"[profile]\nname = \"dev-bf3-b3220-doca-3_5_0098\"\n";
 
-pub fn manifest(name: &str, kind: &str) -> ArtifactManifest {
+pub(crate) fn manifest(name: &str, kind: &str) -> ArtifactManifest {
     serde_json::from_value(json!({
         "schema": "nv-stx.artifact.v1", "artifact_kind": kind, "name": name, "version": "0.1.0",
         "release_id": "nvidia-shim-0.1.0", "publisher": {"id": "test-publisher", "display": "shim test"},
@@ -48,24 +49,24 @@ pub fn manifest(name: &str, kind: &str) -> ArtifactManifest {
     .unwrap()
 }
 
-pub struct Keys {
-    pub publisher: Ed25519KeyPair,
-    pub builder: Ed25519KeyPair,
+pub(crate) struct Keys {
+    pub(crate) publisher: Ed25519KeyPair,
+    pub(crate) builder: Ed25519KeyPair,
 }
 
-pub fn keys() -> Keys {
+pub(crate) fn keys() -> Keys {
     Keys {
         publisher: Ed25519KeyPair::from_seed_unchecked(&sha256(b"shim test publisher")).unwrap(),
         builder: Ed25519KeyPair::from_seed_unchecked(&sha256(b"shim test builder")).unwrap(),
     }
 }
 
-pub fn key_json(id: &str, pk: &[u8]) -> Value {
+pub(crate) fn key_json(id: &str, pk: &[u8]) -> Value {
     json!({"key_id": id, "alg": "ed25519", "public_key": b64_encode(pk),
            "fingerprint": format!("sha256:{}", nv_stx_package::digest::hex(&sha256(pk)))})
 }
 
-pub fn policy(k: &Keys) -> TrustPolicy {
+pub(crate) fn policy(k: &Keys) -> TrustPolicy {
     let p = json!({
         "schema": "nv-stx.trust-policy.v1", "policy_class": "fixture", "generation": 7, "roots": [],
         "publishers": [{"publisher_id": "test-publisher", "keys": [key_json("fixture-test-publisher", k.publisher.public_key().as_ref())],
@@ -79,14 +80,14 @@ pub fn policy(k: &Keys) -> TrustPolicy {
     TrustPolicy::from_json(&serde_json::to_vec(&p).unwrap()).unwrap()
 }
 
-pub fn envelope(t: &str, body: &[u8], id: &str, kp: &Ed25519KeyPair) -> Vec<u8> {
+pub(crate) fn envelope(t: &str, body: &[u8], id: &str, kp: &Ed25519KeyPair) -> Vec<u8> {
     serde_json::to_vec(&json!({"payloadType": t, "payload": b64_encode(body),
                                "signatures": [{"keyid": id, "sig": b64_encode(kp.sign(&pae(t, body)).as_ref())}]}))
     .unwrap()
 }
 
 /// The `.nvx` of `m` shipping `files` (path, bytes); signed by `k` when given.
-pub fn build(m: ArtifactManifest, files: &[(&str, &[u8])], k: Option<&Keys>) -> Vec<u8> {
+pub(crate) fn build(m: ArtifactManifest, files: &[(&str, &[u8])], k: Option<&Keys>) -> Vec<u8> {
     let (sbom, cfg) = (b"{\"bomFormat\":\"CycloneDX\"}".to_vec(), b"{}".to_vec());
     let mut wf: Vec<WriterFile<'_>> = files
         .iter()
@@ -136,7 +137,7 @@ pub fn build(m: ArtifactManifest, files: &[(&str, &[u8])], k: Option<&Keys>) -> 
     out
 }
 
-pub fn platform() -> PlatformFacts {
+pub(crate) fn platform() -> PlatformFacts {
     PlatformFacts {
         triple: "aarch64-unknown-linux-gnu".into(),
         cpu_features: vec!["neon".into()],
@@ -150,7 +151,7 @@ pub fn platform() -> PlatformFacts {
     }
 }
 
-pub fn verify(blob: &[u8], trust: Option<&TrustPolicy>) -> Verified {
+pub(crate) fn verify(blob: &[u8], trust: Option<&TrustPolicy>) -> Verified {
     let pf = platform();
     let vp = VerificationPolicy {
         mode: match trust {
@@ -173,7 +174,7 @@ pub fn verify(blob: &[u8], trust: Option<&TrustPolicy>) -> Verified {
 
 /// The `0x8030` record the agent journals for `v` (`record_of`'s fields that `resolve` reads, from the verifier's
 /// outcome alone).
-pub fn record(v: &Verified) -> StagedArtifactRecord {
+pub(crate) fn record(v: &Verified) -> StagedArtifactRecord {
     let (mode, development_epoch) = match v.mode {
         AdmissionMode::Production => (Mode::Production, None),
         AdmissionMode::Development { epoch } => (Mode::Development, Some(epoch.get())),
@@ -205,13 +206,13 @@ pub fn record(v: &Verified) -> StagedArtifactRecord {
     }
 }
 
-pub struct Tmp(pub PathBuf);
+pub(crate) struct Tmp(pub(crate) PathBuf);
 impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-pub fn tmp(tag: &str) -> Tmp {
+pub(crate) fn tmp(tag: &str) -> Tmp {
     let p = std::env::temp_dir().join(format!("nvstx-admitted-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
@@ -219,15 +220,17 @@ pub fn tmp(tag: &str) -> Tmp {
 }
 
 /// Lays out `v`'s files under `<root>/<name>/<release_id>/` as the helper's InstallRelease does (each file's bytes
-/// from `files`); returns the release directory.
-pub fn install(root: &Path, v: &Verified, files: &[(&str, &[u8])]) -> PathBuf {
+/// from `files`, mode 0644 whatever the umask, as the helper writes a native-dependency's files); returns the release
+/// directory.
+pub(crate) fn install(root: &Path, v: &Verified, files: &[(&str, &[u8])]) -> PathBuf {
     let dir = root.join(&v.manifest.name).join(&v.manifest.release_id);
     for (p, b) in files {
         let f = dir.join(p);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(f, b).unwrap();
+        std::fs::write(&f, b).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     dir
 }
 
-pub const FILES: [(&str, &[u8]); 2] = [(SHIM_LIBRARY, SHIM), (VENDOR_PINS, PINS)];
+pub(crate) const FILES: [(&str, &[u8]); 2] = [(SHIM_LIBRARY, SHIM), (VENDOR_PINS, PINS)];
