@@ -970,8 +970,9 @@ fn binding_created_ok(b: &proto::ExtBindingCreated) -> Result<(), AuditCodecErro
 
 /// `ExtBindingEnabled` and `ExtBindingDisabled` (S2.7 task 3 slice 3): the binding and installation IDs (16 bytes, not
 /// all-zero), the release digest (32 bytes, not all-zero), a state before of 1..=6 (R22's codes), a state after in
-/// `to` (enabled: 1 `Pending` or 2 `Active`; disabled: 3 `Draining`, 4 `Cancelling` or 6 `Disabled`), and both
-/// generations at least 1. Nothing else.
+/// `to` (enabled: 1 `Pending` or 2 `Active`; disabled: 3 `Draining`, 4 `Cancelling`, 5 `Suspended` (a suspended
+/// binding the owner disabled keeps its host suspension, #2685 L1) or 6 `Disabled`), and both generations at least 1.
+/// Nothing else.
 fn binding_changed_ok(
     (binding, installation, release): (&[u8], &[u8], &[u8]),
     (from, to): (u32, u32),
@@ -1570,7 +1571,7 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             (&b.binding_id, &b.installation_id, &b.release_digest),
             (b.from_state, b.to_state),
             (b.binding_generation, b.binding_set_generation),
-            &[3, 4, 6],
+            &[3, 4, 5, 6],
         ),
         Details::ExtInstallationFailed(c) => {
             installation_change_ok(c)?;

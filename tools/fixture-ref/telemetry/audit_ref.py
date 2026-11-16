@@ -711,12 +711,13 @@ def validate_member(name, m):
         need(m.get("effective_state", 0) in (1, 2), "details.effective_state")
     elif name in ("ext_binding_enabled", "ext_binding_disabled"):
         # S2.7 task 3 slice 3: the created shape with the states before (1..=6) and after (enabled: Pending 1 or Active
-        # 2; disabled: Draining 3, Cancelling 4 or Disabled 6) and both generations (>= 1)
+        # 2; disabled: Draining 3, Cancelling 4, Suspended 5 (#2685 L1: a disable keeps a host suspension) or Disabled
+        # 6) and both generations (>= 1)
         need(id16(m.get("binding_id", b"")), "details.binding_id")
         need(id16(m.get("installation_id", b"")), "details.installation_id")
         need(digest32(m.get("release_digest", b"")), "details.release_digest")
         need(1 <= m.get("from_state", 0) <= 6, "details.from_state")
-        to = (1, 2) if name == "ext_binding_enabled" else (3, 4, 6)
+        to = (1, 2) if name == "ext_binding_enabled" else (3, 4, 5, 6)
         need(m.get("to_state", 0) in to, "details.to_state")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("binding_set_generation", 0) >= 1, "details.binding_set_generation")

@@ -1928,7 +1928,8 @@ fn s27c_a_malformed_binding_change_is_refused_before_any_grant() {
 }
 
 /// S2.7 task 3 slice 3: the enable and disable events pass the SEAM-18 codec (encode, then decode with every field
-/// rule) under their registered kinds, with their route's action and the states and generations as given.
+/// rule) under their registered kinds, with their route's action and the states and generations as given. (#2685 L1,
+/// review HIGH) A disable of a suspended binding, which stays Suspended, passes too, so its route is served.
 #[test]
 fn s27c_both_change_events_pass_the_audit_codec() {
     use nv_stx_cp_019_tikv_metadata::plugin_binding::ChangeAudit;
@@ -1959,11 +1960,12 @@ fn s27c_both_change_events_pass_the_audit_codec() {
         release_digest: vec![0xD1; 32],
         ..Default::default()
     };
-    for (change, from, to, kind, action) in [
+    for (change, from, to, wrong_to, kind, action) in [
         (
             plugin_binding::Change::Enable,
             EffectiveState::Disabled,
             EffectiveState::Active,
+            EffectiveState::Disabled,
             nv_stx_telemetry::audit::kinds::EXT_BINDING_ENABLED,
             108,
         ),
@@ -1971,6 +1973,15 @@ fn s27c_both_change_events_pass_the_audit_codec() {
             plugin_binding::Change::Disable,
             EffectiveState::Active,
             EffectiveState::Disabled,
+            EffectiveState::Active,
+            nv_stx_telemetry::audit::kinds::EXT_BINDING_DISABLED,
+            109,
+        ),
+        (
+            plugin_binding::Change::Disable,
+            EffectiveState::Suspended,
+            EffectiveState::Suspended,
+            EffectiveState::Active,
             nv_stx_telemetry::audit::kinds::EXT_BINDING_DISABLED,
             109,
         ),
@@ -2005,8 +2016,9 @@ fn s27c_both_change_events_pass_the_audit_codec() {
             other => panic!("{other:?}"),
         };
         assert_eq!(got, (from as u32, to as u32, 3, 5));
-        // DENY: the other kind's state after is refused by the codec (an enable never lands Disabled)
-        let wrong = ChangeAudit { to: from, ..a };
+        // DENY: the other kind's state after is refused by the codec (an enable never lands Disabled, a disable never
+        // lands Active)
+        let wrong = ChangeAudit { to: wrong_to, ..a };
         assert!(nv_stx_telemetry::audit::encode(&e.event(&wrong)).is_err());
     }
 }
