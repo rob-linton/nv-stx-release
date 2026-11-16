@@ -547,11 +547,15 @@ fn reclaim_scope(
 ) -> Option<StoreScope> {
     let s = ctx.scope();
     let a = allocation_of(allocations, *s.tenant.as_bytes(), *s.namespace.as_bytes())?;
+    // SEAM-14 INV-AUZ-13: (S4.12b M3, owner nv-stx7's ruling M1) a scrub context's relocation scope carries the repair ops only,
+    // never RECLAIM, so its pool refuses every unlink (sweep, orphan, compaction source) whatever the caller does
+    let scrub = ctx.operation() == nv_stx_kernel::authority::op::PARITY_SCRUB;
     // SEAM-11 INV-TOP-12: no write reaches a pool through a placement the kernel did not validate
-    let ops = if a.gate.current().is_ok() {
-        nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS
-    } else {
-        StoreOps::RECLAIM
+    let ops = match (a.gate.current().is_ok(), scrub) {
+        (true, false) => nv_stx_object_io::pipeline::reclaim::COMPACTION_OPS,
+        (true, true) => nv_stx_object_io::pipeline::reclaim::REPAIR_OPS,
+        (false, false) => StoreOps::RECLAIM,
+        (false, true) => StoreOps::READ,
     };
     scope_of(a, ctx, capability, ops)
 }
@@ -2093,11 +2097,48 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // S4.12 slice 1: the GET engine rebuilds a lost erasure-coded record with the injected coder
         if let Some(ec) = &self.ec {
             engine.set_parity_coder(Arc::clone(&ec.coder));
+            // S4.12b R1a: a degraded GET offers a lost data member to the queue the reclaimer's passes repair from
+            let queue = Arc::new(nv_stx_object_io::pipeline::repair::RepairQueue::new());
+            engine.set_repair_queue(Arc::clone(&queue));
+            self.reclaim.set_repair_queue(queue);
+            // S4.12b R1e: the reclaimer's parity scrub re-encodes a lost parity member with the same coder
+            self.reclaim.set_parity_coder(Arc::clone(&ec.coder));
+            // S4.12b M3: and scrubs every namespace with pools, noted by a request or not, under the kernel's scrub
+            // context (a storage with no admitted cluster mints none: only noted namespaces are scrubbed)
+            if let Some(cluster) = self.cluster {
+                let mut seeds: Vec<NamespaceScope> = Vec::new();
+                for a in pools.iter().flat_map(|p| p.allocations.iter()) {
+                    if let (Ok(tenant), Ok(namespace)) = (
+                        nv_stx_types::id::TenantId::from_bytes(a.tenant),
+                        nv_stx_types::id::NamespaceId::from_bytes(a.namespace),
+                    ) {
+                        let scope = NamespaceScope { tenant, namespace };
+                        if !seeds.contains(&scope) {
+                            seeds.push(scope);
+                        }
+                    }
+                }
+                self.reclaim.set_scrub_mint(Box::new(HostScrubMint {
+                    live: HostGrantLive {
+                        reads: ExecReads::new(self.meta.clone(), self.source.stand_ins()),
+                        local: self.service,
+                        admitted: self.admitted.clone(),
+                    },
+                    cluster,
+                    seeds,
+                }));
+            } else {
+                tracing::warn!(
+                    "exec: no admitted cluster; the parity scrub covers only noted namespaces"
+                );
+            }
         }
         // S4.12b C2b-2: a sealed stripe's tagged descriptor is verified under its domain's manifest-auth key; without
         // an authenticator a sealed stripe is refused before any byte
         if let Some(auth) = &self.descriptor_auth {
             engine.set_descriptor_auth(Arc::clone(auth));
+            // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
+            self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
@@ -2291,6 +2332,78 @@ impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::outbox_scan::Grant
                 .await
                 .map(|l| Box::new(l) as Box<dyn nv_stx_kernel::authority::LiveAuthority + Send>)
                 .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())
+        })
+    }
+}
+
+/// S4.12b M3 (XO ruling option A; SEAM-14 owner nv-stx7's ruling, 16 November 2026): the reclaimer's scrub mint over
+/// this node's namespaces with pools. Each mint reads the namespace's live view now (`ExecReads::recovery_live`, no
+/// bucket, as the committed feed's grants do) and asks the kernel for its read-only scrub context
+/// (`mint_scrub_context`) under this instance's own admission and admitted cluster, with a fresh capability; a view not
+/// read or a refused mint is logged (namespace, code) and skips the namespace this pass.
+struct HostScrubMint<T> {
+    live: HostGrantLive<T>,
+    cluster: nv_stx_types::id::ClusterId,
+    seeds: Vec<NamespaceScope>,
+}
+
+impl<T: GuardStandIns + Clone + Send + Sync + 'static> super::reclaim::ScrubMint
+    for HostScrubMint<T>
+{
+    fn seeds(&self) -> Vec<NamespaceScope> {
+        self.seeds.clone()
+    }
+
+    fn mint(&self, scope: NamespaceScope) -> super::reclaim::ScrubMinted<'_> {
+        use nv_stx_types::id::IdEntropy;
+        Box::pin(async move {
+            let local = self.live.local;
+            let live = match self
+                .live
+                .reads
+                .recovery_live(local, &*self.live.admitted, scope, &[])
+                .await
+            {
+                Ok(l) => l,
+                Err(f) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        code = %f.error.code(),
+                        "exec: no scrub context this pass (the live view was not read)"
+                    );
+                    return None;
+                }
+            };
+            let mut entropy = super::entropy::OsEntropy::new();
+            let (mut request, mut cap) = ([0u8; 16], [0u8; 16]);
+            entropy.fill(&mut request).ok()?;
+            entropy.fill(&mut cap).ok()?;
+            let request = nv_stx_types::id::RequestId::from_bytes(request).ok()?;
+            let deadline = nv_stx_errors::Deadline::after(
+                std::time::Instant::now(),
+                std::time::Duration::from_secs(10),
+            );
+            match nv_stx_kernel::authority::mint_scrub_context(
+                &live,
+                &local,
+                scope,
+                self.cluster,
+                request,
+                deadline,
+            ) {
+                Ok(ctx) => Some(super::reclaim::ScrubSpace {
+                    ctx,
+                    capability: cap,
+                }),
+                Err(e) => {
+                    tracing::warn!(
+                        namespace = %scope.namespace,
+                        error = ?e,
+                        "exec: the kernel refused this pass's scrub context"
+                    );
+                    None
+                }
+            }
         })
     }
 }
