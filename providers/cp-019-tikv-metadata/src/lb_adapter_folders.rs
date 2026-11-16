@@ -165,7 +165,7 @@ pub(super) async fn read_folders<P: PolicySnapshot>(
     let descriptor_id = descriptor_of(nearest)?;
     let principal = match caller {
         FolderCaller::Credential(credential) => caller_principal(snap, scope, credential).await?,
-        // SEAM-14 §3.16: storage's own read of the source version; never a request field
+        // per SEAM-14 §3.16: storage's own read of the source version; never a request field
         FolderCaller::Principal(p) => p,
     };
     let descriptor_key = SecurityDescriptorKey {
