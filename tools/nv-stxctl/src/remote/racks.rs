@@ -261,7 +261,7 @@ pub(crate) fn snapshot_table(body: &[u8], now_ms: Option<u64>) -> Option<String>
             "BASELINE-AGE".into(),
             baseline_age(v.get("generated_at"), clock, now_ms),
         ],
-        // SEAM-18 L107: the fast channel is shown apart from the baseline; this command reads only the reliable view
+        // L107 (SEAM-18): the fast channel is shown apart from the baseline; this command reads only the reliable view
         [
             "FAST-CHANNEL".into(),
             "not read (racks snapshot reads the reliable 1 Hz baseline only)".into(),
@@ -296,7 +296,7 @@ pub(crate) fn snapshot_table(body: &[u8], now_ms: Option<u64>) -> Option<String>
         s.push('\n');
         s.push_str(&columns(["MISSING-COLLECTOR"], missing));
     }
-    // SEAM-18 L107: every edge keeps its own rate; nothing here adds rates across edges or channels
+    // L107 (SEAM-18): every edge keeps its own rate; nothing here adds rates across edges or channels
     let edges: Vec<[String; 10]> = view
         .get("edges")
         .and_then(Value::as_array)
@@ -716,7 +716,7 @@ pub(crate) fn watch(
     err: &mut impl Write,
 ) -> u8 {
     let deadline = Instant::now() + Duration::from_secs(duration_s);
-    // SEAM-18 L107: the token goes only in the Authorization header; the path holds the checked namespace alone
+    // L107 (SEAM-18): the token goes only in the Authorization header; the path holds the checked namespace alone
     let req = match get_request(&stream_path(namespace), host, token, USER_AGENT) {
         Ok(q) => q,
         Err(e) => {
