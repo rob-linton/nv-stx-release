@@ -577,7 +577,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&set),
         slots,
         ReadConfig {
@@ -637,11 +637,15 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
 /// The published rows of a [`Mem`] as a read-snapshot source (the sealer's double opens no snapshot): each snapshot
 /// copies the committed rows at open and reads them through the SEAM-03 §3.7b key builder, which refuses a key outside
 /// the snapshot's scope, as CP-019's `read_snapshot` does.
-struct Snaps(Mem);
+/// S4.12b C3: called on every snapshot read (a test watches what the GET engine holds while it plans).
+type SnapProbe = Arc<dyn Fn() + Send + Sync>;
+
+struct Snaps(Mem, Option<SnapProbe>);
 
 struct Snap {
     scope: MetadataScope,
     rows: std::collections::BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    probe: Option<SnapProbe>,
 }
 
 impl ReadSnapshot for Snap {
@@ -655,6 +659,9 @@ impl ReadSnapshot for Snap {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if let Some(probe) = &self.probe {
+            probe();
+        }
         let out = snapshot_key::<R>(&self.scope, k, std::time::Instant::now()).and_then(|key| {
             self.rows
                 .get(&key)
@@ -679,6 +686,7 @@ impl SnapshotSource for Snaps {
         let snap = snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
             scope,
             rows: self.0.rows.lock().unwrap().clone(),
+            probe: self.1.clone(),
         });
         std::future::ready(snap)
     }

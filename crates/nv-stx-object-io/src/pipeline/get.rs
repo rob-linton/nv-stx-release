@@ -1971,7 +1971,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.ended = true;
             return Ok(session);
         }
-        let opener = self.opener.get().cloned();
+        // S4.12b C3: borrowed, so a GET of unencrypted records clones no opener (cloned per sealed window only)
+        let opener = self.opener.get();
         // S4.12b R1c: the host's repair queue, with the object the GET's copies belong to
         #[cfg(feature = "ec-provisional")]
         let copy_repair = self.repair.get().map(|q| {
@@ -1990,7 +1991,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             .map(|(((p, store_scope), degraded), alternates)| {
                 // planning marks a record sealed only when the engine holds an opener (`expected_from_directory`)
                 let opener = if p.sealed {
-                    Some(opener.clone().ok_or(GetError::Internal)?)
+                    Some(Arc::clone(opener.ok_or(GetError::Internal)?))
                 } else {
                     None
                 };
@@ -2503,7 +2504,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             return Err(GetError::Internal);
         }
         #[cfg(feature = "ec-provisional")]
-        let mut stripes = ec::StripeCache::new(self.descriptor_auth.get().cloned());
+        // S4.12b C3: borrowed from the engine, so a plan clones no authenticator
+        let mut stripes = ec::StripeCache::new(self.descriptor_auth.get().map(|a| &**a));
         for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let entry = entry
