@@ -577,7 +577,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
     )
     .unwrap();
     let engine = GetEngine::start(
-        Snaps(md),
+        Snaps(md, None),
         Arc::clone(&set),
         slots,
         ReadConfig {
@@ -637,11 +637,15 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
 /// The published rows of a [`Mem`] as a read-snapshot source (the sealer's double opens no snapshot): each snapshot
 /// copies the committed rows at open and reads them through the SEAM-03 §3.7b key builder, which refuses a key outside
 /// the snapshot's scope, as CP-019's `read_snapshot` does.
-struct Snaps(Mem);
+/// S4.12b C3: called on every snapshot read (a test watches what the GET engine holds while it plans).
+type SnapProbe = Arc<dyn Fn() + Send + Sync>;
+
+struct Snaps(Mem, Option<SnapProbe>);
 
 struct Snap {
     scope: MetadataScope,
     rows: std::collections::BTreeMap<Vec<u8>, (u64, Vec<u8>)>,
+    probe: Option<SnapProbe>,
 }
 
 impl ReadSnapshot for Snap {
@@ -655,6 +659,9 @@ impl ReadSnapshot for Snap {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        if let Some(probe) = &self.probe {
+            probe();
+        }
         let out = snapshot_key::<R>(&self.scope, k, std::time::Instant::now()).and_then(|key| {
             self.rows
                 .get(&key)
@@ -679,6 +686,7 @@ impl SnapshotSource for Snaps {
         let snap = snapshot_scope(scope, None, std::time::Instant::now()).map(|scope| Snap {
             scope,
             rows: self.0.rows.lock().unwrap().clone(),
+            probe: self.1.clone(),
         });
         std::future::ready(snap)
     }
@@ -1156,6 +1164,271 @@ async fn c0b_a_namespace_whose_scan_quarantined_a_region_keeps_its_row_less_reco
             assert!(
                 records.iter().any(|r| !on.contains(r)),
                 "not held: row-less records are unlinked"
+            );
+        }
+    }
+}
+
+/// S1.19 B5-11 (SEAM-04 §3.19 step 3, XO ruling option (a) of 16 November 2026), on a real CP-014 pool through the
+/// product's start hand-off (`note_torn_tails`) and the reclaimer's pass (`Reclaimer::seal_torn`). A 3 MiB PUT (three
+/// 1 MiB records on one segment) is written, the "crash" drops the store, and the segment is cut 128 bytes into its last
+/// record (past its record ID); the pool is reopened and scanned as the start scans it. Either way the tail waits until a
+/// request notes its namespace, and the first two records read back after the pass. ALLOW: never published (no row
+/// names the torn record): one pass truncates and seals the segment at the cut. DENY: published (its RecordDirectory
+/// entry names the torn offset): corruption, nothing cut (the file is byte-identical), the segment held (never
+/// reclaimed).
+#[cfg(feature = "data-path")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn b5_11_a_torn_tail_no_row_names_is_sealed_at_the_cut_and_a_named_one_is_kept_and_held() {
+    use crate::exec::reclaim::{Reclaimer, TornRun};
+    for referenced in [false, true] {
+        let ids = Arc::new(SegIds(AtomicU64::new(0)));
+        let tag = if referenced { "b511-ref" } else { "b511-free" };
+        let (p0, a0) = ([0xB5; 16], [0xC5; 16]);
+        let (root, s0) = real_pool(tag, p0, a0, &ids);
+        let pools = vec![PoolData {
+            id: p0,
+            allocations: vec![allocation(a0)],
+            placement: None,
+        }];
+        let ctx = ctx();
+        let body = vec![0x5Bu8; 3 << 20];
+        let req = put_req(body.len() as u64, b"b511");
+        let md = Mem::default();
+        // the GET engine's own snapshot source holds the same published rows (the double is not shared)
+        let md_get = Mem::default();
+        let receipts: Vec<DurabilityReceipt> = {
+            let set = Arc::new(DriveSet::new(vec![s0], DriveConfig::GENERIC).unwrap());
+            set.bind_allocation(a0, p0).unwrap();
+            let scopes = write_scopes(&pools, &ctx, CAP).unwrap();
+            let home = scopes[0].1.clone();
+            let limits = EngineLimits {
+                record_size: 1 << 20,
+                ..EngineLimits::DEFAULT
+            };
+            let mut s = PutSession::begin(
+                &ctx,
+                &*set,
+                home,
+                &req,
+                &limits,
+                StagingLeaseId::from_bytes([0x45; 16]).unwrap(),
+            )
+            .unwrap();
+            let mut rids = Ids(0xB5, 0);
+            s.write(&body, &mut rids).await.unwrap();
+            let ready = s.finish().unwrap();
+            if referenced {
+                let sha = *ready.sha256();
+                let verdict = ready
+                    .verdict(
+                        CommitId::from_bytes([0x61; 16]).unwrap(),
+                        [0x5A; 16],
+                        body.len() as u64,
+                        &sha,
+                    )
+                    .unwrap();
+                for m in [&md, &md_get] {
+                    publish(
+                        m,
+                        &PublishRequest {
+                            retention:
+                                nv_stx_object_io::pipeline::publication::RetentionJudgement::InTransaction(
+                                    None,
+                                ),
+                            receipts: ready.receipts(),
+                            inline: ready.inline(),
+                            etag: b"\"e\"".to_vec(),
+                            committed_at_ns: 1,
+                            ..publish_request_default(&ctx, &req, &verdict)
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            ready.receipts().to_vec()
+        };
+        assert_eq!(receipts.len(), 3, "harness: three records");
+        let last = receipts[2].locator;
+        assert!(
+            receipts
+                .iter()
+                .all(|r| r.locator.segment_id == last.segment_id),
+            "harness: one segment"
+        );
+        let path = root.0.join(nv_stx_cp_014_xfs_store::lane::segment_path(
+            &a0,
+            &last.segment_id,
+        ));
+        // the crash: the last record's bytes past its first 128 were never synced
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(last.offset + 128).unwrap();
+        drop(f);
+        // the restart: the pool reopened from disk and scanned as the start scans it
+        let s1 = open_store(&root.0, p0, &ids, 1 << 26);
+        let read = store_scope_only(&pools[0], &ctx);
+        let scan = s1.scan_object_meta_bounded(&read).unwrap();
+        assert!(
+            scan.torn
+                .iter()
+                .any(|t| t.segment_id == last.segment_id && t.offset == last.offset),
+            "harness: the start scan reports the tear at the last record: {:?}",
+            scan.torn
+        );
+        let set = Arc::new(DriveSet::new(vec![s1], DriveConfig::GENERIC).unwrap());
+        set.bind_allocation(a0, p0).unwrap();
+        // the window before the first pass seals (XO, 17 November 2026): a GET of the key never returns the torn
+        // bytes as an object. Unpublished, the key has no row (absent); published, the GET reads the cut record and
+        // fails before the whole body is delivered (fail closed)
+        {
+            let slots = nv_stx_kernel::resources::buffers::HostPool::new(
+                nv_stx_kernel::resources::buffers::PoolConfig {
+                    slots: 8,
+                    slot_bytes: crate::pools::GET_SLOT_BYTES,
+                    align: 64,
+                },
+            )
+            .unwrap();
+            let engine = GetEngine::start(
+                Snaps(md_get, None),
+                Arc::clone(&set),
+                slots,
+                ReadConfig {
+                    read_workers: 2,
+                    verify_workers: 2,
+                    decode_workers: 1,
+                    depth: 4,
+                    max_streams: 2,
+                    readahead: 2,
+                    respawn: nv_stx_object_io::pipeline::stage::DEFAULT_RESPAWN,
+                },
+            );
+            let got = engine
+                .get(
+                    Arc::clone(&ctx),
+                    &GetRequest {
+                        bucket: req.bucket,
+                        key: req.key.clone(),
+                        version: VersionSelector::Current,
+                        range: Option::<ByteRange>::None.into(),
+                    },
+                    read_scopes(&pools, &ctx, CAP).unwrap(),
+                    ExecutionGeneration::new(1).unwrap(),
+                )
+                .await;
+            let (mut bytes, mut failed) = (0usize, false);
+            match got {
+                // refused at open (absent, or the cut record found first): fail closed
+                Err(_) => failed = true,
+                Ok(mut g) => {
+                    while let Some(item) = g.next().await {
+                        match item {
+                            Ok(v) => bytes += v.view().len(),
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                failed && bytes < body.len(),
+                "the window: a GET never returns the torn object ({bytes} bytes, failed {failed})"
+            );
+        }
+        let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+        super::note_torn_tails(&reclaim, ctx.scope(), a0, &scan);
+        let before = std::fs::read(&path).unwrap();
+        let scopes_of = |ctx: &nv_stx_types::context::RequestContext, cap: [u8; 16]| {
+            pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::store_scope(&p.allocations, ctx, cap, StoreOps::RECLAIM)?,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        // no request has noted the namespace: no RECLAIM scope yet, so the tail waits and nothing is cut
+        assert_eq!(
+            reclaim.seal_torn(&md, &*set, &scopes_of).await,
+            TornRun {
+                waiting: 1,
+                ..TornRun::default()
+            }
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "nothing cut while it waits"
+        );
+        reclaim.note(&ctx, CAP);
+        let run = reclaim.seal_torn(&md, &*set, &scopes_of).await;
+        if referenced {
+            assert_eq!(
+                run,
+                TornRun {
+                    referenced: 1,
+                    ..TornRun::default()
+                },
+                "DENY: a torn offset a RecordDirectory entry names is corruption"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "DENY: the bytes are kept"
+            );
+            assert!(
+                reclaim.is_held(&last.segment_id),
+                "DENY: the segment is never reclaimed"
+            );
+        } else {
+            assert_eq!(
+                run,
+                TornRun {
+                    sealed: 1,
+                    ..TornRun::default()
+                },
+                "ALLOW: a torn tail no row names is sealed"
+            );
+            assert!(!reclaim.is_held(&last.segment_id));
+            let bytes = std::fs::read(&path).unwrap();
+            let block = nv_stx_format::segment::decode_seal_block(&bytes[bytes.len() - 4096..])
+                .unwrap_or_else(|e| {
+                    panic!("ALLOW: the segment does not end with a seal block: {e:?}")
+                });
+            assert_eq!(
+                block.seal_index_offset, last.offset,
+                "ALLOW: truncated at the torn record's start and sealed there"
+            );
+        }
+        // each tail is handled once
+        assert_eq!(
+            reclaim.seal_torn(&md, &*set, &scopes_of).await,
+            TornRun::default()
+        );
+        // the whole records read back either way
+        for r in &receipts[..2] {
+            let mut buf = vec![0u8; 1 << 20];
+            let back = set
+                .read_record(
+                    &read,
+                    ReadRequest {
+                        record_id: r.record_id,
+                        security_domain: r.security_domain,
+                        locator: r.locator,
+                        range: None,
+                    },
+                    &mut buf,
+                )
+                .await
+                .unwrap();
+            assert!(
+                back.payload.iter().all(|b| *b == 0x5B),
+                "a whole record reads back"
             );
         }
     }

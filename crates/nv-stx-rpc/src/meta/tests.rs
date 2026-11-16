@@ -304,6 +304,96 @@ fn response_bounds_and_a_foreign_body_put_back() {
     );
 }
 
+/// S4.20 slice 1, method 7 `AppendMeterCheckpoint` (OD-RPC-19 (a); feature bit 14).
+/// - ALLOW: bit 14 negotiated and required, a body at the one-frame bound.
+/// - DENY: bit 14 not negotiated, or negotiated but not declared required (`RequiredFeatureUnknown`); one byte over the
+///   bound and an empty body (`Length`); another method's body under method 7 (`BodyMismatch`).
+/// - The answer: taken at its bound and refused one over it, and an empty answer is refused (an answer always holds a
+///   member).
+#[test]
+fn s420_append_meter_checkpoint_needs_bit_14_and_one_frame() {
+    let with14 = negotiated().with(Feature::META_METER_CHECKPOINT);
+    let meter = |len: usize, required: FeatureSet| {
+        let mut e = envelope(
+            method::APPEND_METER_CHECKPOINT,
+            Req::AppendMeterCheckpoint(vec![1; len]),
+        );
+        e.required = Some(required.into());
+        e
+    };
+    // ALLOW
+    let e = meter(MAX_APPEND_METER_CHECKPOINT, with14);
+    assert!(matches!(
+        validate_meta_envelope(&e, with14),
+        Ok(MetaRequest::AppendMeterCheckpoint(b)) if b.len() == MAX_APPEND_METER_CHECKPOINT
+    ));
+    // the one-frame bound sits inside the default frame body with room for the envelope
+    let encoded = prost::Message::encoded_len(&e);
+    assert!(encoded <= crate::exec::FRAME_BODY_MAX as usize, "{encoded}");
+    // DENY: no bit 14 negotiated (the lb required it, storage never offered it)
+    assert_eq!(
+        validate_meta_envelope(&meter(64, with14), negotiated()).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: negotiated, but the envelope does not declare it required
+    assert_eq!(
+        validate_meta_envelope(&meter(64, negotiated()), with14).map_err(ExecError::name),
+        Err("RequiredFeatureUnknown")
+    );
+    // DENY: oversize and empty
+    assert_eq!(
+        validate_meta_envelope(&meter(MAX_APPEND_METER_CHECKPOINT + 1, with14), with14)
+            .map_err(ExecError::name),
+        Err("Length")
+    );
+    assert_eq!(
+        validate_meta_envelope(&meter(0, with14), with14).map_err(ExecError::name),
+        Err("Length")
+    );
+    // DENY: a ListBuckets body under method 7
+    let mut e = envelope(
+        method::APPEND_METER_CHECKPOINT,
+        Req::ListBuckets(vec![1; 8]),
+    );
+    e.required = Some(with14.into());
+    assert_eq!(
+        validate_meta_envelope(&e, with14).map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    // the answer
+    let resp = |b| ResponseEnvelope {
+        status: 0,
+        error: None,
+        required: None,
+        body: Some(b),
+    };
+    let m = method::APPEND_METER_CHECKPOINT;
+    assert!(
+        take_response_body(
+            &mut resp(Resp::AppendMeterCheckpointAnswer(vec![1; MAX_METER_ANSWER])),
+            m
+        )
+        .is_ok()
+    );
+    for len in [0, MAX_METER_ANSWER + 1] {
+        assert_eq!(
+            take_response_body(
+                &mut resp(Resp::AppendMeterCheckpointAnswer(vec![1; len])),
+                m
+            )
+            .map_err(ExecError::name),
+            Err("Length"),
+            "{len}"
+        );
+    }
+    // a PolicyStateAnswer is never read as a meter answer (the encoder's old fall-through)
+    assert_eq!(
+        take_response_body(&mut resp(Resp::PolicyStateAnswer(vec![1; 4])), m)
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+}
+
 // ---- SEAM-08 0.11 §3.28 "The status of a C2 failure" (CT-RPC-51, unit half) ----
 //
 // The oracle is this literal table, written from the seam text and SEAM-20 §3.3's kind list, never from

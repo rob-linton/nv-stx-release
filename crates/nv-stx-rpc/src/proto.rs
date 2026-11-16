@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -401,9 +401,13 @@ pub mod envelope {
         /// EXEC 5 (operator q44 R-E, feature bit 19).
         #[prost(message, tag = "27")]
         BindRelayPool(super::exec::BindRelayPool),
+        /// META 7 (S4.20 slice 1; feature bit 14 `meta.meter-checkpoint`): `nvstx.md.lb.v1.AppendMeterCheckpointRequest`,
+        /// encoded; one frame (OD-RPC-19 (a)).
+        #[prost(bytes = "vec", tag = "28")]
+        AppendMeterCheckpoint(Vec<u8>),
         /// META 14 (S6.23 M5a, bed only): the ClusterMembership `0x22` key the lb reads (`nv_stx_metadata::records::
         /// cluster_membership::cluster_membership_key`), its bytes.
-        #[prost(bytes = "vec", tag = "28")]
+        #[prost(bytes = "vec", tag = "29")]
         ReadClusterMembership(Vec<u8>),
     }
 
@@ -423,6 +427,9 @@ pub mod envelope {
                 Body::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
                 Body::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
                 Body::BindRelayPool(b) => f.debug_tuple("BindRelayPool").field(b).finish(),
+                Body::AppendMeterCheckpoint(b) => {
+                    write!(f, "AppendMeterCheckpoint({} bytes)", b.len())
+                }
                 Body::ReadClusterMembership(b) => {
                     write!(f, "ReadClusterMembership({} bytes)", b.len())
                 }
@@ -446,7 +453,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -488,9 +495,12 @@ pub mod response_envelope {
         /// META 13 (pilot multipart listing): `nvstx.md.lb.v1.ListPartsAnswer`, encoded.
         #[prost(bytes = "vec", tag = "25")]
         ListPartsAnswer(Vec<u8>),
+        /// META 7 (S4.20 slice 1; feature bit 14): `nvstx.md.lb.v1.AppendMeterCheckpointAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "26")]
+        AppendMeterCheckpointAnswer(Vec<u8>),
         /// META 14 (S6.23 M5a, bed only): the stored ClusterMembership `0x22` value (SEAM-03's §3.5 header and body,
         /// `encode_cluster_membership`); empty when no record exists.
-        #[prost(bytes = "vec", tag = "26")]
+        #[prost(bytes = "vec", tag = "27")]
         ClusterMembership(Vec<u8>),
     }
 
@@ -508,6 +518,9 @@ pub mod response_envelope {
                 Body::ListBucketsAnswer(b) => write!(f, "ListBucketsAnswer({} bytes)", b.len()),
                 Body::ListUploadsAnswer(b) => write!(f, "ListUploadsAnswer({} bytes)", b.len()),
                 Body::ListPartsAnswer(b) => write!(f, "ListPartsAnswer({} bytes)", b.len()),
+                Body::AppendMeterCheckpointAnswer(b) => {
+                    write!(f, "AppendMeterCheckpointAnswer({} bytes)", b.len())
+                }
                 Body::ClusterMembership(b) => write!(f, "ClusterMembership({} bytes)", b.len()),
             }
         }
