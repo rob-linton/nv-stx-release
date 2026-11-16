@@ -1968,6 +1968,82 @@ impl XfsStore {
         )
     }
 
+    /// The owner of segment `segment_id` of `scope`'s allocation as its on-disk header names it, checked against the
+    /// scope (INV-PF-09), refusing a segment a lane of this process writes (recovery acts only on a log a crash left).
+    fn recovery_owner(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+    ) -> Result<SegmentOwner, PfError> {
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        {
+            let map = self.lanes.lock().map_err(|_| poisoned_lock())?;
+            for (k, l) in map.iter() {
+                if k.allocation == alloc
+                    && l.lock().map_err(|_| poisoned_lock())?.header().segment_id == *segment_id
+                {
+                    return Err(mismatch());
+                }
+            }
+        }
+        let scan = scan_segment(self.root.as_fd(), &alloc, segment_id, self.reg.as_ref())?;
+        if scan.header.tenant_id != *scope.tenant.as_bytes()
+            || scan.header.namespace_id != *scope.namespace.as_bytes()
+        {
+            return Err(mismatch());
+        }
+        Ok(self.owner(scope, scan.header.security_domain_id))
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 "Torn tail as absent"): the unverified `record_id` of the torn record at `offset` of
+    /// segment `segment_id` (the start scan's [`ScanStop`]), the key of the storage kernel's RecordDirectory check
+    /// before it truncates; `None` when the bytes hold none ([`crate::lane::torn_record_id_at`]).
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without READ, an allocation that does not match its `ALLOC.desc`, a segment of
+    /// another tenant or namespace or one a lane of this process writes; the segment open's errors.
+    pub fn torn_record_id(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+        offset: u64,
+    ) -> Result<Option<RecordId>, PfError> {
+        scope.ops.check(StoreOps::READ)?;
+        let owner = self.recovery_owner(scope, segment_id)?;
+        let id = crate::lane::torn_record_id_at(self.root.as_fd(), segment_id, &owner, offset)?;
+        Ok(id.and_then(|b| RecordId::from_bytes(b).ok()))
+    }
+
+    /// S1.19 B5-11 (SEAM-04 §3.19 step 3, CT-PF-12): truncates segment `segment_id`, open and torn at `cut` (the start
+    /// scan's [`ScanStop`]), to its last complete record and seals it there ([`crate::lane::seal_torn_segment`]). The
+    /// seal index record's ID is a fresh CSPRNG `Id128` (INV-PF-34). The storage kernel calls it only for a torn offset
+    /// no live RecordDirectory entry references.
+    ///
+    /// # Errors
+    /// `PF_OWNERSHIP_MISMATCH` for a scope without RECLAIM (the truncation is destructive, INV-PF-21), an allocation that
+    /// does not match its `ALLOC.desc`, a segment of another tenant or namespace or one a lane of this process writes;
+    /// then [`crate::lane::seal_torn_segment`]'s errors.
+    pub fn seal_torn_tail(
+        &self,
+        scope: &StoreScope,
+        segment_id: &[u8; 16],
+        cut: u64,
+    ) -> Result<crate::lane::TornSeal, PfError> {
+        // SEAM-04 INV-PF-21: a destructive call needs the kernel's RECLAIM scope
+        scope.ops.check(StoreOps::RECLAIM)?;
+        let owner = self.recovery_owner(scope, segment_id)?;
+        let id = self.ids.segment_id()?;
+        Ok(crate::lane::seal_torn_segment(
+            self.root.as_fd(),
+            segment_id,
+            &owner,
+            cut,
+            self.reg.as_ref(),
+            id,
+        )?)
+    }
+
     /// (S4.3, WP-D3-03 task 2) [`EncodedStore::relocate`], synchronously.
     ///
     /// Before any write: the scope must grant RELOCATE (and READ and WRITE, which the read and write paths check), the
