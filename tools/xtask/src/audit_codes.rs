@@ -111,6 +111,9 @@ pub const CODES: &[(u32, &str)] = &[
     (104, "system.console_bindings.credentials_renew"),
     // S5.5 (WP-D4-05): the XO's number register, 15 November 2026 (102 went to S4.21)
     (105, "local.development.requalify"),
+    // 106-109 are on open PR branches or plugin-binding routes; S2.12 takes 110 (XO 15 Nov 22:1x):
+    // POST /local/v1/audit/external-evidence on agent.admin.local, not a registry row
+    (110, "local.audit.external_evidence.create"),
     // WP-D3-14 task 5 (S4.14): POST /v1/system/kms/unseal-shares; 106-115 are taken on main or open PR branches
     // (16 November 2026)
     (116, "system.kms.unseal_shares.create"),

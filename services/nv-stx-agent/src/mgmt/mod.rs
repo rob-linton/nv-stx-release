@@ -49,6 +49,8 @@ pub(crate) mod kms_launch;
 pub(crate) mod kms_relay;
 // WP-D3-14 task 5: POST /v1/system/kms/unseal-shares, one officer share to this KMS card's sealed nv-stx-kms
 pub(crate) mod kms_unseal;
+// Ruling R14 (SEAM-19 §3.11 step 8): the agent's copy of each role launch's token, so its restart adopts the role
+pub(crate) mod launch_copy;
 pub(crate) mod listener;
 pub(crate) mod local;
 // Storage launch token: the storage card launches nv-stx-storage and holds each launch's instance token (SEAM-19 §3.7)

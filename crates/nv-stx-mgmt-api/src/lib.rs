@@ -26,6 +26,8 @@ pub mod discovery;
 pub mod dispatch;
 /// The node's administrative event stream (SEAM-17 §3.12 Evidence row): `GET /v1/events`, `text/event-stream`.
 pub mod events;
+/// The `0x0043` ExternalEvidence host-journal payload codec (S2.12; SEAM-17 §3.18.7, §3.13.1).
+pub mod external_evidence;
 pub mod footprint;
 pub mod generated;
 pub mod health;

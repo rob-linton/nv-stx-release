@@ -1983,6 +1983,21 @@ pub(crate) fn problem_body_reconciled(
                             "{\"mode\":\"not_required\"} or {\"mode\":\"required\",\"deadline_s\":1 or more}"
                                 .to_owned()
                         }
+                        // S2.12: the external-evidence import (agent.admin.local); `params.item` names the item
+                        "items" => "1-16 evidence items".to_owned(),
+                        "items.original_source" => "\"os\" or \"ssh\"".to_owned(),
+                        "items.original_time" => {
+                            "YYYY-MM-DDTHH:MM:SS.sssZ, after 1970 and at most 5 s ahead of the card's clock"
+                                .to_owned()
+                        }
+                        "items.dev_session" => "a DevSessionId (ds_...)".to_owned(),
+                        "items.card" => "this node's NodeId (nd_...)".to_owned(),
+                        "items.action" => "\"inspect\" or \"restart\"".to_owned(),
+                        "items.command" => "1-256 bytes of printable ASCII".to_owned(),
+                        "items.body" => {
+                            "1-16384 bytes of text: no control character but tab, line feed and carriage return"
+                                .to_owned()
+                        }
                         // WP-D3-22 task 3: a sink-document path's rule comes from its SEAM-18 owner crate
                         _ => nv_stx_telemetry::export::sink::field_constraint(f)
                             .unwrap_or("1-64 bytes of [a-z0-9._-], starting with a letter or digit")

@@ -276,6 +276,20 @@ impl SupervisorScc {
         *self.launch.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Whether the role behind the socket is the launch carrying `token`: one fresh SCC session's `Hello`, its
+    /// `HelloAck` checked against `token` as the KMS role (`scc::check_hello_ack`, constant-time token match), then
+    /// closed. The agent's start adopts a running role only on `Ok` (`super::kms_launch`); nothing else is sent.
+    ///
+    /// # Errors
+    /// The dial failed, the role did not answer, or its `HelloAck` was refused (the text names why, never a token).
+    pub(crate) fn proves(&self, token: &InstanceToken) -> Result<(), String> {
+        let conn = nv_stx_net::bind::connect_unix_seqpacket(&self.socket, SCC_TIMEOUT)
+            .map_err(|e| format!("the supervisor socket was not reached: {e:?}"))?;
+        scc::SccSession::open(Dialled(conn), token, scc::Role::Kms)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether a launch is held (the tests' view of the launch state).
     #[cfg(test)]
     pub(crate) fn holds_launch(&self) -> bool {
