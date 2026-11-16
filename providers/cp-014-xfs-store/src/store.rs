@@ -2197,13 +2197,21 @@ impl XfsStore {
                 scratch.header().cloned().ok_or_else(mismatch)
             });
             match prefix {
-                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs
+                // SEAM-04 INV-PF-20: the same ID keeps its kind, representation, length, lease and TLVs. SEAM-04
+                // INV-PF-18 (S4.12b R1c, XO MAJOR of 16 November 2026): SEGMENT_BINDING is physical (the segment's own
+                // ID, set by the store, never in the AAD), so it is left out on both sides; every other TLV still
+                // compares byte for byte, in order
                 Ok(h) => {
+                    let logical = |t: &&Tlv| t.typ != nv_stx_format::record::TLV_SEGMENT_BINDING;
                     if h.kind != rec.kind
                         || Representation::of(&h) != rec.representation
                         || h.logical_length != rec.logical_length
                         || h.staging_lease_id != *rec.staging_lease.as_bytes()
-                        || h.tlvs.as_slice() != rec.tlvs
+                        || !h
+                            .tlvs
+                            .iter()
+                            .filter(logical)
+                            .eq(rec.tlvs.iter().filter(logical))
                     {
                         return Err(mismatch());
                     }
