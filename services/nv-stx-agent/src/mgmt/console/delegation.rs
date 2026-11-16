@@ -32,7 +32,10 @@
 //!   9. a mutation carries an `operation_key` (`ERR_IDEMPOTENCY_KEY_REQUIRED`): every §3.13 op, and every node route
 //!      other than `GET` and `HEAD`; a `dev.*` read is exempt, and a key it carries is ignored.
 //!
-//!   A node route that passes is dispatched by [`super::dispatch`] (step 10) as the binding's console delegate.
+//!   A node route that passes is dispatched by [`super::dispatch`] (step 10) as the binding's console delegate. Its
+//!   refusal is [`route_refusal`]: an unknown outcome carries `ReconcileRef::ChannelOperation`, converted from the
+//!   route's own idempotency reference over the `operation_key` (nv-stx3's SEAM-23 ruling R33); no other refusal
+//!   carries a reference.
 //!
 //!   `con.desired_state.put` (WP-D1-01 T5) also needs `channel.desired-state-receipt` negotiated on this session
 //!   (check 6, `CON_ACTION_NOT_DELEGATED` otherwise) and is served by [`super::desired::accept_receipt`];
@@ -62,11 +65,12 @@ use nv_stx_console_proto::envelope::{
 };
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_console_proto::receipt::DesiredStatePut;
-use nv_stx_errors::map::problem::http_status_for;
+use nv_stx_errors::map::problem::{ProblemReconcile, http_status_for};
 use nv_stx_errors::map::rpc::ErrorStatus;
-use nv_stx_errors::{ErrorCode, con, err, registry};
+use nv_stx_errors::{Effect, ErrorCode, ReconcileRef, con, err, registry};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_mgmt_api::route::{self, ChannelGroup};
+use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, RequestId};
 use tokio::time::Instant;
 
@@ -426,6 +430,62 @@ pub(crate) fn refusal(request_id: RequestId, code: ErrorCode) -> ChannelResponse
         body: BodyDescriptor::Empty,
         critical_keys: Vec::new(),
     }
+}
+
+/// The refusal RESPONSE of `request_id` for a delegated node route's refusal (step 10, every route through
+/// [`super::dispatch`]): [`refusal`]'s fields, plus the channel's reconcile reference when the outcome is unknown
+/// (nv-stx3's SEAM-23 ruling R33, SEAM-20 co-owner agreeing): see [`channel_reconcile`].
+pub(crate) fn route_refusal(
+    request_id: RequestId,
+    code: ErrorCode,
+    reconcile: Option<&ProblemReconcile>,
+    artifact: Option<&ArtifactDigest>,
+) -> ChannelResponse {
+    let mut r = refusal(request_id, code);
+    if let Some(e) = r.error.as_mut() {
+        e.reconcile = channel_reconcile(request_id, code, reconcile, artifact).map(|c| c.to_wire());
+    }
+    r
+}
+
+/// The channel's reconcile reference for a route's refusal `code` that carried `reconcile` (ruling R33):
+///
+/// - only when `code`'s effect is `unknown`; a known-outcome refusal carries none (rule 4);
+/// - only from the route's own `idempotency` reference, whose key is the request's `operation_key` (dispatch passes
+///   it as the route's `Idempotency-Key`): it becomes SEAM-20 `ReconcileRef::ChannelOperation` (wire kind 6) with
+///   the SAME fingerprint, never recomputed and never rendered from the key alone (rules 1, 2);
+/// - `artifact_digest` is the one artifact digest the request names, when it names one (rule 3).
+///
+/// Any other reference kind (a `request` one names the `request_id`, which R33 forbids as the channel identity) gives
+/// none, logged.
+fn channel_reconcile(
+    request_id: RequestId,
+    code: ErrorCode,
+    reconcile: Option<&ProblemReconcile>,
+    artifact: Option<&ArtifactDigest>,
+) -> Option<ReconcileRef> {
+    if registry::lookup(code)?.effect() != Effect::Unknown {
+        return None;
+    }
+    let r = reconcile?;
+    let Some(key_fingerprint) = r.idempotency_fingerprint() else {
+        tracing::warn!(
+            request_id = %request_id.to_text(),
+            reconcile_kind = ?r.kind,
+            "console channel: a delegated route's outcome is unknown and its reference has no channel form"
+        );
+        return None;
+    };
+    // SEAM-20 INV-ERR-13: the unknown effect travels with the operation_key's reference; the key itself is never logged
+    tracing::warn!(
+        request_id = %request_id.to_text(),
+        idem_fp = %r.id,
+        "console channel: a delegated route's outcome is unknown; reconcile by re-issuing the same operation_key"
+    );
+    Some(ReconcileRef::ChannelOperation {
+        key_fingerprint,
+        artifact_digest: artifact.map(|d| *d.as_bytes()),
+    })
 }
 
 /// The 200 RESPONSE of `request_id` carrying `a`; `None` if it cannot be encoded.

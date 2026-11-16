@@ -46,6 +46,10 @@
 //!   delegate initiated; any other is the concealed 404.
 //! - **Bodies.** The request's inline body (at most `MAX_INLINE_BODY`); the answer's body must fit one inline body
 //!   too, else `ERR_INTERNAL` (an upload session view is far smaller).
+//! - **Refusals** (nv-stx3's SEAM-23 ruling R33): every route's refusal leaves through one place, `response_for` →
+//!   `delegation::route_refusal`. An unknown outcome whose route answered with its idempotency reference (the key is
+//!   the request's `operation_key`) carries `ReconcileRef::ChannelOperation` with that same fingerprint, and, for an
+//!   installation create, its release's artifact digest; every other refusal carries its code's fields only.
 
 use std::sync::Arc;
 
@@ -56,14 +60,15 @@ use nv_stx_console_proto::envelope::{
 };
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_mgmt_api::config::CONFIG_PATH;
+use nv_stx_mgmt_api::installation::InstallationCreate;
 use nv_stx_mgmt_api::operation::Origin;
 use nv_stx_mgmt_api::package::{STAGED_PATH, UPLOADS_PATH, UploadReservation};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_telemetry::audit::proto::ExtRemovalOrigin;
-use nv_stx_types::ArtifactKind;
 use nv_stx_types::id::{ConsoleBindingId, OperationId, PrincipalId, RequestId};
+use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
-use super::delegation::{HttpCall, refusal};
+use super::delegation::{HttpCall, refusal, route_refusal};
 use crate::mgmt::installations;
 use crate::mgmt::local::{Headers, Refusal};
 use crate::mgmt::operations::OPERATIONS_PATH;
@@ -175,12 +180,18 @@ pub(crate) async fn http(
         if call.group != ActionGroup::Installations {
             return refusal(request_id, con::CON_ACTION_NOT_DELEGATED);
         }
+        // R33 rule 3: a create names one artifact digest, its release's (the route parses the same bytes with the same
+        // type, so an unknown outcome, which comes after that parse, names this digest); the other routes name none
+        let artifact = installations::is_route(call.method, &call.path)
+            .then(|| serde_json::from_slice::<InstallationCreate>(&call.body).ok())
+            .flatten()
+            .map(|c| c.release.artifact_digest);
         let (head, body) = channel_head(call);
         let mut reader: &[u8] = &body;
         // never admin: the delegate updates only an installation its own binding created
         let answer =
             installations::serve(&mut reader, head, owner, Origin::ConsoleChannel, false, p).await;
-        return response(request_id, answer);
+        return response_for(request_id, answer, artifact.as_ref());
     }
     // S2.2 task 5c: the staged-artifact removal as the console delegate, through the local route's own serve; group
     // installations only. Never admin: the delegate removes only an artifact its own delegate uploaded, and its
@@ -324,8 +335,19 @@ fn trust(request_id: RequestId, packages: Option<&PackageHost>) -> ChannelRespon
     }
 }
 
-/// The RESPONSE of a route's answer.
+/// The RESPONSE of a route's answer, for a request that names no artifact digest.
 fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
+    response_for(request_id, a, None)
+}
+
+/// The RESPONSE of a route's answer; `artifact` is the one artifact digest the request names, if any. A refusal keeps
+/// the route's reconcile reference for [`route_refusal`] (nv-stx3's SEAM-23 ruling R33): the one place every delegated
+/// route's refusal crosses into the channel's `ErrorStatus`.
+fn response_for(
+    request_id: RequestId,
+    a: Answer,
+    artifact: Option<&ArtifactDigest>,
+) -> ChannelResponse {
     let ok = |status: u16, body: Vec<u8>, headers: Vec<(ResponseHeader, String)>| {
         if body.len() > MAX_INLINE_BODY {
             return refusal(request_id, err::ERR_INTERNAL);
@@ -372,7 +394,11 @@ fn response(request_id: RequestId, a: Answer) -> ChannelResponse {
             ],
         ),
         Answer::NoContent => ok(204, Vec::new(), Vec::new()),
-        Answer::Refused(Refusal::Problem { code: c, .. }) | Answer::RefusedWith(c, _) => code(c),
+        // SEAM-20 INV-ERR-13: an unknown outcome keeps the route's reference, as the channel's ChannelOperation
+        Answer::Refused(Refusal::Problem {
+            code: c, reconcile, ..
+        }) => route_refusal(request_id, c, reconcile.as_ref(), artifact),
+        Answer::RefusedWith(c, _) => code(c),
         Answer::Refused(Refusal::Close) => code(err::ERR_MALFORMED_MESSAGE),
         Answer::Throttled(_) => code(auz::AUZ_RATE_LIMITED),
         Answer::Unauthenticated(c) => code(c),

@@ -31,7 +31,9 @@ use nv_stx_console_proto::hello::{
     ChannelLimits, CredentialStatus, FeatureSet, HelloAck, ModeCode,
 };
 use nv_stx_console_proto::session::{CHANNEL_CONTENT_TYPE, CHANNEL_SUFFIX};
-use nv_stx_errors::{ErrorCode, con, err};
+use nv_stx_errors::map::problem::ProblemReconcile;
+use nv_stx_errors::map::rpc::WireReconcile;
+use nv_stx_errors::{Effect, ErrorCode, ReconcileRef, con, err};
 use nv_stx_identity::tls::console::ConsolePin;
 use nv_stx_mgmt_api::config::DesiredGeneration;
 use nv_stx_mgmt_api::installation::{
@@ -43,6 +45,7 @@ use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, ConsoleId, Installati
 
 use super::updates::{desired, patch};
 use super::*;
+use crate::mgmt::console::delegation::route_refusal;
 use crate::mgmt::console::dispatch::delegate_principal;
 use crate::mgmt::console::renew::RenewStore;
 use crate::mgmt::console_channel::{ChannelTarget, Close, exchange_over};
@@ -877,6 +880,182 @@ fn the_channel_and_the_local_update_share_one_revision_sequence() {
     assert_eq!(
         effective_and_desired(&h).last(),
         Some(&(InstallationState::Active, DesiredState::Enabled))
+    );
+}
+
+/// The channel's ChannelOperation fingerprint of `w` as lowercase hex, to compare with [`key_fp_hex`] (SEAM-20
+/// §3.22's formula, derived in the test, never through the agent's helper).
+fn wire_fp_hex(w: &WireReconcile) -> String {
+    w.id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// nv-stx3's SEAM-23 ruling R33, ALLOW (SEAM-20 INV-ERR-13): the console's create whose batch's `fdatasync` fails is
+/// answered `ERR_OUTCOME_UNKNOWN`, effect `unknown`, carrying `ReconcileRef::ChannelOperation` (wire kind 6) whose
+/// fingerprint is the Idempotency fingerprint of the request's `operation_key` (computed here from the SEAM-20
+/// formula) and whose artifact digest is the release the create names; the key itself is not in the RESPONSE (it used
+/// to carry no reference at all). The reconcile: after an agent restart, the same `operation_key` under a new
+/// `request_id` replays the stored 202 of the batch that did land and journals nothing.
+#[test]
+fn a_channel_create_whose_fdatasync_fails_carries_its_operation_key_reference() {
+    const KEY: &str = "ik_chan_install_unknown_01";
+    let d = tmp("chan-install-sync-unknown");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let r = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let rq = c.request(
+            HttpMethod::Post,
+            INSTALLATIONS_PATH.to_owned(),
+            ActionGroup::Installations,
+            Some(KEY),
+            None,
+            create_body(0),
+        );
+        // the fault covers this request alone (one current-thread runtime: the card's handling runs on this thread)
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                failpoint::inject(None);
+            }
+        }
+        let clear = Clear;
+        failpoint::inject(Some(failpoint::Fault::AppendSyncFails));
+        let r = c.ask(rq).await;
+        drop(clear);
+        (c, r)
+    });
+    assert_eq!(r.http_status, 500, "{r:?}");
+    refused(&r, err::ERR_OUTCOME_UNKNOWN);
+    let e = r.error.as_ref().unwrap();
+    assert_eq!(e.effect, u32::from(Effect::Unknown.to_wire()), "{r:?}");
+    let w = e
+        .reconcile
+        .as_ref()
+        .expect("an unknown outcome carries a reference");
+    assert_eq!(w.kind, 6, "ChannelOperation: {w:?}");
+    assert_eq!(
+        wire_fp_hex(w),
+        key_fp_hex(KEY),
+        "the operation_key's fingerprint"
+    );
+    assert_eq!(
+        w.digest.as_slice(),
+        provider().as_bytes(),
+        "the create's release"
+    );
+    let fp: [u8; 8] = w.id.as_slice().try_into().unwrap();
+    assert_eq!(
+        ReconcileRef::from_wire(w),
+        Some(ReconcileRef::ChannelOperation {
+            key_fingerprint: fp,
+            artifact_digest: Some(*provider().as_bytes()),
+        })
+    );
+    let bytes = r.encode().unwrap();
+    assert!(
+        !bytes.windows(KEY.len()).any(|x| x == KEY.as_bytes()),
+        "the key itself never crosses the channel"
+    );
+    drop(h);
+
+    // the restart: no helper answers, so the restart reconciliation decides nothing
+    let h = install_host(&d.0, Duration::from_millis(200));
+    let landed = installs(&h);
+    assert_eq!(landed.len(), 1, "the unacknowledged batch is on disk");
+    assert_eq!(landed[0].state, InstallationState::Activating);
+    let journalled = journal_frames(&h).len();
+    let r = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let mut rq = c.request(
+            HttpMethod::Post,
+            INSTALLATIONS_PATH.to_owned(),
+            ActionGroup::Installations,
+            Some(KEY),
+            None,
+            create_body(0),
+        );
+        // a retry is a new request: a fresh request_id, the same operation_key (SEAM-23 §3.9)
+        rq.request_id = RequestId::from_bytes([0x77; 16]).unwrap();
+        let r = c.ask(rq).await;
+        (c, r)
+    });
+    assert_eq!((r.http_status, code(&r)), (202, None), "{r:?}");
+    assert!(
+        r.headers
+            .iter()
+            .any(|(h, v)| *h == ResponseHeader::IdempotentReplayed && v == "true"),
+        "{r:?}"
+    );
+    let a: InstallationAccepted = serde_json::from_slice(r.body.bytes()).unwrap();
+    assert_eq!(a.installation_id, landed[0].installation_id);
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(installs(&h).len(), 1);
+}
+
+/// nv-stx3's SEAM-23 ruling R33, DENY: a known-outcome refusal carries no reference. Over the channel, the console's
+/// create naming an instance off the compiled list is `MGT_FIELD_INVALID`, effect `none`, with no `reconcile` and
+/// nothing journalled, though it carries an `operation_key`. In the shared refusal path itself: a known-outcome code
+/// never carries one even when a reference is handed to it, an unknown outcome with no reference gets none from the
+/// key alone, and a `request` reference (the `request_id`, never the channel identity) has no channel form.
+#[test]
+fn a_known_outcome_channel_refusal_carries_no_reconcile() {
+    let d = tmp("chan-install-known");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let before = journal_frames(&h).len();
+    let mut body: serde_json::Value = serde_json::from_slice(&create_body(0)).unwrap();
+    body["target_instance"] = "cp-999".into();
+    let body = serde_json::to_vec(&body).unwrap();
+    let groups = [ActionGroup::Observe, ActionGroup::Installations];
+    let r = session(&h, &d.0, BINDING, &groups, |mut c| async move {
+        let rq = c.request(
+            HttpMethod::Post,
+            INSTALLATIONS_PATH.to_owned(),
+            ActionGroup::Installations,
+            Some("ik_chan_install_known_01"),
+            None,
+            body,
+        );
+        let r = c.ask(rq).await;
+        (c, r)
+    });
+    refused(&r, mgt::MGT_FIELD_INVALID);
+    let e = r.error.as_ref().unwrap();
+    assert_eq!(e.effect, u32::from(Effect::None.to_wire()), "{r:?}");
+    assert_eq!(e.reconcile, None, "{r:?}");
+    assert_eq!(journal_frames(&h).len(), before);
+
+    let rq = RequestId::from_bytes([0x78; 16]).unwrap();
+    let fp = [0xa5; 8];
+    let idem = ProblemReconcile::idempotency(&fp);
+    let digest = provider();
+    for (code, reference) in [
+        (mgt::MGT_FIELD_INVALID, Some(&idem)),
+        (err::ERR_OUTCOME_UNKNOWN, None),
+        (
+            err::ERR_OUTCOME_UNKNOWN,
+            Some(&crate::mgmt::local::request_reconcile(&rq)),
+        ),
+    ] {
+        let r = route_refusal(rq, code, reference, Some(&digest));
+        refused(&r, code);
+        assert_eq!(r.error.unwrap().reconcile, None, "{code:?} {reference:?}");
+    }
+    // PRESERVE: the same shared path converts an unknown outcome's idempotency reference, fingerprint unchanged
+    let r = route_refusal(rq, err::ERR_OUTCOME_UNKNOWN, Some(&idem), None);
+    assert_eq!(
+        r.error
+            .unwrap()
+            .reconcile
+            .as_ref()
+            .and_then(ReconcileRef::from_wire),
+        Some(ReconcileRef::ChannelOperation {
+            key_fingerprint: fp,
+            artifact_digest: None,
+        })
     );
 }
 
