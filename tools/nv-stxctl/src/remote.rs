@@ -206,7 +206,7 @@ use rustls::{ClientConnection, StreamOwned};
 
 mod call;
 mod family;
-// WP-D3-14 task 5: `keys unseal-share submit --share-fd N`
+// WP-D3-14 task 5: `keys unseal-share submit --share-fd N` and the `keys unseal-share status` table
 mod unseal;
 
 /// The usage line.
@@ -247,6 +247,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      accounts create --login <login> --roles <role>[,<role>] --password-file <file> [--idempotency-key <key>]   (key generated when absent; or --password-ssm <parameter> for the file, through the profile's ssm_helper)\n          \
      accounts disable <principal_id> [--idempotency-key <key>]   (key generated when absent)\n          \
      keys unseal-share submit --share-fd <n>   (one officer share, its raw bytes on an inherited descriptor, never an argument; a KMS card, node.admin)\n          \
+     keys unseal-share status   (the KMS's seal state, threshold and held share count; a KMS card, any node role)\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
@@ -377,6 +378,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "keys unseal-share submit",
         "system.kms.unseal_shares.create",
     ),
+    ("keys unseal-share status", "system.kms.status.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
     ("index list", "namespaces.buckets.metadata_indexes.list"),
@@ -650,6 +652,9 @@ pub(crate) enum Command {
     /// `keys unseal-share submit --share-fd <n>` (WP-D3-14 task 5, [`unseal`]): `POST /v1/system/kms/unseal-shares` with
     /// the officer share read from descriptor `share_fd` when the request is built, never from argv.
     UnsealShareSubmit { share_fd: u32 },
+    /// `keys unseal-share status` (WP-D3-14 task 5): `GET /v1/system/kms/status`, the KMS's unseal progress. The table is
+    /// key/value rows STATE, HELD and THRESHOLD.
+    UnsealStatus,
     /// `me show` (S0.7 WP-M0-07 task 7): `GET /v1/me`. The table is key/value rows PRINCIPAL, LOGIN, AUDIENCE, ROLES,
     /// RESTRICTED, SESSION and EXPIRES.
     MeShow,
@@ -1385,6 +1390,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
         Command::MeShow => Some(ME_PATH.to_owned()),
+        Command::UnsealStatus => Some(nv_stx_mgmt_api::kms::STATUS_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::IndexList {
@@ -2219,6 +2225,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 share_fd: unseal::share_fd(fd)?,
             }
         }
+        (["keys", "unseal-share", "status"], None) => Command::UnsealStatus,
         (["accounts", "create"], None) => {
             let (Some(l), Some(r)) = (login, roles) else {
                 return Err(
@@ -3840,6 +3847,7 @@ pub(crate) fn run_paced(
                     Command::ConfigShow => config_table(&body),
                     Command::AccountsList => accounts_table(&body),
                     Command::MeShow => me_table(&body),
+                    Command::UnsealStatus => unseal::status_table(&body),
                     Command::Search(_) => search_table(&body),
                     Command::IndexList { .. } => index_table(&body),
                     Command::BucketVersions { .. } => versions_table(&body),

@@ -522,6 +522,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         &[Arg::req("--share-fd", "secret_fd")],
         "Submits one officer unseal share to the card's sealed KMS; its raw bytes only from an inherited descriptor.",
     ),
+    // WP-D3-14 task 5 (the SEAM-17 owner's ruling of 16 November 2026): the unseal progress, counts and seal state only
+    node(
+        "keys.unseal-share.status",
+        &["keys", "unseal-share", "status"],
+        &[R("system.kms.status.get")],
+        &[],
+        "The card's KMS unseal progress: its seal state, threshold and held share count.",
+    ),
     node(
         "me.show",
         &["me", "show"],
@@ -2281,6 +2289,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.accounts.create", "AccountView"),
     ("system.accounts.disable", "AccountView"),
     ("system.kms.unseal_shares.create", "UnsealProgressView"),
+    ("system.kms.status.get", "KmsStatusView"),
     ("system.console_bindings.create", "RegisterConsoleAccepted"),
     ("system.console_bindings.get", "ConsoleBindingView"),
     (
