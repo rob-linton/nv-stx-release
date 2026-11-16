@@ -1,6 +1,6 @@
 //! SEAM-16 CT-EXT-84 O5 (S0.2 weekly fuzz of 15 November 2026, rev 532d14d33, target `ext-worker-session`): the
 //! broker's `ConfigCallbackResponse` walkers (`read_config_options`, `read_config_field_errors`) read an INVOKE_RESULT
-//! body as prost does. The run's 15 crashes were bodies prost and `read_invoke_result` read, but the walkers refused
+//! body as prost does. The run's 16 crashes were bodies prost and `read_invoke_result` read, but the walkers refused
 //! as `Malformed`: each carried a top-level `extensions` entry (field 100) with a wire type other than LEN. prost reads
 //! a map entry's length whatever the wire type (`btree_map::merge_with_default`), as `read_invoke_result` does; the
 //! walkers skipped it by its wire type and misframed the rest of the body.
@@ -72,7 +72,7 @@ fn the_weekly_runs_o5_inputs_walk_as_prost_reads_them() {
         .map(|e| e.unwrap().path())
         .collect();
     inputs.sort();
-    assert_eq!(inputs.len(), 15, "the run's 15 crash inputs");
+    assert_eq!(inputs.len(), 16, "the run's 16 crash inputs");
     for p in inputs {
         let data = std::fs::read(&p).unwrap();
         let what = p.file_name().unwrap().to_string_lossy().into_owned();
