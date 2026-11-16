@@ -108,6 +108,12 @@ mod node_window_tests;
 // q90 Q4: the read cache, its lease and the writer's handshake, on two nodes over one metadata map
 #[cfg(all(test, feature = "bed-config-source"))]
 mod node_window_q4_tests;
+// S6.23 C1: the writer lease (MemberLease 0x21), checked at a one-sync admission and immediately before its ack; a
+// bed's only, as the window (CP-019's `bed_*_member_lease` calls)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod writer_lease;
+#[cfg(all(test, feature = "bed-config-source"))]
+mod writer_lease_tests;
 // WP-D1-07 task 5 slice 2: the object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "data-path")]
 pub(crate) mod committed_feed;
@@ -148,7 +154,8 @@ pub(crate) mod lock_fp;
 pub(crate) mod failpoint;
 #[cfg(feature = "data-path")]
 pub(crate) mod serve;
-// S4.6 slice 1: the version-lifecycle provider that decides a PutBucketVersioning (none in any build: 501)
+// S4.6: the version-lifecycle provider that decides a PutBucketVersioning and object writes (installed in default
+// and generic under `provider-version-lifecycle`; a build without it answers 501)
 #[cfg(any(test, feature = "data-path"))]
 pub(crate) mod versioning;
 // WP-D2-05 task 2 PR-2: the destination-grant writes' arguments and answer (owner-only bucket-admin ops)

@@ -4,9 +4,15 @@
 //! tooling, never packaged. Its numbers are **builder evidence, never card evidence**: CT-EXT-46 stays a real-card CT,
 //! and OD-EXT-03 (static or cdylib) stays open; this feeds it without settling it.
 //!
-//! - `provider_dispatch run [--max-batches N] [--providers null,aes,lz4] [--rev REV] [--out-dir DIR]`: prints a JSON
-//!   summary on stdout. With `--out-dir`, it also writes the raw per-batch nanoseconds to
-//!   `<provider>-<window>-<batch>-<arm>.csv`; without it, no file is written.
+//! - `provider_dispatch run [--max-batches N] [--providers null,aes,lz4] [--rev REV] [--out-dir DIR]
+//!   [--fixtures-sha256 FILE] [--evidence builder|generic-host]`: prints a JSON summary on stdout. With `--out-dir`,
+//!   it also writes the raw per-batch nanoseconds to `<provider>-<window>-<batch>-<arm>.csv`; without it, no file is
+//!   written.
+//!   - `--fixtures-sha256` (S0.8, OD-EXT-03's run on the generic profile's EC2 hardware): a run from staged binaries,
+//!     with no build tree beside them. A fixture is admitted only if its sha256 equals its line in FILE (`sha256sum`
+//!     format, written where it was built) instead of the dep-info rule; a missing line or a mismatch is NO DATA.
+//!   - `--evidence generic-host` labels the summary generic-host evidence (SEAM-16 §3.32), never card evidence.
+//!   - `cpu_pinning` reports the process's own affinity (`Cpus_allowed_list`), so a `taskset` run shows its CPU.
 //! - `provider_dispatch selftest`: checks the statistics functions against known values; exits non-zero on a
 //!   mismatch.
 //!
@@ -115,7 +121,7 @@ fn main() -> ExitCode {
 fn usage(e: &str) -> ExitCode {
     eprintln!(
         "provider_dispatch: {e}\nusage: provider_dispatch run [--max-batches N] [--providers null,aes,lz4] \
-         [--rev REV] [--out-dir DIR] | selftest"
+         [--rev REV] [--out-dir DIR] [--fixtures-sha256 FILE] [--evidence builder|generic-host] | selftest"
     );
     ExitCode::from(2)
 }
@@ -125,6 +131,10 @@ struct Options {
     providers: Vec<String>,
     rev: String,
     out_dir: Option<PathBuf>,
+    /// S0.8: the staged fixtures' sha256 lines (`<hex>  lib<name>.so`), in place of the dep-info rule.
+    fixtures_sha256: Option<PathBuf>,
+    /// S0.8: the summary's evidence label; `generic-host` for a run on the generic profile's EC2 hardware.
+    generic_host: bool,
 }
 
 impl Options {
@@ -134,6 +144,8 @@ impl Options {
             providers: vec!["null".into(), "aes".into(), "lz4".into()],
             rev: "unknown".into(),
             out_dir: None,
+            fixtures_sha256: None,
+            generic_host: false,
         };
         let mut it = a.iter();
         while let Some(flag) = it.next() {
@@ -143,6 +155,14 @@ impl Options {
                 "--providers" => o.providers = v.split(',').map(str::to_owned).collect(),
                 "--rev" => o.rev = v.clone(),
                 "--out-dir" => o.out_dir = Some(PathBuf::from(v)),
+                "--fixtures-sha256" => o.fixtures_sha256 = Some(PathBuf::from(v)),
+                "--evidence" => {
+                    o.generic_host = match v.as_str() {
+                        "builder" => false,
+                        "generic-host" => true,
+                        _ => return Err(format!("bad {flag}: builder or generic-host")),
+                    }
+                }
                 _ => return Err(format!("unknown option {flag}")),
             }
         }
@@ -166,7 +186,7 @@ impl Options {
 /// `<target>/<profile>/examples/lib<name>.so` beside this binary, checked against cargo's dep-info: the library must
 /// not be older than any source it was built from (the rule of `nv-stx-extension`'s `ct_ext_93_cabi_module.rs`). An
 /// `Err` is NO DATA.
-fn fixture(name: &str) -> Result<PathBuf, String> {
+fn fixture(name: &str, sums: Option<&Path>) -> Result<PathBuf, String> {
     let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let dir = me.parent().ok_or("current_exe has no parent")?;
     let so = dir.join(format!("lib{name}.so"));
@@ -175,6 +195,16 @@ fn fixture(name: &str) -> Result<PathBuf, String> {
             "{} is missing; build with `cargo build --release -p nv-stx-scenarios --examples`",
             so.display()
         ));
+    }
+    if let Some(sums) = sums {
+        let text = std::fs::read_to_string(sums).map_err(|e| format!("{}: {e}", sums.display()))?;
+        let bytes = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
+        staged_matches(
+            &text,
+            &format!("lib{name}.so"),
+            &hex(digest(&SHA256, &bytes).as_ref()),
+        )?;
+        return Ok(so);
     }
     let dep_info = [
         dir.join(format!("lib{name}.d")),
@@ -215,8 +245,8 @@ fn fixture(name: &str) -> Result<PathBuf, String> {
 
 /// Loads a fixture the way a host admits one: the digest is the file's own sha256. Returns the module and that
 /// digest in hex.
-fn load(name: &str, family: &str) -> Result<(CAbiModule, String), String> {
-    let so = fixture(name)?;
+fn load(name: &str, family: &str, sums: Option<&Path>) -> Result<(CAbiModule, String), String> {
+    let so = fixture(name, sums)?;
     let bytes = std::fs::read(&so).map_err(|e| format!("{}: {e}", so.display()))?;
     let d = digest(&SHA256, &bytes);
     let mut admitted = [0u8; 32];
@@ -224,11 +254,52 @@ fn load(name: &str, family: &str) -> Result<(CAbiModule, String), String> {
     let file = File::open(&so).map_err(|e| format!("{}: {e}", so.display()))?;
     let module =
         CAbiModule::load(&file, &admitted, family, &[]).map_err(|e| format!("load {name}: {e}"))?;
-    let hex = admitted.iter().fold(String::new(), |mut s, b| {
+    Ok((module, hex(&admitted)))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
         let _ = write!(s, "{b:02x}");
         s
-    });
-    Ok((module, hex))
+    })
+}
+
+/// S0.8: `Ok` only if `text` (`sha256sum` output) has exactly one line for `file` and its digest is `sha` (lower-case
+/// hex). A missing line, a repeated one or another digest is NO DATA: the staged library is not the one built.
+fn staged_matches(text: &str, file: &str, sha: &str) -> Result<(), String> {
+    let listed: Vec<&str> = text
+        .lines()
+        .filter_map(|l| {
+            let (d, f) = l.split_once(char::is_whitespace)?;
+            (f.trim_start().trim_start_matches('*') == file).then_some(d)
+        })
+        .collect();
+    match listed.as_slice() {
+        [d] if d.eq_ignore_ascii_case(sha) => Ok(()),
+        [d] => Err(format!("{file}: sha256 {sha}, the staged list says {d}")),
+        [] => Err(format!("{file}: no line in the staged sha256 list")),
+        _ => Err(format!(
+            "{file}: {} lines in the staged sha256 list",
+            listed.len()
+        )),
+    }
+}
+
+/// S0.8: the process's CPU affinity as the kernel reports it (`Cpus_allowed_list` in `/proc/self/status`), so a
+/// `taskset -c N` run records N; "unknown" if the line cannot be read.
+fn cpu_pinning() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| allowed_list(&s))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn allowed_list(status: &str) -> Option<String> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty() && !v.contains('"') && !v.contains('\\'))
 }
 
 /// provider_cost's compressible corpus (D36): words of the object model, chosen by a seeded xorshift.
@@ -450,7 +521,7 @@ fn cell<P: CAbiProvider>(
     };
     let fixture_name = format!("cabi_fixture_{prov}");
     // the admitted family is the provider's own: the loader refuses a table that declares another (SEAM-16 §3.19.4)
-    let (mut module, sha) = match load(&fixture_name, P::FAMILY) {
+    let (mut module, sha) = match load(&fixture_name, P::FAMILY, o.fixtures_sha256.as_deref()) {
         Ok(v) => v,
         Err(e) => return fail(vec![e]),
     };
@@ -868,18 +939,68 @@ fn run(o: &Options) -> ExitCode {
     let _ = write!(
         j,
         "{{\"schema\":\"nv-stx.wp-m0-15.provider-dispatch.v0\",\"quantity\":\"CT-EXT-46 per-batch dispatch, static vs cdylib\",\
-         \"evidence\":\"builder evidence, not card evidence\",\"build\":\"{}\",\"rev\":\"{}\",\"fixtures_sha256\":{{{fixtures}}},\
+         \"evidence\":\"{}\",\"build\":\"{}\",\"rev\":\"{}\",\"fixtures_sha256\":{{{fixtures}}},\
          \"clock_pair_ns\":{clock:.1},\
          \"self_test\":{{\"pre\":{{\"ok\":{pre_ok},\"a_ns\":{pre_a:.0},\"b_ns\":{pre_b:.0}}},\
          \"post\":{{\"ok\":{post_ok},\"a_ns\":{post_a:.0},\"b_ns\":{post_b:.0}}}}},\
          \"falsification\":{{\"arm\":\"null/4096/1 cdylib + 1 us spin\",\"spin_ns\":{spin_ns:.0},\"p50_shift_ns\":{shift:.1},\"detected\":{detected},\
          \"lent_arm\":\"null/4096/1 lent + 1 us spin\",\"lent_p50_shift_ns\":{lent_shift:.1},\"lent_detected\":{lent_detected}}},\
-         \"issues\":{:?},\"cpu_pinning\":\"not set by the harness\",\"cells\":[{}],\"performance_outcome\":\"{outcome}\"}}",
+         \"issues\":{:?},\"cpu_pinning\":\"{}\",\"cells\":[{}],\"performance_outcome\":\"{outcome}\"}}",
+        if o.generic_host {
+            "generic-host evidence (EC2 target of the generic profile), not card evidence"
+        } else {
+            "builder evidence, not card evidence"
+        },
         if debug { "debug" } else { "release" },
         o.rev,
         issues,
+        cpu_pinning(),
         cells.join(","),
     );
     println!("{j}");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{allowed_list, staged_matches};
+
+    const SHA: &str = "3c48171402f22f23aa00000000000000000000000000000000000000000000ff";
+
+    #[test]
+    fn a_staged_fixture_is_admitted_only_by_its_own_line() {
+        let list = format!(
+            "{SHA}  libcabi_fixture_null.so\n{}  libcabi_fixture_aes.so\n",
+            "0".repeat(64)
+        );
+        assert!(staged_matches(&list, "libcabi_fixture_null.so", SHA).is_ok());
+        // sha256sum's binary-mode marker and upper-case hex are the same digest
+        let binary = format!("{} *libcabi_fixture_null.so\n", SHA.to_uppercase());
+        assert!(staged_matches(&binary, "libcabi_fixture_null.so", SHA).is_ok());
+    }
+
+    #[test]
+    fn a_staged_fixture_with_another_digest_no_line_or_two_lines_is_no_data() {
+        let other = format!("{}  libcabi_fixture_null.so\n", "1".repeat(64));
+        assert!(staged_matches(&other, "libcabi_fixture_null.so", SHA).is_err());
+        let none = format!("{SHA}  libcabi_fixture_aes.so\n");
+        assert!(staged_matches(&none, "libcabi_fixture_null.so", SHA).is_err());
+        // a prefix of the name is not the name
+        let prefix = format!("{SHA}  libcabi_fixture_null.so.old\n");
+        assert!(staged_matches(&prefix, "libcabi_fixture_null.so", SHA).is_err());
+        let twice = format!("{SHA}  libcabi_fixture_null.so\n{SHA}  libcabi_fixture_null.so\n");
+        assert!(staged_matches(&twice, "libcabi_fixture_null.so", SHA).is_err());
+    }
+
+    #[test]
+    fn the_affinity_is_read_from_the_status_line() {
+        let status =
+            "Name:\tprovider_dispat\nCpus_allowed:\t20\nCpus_allowed_list:\t5\nMems_allowed:\t1\n";
+        assert_eq!(allowed_list(status).as_deref(), Some("5"));
+        assert_eq!(
+            allowed_list("Cpus_allowed_list:\t0-63\n").as_deref(),
+            Some("0-63")
+        );
+        assert_eq!(allowed_list("Name:\tx\n"), None);
+    }
 }
