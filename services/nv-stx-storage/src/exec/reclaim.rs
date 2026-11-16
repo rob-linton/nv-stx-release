@@ -239,6 +239,8 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1d-2: of those, members whose stripe now has more members lost than parity (it can no longer be
     /// rebuilt; logged at ERROR).
     pub(crate) unrecoverable: usize,
+    /// S3.4 (SEAM-21 F7): expired quota reservations released (an abandoned PUT's bytes no longer counted).
+    pub(crate) quota_released: usize,
 }
 
 /// The namespaces CP-017's consumer and sweep visit, and the staging leases of the requests in flight.
@@ -687,6 +689,12 @@ impl Reclaimer {
         for space in &spaces {
             run.trimmed += self.trim(md, &space.ctx, now_ns).await;
         }
+        // S3.4 (SEAM-21 F7; Rob q134: no operator): each noted namespace's expired quota reservations, a killed or
+        // crashed PUT's, are released (object-io `quota::sweep_expired`; the time is the TSO's). Every PUT notes its
+        // namespace before its W1, so after a restart the first request into a namespace puts it on the next pass
+        for space in &spaces {
+            run.quota_released += self.sweep_quota(md, &space.ctx).await;
+        }
         // S4.12b R1a (XO MAJOR, 16 November 2026): every queued data-member repair, whatever namespaces this pass has
         // noted (a namespace that only serves GETs is never noted, and after a restart none is), under the relocation
         // scope the kernel mints for the intent's own context and capability on the lost copy's allocation; an intent
@@ -1004,6 +1012,24 @@ impl Reclaimer {
     /// `PAGES_PER_PASS` transactions per partition). `now_ns` is the process's commit clock (TSO-stamped with option
     /// (A)): it never runs ahead of the commit times it stamped and lags while idle, so the trim errs late; it is never
     /// the node's wall clock. Before the clock has issued a time nothing is trimmed. Returns the events deleted.
+    /// S3.4 (SEAM-21 F7): releases `ctx`'s namespace's expired quota reservations under the maintenance scope
+    /// (object-io `quota::sweep_expired`); the count released. A failure is logged and the next pass retries.
+    pub(crate) async fn sweep_quota<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        ctx: &RequestContext,
+    ) -> usize {
+        let scope =
+            MetadataScope::for_maintenance(ctx, Deadline::after(Instant::now(), STEP_DEADLINE));
+        match nv_stx_object_io::pipeline::quota::sweep_expired(md, &scope, mint).await {
+            Ok(s) => s.released,
+            Err(e) => {
+                tracing::warn!(code = %e.code(), "exec: a namespace's expired quota reservations were not swept");
+                0
+            }
+        }
+    }
+
     pub(crate) async fn trim<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -1082,5 +1108,7 @@ impl Reclaimer {
     }
 }
 
+#[cfg(test)]
+mod quota_sweep_tests;
 #[cfg(test)]
 mod trim_tests;

@@ -70,10 +70,11 @@ pub struct QuotaReservation {
     /// [`RESERVATION_STATE_RESERVED`].
     #[prost(uint32, tag = "5")]
     pub state: u32,
-    /// TSO milliseconds; 0 until slice 2's follow-up gives reservations an expiry (F7: no sweeper yet).
+    /// TSO milliseconds of the reserving transaction (S3.4, F7); 0 in a record written before reservations expired.
     #[prost(uint64, tag = "6")]
     pub created_tso_ms: u64,
-    /// TSO milliseconds; 0 = no expiry (F7).
+    /// TSO milliseconds after which storage's sweep releases the reservation (S3.4, F7): no earlier than the PUT's
+    /// deadline, past which its publication cannot begin. 0 (a record written before expiries) is swept as expired.
     #[prost(uint64, tag = "7")]
     pub expires_tso_ms: u64,
 }
