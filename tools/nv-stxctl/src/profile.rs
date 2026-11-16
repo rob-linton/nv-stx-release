@@ -502,8 +502,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (None, None) => Authority::Node,
     };
     // S7-R4, S7-R8: this build serves node and console authority, and at cluster authority only the S4.21 racks verbs,
-    // `api call` of a cluster row and the login that gives their session; anything else at cluster authority is
-    // refused here, before any connection
+    // `api call` of a cluster row, and the login that gives their session and the logout that ends it; anything else
+    // at cluster authority is refused here, before any connection
     if authority == Authority::Console {
         return console_invocation(&rest, &opts, profile, env);
     }
@@ -511,7 +511,7 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
     if cluster
         && !matches!(
             words.as_slice(),
-            ["racks", "snapshot" | "watch"] | ["login"] | ["api", "call", ..]
+            ["racks", "snapshot" | "watch"] | ["login" | "logout"] | ["api", "call", ..]
         )
     {
         return Err(CLUSTER_UNSUPPORTED.to_owned());
@@ -533,7 +533,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         (
             remote::Command::RacksSnapshot { .. }
             | remote::Command::RacksWatch { .. }
-            | remote::Command::Login { .. },
+            | remote::Command::Login { .. }
+            | remote::Command::Logout,
             true,
         )
         | (_, false) => Ok(Invocation::Remote(r)),
@@ -543,8 +544,8 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
 
 /// The refusal of a verb this build does not serve at cluster authority.
 const CLUSTER_UNSUPPORTED: &str = "authority cluster is not supported by this nv-stxctl build for this command: at \
-                                   cluster authority it serves `login --username`, `racks snapshot`, `racks watch` \
-                                   and `api call` of a cluster-authority route only";
+                                   cluster authority it serves `login --username`, `logout`, `racks snapshot`, \
+                                   `racks watch` and `api call` of a cluster-authority route only";
 
 /// The node and cluster transports' fallback from the selected profile (S7-R2, S7-R3).
 fn remote_fallback(

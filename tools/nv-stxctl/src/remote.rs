@@ -278,7 +278,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console grants show <eg_id>   (--authority console)\n          \
      login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password; node, console or cluster authority)\n          \
      login --subject <subject> --key-file <path>   (ref-keypair: a 0600 file you own holding a PEM PKCS#8 Ed25519 key; node authority)\n          \
-     logout   (node or console authority)\n          \
+     logout   (node, console or cluster authority)\n          \
      profile list\n          \
      profile show [<name>]\n          \
      schema   (every command, its arguments, transport and operations as one JSON document; no endpoint)";

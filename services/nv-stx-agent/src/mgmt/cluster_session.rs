@@ -31,6 +31,9 @@
 //! said `executed`. Until then (no admitted storage release, a refused launch, no helper result) it dials nothing and
 //! every lookup is a store failure: 503 `AUZ_DEPENDENCY_UNAVAILABLE` (fail closed).
 //!
+//! **Cache.** None: every dispatch on this listener reads the session again, so a revoke (S4.21's cluster logout,
+//! [`ClusterVerifier::revoke`]) takes effect at the next request (nv-stx7's condition 3).
+//!
 //! **Interim, fail closed.** *Read-only:* the idle deadline is never extended here (the issuer/refresh slice's CAS
 //! write).
 
@@ -40,9 +43,10 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use nv_stx_auth::AuthError;
+use nv_stx_auth::cluster_session::issue_wire::Revoked;
 use nv_stx_auth::cluster_session::{self, ResolveAnswer, VerifiedClusterSession, wire};
 use nv_stx_auth::local::StoreError;
-use nv_stx_auth::token::TokenHash;
+use nv_stx_auth::token::{self, TokenHash, TokenKind};
 use nv_stx_config::instance_token::InstanceToken;
 use nv_stx_errors::{ErrorCode, auz};
 use nv_stx_mgmt_api::dispatch::{DEADLINE_NO_WALL_CLOCK, DispatchRequest, DispatchResponse};
@@ -550,6 +554,23 @@ impl ClusterVerifier {
         request: &RequestId,
     ) -> Result<VerifiedClusterSession, ErrorCode> {
         self.verify_as(presented, reresolve_id(request))
+    }
+
+    /// (S4.21) Has storage revoke the session `session` that [`ClusterVerifier::verify`] just accepted for `presented`
+    /// (the cluster logout; nv-stx7's condition 1): the key is the hash of that same bearer text and the session ID is
+    /// verify's, never a request field, so only the presented session can be revoked.
+    ///
+    /// # Errors
+    /// As [`super::cluster_login::revoke`]; `AUZ_TOKEN_INVALID` for a text that does not parse (unreachable after a
+    /// verify that accepted it).
+    pub(crate) fn revoke(
+        &self,
+        presented: Option<&str>,
+        session: &VerifiedClusterSession,
+    ) -> Result<Revoked, ErrorCode> {
+        let hash = token::parse(TokenKind::Access, presented.unwrap_or(""))
+            .map_err(|_| auz::AUZ_TOKEN_INVALID)?;
+        super::cluster_login::revoke(self.scc.as_ref(), &hash, &session.session_id)
     }
 
     fn verify_as(

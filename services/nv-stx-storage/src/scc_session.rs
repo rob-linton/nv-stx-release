@@ -4,8 +4,9 @@
 //!
 //! - **Who.** Only the agent's own dispatches: origin `Host` (the agent's `agent.mgmt.cluster` verifier). A provider
 //!   origin (CP-023 or any other) is `AUZ_DENIED` by the allowlist before any handler, so no grant is minted and nothing
-//!   is read. (S4.21) `internal.auz.evaluate` is served beside it, by [`evaluate`], under the same allowlist; every
-//!   other Authorization-role operation stays `ERR_UNSUPPORTED`.
+//!   is read. (S4.21) `internal.auz.evaluate` is served beside it, by [`evaluate`], under the same allowlist, and
+//!   (S4.21 cluster logout) `internal.auz.session_revoke` by `crate::scc_issue::answer_revoke`; every other
+//!   Authorization-role operation stays `ERR_UNSUPPORTED`.
 //! - **Request.** `DispatchRequest.body` is exactly the 32-byte SHA-256 of the presented access token; any other length
 //!   is `ERR_MALFORMED_MESSAGE`, refused before anything else.
 //! - **Time** (XO ruling TT-A1; SEAM-14 OD-AUZ-05). Storage's qualified time (the SEAM-06 T2 Evaluator the time
@@ -45,6 +46,8 @@ pub(crate) const OP_ACCOUNT_LOOKUP: &str = "internal.auz.account_lookup";
 pub(crate) const OP_SESSION_ISSUE: &str = "internal.auz.session_issue";
 /// (S1.18 wiring) The agent's start-time product realm confirm (`crate::scc_issue`).
 pub(crate) const OP_REALM_CONFIRM: &str = "internal.auz.realm_confirm";
+/// (S4.21) The cluster logout's session revoke (`crate::scc_issue`).
+pub(crate) const OP_SESSION_REVOKE: &str = "internal.auz.session_revoke";
 
 /// Every Authorization-role operation storage serves: host-internal, none with a RouteSpec, an OpenAPI operation or a
 /// coverage-manifest entry.
@@ -54,6 +57,7 @@ const SERVED: &[&str] = &[
     OP_SESSION_ISSUE,
     OP_REALM_CONFIRM,
     OP_EVALUATE,
+    OP_SESSION_REVOKE,
 ];
 
 /// The longest one lookup's grant lives, whatever deadline the dispatch carries: the kernel's own cap, applied here too
@@ -69,8 +73,9 @@ pub(crate) fn served(operation: &str) -> bool {
 }
 
 /// The Authorization role's allowlist, keyed by origin and deny by default (the SEAM-17 owners' ruling, 13 November
-/// 2026): the agent's own (host) dispatches may name the five served operations, (S4.21, the SEAM-17 co-owner's ruling
-/// of 14 November 2026) [`OP_EVALUATE`] among them; no provider may name anything.
+/// 2026): the agent's own (host) dispatches may name the six served operations, (S4.21, the SEAM-17 co-owner's ruling
+/// of 14 November 2026) [`OP_EVALUATE`] and (S4.21 cluster logout) [`OP_SESSION_REVOKE`] among them; no provider may
+/// name anything.
 // The owners' ruling: an origin attests who caused the dispatch and grants nothing; this table decides
 pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
     const HOST: &[&str] = SERVED;

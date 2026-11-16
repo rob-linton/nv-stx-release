@@ -122,13 +122,17 @@ impl StoreTxn<'_> {
             return Err(NvStxError::builder(md::MD_QUORUM_UNAVAILABLE).build());
         }
         let body = self.store.rows.lock().unwrap().get(&key).cloned();
-        body.map(|b| {
-            Ok(Versioned {
-                record: R::decode_body(&b, R::SCHEMA_VERSION)?,
-                revision: 1,
+        let got = body
+            .map(|b| {
+                Ok::<_, MdError>(Versioned {
+                    record: R::decode_body(&b, R::SCHEMA_VERSION)?,
+                    revision: 1,
+                })
             })
-        })
-        .transpose()
+            .transpose()?;
+        // TikvTxn's order (S4.21): the gate sees the answer, the base of a revoke's compare-and-set
+        self.gate.read::<R>(&key, got.as_ref());
+        Ok(got)
     }
     fn queue<R: Record>(
         &mut self,
@@ -470,6 +474,13 @@ impl IssueDeps for Deps {
     }
 }
 
+impl RevokeDeps for Deps {
+    fn mint_revoke_commit(&self) -> Option<CommitId> {
+        self.mints.fetch_add(1, Ordering::SeqCst);
+        Some(CommitId::from_bytes([0x41; 16]).unwrap())
+    }
+}
+
 impl RealmConfirmDeps for Deps {
     fn statement_digest(&self) -> Option<[u8; 32]> {
         self.digest
@@ -485,6 +496,7 @@ impl MetadataHandler for Deps {
             OP_ACCOUNT_LOOKUP => answer_lookup(self, origin, &id, request),
             OP_SESSION_ISSUE => answer_issue(self, origin, &id, request),
             OP_REALM_CONFIRM => answer_realm_confirm(self, origin, &id, request),
+            OP_SESSION_REVOKE => answer_revoke(self, origin, &id, request),
             _ => dispatch::problem_response(err::ERR_UNSUPPORTED, &id).unwrap(),
         }
     }
@@ -932,7 +944,12 @@ fn s118_issuer_no_route_registry_openapi_or_coverage_entry_names_the_operations(
         let text = std::fs::read_to_string(root.join(f)).unwrap();
         assert!(text.len() > 100, "harness: {f} is empty");
         read += 1;
-        for op in [OP_ACCOUNT_LOOKUP, OP_SESSION_ISSUE, OP_REALM_CONFIRM] {
+        for op in [
+            OP_ACCOUNT_LOOKUP,
+            OP_SESSION_ISSUE,
+            OP_REALM_CONFIRM,
+            OP_SESSION_REVOKE,
+        ] {
             assert!(!text.contains(op), "{f} names {op}");
         }
     }
@@ -1064,3 +1081,7 @@ fn s118_realm_confirm_refuses_providers_named_realms_and_a_storage_without_a_sta
         );
     }
 }
+
+// (S4.21 cluster logout) `internal.auz.session_revoke` over the same session, store and deps
+#[path = "revoke_tests.rs"]
+mod revoke;

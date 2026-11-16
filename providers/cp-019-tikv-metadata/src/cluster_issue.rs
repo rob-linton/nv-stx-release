@@ -33,9 +33,23 @@
 //!   system scope has none of). A `0x28` row whose `commit_id` is not the scope's CommitId is never queued. A commit
 //!   conflict is [`Issue::Conflict`], which the caller settles with [`replay`]; an ambiguous commit is the store's
 //!   `MD_AMBIGUOUS_COMMIT`, reconciled by that CommitId.
-//! - **Owed** (in the PR body): the in-transaction T1 audit row of `mgt.session.created` (nv-stx3's ruling 1). The
-//!   administrative-domain audit families (`0x20` AuditEvent, `0x21` AuditHead, SEAM-03 §3.4.6) have no body schema,
-//!   writer or gate admission yet; their schema IDs are nv-stx's to grant. Until then the issue commits no audit row.
+//! - **Session revoke** (S4.21 cluster logout; the SEAM-03 co-owner nv-stx5's conditions and the SEAM-14 owner nv-stx7's
+//!   conditions of 16 November 2026). Only a self-marked `ClusterSessionRevoke` scope
+//!   (`MetadataScope::for_cluster_session_revoke`). One pessimistic transaction at System: the `0x29` index of the
+//!   presented token's hash, then the `0x28` row it names read for update; the index must name the caller's verified
+//!   session ID, and the row must bind to the index (session ID, access hash, principal), be Active and lie before its
+//!   access, idle and absolute deadlines. Then one compare-and-set of that row at the revision read, Active -> Revoked
+//!   with reason Logout (1), every other field unchanged: field 24 `commit_id` stays the issue's (there is no revoke
+//!   commit identity and no new field), and the `0x29` index row stays, so a later verify refuses the token as revoked.
+//!   A row already Revoked with reason Logout under an index naming that session is [`Revoke::AlreadyRevoked`], with
+//!   nothing written (a concurrent logout's loser, or a resend). Every other case (an unknown hash, an index naming
+//!   another session, a row that does not bind, is not Active or has expired, a stored row that fails its checks) is
+//!   one identical [`Revoke::Refused`] with nothing written. A commit conflict and an ambiguous commit are settled by
+//!   re-reading the row's state ([`settle`]), never by a commit identity. The audit is the agent's J1 record (SEAM-18
+//!   owner ruling R36), never a row of this transaction. Nothing here logs the hash.
+//! - **Audit** (S4.21; the SEAM-18 owner's ruling R36, accepted by the XO on 16 November 2026, superseding the earlier
+//!   in-transaction T1 row): neither the issue nor the revoke commits an audit row. The agent writes `mgt.session.created`
+//!   and `mgt.session.revoked` on its J1 node stream after this commit and before its 201 or 204.
 
 use core::fmt;
 
@@ -44,11 +58,11 @@ use nv_stx_errors::{ErrorCode, NvStxError, md};
 use nv_stx_metadata::authority::{
     ClusterSessionKey, CredentialHashIndexKey, GuardedTxn, LocalCredentialKey, LoginNameKey,
     MdError, MetadataAuthority, MetadataScope, PrincipalKey, ProductRealmKey, ScopePurpose,
-    TxnMode, TxnOptions,
+    TxnMode, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::cluster_session::{
     ClusterSessionRecord, CredentialHashIndexRecord, KIND_ACCESS_TOKEN, PRINCIPAL_ACTIVE,
-    PrincipalRecord, STATE_ACTIVE, check_session_chain,
+    PrincipalRecord, REVOKE_LOGOUT, STATE_ACTIVE, STATE_REVOKED, check_session_chain,
 };
 use nv_stx_metadata::records::local_account::{
     CREDENTIAL_ACTIVE, LocalCredentialBody, LoginNameEntry, ProductRealmBody, REALM_ACTIVE,
@@ -558,6 +572,228 @@ pub async fn replay<A: MetadataAuthority>(
             && s.cluster_id.as_slice() == req.cluster.as_bytes()
             && s.state == STATE_ACTIVE)
             .then_some(s)
+    }))
+}
+
+/// One logout's input: the hash of the access token the agent's verify just accepted (the `0x29` key), that verify's
+/// session ID, and storage's qualified time. Its `Debug` prints neither the hash nor the session ID.
+pub struct RevokeRequest {
+    /// SHA-256 of the presented access token: the `0x29` index key, never the token.
+    pub token_hash: [u8; 32],
+    /// The session the agent's verify resolved for that token: the only session this request may revoke.
+    pub session_id: CredentialId,
+    /// Storage's qualified time, Unix ms (the lower bound).
+    pub now_ms: u64,
+}
+
+impl fmt::Debug for RevokeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // SEAM-14 INV-AUZ-42: never the token hash (an index key and a credential)
+        f.debug_struct("RevokeRequest").finish_non_exhaustive()
+    }
+}
+
+/// What [`session_revoke`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revoke {
+    /// This request's compare-and-set committed: the row is Revoked (Logout). The only outcome the caller audits.
+    Revoked,
+    /// The row was already Revoked (Logout) under an index naming this session: nothing written (a concurrent logout's
+    /// loser, or a resend). Never audited.
+    AlreadyRevoked,
+    /// The commit's outcome was unknown and a re-read found the row Revoked (Logout): the revoke may have been this
+    /// request's, so it may be unaudited. Answered as [`Revoke::AlreadyRevoked`], never audited (no double audit, and
+    /// no acknowledgement without one).
+    RevokedUnconfirmed,
+    /// Refused with nothing written, one answer for every cause (module docs, "Session revoke").
+    Refused,
+}
+
+/// The revoke transaction's bounds: one compare-and-set of one small row.
+fn revoke_options(scope: &MetadataScope) -> TxnOptions {
+    TxnOptions {
+        mode: TxnMode::Pessimistic,
+        max_mutations: 1,
+        max_write_bytes: 8 * 1024,
+        deadline: scope.deadline(),
+    }
+}
+
+/// Revokes one cluster session for its logout (module docs, "Session revoke").
+///
+/// # Errors
+/// - `MD_SCOPE_VIOLATION` for a scope that is not a self-marked `ClusterSessionRevoke`, before anything is read.
+/// - An ambiguous commit whose re-read finds the row still Active is `MD_AMBIGUOUS_COMMIT`; a conflict whose re-read
+///   finds it still Active is `MD_CONFLICT`; and the store's failure class: never a refusal.
+pub async fn session_revoke<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: &RevokeRequest,
+) -> Result<Revoke, MdError> {
+    // SEAM-03 INV-MD-02: only the grant's revoke scope writes a revocation, and its commit is self-marked
+    if scope.purpose() != ScopePurpose::ClusterSessionRevoke || scope.self_marked_commit().is_none()
+    {
+        return Err(violation());
+    }
+    let mut txn = authority.begin(scope, revoke_options(scope)).await?;
+    match stage_revoke(&mut txn, req).await {
+        Ok(Staged::Queued) => {}
+        Ok(Staged::Done(outcome)) => {
+            let _ = txn.rollback().await;
+            return Ok(outcome);
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
+    match txn.commit(None).await {
+        Ok(_) => Ok(Revoke::Revoked),
+        // SEAM-03 INV-MD-16: (nv-stx5's condition 1) no commit identity is written for a revoke: an undetermined or
+        // conflicting commit is settled by the row's state, read again
+        Err(e) if e.code() == md::MD_AMBIGUOUS_COMMIT => {
+            if settle(authority, scope, req).await? {
+                Ok(Revoke::RevokedUnconfirmed)
+            } else {
+                Err(e)
+            }
+        }
+        // a concurrent writer committed first: a logout that won is this request's AlreadyRevoked
+        Err(e) if e.code() == md::MD_CONFLICT => {
+            if settle(authority, scope, req).await? {
+                Ok(Revoke::AlreadyRevoked)
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What the revoke's reads decided.
+enum Staged {
+    /// The compare-and-set is queued.
+    Queued,
+    /// Decided with nothing queued.
+    Done(Revoke),
+}
+
+/// Whether `index` and `session` are the presented hash's and the caller's session, bound to each other.
+fn binds(req: &RevokeRequest, index: &CredentialHashIndexRecord, s: &ClusterSessionRecord) -> bool {
+    index.credential_kind == u32::from(KIND_ACCESS_TOKEN)
+        && index.token_hash.as_slice() == req.token_hash
+        && index.credential_id.as_slice() == req.session_id.as_bytes()
+        && s.session_id.as_slice() == req.session_id.as_bytes()
+        && s.access_hash.as_slice() == req.token_hash
+        && s.principal_id == index.principal_id
+}
+
+/// The index row of `req`'s hash and the session row it names (for update when `lock`), `None` for a miss (concealed
+/// faults included) or an index naming another session than the caller's.
+async fn read_pair<T: GuardedTxn>(
+    txn: &mut T,
+    req: &RevokeRequest,
+    lock: bool,
+) -> Result<Option<(CredentialHashIndexRecord, Versioned<ClusterSessionRecord>)>, MdError> {
+    const OP: &str = "session_revoke";
+    let got = txn
+        .get::<CredentialHashIndexRecord>(&CredentialHashIndexKey {
+            credential_kind: KIND_ACCESS_TOKEN,
+            token_hash: req.token_hash,
+        })
+        .await
+        .map(|o| o.map(|v| v.record));
+    let Some(index) = concealed(OP, "0x29", got)? else {
+        return Ok(None);
+    };
+    // SEAM-14 INV-AUZ-49: (nv-stx5's condition 4) the session ID comes only from the verified caller; an index naming
+    // another session is refused before that session is read
+    if index.credential_id.as_slice() != req.session_id.as_bytes() {
+        return Ok(None);
+    }
+    let key = ClusterSessionKey {
+        session_id: req.session_id,
+    };
+    // SEAM-03 INV-MD-16: (nv-stx5's condition 2) the row read for update in the index's transaction, so a racing issue,
+    // refresh or second revoke conflicts rather than interleaves
+    let got = if lock {
+        txn.get_for_update::<ClusterSessionRecord>(&key).await
+    } else {
+        txn.get::<ClusterSessionRecord>(&key).await
+    };
+    let Some(session) = concealed(OP, "0x28", got)? else {
+        return Ok(None);
+    };
+    Ok(Some((index, session)))
+}
+
+/// The revoke's reads, checks and compare-and-set.
+async fn stage_revoke<T: GuardedTxn>(txn: &mut T, req: &RevokeRequest) -> Result<Staged, MdError> {
+    let Some((
+        index,
+        Versioned {
+            record: s,
+            revision,
+        },
+    )) = read_pair(txn, req, true).await?
+    else {
+        return Ok(Staged::Done(Revoke::Refused));
+    };
+    if !binds(req, &index, &s) {
+        alarm(
+            "session_revoke",
+            "chain",
+            "the session does not bind to its index",
+        );
+        return Ok(Staged::Done(Revoke::Refused));
+    }
+    // SEAM-14 §6 (nv-stx7's condition 2): a row already revoked by a logout is the loser's answer, nothing written; any
+    // other non-Active row (another reason, Expired) is never overwritten and its reason never replaced
+    if s.state == STATE_REVOKED && s.revoke_reason == REVOKE_LOGOUT {
+        return Ok(Staged::Done(Revoke::AlreadyRevoked));
+    }
+    if s.state != STATE_ACTIVE
+        || s.revoke_reason != 0
+        || req.now_ms >= s.access_expires_at_ms
+        || req.now_ms >= s.idle_expires_at_ms
+        || req.now_ms >= s.absolute_expires_at_ms
+    {
+        return Ok(Staged::Done(Revoke::Refused));
+    }
+    // SEAM-03 INV-MD-16: (nv-stx5's condition 1, nv-stx7's condition 2) exactly Active -> Revoked (Logout), every other
+    // field as read: field 24 stays the issue's commit identity; the 0x29 index row is kept
+    let revoked = ClusterSessionRecord {
+        state: STATE_REVOKED,
+        revoke_reason: REVOKE_LOGOUT,
+        ..s
+    };
+    txn.put_if_revision(
+        &ClusterSessionKey {
+            session_id: req.session_id,
+        },
+        &revoked,
+        Some(revision),
+    )?;
+    Ok(Staged::Queued)
+}
+
+/// Whether the row of `req` now reads Revoked (Logout) under an index naming the caller's session: a fresh read-only
+/// transaction under the same scope (its gate admits the two point gets).
+///
+/// # Errors
+/// The store's failure class.
+async fn settle<A: MetadataAuthority>(
+    authority: &A,
+    scope: &MetadataScope,
+    req: &RevokeRequest,
+) -> Result<bool, MdError> {
+    let mut txn = authority.begin(scope, read_only(scope)).await?;
+    let got = read_pair(&mut txn, req, false).await;
+    let _ = txn.rollback().await;
+    Ok(got?.is_some_and(|(index, v)| {
+        binds(req, &index, &v.record)
+            && v.record.state == STATE_REVOKED
+            && v.record.revoke_reason == REVOKE_LOGOUT
     }))
 }
 

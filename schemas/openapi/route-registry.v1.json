@@ -103,7 +103,7 @@
       "operation": "auth.sessions.delete_current",
       "method": "DELETE",
       "path_template": "/v1/auth/sessions/current",
-      "authorities": ["node"],
+      "authorities": ["node", "cluster"],
       "class": { "kind": "builtin" },
       "action": { "fixed": "mgmt:auth.sessions.delete_current" },
       "roles": [],
