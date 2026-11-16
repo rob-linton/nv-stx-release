@@ -8,6 +8,12 @@ publish.workspace = true
 
 [dependencies]
 nv-stx-nvidia = { workspace = true }
+# S4.13 slice 4 (SEAM-09 INV-TR-03): `device::DeviceWindow`, the memory `native_mem::NativeSlot` registers (the
+# kernel's `ExposedSlot` implements it; a provider never depends on the kernel, INV-WS-07)
+nv-stx-transport = { workspace = true }
+# `madvise(MADV_DONTFORK/MADV_DOFORK)` and `sysconf(_SC_PAGESIZE)` in `native_mem`, the allowlisted unsafe module
+libc = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

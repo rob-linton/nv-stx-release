@@ -2274,7 +2274,10 @@ dependencies = [
 name = "nv-stx-cp-015-nvidia-transport"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "nv-stx-nvidia",
+ "nv-stx-transport",
+ "tracing",
 ]
 
 [[package]]
