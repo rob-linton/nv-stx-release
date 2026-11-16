@@ -62,6 +62,7 @@ pub struct ShapeReject {
     pub op: &'static str,
     pub why: &'static str,
     evidence: bool,
+    key: bool,
 }
 
 impl ShapeReject {
@@ -70,11 +71,28 @@ impl ShapeReject {
             op,
             why,
             evidence: false,
+            key: false,
+        }
+    }
+    /// (S4.7 folder ACL slice C) A container request's own rules (`ReadPolicyState` field 9), which the broker answers
+    /// `MD_KEY_MALFORMED`.
+    const fn key(op: &'static str, why: &'static str) -> Self {
+        Self {
+            op,
+            why,
+            evidence: false,
+            key: true,
         }
     }
     /// True for the meter-checkpoint evidence rules, which SEAM-25 reports as `BIL_EVIDENCE_REJECTED` (§3.16).
     pub fn is_evidence_rejection(&self) -> bool {
         self.evidence
+    }
+    /// (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) True for a container `ReadPolicyState` outside its rules
+    /// (a `version_id` beside it, or a listed prefix that is not one container prefix ending in `/` with its whole
+    /// chain): the broker refuses it `MD_KEY_MALFORMED`, before any read.
+    pub fn is_key_malformed(&self) -> bool {
+        self.key
     }
 }
 
@@ -171,6 +189,7 @@ impl AppendMeterCheckpoint {
                 op: OP,
                 why: "producer_kind is not LbRelay (1)",
                 evidence: true,
+                key: false,
             });
         }
         // SEAM-03 INV-MD-61: the single write is bounded (≤ 52 × 16 KiB fits one ≤ 1 MiB transaction, §3.8)
@@ -452,6 +471,25 @@ pub struct ResolveRead {
     /// S3.5 slice 3a (field 7): the caller guards a lineage version's GET, HEAD and COPY source itself. `false` (a
     /// caller from before the field) has CP-019 refuse such a version with `EXT_LINEAGE_DENIED` instead of planning it.
     pub lineage_aware: bool,
+    /// (S4.7 task 3, the oneof of fields 8 `expected_generation` and 9 `expected_none`; the M1 pin) The selection
+    /// `ReadPolicyState` answered in `evaluated_selection` for the same selector (`Current` or `Null` only; refused
+    /// beside `Id`). CP-019 compares it with what its own snapshot's head selects: a version for `Version(g)`, the same
+    /// one; nothing for `NoVersion`, still nothing (then the usual no-such-key answer). Any difference refuses
+    /// `MD_SELECTION_MOVED` and serves nothing (never the pinned older version). `None` behaves exactly as before the
+    /// fields. Sent only on a session that negotiated SEAM-08 bit 24 `meta.resolve-pin`.
+    pub expected_selection: Option<EvaluatedSelection>,
+}
+
+/// (S4.7 task 3, the M1 pin and the existence-oracle fix) What a head selection found, as `ReadPolicyState` answered it
+/// beside `caller_is_owner` (answer oneof fields 13/14) and as nv-stx-lb pins it into `ResolveRead` (request oneof
+/// fields 8/9). Never a magic generation: "no version" is its own variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluatedSelection {
+    /// The head selected this version (an object or a delete marker), whose `owner_principal` was compared.
+    Version(InternalGenerationId),
+    /// The head selected nothing (no head, no current version, or no null version): no object, so the caller is not
+    /// its owner (`caller_is_owner` is `Some(false)`, the SEAM-14 "Other" rule, never unknown).
+    NoVersion,
 }
 
 impl core::fmt::Debug for ResolveRead {
@@ -465,6 +503,8 @@ impl core::fmt::Debug for ResolveRead {
             .field("range", &self.range)
             .field("window_pages", &self.window_pages)
             .field("lineage_aware", &self.lineage_aware)
+            // SEAM-18 INV-TEL-10: whether a pin rides, never the generation
+            .field("pinned", &self.expected_selection.is_some())
             .finish()
     }
 }
@@ -482,6 +522,14 @@ impl ResolveRead {
         }
         if self.window_pages == 0 || self.window_pages > crate::read_plan::WINDOW_PAGES_MAX {
             return Err(ShapeReject::shape(OP, "window_pages outside 1..=16"));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 task 3) a named version is already pinned; a second pin beside it is malformed
+        if self.expected_selection.is_some() && matches!(self.version, PublicVersionSelector::Id(_))
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "expected_generation beside a named version",
+            ));
         }
         Ok(())
     }
@@ -1248,7 +1296,7 @@ pub const LINEAGE_SOURCES_MAX: usize = crate::records::derived_artifact::MAX_SOU
 /// (S3.5 slice 3b-i; SEAM-03 owner's condition 3) The largest encoded `LbReadPlan` an adapter answers: SEAM-08's META-1
 /// carriage bound `nv_stx_rpc::meta::MAX_LB_READ_PLAN` (126 KiB), restated here because this crate has no nv-stx-rpc
 /// edge (SEAM-01 §3.3); nv-stx-lb, which links both, asserts the two are equal. A plan encoded past it is refused, never
-/// truncated (CT-MD-65 shows the largest valid plan, 102,503 bytes, fits).
+/// truncated (CT-MD-65 shows the largest valid plan, 103,655 bytes, fits).
 pub const LB_READ_PLAN_ENCODED_MAX: usize = 126 * 1_024;
 
 /// One source of a derived version (`LbReadPlan` field 18): an exact version of an object in the plan's own namespace
@@ -1265,6 +1313,12 @@ pub struct LineageSource {
     /// The source's public version ID (SEAM-02 external form, never the internal generation); `None` when the source
     /// is its key's current version, so the lb evaluates `s3:GetObject`, else `s3:GetObjectVersion`.
     pub version_id: Option<PublicVersionId>,
+    /// (S4.7 task 3, the lineage pin, wire field 5; graded MAJOR by the XO) The exact version the DerivedArtifact row
+    /// names, as CP-019 found it Released in the plan's snapshot: always present, 16 bytes non-zero. lb-only and never
+    /// rendered (`Debug` omits it). A source policy read that resolved `CREATOR OWNER` on a head-selected version
+    /// (`PolicyStateAnswer` field 13) must name this generation, or the lb refuses `MD_SELECTION_MOVED`: the owner
+    /// compared is then the owner of the bytes the derived output came from, never a later overwrite's.
+    pub generation: InternalGenerationId,
 }
 
 impl core::fmt::Debug for LineageSource {
@@ -1509,8 +1563,14 @@ pub struct ReadPolicyState {
     pub bucket: Option<Vec<u8>>,
     /// (S4.7, wire fields 6 and 7) One object key's candidate ancestors under `bucket` ([`FolderChain::of`]), at most
     /// [`FOLDER_PREFIXES_MAX`]; empty for every request but a read #2 under the folder layer (a GetObject's,
-    /// HeadObject's or copy source's).
+    /// HeadObject's or copy source's). (S4.7 folder ACL slice C, wire field 9 `container`) Or a listed prefix's own
+    /// container chain ([`FolderChain::container_of`]: the prefix itself included), for a delimiter listing, which
+    /// reads no owner and no version.
     pub folder_chain: FolderChain,
+    /// (S4.7 task 3, wire field 8) The read's explicit `versionId` (`Null` or `Versioned`); `None`: the current
+    /// version. Only beside a non-empty `folder_chain`: it names the version whose owner the answer's
+    /// `caller_is_owner` compares with the caller.
+    pub version_id: Option<PublicVersionId>,
 }
 
 impl core::fmt::Debug for ReadPolicyState {
@@ -1523,6 +1583,7 @@ impl core::fmt::Debug for ReadPolicyState {
             .field("guard_keys", &self.guard_keys)
             .field("bucket_len", &self.bucket.as_ref().map(Vec::len))
             .field("folder_chain", &self.folder_chain)
+            .field("version_id", &self.version_id.is_some())
             .finish()
     }
 }
@@ -1553,6 +1614,19 @@ impl ReadPolicyState {
         // (`FolderChain::from_wire`)
         if !self.folder_chain.is_empty() && self.bucket.is_none() {
             return Err(ShapeReject::shape(OP, "folder prefixes without a bucket"));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 task 3) a version names the object whose owner is read beside a folder; with no
+        // folder prefix nothing would read it, so a version alone is malformed, never ignored
+        if self.version_id.is_some() && self.folder_chain.is_empty() {
+            return Err(ShapeReject::shape(
+                OP,
+                "a version_id without folder prefixes",
+            ));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask reads no owner and
+        // no version, so naming one is malformed (MD_KEY_MALFORMED), never ignored
+        if self.folder_chain.is_container() && self.version_id.is_some() {
+            return Err(ShapeReject::key(OP, "a container ask with a version_id"));
         }
         Ok(())
     }
@@ -1814,6 +1888,26 @@ pub struct PolicyStateAnswer {
     /// `NsPolicy` (every stripe) or `BucketPolicy(b)`. At most [`ROLE_BINDINGS_ANSWERED_MAX`]; a namespace over the
     /// read bound answers none (refused, never truncated), so only ownership decides there.
     pub role_bindings: Vec<crate::records::role_binding::NamespaceRoleBinding>,
+    /// (S4.7 task 3, wire field 12) Whether the object's owner (the `owner_principal` of the version the request's
+    /// `version_id` names, or of the current version) is the verified caller's principal, compared in the same
+    /// snapshot and namespace as `caller_mapping` and only when a folder is `Present`. (The SEAM-14 rule, the
+    /// existence-oracle fix) No object (no head, the selector finds no version, or a token naming no version) is
+    /// `Some(false)`, "Other", so a missing key and another's key decide alike; a delete marker compares the marker's
+    /// own owner. `None` is a read error only: the owner is unknown, which is never `Some(false)`. Used only to resolve
+    /// `CREATOR OWNER` inside nv-stx-lb's Windows layer.
+    pub caller_is_owner: Option<bool>,
+    /// (S4.7 task 3, the wire oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`; the
+    /// orchestrator's MAJOR M1, pin shape agreed with the SEAM-03 owner) What the head selected for the comparison,
+    /// when the version was selected through the head (the request named no version, or `Null`): the version whose
+    /// `owner_principal` `caller_is_owner` compared, or `NoVersion` (then `caller_is_owner` is `Some(false)`). `None`
+    /// beside a `Versioned` token (already pinned) and whenever `caller_is_owner` is `None`. nv-stx-lb pins it into
+    /// `ResolveRead` (`expected_selection`), so what is served is what the owner was compared on, or nothing.
+    pub evaluated_selection: Option<EvaluatedSelection>,
+    /// (S4.7 folder ACL, the SEAM-14 owner's ruling; wire field 15 `evaluated_delete_marker`) The version
+    /// `evaluated_selection` names is a delete marker: the key does not visibly exist, so nv-stx-lb decides a PUT over
+    /// it as a creation (`FILE_ADD_FILE` on the parent, no owner) while still pinning that generation. True only beside
+    /// `Some(EvaluatedSelection::Version(_))`; false for an object version and from a broker before the field.
+    pub evaluated_delete_marker: bool,
 }
 
 /// (S4.7 slice 3) The most role bindings one `PolicyStateAnswer` carries; more is refused at decode.
@@ -1884,7 +1978,47 @@ impl PolicyStateAnswer {
             &self.folders,
             self.caller_mapping.as_ref(),
             request.folder_chain.len(),
-        )
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask is answered no owner
+        // and no selection: fields 12-14 are never read for it
+        if request.folder_chain.is_container()
+            && (self.caller_is_owner.is_some() || self.evaluated_selection.is_some())
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "an owner or a selection answered for a container ask",
+            ));
+        }
+        // SEAM-03 INV-MD-34: (S4.7 task 3) the owner comparison under the caller mapping's gate: behind an open gate
+        // and beside a Present folder only
+        folders::check_caller_is_owner(
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_is_owner,
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 task 3, the M1 pin) field 13 under field 12's gate, beside it, never for a token
+        folders::check_evaluated_generation(
+            self.bucket_has_folders,
+            &self.folders,
+            self.caller_is_owner,
+            self.evaluated_selection,
+            request.version_id,
+        )?;
+        // SEAM-03 INV-MD-34: (S4.7 folder ACL, the SEAM-14 owner's ruling) field 15 describes the version field 13
+        // names, so it is true only beside field 13 (never beside field 14, never alone); field 13's own rules above
+        // already hold it to a head selection under an open gate
+        if self.evaluated_delete_marker
+            && !matches!(
+                self.evaluated_selection,
+                Some(EvaluatedSelection::Version(_))
+            )
+        {
+            return Err(ShapeReject::shape(
+                OP,
+                "evaluated_delete_marker without evaluated_generation",
+            ));
+        }
+        Ok(())
     }
 
     /// The 0.25 view rules (§3.16 "Namespace authority view"): the view passes its own shape check, and every answered

@@ -346,6 +346,13 @@ pub enum ScopePurpose {
     /// home; every write, delete, other family, other namespace, other principal or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Only storage's Authorization role builds it.
     NamespaceAuthzRead = 28,
+    /// (S4.12b M3; SEAM-14 owner nv-stx7's ruling M1 of 16 November 2026; 22-28 held by open PRs, so 31) The
+    /// maintenance scope of a kernel-minted scrub context (`OP_PARITY_SCRUB`, [`MetadataScope::for_maintenance`]): its
+    /// own namespace's rows read by point get or range, and only RecordDirectory `0x22` and PublicationMarker `0x16`
+    /// written (a repair's placement switch and its marker); every delete, other write and other domain is
+    /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
+    /// it outright.
+    ParityScrub = 31,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -415,6 +422,12 @@ pub const OP_PUT_FOLDER_SECURITY: OperationCode = OperationCode(69);
 pub const OP_GET_FOLDER_SECURITY: OperationCode = OperationCode(70);
 /// (S4.7) `DeleteFolderSecurity` (71; `DELETE /{bucket}?x-nv-stx-folder-security=<prefix>`): likewise, for its delete.
 pub const OP_DELETE_FOLDER_SECURITY: OperationCode = OperationCode(71);
+/// (S4.12b M3, SEAM-14 owner nv-stx7's ruling of 16 November 2026, pilot allocation) `ParityScrub` (0x7F01): internal,
+/// no `S3OperationId`; the operation of the kernel's storage-minted scrub context (`mint_scrub_context`). Equal to the
+/// kernel's `op::PARITY_SCRUB`; the SEAM-07 §3.9 row is owed in the daily docs PR. A context of this operation opens
+/// only the maintenance scope ([`MetadataScope::for_maintenance`]): [`MetadataScope::from_verified`] refuses it, so it
+/// never publishes, deletes or reads as a request.
+pub const OP_PARITY_SCRUB: OperationCode = OperationCode(0x7F01);
 /// The three folder-security operations a `FolderSecurityAdmin` scope may carry.
 pub const FOLDER_SECURITY_OPS: [OperationCode; 3] = [
     OP_PUT_FOLDER_SECURITY,
@@ -515,8 +528,14 @@ impl MetadataScope {
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` for any purpose other than `ObjectIo` (`BucketAdmin` is built only by
-    /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a).
+    /// [`MetadataScope::for_bucket_admin`]; the other purposes are deferred, §3.7a), and for a scrub context
+    /// ([`OP_PARITY_SCRUB`]), which opens only the maintenance scope.
     pub fn from_verified(ctx: &RequestContext, purpose: ScopePurpose) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's condition 2, 16 November 2026) the scrub context is read-only by enforcement: it never
+        // opens a request scope, so no publication, delete or write guard runs under it
+        if ctx.operation() == OP_PARITY_SCRUB {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only, never from a request field
         let mut scope = Self::from_parts(Self::parts_of(ctx), purpose)?;
         scope.operation = Some(ctx.operation());
@@ -626,11 +645,20 @@ impl MetadataScope {
     /// DELETE: every field from that request's kernel-minted `ctx`, exactly as [`MetadataScope::from_verified`] takes
     /// them, except the deadline, which is `deadline` (the reclamation runs after a delay, past the request's own). It
     /// never widens the request's namespace, principal or generations, so it reaches only records the request could.
+    /// (S4.12b M3) A scrub context's (`OP_PARITY_SCRUB`) is the restricted [`ScopePurpose::ParityScrub`] instead.
     pub fn for_maintenance(ctx: &RequestContext, deadline: Deadline) -> Self {
         // SEAM-03 INV-MD-02: scope comes from the kernel-minted context only; only the deadline is the maintainer's
         let mut parts = Self::parts_of(ctx);
         parts.deadline = deadline;
-        Self::build(parts, ScopePurpose::GcPlanning, Some(ctx.operation()))
+        // SEAM-03 INV-MD-02: (SEAM-14 owner nv-stx7's rulings M1 and L2, 16 November 2026) the scrub context is told
+        // apart by its operation alone; that is sound because only the kernel's `mint_scrub_context` mints a context
+        // of `OP_PARITY_SCRUB` (every other kernel mint refuses it, L2), so no request context reaches this purpose
+        let purpose = if ctx.operation() == OP_PARITY_SCRUB {
+            ScopePurpose::ParityScrub
+        } else {
+            ScopePurpose::GcPlanning
+        };
+        Self::build(parts, purpose, Some(ctx.operation()))
     }
 
     /// S6.28 L1: whether `other` names the same authority as this scope (domain, tenant, namespace, principal, purpose,

@@ -1016,3 +1016,196 @@ fn s421_the_scope_is_the_chain_only_and_a_bad_chain_or_request_is_refused() {
         );
     }
 }
+
+// S4.21 stream: one page of the racks SSE per routed dispatch ([`mgmt_handle`], [`ProviderState::racks_stream_page`]).
+
+/// A routed racks stream request for `chain` with `body`.
+fn stream_route(chain: Vec<nv_stx_mgmt_api::dispatch::ScopeRef>, body: &[u8]) -> Vec<u8> {
+    let mut r = nv_stx_mgmt_api::dispatch::decode_request(&racks_route(chain, body)).unwrap();
+    r.operation = RACKS_STREAM_OPERATION.to_owned();
+    prost::Message::encode_to_vec(&r)
+}
+
+fn cursor_body(cursor: Option<&str>) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "cursor": cursor })).unwrap()
+}
+
+/// The stream page of one routed answer for `scope`'s chain from `cursor`.
+fn page(st: &SharedState, scope: &Scope, cursor: Option<&str>, now: Instant) -> Value {
+    snapshot(
+        st,
+        &stream_route(chain_of(scope), &cursor_body(cursor)),
+        now,
+    )
+}
+
+fn page_seqs(v: &Value) -> Vec<String> {
+    v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// S4.21 stream ALLOW: from `null` the page is the retained ring from its start; each entry carries its view and the
+/// cursor that resumes AFTER it (checked against the plain resume, the independent read), the last entry's equal to
+/// `next_cursor`; resuming with an entry's cursor returns exactly the entries after it, and new intervals arrive on the
+/// next page from `next_cursor`.
+#[test]
+fn s421_stream_page_carries_each_entrys_resume_cursor() {
+    let t0 = Instant::now();
+    let mut s = state();
+    let after = feed(&mut s, t0, 1..=3, &[scope_a()]);
+    let st: SharedState = Arc::new(Mutex::new(s));
+    let v = page(&st, &scope_a(), None, after);
+    assert_eq!(v["outcome"], "resumed");
+    assert_eq!(v["baseline_epoch"], format!("{EPOCH:016x}"));
+    assert_eq!(page_seqs(&v), ["1", "2", "3"]);
+    assert_eq!(
+        v["retained"],
+        json!({"from_seq": "1", "to_seq": "3"}),
+        "{v}"
+    );
+    assert_eq!(v["more"], false);
+    let entries = v["entries"].as_array().unwrap().clone();
+    let plain = resume(&mut st.lock().unwrap(), &scope_a(), None, after);
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(
+            e["view"], plain["entries"][i],
+            "the view is the ring's entry"
+        );
+        assert_eq!(e["view"]["seq"], e["seq"]);
+        let rest = resume(
+            &mut st.lock().unwrap(),
+            &scope_a(),
+            e["cursor"].as_str(),
+            after,
+        );
+        assert_eq!(rest["outcome"], "resumed");
+        let want: Vec<String> = entries[i + 1..]
+            .iter()
+            .map(|x| x["seq"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(entry_seqs(&rest), want, "after entry {i}");
+    }
+    assert_eq!(entries[2]["cursor"], v["next_cursor"]);
+    // the agent's next tick: new intervals only
+    let later = feed(&mut st.lock().unwrap(), t0, 4..=5, &[scope_a()]);
+    let next = page(&st, &scope_a(), v["next_cursor"].as_str(), later);
+    assert_eq!(page_seqs(&next), ["4", "5"]);
+    // an idle tick: nothing new, the cursor moves with the baseline
+    let idle = page(&st, &scope_a(), next["next_cursor"].as_str(), later);
+    assert_eq!(
+        (page_seqs(&idle).len(), idle["more"].clone()),
+        (0, json!(false))
+    );
+}
+
+/// S4.21 stream DENY: a cursor of another scope, a forged, garbled or other-epoch cursor and an expired one are a
+/// typed reset with `snapshot_required: true`, carrying none of the other scope's entries. PRESERVE: the scope's own
+/// cursor resumes.
+#[test]
+fn s421_stream_resets_a_foreign_garbled_or_expired_cursor() {
+    let t0 = Instant::now();
+    let mut s = state();
+    let after = feed(&mut s, t0, 1..=3, &[scope_a(), scope_b()]);
+    let a_cursor = s.baseline().cursor(&scope_a(), 2);
+    let other_epoch =
+        Baseline::new(&KEY, EPOCH ^ 1, BaselineConfig::default()).cursor(&scope_a(), 2);
+    let st: SharedState = Arc::new(Mutex::new(s));
+    let reset = |reason: &str| {
+        json!({"outcome": "reset", "reason": reason, "baseline_epoch": format!("{EPOCH:016x}"),
+               "snapshot_required": true})
+    };
+    // DENY: scope B's chain presenting A's cursor
+    assert_eq!(
+        page(&st, &scope_b(), Some(&a_cursor), after),
+        reset("snapshot_required")
+    );
+    for c in [other_epoch.as_str(), "garbage", "c1.", ""] {
+        assert_eq!(
+            page(&st, &scope_a(), Some(c), after),
+            reset("snapshot_required"),
+            "{c:?}"
+        );
+    }
+    // PRESERVE: A's own cursor
+    assert_eq!(
+        page_seqs(&page(&st, &scope_a(), Some(&a_cursor), after)),
+        ["2", "3"]
+    );
+    // DENY: expired after the ring moved a window on
+    let later = feed(&mut st.lock().unwrap(), t0, 4..=70, &[scope_a()]);
+    assert_eq!(
+        page(&st, &scope_a(), Some(&a_cursor), later),
+        reset("expired")
+    );
+}
+
+/// S4.21 stream DENY: the scope is the chain's only (a body or cursor naming scope B never reaches B's entries); the
+/// body is exactly `{"cursor": string|null}`, and anything else, or a bad chain, is `ERR_MALFORMED_MESSAGE` with no
+/// page. PRESERVE: B's own chain sees B's entries.
+#[test]
+fn s421_stream_scope_is_the_chain_and_a_bad_body_is_refused() {
+    use nv_stx_mgmt_api::dispatch::METHOD_ROUTE;
+    let mut s = state();
+    let after = feed(&mut s, Instant::now(), 1..=3, &[scope_b()]);
+    let b_cursor = s.baseline().cursor(&scope_b(), 1);
+    let st: SharedState = Arc::new(Mutex::new(s));
+    let a = page(&st, &scope_a(), None, after);
+    assert_eq!(a["outcome"], "resumed");
+    assert!(
+        page_seqs(&a).is_empty(),
+        "scope B's data never answers A's chain: {a}"
+    );
+    assert_eq!(
+        page(&st, &scope_a(), Some(&b_cursor), after)["outcome"],
+        "reset"
+    );
+    assert_eq!(
+        page_seqs(&page(&st, &scope_b(), None, after)),
+        ["1", "2", "3"]
+    );
+    let smuggled = serde_json::to_vec(&json!({
+        "cursor": null,
+        "tenant": text(&scope_b().tenant, true),
+        "namespace": text(&scope_b().namespace, false),
+    }))
+    .unwrap();
+    for body in [
+        smuggled.as_slice(),
+        b"",
+        b"{}",
+        b"null",
+        b"[]",
+        br#"{"cursor":1}"#,
+        br#"{"cursor":{}}"#,
+        br#"{"from":null}"#,
+        b"\xff",
+    ] {
+        assert_eq!(
+            mgmt_handle(
+                &st,
+                0,
+                METHOD_ROUTE,
+                &stream_route(chain_of(&scope_a()), body),
+                after
+            ),
+            Err(INVALID_STATUS),
+            "{:?}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    let tenant_only = vec![chain_of(&scope_a()).remove(0)];
+    assert_eq!(
+        mgmt_handle(
+            &st,
+            0,
+            METHOD_ROUTE,
+            &stream_route(tenant_only, &cursor_body(None)),
+            after
+        ),
+        Err(INVALID_STATUS)
+    );
+}
