@@ -12,7 +12,9 @@ use crate::provider_nvx::tests::{fixture_policy, keys, now, refusal, scratch, si
 use crate::provider_nvx::{platform_from_json, production_verify};
 use nv_stx_package::dsse::b64_decode;
 use nv_stx_package::manifest::{ArtifactKind, ExecutionClass};
-use nv_stx_package::{DepCode, ProvenanceStatus, SignatureStatus, TrustPolicy, VerifyError};
+use nv_stx_package::{
+    BUILD_TYPE_NATIVE_CMAKE, DepCode, ProvenanceStatus, SignatureStatus, TrustPolicy, VerifyError,
+};
 use serde_json::Value;
 
 const SHIM: &str = "nvidia-shim";
@@ -126,28 +128,49 @@ fn good_lib() -> Vec<u8> {
     )
 }
 
-/// Options for `lib` and `pins` written into `dir`.
-fn opts_in(dir: &Path, lib: &[u8], pins: Option<&[u8]>) -> Opts {
+const REV40: &str = "8d2e9788b5a1c3d4e5f60718293a4b5c6d7e8f90";
+/// What CMake prints at configure (the toolchain the build log names).
+const CONFIGURE_LOG: &str = "-- The C compiler identification is GNU 11.4.0\n\
+                             -- The CXX compiler identification is GNU 11.4.0\n";
+
+/// `release.json` as `builder_qualify.py --build-release` writes it for a clean build of `lib` against `pins`.
+fn release_json(lib: &[u8], pins: &[u8]) -> Value {
+    json!({"build_id": "20261116T100000Z-shim-release", "revision": REV40, "clean": true,
+           "upload_tar_sha256": "ef".repeat(32), "source_tree_sha256": "cd".repeat(32),
+           "library_sha256": sha256_hex(lib), "library_bytes": lib.len(),
+           "vendor_pins_sha256": sha256_hex(pins)})
+}
+
+/// Options for `lib`, `pins`, `release` and the build `log`, written into `dir`.
+fn opts_with(dir: &Path, lib: &[u8], pins: Option<&[u8]>, release: &Value, log: &str) -> Opts {
     let lib_path = dir.join("in-libnvstx_nvidia_shim.so.1");
     std::fs::write(&lib_path, lib).unwrap();
     let pins_path = dir.join("in-vendor-pins.toml");
     if let Some(p) = pins {
         std::fs::write(&pins_path, p).unwrap();
     }
+    let rel = dir.join("release.json");
+    std::fs::write(&rel, serde_json::to_vec_pretty(release).unwrap()).unwrap();
+    std::fs::write(dir.join(BUILD_LOG), log).unwrap();
     Opts {
         name: SHIM.into(),
         lib: lib_path,
         vendor_pins: pins_path,
+        release_json: rel,
         release_id: "nvidia-shim-1.0.0-8d2e9788b5a1".into(),
         version: "1.0.0".into(),
-        source_revision: "8d2e9788b5a1c3d4e5f60718293a4b5c6d7e8f90".into(),
-        source_sha256: "ab".repeat(32),
         out: dir.join("out"),
         trust_policy: tree("packaging/trust/pre-release.trust-policy.json"),
         kernel_min: "5.15".into(),
         security_version: 1,
         license_spdx: "LicenseRef-nv-stx".into(),
     }
+}
+
+/// Options for `lib` and `pins` written into `dir`, with a clean build's record and log.
+fn opts_in(dir: &Path, lib: &[u8], pins: Option<&[u8]>) -> Opts {
+    let release = release_json(lib, pins.unwrap_or_default());
+    opts_with(dir, lib, pins, &release, CONFIGURE_LOG)
 }
 
 /// What the command writes: (unsigned `.nvx`, request, `.nvx` name).
@@ -208,10 +231,8 @@ fn allow_the_packaged_and_signed_shim_is_admitted_in_production() {
     assert_eq!(v.signature_status, SignatureStatus::Verified);
     assert_eq!(v.provenance_status, ProvenanceStatus::Verified);
     assert_eq!(v.manifest.artifact_kind, ArtifactKind::NativeDependency);
-    assert_eq!(
-        v.manifest.execution_class,
-        ExecutionClass::ThirdPartyRuntime
-    );
+    // R37 (1): the class of the process that loads it
+    assert_eq!(v.manifest.execution_class, ExecutionClass::DataService);
     // SEAM-19 INV-DEP-58: the shim's own names are in the vendor-pins set, so its release reports vendor-linked (a
     // generic-host core artifact pinning it would be refused at step 7; on bluefield it is admitted)
     assert!(v.vendor_linked);
@@ -236,8 +257,23 @@ fn allow_the_packaged_and_signed_shim_is_admitted_in_production() {
     assert_eq!(m["target"]["triple"], "aarch64-unknown-linux-gnu");
     assert_eq!(m["target"]["deployment_profile"], "bluefield");
     assert_eq!(m["target"]["glibc_max"], "2.34");
+    // R37 (2): the three build strings from the release build's record and the vendor-pins file
     assert_eq!(m["build"]["records"], json!([]));
+    assert_eq!(m["build"]["source_revision"], REV40);
+    assert_eq!(m["build"]["source_tree_sha256"], "cd".repeat(32).as_str());
     assert_eq!(m["build"]["lockfile_sha256"], committed.as_str());
+    // R37 (3): the native build type, with the toolchain, vendor-pins digest and target as resolved parameters
+    let p: Value =
+        serde_json::from_slice(&b64_decode(req["provenance"].as_str().unwrap()).unwrap()).unwrap();
+    let bd = &p["predicate"]["buildDefinition"];
+    assert_eq!(bd["buildType"], BUILD_TYPE_NATIVE_CMAKE);
+    assert_eq!(
+        bd["internalParameters"],
+        json!({"toolchain": "C GNU 11.4.0; CXX GNU 11.4.0", "vendor_pins_sha256": committed,
+               "target": "aarch64-unknown-linux-gnu", "source_tree_sha256": "cd".repeat(32)})
+    );
+    assert_eq!(bd["externalParameters"]["source_revision"], REV40);
+    assert_eq!(v.builder.as_deref(), Some("nv-stx-prerelease-fleet-signer"));
     assert_eq!(m["development_only"], false);
     // the helper's native-dependency rules
     assert_eq!(m["entrypoints"], json!([]));
@@ -373,19 +409,199 @@ fn deny_a_missing_or_foreign_vendor_pins_file_is_refused() {
     );
 }
 
-/// The command packages only the rows it knows, and its options are checked before anything is written.
+/// The command packages only the rows it knows.
 #[test]
-fn deny_an_unknown_name_or_malformed_build_facts_are_refused() {
-    let dir = scratch("native-deny-opts");
+fn deny_an_unknown_name_is_refused() {
+    let dir = scratch("native-deny-name");
     let mut o = opts_in(&dir, &good_lib(), Some(&pins()));
     o.name = "libdoca".into();
     assert!(run(&o).is_err());
-    o.name = SHIM.into();
-    o.source_revision = "main".into();
-    assert!(format!("{:#}", run(&o).unwrap_err()).contains("--source-revision"));
-    o.source_revision = "8d2e9788b5a1c3d4e5f60718293a4b5c6d7e8f90".into();
-    o.source_sha256 = "AB".repeat(32);
-    assert!(format!("{:#}", run(&o).unwrap_err()).contains("--source-sha256"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One release-record case: the expected refusal, the edit to `release.json`, and the build log.
+type BuildCase = (&'static str, fn(&mut Value), &'static str);
+
+/// DENY (R37 (2)): a build from a dirty tree is refused; so is a release record that names another library or another
+/// vendor-pins file, a revision that is not a commit, a source tree that is not a digest, and a build log naming no
+/// toolchain. Nothing is written. PRESERVE: the clean record (the ALLOW test packages it).
+#[test]
+fn deny_a_dirty_or_mismatched_release_build_is_refused() {
+    let (lib, p) = (good_lib(), pins());
+    let base = release_json(&lib, &p);
+    let cases: [BuildCase; 6] = [
+        (
+            "built from a dirty tree",
+            |v| v["clean"] = json!(false),
+            CONFIGURE_LOG,
+        ),
+        (
+            "library_sha256",
+            |v| v["library_sha256"] = json!("00".repeat(32)),
+            CONFIGURE_LOG,
+        ),
+        (
+            "vendor_pins_sha256",
+            |v| v["vendor_pins_sha256"] = json!("00".repeat(32)),
+            CONFIGURE_LOG,
+        ),
+        (
+            "is not a 40-hex git commit",
+            |v| v["revision"] = json!("main"),
+            CONFIGURE_LOG,
+        ),
+        (
+            "source_tree_sha256",
+            |v| v["source_tree_sha256"] = json!("upload"),
+            CONFIGURE_LOG,
+        ),
+        (
+            "the toolchain cannot be named",
+            |_| {},
+            "-- Configuring done\n",
+        ),
+    ];
+    for (want, edit, log) in cases {
+        let mut rel = base.clone();
+        edit(&mut rel);
+        let (f, b) = build_facts(
+            &serde_json::to_vec(&rel).unwrap(),
+            log,
+            &sha256_hex(&lib),
+            &sha256_hex(&p),
+        );
+        assert!(f.has(want) && b.is_none(), "{want}: {:?}", f.errors);
+        let dir = scratch("native-deny-build");
+        let o = opts_with(&dir, &lib, Some(&p), &rel, log);
+        assert!(!run(&o).unwrap(), "{want}");
+        assert!(!o.out.exists(), "{want}: nothing written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let (f, b) = build_facts(
+        &serde_json::to_vec(&base).unwrap(),
+        CONFIGURE_LOG,
+        &sha256_hex(&lib),
+        &sha256_hex(&p),
+    );
+    assert!(f.ok(), "PRESERVE: {:?}", f.errors);
+    assert_eq!(b.unwrap().toolchain, "C GNU 11.4.0; CXX GNU 11.4.0");
+    assert_eq!(
+        toolchain_of("cmake version 3.22.1\n-- The CXX compiler identification is GNU 11.4.0\n")
+            .as_deref(),
+        Some("cmake 3.22.1; CXX GNU 11.4.0")
+    );
+}
+
+/// R37 (2) and R34: `build.lockfile_sha256` is the vendor-pins file's `files[].sha256`, the `vendor_pins_digest` the
+/// admitted-native document carries; both are the SHA-256 of the file shipped at `share/nvidia-shim/vendor-pins.toml`.
+#[test]
+fn lockfile_sha256_is_the_vendor_pins_files_sha256() {
+    let (_, req, _) = produce("lockfile");
+    let m: Value =
+        serde_json::from_slice(&b64_decode(req["manifest"].as_str().unwrap()).unwrap()).unwrap();
+    let entry = m["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "share/nvidia-shim/vendor-pins.toml")
+        .unwrap()
+        .clone();
+    assert_eq!(m["build"]["lockfile_sha256"], entry["sha256"]);
+    assert_eq!(entry["sha256"], sha256_hex(&pins()).as_str());
+}
+
+/// R37 (3) with nv-stx's condition: the native CMake build type is admitted only for a native-dependency. DENY: a
+/// data-service artifact (the shim release with its kind changed) and an extension artifact (the real cp-023 provider
+/// release) whose provenance names it are refused at step 11 (`DEP_PROVENANCE_INVALID`), signed with the same keys.
+/// PRESERVE: each with the xtask-dist type is admitted, so the type is the cause. ALLOW: the shim release itself.
+#[test]
+fn deny_the_native_build_type_on_a_data_service_or_extension_artifact() {
+    let k = keys();
+    let (_, policy) = fixture_policy(&k);
+    // ALLOW: the native-dependency
+    let (unsigned, req, _) = produce("native-allow");
+    card_verdict(&sign(&req, &unsigned, &k), &policy).unwrap_or_else(|e| panic!("ALLOW: {e:?}"));
+
+    // a data-service artifact: the shim release's template with its kind changed, written through the same writer
+    let dir = scratch("native-ds");
+    let o = opts_in(&dir, &good_lib(), Some(&pins()));
+    let lib = good_lib();
+    let facts = lib_facts(&lib).unwrap();
+    let (_, b) = build_facts(
+        &std::fs::read(&o.release_json).unwrap(),
+        CONFIGURE_LOG,
+        &sha256_hex(&lib),
+        &sha256_hex(&pins()),
+    );
+    let b = b.unwrap();
+    let (template, files) = assemble(
+        shim(),
+        &o,
+        &facts,
+        &b,
+        &lib,
+        &pins(),
+        &crate::provider_nvx::tests::ids(),
+    )
+    .unwrap();
+    let mut v = serde_json::to_value(&template).unwrap();
+    v["artifact_kind"] = json!("data-service");
+    let ds: ArtifactManifest = serde_json::from_value(v).unwrap();
+    let params = native_parameters(&b, &sha256_hex(&pins()));
+    let write = |t: ArtifactManifest, files: &[PackFile], bt: &str, card: bool| {
+        crate::core_nvx::write_unsigned_as(
+            &dir,
+            "x.nvx",
+            t,
+            files,
+            &crate::provider_nvx::tests::ids(),
+            "test",
+            bt,
+            Some(&params),
+        )
+        .unwrap();
+        let nvx = std::fs::read(dir.join("x.nvx")).unwrap();
+        let req: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
+                .unwrap();
+        let signed = sign(&req, &nvx, &k);
+        if card {
+            card_verdict(&signed, &policy)
+        } else {
+            crate::provider_nvx::tests::verdict(&signed, &policy)
+        }
+    };
+    let (code, detail) = refusal(write(ds.clone(), &files, BUILD_TYPE_NATIVE_CMAKE, true));
+    assert_eq!(code, DepCode::ProvenanceInvalid, "{detail}");
+    assert!(
+        detail.contains("admitted only for a native-dependency, not data-service"),
+        "{detail}"
+    );
+    write(ds, &files, nv_stx_package::BUILD_TYPE_XTASK_DIST, true)
+        .unwrap_or_else(|e| panic!("PRESERVE data-service: {e:?}"));
+
+    // an extension artifact: the cp-023 provider release package-provider writes (generic-host x86_64)
+    let bin = "nv-stx-cp-023-admin";
+    let d = crate::provider_nvx::tests::dist_with(
+        (bin, bin),
+        crate::provider_nvx::tests::inventory(bin, json!([]), json!([])),
+        |_| {},
+    );
+    let (pt, pfiles) = crate::provider_nvx::assemble(
+        crate::provider_nvx::instance("cp-023").unwrap(),
+        &d,
+        &crate::provider_nvx::tests::ids(),
+        &crate::provider_nvx::tests::opts(),
+    )
+    .unwrap();
+    let (code, detail) = refusal(write(pt.clone(), &pfiles, BUILD_TYPE_NATIVE_CMAKE, false));
+    assert_eq!(code, DepCode::ProvenanceInvalid, "{detail}");
+    assert!(
+        detail.contains("admitted only for a native-dependency, not provider"),
+        "{detail}"
+    );
+    write(pt, &pfiles, nv_stx_package::BUILD_TYPE_XTASK_DIST, false)
+        .unwrap_or_else(|e| panic!("PRESERVE provider: {e:?}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
