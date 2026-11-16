@@ -13,12 +13,13 @@
 //! supervisor's (`nv_stx_extension::supervisor`): storage starts the plugin worker itself on first use, pinned to the
 //! release digest, and replaces it when it crashes, misses its deadline or breaks its session (SEAM-16 §3.21, §6.2).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_errors::{ErrorCode, ext};
+use nv_stx_errors::{ErrorCode, NvStxError, adm, ext};
 use nv_stx_extension_api::dispatch::{BindingRef, HookDispatcher, MetadataView};
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -26,6 +27,7 @@ use nv_stx_metadata::authority::{MetadataAuthority, MetadataScope, ScopePurpose}
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::BucketId;
 
 use super::binding_gate::{self, Bound, Plan};
 use super::gate_buckets::GateBuckets;
@@ -96,27 +98,122 @@ fn pre_publish_of(
     }))
 }
 
+/// S3.4 T5 (SEAM-21 INV-ADM-48): each bound bucket's `plugin_jobs` held by this process's PUTs in flight. A PUT whose
+/// plans run a binding's worker takes one slot before any byte is staged and holds it until its publication ends; the
+/// slot returns on every exit, a refusal, a panic or a cancelled client included ([`JobSlot`]'s `Drop`).
+#[derive(Debug, Default)]
+pub(crate) struct ProcessingSlots(Mutex<HashMap<BucketId, u64>>);
+
+impl ProcessingSlots {
+    /// One slot of `bucket` under the ceiling `max` (`None`: unlimited, still counted), or `None` when its PUTs
+    /// already hold `max`.
+    pub(crate) fn take(&self, bucket: BucketId, max: Option<u64>) -> Option<JobSlot<'_>> {
+        // SEAM-21 INV-ADM-48: §3.11 interim: share = ceiling per node (exact on one card; N nodes admit up to N x Max)
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = held.entry(bucket).or_insert(0);
+        if max.is_some_and(|m| *n >= m) {
+            return None;
+        }
+        *n += 1;
+        Some(JobSlot {
+            slots: self,
+            bucket,
+        })
+    }
+
+    /// The slots `bucket`'s PUTs hold now.
+    pub(crate) fn held(&self, bucket: BucketId) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&bucket)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One PUT's `plugin_jobs` slot; dropping it returns the slot.
+#[derive(Debug)]
+pub(crate) struct JobSlot<'a> {
+    slots: &'a ProcessingSlots,
+    bucket: BucketId,
+}
+
+impl Drop for JobSlot<'_> {
+    fn drop(&mut self) {
+        let mut held = self.slots.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.bucket) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.bucket);
+            }
+        }
+    }
+}
+
+/// (S3.4 T5) A PutObject's one records read on a resolving host: the `put.admit` and `object.pre-publish` plans and,
+/// when either runs a binding's worker, the bucket's `plugin_jobs` ceiling (`None` when no plan runs).
+pub(crate) struct PutRead {
+    plans: Plans<2>,
+    jobs: Option<Result<Option<u64>, NvStxError>>,
+}
+
 /// (S2.7 3e) A PutObject's gates on a resolving host (a product start, [`Resolver`]): one read of the bucket's records
 /// gives the `put.admit` and `object.pre-publish` plans; `put.admit` runs on the bound binding's worker, then `put`
 /// runs with the pre-publish gate its plan installs. Every refusal answers before `put` is called, so no byte is
 /// staged (D36 (c)); an unbound bucket runs no gate.
+///
+/// S3.4 T5 (SEAM-21 INV-ADM-48): when a plan runs a binding's worker, the PUT first takes one of the bucket's
+/// `plugin_jobs` slots ([`ProcessingSlots`]) and holds it through `put`, so its processing is reserved at admission. At
+/// the ceiling it is refused `ADM_RATE_LIMITED` (503 SlowDown, a concurrency share exhausted), before any worker call or
+/// staged byte; a ceiling that cannot be read refuses it with the read's code (never read as unlimited). An unbound
+/// bucket takes no slot.
 ///
 /// # Errors
 /// The refusal's status and registered code.
 pub(crate) fn then_put_resolved<M: MetadataAuthority, R>(
     resolver: &Resolver,
     md: &M,
-    block_on: impl FnOnce(Pin<&mut dyn Future<Output = Plans<2>>>) -> Plans<2>,
+    block_on: impl FnOnce(Pin<&mut dyn Future<Output = PutRead>>) -> PutRead,
     ctx: &RequestContext,
     t: &px::PutTarget,
     put: impl FnOnce(Option<PrePublishGate>) -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    let [admit, pre] = resolved(
-        md,
-        ctx,
-        [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
-        block_on,
-    )?;
+    let (Some(b), Ok(scope)) = (
+        ctx.bucket(),
+        MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
+    ) else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
+    let bucket = b.bucket;
+    let read = block_on(std::pin::pin!(async {
+        let plans = binding_gate::resolved_plans(
+            md,
+            &scope,
+            bucket,
+            [binding_gate::PUT_ADMIT, binding_gate::PRE_PUBLISH],
+        )
+        .await;
+        let runs = matches!(&plans, Ok(p) if p.iter().any(|(plan, _)| matches!(plan, Plan::Run)));
+        let jobs = if runs {
+            Some(nv_stx_object_io::pipeline::quota::plugin_jobs_ceiling(md, ctx, bucket).await)
+        } else {
+            None
+        };
+        PutRead { plans, jobs }
+    }));
+    let [admit, pre] = read.plans.map_err(|e| (RpcStatus::Failed, e.code()))?;
+    // SEAM-21 INV-ADM-48: plugin_jobs at B only (interim; N/P and the principal chain owed)
+    let _slot = match read.jobs {
+        None => None,
+        Some(Err(e)) => return Err((RpcStatus::Failed, e.code())),
+        Some(Ok(max)) => Some(
+            resolver
+                .jobs()
+                .take(bucket, max)
+                .ok_or((RpcStatus::Failed, adm::ADM_RATE_LIMITED))?,
+        ),
+    };
     if let Some((w, b)) = worker_of(resolver, admit)? {
         run_bound(&w, Some(w.release()), false, ctx, t, Some(&b))?;
     }

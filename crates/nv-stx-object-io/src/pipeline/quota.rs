@@ -148,6 +148,19 @@ pub async fn ceiling_in<T: GuardedTxn>(
     txn: &mut T,
     bucket: BucketId,
 ) -> Result<Option<u64>, NvStxError> {
+    dimension_ceiling_in(txn, bucket, DimensionCode(DIMENSION)).await
+}
+
+/// The finite ceiling of `dimension` in `bucket`'s limits document, read in `txn`, as [`ceiling_in`] reads
+/// `logical_total_bytes`'s: `None` for no document, no entry, or a ceiling that is not a `Max`.
+///
+/// # Errors
+/// The read's; `MD_VALUE_MALFORMED` for a stored ceiling that does not decode (SEAM-21 INV-ADM-16: never a default).
+pub async fn dimension_ceiling_in<T: GuardedTxn>(
+    txn: &mut T,
+    bucket: BucketId,
+    dimension: DimensionCode,
+) -> Result<Option<u64>, NvStxError> {
     let Some(doc) = txn
         .get::<BucketLimitsDocument>(&BucketLimitsKey { bucket })
         .await?
@@ -158,7 +171,7 @@ pub async fn ceiling_in<T: GuardedTxn>(
         .record
         .entries
         .iter()
-        .find(|e| e.dimension == u32::from(DIMENSION))
+        .find(|e| e.dimension == u32::from(dimension.0))
     else {
         return Ok(None);
     };
@@ -532,6 +545,25 @@ pub async fn admitted_local<Md: MetadataAuthority>(
         ceiling,
         mode: QuotaMode::AdmittedLocal,
     }))
+}
+
+/// S3.4 T5 (SEAM-21 INV-ADM-48): `bucket`'s finite `plugin_jobs` ceiling, read now; `None` for an unlimited bucket.
+/// Read-only; the transaction is rolled back. The caller fails closed on an error (never reads it as unlimited).
+///
+/// # Errors
+/// As [`admitted_local`]'s.
+pub async fn plugin_jobs_ceiling<Md: MetadataAuthority>(
+    md: &Md,
+    ctx: &RequestContext,
+    bucket: BucketId,
+) -> Result<Option<u64>, NvStxError> {
+    let scope = scope_of(ctx, bucket)?;
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let ceiling = dimension_ceiling_in(&mut txn, bucket, DimensionCode::PLUGIN_JOBS).await;
+    let _ = txn.rollback().await;
+    ceiling
 }
 
 /// SEAM-21 INV-ADM-02 (XO ruling, 11 November 2026: a derived output escaping a limited bucket's limits is a quota

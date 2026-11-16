@@ -105,6 +105,8 @@ pub(crate) struct Resolver {
     store: Arc<dyn ReleaseStore>,
     slots: Arc<dyn SlotLaunch>,
     state: Mutex<State>,
+    /// S3.4 T5: each bound bucket's `plugin_jobs` held by PUTs in flight ([`super::put_admit::ProcessingSlots`]).
+    jobs: super::put_admit::ProcessingSlots,
 }
 
 impl Resolver {
@@ -125,7 +127,13 @@ impl Resolver {
                 free,
                 tick: 0,
             }),
+            jobs: super::put_admit::ProcessingSlots::default(),
         }
+    }
+
+    /// S3.4 T5: the `plugin_jobs` slots this process's PUTs hold.
+    pub(crate) fn jobs(&self) -> &super::put_admit::ProcessingSlots {
+        &self.jobs
     }
 
     /// The product resolver: `store`'s releases on storage's first [`MAX_WORKERS`] slots, through systemd.

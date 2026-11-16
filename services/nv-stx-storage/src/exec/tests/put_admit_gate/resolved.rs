@@ -510,3 +510,134 @@ fn s27_3e_a_create_multipart_upload_without_a_put_admit_binding_still_works() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Seeds `ctx`'s bucket `bucket` with a limits document whose `plugin_jobs` (`0x0020`) ceiling is `ceiling` (bytes).
+fn seed_jobs_limit(mem: &Mem, ctx: &RequestContext, bucket: u8, ceiling: Vec<u8>) {
+    use nv_stx_metadata::authority::BucketLimitsKey;
+    use nv_stx_metadata::records::bucket_limits::{BucketLimitEntry, BucketLimitsDocument};
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let doc = BucketLimitsDocument {
+        bucket: raw(bucket).to_vec(),
+        limits_generation: 1,
+        entries: vec![BucketLimitEntry {
+            dimension: 0x0020,
+            ceiling,
+            guaranteed: 0,
+            burst: vec![1],
+        }],
+    };
+    let mut body = Vec::new();
+    doc.encode_body(&mut body).unwrap();
+    let k = BucketLimitsKey {
+        bucket: tid(bucket),
+    }
+    .encode(&scope)
+    .unwrap();
+    mem.rows.lock().unwrap().insert(k, (1, body));
+}
+
+/// S3.4 T5 (SEAM-21 INV-ADM-48, CT-ADM-36 unit part). A bound bucket with `plugin_jobs` = 1:
+/// - ALLOW: one PUT passes and holds one slot through its PUT arm;
+/// - DENY: a second PUT while the first is in flight is refused `ADM_RATE_LIMITED` (503 SlowDown) before any worker
+///   call or PUT arm;
+/// - the slot returns on every exit: a pass, a put.admit veto and a PUT arm that panics (a client gone) each leave the
+///   bucket holding 0, and the next PUT passes again.
+#[test]
+fn s34_t5_a_bound_put_takes_a_plugin_jobs_slot_and_is_refused_at_the_ceiling() {
+    use nv_stx_admission::LimitValue;
+    let root = scratch("t5-jobs");
+    let release = Plugin::new(WORKER).install(&root);
+    let (r, launches) = resolver(&root, 2, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed(
+        &mem,
+        &ctx,
+        BUCKET,
+        &[binding(1, BUCKET, release, &[PUT, PRE], true)],
+    );
+    seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(1).to_bytes());
+    let b = tid(BUCKET);
+    let mut inner = None;
+    let first = then_put_resolved(
+        &r,
+        &mem,
+        |f| block_on(f),
+        &ctx,
+        &target(true),
+        |pre| {
+            let mut ran = false;
+            let second = then_put_resolved(
+                &r,
+                &mem,
+                |f| block_on(f),
+                &ctx,
+                &target(true),
+                |_| {
+                    ran = true;
+                },
+            );
+            inner = Some((r.jobs().held(b), second, ran));
+            pre.is_some()
+        },
+    );
+    assert_eq!(first, Ok(true), "under the ceiling the PUT passes");
+    let (held, second, ran) = inner.unwrap();
+    assert_eq!(held, 1, "the PUT holds its slot through the PUT arm");
+    assert_eq!(
+        second,
+        Err((RpcStatus::Failed, nv_stx_errors::adm::ADM_RATE_LIMITED))
+    );
+    assert!(!ran, "a refused PUT never reaches the PUT arm");
+    assert_eq!(
+        launches.lock().unwrap().len(),
+        1,
+        "the refused PUT launched nothing"
+    );
+    assert_eq!(r.jobs().held(b), 0, "the slot returns when the PUT ends");
+
+    let vetoed = then_put_resolved(&r, &mem, |f| block_on(f), &ctx, &target(false), |_| ());
+    assert_eq!(
+        vetoed,
+        Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+    );
+    assert_eq!(r.jobs().held(b), 0, "a refused PUT returns its slot");
+
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        then_put_resolved(
+            &r,
+            &mem,
+            |f| block_on(f),
+            &ctx,
+            &target(true),
+            |_| std::panic::resume_unwind(Box::new("the client went away")),
+        )
+    }));
+    assert!(gone.is_err());
+    assert_eq!(r.jobs().held(b), 0, "an aborted PUT returns its slot");
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(true)).map(|p| p.is_some()),
+        Ok(true),
+        "after every exit the next PUT passes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S3.4 T5: an unbound bucket is never limited: no plan runs, so no slot is taken and no limits read, even at a
+/// `plugin_jobs` ceiling of 0.
+#[test]
+fn s34_t5_an_unbound_bucket_is_never_limited() {
+    use nv_stx_admission::LimitValue;
+    let root = scratch("t5-unbound");
+    let (r, launches) = resolver(&root, 1, Answer::Policy);
+    let ctx = put_ctx();
+    let mem = Mem::default();
+    seed_jobs_limit(&mem, &ctx, BUCKET, LimitValue::Max(0).to_bytes());
+    assert_eq!(
+        put(&r, &mem, &ctx, &target(false)).map(|p| p.is_none()),
+        Ok(true)
+    );
+    assert_eq!(r.jobs().held(tid(BUCKET)), 0);
+    assert!(launches.lock().unwrap().is_empty(), "nothing launched");
+    let _ = std::fs::remove_dir_all(&root);
+}
