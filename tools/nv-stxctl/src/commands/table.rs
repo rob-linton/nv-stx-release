@@ -300,6 +300,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's inventory report.",
     ),
     node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
+    ),
+    node(
         "system.health.show",
         &["system", "health", "show"],
         &[R("discovery.system_health.get")],
@@ -2123,6 +2130,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     ("system.audit.list", "AuditEventList"),
     ("system.logs.list", "LogRecordList"),
     ("system.support_bundles.create", "SupportBundle"),
