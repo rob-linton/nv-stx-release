@@ -1124,6 +1124,71 @@ fn a4_5_the_get_read_path_is_measured_not_assumed() {
     done(ob);
 }
 
+/// T1 Addendum 21 (D37, Rob 3 Nov; XO 16 Nov 2026): in a session whose stage record carries `versioning` (Addendum 20
+/// on), a GET row counts only when its drives supplied ≥ 1 % of the bytes it served, on every arm; otherwise the row
+/// and its D37 comparison are page-cache NoData. The GET credits 4e11 bytes (see A4.5's test), so 1 % is 7,812,500
+/// sectors.
+/// - DENY: MinIO at 0.5 % (3,906,250 sectors) with nv-stx at 50 %: the MinIO GET is NoData and D37 GET is NoData,
+///   never a ratio; the nv-stx GET keeps its verdict.
+/// - ALLOW: MinIO at exactly 1 % counts: no page-cache mark, and D37 GET is compared.
+/// - PRESERVE: the same 0.5 % in a session without `versioning` keeps the old scoring (D37 GET compared).
+#[test]
+fn a21_a_page_cache_get_gives_no_d37_ratio() {
+    let case = |name: &str, minio_sectors: u64, versioning: bool| {
+        let mut cfgs = get_cfgs(Some(390_625_000));
+        for c in cfgs
+            .iter_mut()
+            .filter(|c| c.arm == "minio" && c.mix == "get")
+        {
+            c.disk_sectors = Some(minio_sectors);
+        }
+        let ob = outbox(
+            name,
+            &cfgs,
+            |s: &mut Value| {
+                s["stage_a"]["read_gb_per_s"] = json!(4.1);
+                if versioning {
+                    s["nvstx_generic_stage"] = json!({"versioning": "off"});
+                }
+            },
+            &[],
+        );
+        let (rc, a, _) = analyse(&ob);
+        assert_eq!(rc, 0, "{name}");
+        done(ob);
+        a
+    };
+    let page_cache = |f: &Value| {
+        f.as_str()
+            .is_some_and(|s| s.starts_with("NoData: page cache (Addendum 21)"))
+    };
+
+    let a = case("a21-deny", 3_906_250, true);
+    let m = conf(&a, "minio", "get");
+    assert_eq!(m["verdict"], "NoData", "{m}");
+    assert!(
+        m["page_cache_nodata"]
+            .as_str()
+            .unwrap()
+            .contains("0.5000 %"),
+        "{m}"
+    );
+    assert!(page_cache(&d37(&a, "get")["forced"]), "{}", d37(&a, "get"));
+    assert!(d37(&a, "get")["ci"].is_null());
+    let n = conf(&a, "nvstx", "get");
+    assert_eq!(n["verdict"], "meets", "{n}");
+    assert!(n.get("page_cache_nodata").is_none(), "{n}");
+
+    let a = case("a21-allow-edge", 7_812_500, true);
+    assert!(conf(&a, "minio", "get").get("page_cache_nodata").is_none());
+    assert!(d37(&a, "get")["forced"].is_null(), "{}", d37(&a, "get"));
+    assert!(d37(&a, "get")["ci"].is_array());
+
+    let a = case("a21-preserve", 3_906_250, false);
+    assert!(conf(&a, "minio", "get").get("page_cache_nodata").is_none());
+    assert!(!page_cache(&d37(&a, "get")["forced"]), "{}", d37(&a, "get"));
+}
+
 /// A4.5's measure called directly (`t1_analyse.get_read_path`) on hand-built samples: prints one JSON line per case.
 fn read_path_cases(cases: &str) -> Vec<Value> {
     let d = std::env::temp_dir().join(format!("nvstx-t1ana-{}-a45-unit", std::process::id()));
