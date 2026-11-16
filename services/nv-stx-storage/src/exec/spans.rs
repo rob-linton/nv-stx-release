@@ -841,6 +841,7 @@ pub(crate) fn meta_op(method: u32) -> &'static str {
         method::LIST_BUCKETS => "meta.list_buckets",
         method::LIST_UPLOADS => "meta.list_uploads",
         method::LIST_PARTS => "meta.list_parts",
+        method::READ_CLUSTER_MEMBERSHIP => "meta.read_cluster_membership",
         _ => "meta.unknown",
     }
 }

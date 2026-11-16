@@ -31,6 +31,9 @@ use nv_stx_metadata::lb_adapter::{
     ListParts, ListPartsAnswer, ListUploads, ListUploadsAnswer, LookupCredential,
     PolicyStateAnswer, ReadPolicyState, ResolveRead,
 };
+use nv_stx_metadata::records::cluster_membership::{
+    ClusterMembership, cluster_membership_key, decode_cluster_membership,
+};
 use nv_stx_rpc::exec::service;
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::meta::{self as rpc_meta, method};
@@ -354,6 +357,16 @@ pub(crate) struct MetaClient {
     /// place of another node.
     targets: std::sync::Arc<[usize]>,
     next: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// S6.23 M5a (lb owner MED-1): the membership META places are routed by, and per place its session's storage node
+    /// ([`MetaClient::with_membership`], [`MetaClient::set_node`]); `None`: no filter (every product start).
+    routing: Option<MetaRouting>,
+}
+
+/// S6.23 M5a: a META client's membership view and each place's storage node.
+#[derive(Clone, Debug)]
+struct MetaRouting {
+    view: std::sync::Arc<crate::membership::MembershipView>,
+    nodes: std::sync::Arc<[std::sync::RwLock<[u8; 16]>]>,
 }
 
 /// The place for turn `turn` of `n`: the turn's own place, or the next one whose session is not lost (#830 review
@@ -414,6 +427,44 @@ impl MetaClient {
                 .map(|(_, c)| std::sync::RwLock::new(c))
                 .collect(),
             next: std::sync::Arc::default(),
+            routing: None,
+        })
+    }
+
+    /// S6.23 M5a: the client whose calls go to the places `view` routes ([`MetaClient::session_at`]), `nodes` naming each
+    /// place's storage node in place order; `None` (every product start), or a count other than the places': no filter.
+    pub(crate) fn with_membership(
+        mut self,
+        view: Option<std::sync::Arc<crate::membership::MembershipView>>,
+        nodes: Vec<[u8; 16]>,
+    ) -> MetaClient {
+        self.routing = view
+            .filter(|_| nodes.len() == self.sessions.len())
+            .map(|view| MetaRouting {
+                view,
+                nodes: nodes.into_iter().map(std::sync::RwLock::new).collect(),
+            });
+        self
+    }
+
+    /// S6.23 M5a: place `i`'s session is now `node`'s (a re-established session); `false` when there is no place `i` or
+    /// no membership.
+    pub(crate) fn set_node(&self, i: usize, node: [u8; 16]) -> bool {
+        let Some(n) = self.routing.as_ref().and_then(|r| r.nodes.get(i)) else {
+            return false;
+        };
+        *n.write().unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+        true
+    }
+
+    /// S6.23 M5a: whether the membership routes place `i`'s node (always with no membership).
+    fn routed(&self, i: usize) -> bool {
+        let Some(r) = &self.routing else {
+            return true;
+        };
+        r.nodes.get(i).is_none_or(|n| {
+            let node = *n.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            r.view.route(&node) != crate::membership::Route::Nothing
         })
     }
 
@@ -483,15 +534,21 @@ impl MetaClient {
         self.session_at().1
     }
 
-    /// [`MetaClient::session`] and its place.
+    /// [`MetaClient::session`] and its place. S6.23 M5a (lb owner MED-1): among the places whose node the membership
+    /// routes; among all only when it routes none (so the membership read itself is never starved).
     fn session_at(&self) -> (usize, Client) {
         let turn = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let i = live_place(
-            turn,
-            self.sessions.len(),
-            |p| flag(&self.lost, p),
-            |p| flag(&self.ended, p),
-        );
+        let n = self.sessions.len();
+        let i = if (0..n).any(|p| self.routed(p)) {
+            live_place(
+                turn,
+                n,
+                |p| !self.routed(p) || flag(&self.lost, p),
+                |p| !self.routed(p) || flag(&self.ended, p),
+            )
+        } else {
+            live_place(turn, n, |p| flag(&self.lost, p), |p| flag(&self.ended, p))
+        };
         (i, self.client_at(i))
     }
 
@@ -868,6 +925,42 @@ impl MetaClient {
         Ok(a)
     }
 
+    /// S6.23 M5a: C2 `ReadClusterMembership` (method 14, bed only): the cluster's ClusterMembership `0x22` record as
+    /// storage read it from TiKV (`None`: no record exists), decoded through SEAM-03's own codec. The envelope carries no
+    /// scope (an infrastructure read); `h.scope` is not sent.
+    ///
+    /// # Errors
+    /// [`MetaError`] (a storage that does not serve it answers `METHOD_UNSUPPORTED`).
+    pub(crate) async fn read_cluster_membership(
+        &self,
+        h: &MetaHeader,
+    ) -> Result<Option<ClusterMembership>, MetaError> {
+        let key = cluster_membership_key().map_err(|_| {
+            refused(
+                RpcStatus::ProtocolViolation,
+                "the ClusterMembership key does not encode",
+            )
+        })?;
+        let bytes = self
+            .call(
+                h,
+                method::READ_CLUSTER_MEMBERSHIP,
+                proto::envelope::Body::ReadClusterMembership(key.clone()),
+            )
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        decode_cluster_membership(&key, &bytes)
+            .map(|(record, _revision)| Some(record))
+            .map_err(|_| {
+                fail(
+                    method::READ_CLUSTER_MEMBERSHIP,
+                    malformed("the ClusterMembership value is outside its SEAM-03 shape"),
+                )
+            })
+    }
+
     /// One unary META call: the envelope checked and sent, the answer's body handed over (module documentation, steps
     /// 2-4).
     async fn call(
@@ -966,7 +1059,8 @@ impl MetaClient {
                 delegation_depth: 1,
                 commit_id: Vec::new(),
             }),
-            scope: Some(h.scope.clone()),
+            // S6.23 M5a: the membership read binds no namespace, so it carries no scope
+            scope: (method != method::READ_CLUSTER_MEMBERSHIP).then(|| h.scope.clone()),
             budget_ms: budget.millis(),
             trace: h.trace.to_vec(),
             config_generation: h.config_generation.get(),
