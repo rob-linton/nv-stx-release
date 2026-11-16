@@ -505,5 +505,6 @@ impl<S, G> core::fmt::Debug for BlockingWriter<S, G> {
     }
 }
 
+// its scripted port and builders are shared with the writer's end-to-end test (`exec::repository_write::tests::e2e`)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

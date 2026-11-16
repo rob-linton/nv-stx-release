@@ -1,0 +1,439 @@
+//! S4.18 T2-1c-2, the owed end-to-end: OpenCheckpoint → PutRepositoryObject (a snapshot part, an inventory part, the
+//! manifest) → ProposeCheckpoint → Accepted, through the host methods ([`StorageRecoveryMethods`]) over a port whose
+//! puts run the REAL writer path ([`publish_object`]: the derived ingest, `MdPublisher` → `publication::publish` with
+//! the ticket rows checked in the transaction, step 6 on `IO_PRECONDITION_FAILED`) and whose readback is the REAL
+//! [`read_current`] + [`stored_bytes`], over the in-memory `MetadataAuthority` ([`Mem`]). Ticket reads and the
+//! acceptance transaction stay scripted (`recovery_methods::tests::Fake`, which runs the kernel's real
+//! `accept_checkpoint`): CP-019's `accept` is crate-private over a TiKV store, with no in-memory backend storage can
+//! reach (its real-TiKV run is the S43 accept case).
+//!
+//! Twice: on a store double that refuses every write, and on a REAL CP-014 store (six temp pools, the PUT arm's drive
+//! set and home WRITE scope). A repository object is inline (B4), durable in the publication commit, so neither store
+//! takes a record: the real pool proves the ingest really runs against a CP-014 drive set and still writes nothing to it.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nv_stx_backup::manifest;
+use nv_stx_backup::proposal::{CheckpointProposal, CheckpointTicket};
+use nv_stx_backup::receipt::ObjectReceipt;
+use nv_stx_backup::recovery_family::PUT_REPOSITORY_OBJECT;
+use nv_stx_backup::wire::Acceptance;
+use nv_stx_cp_019_tikv_metadata::backup_accept::CheckpointAccept;
+use nv_stx_cp_019_tikv_metadata::backup_ticket::TicketClose;
+use nv_stx_cp_019_tikv_metadata::test_doubles::backup_accept::RELEASE;
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::{EncodedRecord, PfError, ReadRequest, WriteBatch};
+use nv_stx_metadata::authority::{Record, RecordKey};
+use nv_stx_types::context::BucketContext;
+use nv_stx_types::generation::PolicyGeneration;
+use nv_stx_types::profile::TrustClass;
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+use super::*;
+use crate::exec::audit_sealer::run_tests::{Mem, ctx as home_ctx, tid};
+use crate::exec::serve::drive_tests::ec_tests::{bed, route_wiring};
+use crate::recovery_host::RecoveryMethods as _;
+use crate::recovery_methods::tests as rm;
+use crate::recovery_methods::{
+    CheckpointPort, KernelAcceptance, RepositoryPut, SnapshotRows, StorageRecoveryMethods,
+};
+
+/// Counts the writes reaching `inner`.
+struct Counted<S> {
+    inner: Arc<S>,
+    writes: AtomicUsize,
+}
+
+impl<S: EncodedStore> EncodedStore for Counted<S> {
+    async fn write_records(
+        &self,
+        scope: &StoreScope,
+        batch: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.write_records(scope, batch).await
+    }
+    async fn read_record<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.inner.read_record(scope, req, buf).await
+    }
+    async fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.inner.read_record_for_seal(scope, req, buf).await
+    }
+}
+
+/// The in-memory store double: refuses every write and read, so any record the path wrote would fail the test.
+struct Refuse;
+
+impl EncodedStore for Refuse {
+    async fn write_records(
+        &self,
+        _: &StoreScope,
+        _: WriteBatch<'_>,
+    ) -> Result<Vec<DurabilityReceipt>, PfError> {
+        Err(NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+    async fn read_record<'b>(
+        &self,
+        _: &StoreScope,
+        _: ReadRequest,
+        _: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        Err(NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+    async fn read_record_for_seal<'b>(
+        &self,
+        _: &StoreScope,
+        _: ReadRequest,
+        _: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        Err(NvStxError::builder(err::ERR_INTERNAL).build())
+    }
+}
+
+/// The port: real puts and readback over `md` and `store`, the rest scripted by `fake`.
+struct Real<S> {
+    fake: rm::Fake,
+    md: Mem,
+    store: Counted<S>,
+    scope: StoreScope,
+    rt: tokio::runtime::Runtime,
+    /// What the methods handed the writer, by key (the bytes CP-005 sent).
+    sent: Mutex<HashMap<String, Vec<u8>>>,
+    /// Each put's (key, replayed) as the real path answered it.
+    answers: Mutex<Vec<(String, bool)>>,
+}
+
+fn service() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: nv_stx_types::context::AdmissionRef {
+            admission: tid(0x1F),
+            generation: nv_stx_types::generation::AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// The kernel's fresh read of the namespace and its loopback bucket (the home context's bucket, unencrypted).
+fn fresh(s: NamespaceScope) -> JobAuthorityRead {
+    let context: BucketContext = home_ctx().bucket().unwrap().clone();
+    JobAuthorityRead {
+        profile: NamespaceProfileRef {
+            profile_id: tid(0x09),
+            profile_version: nv_stx_types::generation::ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        policy_generation: PolicyGeneration::new(4).unwrap(),
+        storage_format: StorageFormatVersion(1),
+        namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        bucket: OwnedBucket {
+            scope: BucketScope {
+                ns: s,
+                bucket: context.bucket,
+            },
+            context,
+        },
+    }
+}
+
+fn repo() -> RepositoryId {
+    RepositoryId::from_bytes(rm::REPO).unwrap()
+}
+
+impl<S: EncodedStore> Real<S> {
+    /// The write context, bucket key and ticket rows of `rel` for `b`, as `RepositoryWriter::target` derives them.
+    fn target(
+        &self,
+        b: &AttemptBinding,
+        rel: &str,
+    ) -> (Arc<RequestContext>, ObjectKey, TicketRows) {
+        let mut e = OsEntropy::new();
+        let request_id = ids::mint::<Storage, RequestKind>(&mut e).unwrap();
+        let ctx = mint_backup_write_context(
+            &service(),
+            b.ticket,
+            fresh(b.ticket.scope),
+            request_id,
+            Deadline::after(Instant::now(), PUBLISH_DEADLINE),
+        )
+        .unwrap();
+        let dest = destination(profile_bytes(true));
+        let key = bucket_key(&loopback(&dest, true).unwrap(), repo(), rel).unwrap();
+        let rows = TicketRows {
+            policy_id: b.policy,
+            attempt: b.attempt,
+            checkpoint: b.checkpoint,
+            seq: b.seq,
+            policy: policy(),
+            destination: dest,
+        };
+        (ctx, key, rows)
+    }
+}
+
+impl<S: EncodedStore> RepositoryPut for Real<S> {
+    fn inline_max(&self) -> u64 {
+        EngineLimits::DEFAULT.inline_max
+    }
+    fn put(&self, b: &AttemptBinding, input: &PutInput) -> Result<Receipt, ErrorCode> {
+        self.sent
+            .lock()
+            .unwrap()
+            .insert(input.key.clone(), input.bytes.clone());
+        let (ctx, key, rows) = self.target(b, &input.key);
+        let publisher = MdPublisher(&self.md, None, None, None, None, None, Metering::Disabled);
+        let mut entropy = OsEntropy::new();
+        let stored = self.rt.block_on(Box::pin(publish_object(
+            &self.md,
+            &publisher,
+            &self.store,
+            self.scope.clone(),
+            &EngineLimits::DEFAULT,
+            Prepared {
+                ctx: &ctx,
+                key: &key,
+                rows: &rows,
+                input,
+                quota: None,
+                committed_at_ns: 1_000,
+                tso_ordered: false,
+            },
+            &mut entropy,
+        )))?;
+        self.answers
+            .lock()
+            .unwrap()
+            .push((input.key.clone(), stored.replayed));
+        Ok(receipt(b, repo(), input, &stored))
+    }
+}
+
+impl<S: EncodedStore> CheckpointPort for Real<S> {
+    fn cluster(&self) -> Option<ClusterId> {
+        self.fake.cluster()
+    }
+    fn open_ticket(
+        &self,
+        scope: &NamespaceScope,
+        policy: BackupPolicyId,
+    ) -> Result<Option<CheckpointTicket>, ErrorCode> {
+        self.fake.open_ticket(scope, policy)
+    }
+    fn snapshot_page(
+        &self,
+        b: &AttemptBinding,
+        after: Option<&[u8]>,
+        limit: u32,
+        max_bytes: usize,
+    ) -> Result<SnapshotRows, ErrorCode> {
+        self.fake.snapshot_page(b, after, limit, max_bytes)
+    }
+    fn read_stored(&self, b: &AttemptBinding, key: &str) -> Result<Option<Vec<u8>>, ErrorCode> {
+        let (ctx, k, _) = self.target(b, key);
+        let bucket = ctx.bucket().unwrap().bucket;
+        let (head, version) = self
+            .rt
+            .block_on(read_current(&self.md, &ctx, bucket, &k))
+            .map_err(|e| e.code())?;
+        Ok(stored_bytes(head.as_ref(), version))
+    }
+    fn accept(
+        &self,
+        b: &AttemptBinding,
+        p: &CheckpointProposal,
+        k: &KernelAcceptance<'_>,
+    ) -> Result<CheckpointAccept, ErrorCode> {
+        self.fake.accept(b, p, k)
+    }
+    fn abandon(&self, b: &AttemptBinding, code: &str) -> Result<TicketClose, ErrorCode> {
+        self.fake.abandon(b, code)
+    }
+}
+
+/// A committed row of the double.
+fn put_row<R: Record>(md: &Mem, s: &MetadataScope, k: &R::Key, v: &R) {
+    let mut body = Vec::new();
+    v.encode_body(&mut body).unwrap();
+    md.rows
+        .lock()
+        .unwrap()
+        .insert(k.encode(s).unwrap(), (1, body));
+}
+
+/// The rows T2-1d's POST and the policy route wrote: `t` open on the policy, the policy and its Destination.
+fn seeded(t: &CheckpointTicket) -> Mem {
+    let md = Mem::default();
+    let s = MetadataScope::from_verified(&home_ctx(), ScopePurpose::ObjectIo).unwrap();
+    let open = TicketBody {
+        attempt: t.attempt.as_bytes().to_vec(),
+        checkpoint_id: t.checkpoint_id.as_bytes().to_vec(),
+        policy_generation: t.policy_generation,
+        repository_id: rm::REPO.to_vec(),
+        seq: t.seq,
+        kind: KIND_FULL,
+        base_seq: t.base_seq,
+        snapshot_lease: t.snapshot_lease.as_bytes().to_vec(),
+        builder_fence: t.builder_fence,
+        expires_at_tso_ms: t.expires_at_tso_ms,
+        barrier: Some(nv_stx_metadata::records::backup_state::BarrierBody {
+            barrier_ts: t.barrier.barrier_ts,
+            partitions: u32::from(t.barrier.partitions),
+            last_order: t.barrier.last_order.clone(),
+        }),
+        encryption: nv_stx_metadata::records::backup_state::ENCRYPTION_NONE,
+        ..TicketBody::default()
+    };
+    let policy_id = BackupPolicyId::from_bytes(rm::POLICY).unwrap();
+    put_row(
+        &md,
+        &s,
+        &BackupStateKey { policy: policy_id },
+        &BackupState {
+            policy_id: rm::POLICY.to_vec(),
+            accepted: None,
+            open: Some(open),
+            builder_fence: t.builder_fence,
+        },
+    );
+    put_row(&md, &s, &BackupPolicyKey { policy: policy_id }, &policy());
+    put_row(
+        &md,
+        &s,
+        &DestinationKey { dest_id: DEST },
+        &destination(profile_bytes(true)),
+    );
+    md
+}
+
+/// The flow on `store` under WRITE scope `scope`; returns the writes that reached the store.
+fn open_put_propose_accepted<S: EncodedStore>(store: Arc<S>, scope: StoreScope) -> usize {
+    let (leaf, ca, sealer, _) = rm::leaf();
+    let s = *home_ctx().scope();
+    let real = Real {
+        fake: rm::Fake::with_ticket(s),
+        md: seeded(&rm::ticket(s)),
+        store: Counted {
+            inner: store,
+            writes: AtomicUsize::new(0),
+        },
+        scope,
+        rt: tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+        sent: Mutex::new(HashMap::new()),
+        answers: Mutex::new(Vec::new()),
+    };
+    let attempts = Arc::new(OpenAttempts::default());
+    attempts.kernel_opened(rm::policy(), s, NamespaceEpoch::new(1).unwrap());
+    let m = StorageRecoveryMethods::new(attempts, real, RELEASE, Some(Arc::new(sealer)));
+
+    // Open, then the three puts through the real publication
+    let p = rm::build_in(&m, s, |_| {});
+    let w = &m.writer;
+    assert_eq!(
+        *w.answers.lock().unwrap(),
+        vec![
+            (rm::SNAP.to_string(), false),
+            (rm::INV.to_string(), false),
+            (rm::MF.to_string(), false)
+        ]
+    );
+    let commits = w.md.markers.lock().unwrap().len();
+    assert_eq!(commits, 3, "one publication per repository object");
+
+    // the readback (the kernel's own, from the stored version) equals the bytes written, for every object
+    let b = m.attempts.get(&rm::attempt()).unwrap();
+    let sent = w.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    for (k, bytes) in &sent {
+        assert_eq!(w.read_stored(&b, k).unwrap().as_ref(), Some(bytes), "{k}");
+    }
+    // a key never written reads nothing
+    assert_eq!(
+        w.read_stored(&b, "snap/0000000000000001/00000001.sp")
+            .unwrap(),
+        None
+    );
+
+    // an identical retry of each put replays through the real publisher: the same receipt, nothing published
+    for (k, first) in [
+        (rm::SNAP, &p.snapshot_parts[0]),
+        (rm::INV, &p.inventory.parts[0]),
+        (rm::MF, &p.manifest),
+    ] {
+        let again: ObjectReceipt = rm::put(&m, k, &sent[k]);
+        assert_eq!(&again, first, "{k}");
+    }
+    assert_eq!(
+        w.answers.lock().unwrap()[3..]
+            .iter()
+            .map(|(_, r)| *r)
+            .collect::<Vec<_>>(),
+        vec![true; 3]
+    );
+    assert_eq!(
+        w.md.markers.lock().unwrap().len(),
+        commits,
+        "nothing new published"
+    );
+    // another body at a written key is integrity, never a second version
+    assert_eq!(
+        m.handle(
+            PUT_REPOSITORY_OBJECT,
+            &rm::put_body(rm::SNAP, b"other bytes")
+        ),
+        Err(bak::BAK_REPOSITORY_INTEGRITY)
+    );
+
+    // Propose: Accepted, sealed by the storage leaf over the readback's commitment
+    let out = rm::propose(&m, &p).unwrap();
+    let a = Acceptance::decode(&*out).unwrap();
+    assert_eq!(a.checkpoint_id, rm::CK.to_vec());
+    assert_eq!(a.chain, vec![leaf.clone(), ca]);
+    assert!(rm::verifies(
+        &leaf,
+        &manifest::seal_signing_input(&a),
+        &a.signature
+    ));
+    assert!(
+        m.attempts.get(&rm::attempt()).is_none(),
+        "accepted: the attempt ends"
+    );
+    // the identical resend replays the same bytes; one acceptance
+    assert_eq!(rm::propose(&m, &p).unwrap(), out);
+    assert_eq!(w.fake.writes().iter().filter(|x| *x == "accept").count(), 1);
+    w.store.writes.load(Ordering::SeqCst)
+}
+
+#[test]
+fn e2e_on_the_in_memory_double_open_put_propose_is_accepted_and_every_retry_replays() {
+    // the double refuses every write: a record written anywhere on the path fails the flow
+    let bed = bed("t21c2-e2e-scope");
+    let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+    assert_eq!(open_put_propose_accepted(Arc::new(Refuse), home), 0);
+}
+
+#[test]
+fn e2e_on_a_real_cp014_pool_open_put_propose_is_accepted_and_the_pool_takes_no_record() {
+    let bed = bed("t21c2-e2e-real");
+    let (_, home, _, _) = route_wiring(&bed, &home_ctx(), 1, false);
+    // SEAM-05 INV-IO-04: (B4) an inline repository object is durable in its publication commit; the pool takes nothing
+    assert_eq!(open_put_propose_accepted(bed.drives(), home), 0);
+}

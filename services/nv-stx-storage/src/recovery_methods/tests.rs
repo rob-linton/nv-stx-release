@@ -45,13 +45,13 @@ use super::*;
 use crate::exec::repository_write::{Stored, receipt};
 
 const ATTEMPT: [u8; 16] = [0xBA; 16];
-const CK: [u8; 16] = [0xC4; 16];
-const POLICY: [u8; 16] = [0xB1; 16];
-const REPO: [u8; 16] = [0xB2; 16];
+pub(crate) const CK: [u8; 16] = [0xC4; 16];
+pub(crate) const POLICY: [u8; 16] = [0xB1; 16];
+pub(crate) const REPO: [u8; 16] = [0xB2; 16];
 const NODE: [u8; 16] = [0x0E; 16];
-const MF: &str = "ckpt/0000000000000001.mf";
-const SNAP: &str = "snap/0000000000000001/00000000.sp";
-const INV: &str = "inv/0000000000000001/00000000.iv";
+pub(crate) const MF: &str = "ckpt/0000000000000001.mf";
+pub(crate) const SNAP: &str = "snap/0000000000000001/00000000.sp";
+pub(crate) const INV: &str = "inv/0000000000000001/00000000.iv";
 
 fn ns(n: u8) -> NamespaceScope {
     NamespaceScope {
@@ -60,15 +60,15 @@ fn ns(n: u8) -> NamespaceScope {
     }
 }
 
-fn policy() -> BackupPolicyId {
+pub(crate) fn policy() -> BackupPolicyId {
     BackupPolicyId::from_bytes(POLICY).unwrap()
 }
 
-fn attempt() -> BackupAttemptId {
+pub(crate) fn attempt() -> BackupAttemptId {
     BackupAttemptId::from_bytes(ATTEMPT).unwrap()
 }
 
-fn ticket(s: NamespaceScope) -> CheckpointTicket {
+pub(crate) fn ticket(s: NamespaceScope) -> CheckpointTicket {
     CheckpointTicket {
         attempt: attempt(),
         checkpoint_id: CheckpointId::from_bytes(CK).unwrap(),
@@ -97,7 +97,7 @@ fn ticket(s: NamespaceScope) -> CheckpointTicket {
 
 /// The scripted port: tickets by (namespace, policy), stored objects by key, snapshot rows, and every write.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     tickets: HashMap<([u8; 16], [u8; 16]), CheckpointTicket>,
     stored: Mutex<HashMap<String, Vec<u8>>>,
     rows: Vec<(Vec<u8>, Vec<u8>)>,
@@ -106,13 +106,13 @@ struct Fake {
 }
 
 impl Fake {
-    fn with_ticket(s: NamespaceScope) -> Self {
+    pub(crate) fn with_ticket(s: NamespaceScope) -> Self {
         let mut f = Self::default();
         f.tickets
             .insert((*s.namespace.as_bytes(), POLICY), ticket(s));
         f
     }
-    fn writes(&self) -> Vec<String> {
+    pub(crate) fn writes(&self) -> Vec<String> {
         self.writes.lock().unwrap().clone()
     }
 }
@@ -258,7 +258,7 @@ impl CheckpointPort for Fake {
 }
 
 /// The storage leaf (DER), its issuing CA (DER) and a sealer over its key.
-fn leaf() -> (Vec<u8>, Vec<u8>, BackupSealer, Arc<Pkcs8KeyStore>) {
+pub(crate) fn leaf() -> (Vec<u8>, Vec<u8>, BackupSealer, Arc<Pkcs8KeyStore>) {
     let now = 1_793_980_000;
     let ca = BedCa::new("svc-ca", now - 3600, now + 86_400).unwrap();
     let l = ca
@@ -277,7 +277,7 @@ fn methods(f: Fake, sealer: Option<BackupSealer>) -> StorageRecoveryMethods<Fake
     StorageRecoveryMethods::new(attempts, f, RELEASE, sealer.map(Arc::new))
 }
 
-fn open_body(fence: u64) -> Vec<u8> {
+pub(crate) fn open_body(fence: u64) -> Vec<u8> {
     OpenCheckpointRequest {
         policy: POLICY.to_vec(),
         policy_generation: 1,
@@ -286,7 +286,7 @@ fn open_body(fence: u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-fn put_body(key: &str, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn put_body(key: &str, bytes: &[u8]) -> Vec<u8> {
     PutRepositoryObjectRequest {
         attempt: ATTEMPT.to_vec(),
         key: key.into(),
@@ -296,7 +296,11 @@ fn put_body(key: &str, bytes: &[u8]) -> Vec<u8> {
     .encode_to_vec()
 }
 
-fn put(m: &StorageRecoveryMethods<Fake>, key: &str, bytes: &[u8]) -> ObjectReceipt {
+pub(crate) fn put<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    key: &str,
+    bytes: &[u8],
+) -> ObjectReceipt {
     let r = Receipt::decode(
         &*m.handle(PUT_REPOSITORY_OBJECT, &put_body(key, bytes))
             .unwrap(),
@@ -335,8 +339,17 @@ fn manifest_object(t: &CheckpointTicket, body: Vec<u8>) -> Vec<u8> {
 /// Open, the snapshot and inventory parts and the manifest (`edit` changes the stored body), then the proposal of
 /// what CP-005 wrote, its readback MAC'd under the attempt's key.
 fn build(m: &StorageRecoveryMethods<Fake>, edit: impl FnOnce(&mut Vec<u8>)) -> CheckpointProposal {
+    build_in(m, ns(2), edit)
+}
+
+/// [`build`] for the ticket of namespace `s` over any port.
+pub(crate) fn build_in<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    s: NamespaceScope,
+    edit: impl FnOnce(&mut Vec<u8>),
+) -> CheckpointProposal {
     m.handle(OPEN_CHECKPOINT, &open_body(0)).unwrap();
-    let t = ticket(ns(2));
+    let t = ticket(s);
     let mut p = proposal(&t, 0, Vec::new());
     p.snapshot_parts = vec![put(m, SNAP, b"snapshot frames")];
     p.inventory.parts = vec![put(m, INV, b"inventory entries")];
@@ -368,11 +381,14 @@ fn build(m: &StorageRecoveryMethods<Fake>, edit: impl FnOnce(&mut Vec<u8>)) -> C
     p
 }
 
-fn propose(m: &StorageRecoveryMethods<Fake>, p: &CheckpointProposal) -> Result<Vec<u8>, ErrorCode> {
+pub(crate) fn propose<W: CheckpointPort>(
+    m: &StorageRecoveryMethods<W>,
+    p: &CheckpointProposal,
+) -> Result<Vec<u8>, ErrorCode> {
     m.handle(PROPOSE_CHECKPOINT, &Proposal::from(p).encode_to_vec())
 }
 
-fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verifies(leaf: &[u8], input: &[u8], sig: &[u8]) -> bool {
     let spki = leaf_spki(leaf).unwrap();
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &spki[spki.len() - 65..])
         .verify(input, sig)

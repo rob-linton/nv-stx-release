@@ -94,6 +94,11 @@ fn bed_of(tag: &str, n: u8, target: u64) -> Bed {
 /// the EC plan under `ec_layout = "4+2"` with the test coder injected (`None`: the key off) and the stripe plan, each
 /// built as the arm builds it. The route test in `exec::tests::put_tests` drives the real `route_put_with` over it.
 impl Bed {
+    /// The drive set over the six pools, owned (S4.18 T2-1c-2: a writer port holds its store).
+    pub(in crate::exec) fn drives(&self) -> Arc<DriveSet<XfsStore>> {
+        Arc::clone(&self.set)
+    }
+
     /// The same pools reopened from their roots on disk, as a restart reopens them: the drive set and every store are
     /// dropped first, so only what the pools synced is read back (q79 C7: a paged part kept after its ack).
     pub(in crate::exec) fn reopen(self) -> Bed {

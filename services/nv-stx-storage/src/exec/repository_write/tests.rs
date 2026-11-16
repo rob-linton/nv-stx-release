@@ -599,3 +599,7 @@ fn a_moved_epoch_is_stale_and_any_other_mint_refusal_is_concealed() {
         err::ERR_CONCEALED_NOT_FOUND
     );
 }
+
+// S4.18 T2-1c-2: Open → Put → Propose → Accepted through the real writer path, on a store double and a real CP-014 pool
+#[cfg(test)]
+mod e2e;
