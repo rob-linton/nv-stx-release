@@ -50,7 +50,7 @@ pub(crate) enum DesiredCommand {
     },
 }
 
-const USAGE: &str = "console devices desired-state serves `get <node_id>` and \
+pub(super) const USAGE: &str = "console devices desired-state serves `get <node_id>` and \
                      `put <node_id> --if-match <rev> --file <json>`";
 
 fn node_id(s: &str) -> Result<String, String> {

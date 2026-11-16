@@ -41,7 +41,7 @@ pub(crate) enum ProfileCommand {
     Show(String),
 }
 
-const USAGE: &str = "console profile serves `deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] \
+pub(super) const USAGE: &str = "console profile serves `deploy --device <nd_…> --install <sha256:…>=<instance> [--install …] \
                      [--idempotency-key <key>]` and `show <dj_…>`";
 
 /// One `--install <sha256:…>=<instance>`.
