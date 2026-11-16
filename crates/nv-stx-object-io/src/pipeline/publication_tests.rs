@@ -66,6 +66,9 @@ pub(crate) struct Store {
     pub(crate) markers: Vec<PublicationMarker>,
     /// Transactions begun.
     pub(crate) begins: usize,
+    /// (S3.4 F7) the TSO's physical milliseconds a transaction begun now reads: `start_ts` is this shifted left 18
+    /// bits plus the begin count (0, every earlier test: `start_ts` is the begin count, as before).
+    pub(crate) tso_ms: u64,
     /// `commit` calls (each publication attempt that reached its commit).
     pub(crate) commits: usize,
     /// S6.28 L1: the member count of each group commit (`commit_many` with more than one marker), in commit order.
@@ -218,7 +221,7 @@ impl MetadataAuthority for Mem {
             s.unavailable_begins -= 1;
             return Err(refuse(md::MD_QUORUM_UNAVAILABLE));
         }
-        let start_ts = s.begins as u64;
+        let start_ts = (s.tso_ms << 18) + s.begins as u64;
         drop(s);
         Ok(MemTxn {
             store: self.0.clone(),
@@ -341,6 +344,34 @@ impl GuardedTxn for MemTxn {
     ) -> Result<Option<Versioned<R>>, NvStxError> {
         self.store.lock().unwrap().single_reads += 1;
         self.locked_read(k)
+    }
+    /// (S3.4 F7) §3.7 `scan` over the committed rows, with the trait's bounds and limit rule, as storage's doubles
+    /// read them (the real-TiKV half is CP-019's).
+    async fn scan<R: Record>(
+        &mut self,
+        r: &nv_stx_metadata::authority::ScopedRange<R>,
+        limit: u32,
+    ) -> Result<nv_stx_metadata::authority::ScanRows<R>, NvStxError>
+    where
+        R::Key: nv_stx_metadata::authority::ScanKey,
+    {
+        use nv_stx_metadata::authority::ScanKey;
+        nv_stx_metadata::authority::check_scan_limit(limit)?;
+        let b = r.bounds(&self.scope)?;
+        let s = self.store.lock().unwrap();
+        s.rows
+            .range(b.start..b.end)
+            .take(usize::try_from(limit).unwrap())
+            .map(|(k, (body, revision))| {
+                Ok((
+                    R::Key::decode_under(&self.scope, k)?,
+                    Versioned {
+                        record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                        revision: *revision,
+                    },
+                ))
+            })
+            .collect()
     }
     async fn get_many<R: Record>(
         &mut self,

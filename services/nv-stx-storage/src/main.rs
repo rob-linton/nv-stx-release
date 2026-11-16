@@ -28,8 +28,9 @@ mod product_start;
     )
 )]
 mod stamp;
-// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host
-#[cfg(feature = "bed-config-source")]
+// S4.2 c: storage.broker.local (SEAM-12 0x0026), the CP-019 broker socket for the agent, beside the META host of
+// every build that links CP-019 (default and generic: the product META host; the bed's META host)
+#[cfg(feature = "provider-cp-019")]
 mod broker;
 // S1.23 P6 slice 2: the signed metadata catalog and its floor file; the product start loads it once (P7b, step 5 of
 // `product_start`) for the pools' rows and P5b's product META host

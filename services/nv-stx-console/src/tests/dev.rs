@@ -699,6 +699,7 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -867,6 +868,7 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -1020,6 +1022,7 @@ fn a_workspace_reset_bumps_the_generation_and_keeps_pins_binding_and_floors() {
         assert_eq!(
             crate::store::DevSession {
                 workspace_reset: None,
+                ssh_recovery: None,
                 ..after_mine.clone()
             },
             before_mine,
@@ -1679,6 +1682,7 @@ fn the_creator_submits_lists_shows_and_cancels_runs_and_every_refusal_writes_not
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                     Rec::Run(their_run.clone()),
                 ],
@@ -2363,6 +2367,7 @@ fn readiness_projects_the_registry_and_the_channel_for_the_creator_only() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
@@ -2594,6 +2599,7 @@ fn d_faults_are_relayed_audited_and_refused_without_a_live_card_channel() {
                         created_unix_ms: 1,
                         expires_unix_ms: u64::MAX,
                         workspace_reset: None,
+                        ssh_recovery: None,
                     }),
                 ],
                 (),
