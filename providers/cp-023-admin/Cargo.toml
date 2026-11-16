@@ -42,6 +42,10 @@ nv-stx-kms-proto = { workspace = true }
 nv-stx-identity = { workspace = true }
 rustls = { workspace = true }
 zeroize = { workspace = true }
+# S4.14 (nv-stx6's SEAM-16 MED on #2748): the endpoint record's file-trust check, open with O_NOFOLLOW and the
+# process's own euid. Already in this crate's normal graph through nv-stx-provider-sdk with these features; no crate
+# enters the lock file
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [dev-dependencies]
 # tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
