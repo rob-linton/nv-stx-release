@@ -475,11 +475,14 @@ fn the_seal_names_the_accepted_checkpoint_and_only_the_anchors_seal_verifies() {
         &a,
         &AwsLc,
     );
-    assert_eq!(ck, Some(CheckpointId::from_bytes([0xC9; 16]).unwrap()));
+    assert_eq!(
+        ck.map(|s| s.checkpoint),
+        Some(CheckpointId::from_bytes([0xC9; 16]).unwrap())
+    );
     assert_eq!((r.objects, r.verified, r.signed), (1, 1, 1));
     assert!(r.refused.is_empty());
     assert_eq!(
-        manifest_key(9, &ck.unwrap()),
+        manifest_key(9, &ck.unwrap().checkpoint),
         "ckpt/0000000000000009-c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9.mf"
     );
     let mut tampered = acceptance(9, [0xC9; 16], &op, &der);

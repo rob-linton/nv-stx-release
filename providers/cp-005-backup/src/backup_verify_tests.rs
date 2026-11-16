@@ -109,8 +109,40 @@ fn body(seq: &str, anchor: &str) -> String {
     format!(r#"{{"seq":"{seq}","trust_anchor":"{anchor}"}}"#)
 }
 
+/// The manifest of checkpoint `ck` at `seq` of this namespace's repository (`base_seq` varies its content).
+fn manifest_of(ck: CheckpointId, seq: u64, base_seq: u64) -> nv_stx_backup::wire::Manifest {
+    nv_stx_backup::wire::Manifest {
+        repository: REPO.to_vec(),
+        checkpoint_id: ck.as_bytes().to_vec(),
+        seq,
+        kind: 1,
+        base_seq,
+        tenant: TENANT.to_vec(),
+        namespace: NS.to_vec(),
+        ..nv_stx_backup::wire::Manifest::default()
+    }
+}
+
+/// The acceptance's `manifest_digest` of `m`: its commitment, stripped.
+fn digest_of(m: &nv_stx_backup::wire::Manifest) -> Vec<u8> {
+    use nv_stx_backup::manifest::{commitment, strip};
+    commitment(&strip(m), &|b| AwsLc.sha256(b)).to_vec()
+}
+
 /// One NXBK object of this namespace's repository, signed by `signer` when given.
 fn object(kind: ObjectKind, seq: u64, signer: Option<&EcdsaKeyPair>) -> Vec<u8> {
+    // (S4.18 T2-1d-3a) a manifest signs its domain-tagged input: its body is a manifest naming this scope and seq
+    let body = if kind == ObjectKind::Manifest {
+        use prost::Message as _;
+        manifest_of(ck(), seq, 0).encode_to_vec()
+    } else {
+        b"checkpoint body".to_vec()
+    };
+    wrap(kind, seq, signer, body)
+}
+
+/// `body` in an NXBK container of this namespace's repository, signed by `signer` when given.
+fn wrap(kind: ObjectKind, seq: u64, signer: Option<&EcdsaKeyPair>, body: Vec<u8>) -> Vec<u8> {
     let header = ContainerHeader {
         kind,
         flags: if signer.is_some() {
@@ -125,22 +157,6 @@ fn object(kind: ObjectKind, seq: u64, signer: Option<&EcdsaKeyPair>) -> Vec<u8> 
         encryption_code: ENCRYPTION_NONE,
         required_caps: Vec::new(),
         ext: Vec::new(),
-    };
-    // (S4.18 T2-1d-3a) a manifest signs its domain-tagged input: its body is a manifest naming this scope and seq
-    let body = if kind == ObjectKind::Manifest {
-        use prost::Message as _;
-        nv_stx_backup::wire::Manifest {
-            repository: REPO.to_vec(),
-            checkpoint_id: ck().as_bytes().to_vec(),
-            seq,
-            kind: 1,
-            tenant: TENANT.to_vec(),
-            namespace: NS.to_vec(),
-            ..nv_stx_backup::wire::Manifest::default()
-        }
-        .encode_to_vec()
-    } else {
-        b"checkpoint body".to_vec()
     };
     let trailer = signer.map(|kp| {
         let input = container::signing_input(&header, &body, &|b| AwsLc.sha256(b)).unwrap();
@@ -167,7 +183,11 @@ fn ck() -> CheckpointId {
 /// The seal the storage kernel stores for `SEQ` (S4.18 T2-1d-3a): an `NXBK` kind-8 container whose body is the
 /// acceptance of [`ck`] and whose trailer is `kp`'s signature over the seal signing input.
 fn seal(kp: &EcdsaKeyPair) -> Vec<u8> {
-    let body = acceptance(kp);
+    seal_of(kp, acceptance(kp))
+}
+
+/// The kind-8 seal of the acceptance `body` (signed by `kp`).
+fn seal_of(kp: &EcdsaKeyPair, body: Vec<u8>) -> Vec<u8> {
     let a = <nv_stx_backup::wire::Acceptance as prost::Message>::decode(body.as_slice()).unwrap();
     let c = Container {
         header: ContainerHeader {
@@ -193,12 +213,17 @@ fn seal(kp: &EcdsaKeyPair) -> Vec<u8> {
 
 /// The acceptance of [`ck`] at `SEQ`, signed by `kp` over the seal signing input.
 fn acceptance(kp: &EcdsaKeyPair) -> Vec<u8> {
+    acceptance_of(kp, ck(), digest_of(&manifest_of(ck(), SEQ, 0)))
+}
+
+/// The acceptance of checkpoint `ck` at `SEQ` with `manifest_digest`, signed by `kp` over the seal signing input.
+fn acceptance_of(kp: &EcdsaKeyPair, ck: CheckpointId, manifest_digest: Vec<u8>) -> Vec<u8> {
     use prost::Message as _;
     let mut a = nv_stx_backup::wire::Acceptance {
-        checkpoint_id: ck().as_bytes().to_vec(),
+        checkpoint_id: ck.as_bytes().to_vec(),
         seq: SEQ,
         barrier_ts: 7,
-        manifest_digest: vec![0x4D; 32],
+        manifest_digest,
         accepted_commit_ts: 9,
         signer_spki_sha256: AwsLc.sha256(&spki(kp)).to_vec(),
         ..nv_stx_backup::wire::Acceptance::default()
@@ -404,6 +429,73 @@ fn deny_a_tampered_seal_or_another_keys_anchor_is_a_reported_failure() {
         .map(|x| x["reason"].as_str().unwrap())
         .collect();
     assert_eq!(reasons, ["signer_not_the_trust_anchor"]);
+}
+
+/// The verify's refusals over `objects` (each `(key, reason)`), asserting it reported a failure (200, never a 5xx).
+fn refusals(kp: &EcdsaKeyPair, objects: BTreeMap<String, Vec<u8>>) -> Vec<(String, String)> {
+    let r = verify(
+        &request(&body("5", &encode(&spki(kp)))),
+        &Fake::new(objects),
+    );
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    let v = json(&r);
+    assert_eq!(v["verified"], false);
+    v["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| {
+            (
+                x["key"].as_str().unwrap().to_owned(),
+                x["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// DENY (S4.18 T2-1d review HIGH): the seal's signed acceptance names no scope, so the manifest must be the one it
+/// accepted. Each swap below is anchor-signed and in scope, and each is a reported failure on the manifest's key:
+/// (a) a rejected attempt's manifest copied over the accepted attempt's key (its body names another checkpoint than
+/// its key) is `checkpoint_mismatch`; (b) a re-signed manifest of the accepted checkpoint whose content the acceptance
+/// did not commit to, and (c) another namespace's seal (naming this checkpoint and its own manifest's digest) over this
+/// namespace's manifest, are `manifest_not_sealed`. ALLOW: the accepted manifest under its own key verifies.
+#[test]
+fn deny_a_manifest_the_seal_did_not_accept_is_a_reported_failure() {
+    use prost::Message as _;
+    let kp = key();
+    let mf = manifest_key(SEQ, &ck());
+    let rejected = CheckpointId::from_bytes([0xC4; 16]).unwrap();
+    let signed = |m: &nv_stx_backup::wire::Manifest| {
+        wrap(ObjectKind::Manifest, SEQ, Some(&kp), m.encode_to_vec())
+    };
+    let mut objects = repository(&kp);
+    objects.insert(mf.clone(), signed(&manifest_of(rejected, SEQ, 0)));
+    assert_eq!(
+        refusals(&kp, objects),
+        [(mf.clone(), "checkpoint_mismatch".to_owned())]
+    );
+    let mut objects = repository(&kp);
+    objects.insert(mf.clone(), signed(&manifest_of(ck(), SEQ, 3)));
+    assert_eq!(
+        refusals(&kp, objects),
+        [(mf.clone(), "manifest_not_sealed".to_owned())]
+    );
+    let mut theirs = manifest_of(ck(), SEQ, 0);
+    theirs.namespace = vec![0x82; 16];
+    let mut objects = repository(&kp);
+    objects.insert(
+        keys_for(SEQ, &ck())[0].clone(),
+        seal_of(&kp, acceptance_of(&kp, ck(), digest_of(&theirs))),
+    );
+    assert_eq!(
+        refusals(&kp, objects),
+        [(mf.clone(), "manifest_not_sealed".to_owned())]
+    );
+    let r = verify(
+        &request(&body("5", &encode(&spki(&kp)))),
+        &Fake::new(repository(&kp)),
+    );
+    assert_eq!(json(&r)["verified"], true);
 }
 
 /// S4.18 T2-1d (M1): after a rejected attempt at the same sequence, its manifest stays under its own checkpoint's key;

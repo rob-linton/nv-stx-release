@@ -297,6 +297,11 @@ pub enum ObjectRefused {
     ForeignScope,
     /// A seal that is not one signed checkpoint acceptance naming a checkpoint ([`verify_seal`]).
     SealInvalid,
+    /// A manifest whose signed body names a checkpoint other than the one its key names.
+    CheckpointMismatch,
+    /// A manifest other than the one the seal accepted: another checkpoint's, or a commitment other than the
+    /// acceptance's `manifest_digest` ([`verify_sealed_manifest`]).
+    NotSealed,
 }
 
 /// The outcome of one repository verification: every object read, and each refusal with its key.
@@ -335,36 +340,97 @@ pub fn verify_repository_object(
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
 ) {
+    let checked = repository_object(key, bytes, scope, anchor, crypto).map(|(v, _)| v);
+    tally(report, key, checked);
+}
+
+/// What a verified seal accepted ([`verify_seal`]): the checkpoint and its manifest's commitment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sealed {
+    /// The accepted checkpoint attempt.
+    pub checkpoint: CheckpointId,
+    /// The acceptance's `manifest_digest`: [`crate::manifest::commitment`] of the accepted manifest, stripped.
+    pub manifest_digest: [u8; 32],
+}
+
+/// Verifies the manifest read under `key` ([`manifest_key`]) as [`verify_repository_object`] does, then that it is the
+/// manifest `sealed` accepted: its signed body names the sealed checkpoint and its commitment is the acceptance's
+/// `manifest_digest`. The seal's signed acceptance names no tenant, namespace or repository; this chain (seal → digest
+/// → the manifest's signed body, which names the scope) is what ties an accepted checkpoint to this repository, so a
+/// rejected attempt's manifest, or another repository's seal, never verifies as this checkpoint.
+pub fn verify_sealed_manifest(
+    report: &mut RepositoryReport,
+    key: &str,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    sealed: &Sealed,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) {
+    let checked = repository_object(key, bytes, scope, anchor, crypto).and_then(|(v, m)| {
+        let m = m.ok_or(ObjectRefused::KindMismatch)?;
+        let sha = |b: &[u8]| crypto.sha256(b);
+        // SEAM-24 INV-BAK-07: the manifest of the accepted attempt and no other (S4.18 T2-1d review HIGH)
+        if m.checkpoint_id.as_slice() != sealed.checkpoint.as_bytes().as_slice()
+            || crate::manifest::commitment(&crate::manifest::strip(&m), &sha)
+                != sealed.manifest_digest
+        {
+            return Err(ObjectRefused::NotSealed);
+        }
+        Ok(v)
+    });
+    tally(report, key, checked);
+}
+
+/// Adds one object's outcome to `report`.
+fn tally(report: &mut RepositoryReport, key: &str, checked: Result<Verified, ObjectRefused>) {
     report.objects = report.objects.saturating_add(1);
-    let refused = match (verify_object(bytes, anchor, crypto), key_kind(key)) {
-        (Err(r), _) => Some(ObjectRefused::Object(r)),
-        (Ok(_), None) => Some(ObjectRefused::UnknownKey),
-        (Ok(v), Some((kind, seq, _))) => {
-            if v.kind != kind {
-                Some(ObjectRefused::KindMismatch)
-            } else if seq.is_some_and(|s| s != v.checkpoint_seq) {
-                Some(ObjectRefused::SeqMismatch)
-            // SEAM-24 INV-BAK-07: one namespace per repository; an object of another scope is never part of it
-            } else if v.tenant != scope.tenant
-                || v.namespace != scope.namespace
-                || v.subject != scope.repository
-            {
-                Some(ObjectRefused::ForeignScope)
-            } else {
-                report.verified = report.verified.saturating_add(1);
-                if v.signed {
-                    report.signed = report.signed.saturating_add(1);
-                }
-                if kind == ObjectKind::Repository {
-                    report.descriptor_present = true;
-                }
-                None
+    match checked {
+        Ok(v) => {
+            report.verified = report.verified.saturating_add(1);
+            if v.signed {
+                report.signed = report.signed.saturating_add(1);
+            }
+            if v.kind == ObjectKind::Repository {
+                report.descriptor_present = true;
             }
         }
-    };
-    if let Some(r) = refused {
-        report.refused.push((key.to_owned(), r));
+        Err(r) => report.refused.push((key.to_owned(), r)),
     }
+}
+
+/// The checks of [`verify_repository_object`]; a manifest comes back with its decoded body.
+fn repository_object(
+    key: &str,
+    bytes: &[u8],
+    scope: &RepositoryScope,
+    anchor: &TrustAnchor,
+    crypto: &dyn TrailerCrypto,
+) -> Result<(Verified, Option<crate::wire::Manifest>), ObjectRefused> {
+    use prost::Message as _;
+    let (v, c) = verify_container(bytes, anchor, crypto).map_err(ObjectRefused::Object)?;
+    let (kind, seq, ck) = key_kind(key).ok_or(ObjectRefused::UnknownKey)?;
+    if v.kind != kind {
+        return Err(ObjectRefused::KindMismatch);
+    }
+    if seq.is_some_and(|s| s != v.checkpoint_seq) {
+        return Err(ObjectRefused::SeqMismatch);
+    }
+    // SEAM-24 INV-BAK-07: one namespace per repository; an object of another scope is never part of it
+    if v.tenant != scope.tenant || v.namespace != scope.namespace || v.subject != scope.repository {
+        return Err(ObjectRefused::ForeignScope);
+    }
+    if kind != ObjectKind::Manifest {
+        return Ok((v, None));
+    }
+    // a signed manifest's body already decoded canonically for its signing input (container::signing_input)
+    let m = crate::wire::Manifest::decode(c.body.as_slice())
+        .map_err(|_| ObjectRefused::Object(Refused::Container(ContainerError::BodyMismatch)))?;
+    // SEAM-24 INV-BAK-07: a per-attempt key names its checkpoint, and the signed body must name the same one
+    if ck.is_some_and(|ck| m.checkpoint_id.as_slice() != ck.as_bytes().as_slice()) {
+        return Err(ObjectRefused::CheckpointMismatch);
+    }
+    Ok((v, Some(m)))
 }
 
 /// Verifies the seal read under `key` (`ckpt/<seq:016x>.seal`, [`seal_key`]) and adds it to `report`: the stored seal
@@ -372,15 +438,15 @@ pub fn verify_repository_object(
 /// repository object is a container), whose body is the `CheckpointAcceptance` and whose trailer is signed by the trust
 /// anchor over [`crate::manifest::seal_signing_input`] of it ([`verify_object`]: its signer digest the anchor's, never a
 /// key the seal carries). The container must be kind 8 at the key's sequence, and its acceptance must name a
-/// checkpoint. Returns the sealed checkpoint, whose manifest ([`manifest_key`]) the reader verifies next; `None` when
-/// refused.
+/// checkpoint and a 32-byte manifest digest. Returns what it sealed, whose manifest ([`manifest_key`]) the reader
+/// verifies next with [`verify_sealed_manifest`]; `None` when refused.
 pub fn verify_seal(
     report: &mut RepositoryReport,
     key: &str,
     bytes: &[u8],
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
-) -> Option<CheckpointId> {
+) -> Option<Sealed> {
     report.objects = report.objects.saturating_add(1);
     let refused = match key_kind(key) {
         Some((ObjectKind::Seal, Some(seq), None)) => sealed_checkpoint(bytes, seq, anchor, crypto),
@@ -388,10 +454,10 @@ pub fn verify_seal(
         None => Err(ObjectRefused::UnknownKey),
     };
     match refused {
-        Ok(ck) => {
+        Ok(sealed) => {
             report.verified = report.verified.saturating_add(1);
             report.signed = report.signed.saturating_add(1);
-            Some(ck)
+            Some(sealed)
         }
         Err(r) => {
             report.refused.push((key.to_owned(), r));
@@ -400,13 +466,13 @@ pub fn verify_seal(
     }
 }
 
-/// The checkpoint the seal `bytes` at sequence `seq` names, once its container verified under `anchor` ([`verify_seal`]).
+/// What the seal `bytes` at sequence `seq` accepted, once its container verified under `anchor` ([`verify_seal`]).
 fn sealed_checkpoint(
     bytes: &[u8],
     seq: u64,
     anchor: &TrustAnchor,
     crypto: &dyn TrailerCrypto,
-) -> Result<CheckpointId, ObjectRefused> {
+) -> Result<Sealed, ObjectRefused> {
     use prost::Message as _;
     // SEAM-24 INV-BAK-24: only the operator-supplied anchor is trusted, over the seal's domain-tagged input
     let (v, c) = match verify_container(bytes, anchor, crypto) {
@@ -429,7 +495,12 @@ fn sealed_checkpoint(
         .ok()
         .and_then(|b| CheckpointId::from_bytes(b).ok())
         .ok_or(ObjectRefused::SealInvalid)?;
-    Ok(ck)
+    let manifest_digest = <[u8; 32]>::try_from(a.manifest_digest.as_slice())
+        .map_err(|_| ObjectRefused::SealInvalid)?;
+    Ok(Sealed {
+        checkpoint: ck,
+        manifest_digest,
+    })
 }
 
 #[cfg(test)]

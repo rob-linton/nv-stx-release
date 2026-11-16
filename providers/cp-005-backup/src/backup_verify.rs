@@ -35,7 +35,7 @@
 
 use nv_stx_backup::verify::{
     ObjectRefused, Refused, RepositoryReport, RepositoryScope, manifest_key, seal_key,
-    verify_repository_object, verify_seal,
+    verify_repository_object, verify_seal, verify_sealed_manifest,
 };
 use nv_stx_errors::{ErrorCode, dm, err, mgt};
 use nv_stx_mgmt_api::dispatch::{self, DispatchRequest, DispatchResponse, ScopeKind, ScopeRef};
@@ -114,6 +114,8 @@ fn reason(r: &ObjectRefused) -> &'static str {
         ObjectRefused::SeqMismatch => "seq_mismatch",
         ObjectRefused::ForeignScope => "foreign_scope",
         ObjectRefused::SealInvalid => "seal_invalid",
+        ObjectRefused::CheckpointMismatch => "checkpoint_mismatch",
+        ObjectRefused::NotSealed => "manifest_not_sealed",
     }
 }
 
@@ -267,19 +269,33 @@ pub fn verify(request: &DispatchRequest, forward: &dyn MetadataForward) -> Dispa
         Ok(bytes) => verify_seal(&mut report, &seal, &bytes, anchor.trust_anchor(), &AwsLc),
         Err(r) => return r,
     };
-    let manifest = sealed.map(|ck| manifest_key(seq, &ck));
-    for key in manifest.iter().map(String::as_str).chain(["repository"]) {
-        match read(key) {
-            Ok(bytes) => verify_repository_object(
+    // SEAM-24 INV-BAK-07: the manifest must be the one the seal accepted (its checkpoint and digest), whose signed body
+    // names this repository's scope; a refused seal reads no manifest
+    if let Some(sealed) = sealed {
+        let key = manifest_key(seq, &sealed.checkpoint);
+        match read(&key) {
+            Ok(bytes) => verify_sealed_manifest(
                 &mut report,
-                key,
+                &key,
                 &bytes,
                 &scope,
+                &sealed,
                 anchor.trust_anchor(),
                 &AwsLc,
             ),
             Err(r) => return r,
         }
+    }
+    match read("repository") {
+        Ok(bytes) => verify_repository_object(
+            &mut report,
+            "repository",
+            &bytes,
+            &scope,
+            anchor.trust_anchor(),
+            &AwsLc,
+        ),
+        Err(r) => return r,
     }
     let fingerprint = anchor.fingerprint_hex();
     let verified = report.passed();

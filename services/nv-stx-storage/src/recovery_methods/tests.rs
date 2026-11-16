@@ -432,7 +432,7 @@ pub(crate) fn sealed_body(leaf: &[u8], stored: &[u8]) -> (Vec<u8>, Option<Checkp
     let anchor = TrustAnchor::from_spki_der(&leaf_spki(leaf).unwrap()).unwrap();
     let mut r = RepositoryReport::default();
     let ck = verify_seal(&mut r, &seal_key(1), stored, &anchor, &Crypto);
-    (c.body, ck)
+    (c.body, ck.map(|s| s.checkpoint))
 }
 
 // ---- OpenCheckpoint ------------------------------------------------------------------------------------------------
