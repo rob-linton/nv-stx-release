@@ -50,7 +50,7 @@ pub(crate) enum AdministratorsCommand {
     },
 }
 
-const USAGE: &str = "console administrators serves `create <login> --role <console.admin|console.read-only> \
+pub(super) const USAGE: &str = "console administrators serves `create <login> --role <console.admin|console.read-only> \
                      --password-file <path>` and `set-role <principal_id> <console.admin|console.read-only>`";
 
 fn role(s: &str) -> Result<&'static str, String> {

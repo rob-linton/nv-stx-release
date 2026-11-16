@@ -1899,6 +1899,8 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 21 | `meta.list-versions` | DEV-0 | C2 ListObjects versions mode: `ListObjectsRequest` fields 9-10, `ListEntry` fields 5-8 (S4.6 slice 3b) |
 | 22 | `exec.delete-version` | DEV-0 | EXEC DELETE whose context names a version removes exactly that version (S4.6 slice 3c) |
 | 23 | `exec.object-lock-config` | DEV-0 | Lock-enabled CreateBucket (`BucketTarget.object_lock_enabled`, tag 7) and bucket ops 8/9 `PUT_LOCK_CONFIG` / `GET_LOCK_CONFIG` (S4.6 Object Lock slice 2) |
+| 24 | `meta.resolve-pin` | DEV-0 | C2 `ResolveReadRequest` field 8 `expected_generation`, refused `MD_SELECTION_MOVED` on a moved head; nv-stx-lb uses a `ReadPolicyState` `caller_is_owner` only when it can pin it (S4.7 task 3) |
+| 25 | `exec.put-pin` | DEV-0 | EXEC `PutTarget` oneof `expected_head` (fields 9 `expected_generation`, 10 `expected_none`): storage publishes only while the key's head selects that version or nothing (SEAM-05 G3 `HeadIs`, in the W6 transaction), else `IO_SELECTION_MOVED`; nv-stx-lb refuses a folder decision that needs a pin without it (S4.7 folder ACL slice B). The same pin rides `CompleteTarget` oneof `expected_head` (fields 7 `expected_generation`, 8 `expected_none`): storage honours `expected_head` on `PutTarget` AND `CompleteTarget`; a storage advertising 25 honours both (they ship together) |
 | 64 | `conf.ext-context` | C1 (reserved) | Confidential extension context claims (CONF §1.3 L74) |
 | others | reserved | | Must be zero |
 
