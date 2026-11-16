@@ -1978,6 +1978,7 @@ pub fn decode_append_meter_checkpoint(bytes: &[u8]) -> Result<AppendMeterCheckpo
             op: OP_METER,
             why: "producer_kind is not LbRelay (1)",
             evidence: true,
+            key: false,
         })?;
     // SEAM-03 INV-MD-61: the bounds hold before any part is copied (one frame, OD-RPC-19 (a), bounds the bytes too)
     if w.parts.len() > super::METER_PARTS_MAX {
