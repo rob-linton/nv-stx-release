@@ -246,7 +246,9 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("slice 11"),
         "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
     ),
-    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03)
+    // S6.23 M9-2/M9-2b: the S/membership rows are cluster authority only (421 on agent.mgmt, INV-MGT-03). The
+    // transport is S2.14 slice 2 (#2591, `--authority cluster` for login and `api call`); whichever of #2591 and these
+    // rows lands second turns them into working verbs (S2.19 slice 11) with one call test each
     allow(
         Registry,
         "system.membership.get",
