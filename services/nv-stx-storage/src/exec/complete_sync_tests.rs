@@ -156,6 +156,7 @@ fn run_pinned(
     ];
     let req = CompleteRequest {
         expected_head,
+        if_none_match_any: false,
         versioning: None,
         retention_time: None,
         ctx: &ctx,

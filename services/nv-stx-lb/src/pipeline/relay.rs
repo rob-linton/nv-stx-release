@@ -1148,6 +1148,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 r: &r,
                 eh: &eh,
                 normalized: &normalized,
+                if_none_match_any: conditions.if_none_match_any,
                 bucket: bucket.bucket,
                 key: key_bytes,
                 issue: &issue_with,
@@ -1719,7 +1720,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             _ => PutMetadata::default(),
         }
         // S4.6 slice 3: PutTarget field 8, the bytes the io slot's fingerprint names (empty: no token)
-        .with_lock_token(lock_token);
+        .with_lock_token(lock_token)
+        // S3 If-None-Match: PutTarget field 11, from the conditions taken off the operation before it was encoded
+        .with_if_none_match(conditions.if_none_match_any);
         // S2.7 (SEAM-16 OD-EXT-04 (a)): a PutObject's put.admit, before its Dispatch, its 100 Continue and its first body
         // byte; a refusal is the final answer and storage sees nothing of the PUT
         if normalized.op == S3OperationId::PutObject {

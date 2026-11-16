@@ -3048,7 +3048,8 @@ impl TikvAuthority {
                 .map_or(start, |t| t.version())
                 .max(start);
             let (_, mut snap) = self.snapshot_at(Some(x)).await?;
-            let rows = crate::bed_audit::read_infra(&mut snap, INFRA_AUDIT_PARTITION).await?;
+            let rows =
+                crate::infra_audit_read::read_infra(&mut snap, INFRA_AUDIT_PARTITION).await?;
             if u64::try_from(rows.len()).map_err(|_| malformed())? + 1 != next_seq {
                 return Err(conflict());
             }

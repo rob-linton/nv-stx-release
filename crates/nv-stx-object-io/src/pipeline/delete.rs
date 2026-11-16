@@ -1312,4 +1312,4 @@ async fn begin<'m, Md: MetadataAuthority>(
 
 #[cfg(test)]
 #[path = "delete_tests.rs"]
-mod tests;
+pub(crate) mod tests;

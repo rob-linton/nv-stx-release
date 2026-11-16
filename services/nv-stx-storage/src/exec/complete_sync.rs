@@ -176,7 +176,7 @@ pub(crate) fn complete_early(
 ) -> EarlyComplete {
     // S4.7 folder ACL slice B: a pinned Complete is never answered here (`may_try_one_sync` keeps it off this arm; this
     // holds the rule where it would matter): nothing is planned or written, and it takes two-sync
-    if req.expected_head.is_some() {
+    if req.expected_head.is_some() || req.if_none_match_any {
         return EarlyComplete::TwoSync;
     }
     let (root_page, logical_length, etag) = match ports.plan(req) {

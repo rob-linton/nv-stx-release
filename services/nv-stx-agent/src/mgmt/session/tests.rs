@@ -1047,11 +1047,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    // 15 since S6.23 M9-2: GET /v1/system/membership and PUT /v1/system/membership/members/{node_id}
-    // (ProductDispatch(ProductAdmin), cluster only), the same expectations (13 + 2)
-    // 17 since S6.23 M9-2b: POST /v1/system/membership/members/{node_id}/drain and DELETE
-    // /v1/system/membership/members/{node_id}, the same shape (15 + 2)
-    assert_eq!(dispatch.len(), 17, "the ProductDispatch rows: {dispatch:?}");
+    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
+    // the same cluster-only shape (13 + 2)
+    // 17 since S6.23 M9-2: GET /v1/system/membership and PUT /v1/system/membership/members/{node_id}
+    // (ProductDispatch(ProductAdmin), cluster only), the same expectations (15 + 2)
+    // 19 since S6.23 M9-2b: POST /v1/system/membership/members/{node_id}/drain and DELETE
+    // /v1/system/membership/members/{node_id}, the same shape (17 + 2)
+    assert_eq!(dispatch.len(), 19, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

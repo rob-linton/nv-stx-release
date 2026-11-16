@@ -342,6 +342,20 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "system.ingress_groups.get",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.ingress_groups.frontend_config",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
         "namespaces.backup_policies.create",
         ApiCallOnly,
         Some("a later slice"),
@@ -372,6 +386,15 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     dev("dev.sessions.traces.query", "slice 7"),
     dev("dev.sessions.logs.query", "slice 7"),
     dev("dev.sessions.events.query", "slice 7"),
+    // the agent's local paths: 1
+    allow(
+        Source::Local,
+        "/local/v1/readiness",
+        ServiceOnly,
+        None,
+        "the supervision profile's readiness probe (SEAM-19 §3.7 core.readiness), read by supervision tooling as root; \
+         an operator reads readiness with `readiness show`",
+    ),
     // S3-served admin and configuration: 22
     s3_admin("ListBuckets", "slice 4"),
     s3_admin("CreateBucket", "slice 4"),

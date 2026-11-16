@@ -6005,13 +6005,15 @@ impl<S: ExecSource> SessionExec<S> {
         // S4.7 folder ACL slice B (SEAM-08 CompleteTarget.expected_head): a pinned Complete is never answered before its
         // W6 transaction, which alone holds the head to the pin (SEAM-05 G3 HeadIs): it always takes two-sync
         #[cfg(feature = "bed-config-source")]
+        // S3 If-None-Match: a conditional Complete is held to the head as a pinned one is (G3 in W6), so two-sync
         if super::complete_sync::may_try_one_sync(
             self.host.bench.as_ref().is_some_and(|b| b.object_meta()),
             self.host.pre_publish.is_some(),
-            expected_head.is_some(),
+            expected_head.is_some() || t.if_none_match_any,
         ) {
             let tmpl = CompleteRequest {
                 expected_head: None,
+                if_none_match_any: false,
                 // S4.6 slice 2b: the one-sync Complete still serves only an unversioned bucket (object-io refuses
                 // a versioned one before any write), so it binds no version-lifecycle provider
                 versioning: None,
@@ -6072,6 +6074,8 @@ impl<S: ExecSource> SessionExec<S> {
         let req = CompleteRequest {
             // S4.7 folder ACL slice B: the Complete-time folder decision's pin, held in C7 (SEAM-05 G3 HeadIs)
             expected_head,
+            // S3 If-None-Match (SEAM-08 CompleteTarget field 9): G3 IfNoneMatchAny in C7, a miss 412
+            if_none_match_any: t.if_none_match_any,
             ctx: &a.ctx,
             bucket,
             key: &key,
@@ -6506,6 +6510,7 @@ impl<S: ExecSource> SessionExec<S> {
         let committed_at_ns = slot.issue(order_ts);
         let req = CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             committed_at_ns,
             ..tmpl
         };

@@ -72,6 +72,7 @@ fn request(operation: &str, if_match: Option<u64>) -> DispatchRequest {
         principal_state_generation: PSG,
         development_epoch: 0,
         path_params: Vec::new(),
+        query: Vec::new(),
     }
 }
 
