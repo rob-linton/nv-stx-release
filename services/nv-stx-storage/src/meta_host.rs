@@ -385,7 +385,7 @@ pub(crate) async fn build(
     );
     // S4.20 slice 1 (SEAM-03 owner's ruling Q3): the bed host serves AppendMeterCheckpoint, accepting by the bed
     // source's assignment and producer rows and appending through the one TikvAuthority; the product host
-    // (`product_meta`) wires no meter ports, so it answers method 7 ERR_FEATURE_DISABLED and never offers bit 14
+    // (`product_meta::meter_ports`, S4.21 5a) accepts by the ServiceAssignment and TelemetryAssignment records instead
     let adapter = LbAdapter::new(AdapterPorts {
         endpoints: shared.clone(),
         assignments: shared.clone(),

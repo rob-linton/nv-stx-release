@@ -27,24 +27,34 @@
 //! (every check refuses `AUZ_TIME_UNTRUSTED`) when unsynchronised or its error is over 5 s. The adapter reads its clock
 //! only for credential validity (`derive`) and token expiry (`ResolveRead`, LIST, search); retention, leases, Object
 //! Lock and writer locks never see it and stay fail-closed in a product build (`crate::stamp`).
+//!
+//! S4.21 5a: the product adapter serves C2 `AppendMeterCheckpoint` (method 7, META feature bit 14): [`build`] wires
+//! [`meter_ports`], storage's [`StorageMeterLog`] over the one shared authority and CP-019's [`RecordAcceptance`] over
+//! the same store, whose snapshot of the ServiceAssignment `0x0E` and TelemetryAssignment `0x11` records a task
+//! refreshes every [`REFRESH_EVERY`] ([`spawn_assignment_refresh`]). With no record, or no current snapshot, every
+//! append is refused (`BIL_EVIDENCE_REJECTED`); the lb sends none unless its `metering.append` is on (default off).
 // SEAM-03 INV-MD-61 OD-MD-36: the product host's stand-ins are the signed catalog or none, never a bed source
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_auth::s3cred::Clock;
+use nv_stx_cp_019_tikv_metadata::assign_cache::{REFRESH_EVERY, RecordAcceptance};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::catalog::ProductStandIns;
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter};
+use nv_stx_cp_019_tikv_metadata::infra_assign::AssignmentStore;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::{AdapterPorts, LbAdapter, MeterPorts};
 use nv_stx_identity::meta_identity::{self, MetaIdentity, MetaIdentitySource};
 use nv_stx_identity::service_identity::ServiceIdentity;
+use nv_stx_metadata::authority::MetadataAuthority;
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::ClusterId;
 
 use crate::config::{MetaStore, StorageConfig};
 use crate::meta_serve::{MetaHost, SharedAuthority};
+use crate::meter_log::StorageMeterLog;
 use crate::product_rings::{ProductRings, SharedRings};
 use crate::stamp::ReadKernelClock;
 
@@ -138,6 +148,36 @@ pub(crate) fn adapter<P>(
     })
 }
 
+/// S4.21 5a: the product meter ports. Storage's [`StorageMeterLog`] runs each accepted append against `authority`;
+/// `accept`, CP-019's cache of the assignment records, supplies the acceptance facts. No stand-in and no
+/// `test-doubles` type is on this path.
+pub(crate) fn meter_ports<A, S>(authority: Arc<A>, accept: Arc<RecordAcceptance<S>>) -> MeterPorts
+where
+    A: MetadataAuthority + Send + Sync + 'static,
+    S: AssignmentStore + 'static,
+{
+    MeterPorts {
+        log: Arc::new(StorageMeterLog::new(authority)),
+        accept,
+    }
+}
+
+/// S4.21 5a: the assignment cache's refresh on `rt`, one load every [`REFRESH_EVERY`] for the life of the process. A
+/// failed load is logged by `refresh` and leaves the cache empty until the next one succeeds (fail closed); a snapshot
+/// that stops being refreshed stops answering at its age bound.
+fn spawn_assignment_refresh<S: AssignmentStore + 'static>(
+    accept: Arc<RecordAcceptance<S>>,
+    rt: &tokio::runtime::Handle,
+) {
+    rt.spawn(async move {
+        loop {
+            // SEAM-03 INV-MD-19: a failure is never an empty answer; the cache answers nothing until a load succeeds
+            let _ = accept.refresh().await;
+            tokio::time::sleep(REFRESH_EVERY).await;
+        }
+    });
+}
+
 /// The identity half's result: storage's product identity, its checked meta-plane credential and the bundle's cluster.
 /// The start loads the catalog once from `service.bundle()` (step 5, [`crate::catalog_source::stand_ins`]) and hands
 /// the one [`ProductStandIns`] value to [`build`] and to the pool registration (P7b): never a second load.
@@ -211,20 +251,24 @@ pub(crate) async fn build(
     stand_ins: ProductStandIns,
     rings: Arc<ProductRings>,
 ) -> Result<ProductAdapter<SharedAuthority>, ProductRefused> {
-    let authority = connect(cfg, id).await?;
+    let authority = Arc::new(connect(cfg, id).await?);
     tracing::info!(
         catalog = matches!(stand_ins, ProductStandIns::Catalog(_)),
         "product C2 META host built over the signed metadata catalog"
     );
+    // S4.21 5a: the meter acceptance reads the assignment records through the same authority, refreshed beside the host
+    let accept = Arc::new(RecordAcceptance::new(Arc::clone(&authority)));
+    spawn_assignment_refresh(Arc::clone(&accept), &tokio::runtime::Handle::current());
     // R-A: the one place the upper-bound clock is handed out, to the adapter's credential and token checks only.
     // P3b-2 S5: one TikvAuthority for META and exec (SEAM-03: one broker instance, one MVCC lease)
     Ok(adapter(
         stand_ins,
-        SharedAuthority(Arc::new(authority)),
+        SharedAuthority(Arc::clone(&authority)),
         id.cluster,
         rings,
         SyncedUpper::PRODUCT,
-    ))
+    )
+    .with_meter(meter_ports(authority, accept)))
 }
 
 /// The product META host's store alone, for identity `id`: the meta-plane credential re-checked, CP-019's PD

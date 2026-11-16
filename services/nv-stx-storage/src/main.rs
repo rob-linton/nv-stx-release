@@ -64,8 +64,9 @@ mod first_tenant;
 // Q8: the C2 META host (CP-019's LbAdapter over the bed metadata source), in a bed-config-source build only
 #[cfg(feature = "bed-config-source")]
 mod meta_host;
-// S4.20 slice 1: storage's half of C2 AppendMeterCheckpoint (kernel-minted IDs), wired by the bed's META host only
-#[cfg(feature = "bed-config-source")]
+// S4.20 slice 1: storage's half of C2 AppendMeterCheckpoint (kernel-minted IDs), wired by the bed's META host and,
+// since S4.21 5a, the product's (`product_meta::meter_ports`)
+#[cfg(feature = "provider-cp-019")]
 mod meter_log;
 // S1.23 P3b: the C2 META host's serving rules (CP-019's adapter on the process runtime, behind `acceptor::MetaServe`),
 // shared by the bed's host and the product's

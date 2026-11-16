@@ -332,7 +332,8 @@ where
         });
     }
 
-    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`) serves method 7.
+    /// (S4.20 slice 1) Only an adapter built `with_meter` (the bed host's, `meta_host::build`, and since S4.21 5a the
+    /// product host's, `product_meta::build`) serves method 7.
     fn serves_meter(&self) -> bool {
         self.adapter.serves_meter()
     }

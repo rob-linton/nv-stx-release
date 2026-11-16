@@ -59,6 +59,10 @@ PENDING_BODIES = {
     # messages in one file; never 0x032E-0x0332
     ("administrative", 0x06): [(0x0E02, 1, "RoleBinding", "role-binding.v1.proto")],
     ("namespace", 0x43): [(0x0E01, 1, "NamespaceRoleBinding", "role-binding.v1.proto")],
+    # S4.21 5a: the assignment records behind AppendMeterCheckpoint's acceptance rule (pilot allocations 0x0343 and
+    # 0x0344, checked free against main and every open PR branch, 17 November 2026)
+    ("infrastructure", 0x0E): [(0x0343, 1, "ServiceAssignment", "service-assignment.v1.proto")],
+    ("infrastructure", 0x11): [(0x0344, 1, "TelemetryAssignment", "telemetry-assignment.v1.proto")],
 }
 # Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
 # ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the

@@ -2,7 +2,8 @@
 //! adapter's one write. S4.20 slice 1 (owner rulings Q1-Q5).
 //!
 //! The order; every step before the append refuses without a read or a write:
-//! 1. no meter ports: `ERR_FEATURE_DISABLED` (every product build: `product_meta` wires none), before the body is read;
+//! 1. no meter ports: `ERR_FEATURE_DISABLED` (an adapter built without them), before the body is read. Since S4.21 5a
+//!    a product build wires them, with [`crate::assign_cache::RecordAcceptance`] as the acceptance facts;
 //! 2. decode (`wire::decode_append_meter_checkpoint`): a kind other than LbRelay (1) is `BIL_EVIDENCE_REJECTED`, any
 //!    other shape fault `ERR_MALFORMED_MESSAGE`;
 //! 3. the acceptance rule, one uniform `BIL_EVIDENCE_REJECTED` with no detail: the peer is nv-stx-lb, its node holds a
@@ -39,10 +40,11 @@ const METER_CALL_BUDGET: Duration = Duration::from_secs(5);
 
 /// The acceptance facts of `AppendMeterCheckpoint` (SEAM-03 §3.16 acceptance rule; SEAM-25 INV-BIL-30).
 ///
-/// **Sealed.** Only CP-019 implements it (the catalog, the bed source and the test-doubles fixture), like
-/// `GuardStandIns`: the supertrait's module is private to CP-019.
-// SEAM-03 INV-MD-61 OD-MD-29: a skeleton port until the ServiceAssignment (SEAM-11) and producer assignment (SEAM-18)
-// records replace its stand-in rows
+/// **Sealed.** Only CP-019 implements it (the records cache `assign_cache::RecordAcceptance`, and the stand-ins: the
+/// catalog, the bed source and the test-doubles fixture), like `GuardStandIns`: the supertrait's module is private to
+/// CP-019.
+// SEAM-03 INV-MD-61 OD-MD-29: (S4.21 5a) a product build answers from the ServiceAssignment 0x0E and TelemetryAssignment
+// 0x11 records; the bed and the tests keep the stand-in rows
 pub trait MeterAcceptance: seal::Sealed + Send + Sync {
     /// The `(tenant, namespace)` scope `peer`'s node holds a ServiceAssignment for whose namespace is `namespace`, or
     /// `None` when it holds none. Never a guess and never a fallback.
@@ -133,7 +135,7 @@ fn rejected() -> NvStxError {
 }
 
 impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
-    /// The same adapter serving `AppendMeterCheckpoint` through `ports` (a bed build; S4.20 slice 1).
+    /// The same adapter serving `AppendMeterCheckpoint` through `ports` (the bed's since S4.20 slice 1, the product's since S4.21 5a).
     #[must_use]
     pub fn with_meter(mut self, ports: MeterPorts) -> Self {
         self.meter = Some(ports);
@@ -160,7 +162,7 @@ impl<E, S, P, G, O, K, R, H> LbAdapter<E, S, P, G, O, K, R, H> {
         peer: &ServiceInstanceRef,
         request: &[u8],
     ) -> Result<Vec<u8>, NvStxError> {
-        // OD-MD-29: without meter ports (every product build) the method is not served, before the body is read
+        // OD-MD-29: without meter ports the method is not served, before the body is read
         let Some(ports) = &self.meter else {
             return Err(error(err::ERR_FEATURE_DISABLED));
         };
