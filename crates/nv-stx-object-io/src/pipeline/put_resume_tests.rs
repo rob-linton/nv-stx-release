@@ -28,7 +28,12 @@ fn case() -> Case {
     block_on(s.write(&b, &mut Counter(0))).unwrap();
     let ready = s.finish().unwrap();
     let verdict = ready
-        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256().expect("whole digest"))
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            b.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     Case {

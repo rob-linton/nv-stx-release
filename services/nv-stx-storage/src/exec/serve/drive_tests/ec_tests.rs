@@ -231,6 +231,20 @@ async fn put_fed_held(
     shared: bool,
     held: bool,
 ) -> (Mem, PutRequest) {
+    put_fed_digest(bed, key, body, coder, shared, held, false).await
+}
+
+/// [`put_fed_held`]; with `bounded`, the session's whole SHA-256 is bounded first, as storage bounds a CRC-32C permit's
+/// PUT at accept, before its EC plan (q143 = B).
+async fn put_fed_digest(
+    bed: &Bed,
+    key: &[u8],
+    body: &[u8],
+    coder: Option<Arc<dyn nv_stx_object_io::pipeline::ec::ParityCoder>>,
+    shared: bool,
+    held: bool,
+    bounded: bool,
+) -> (Mem, PutRequest) {
     let ec = coder.is_some();
     let ctx = ctx();
     let scopes = write_scopes(&bed.pools, &ctx, CAP).unwrap();
@@ -250,6 +264,9 @@ async fn put_fed_held(
         StagingLeaseId::from_bytes([0x41; 16]).unwrap(),
     )
     .unwrap();
+    if bounded {
+        assert!(s.bound_whole_digest());
+    }
     if held {
         assert!(
             s.defer_last_record(),
@@ -678,6 +695,31 @@ async fn s412_a_4_2_stripe_reads_back_with_any_two_pools_lost_and_refuses_a_thir
             let (got, e) = read(&engine, &req, range, scopes_without(&bed.pools, lost)).await;
             refused(&format!("{lost:?} {range:?}"), &got, e);
         }
+    }
+}
+
+/// q143 = B (d): a one-stripe 4+2 PUT whose whole SHA-256 is bounded (a CRC-32C permit) is still hashed whole (the
+/// body is within the one-stripe bound, `k` records of at most 16 MiB), so its descriptor's group digest is the body's
+/// SHA-256 and publication_ec's one-stripe check is unchanged (`put_fed_digest` asserts both); the GET reads the same
+/// bytes healthy and with two pools lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q143_d_a_bounded_one_stripe_put_keeps_its_group_digest_and_reads_back() {
+    let bed = bed("ec-q143");
+    let body = body();
+    let (md, req) = put_fed_digest(
+        &bed,
+        b"ec-q143",
+        &body,
+        Some(crate::ec::tests::test_coder()),
+        false,
+        false,
+        true,
+    )
+    .await;
+    let engine = engine(&bed, md);
+    reads_exact(&engine, &req, &body, &bed.pools, &[]).await;
+    for lost in [&[0, 1][..], &[2, 4], &[4, 5]] {
+        reads_exact(&engine, &req, &body, &bed.pools, lost).await;
     }
 }
 

@@ -171,10 +171,7 @@ pub fn chained_tlvs(tlvs: &[crate::record::Tlv]) -> bool {
                 && (t.value.get(8..10) == Some(VERSION_V6.to_le_bytes().as_slice())
                     || t.value.get(8..10) == Some(VERSION_V8.to_le_bytes().as_slice())
                     || (t.value.get(8..10) == Some(VERSION_V9.to_le_bytes().as_slice())
-                        && t
-                            .value
-                            .get(FIXED)
-                            .is_some_and(|s| s & SECTION_CHAIN != 0))))
+                        && t.value.get(FIXED).is_some_and(|s| s & SECTION_CHAIN != 0))))
     })
 }
 /// The most chunks of one body: one ASSEMBLY root page's entries (`manifest::MAX_PAGE_ENTRIES`).
@@ -609,7 +606,9 @@ impl ObjectMetaV1 {
         let sha256 = match (self.sha256, v9) {
             (Some(d), _) => d,
             (None, true) => [0; 32],
-            (None, false) => return Err(FormatError::LengthOverflow("OBJECT_META digest needs v9")),
+            (None, false) => {
+                return Err(FormatError::LengthOverflow("OBJECT_META digest needs v9"));
+            }
         };
         // a tag set rides v2 only: a v1 value has no tag section, so its tags would be lost on decode
         if !self.tags.is_empty() && self.audit.is_none() {
@@ -1255,7 +1254,10 @@ mod tests {
             assert!(ObjectMetaV1::decode(&w).is_err(), "carrier {bad}");
         }
         m.carrier_is_object = false;
-        assert!(m.encode_v8().is_err(), "a 2-sync value must list its records");
+        assert!(
+            m.encode_v8().is_err(),
+            "a 2-sync value must list its records"
+        );
     }
 
     /// The tag section of `v` (a value of [`meta`] with `tags` and no metadata entries change), located from the
@@ -1487,7 +1489,10 @@ mod tests {
         );
         let mut no_audit = m.clone();
         no_audit.audit = None;
-        assert!(no_audit.encode_v8().is_err(), "a part needs v3's audit fields");
+        assert!(
+            no_audit.encode_v8().is_err(),
+            "a part needs v3's audit fields"
+        );
         let mut short = v;
         short.truncate(FIXED + 10);
         assert!(
@@ -1594,7 +1599,11 @@ mod tests {
 
     /// `m` encoded in its entries' form: the writer's encoder for CRC entries, the tests' legacy one for SHA-256.
     fn enc(m: &ObjectMetaV1, crc: bool) -> Result<Vec<u8>, FormatError> {
-        if crc { m.encode_v8() } else { m.encode_legacy() }
+        if crc {
+            m.encode_v8()
+        } else {
+            m.encode_legacy()
+        }
     }
 
     fn enc_link(l: &ChunkLink, crc: bool) -> Result<Vec<u8>, FormatError> {
@@ -2338,7 +2347,9 @@ mod tests {
         assert_eq!(no_sha.sha256, None);
         assert_eq!(unhex(V9_ONE_SYNC_NO_SHA)[112..144], [0u8; 32]);
         assert_eq!(
-            ObjectMetaV1::decode(&unhex(V9_ONE_SYNC)).expect("decodes").sha256,
+            ObjectMetaV1::decode(&unhex(V9_ONE_SYNC))
+                .expect("decodes")
+                .sha256,
             Some([8; 32])
         );
         // a v9 digest of all zeros is a digest (flag set), never read as absent
@@ -2346,7 +2357,10 @@ mod tests {
         zero.sha256 = Some([0; 32]);
         let v = zero.encode().expect("encodes");
         assert_eq!(v[FIXED], SECTION_WHOLE_SHA);
-        assert_eq!(ObjectMetaV1::decode(&v).expect("decodes").sha256, Some([0; 32]));
+        assert_eq!(
+            ObjectMetaV1::decode(&v).expect("decodes").sha256,
+            Some([0; 32])
+        );
     }
 
     /// q143 = B DENY: a v9 value whose whole-SHA flag is clear but whose 32 `sha256` bytes are not all zero is
@@ -2388,7 +2402,10 @@ mod tests {
         assert!(ObjectMetaV1::decode(&w).is_err());
         let mut w = unhex(V9_CHAINED);
         w[FIXED] &= !SECTION_CHAIN;
-        assert!(ObjectMetaV1::decode(&w).is_err(), "a chained value without its chain bit");
+        assert!(
+            ObjectMetaV1::decode(&w).is_err(),
+            "a chained value without its chain bit"
+        );
     }
 
     /// q143 = B: the writer emits v9 only. PRESERVE: every form encodes as version 9, and a chained v9 carrier is

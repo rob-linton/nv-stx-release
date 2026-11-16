@@ -79,7 +79,11 @@ fn s627_shared_windows_store_the_same_records_as_copied_windows() {
         assert_eq!(s.batches, c.batches, "window {window}: the batches (syncs)");
         assert_eq!(r_shared.receipts(), r_copied.receipts(), "window {window}");
         assert_eq!(r_shared.logical_length(), r_copied.logical_length());
-        assert_eq!(hex(r_shared.sha256().expect("whole digest")), SHA256_BODY_12295, "window {window}");
+        assert_eq!(
+            hex(r_shared.sha256().expect("whole digest")),
+            SHA256_BODY_12295,
+            "window {window}"
+        );
         // the shared session wrote through the gathered call only, the copied one through the flat call only
         assert_eq!(
             (s.flat_calls(), c.gathered_calls),

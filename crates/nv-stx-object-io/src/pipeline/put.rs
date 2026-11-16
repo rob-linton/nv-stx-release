@@ -457,15 +457,14 @@ impl PutReady {
         permit_digest: &[u8; 32],
     ) -> Option<PermitVerdict> {
         // SEAM-05 INV-IO-19: the worker matches its own length and digest, never the permit's word for them
-        (permit_actual_len == self.logical_length && self.sha256.as_ref() == Some(permit_digest)).then_some(
-            PermitVerdict {
+        (permit_actual_len == self.logical_length && self.sha256.as_ref() == Some(permit_digest))
+            .then_some(PermitVerdict {
                 commit_id,
                 permit_id,
                 actual_len: self.logical_length,
                 digest: self.sha256,
                 matched: Matched::Sha256,
-            },
-        )
+            })
     }
 
     /// (WP-D2-05 slice 1) The S3 ETag of an inline body this session ingested, computed over its own bytes (SEAM-07
@@ -1057,8 +1056,7 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         let inline = u64::try_from(INLINE_PAYLOAD_MAX).unwrap_or(u64::MAX);
         #[cfg(feature = "ec-provisional")]
         let stripe = self.ec.as_ref().map_or(0, |e| {
-            ec_session::data_members(e)
-                .saturating_mul(nv_stx_format::record::MAX_RECORD_PAYLOAD)
+            ec_session::data_members(e).saturating_mul(nv_stx_format::record::MAX_RECORD_PAYLOAD)
         });
         #[cfg(not(feature = "ec-provisional"))]
         let stripe = 0;

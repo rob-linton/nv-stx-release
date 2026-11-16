@@ -262,7 +262,8 @@ pub(crate) fn complete_early(
     if receipt.record_id != ids.record_id {
         return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
     }
-    let Ok((ready, verdict)) = PutReady::recovered(req.commit_id, page_len, Some(sha256), receipt) else {
+    let Ok((ready, verdict)) = PutReady::recovered(req.commit_id, page_len, Some(sha256), receipt)
+    else {
         return EarlyComplete::Answer(Err(super::put::commit_ambiguous(req.commit_id)));
     };
     let n = COMPLETE_EARLY

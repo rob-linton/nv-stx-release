@@ -444,7 +444,11 @@ impl ReplayPort for Md {
             job.put.key.as_bytes().to_vec(),
             *job.put.generation.as_bytes(),
             *job.commit_id.as_bytes(),
-            *job.verdict.digest().expect("digest").first_chunk::<16>().unwrap(),
+            *job.verdict
+                .digest()
+                .expect("digest")
+                .first_chunk::<16>()
+                .unwrap(),
         ));
         self.audit.borrow_mut().push((
             *job.audit_event_id.as_bytes(),

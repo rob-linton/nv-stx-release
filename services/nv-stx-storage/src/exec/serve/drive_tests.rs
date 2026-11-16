@@ -1002,7 +1002,8 @@ async fn q79_s3_a_flipped_earlier_record_byte_on_disk_is_loss() {
         chain: None,
     };
     let value = meta.encode().unwrap();
-    assert_eq!(value.get(8..10), Some(&[7u8, 0][..]), "the writer's v7");
+    // q143 = B: the writer's v9 (v7's carrier-2 shape, whole SHA flag set)
+    assert_eq!(value.get(8..10), Some(&[9u8, 0][..]), "the writer's v9");
     let carrier_id = RecordId::from_bytes([0xF9; 16]).unwrap();
     let r = held.write(carrier_id, Some(value)).await.unwrap();
     ready.push_deferred_receipt(r).unwrap();

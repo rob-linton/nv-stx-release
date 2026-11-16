@@ -195,6 +195,10 @@ mod chain_tests;
 #[path = "put_resume_tests.rs"]
 mod resume_tests;
 
+// q143 = B: the whole-body SHA-256 opt-in (bounded sessions, field 21, the matched verdict)
+#[path = "put_digest_tests.rs"]
+mod digest_tests;
+
 struct Counter(u8);
 impl RecordIds for Counter {
     fn record_id(&mut self) -> Result<RecordId, NvStxError> {
@@ -1379,7 +1383,12 @@ async fn preserve_complete_then_get_round_trip() {
         let ready = s.finish().unwrap();
         let commit_id = CommitId::from_bytes([0x31 + n; 16]).unwrap();
         let v = ready
-            .verdict(commit_id, [0x5A; 16], p.len() as u64, ready.sha256().expect("whole digest"))
+            .verdict(
+                commit_id,
+                [0x5A; 16],
+                p.len() as u64,
+                ready.sha256().expect("whole digest"),
+            )
             .unwrap();
         let etag = format!("\"{}\"", hex(Md5::digest(p).as_slice())).into_bytes();
         let staged = PublishRequest {
@@ -1800,7 +1809,12 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     block_on(s.write(&b, &mut ids)).unwrap();
     let ready = s.finish().unwrap();
     let v = ready
-        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256().expect("whole digest"))
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            b.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     assert_eq!(chunks.len(), 2);
@@ -1928,7 +1942,12 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
     block_on(s.write(&b, &mut fresh)).unwrap();
     let again = s.finish().unwrap();
     let v2 = again
-        .verdict(restart_commit, [0x5A; 16], b.len() as u64, again.sha256().expect("whole digest"))
+        .verdict(
+            restart_commit,
+            [0x5A; 16],
+            b.len() as u64,
+            again.sha256().expect("whole digest"),
+        )
         .unwrap();
     let restart_chunks = chunk_ids_at(2, 0x10);
     let out = block_on(publish(
@@ -2012,7 +2031,12 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
     s.write(&old, &mut ids).await.unwrap();
     let ready = s.finish().unwrap();
     let v = ready
-        .verdict(commit(), [0x5A; 16], old.len() as u64, ready.sha256().expect("whole digest"))
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            old.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks = chunk_ids(2);
     md.0.lock().unwrap().ambiguous_on.insert(2);
@@ -2051,7 +2075,12 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
     }
     let ready2 = s.finish().unwrap();
     let v2 = ready2
-        .verdict(commit2, [0x5A; 16], new.len() as u64, ready2.sha256().expect("whole digest"))
+        .verdict(
+            commit2,
+            [0x5A; 16],
+            new.len() as u64,
+            ready2.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks2 = chunk_ids_at(2, 0x10);
     let out = publish(
@@ -2152,7 +2181,12 @@ fn deny_chunk_identities_that_do_not_fit() {
     block_on(s.write(&b, &mut ids)).unwrap();
     let ready = s.finish().unwrap();
     let v = ready
-        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256().expect("whole digest"))
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            b.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let two = chunk_ids(2);
     let mut reused = chunk_ids(2);
@@ -2312,7 +2346,12 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
     block_on(s.write(&b, &mut ids)).unwrap();
     let ready = s.finish().unwrap();
     let v = ready
-        .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256().expect("whole digest"))
+        .verdict(
+            commit(),
+            [0x5A; 16],
+            b.len() as u64,
+            ready.sha256().expect("whole digest"),
+        )
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     let req = || PublishRequest {
@@ -3451,7 +3490,11 @@ fn preserve_sealed_put_writes_every_record_sealed_with_its_key_tlvs() {
             }
         }
         let r = s.finish().unwrap();
-        assert_eq!(hex(r.sha256().expect("whole digest")), SHA256_BODY_12295, "shared={shared}");
+        assert_eq!(
+            hex(r.sha256().expect("whole digest")),
+            SHA256_BODY_12295,
+            "shared={shared}"
+        );
         assert_eq!(*calls.lock().unwrap(), 4, "shared={shared}");
         let w = st.0.lock().unwrap();
         assert_eq!(w.gathered_calls, 0, "shared={shared}");

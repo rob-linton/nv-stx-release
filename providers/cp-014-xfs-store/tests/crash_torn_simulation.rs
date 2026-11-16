@@ -220,7 +220,11 @@ fn meta(n: u64, len: usize) -> ObjectMetaV1 {
         user_metadata: Vec::new(),
         tags: Vec::new(),
         records: Vec::new(),
-        audit: None,
+        // the codec writes v9 only (q143 = B), which carries the audit fields
+        audit: Some(nv_stx_format::object_meta::MetaAudit {
+            request_id: test_id(0x52, n),
+            audit_event_id: test_id(0x45, n),
+        }),
         part: None,
         complete: None,
         earlier: Vec::new(),
