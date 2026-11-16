@@ -6885,6 +6885,7 @@ mod bed_rerun {
                         &mem,
                         &CompleteRequest {
                             expected_head: None,
+                            if_none_match_any: false,
                             ctx: &c,
                             bucket,
                             key: &key,
@@ -7168,13 +7169,8 @@ mod bed_rerun {
                         storage_format: STORAGE_FORMAT_V2,
                     }),
                     |a| {
-                        let (store, scope, ec, stripe) = route_wiring_auth(
-                            &bed,
-                            &a.ctx,
-                            a.placement,
-                            true,
-                            Some(Arc::clone(&auth)),
-                        );
+                        let (store, scope, ec, stripe) =
+                            route_wiring_auth(&bed, &a.ctx, a.placement, true, Some(&auth));
                         Wiring {
                             store,
                             scope,
@@ -7973,6 +7969,7 @@ mod bed_rerun {
                     &mem,
                     &CompleteRequest {
                         expected_head: None,
+                        if_none_match_any: false,
                         ctx: &c,
                         bucket,
                         key: &key,
@@ -8054,9 +8051,9 @@ mod bed_rerun {
                     .expect("the bed arm asks may_try_one_sync");
                 assert!(
                     arm[gate..].starts_with(
-                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some(),\n        )"
+                        "may_try_one_sync(\n            self.host.bench.as_ref().is_some_and(|b| b.object_meta()),\n            self.host.pre_publish.is_some(),\n            expected_head.is_some() || t.if_none_match_any,\n        )"
                     ),
-                    "the bed arm passes the Complete's pin to the gate"
+                    "the bed arm passes the Complete's pin and its If-None-Match to the gate"
                 );
                 assert!(
                     gate < arm
@@ -8077,6 +8074,7 @@ mod bed_rerun {
                 }];
                 let req = |commit: u8, pin| CompleteRequest {
                     expected_head: Some(pin),
+                    if_none_match_any: false,
                     ctx: &c,
                     bucket,
                     key: &key,

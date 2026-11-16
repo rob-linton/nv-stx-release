@@ -30,10 +30,16 @@ mod config_apply;
 
 /// S1.18 step 6: the cluster session check of `agent.mgmt.cluster` against a stand-in storage SCC role.
 mod cluster;
+/// S1.6 task 5: the node diagnostics, the facts the other routes report in one bounded list (SEAM-17 §3.12).
+mod diagnostics;
+/// S1.6 task 5: the node storage discoveries over the storage SCC.
+mod discoveries;
 /// S1.6 task 5 group 1: node reservations, the agent's log and the event stream (SEAM-17 owner rulings G1-R1..R9).
 mod g1;
 /// S1.6 task 5 group 2: the node inventory and the support bundle (SEAM-17 owner rulings G2-R1..R5).
 mod g2;
+/// S1.6 task 5: the node platform baseline from the admitted preset (SEAM-26 §3.10).
+mod platform_baseline;
 
 const PW: &str = "correct horse battery staple";
 const SOURCE: [u8; 5] = [4, 192, 0, 2, 7];
@@ -996,8 +1002,12 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
     // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
-    // 67 = GET /v1/system/plugin-installations, the installation list (66 + 1)
-    assert_eq!(ops.len(), 67, "the routes this host serves: {ops:?}");
+    // 67 = S1.6 task 5's POST /v1/system/config/validate (66 + 1)
+    // 68 = S1.6 task 5's GET /v1/system/nodes/{node_id}/storage-discoveries (67 + 1)
+    // 69 = S1.6 task 5's GET /v1/system/nodes/{node_id}/platform-baseline (68 + 1)
+    // 70 = S1.6 task 5's GET /v1/system/diagnostics (69 + 1)
+    // 71 = GET /v1/system/plugin-installations, the installation list (70 + 1)
+    assert_eq!(ops.len(), 71, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1048,7 +1058,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 12 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (11 + 1)
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
-    assert_eq!(dispatch.len(), 13, "the ProductDispatch rows: {dispatch:?}");
+    // 15 since S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin),
+    // the same cluster-only shape
+    assert_eq!(dispatch.len(), 15, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
