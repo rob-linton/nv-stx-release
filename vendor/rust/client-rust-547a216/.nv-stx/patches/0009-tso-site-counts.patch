@@ -1,0 +1,163 @@
+nv-stx patch 0009 (lane nv-stx2, XO GO of 15 Nov 2026, S6.28 q126 M1: which call asks PD for a timestamp, measured
+before any TSO lever): a counter pd_tso_site_total{site, thread} in the process-default prometheus registry, one
+increment per client call that requests a PD timestamp (current_timestamp, so every begin_*; a pessimistic lock
+round's for_update_ts; the 2PC commit timestamp; resolve_locks, check_txn_status and txn_not_found), labelled with
+the asking thread's name less its trailing digits. Measurement only: nothing reads it inside the client. Per call,
+where pd_request_total{type="get_timestamp"} counts per attempt, so the embedding process reports the difference.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/src/stats.rs b/src/stats.rs
+index 9f4bd1052..9b1546ea3 100644
+--- a/src/stats.rs
++++ b/src/stats.rs
+@@ -73,6 +73,25 @@ pub fn pd_stats(cmd: &'static str) -> RequestStats {
+     )
+ }
+ 
++/// nv-stx patch 0009 (S6.28 q126 M1, measurement only): one PD timestamp request at `site` (the client call that asked
++/// for it), counted with the asking thread's name (trailing digits and separators dropped, at most 32 characters, so the
++/// label set stays small). Counted per call: a retried call counts once here and once per attempt in
++/// `pd_request_total{type="get_timestamp"}`, so the difference is the retries plus any path no site covers.
++pub fn tso_site(site: &'static str) {
++    let t = std::thread::current();
++    let name = t
++        .name()
++        .unwrap_or("unnamed")
++        .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '-' | '_' | '#' | ' '));
++    let class: String = if name.is_empty() { "unnamed" } else { name }
++        .chars()
++        .take(32)
++        .collect();
++    PD_TSO_SITE_COUNTER_VEC
++        .with_label_values(&[site, class.as_str()])
++        .inc();
++}
++
+ #[allow(dead_code)]
+ pub fn observe_tso_batch(batch_size: usize) {
+     PD_TSO_BATCH_SIZE_HISTOGRAM.observe(batch_size as f64);
+@@ -127,6 +146,12 @@ lazy_static::lazy_static! {
+         &["type"]
+     )
+     .unwrap();
++    static ref PD_TSO_SITE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
++        "pd_tso_site_total",
++        "PD timestamp requests by client call site and asking thread (nv-stx patch 0009)",
++        &["site", "thread"]
++    )
++    .unwrap();
+     static ref PD_TSO_BATCH_SIZE_HISTOGRAM: Histogram = register_histogram!(
+         "pd_tso_batch_size",
+         "Bucketed histogram of TSO request batch size"
+@@ -141,3 +166,47 @@ fn duration_to_sec(d: Duration) -> f64 {
+     // In most cases, we can't have so large Duration, so here just panic if overflow now.
+     d.as_secs() as f64 + (nanos / 1_000_000_000.0)
+ }
++
++#[cfg(test)]
++mod nvstx_tso_site_tests {
++    // nv-stx patch 0009: the counter lands in the process-default registry under the label names the embedding
++    // process reads (site, thread), with the thread's trailing digits and separators dropped
++    fn count(site: &str, thread: &str) -> u64 {
++        prometheus::gather()
++            .iter()
++            .filter(|f| f.get_name() == "pd_tso_site_total")
++            .flat_map(|f| f.get_metric().iter())
++            .filter(|m| {
++                let l = |n: &str| {
++                    m.get_label()
++                        .iter()
++                        .find(|x| x.get_name() == n)
++                        .map(|x| x.get_value().to_owned())
++                };
++                l("site").as_deref() == Some(site) && l("thread").as_deref() == Some(thread)
++            })
++            .map(|m| m.get_counter().get_value() as u64)
++            .sum()
++    }
++
++    #[test]
++    fn a_site_counts_per_call_under_the_asking_threads_class() {
++        std::thread::Builder::new()
++            .name("bench-publish-12".into())
++            .spawn(|| {
++                super::tso_site("nvstx_test_site");
++                super::tso_site("nvstx_test_site");
++            })
++            .unwrap()
++            .join()
++            .unwrap();
++        std::thread::Builder::new()
++            .name("4242".into())
++            .spawn(|| super::tso_site("nvstx_test_site"))
++            .unwrap()
++            .join()
++            .unwrap();
++        assert_eq!(count("nvstx_test_site", "bench-publish"), 2);
++        assert_eq!(count("nvstx_test_site", "unnamed"), 1);
++    }
++}
+diff --git a/src/transaction/client.rs b/src/transaction/client.rs
+index ffd27d01f..879a578af 100644
+--- a/src/transaction/client.rs
++++ b/src/transaction/client.rs
+@@ -248,6 +248,7 @@ impl Client {
+     /// # });
+     /// ```
+     pub async fn current_timestamp(&self) -> Result<Timestamp> {
++        crate::stats::tso_site("current_timestamp"); // nv-stx patch 0009: begin_* and direct callers
+         self.pd.clone().get_timestamp().await
+     }
+ 
+diff --git a/src/transaction/lock.rs b/src/transaction/lock.rs
+index 5b4c47001..ced4fad26 100644
+--- a/src/transaction/lock.rs
++++ b/src/transaction/lock.rs
+@@ -86,6 +86,7 @@ pub async fn resolve_locks(
+ ) -> Result<Vec<kvrpcpb::LockInfo> /* live_locks */> {
+     debug!("resolving locks");
+     reject_shared_locks(&locks)?;
++    crate::stats::tso_site("resolve_locks"); // nv-stx patch 0009
+     let ts = pd_client.clone().get_timestamp().await?;
+     let caller_start_ts = timestamp.version();
+     let current_ts = ts.version();
+@@ -677,6 +678,7 @@ impl LockResolver {
+             Err(err) => return Err(err),
+         };
+ 
++        crate::stats::tso_site("check_txn_status"); // nv-stx patch 0009
+         let current = pd_client.clone().get_timestamp().await?;
+         status.check_ttl(current);
+         let res = Arc::new(status);
+@@ -770,6 +772,7 @@ impl LockResolver {
+             {
+                 Ok(status) => return Ok(status),
+                 Err(Error::TxnNotFound(txn_not_found)) => {
++                    crate::stats::tso_site("txn_not_found"); // nv-stx patch 0009
+                     let current = pd_client.clone().get_timestamp().await?;
+                     if lock_until_expired_ms(lock.lock_version, lock.lock_ttl, current) <= 0 {
+                         warn!(
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index bebdcd3f4..ec6cc5751 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -947,7 +947,10 @@ impl<PdC: PdClient> Transaction<PdC> {
+         // pushed first, so every later request (the caller's retry included) takes a fresh timestamp, as upstream.
+         let for_update_ts = match &self.options.kind {
+             TransactionKind::Pessimistic(t) if t.version() == 0 => self.timestamp.clone(),
+-            _ => self.rpc.clone().get_timestamp().await?,
++            _ => {
++                crate::stats::tso_site("lock_for_update"); // nv-stx patch 0009
++                self.rpc.clone().get_timestamp().await?
++            }
+         };
+         self.options.push_for_update_ts(for_update_ts.clone());
+         let request = new_pessimistic_lock_request(
+@@ -1744,6 +1747,7 @@ impl<PdC: PdClient> Committer<PdC> {
+             self.start_version.version()
+         );
+         let primary_key = self.primary_key.clone().into_iter();
++        crate::stats::tso_site("commit_ts"); // nv-stx patch 0009
+         let commit_version = self.rpc.clone().get_timestamp().await?;
+         let req = new_commit_request(
+             primary_key,
