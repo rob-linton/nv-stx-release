@@ -919,7 +919,7 @@ impl KmsSession {
     }
 
     /// The grant answers `req` on this session, and is not stale. Material is accepted only where the call carries it
-    /// (`material_ok`: the `IssueDekBatch` answer).
+    /// (`material_ok`: the `IssueDekBatch` and `acquire_working_key` answers).
     fn check_grant(
         &mut self,
         req: &LeaseRequest,
