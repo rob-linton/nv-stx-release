@@ -20,8 +20,12 @@
 //!   only from a converged family.
 //!
 //! Between the move and the delete the moved producers sit in two records, which `assign_cache::RecordAcceptance`
-//! refuses to load (fail closed, every append refused) until the delete lands, normally within one round. Every round
-//! is bounded ([`OWN_ROUNDS`]); a family that is still racing after it is `MD_CONFLICT`, and the caller asks again.
+//! refuses to load as producers (fail closed, every append refused) until the delete lands, normally within one round.
+//! A convergence cut short (a kill, a store error, the host's budget, [`OWN_ROUNDS`] running out) leaves that state
+//! behind; the cache still answers membership from the ServiceAssignment half alone, so the next `OwnMeterProducer`
+//! ask reaches this function, which reads the records itself (never the cache) and finishes the convergence (pilot
+//! review HIGH). Every round is bounded ([`OWN_ROUNDS`]); a family that is still racing after it is `MD_CONFLICT`, and
+//! the caller asks again.
 // SEAM-18 OD-TEL-20: (XO ruling (c), 17 November 2026) the signed catalog has no node placement on this branch, so the
 // cluster holds ONE TelemetryAssignment shard (site_rack `cluster`); per-rack shards wait for catalog placement
 
@@ -173,8 +177,9 @@ async fn converge<S: AssignmentStore + ?Sized>(
 ) -> Result<(), MdError> {
     let mut merged = winner.body.producers.clone();
     for p in &loser.body.producers {
-        // SEAM-03 INV-MD-61: (SEAM-18 §3.18 "disjoint") a producer the winner already records keeps the winner's ID;
-        // an ID the winner already uses is never recorded twice
+        // SEAM-03 INV-MD-61: (SEAM-18 §3.18 "disjoint") a producer the winner already records keeps the winner's ID,
+        // the same ID or a different one (the loser's is dropped; an lb answered the loser's ID is refused on append
+        // and asks again); an ID the winner already uses is never recorded twice
         let taken = merged
             .iter()
             .any(|q| slot(q) == slot(p) || q.producer_id == p.producer_id);

@@ -552,9 +552,11 @@ mod own_meter_producer {
         accept: Arc<RecordAcceptance<MemAssignments>>,
         issuer: &Arc<Issuer>,
     ) -> Fx<'a> {
+        let mem = Mem::default();
+        plant_stripe(&mem, NS);
         bare(fx).with_meter(MeterPorts {
             log: Arc::new(MemLog {
-                mem: Mem::default(),
+                mem,
                 calls: AtomicUsize::new(0),
                 salt: AtomicU8::new(1),
             }),
@@ -702,5 +704,119 @@ mod own_meter_producer {
                 err::ERR_FEATURE_DISABLED
             );
         }
+    }
+
+    /// One `CLUSTER_SITE_RACK` record under shard `shard` holding `producers` as (node, id) at (LbRelay, 0).
+    fn seed_cluster(m: &MemAssignments, shard: u8, producers: &[(u8, u8)]) {
+        let id = nv_stx_metadata::records::telemetry_assignment::TelemetryAssignmentKey {
+            site_rack: crate::own_producer::CLUSTER_SITE_RACK.to_vec(),
+            shard: ShardId::from_bytes([shard; 16]).unwrap(),
+        };
+        let ps = producers
+            .iter()
+            .map(|(n, p)| {
+                nv_stx_metadata::records::telemetry_assignment::Producer::new(
+                    &node(*n),
+                    1,
+                    0,
+                    &producer(*p),
+                )
+            })
+            .collect();
+        block(crate::infra_assign::put_telemetry_assignment(
+            m, &id, ps, None,
+        ))
+        .unwrap();
+    }
+
+    /// The method-7 append of lb 0x4C's checkpoint for namespace 0x22 under producer 0x4D at index 0.
+    fn append_4d(a: &Fx<'_>) -> Result<Vec<u8>, NvStxError> {
+        crate::bucket_admin::tests::block_on(a.serve_meta(
+            &lb(0x4C),
+            method::APPEND_METER_CHECKPOINT,
+            &body(NS),
+        ))
+        .map(|z| z.to_vec())
+        .map_err(|e| match e {
+            ServeMetaError::Failed(e) => e,
+            ServeMetaError::MethodUnsupported => panic!("method 7 is a C2 method"),
+        })
+    }
+
+    /// (Pilot review HIGH) A convergence cut short between its move and its delete leaves producer 0x4D (lb 0x4C) in
+    /// both cluster records, W (shard 0x10) and L (0x20). The cache refuses the producers (method 7 stays refused) but
+    /// still answers membership, so the lb's next OwnMeterProducer ask converges the family: one record, W, still
+    /// holding 0x4D; the next refresh loads and the append commits.
+    #[test]
+    fn s421_high_a_half_finished_convergence_is_finished_by_the_next_ask() {
+        let fx = fixture();
+        let (m, accept) = world(false);
+        seed_cluster(&m, 0x10, &[(0x4C, 0x4D)]);
+        seed_cluster(&m, 0x20, &[(0x4C, 0x4D)]);
+        // the cache: producers not loaded, membership kept
+        assert_eq!(
+            block(accept.refresh()).unwrap_err().code(),
+            nv_stx_errors::md::MD_VALUE_MALFORMED
+        );
+        assert!(accept.is_ingress_member(&node(0x4C)));
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), None);
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, Arc::clone(&accept), &issuer);
+        // DENY: method 7 while the 0x11 half is not loaded
+        assert_eq!(
+            append_4d(&a).unwrap_err().code(),
+            bil::BIL_EVIDENCE_REJECTED
+        );
+        // ALLOW: method 14 reaches the records and converges them, answering the producer it already has
+        let answer = decode_own_meter_producer_answer(
+            &own(&a, &lb(0x4C), &encode_own_meter_producer()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer.producer_id, producer(0x4D));
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
+        let r = records(&m);
+        assert_eq!(r.len(), 1, "the loser is deleted: {r:?}");
+        assert_eq!(r[0].2, vec![(node(0x4C), 1, 0, producer(0x4D))]);
+        // the next refresh loads both halves, and the append under 0x4D commits
+        block(accept.refresh()).unwrap();
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), Some(producer(0x4D)));
+        assert_eq!(
+            super::answer(&append_4d(&a).unwrap()),
+            AppendMeterCheckpointResult::Committed { commit_order: 1 }
+        );
+    }
+
+    /// (Pilot review HIGH) The different-ids variant: two racing creates recorded lb 0x4C under 0x4D in W (shard 0x10,
+    /// the smaller key) and under 0x63 in L (shard 0x20), and L also holds lb 0x41's 0x62. The next ask keeps W's id for
+    /// 0x4C, drops L's, moves 0x41's producer into W and deletes L; the cache then loads and answers W's id.
+    #[test]
+    fn s421_high_different_ids_for_one_node_converge_on_the_winners() {
+        let fx = fixture();
+        let (m, accept) = world(false);
+        seed_cluster(&m, 0x10, &[(0x4C, 0x4D)]);
+        seed_cluster(&m, 0x20, &[(0x4C, 0x63), (0x41, 0x62)]);
+        assert!(block(accept.refresh()).is_err());
+        assert!(accept.is_ingress_member(&node(0x4C)));
+        let issuer = Arc::new(Issuer::default());
+        let a = with_producers(&fx, &m, Arc::clone(&accept), &issuer);
+        let answer = decode_own_meter_producer_answer(
+            &own(&a, &lb(0x4C), &encode_own_meter_producer()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(answer.producer_id, producer(0x4D), "the winner record's id");
+        let r = records(&m);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].1, 2, "one move into W");
+        assert_eq!(
+            r[0].2,
+            vec![
+                (node(0x4C), 1, 0, producer(0x4D)),
+                (node(0x41), 1, 0, producer(0x62))
+            ]
+        );
+        block(accept.refresh()).unwrap();
+        assert_eq!(accept.producer_of(&node(0x4C), 1, 0), Some(producer(0x4D)));
+        assert_eq!(accept.producer_of(&node(0x41), 1, 0), Some(producer(0x62)));
+        assert_eq!(issuer.draws.load(Ordering::SeqCst), 0, "nothing minted");
     }
 }
