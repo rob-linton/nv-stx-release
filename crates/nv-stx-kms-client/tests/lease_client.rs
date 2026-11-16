@@ -727,17 +727,28 @@ fn allow_acquire_within_the_deadline_gives_a_live_lease() {
     assert_eq!(lease.remaining(c.now()), Duration::from_secs(599));
 }
 
-/// The mode whose grant carries a working key is refused before any request: no locked arena yet (OD-KEY-07).
+/// S4.12b C2b-1: a mode-1 request is built for a purpose that leases a working key (ALLOW), and refused before any
+/// request for one that leases none, `key-record-verify` (DENY): public only, so no working key exists to land.
 #[test]
-fn leased_working_key_is_refused_before_a_request() {
-    let r = LeaseRequest::new(
-        domain(),
-        KeySelector::CurrentForWrite,
-        KeyOps::WRAP,
-        ReleaseMode::LeasedWorkingKey,
-        600_000,
+fn leased_working_key_needs_a_purpose_with_a_working_key() {
+    let mode1 = |purpose| {
+        let d = domain();
+        let security_domain = (!KeyPurpose::is_namespace_wide(purpose))
+            .then(|| d.security_domain())
+            .flatten();
+        LeaseRequest::new(
+            KeyDomain::new(*d.scope(), security_domain, purpose).unwrap(),
+            KeySelector::CurrentForWrite,
+            KeyOps::WRAP,
+            ReleaseMode::LeasedWorkingKey,
+            600_000,
+        )
+    };
+    assert!(mode1(KeyPurpose::ManifestAuth).is_ok());
+    assert_eq!(
+        mode1(KeyPurpose::KeyRecordVerify).err(),
+        Some(KeyError::ModeNotSupported)
     );
-    assert_eq!(r.err(), Some(KeyError::ModeNotSupported));
 }
 
 /// The client mints every request ID (no caller-supplied ID exists), so two requests never share one: the only way
