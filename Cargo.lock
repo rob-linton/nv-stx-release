@@ -2310,6 +2310,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-billing",
  "nv-stx-errors",
  "nv-stx-format",
  "nv-stx-identity",
