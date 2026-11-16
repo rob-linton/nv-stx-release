@@ -747,7 +747,7 @@ async fn stage_revoke<T: GuardedTxn>(txn: &mut T, req: &RevokeRequest) -> Result
         );
         return Ok(Staged::Done(Revoke::Refused));
     }
-    // SEAM-14 §6 (nv-stx7's condition 2): a row already revoked by a logout is the loser's answer, nothing written; any
+    // §6 (SEAM-14; nv-stx7's condition 2): a row already revoked by a logout is the loser's answer, nothing written; any
     // other non-Active row (another reason, Expired) is never overwritten and its reason never replaced
     if s.state == STATE_REVOKED && s.revoke_reason == REVOKE_LOGOUT {
         return Ok(Staged::Done(Revoke::AlreadyRevoked));

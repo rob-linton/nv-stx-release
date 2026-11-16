@@ -2112,7 +2112,7 @@ async fn cluster_logout(
             );
             Answer::NoContent
         }
-        // SEAM-14 §6 (the AUZ_TOKEN_INVALID / AUZ_TOKEN_EXPIRED / AUZ_SESSION_REVOKED row, 401): a session revoked since
+        // §6 (SEAM-14; the AUZ_TOKEN_INVALID / AUZ_TOKEN_EXPIRED / AUZ_SESSION_REVOKED row, 401): a session revoked since
         // the verify (a concurrent logout won the compare-and-set, or an ambiguous commit storage settled as revoked)
         // answers what the verify gives a revoked token, with no write and no audit (nv-stx7's condition 2)
         Ok(Revoked::AlreadyRevoked) => Answer::Unauthenticated(auz::AUZ_SESSION_REVOKED),
