@@ -346,6 +346,11 @@ def validate(ev):
         live_ok(r["importer"], c1, "source.importer")
     else:
         raise Reject("Invalid(source)")
+    # S2.12 (SEAM-17 §3.18.7): an imported SSH/OS action is reconciled from os (1) or ssh (2) at its original time
+    if ev.get("kind_code") == K_OS_ACTION_RECONCILED:
+        r = src.get("reconciled")
+        need(r is not None and r.get("original_source", 0) in (1, 2) and r.get("original_unix_ns", 0) > 0,
+             "source.reconciled")
     ac = ev.get("actor")
     if ac is None:
         raise Reject("Missing(actor)")
@@ -536,6 +541,17 @@ def validate_member(name, m):
         need(id16(m.get("upgrade_id", b"")), "details.upgrade_id")
         need(len(m.get("from_digest", b"")) == 32, "details.from_digest")
         need(len(m.get("to_digest", b"")) == 32, "details.to_digest")
+    elif name == "dev_os_action_reconciled":
+        # S2.12 (SEAM-17 §3.18.7): the session, the action, the command, its exit and the 0x0043 body's digest and length
+        common_ok(m.get("common"))
+        need(id16(m.get("dev_session", b"")), "details.dev_session")
+        need(m.get("action", 0) in (1, 2), "details.action")
+        c = m.get("command", "").encode()
+        need(1 <= len(c) <= 256 and all(0x20 <= b <= 0x7e for b in c), "details.command")
+        x = m.get("exit_code")
+        need(x is None or -(1 << 31) <= x < (1 << 31), "details.exit_code")
+        need(len(m.get("evidence_sha256", b"")) == 32, "details.evidence_sha256")
+        need(1 <= m.get("evidence_len", 0) <= 16384, "details.evidence_len")
     elif name == "mgt_trust_updated":
         common_ok(m.get("common"))
         f, t = m.get("from_generation", 0), m.get("to_generation", 0)
@@ -1122,6 +1138,8 @@ K_DEVICE_UPDATED, K_JOB_CREATED = 0x000B001B, 0x000B001C
 K_DEV_SESSION_CREATED, K_DEV_SESSION_OPERATION, K_STORE_RECOVERED = 0x000B001D, 0x000B001E, 0x000B001F
 K_ENROLLMENT_MISMATCH, K_ENROLLMENT_EXPIRED = 0x000B0020, 0x000B0021
 K_DEV_SESSION_FAULT = 0x000B0022  # S2.13: con.dev_session.fault (nv-stx3's condition 4)
+# S2.12: dev.os_action.reconciled (XO register, 15 November 2026), audit_code 110 (XO 15 Nov 22:1x)
+K_OS_ACTION_RECONCILED, LOCAL_EXTERNAL_EVIDENCE = 0x000A000C, 110
 DEV_SESSIONS_FAULTS_CREATE, DEV_SESSIONS_FAULTS_REMOVE = 91, 92
 DEVICE_AUTHORIZATIONS_CREATE, DEVICE_AUTHORIZATIONS_APPROVE = 56, 57
 DEVICE_AUTHORIZATIONS_DENY, DEVICE_AUTHORIZATIONS_REDEEM = 58, 59
@@ -1989,6 +2007,28 @@ def goldens():
                                                      "failpoint": "mgt.journal.after_persist_before_reply",
                                                      "node_id": NODE}})
         g[name] = ev
+    # S2.12 (SEAM-17 §3.18.7): one SSH/OS evidence item imported on agent.admin.local by node-root; the source is
+    # Reconciled (the action's own time, the agent as the importer), occurred_unix_ns the import time; the target the
+    # development session; action 110; no request ID; the 0x0043 body named by its SHA-256 and length. An ssh restart
+    # with its exit status in production, then an os inspect with no exit status in development
+    for n, name, orig, act, cmd, exit_code, mode in (
+            (90, "kind-dev-os-action-reconciled", 2, 2, "systemctl restart nv-stx-agent", 0, {"production": {}}),
+            (91, "dev-os-action-reconciled-os-inspect", 1, 1, "journalctl -u nv-stx-agent -n 200", None,
+             {"development": {"epoch": 2, "signature_policy": 2}})):
+        ev = base(n, K_OS_ACTION_RECONCILED)
+        ev.update(source={"reconciled": {"original_source": orig, "original_unix_ns": T0 - 3_600_000_000_000,
+                                         "importer": {"node_id": NODE, "service": "agent"}}},
+                  actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_EXTERNAL_EVIDENCE, request_id=b"",
+                  claim_class=3, mode=mode,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "development_session",
+                          "resource_id": DEV_SESSION},
+                  details={"dev_os_action_reconciled": {"common": common("local.audit.external_evidence.create"),
+                                                        "dev_session": DEV_SESSION, "action": act, "command": cmd,
+                                                        "exit_code": exit_code, "evidence_sha256": bytes([0x33] * 32),
+                                                        "evidence_len": 1234}})
+        if exit_code is None:
+            ev["details"]["dev_os_action_reconciled"].pop("exit_code")
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -2371,6 +2411,19 @@ def refusals(g):
              bytes(16))):
         mutate(f"refuse-con-{n}", pair, f"Invalid(details.{field})",
                lambda e, member=member, field=field, value=value: e["details"][member].update({field: value}))
+    # S2.12: dev.os_action.reconciled's details bounds and its reconciled source (os or ssh, a non-zero original time)
+    for n, field, value in (("session-zero", "dev_session", bytes(16)), ("action-three", "action", 3),
+                            ("command-control", "command", "ls\n"), ("command-long", "command", "a" * 257),
+                            ("exit-wide", "exit_code", 1 << 31), ("sha-short", "evidence_sha256", b"\x01" * 31),
+                            ("len-zero", "evidence_len", 0), ("len-over", "evidence_len", 16385)):
+        mutate(f"refuse-os-action-{n}", "kind-dev-os-action-reconciled", f"Invalid(details.{field})",
+               lambda e, field=field, value=value: e["details"]["dev_os_action_reconciled"].update({field: value}))
+    mutate("refuse-os-action-live-source", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e.update(source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-os-action-console-source", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e["source"]["reconciled"].update(original_source=3))
+    mutate("refuse-os-action-time-zero", "kind-dev-os-action-reconciled", "Invalid(source.reconciled)",
+           lambda e: e["source"]["reconciled"].update(original_unix_ns=0))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
