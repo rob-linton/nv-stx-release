@@ -130,7 +130,7 @@ async fn read_cluster_membership(
     read_membership_keyed(body, async |key| {
         use nv_stx_metadata::records::cluster_membership::encode_cluster_membership;
         match authority
-            .bed_cluster_membership()
+            .cluster_membership()
             .await
             .map_err(ServeMetaError::Failed)?
         {
