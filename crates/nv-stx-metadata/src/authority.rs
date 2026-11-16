@@ -2786,6 +2786,21 @@ impl ReadSetKey for BackupStateKey {
     }
 }
 
+/// (S4.18 reclaim floor) A namespace's BackupState rows are read as one range, `ScopedRange::lead_byte(0x03)`: the
+/// reclaimer's floor (SEAM-24 §3.12) is over every policy of the namespace.
+impl ScanKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-07: a row of another 0xB0 kind is never parsed as a BackupState key
+        if r.byte()? != BACKUP_KIND_STATE {
+            return Err(MdCodecError::KeyMalformed("not a BackupState 0x03 key").into());
+        }
+        let policy = nv_stx_types::id::BackupPolicyId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("policy_id is not a BackupPolicyId"))?;
+        Ok(Self { policy })
+    }
+}
+
 /// Checkpoint key (SEAM-24 §3.3): `(kind 0x04, id = checkpoint_id)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CheckpointKey {

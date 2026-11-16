@@ -44,6 +44,7 @@
 //! resolves a commit within its lock TTL, far below the 1 hour default grace).
 use super::gc_handoff::Handoff;
 use super::manifest_walk::{Descent, Next};
+use super::quota::tso_ms;
 use aws_lc_rs::digest::SHA256;
 use nv_stx_encoded_store::store::{
     EncodedStore, RelocateRecord, RelocationPlan, ScannedSegment, SegmentRef, StoreOps, StoreScope,
@@ -55,13 +56,14 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut,
-    MetadataAuthority, MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey,
-    ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxConsumerKey,
-    PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose, TxnOptions,
-    VersionReleaseRowKey, Versioned, commit_placed,
+    BACKUP_KIND_STATE, BucketRecordKey, GuardedTxn, MAX_MUTATIONS, MAX_OUTBOX_READ, MAX_SCAN_READ,
+    ManifestPageKey, MarkerPut, MetadataAuthority, MetadataScope, MultipartPartKey,
+    MultipartUploadKey, ObjectHeadKey, ObjectTagsKey, ObjectVersionKey, ObjectVersionOrderKey,
+    OutboxConsumerKey, PublicationMarkerKey, RecordDirectoryKey, RecordOwnerKey, ScopePurpose,
+    ScopedRange, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::backup_state::{BackupState, KIND_FULL};
 use nv_stx_metadata::records::multipart::{
     HELD_ATTEMPT_REPLACED, HELD_ATTEMPT_STAGED_PAGES, HeldAttempt, MAX_HELD_ATTEMPTS,
     MultipartPart, MultipartUpload, UploadState,
@@ -516,10 +518,115 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// SEAM-24 §3.12 (INV-BAK-05): the namespace's backup reclaim floor. No backup policy exists in DEV-0, so there is no
-/// floor and every row is admitted; the hook is where the policy's floor will come from.
-fn reclaim_floor(_scope: &MetadataScope) -> Option<u64> {
-    None
+/// SEAM-24 §3.12 (S4.18): how far below a backup barrier's PD time the reclaim floor sits. A retirement is stamped with
+/// this node's wall clock (`retiring_since_ts`, [`flip`]) and a barrier `T` is a PD TSO, two clock domains, so the
+/// floor is `tso_ms(T) − margin`, never `+`: a record retired up to this long before `T` by a clock that runs behind
+/// PD's is still kept. 5 minutes, the cluster's default maximum clock skew (`DEFAULT_MAX_CLOCK_SKEW_S`). The cost of a
+/// wide margin is small: only records retired in the margin before `T` wait for the ticket to close. The stamp is not
+/// minted from the TSO instead: the retiring transaction's start TSO precedes its commit, so it is not an upper bound
+/// on when the record became unreachable to a reader at `T`, and the reclamation delay compares the stamp with this
+/// node's clock.
+pub const RECLAIM_FLOOR_SKEW_MARGIN_MS: u64 = 5 * 60 * 1_000;
+
+/// Where a pass takes its reclaim floor from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FloorSource {
+    /// The product: [`read_reclaim_floor`] in the pass's own transaction.
+    Read,
+    /// A floor the caller states (the tests).
+    #[cfg_attr(not(test), allow(dead_code))] // stated by the tests only
+    Given(Option<u64>),
+}
+
+/// SEAM-24 §3.12 (S4.18): the namespace's backup reclaim floor, read in `txn`, the pass's own transaction, so a plan and
+/// its apply each read their own and never carry one across (SEAM-05 INV-IO-33).
+///
+/// The rows that pin (the SEAM-05 owner's rule F4, 17 November 2026), over every BackupState `0xB0` kind `0x03` row of
+/// the namespace (one per policy):
+/// - its open ticket, Full or Incremental, at the ticket's barrier `T`;
+/// - its accepted barrier only while an incremental chain can read from it: an open ticket that is not Full builds on
+///   its `prev` and pins `prev`'s barrier too. v1 stores Full tickets only (the body refuses another kind), so there is
+///   no incremental chain and an accepted barrier does not pin: the next Full takes its own snapshot.
+///
+/// The floor is the least `tso_ms(T) − RECLAIM_FLOOR_SKEW_MARGIN_MS` over the pins; `None` with no pin (no BackupState
+/// row, or none with an open ticket).
+///
+/// # Errors
+/// The read's (a failed or timed-out scan, a row that does not decode); and, while a ticket pins, `ERR_INTERNAL` when
+/// this node's clock `now_ms` is behind the transaction's TSO by more than the margin, so its retirement stamps cannot
+/// be compared with `T`. Either way the caller reclaims nothing this pass, never treating the error as no floor.
+// SEAM-24 INV-BAK-05: the rows that pin are every open ticket and an accepted barrier only under an incremental chain
+async fn read_reclaim_floor<T: GuardedTxn>(
+    txn: &mut T,
+    now_ms: u64,
+) -> Result<Option<u64>, NvStxError> {
+    let pin_at = |ts: u64| tso_ms(ts).saturating_sub(RECLAIM_FLOOR_SKEW_MARGIN_MS);
+    let mut floor: Option<u64> = None;
+    let mut range = ScopedRange::<BackupState>::lead_byte(BACKUP_KIND_STATE);
+    loop {
+        let page = txn.scan(&range, MAX_SCAN_READ).await?;
+        let full = page.len() >= usize::try_from(MAX_SCAN_READ).unwrap_or(usize::MAX);
+        let last = page.last().map(|(k, _)| *k);
+        for (_, row) in page {
+            let Some(open) = row.record.open else {
+                continue;
+            };
+            // a ticket with no barrier (the body refuses one) pins everything: 0
+            let mut pins = vec![open.barrier.as_ref().map_or(0, |b| b.barrier_ts)];
+            if open.kind != KIND_FULL {
+                pins.push(
+                    open.prev
+                        .as_ref()
+                        .and_then(|p| p.barrier.as_ref())
+                        .map_or(0, |b| b.barrier_ts),
+                );
+            }
+            for ts in pins {
+                let at = pin_at(ts);
+                floor = Some(floor.map_or(at, |f| f.min(at)));
+            }
+        }
+        match last {
+            Some(k) if full => {
+                range = ScopedRange::<BackupState>::lead_byte(BACKUP_KIND_STATE).after(k);
+            }
+            _ => break,
+        }
+    }
+    let pd_ms = tso_ms(txn.start_ts());
+    if floor.is_some() && now_ms.saturating_add(RECLAIM_FLOOR_SKEW_MARGIN_MS) < pd_ms {
+        tracing::warn!(
+            now_ms,
+            pd_ms,
+            margin_ms = RECLAIM_FLOOR_SKEW_MARGIN_MS,
+            origin = ORIGIN,
+            "io.reclaim: this node's clock is behind the TSO by more than the reclaim floor's margin; nothing is reclaimed"
+        );
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    Ok(floor)
+}
+
+/// The pass's floor from `source`, in `txn`. A ParityScrub scope applies nothing (`refuse_scrub`) and its gate admits
+/// no `0xB0` read, so it reads none and takes the least floor, `Some(0)`, which also stops compaction and moved copies.
+async fn pass_floor<T: GuardedTxn>(
+    txn: &mut T,
+    scope: &MetadataScope,
+    source: FloorSource,
+    now_ms: u64,
+) -> Result<Option<u64>, NvStxError> {
+    match source {
+        FloorSource::Given(f) => Ok(f),
+        FloorSource::Read if scope.purpose() == ScopePurpose::ParityScrub => Ok(Some(0)),
+        FloorSource::Read => read_reclaim_floor(txn, now_ms).await.inspect_err(|e| {
+            // SEAM-24 INV-BAK-05: a floor that cannot be read is never no floor: this pass reclaims nothing
+            tracing::warn!(
+                code = %e.code(),
+                origin = ORIGIN,
+                "io.reclaim: the backup reclaim floor could not be read; nothing is reclaimed this pass"
+            );
+        }),
+    }
 }
 
 /// A `Retiring` row whose retirement is at least `delay_ms` old at `now_ms` and at or below the reclaim floor.
@@ -2371,14 +2478,23 @@ pub async fn plan_pass_from<M: MetadataAuthority, S: EncodedStore>(
     compact: bool,
     scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
-    let floor = reclaim_floor(scope);
     plan_pass_floored(
-        md, store, scope, read, now_ms, delay_ms, orphans, compact, floor, scrub_from,
+        md,
+        store,
+        scope,
+        read,
+        now_ms,
+        delay_ms,
+        orphans,
+        compact,
+        FloorSource::Read,
+        scrub_from,
     )
     .await
 }
 
-/// [`plan_pass`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+/// [`plan_pass`] under the reclaim floor from `source` (tests state one; the product reads [`read_reclaim_floor`] in
+/// the plan's transaction).
 #[allow(clippy::too_many_arguments)] // plan_pass's inputs plus the floor and the scrub cursor
 pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
@@ -2389,13 +2505,9 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
     compact: bool,
-    floor: Option<u64>,
+    source: FloorSource,
     scrub_from: usize,
 ) -> Result<SweepPlan, NvStxError> {
-    // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
-    // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
-    // is taken (S4.4 slice 1; SEAM-05 INV-IO-41)
-    let compact = compact && floor.is_none();
     // S6.28 P3 measurement (XO GO of 13 November 2026): the scan's cost per pass, logged below
     let scan_started = std::time::Instant::now();
     let segments: Vec<ScannedSegment> = store.scan_segments(read).await?;
@@ -2405,6 +2517,18 @@ pub(crate) async fn plan_pass_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    // SEAM-24 INV-BAK-05: the plan reads the floor in its own transaction; a failed read plans nothing (fail closed)
+    let floor = match pass_floor(&mut txn, scope, source, now_ms).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    // SEAM-24 INV-BAK-05: a moved copy and a compaction source carry no retirement time to compare with the floor, so
+    // while a floor exists (an unfinished checkpoint may read the old locator) nothing is compacted and no moved copy
+    // is taken (S4.4 slice 1; SEAM-05 INV-IO-41)
+    let compact = compact && floor.is_none();
     let mut out = Vec::new();
     let mut compacts = Vec::new();
     let mut budget = COMPACT_READS_PER_PASS;
@@ -2619,7 +2743,6 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
     orphans: Option<Orphans<'_>>,
 ) -> Result<bool, NvStxError> {
     refuse_scrub(scope)?;
-    let floor = reclaim_floor(scope);
     apply_sweep_floored(
         md,
         store,
@@ -2629,12 +2752,13 @@ pub async fn apply_sweep<M: MetadataAuthority, S: EncodedStore>(
         now_ms,
         delay_ms,
         orphans,
-        floor,
+        FloorSource::Read,
     )
     .await
 }
 
-/// [`apply_sweep`] under the reclaim floor `floor` (tests inject one; the product reads [`reclaim_floor`]).
+/// [`apply_sweep`] under the reclaim floor from `source` (tests state one; the product re-reads
+/// [`read_reclaim_floor`] in the apply's own transaction, never the plan's floor).
 #[allow(clippy::too_many_arguments)] // apply_sweep's inputs plus the floor
 pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     md: &M,
@@ -2645,7 +2769,7 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     now_ms: u64,
     delay_ms: u64,
     orphans: Option<Orphans<'_>>,
-    floor: Option<u64>,
+    source: FloorSource,
 ) -> Result<bool, NvStxError> {
     if dead_segment.leases.len() != dead_segment.records.len() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -2653,6 +2777,15 @@ pub(crate) async fn apply_sweep_floored<M: MetadataAuthority, S: EncodedStore>(
     let mut txn = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    // SEAM-05 INV-IO-33: the floor is re-read here, before any unlink, so a backup ticket opened since the plan wins;
+    // SEAM-24 INV-BAK-05: a failed read unlinks nothing
+    let floor = match pass_floor(&mut txn, scope, source, now_ms).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
     for (r, lease) in dead_segment.records.iter().zip(&dead_segment.leases) {
         // SEAM-05 INV-IO-33: every row is locked and rechecked in the transaction that stays open while the segment
         // goes, so none can return to Protected between the check and the unlink. An orphan's absent row is locked

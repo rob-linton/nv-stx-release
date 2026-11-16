@@ -3360,7 +3360,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             DELAY,
             None,
             true,
-            floor,
+            FloorSource::Given(floor),
             0,
         ))
         .unwrap()
@@ -3398,7 +3398,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             DELAY,
             Some(o),
             true,
-            floor,
+            FloorSource::Given(floor),
             0,
         ))
         .unwrap()
@@ -3427,7 +3427,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             t + GRACE,
             DELAY,
             Some(o),
-            floor
+            FloorSource::Given(floor)
         ))
         .unwrap(),
         "DENY: a floor that appeared after the plan refuses the due proposal under the lock"
@@ -3446,7 +3446,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             t + GRACE,
             DELAY,
             Some(o),
-            None
+            FloorSource::Given(None)
         ))
         .unwrap(),
         "ALLOW: the stale copy's segment is unlinked"
@@ -3859,4 +3859,270 @@ fn s412b_r1e_consecutive_passes_scrub_consecutive_windows() {
         "fewer than 8: all of them, every pass"
     );
     assert_eq!(scrub_window(&[], 7), (Vec::new(), 0), "none: nothing");
+}
+
+// ---- S4.18 the backup reclaim floor (SEAM-24 §3.12, INV-BAK-05), read from the namespace's BackupState rows
+
+/// A PD TSO at physical milliseconds `ms` (logical 0).
+const fn tso_at(ms: u64) -> u64 {
+    ms << 18
+}
+
+fn barrier_at(ms: u64) -> nv_stx_metadata::records::backup_state::BarrierBody {
+    nv_stx_metadata::records::backup_state::BarrierBody {
+        barrier_ts: tso_at(ms),
+        partitions: 1,
+        last_order: vec![0],
+    }
+}
+
+/// Writes policy `p`'s BackupState row: with `accepted_ms`, an accepted Full at that barrier; with `open_ms`, an open
+/// Full ticket at that barrier (its predecessor the accepted one).
+fn backup_state(
+    md: &Mem,
+    ctx: &RequestContext,
+    p: u8,
+    accepted_ms: Option<u64>,
+    open_ms: Option<u64>,
+) {
+    use nv_stx_metadata::records::backup_state::{AcceptedRefBody, ENCRYPTION_NONE, TicketBody};
+    let accepted = accepted_ms.map(|ms| AcceptedRefBody {
+        seq: 1,
+        barrier: Some(barrier_at(ms)),
+        manifest_digest: vec![0xD9; 32],
+        accepted_commit_ts: tso_at(ms) + 1,
+    });
+    let seq = if accepted.is_some() { 2 } else { 1 };
+    let open = open_ms.map(|ms| TicketBody {
+        attempt: vec![0xBA; 16],
+        checkpoint_id: vec![0xC4; 16],
+        policy_generation: 1,
+        repository_id: vec![0xB2; 16],
+        seq,
+        kind: KIND_FULL,
+        base_seq: seq,
+        barrier: Some(barrier_at(ms)),
+        prev: accepted.clone(),
+        snapshot_lease: vec![0x5E; 16],
+        builder_fence: 1,
+        encryption: ENCRYPTION_NONE,
+        expires_at_tso_ms: ms + 60_000,
+        profile_version: 0,
+        provider_profile_generation: 0,
+    });
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([p; 16]).unwrap();
+    raw_put(
+        md,
+        ctx,
+        &nv_stx_metadata::authority::BackupStateKey { policy },
+        &BackupState {
+            policy_id: vec![p; 16],
+            accepted,
+            open,
+            builder_fence: 1,
+        },
+    );
+}
+
+/// The 0x41 record (retired at [`RETIRED_AT`], storage clock) alone in segment 1, the plan and apply time, and the
+/// segment's proposal as a plan with no floor makes it.
+fn floor_case() -> (
+    std::sync::Arc<RequestContext>,
+    Mem,
+    FakeStore,
+    u64,
+    DeadSegment,
+) {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let store = FakeStore {
+        segments: vec![segment(1, &[record_of(0x41)], true)],
+        ..FakeStore::default()
+    };
+    let proposal = DeadSegment {
+        segment: SegmentRef {
+            segment_id: [1; 16],
+            segment_generation: 1,
+        },
+        records: vec![record_of(0x41)],
+        leases: vec![lease(0x41)],
+    };
+    (ctx, md, store, RETIRED_AT + DELAY, proposal)
+}
+
+/// S4.18 F4/F5 (SEAM-24 INV-BAK-05): an open backup ticket at `T` keeps every record retired after
+/// `tso_ms(T) − RECLAIM_FLOOR_SKEW_MARGIN_MS`, and only those.
+/// - DENY: a ticket whose `T` is before the retirement keeps it, and so does one whose `T` is after it by less than the
+///   margin (the two clocks); neither the plan nor an apply of a proposal made with no floor unlinks it. With two
+///   policies, the lower floor holds.
+/// - ALLOW: a ticket whose `T` is a full margin after the retirement admits it (planned and unlinked); and an accepted
+///   checkpoint with no open ticket does not pin (v1 has no incremental chain to read from it).
+///
+/// Falsifier: with the stub floor (`None`) every DENY case is unlinked; with `+` margin the second DENY case is.
+#[test]
+fn s418_a_record_retired_after_the_floor_is_kept_and_one_retired_before_it_is_reclaimed() {
+    let scope_of = |ctx: &RequestContext| maintenance(ctx);
+    let (read, rc) = (store_scope(StoreOps::READ), store_scope(StoreOps::RECLAIM));
+    let margin = RECLAIM_FLOOR_SKEW_MARGIN_MS;
+    for (what, states) in [
+        (
+            "T before the retirement",
+            vec![(None, Some(RETIRED_AT - 1))],
+        ),
+        (
+            "T after the retirement, inside the margin",
+            vec![(None, Some(RETIRED_AT + margin - 1))],
+        ),
+        (
+            "two policies, the lower floor holds",
+            vec![
+                (None, Some(RETIRED_AT + 10 * margin)),
+                (None, Some(RETIRED_AT + margin - 1)),
+            ],
+        ),
+    ] {
+        let (ctx, md, store, now, proposal) = floor_case();
+        for (i, (acc, open)) in states.into_iter().enumerate() {
+            backup_state(&md, &ctx, 0xB1 + u8::try_from(i).unwrap(), acc, open);
+        }
+        let scope = scope_of(&ctx);
+        let plan = block_on(plan_sweep(&md, &store, &scope, &read, now, DELAY, None)).unwrap();
+        assert!(plan.is_empty(), "DENY ({what}): not planned");
+        assert!(
+            !block_on(apply_sweep(
+                &md, &store, &scope, &rc, &proposal, now, DELAY, None
+            ))
+            .unwrap(),
+            "DENY ({what}): a proposal is refused under the lock"
+        );
+        assert!(
+            store.reclaimed.lock().unwrap().is_empty(),
+            "DENY ({what}): nothing unlinked"
+        );
+    }
+    for (what, acc, open) in [
+        (
+            "T a full margin after the retirement",
+            None,
+            Some(RETIRED_AT + margin),
+        ),
+        (
+            "an accepted checkpoint, no open ticket",
+            Some(RETIRED_AT - 1),
+            None,
+        ),
+    ] {
+        let (ctx, md, store, now, proposal) = floor_case();
+        backup_state(&md, &ctx, 0xB1, acc, open);
+        let scope = scope_of(&ctx);
+        let plan = block_on(plan_sweep(&md, &store, &scope, &read, now, DELAY, None)).unwrap();
+        assert_eq!(plan, vec![proposal.clone()], "ALLOW ({what}): planned");
+        assert!(
+            block_on(apply_sweep(
+                &md, &store, &scope, &rc, &plan[0], now, DELAY, None
+            ))
+            .unwrap(),
+            "ALLOW ({what}): unlinked"
+        );
+        assert_eq!(
+            *store.reclaimed.lock().unwrap(),
+            vec![(proposal.segment, vec![record_of(0x41)])]
+        );
+    }
+}
+
+/// S4.18 F2/F5 (SEAM-24 INV-BAK-05): a BackupState read that fails reclaims nothing this pass, never read as "no
+/// floor". DENY: a row that does not decode fails the plan and the apply of a proposal made before it appeared;
+/// and a node clock behind the TSO by more than the margin, with a ticket pinning, does too. ALLOW: the same proposal
+/// with the bad row gone and the clocks agreeing is unlinked.
+///
+/// Falsifier: mapping the read's error to `None` unlinks the segment in the DENY cases.
+#[test]
+fn s418_a_failed_backup_state_read_reclaims_nothing() {
+    let (read, rc) = (store_scope(StoreOps::READ), store_scope(StoreOps::RECLAIM));
+    let (ctx, md, store, now, proposal) = floor_case();
+    let scope = maintenance(&ctx);
+    let bad = nv_stx_metadata::authority::BackupStateKey {
+        policy: nv_stx_types::id::BackupPolicyId::from_bytes([0xB9; 16]).unwrap(),
+    }
+    .encode(&object_io(&ctx))
+    .unwrap();
+    md.0.lock()
+        .unwrap()
+        .rows
+        .insert(bad.clone(), (vec![0xFF, 0xFF, 0xFF], 1));
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, now, DELAY, None)).is_err(),
+        "DENY: a failed read plans nothing"
+    );
+    assert!(
+        block_on(apply_sweep(
+            &md, &store, &scope, &rc, &proposal, now, DELAY, None
+        ))
+        .is_err(),
+        "DENY: a failed read applies nothing"
+    );
+    md.0.lock().unwrap().rows.remove(&bad);
+    // a ticket whose floor would admit the record, read by a node whose clock is a margin and more behind the TSO
+    backup_state(
+        &md,
+        &ctx,
+        0xB1,
+        None,
+        Some(RETIRED_AT + 10 * RECLAIM_FLOOR_SKEW_MARGIN_MS),
+    );
+    md.0.lock().unwrap().tso_ms = now + RECLAIM_FLOOR_SKEW_MARGIN_MS + 1;
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, now, DELAY, None)).is_err(),
+        "DENY: a node clock behind the TSO plans nothing"
+    );
+    assert!(
+        block_on(apply_sweep(
+            &md, &store, &scope, &rc, &proposal, now, DELAY, None
+        ))
+        .is_err(),
+        "DENY: a node clock behind the TSO applies nothing"
+    );
+    assert!(
+        store.reclaimed.lock().unwrap().is_empty(),
+        "nothing unlinked"
+    );
+    md.0.lock().unwrap().tso_ms = now;
+    assert!(
+        block_on(apply_sweep(
+            &md, &store, &scope, &rc, &proposal, now, DELAY, None
+        ))
+        .unwrap(),
+        "ALLOW: read, and the floor admits it"
+    );
+}
+
+/// S4.18 F3/F5 (SEAM-05 INV-IO-33, SEAM-24 INV-BAK-05): the apply re-reads the floor in its own transaction, never the
+/// plan's. A plan made with no BackupState row proposes the segment; then a backup ticket opens.
+/// - DENY: its `T` is at the retirement, so the floor (`T` less the margin) is below it: the apply refuses, nothing is
+///   unlinked.
+/// - ALLOW: its `T` is a full margin after the retirement: the apply unlinks.
+///
+/// Falsifier: an apply that used the plan's floor (`None`) unlinks in the DENY case.
+#[test]
+fn s418_a_ticket_opened_between_the_plan_and_the_apply_keeps_the_row() {
+    let (read, rc) = (store_scope(StoreOps::READ), store_scope(StoreOps::RECLAIM));
+    for (open_ms, kept) in [
+        (RETIRED_AT, true),
+        (RETIRED_AT + RECLAIM_FLOOR_SKEW_MARGIN_MS, false),
+    ] {
+        let (ctx, md, store, now, proposal) = floor_case();
+        let scope = maintenance(&ctx);
+        let plan = block_on(plan_sweep(&md, &store, &scope, &read, now, DELAY, None)).unwrap();
+        assert_eq!(plan, vec![proposal], "no ticket at the plan: proposed");
+        backup_state(&md, &ctx, 0xB1, None, Some(open_ms));
+        let unlinked = block_on(apply_sweep(
+            &md, &store, &scope, &rc, &plan[0], now, DELAY, None,
+        ))
+        .unwrap();
+        assert_eq!(unlinked, !kept, "T at {open_ms}: kept {kept}");
+        assert_eq!(store.reclaimed.lock().unwrap().is_empty(), kept);
+        assert_eq!(state(&md, &ctx, record_of(0x41)), ProtectionState::Retiring);
+    }
 }
