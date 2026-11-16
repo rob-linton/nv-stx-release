@@ -41,17 +41,31 @@ fn ds() -> ArtifactDigest {
 
 /// The storage launcher's helper port: records every request and answers `Executed`, except an `ActivateGeneration`
 /// while `refuse_activation` is set (refused, as the helper refuses a generation conflict) and the next
-/// `silent_launches` token-bearing launches (no result).
+/// `silent_launches` token-bearing launches (no result). `on_launch`, when set, runs once inside the next
+/// token-bearing launch, before it is answered (a request arriving while that launch is in flight).
 #[derive(Default)]
 struct RolePort {
     seen: Mutex<Vec<HelperRequest>>,
     refuse_activation: AtomicBool,
     silent_launches: AtomicU32,
+    on_launch: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 impl HelperPort for RolePort {
     fn submit(&self, req: &HelperRequest) -> Answered {
         self.seen.lock().unwrap().push(req.clone());
+        if matches!(
+            &req.action,
+            HelperAction::UnitControl {
+                instance_token: Some(_),
+                ..
+            }
+        ) {
+            let hook = self.on_launch.lock().unwrap().take();
+            if let Some(mut f) = hook {
+                f();
+            }
+        }
         match &req.action {
             HelperAction::ActivateGeneration { .. }
                 if self.refuse_activation.load(Ordering::SeqCst) =>
@@ -117,6 +131,18 @@ fn storage(
     disk: (Option<ArtifactDigest>, u64),
     release: Option<ArtifactDigest>,
 ) -> Storage {
+    storage_with(h, d, disk, release, true)
+}
+
+/// [`storage`], attached to the packages store only when `attach` (else as `lifecycle::serve` holds it before its
+/// start has returned: `StorageLauncher::run_at_start` attaches it).
+fn storage_with(
+    h: &Arc<ClaimHost>,
+    d: &Path,
+    disk: (Option<ArtifactDigest>, u64),
+    release: Option<ArtifactDigest>,
+    attach: bool,
+) -> Storage {
     let p = h.packages.as_ref().unwrap();
     let state = d.join("agent-state");
     fs::create_dir_all(&state).unwrap();
@@ -143,7 +169,9 @@ fn storage(
         config: None,
         relaunch: Relaunch::with_pause(Duration::from_millis(1)),
     });
-    p.set_storage_launcher(Arc::clone(&launcher));
+    if attach {
+        p.set_storage_launcher(Arc::clone(&launcher));
+    }
     Storage {
         port,
         units,
@@ -591,4 +619,65 @@ fn a_failed_activation_is_never_reported_activated() {
     let (id, _) = plan_and_start(&h, &admin, 7);
     assert_eq!(settled_upgrade(&h, &admin, &id)["state"], "activated");
     assert_eq!(role_records(&h).last().unwrap().1, srec(Active, ds(), 2));
+}
+
+/// Review L1, the boot race: the launcher is attached to the packages store only after its start has returned
+/// (`StorageLauncher::run_at_start`, the order `lifecycle::serve`'s role-launch thread runs). DENY: a data-service plan
+/// made while that start's own launch is in flight (here inside it: the adopted card's restart of A) is refused
+/// `ERR_FAILED_PREREQUISITE`, and nothing of it is journalled or queued: the start's one launch is the only storage
+/// request, and the journal holds only the adopt-on-start record. ALLOW: once the start has returned, the launcher is
+/// attached and the same plan is accepted (201).
+#[test]
+fn an_admission_before_the_start_returns_is_refused_and_nothing_launches() {
+    use ActivationState::Active;
+    let d = tmp("storage-boot-race");
+    stage_releases(&d.0, &[(ArtifactKind::DataService, DS, "1.0.0")]);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let _helper = FakeHelper::start(&d.0, executes);
+    let (_, admin) = tokens(&h);
+    let st = storage_with(&h, &d.0, (Some(A), 0), Some(A), false);
+    let body = plan_body("data-service", &ds().to_string());
+    let seen: Arc<Mutex<Vec<(u16, String)>>> = Arc::default();
+    let (h2, admin2, body2, seen2) = (
+        Arc::clone(&h),
+        admin.clone(),
+        body.clone(),
+        Arc::clone(&seen),
+    );
+    *st.port.on_launch.lock().unwrap() = Some(Box::new(move || {
+        let (s, _, b) = plan(&h2, Some(&admin2), "ik_storage_boot_race_plan_1", &body2);
+        seen2.lock().unwrap().push((s, detail(&b)));
+    }));
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    assert!(p.storage_launcher().is_none());
+    let at = st
+        .launcher
+        .run_at_start(Some(&p), Duration::from_secs(3600));
+    assert_eq!(at, AtStart::Launch(Launched::Held));
+    let during = seen.lock().unwrap().clone();
+    assert_eq!(
+        during.len(),
+        1,
+        "the hook did not run inside the start's launch"
+    );
+    assert_eq!(during[0].1, "ERR_FAILED_PREREQUISITE", "{during:?}");
+    let reqs: Vec<_> = st.requests().iter().map(shape).collect();
+    assert_eq!(reqs.len(), 1, "{reqs:?}");
+    assert_eq!(reqs[0].0, "launch");
+    assert_eq!(reqs[0].2, A);
+    assert_eq!(
+        role_records(&h)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>(),
+        vec![srec(Active, A, 1)]
+    );
+    assert!(
+        su_ops(&h).is_empty(),
+        "the refused plan journalled an operation"
+    );
+    // ALLOW: attached once the start returned
+    assert!(p.storage_launcher().is_some());
+    let (s, _, b) = plan(&h, Some(&admin), "ik_storage_boot_race_plan_2", &body);
+    assert_eq!(s, 201, "{b}");
 }

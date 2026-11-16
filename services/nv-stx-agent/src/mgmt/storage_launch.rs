@@ -12,7 +12,11 @@
 //! - **Reconciliation at start.** The storage records are folded, `roles/storage/{active,generation}` read
 //!   (`crate::release::role_state`), and `role_activation::reconcile` applied as for kms (`role_launch::reconcile_locked`):
 //!   an interrupted `activating` is journalled `active` or `failed`, and the standing `active` record's release is
-//!   launched; `FailClosed` launches nothing.
+//!   launched; `FailClosed` launches nothing. One state is found first (storage admission PR2, review MAJOR): the
+//!   adopted card's first activation interrupted after the link moved to the new release and before the helper wrote
+//!   its `generation` file (`role_launch::interrupted_adoption`). The start asks the helper's `ActivateGeneration`
+//!   again, bound to the `activating` record, which finishes it; then `active` is journalled and the release launched
+//!   ([`StorageLauncher::finish_adoption`]), with no hand step.
 //! - **Adopt-on-start** (the XO's q134, change 1: no operator re-admits a card). A journal with **no** storage record
 //!   and a present `roles/storage/active` naming a verified installed release (the helper's own reader,
 //!   `crate::release::admitted_role_release`: the link, every directory and a regular, root-owned
@@ -41,7 +45,8 @@
 //! - **Activation** ([`StorageLauncher::activate`], `role_launch::activate`): stop, `activating`, the helper's
 //!   `ActivateGeneration { target: Role(Storage) }`, then `active` and the launch, as kms's.
 //! - **First admission without an agent restart** (PR2; the XO's q134). `lifecycle::serve` keeps the launcher in an
-//!   `Arc` and attaches it to the packages store (`PackageHost::set_storage_launcher`), so the data-service service
+//!   `Arc` and, once its start has returned ([`StorageLauncher::run_at_start`]; before then the route has no launcher
+//!   and refuses), attaches it to the packages store (`PackageHost::set_storage_launcher`), so the data-service service
 //!   upgrade (`super::package::service_upgrades`) activates and launches storage in the running agent through
 //!   [`StorageLauncher::admit`]: under the launcher's one operation lock (shared with the start and the relaunch
 //!   ticker, so no two of them ever interleave helper requests or journal writes) it re-reads systemd's view of the
@@ -64,9 +69,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use nv_stx_config::helper::{HelperAction, HelperRequest, LaunchToken, UnitOp};
+use nv_stx_config::helper::{ActivationTarget, HelperAction, HelperRequest, LaunchToken, UnitOp};
 use nv_stx_config::instance_token::InstanceToken;
-use nv_stx_config::role_activation::{ActivationState, Reconcile, RoleActivation};
+use nv_stx_config::role_activation::{ActivationState, Reconcile, RoleActivation, Seen};
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::id::NodeId;
 use nv_stx_types::topology::ServiceRole;
@@ -208,6 +213,9 @@ enum StartDecision {
     NotAdmitted(String),
     /// The reconciliation's (or the adopt-on-start's) row and the standing `active` record's (seq, release), if any.
     Row(Reconcile, Option<(u64, ArtifactDigest)>),
+    /// The adopted link's first activation was interrupted after the link moved (`role_launch::interrupted_adoption`):
+    /// its `activating` record and the expected generation, for the helper to finish.
+    Finish(Seen, u64),
 }
 
 /// The storage card's launcher (module doc).
@@ -250,13 +258,18 @@ impl StorageLauncher {
         self.scc.release();
         let decided = {
             let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
-            match role_launch::reconcile_locked(&mut *j, &STORAGE, &*self.disk) {
-                Ok(Decided::Never) => self.adopt_link_locked(&mut *j),
-                Ok(Decided::Row(row, standing)) => Ok(StartDecision::Row(row, standing)),
+            match role_launch::interrupted_adoption(&*j, &STORAGE, &*self.disk) {
+                Ok(Some((seen, expected))) => Ok(StartDecision::Finish(seen, expected)),
+                Ok(None) => match role_launch::reconcile_locked(&mut *j, &STORAGE, &*self.disk) {
+                    Ok(Decided::Never) => self.adopt_link_locked(&mut *j),
+                    Ok(Decided::Row(row, standing)) => Ok(StartDecision::Row(row, standing)),
+                    Err(why) => Err(why),
+                },
                 Err(why) => Err(why),
             }
         };
         match decided {
+            Ok(StartDecision::Finish(seen, expected)) => self.finish_adoption(&seen, expected),
             Ok(StartDecision::NotAdmitted(why)) => {
                 tracing::warn!(unit = STORAGE_UNIT, reason = %why,
                     "storage launch: no admitted storage release (roles/storage/active); nothing launched, and \
@@ -281,6 +294,65 @@ impl StorageLauncher {
                 tracing::error!(unit = STORAGE_UNIT, reason = %why,
                     "storage launch: the activation state cannot be read; nothing launched");
                 AtStart::Unavailable(why)
+            }
+        }
+    }
+
+    /// Finishes the adopted link's interrupted first activation (module doc, "Reconciliation at start";
+    /// `role_launch::interrupted_adoption`): the helper's `ActivateGeneration` of the `activating` record's release is
+    /// asked again, bound to that record, at the expected generation; the helper writes the missing `generation` file.
+    /// Executed journals `active` and launches the release bound to it. A refusal journals nothing and launches nothing
+    /// (fail closed, logged); no result owes a launch to the relaunch ticker, whose next start asks again.
+    fn finish_adoption(&self, seen: &Seen, expected: u64) -> AtStart {
+        let artifact = seen.record.artifact;
+        let generation = seen.record.generation.get();
+        tracing::warn!(unit = STORAGE_UNIT, f.journal_seq = seen.seq, f.generation = generation, release = %artifact,
+            "storage launch: the adopted link's first activation stopped after the link moved and before its \
+             generation was written; ActivateGeneration is asked again to finish it");
+        let action = HelperAction::ActivateGeneration {
+            target: ActivationTarget::Role(ServiceRole::Storage),
+            artifact,
+            generation: expected,
+        };
+        let answer = match self.request(seen.seq, action) {
+            Ok(r) => self.helper.submit(&r),
+            Err(why) => Answered::NoResult(why),
+        };
+        match answer {
+            Answered::Executed => {
+                let written = {
+                    let mut j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+                    role_launch::append(
+                        &mut *j,
+                        &role_launch::with_state(&seen.record, ActivationState::Active),
+                    )
+                };
+                match written {
+                    Ok(seq) => {
+                        tracing::info!(unit = STORAGE_UNIT, f.journal_seq = seq, f.generation = generation,
+                            release = %artifact, "storage launch: the interrupted activation is finished; active journalled");
+                        AtStart::Reconciled(
+                            Reconcile::JournalActive,
+                            Some(self.launch_retrying(seq, artifact)),
+                        )
+                    }
+                    Err(why) => {
+                        tracing::error!(unit = STORAGE_UNIT, reason = %why,
+                            "storage launch: the activation finished, but active was not journalled; nothing launched");
+                        AtStart::Unavailable(why)
+                    }
+                }
+            }
+            Answered::Refused(code, detail) => {
+                tracing::error!(unit = STORAGE_UNIT, f.journal_seq = seen.seq, code = ?code, detail = %detail,
+                    "storage launch: the helper refused to finish the interrupted activation; nothing journalled or launched");
+                AtStart::Reconciled(Reconcile::FailClosed, None)
+            }
+            Answered::NoResult(why) => {
+                self.relaunch.owed.store(true, Ordering::SeqCst);
+                tracing::error!(unit = STORAGE_UNIT, f.journal_seq = seen.seq, reason = %why,
+                    "storage launch: no helper result for finishing the interrupted activation; the relaunch ticker asks again");
+                AtStart::Reconciled(Reconcile::FailClosed, None)
             }
         }
     }
@@ -532,6 +604,27 @@ impl StorageLauncher {
             "storage launch: an earlier launch had no helper result; the start's reconciliation and launch run again"
         );
         Some(self.start_locked())
+    }
+
+    /// The agent's start of the storage role, run by `lifecycle::serve`'s role-launch thread (module doc, "First
+    /// admission"): [`Self::start`], and only once it has returned is the launcher attached to the packages store, so
+    /// an admission before then is refused `ERR_FAILED_PREREQUISITE` and no route launch lands inside the start's own
+    /// (storage admission PR2, review L1). Then the relaunch ticker every `tick`, and the data-service upgrades an
+    /// earlier process left unsettled, once the start has reconciled their activation.
+    pub(crate) fn run_at_start(
+        self: &Arc<Self>,
+        packages: Option<&Arc<super::package::PackageHost>>,
+        tick: Duration,
+    ) -> AtStart {
+        let at = self.start();
+        if let Some(p) = packages {
+            p.set_storage_launcher(Arc::clone(self));
+        }
+        self.start_relaunches(tick);
+        if let Some(p) = packages {
+            super::package::service_upgrades::resume_activations(p);
+        }
+        at
     }
 
     /// Starts the relaunch ticker: every `tick`, [`Self::relaunch_owed`], on its own thread, while the launcher lives

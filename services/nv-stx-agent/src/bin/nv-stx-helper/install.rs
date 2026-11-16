@@ -98,8 +98,11 @@
 //!    a card whose storage link was written before storage was activated has that link, no `generation` file and,
 //!    since the agent's adopt-on-start, a standing generation-1 `active` record of the release the link names. With
 //!    `n` = 1 and the link naming exactly that record's release, the absent file reads as generation 1, so the
-//!    card's first activation through the route moves it to `g` = 2. Any other link, record or expected generation
-//!    is refused as before, and kms never takes this rule;
+//!    card's first activation through the route moves it to `g` = 2. The link naming this request's release (the
+//!    latest `activating` record's) reads the same way: that first activation was interrupted between the link's
+//!    rename and the generation write, and the agent's next start re-asks this request to finish it
+//!    (`mgmt::role_launch::interrupted_adoption`). Any other link, record or expected generation is refused as
+//!    before, and kms never takes this rule;
 //! 5. `active.tmp` unlinked (never followed), `symlinkat("../../releases/<hex>", active.tmp)`, the directory
 //!    `fsync`ed, renamed over `active`, the directory `fsync`ed;
 //! 6. then `generation` written `g` through `write_atomic` (0444): ruling 2, C3, two files in one order. A crash
@@ -1535,12 +1538,17 @@ pub(crate) fn activate_role(
     let link = read_link(&dir, o)?;
     let target = format!("../../releases/{name}");
     // SEAM-19 INV-DEP-42: the adopted link (module doc; storage only): no generation file, the expected generation 1,
-    // and the link naming exactly the standing generation-1 active record's release read as generation 1
+    // a standing generation-1 active record, and the link naming exactly that record's release (the first activation)
+    // or this request's release, the latest activating record's (that activation interrupted between the link's
+    // rename and the generation write: this re-run finishes it); read as generation 1. Any other link is refused
     let adopted = row.adopts_link
         && expected == 1
         && current.is_none()
         && standing_g1.is_some_and(|a| {
-            link.as_deref() == Some(format!("../../releases/{}", hex(&a.0)).as_str())
+            let names = |d: &ArtifactDigest| {
+                link.as_deref() == Some(format!("../../releases/{}", hex(&d.0)).as_str())
+            };
+            names(a) || names(artifact)
         });
     match (current, link.as_deref()) {
         (Some(g), Some(t)) if g == next && t == target => {

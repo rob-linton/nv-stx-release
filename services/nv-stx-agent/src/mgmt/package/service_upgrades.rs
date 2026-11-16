@@ -51,7 +51,8 @@
 //! **data-service: the storage role's first admission without an agent restart** (storage admission PR2; the XO's
 //! q134, no operator step). The same plan, start and view, with these differences:
 //! - **Who may.** Only a storage card: `lifecycle::serve` attaches the storage launcher to the store
-//!   (`PackageHost::set_storage_launcher`). Only the first admission: nv-stx-storage.service must be reported not
+//!   (`PackageHost::set_storage_launcher`) once the launcher's own start has returned (`StorageLauncher::run_at_start`),
+//!   so no admission's launch lands inside that start's. Only the first admission: nv-stx-storage.service must be reported not
 //!   active (`StorageLauncher::first_admission`, systemd's view). Without a launcher, or with the unit active or its
 //!   state unknown, the plan and the start are `ERR_FAILED_PREREQUISITE` after the replay and staged-artifact checks
 //!   and before any journal write ([`storage_gate`]): nothing is journalled or queued, and a running storage is never
@@ -251,7 +252,8 @@ fn kind_refusal(kind: ArtifactKind) -> Option<Refusal> {
 fn storage_gate(p: &PackageHost) -> Result<(), String> {
     let Some(l) = p.storage_launcher() else {
         return Err(
-            "this node is not a storage card (no storage launcher is attached), so no data-service is admitted here"
+            "no storage launcher is attached (not a storage card, or the agent's start of storage has not returned \
+             yet), so no data-service is admitted now"
                 .to_owned(),
         );
     };

@@ -1019,19 +1019,17 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             relaunch: mgmt::storage_launch::Relaunch::default(),
         })
     });
-    match (&storage_launcher, &packages) {
-        (Some(l), Some(p)) => p.set_storage_launcher(std::sync::Arc::clone(l)),
-        (None, p) => {
-            tracing::info!(
-                unit = mgmt::storage_launch::STORAGE_UNIT,
-                "storage launch: the storage account is not installed; storage is not launched here"
-            );
-            // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
-            if let Some(p) = p {
-                mgmt::package::service_upgrades::resume_activations(p);
-            }
+    // the launcher is attached to the packages store only after its start returned, in the role-launch thread below
+    // (StorageLauncher::run_at_start; review L1): before then a data-service admission is refused
+    if storage_launcher.is_none() {
+        tracing::info!(
+            unit = mgmt::storage_launch::STORAGE_UNIT,
+            "storage launch: the storage account is not installed; storage is not launched here"
+        );
+        // no launcher will reconcile a storage activation: an unsettled data-service upgrade settles now
+        if let Some(p) = &packages {
+            mgmt::package::service_upgrades::resume_activations(p);
         }
-        (Some(_), None) => {}
     }
     // bed only (sealed feature `bed-probe-root`): a bench host has no helper or systemd, so the bed launcher starts
     // storage with a token and hands the agent the same token in a 0600 file; never both that and a real launch
@@ -1062,6 +1060,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     }
     if kms_launcher.is_some() || storage_launcher.is_some() {
         let storage_packages = packages.clone();
+        let storage_here = storage_launcher.is_some();
         let spawned = std::thread::Builder::new()
             .name("role-launch".into())
             .spawn(move || {
@@ -1070,19 +1069,26 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                     kms_launcher.map(|l| move || drop(l.start())),
                     storage_launcher.map(|l| {
                         move || {
-                            drop(l.start());
-                            // storage admission PR2: an owed launch is retried until a token is held, and a
-                            // data-service upgrade left unsettled settles once the start reconciled its activation
-                            l.start_relaunches(mgmt::storage_launch::RELAUNCH_TICK);
-                            if let Some(p) = &storage_packages {
-                                mgmt::package::service_upgrades::resume_activations(p);
-                            }
+                            // storage admission PR2: the start, then the launcher attached (review L1), the
+                            // relaunch ticker, and the data-service upgrades an earlier process left unsettled
+                            drop(l.run_at_start(
+                                storage_packages.as_ref(),
+                                mgmt::storage_launch::RELAUNCH_TICK,
+                            ));
                         }
                     }),
                 );
             });
         if let Err(e) = spawned {
             tracing::error!(error = %e, "role launch: the launch thread did not start; nothing launched");
+            // no storage launcher is attached, so an unsettled data-service upgrade settles now (failed with the
+            // prerequisite error unless the journal already shows its activation's outcome)
+            if storage_here && let Some(p) = &packages {
+                tracing::error!(
+                    "storage launch: no storage launcher is attached; data-service upgrades are refused until the next agent start"
+                );
+                mgmt::package::service_upgrades::resume_activations(p);
+            }
         }
     } else {
         drop(unit_control);

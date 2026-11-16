@@ -13,7 +13,10 @@
 //!   generation 1 (`super::storage_launch`). For such a role, while its standing `active` record is generation 1 of the
 //!   release the link names, an absent `generation` file reads as that generation 1: the same rule the helper's role
 //!   start applies (`unit_control::current_activation`). kms never: an absent file under a kms link stays a partial
-//!   switch (`FailClosed`).
+//!   switch (`FailClosed`). Such a role's first activation interrupted after the link's rename and before the
+//!   generation write (link at the `activating` record's release, still no file) is found by
+//!   [`interrupted_adoption`] before the reconciliation, and the start re-asks the helper to finish it (storage
+//!   admission PR2).
 //! - **Activation, journal first** ([`activate`]). The role is **stopped first** (the helper's role `Stop`, which needs
 //!   only the compiled row and removes the token file and drop-in): with the unit stopped, systemd's
 //!   `Restart=on-failure` cannot bring up the newly linked release with the old launch's token, and the agent holds no
@@ -194,6 +197,40 @@ fn observed_generation(
             a.record.generation.get() == 1 && observed == Some(&a.record.artifact)
         });
     if adopted { 1 } else { generation }
+}
+
+/// An adopted link's first activation interrupted between the link's rename and the generation write (module doc,
+/// "The adopted link"; storage admission PR2, review MAJOR): for a role that adopts its link, the last record is
+/// `activating`, the standing `active` record is generation 1 (the adopt-on-start record), `roles/<role>/active`
+/// names the `activating` record's release and there is no `generation` file. `role_activation::reconcile` reads
+/// that as neither state and fails closed; this finds it first, so the start asks the helper's `ActivateGeneration`
+/// again (bound to the `activating` record, expected generation 1), which finishes it. Returns that record and the
+/// expected generation; `None` for every other state, and always for kms.
+///
+/// # Errors
+/// [`fold`]'s and the disk reader's.
+pub(crate) fn interrupted_adoption(
+    j: &dyn Journal,
+    spec: &RoleSpec,
+    disk: &dyn RoleDisk,
+) -> Result<Option<(Seen, u64)>, String> {
+    if !spec.adopts_link {
+        return Ok(None);
+    }
+    let Some(f) = fold(j, spec.role)? else {
+        return Ok(None);
+    };
+    let Some(standing) = f.last_active.as_ref() else {
+        return Ok(None);
+    };
+    if f.last.record.state != ActivationState::Activating || standing.record.generation.get() != 1 {
+        return Ok(None);
+    }
+    let (observed, generation) = disk.observe()?;
+    Ok(
+        (generation == 0 && observed == Some(f.last.record.artifact))
+            .then(|| (f.last.clone(), standing.record.generation.get())),
+    )
 }
 
 /// The fold, the disk, the reconcile row and its journal write, under the caller's hold of the journal (module doc,

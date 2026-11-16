@@ -1008,3 +1008,76 @@ fn storage_adopted_link_deny_anything_but_the_adopted_layout() {
         &before,
     );
 }
+
+/// ALLOW (storage admission PR2, review MAJOR): the adopted card's first activation crashes between the link's rename
+/// and the generation write (`AfterLinkRename`): the link names B and there is still no `generation` file, under
+/// `active{A, 1}` then `activating{B, 2}`. The re-run of the same request (expected 1, bound to the `activating`
+/// record) finishes it: the link stays B and generation 2 is written, as the independent reader sees. DENY: the same
+/// layout with the link naming a third release C (neither the standing record's A nor the request's B) is refused and
+/// changes nothing; and kms, crashed the same way after an adopted-style link, is still refused (no `adopts_link`).
+#[test]
+fn storage_adopted_activation_interrupted_after_the_link_is_finished_by_a_rerun() {
+    use ActivationState::{Activating, Active};
+    let b = storage_bed(true);
+    let a = storage_release_salted(&b, b"{\"r\":1}");
+    let d = storage_release_salted(&b, b"{\"r\":2}");
+    link_by_hand(&b, "storage", &a);
+    let j = vec![s_at(4, &a, 1, Active), s_at(5, &d, 2, Activating)];
+    put(&b, &op(1), 5, json!({"role": "storage"}), &d, 1);
+    let crashed = catch_unwind(AssertUnwindSafe(|| {
+        run_with(&b, &j, &mut CrashAt(Failpoint::AfterLinkRename))
+    }));
+    assert!(crashed.is_err(), "the failpoint was never reached");
+    let to_d = Some(format!("../../releases/{}", hex(&d.0)));
+    assert_eq!(s_state(&b), (to_d.clone(), None));
+    put(&b, &op(2), 5, json!({"role": "storage"}), &d, 1);
+    assert_eq!(run_with(&b, &j, &mut NoFailpoints), Ok(Done::Executed));
+    assert_eq!(result(&b, &op(2))["outcome"], "executed");
+    assert_eq!(s_state(&b), (to_d, Some("2\n".to_owned())));
+    assert_eq!(
+        crate::release::admitted_role_release(
+            &ReleaseRoot {
+                root: &b.host.root,
+                root_path: &b.dir,
+                state: &CARD_STATE,
+                owner_uid: b.uid,
+            },
+            ("storage", STORAGE_EP),
+        ),
+        Ok(d)
+    );
+    // DENY: a link to a third release C
+    let b = storage_bed(true);
+    let a = storage_release_salted(&b, b"{\"r\":1}");
+    let d = storage_release_salted(&b, b"{\"r\":2}");
+    let c = storage_release_salted(&b, b"{\"r\":3}");
+    link_by_hand(&b, "storage", &c);
+    let before = s_state(&b);
+    let j = vec![s_at(4, &a, 1, Active), s_at(5, &d, 2, Activating)];
+    put(&b, &op(3), 5, json!({"role": "storage"}), &d, 1);
+    let e = run_with(&b, &j, &mut NoFailpoints).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED", "{}", e.detail);
+    assert!(
+        e.detail
+            .contains("roles/storage/active exists without its generation file"),
+        "{}",
+        e.detail
+    );
+    assert_eq!(s_state(&b), before);
+    // DENY: kms, link already at the request's release, no generation file
+    let b = kms_bed();
+    let a = kms_release(&b, b"{\"r\":1}");
+    let d = kms_release(&b, b"{\"r\":2}");
+    link_by_hand(&b, "kms", &d);
+    let before = (link(&b), generation(&b));
+    let j = vec![at(4, &a, 1, Active), at(5, &d, 2, Activating)];
+    let r = activate(&b, &op(4), 5, &d, 1, &j);
+    refused(
+        &b,
+        &op(4),
+        r,
+        "DEP_HELPER_REFUSED",
+        "roles/kms/active exists without its generation file",
+        &before,
+    );
+}

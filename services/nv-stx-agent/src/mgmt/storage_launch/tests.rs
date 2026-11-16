@@ -1061,12 +1061,15 @@ fn adopt_on_start_through_the_production_readers() {
 /// The start reconciles an interrupted storage activation as kms's start does (ruling 2, C2), the adopted link
 /// included: `activating` completed on disk journals `active` and launches it bound to that record; `activating` with
 /// nothing changed journals `failed` and launches nothing (no earlier record) or relaunches the adopted release bound
-/// to its record (the adopted link reads its absent `generation` file as generation 1); a link switched to the new
-/// release with no `generation` written fails closed: nothing journalled, nothing queued.
+/// to its record (the adopted link reads its absent `generation` file as generation 1); a link switched to a release
+/// that is neither (a third release C) with no `generation` written fails closed: nothing journalled, nothing queued.
+/// The link switched to the activation's own release B is finished instead
+/// (`interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start`).
 #[test]
 fn reconcile_interrupted_storage_activation_at_start() {
     use ActivationState::{Activating, Active, Failed};
     const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    const C: ArtifactDigest = ArtifactDigest([0xc3; 32]);
     // activating{A,1} completed: active journalled at 3, launched bound to it
     let c = card_with(Arc::new(StubRelease(Ok(A))), Ok((Some(A), 1)));
     journal_records(&c.journal, &[srec(Activating, A, 1)]);
@@ -1094,8 +1097,8 @@ fn reconcile_interrupted_storage_activation_at_start() {
     );
     assert_eq!(records(&c.journal)[2], (4, srec(Failed, B, 2)));
     assert_eq!(launches(&c.requests()), [(UnitOp::Restart, 2, A)]);
-    // the adopted A, and the link switched to B with no generation written: fail closed
-    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    // the adopted A, an activation of B, and the link switched to a third release C with no generation: fail closed
+    let c = card_with(Arc::new(StubRelease(Ok(C))), Ok((Some(C), 0)));
     journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
     let (out, logs) = captured(|| c.launcher.start());
     assert_eq!(out, AtStart::Reconciled(Reconcile::FailClosed, None));
@@ -1105,6 +1108,88 @@ fn reconcile_interrupted_storage_activation_at_start() {
     );
     assert_eq!(records(&c.journal).len(), 2);
     assert!(c.requests().is_empty());
+}
+
+/// Storage admission PR2, review MAJOR: the adopted card's first activation of B was interrupted after the link moved
+/// to B and before the helper wrote the `generation` file (journal `active{A, 1}`, `activating{B, 2}`; disk: link B,
+/// no file). ALLOW: the next start, with no hand step, asks the helper's `ActivateGeneration { role: storage }` of B
+/// again (expected generation 1, bound to the `activating` record at seq 3), journals `active{B, 2}` and launches B
+/// bound to it; the SCC holds its token. Kms's launcher is not touched (its spec never adopts a link).
+/// DENY: when the helper refuses that re-run, nothing is journalled and nothing is launched; when it gives no result,
+/// nothing is journalled or launched and a launch is owed, so the relaunch ticker's next look asks again and, once
+/// the helper answers, finishes it.
+#[test]
+fn interrupted_adoption_after_the_link_moved_is_finished_at_the_next_start() {
+    use ActivationState::{Activating, Active};
+    use nv_stx_config::helper::ActivationTarget;
+    const B: ArtifactDigest = ArtifactDigest([0xb2; 32]);
+    let finish = |r: &HelperRequest| {
+        matches!(
+            &r.action,
+            HelperAction::ActivateGeneration {
+                target: ActivationTarget::Role(ServiceRole::Storage),
+                artifact,
+                generation: 1,
+            } if *artifact == B
+        ) && r.journal_seq == 3
+    };
+    // ALLOW
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::JournalActive, Some(Launched::Held))
+    );
+    let reqs = c.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    assert!(finish(&reqs[0]), "{:?}", reqs[0]);
+    assert_eq!(
+        records(&c.journal),
+        [
+            (2, srec(Active, A, 1)),
+            (3, srec(Activating, B, 2)),
+            (4, srec(Active, B, 2)),
+        ]
+    );
+    assert_eq!(launches(&reqs[1..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
+    // DENY: the helper refuses the re-run
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::Refused(
+        Some("DEP_HELPER_REFUSED".into()),
+        "roles/storage/active exists without its generation file".into(),
+    )]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(c.requests().len(), 1);
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(!c.scc.holds_launch());
+    assert!(!c.launcher.launch_is_owed());
+    // no result: owed, and the ticker's next look finishes it
+    let c = card_with(Arc::new(StubRelease(Ok(B))), Ok((Some(B), 0)));
+    journal_records(&c.journal, &[srec(Active, A, 1), srec(Activating, B, 2)]);
+    c.answer(vec![Answered::NoResult("no result within the wait".into())]);
+    assert_eq!(
+        c.launcher.start(),
+        AtStart::Reconciled(Reconcile::FailClosed, None)
+    );
+    assert_eq!(records(&c.journal).len(), 2);
+    assert!(c.launcher.launch_is_owed());
+    assert_eq!(
+        c.launcher.relaunch_owed(),
+        Some(AtStart::Reconciled(
+            Reconcile::JournalActive,
+            Some(Launched::Held)
+        ))
+    );
+    let reqs = c.requests();
+    assert!(finish(&reqs[0]) && finish(&reqs[1]), "{reqs:?}");
+    assert_eq!(records(&c.journal)[2], (4, srec(Active, B, 2)));
+    assert_eq!(launches(&reqs[2..]), [(UnitOp::Restart, 4, B)]);
+    assert!(c.scc.holds_launch());
 }
 
 /// The entry point PR2's route calls: on the adopted card, `activate(B)` stops storage first (a role `Stop`, no token),
