@@ -4,6 +4,7 @@
   "features": [
     {
       "cli_commands": [
+        "nv-stxctl node accelerators show",
         "nv-stxctl node capabilities",
         "nv-stxctl node inventory show",
         "nv-stxctl node ownership list",
@@ -59,9 +60,15 @@
         "allow: each of the three roles 200 with node_id, development {mode, development_epoch}, production_reentry exactly the local development view's reentry_requirements ({requirement, state met|pending} for the four SEAM-17 §3.18.3 requirements once the node has entered development, [] for one that never did;",
         "one source, reentry_states), and integrations [] since no NVIDIA integration provider is hostable;",
         "no packages store attached is 503 ERR_DEPENDENCY_UNAVAILABLE, never an empty list), and `nv-stxctl node capabilities [<node_id>]` reads readiness first without an ID.",
+        "GET /v1/system/nodes/{node_id}/accelerators (system.nodes.accelerators.get, S4.13 slice 1, owner rulings R32, R32a, R32b), self only at node.admin (another node's id 404 concealed, a session without node.admin 403;",
+        "the deny and allow tests above): storage's CP-015 activation report over the SCC (CapabilityQuery/CapabilityReport), display only;",
+        "absent (every engine and counter \"absent\", never 0) only on storage's explicit answer (no CP-015, a generic build or no discovery source);",
+        "unreachable, not offered, no answer, unsolicited or malformed is 503, never a stale or partial report.",
+        "`nv-stxctl node accelerators show [--node <id>]` reads readiness first without --node.",
         "Planned: service start/drain/restart, desired/effective configuration and the combined/separate role profiles."
       ],
       "operations": [
+        "system.nodes.accelerators.get",
         "system.nodes.capabilities.get",
         "system.nodes.get",
         "system.nodes.inventory.get",
@@ -80,6 +87,7 @@
       },
       "requirement_refs": [
         "ADMIN §9.3 L295",
+        "ADMIN §9.3 L302",
         "COV API-B01",
         "SEAM-17 §3.12"
       ],
@@ -92,14 +100,24 @@
         "capabilities_reports_the_compiled_features",
         "cli_calls_resolve_to_their_operations",
         "ct_mgt_35_every_documented_operation_is_routed",
+        "ct_mgt_64_capability_allow_absent_and_observed",
+        "ct_mgt_64_capability_unknown_is_never_absent",
+        "ct_mgt_64_report_json_strict_check",
         "mem_total_is_parsed_and_a_malformed_or_missing_line_is_refused",
         "node_resource_policy_get_runs_readiness_then_the_item",
         "node_show_reads_readiness_then_the_node",
         "node_topology_show_runs_readiness_then_the_item",
         "platform_baseline_is_503_without_a_preset_baseline",
         "platform_baseline_is_self_only_and_serves_the_preset_baseline",
+        "s413_a_malformed_report_is_503",
+        "s413_accelerators_need_node_admin_and_are_self_only",
+        "s413_an_observed_report_is_shown_checked",
+        "s413_the_accelerators_verb_parses_and_renders",
+        "s413_the_no_card_host_is_absent_never_zero",
+        "s413_unknown_is_503_never_absent",
         "storage_discoveries_is_503_without_a_storage_answer",
         "storage_discoveries_needs_node_admin_and_serves_the_report",
+        "the_absent_view_carries_no_number",
         "the_discovery_query_is_answered_by_one_report",
         "the_generic_host_inventory_carries_its_host_class_and_bad_facts_are_503",
         "the_health_roles_and_services_verbs",
@@ -593,6 +611,10 @@
     {
       "feature_id": "API-B20",
       "interface_class": "standard-wire",
+      "notes": [
+        "The node /accelerators display (system.nodes.accelerators.get) is served under API-B01 (owner ruling R32b);",
+        "the payload paths remain planned."
+      ],
       "operations": [],
       "requirement_refs": [
         "COV API-B20"

@@ -907,6 +907,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node inventory show",
             get(Command::NodeInventory(Some(ND.to_owned()))),
         ),
+        // S4.13 slice 1: node accelerators show without --node reads readiness first, then the item
+        (
+            "node accelerators show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node accelerators show",
+            get(Command::NodeAccelerators(Some(ND.to_owned()))),
+        ),
         // S1.6 task 5: node storage-discoveries show without --node reads readiness first, then the item
         (
             "node storage-discoveries show",
@@ -7830,4 +7839,53 @@ fn s214_api_call_reaches_one_registry_row_and_the_node_decides() {
     );
     assert!(err.contains("0600"), "{err}");
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// `node accelerators show [--node <node_id>]` (S4.13 slice 1). ALLOW: it parses with and without `--node`, targets
+/// the item route, and renders the absent view as words only (never 0) and an observed view one engine per entry.
+/// DENY: a bad `--node`, a positional ID or another verb's option is a usage error; a body that is not the view gives
+/// no table.
+#[test]
+fn s413_the_accelerators_verb_parses_and_renders() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "accelerators", "show"]),
+        Ok(Command::NodeAccelerators(None))
+    );
+    assert_eq!(
+        parse(&["node", "accelerators", "show", "--node", ND]),
+        Ok(Command::NodeAccelerators(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "accelerators", "show", "--node", "x"][..],
+        &["node", "accelerators", "show", ND],
+        &["node", "accelerators", "show", "--page-size", "1"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node accelerators show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeAccelerators(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/accelerators"))
+    );
+    assert_eq!(get_target(&Command::NodeAccelerators(None)), None);
+    let absent = format!(
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"absent","engines":"absent","counters":"absent","report":null}}"#
+    );
+    let t = accelerators_table(absent.as_bytes()).unwrap();
+    assert_eq!(
+        t,
+        format!("NODE      {ND}\nSTATE     absent\nENGINES   absent\nCOUNTERS  absent\n")
+    );
+    assert!(!t.contains('0') || t.matches('0').count() == ND.matches('0').count());
+    let observed = format!(
+        r#"{{"schema":"nv-stx.mgmt.node-accelerators/1","node_id":"{ND}","state":"observed","engines":[{{"device":"mlx5_0","kind":"doca_dma","observed":"absent","effective":"unsupported"}}],"counters":"absent","report":{{}}}}"#
+    );
+    let t = accelerators_table(observed.as_bytes()).unwrap();
+    assert!(
+        t.contains("STATE     observed\nENGINES   mlx5_0/doca_dma absent unsupported\n"),
+        "{t}"
+    );
+    assert!(accelerators_table(b"{\"state\":0}").is_none());
 }

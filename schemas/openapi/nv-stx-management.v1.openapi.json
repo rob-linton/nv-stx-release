@@ -961,6 +961,36 @@
         "required": ["namespace_id", "encryption_default", "revision"],
         "type": "object"
       },
+      "NodeAccelerators": {
+        "description": "GET /v1/system/nodes/{node_id}/accelerators (SEAM-17 §3.12 node routes, self only; §3.20 node /accelerators; S4.13 slice 1, owner rulings R32 and R32a; view v1): nv-stx-mgmt-api `accelerators::NodeAccelerators`. state observed: report is the SEAM-10 §3.12 capability report (schemas/ffi/capability-report.v1.schema.json) storage holds from CP-015's activation, checked by the agent, and engines one row per engine it names. state absent: engines and counters are the word absent and report is null; an engine or counter is never shown as 0 when not observed. counters are absent in this slice. Display only. A response view: clients ignore members they do not know",
+        "properties": {
+          "counters": { "enum": ["absent"], "type": "string" },
+          "engines": {
+            "oneOf": [
+              { "enum": ["absent"], "type": "string" },
+              {
+                "items": {
+                  "properties": {
+                    "device": { "type": "string" },
+                    "effective": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "observed": { "type": "string" }
+                  },
+                  "required": ["device", "kind", "observed", "effective"],
+                  "type": "object"
+                },
+                "type": "array"
+              }
+            ]
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "report": { "type": ["object", "null"] },
+          "schema": { "enum": ["nv-stx.mgmt.node-accelerators/1"], "type": "string" },
+          "state": { "enum": ["observed", "absent"], "type": "string" }
+        },
+        "required": ["schema", "node_id", "state", "engines", "counters", "report"],
+        "type": "object"
+      },
       "NodeCapabilities": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id}/capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): nv-stx-mgmt-api `node::NodeCapabilities`. production_reentry is exactly the local development view's reentry_requirements (SEAM-17 §3.18.3, one source: nv_stx_config::devmode::reentry_states): the four requirements with met or pending once the node has entered development, [] for a node that never did",
@@ -5179,6 +5209,43 @@
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-roles": ["node.admin", "node.operator", "node.read-only"],
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/accelerators": {
+      "get": {
+        "operationId": "system.nodes.accelerators.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeAccelerators" } }
+            },
+            "description": "The node's accelerator capability facts"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's accelerator capability facts (SEAM-17 §3.12 node routes, self only, and §3.20 node /accelerators; S4.13 slice 1, WP-D3-13 task 1; owner rulings R32 and R32a; view v1): the agent asks nv-stx-storage over the supervisor channel (CapabilityQuery) and storage answers from the SEAM-10 §3.12 capability report CP-015 made once at provider activation; nothing is probed at request time and a request never re-runs discovery. state observed: report is the validated report (schema nv-stx.ffi.capability-report/1, claim_class runtime_observed, node_id this node) and engines one row {device, kind, observed, effective} per engine it names. state absent (a definite answer: no CP-015 in the build, or no discovery source): engines and counters are the word absent and report is null, never 0. counters are absent in this slice. Display only: no decision reads it. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; storage not launched or unreachable, no capability-report.v1 offered, no answer in time, or a malformed report is 503 ERR_DEPENDENCY_UNAVAILABLE, never an absent or partial view. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.accelerators.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-roles": ["node.admin"],
         "x-nv-stx-route-class": "Builtin"
       },
       "parameters": [

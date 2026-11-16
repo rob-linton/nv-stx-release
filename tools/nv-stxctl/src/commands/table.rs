@@ -351,6 +351,13 @@ pub(crate) const COMMANDS: &[Command] = &[
         "A node's inventory report.",
     ),
     node(
+        "node.accelerators.show",
+        &["node", "accelerators", "show"],
+        &[READINESS, R("system.nodes.accelerators.get")],
+        &[NODE_OPT],
+        "A node's accelerator capability facts (absent, never 0, without a report).",
+    ),
+    node(
         "node.storage-discoveries.show",
         &["node", "storage-discoveries", "show"],
         &[READINESS, R("system.nodes.storage_discoveries.get")],
@@ -2354,6 +2361,7 @@ pub(crate) const RESULT_SCHEMAS: &[(&str, &str)] = &[
     ("system.nodes.resource_policy.get", "NodeResourcePolicy"),
     ("system.nodes.reservations.get", "NodeReservations"),
     ("system.nodes.inventory.get", "NodeInventory"),
+    ("system.nodes.accelerators.get", "NodeAccelerators"),
     (
         "system.nodes.storage_discoveries.get",
         "NodeStorageDiscoveries",

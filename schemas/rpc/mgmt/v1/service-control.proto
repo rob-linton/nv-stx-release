@@ -14,12 +14,14 @@
 // `GET /v1/system/nodes/{node_id}/storage-discoveries`; S1.6 task 5, the SEAM-17 co-owner's ruling of 16 November 2026).
 // Tags 7-9 are assigned to the storage fault messages. The other §3.21.1 messages (`Readiness`,
 // `ApplyConfig`/`ConfigApplied`, `Drain`/`Resume`/`DrainProgress`, `PrepareStop`/`StopReady`, `FenceEpoch`,
-// `StatusQuery`/`FootprintReport`, `CapabilityReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
+// `StatusQuery`/`FootprintReport`, `DiagnosticsQuery`/`DiagnosticsResult`,
 // `DevControl`/`DevControlResult` and the SEAM-26 platform additions `OwnershipView`, `OwnershipRelease`,
 // `AdviceSetUpdate`, `ClockQualityBatch`, `ProposalRevalidate`, `ProposalExecute`, `ProposalOutcome`) take later
-// `ScMessage.body` tags (12 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
+// `ScMessage.body` tags (14 and up) through SEAM-17's change protocol; they are not defined here yet. Tags 7-9 are the
 // storage failpoint messages (`FaultArm`/`FaultDisarm`/`FaultResult`, S2.13 PR-3, the SEAM-17/19 owner's ruling of 13
-// November 2026). Field numbers are append-only and never reused.
+// November 2026). Tags 12 and 13 are the accelerator capability pair (`CapabilityReport`/`CapabilityQuery`, S4.13
+// slice 1, WP-D3-13 task 1, the SEAM-17/19 owner's rulings R32 and R32a). Field numbers are append-only and never
+// reused.
 //
 // Protocol version 1.0 (`SCC_PROTOCOL_MAJOR`/`SCC_PROTOCOL_MINOR` in the mirror). The agent refuses to manage a role
 // whose `HelloAck.protocol_major` differs from its own.
@@ -36,9 +38,11 @@
 // - `HelloAck.release_version` is 1..=64 bytes of printable ASCII.
 // - `HelloAck.capabilities` holds at most 32 entries, each 1..=64 bytes of printable ASCII without spaces. An entry
 //   the agent does not know is ignored; `mgmt-handler.v1:<role>` (SEAM-17 §3.2.1), `kms-admin.v1` (a KMS role that
-//   accepts `KmsAdmin`) and `dev.faults.v1` (a storage role built with dev-failpoints that accepts `FaultArm` and
-//   `FaultDisarm`) are defined. The agent relays `KmsAdmin` only to a KMS role that offered `kms-admin.v1`, and the
-//   fault messages only to a storage role that offered `dev.faults.v1` in that session's HelloAck.
+//   accepts `KmsAdmin`), `dev.faults.v1` (a storage role built with dev-failpoints that accepts `FaultArm` and
+//   `FaultDisarm`) and `capability-report.v1` (a storage role that answers `CapabilityQuery`) are defined. The agent
+//   relays `KmsAdmin` only to a KMS role that offered `kms-admin.v1`, the fault messages only to a storage role that
+//   offered `dev.faults.v1`, and `CapabilityQuery` only to a storage role that offered `capability-report.v1` in that
+//   session's HelloAck.
 // - `KmsAdmin.request` and `KmsAdminResult.result` carry the protobuf encodings of SEAM-22 §3.19 `KmsAdminRequest`
 //   and `KmsAdminResult` (schemas/rpc/kms/v1/admin.proto) unchanged and opaque: the relaying agent never decodes them
 //   and adds no authority (nv-stx-kms verifies the SEAM-14 assertion itself).
@@ -91,7 +95,9 @@ message ScMessage {
     FaultResult fault_result = 9;            // nv-stx-storage -> agent (§3.18.6)
     StorageDiscoveryQuery storage_discovery_query = 10;    // agent -> nv-stx-storage
     StorageDiscoveryReport storage_discovery_report = 11;  // nv-stx-storage -> agent
-    // 12 and up: reserved for the other §3.21.1 messages (see the header).
+    CapabilityReport capability_report = 12;               // nv-stx-storage -> agent (S4.13 slice 1)
+    CapabilityQuery capability_query = 13;                 // agent -> nv-stx-storage (S4.13 slice 1)
+    // 14 and up: reserved for the other §3.21.1 messages (see the header).
   }
 }
 
@@ -161,6 +167,39 @@ message FaultResult {
   uint64 hits = 3;
   string error_code = 4;
   uint32 cleared = 5;
+}
+
+// The node's accelerator capability report (S4.13 slice 1, WP-D3-13 task 1; the SEAM-17/19 owner's rulings R32 and
+// R32a: query and answer). Display only: the agent shows it at GET /v1/system/nodes/{node_id}/accelerators and no
+// decision reads it.
+// - Only a storage role that offers `capability-report.v1` in HelloAck.capabilities is asked; every storage build offers
+//   it (a generic build, without CP-015, too). The agent sends CapabilityQuery only on a session whose checked HelloAck
+//   offered it (re-read each session).
+// - Storage answers each CapabilityQuery with exactly one CapabilityReport built from what it holds: the SEAM-10 §3.12
+//   report CP-015 produced once at provider activation. A query never re-runs discovery and never touches hardware.
+// - When storage holds no definite answer (a configured discovery source that failed), it sends nothing for the query
+//   and closes the session: unknown is never answered as absent.
+// - The agent refuses a CapabilityReport it did not ask for, one from a session that is not STORAGE, and a malformed
+//   one; it shows no stale or partial report.
+
+// Agent -> nv-stx-storage: ask for the held capability report. Empty.
+message CapabilityQuery {}
+
+// nv-stx-storage -> agent: the answer to one CapabilityQuery. Field rules (a violation is refused by the agent, and by
+// storage before it sends):
+// - Explicit absent: `report_json` empty AND `provider_generation` 0. This is the one definite "no accelerator report"
+//   answer: the build has no CP-015, or CP-015 has no discovery source. The agent shows every engine and counter
+//   absent, never 0.
+// - Otherwise `report_json` is 1..=61,440 bytes, the compact JSON of a SEAM-10 §3.12 report
+//   (schemas/ffi/capability-report.v1.schema.json), and `provider_generation` is not 0: the CP-015 activation the report
+//   belongs to. A report without a generation, or a generation without a report, is malformed.
+// - `reported_at_ms`: Unix milliseconds of storage's wall clock when the report was made; display only.
+// - Field 4 is reserved for the SEAM-09 transport report (not defined yet).
+message CapabilityReport {
+  bytes report_json = 1;
+  uint64 provider_generation = 2;
+  uint64 reported_at_ms = 3;
+  reserved 4;
 }
 
 // Session start, agent -> role.

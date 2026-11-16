@@ -307,6 +307,9 @@ pub(crate) struct SupervisorStorageScc {
     queued: AtomicUsize,
     /// The bound on the wait for `shared` ([`SCC_TIMEOUT`]; a test's shorter one).
     lock_wait: Duration,
+    /// S4.13 slice 1: one capability query at a time on its own fresh session (storage serves at most two agent
+    /// connections, one of them `shared`), waited for at most `lock_wait`.
+    capability_gate: Mutex<()>,
     /// (S1.6 task 5) The next storage discovery query's `request_id`, from 1.
     discovery_ids: AtomicU64,
 }
@@ -339,6 +342,7 @@ impl SupervisorStorageScc {
             shared: Mutex::new(None),
             queued: AtomicUsize::new(0),
             lock_wait: SCC_TIMEOUT,
+            capability_gate: Mutex::new(()),
             discovery_ids: AtomicU64::new(1),
         }
     }
@@ -476,6 +480,31 @@ impl StorageScc for SupervisorStorageScc {
         // never 0: the counter starts at 1, and a wrapped one skips 0
         let id = self.discovery_ids.fetch_add(1, Ordering::Relaxed).max(1);
         self.on_session(|s| s.storage_discovery(id))
+    }
+}
+
+/// S4.13 slice 1 (R32a): the node accelerators route's `CapabilityQuery`, on a fresh session of its own to the storage
+/// launch this handle holds (`HelloAck` checked against that launch's token as storage, and only when it offered
+/// `capability-report.v1`). No launch dials nothing; one query at a time, the wait bounded by `lock_wait`; each send and
+/// receive is bounded by [`SCC_TIMEOUT`] (the dial's socket timeouts).
+impl super::accelerators::StorageCapability for SupervisorStorageScc {
+    fn capability(
+        &self,
+    ) -> Result<nv_stx_mgmt_api::scc::CapabilityAnswer, super::accelerators::CapabilityFailure>
+    {
+        use super::accelerators::CapabilityFailure;
+        let token = self
+            .launch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or(CapabilityFailure::NotLaunched)?;
+        let Some(_one) = lock_within(&self.capability_gate, self.lock_wait) else {
+            return Err(CapabilityFailure::Busy);
+        };
+        let mut t = (self.dial)().map_err(|_| CapabilityFailure::Dial)?;
+        nv_stx_mgmt_api::scc::query_capability_report(&mut *t, &token)
+            .map_err(CapabilityFailure::Query)
     }
 }
 

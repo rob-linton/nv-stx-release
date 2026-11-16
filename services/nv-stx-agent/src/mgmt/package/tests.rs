@@ -5158,3 +5158,6 @@ mod supplied;
 
 /// SEAM-19 §3.28.2 step 7 through the dependencies (the XO's ruling, 12 Nov 2026), over the reference's v15 goldens.
 mod vendor_linked;
+
+// S4.13 slice 2: the admitted-native document over a real signed nvidia-shim release (R34 (2), R-S413-2b)
+mod admitted_native;
