@@ -239,16 +239,43 @@ fn s414_an_allow_without_its_assertion_sends_nothing() {
 /// The answer mapping: a KMS refusal is 403 `AUZ_DENIED`; a body that is not a list is 503.
 #[test]
 fn s414_the_kms_answer_maps_to_json_or_a_refusal() {
-    let refused = KmsAdminResult {
-        status: STATUS_REFUSED,
-        body: Vec::new(),
-        approval_id: Vec::new(),
-        audit_index: 0,
-        detail: "KMS_ASSERTION_INVALID".into(),
+    let refused = |detail: &str| {
+        KmsAdminResult {
+            status: STATUS_REFUSED,
+            body: Vec::new(),
+            approval_id: Vec::new(),
+            audit_index: 0,
+            detail: detail.into(),
+        }
+        .encode_body()
+        .unwrap()
+    };
+    // (pilot review H1) only the KMS's own authorization decision is final
+    assert_eq!(
+        key_list(&refused("AUZ_DENIED")),
+        Err(Refused::Code(auz::AUZ_DENIED))
+    );
+    assert_eq!(
+        key_list(&refused("AUZ_NOT_FOUND")),
+        Err(Refused::Code(auz::AUZ_NOT_FOUND))
+    );
+    // a KMS that cannot answer is a retryable 503, never a denial of an authorized caller
+    for detail in [
+        "KMS_SEALED",
+        "KMS_NOT_LEADER",
+        "AUZ_TIME_UNTRUSTED",
+        "AUZ_DEPENDENCY_UNAVAILABLE",
+        "ID_REVOCATION_FEED_STALE",
+        "KMS_ASSERTION_INVALID",
+        "ERR_INTERNAL",
+        "SOMETHING_NEW",
+    ] {
+        assert_eq!(
+            key_list(&refused(detail)),
+            Err(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE)),
+            "{detail}"
+        );
     }
-    .encode_body()
-    .unwrap();
-    assert_eq!(key_list(&refused), Err(Refused::Code(auz::AUZ_DENIED)));
     assert_eq!(
         key_list(b"\x00junk"),
         Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))

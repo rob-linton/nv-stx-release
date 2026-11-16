@@ -14,8 +14,10 @@
 //!   the only place the agent sets field 15 (`cluster_dispatch` never does, and refuses it on a nested request).
 //!   CP-023 has no host methods on this route: a nested request is a protocol violation.
 //! - **The answer.** CP-023 answers the KMS's `KmsAdminResult` unchanged; the agent maps it to JSON: status OK with a
-//!   `ListKeysAnswer` is 200 `KeyList` (`key_id` in `ky_` text form, versions as decimal strings, `more`); a refusal is
-//!   a 403 `AUZ_DENIED` problem (the KMS's code name is logged, never the principal); anything else is 503.
+//!   `ListKeysAnswer` is 200 `KeyList` (`key_id` in `ky_` text form, versions as decimal strings, `more`); the KMS's
+//!   own `AUZ_DENIED` is a 403 and `AUZ_NOT_FOUND` a 404, and every other KMS refusal (sealed, not the leader, no
+//!   trusted time, ...) a retryable 503 `ERR_DEPENDENCY_UNAVAILABLE` ([`kms_refusal`]; the KMS's code name is logged,
+//!   never the principal); anything else is 503.
 //!   Nothing logged here names the principal, the session, the assertion or a key ID.
 
 use std::sync::Arc;
@@ -236,10 +238,23 @@ impl KeysDispatch {
     }
 }
 
+/// The route's code for a KMS refusal (`KmsAdminResult.detail` carries the KMS's code name). Only the KMS's own
+/// authorization decision is final: `AUZ_DENIED` stays a 403 and `AUZ_NOT_FOUND` a 404. Every other refusal
+/// (sealed, not the leader, no trusted time, a stale feed, an assertion the KMS could not accept from an authorized
+/// caller, an internal error, a code this agent does not know) is the KMS being unable to answer, never a denial of
+/// the caller: 503 `ERR_DEPENDENCY_UNAVAILABLE`, retryable (pilot review H1).
+pub(crate) fn kms_refusal(detail: &str) -> ErrorCode {
+    match detail {
+        "AUZ_DENIED" => auz::AUZ_DENIED,
+        "AUZ_NOT_FOUND" => auz::AUZ_NOT_FOUND,
+        _ => err::ERR_DEPENDENCY_UNAVAILABLE,
+    }
+}
+
 /// The JSON `KeyList` of a `KmsAdminResult` (module docs, "The answer").
 ///
 /// # Errors
-/// `AUZ_DENIED` for the KMS's refusal; `EXT_PROVIDER_UNAVAILABLE` for anything that is not a list answer.
+/// [`kms_refusal`]'s code for the KMS's refusal; `EXT_PROVIDER_UNAVAILABLE` for anything that is not a list answer.
 pub(crate) fn key_list(result: &[u8]) -> Result<Vec<u8>, Refused> {
     let unavailable = |why: &'static str| {
         tracing::warn!(
@@ -252,11 +267,12 @@ pub(crate) fn key_list(result: &[u8]) -> Result<Vec<u8>, Refused> {
     match r.status {
         STATUS_OK => {}
         STATUS_REFUSED => {
+            let code = kms_refusal(r.detail.as_str());
             tracing::warn!(
                 f.kms_code = r.detail.as_str(),
-                "keys route: the KMS refused; 403"
+                "keys route: the KMS refused"
             );
-            return Err(Refused::Code(auz::AUZ_DENIED));
+            return Err(Refused::Code(code));
         }
         _ => return Err(unavailable("status")),
     }
