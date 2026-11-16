@@ -85,7 +85,8 @@ pub fn current_installation<'r>(
 ) -> Option<(InstallationId, u64)> {
     let mut current: Option<(InstallationId, u64)> = None;
     for r in records {
-        if r.instance.as_str() == instance
+        // a plugin record (key 2 "plugin") is never a hosted instance's, so it never holds one
+        if r.instance.is_hosted(instance)
             && r.state == InstallationState::Active
             && current.is_none_or(|(_, g)| r.generation >= g)
         {
@@ -235,7 +236,7 @@ impl Fold {
         self.records
             .iter()
             .rev()
-            .find(|(_, r)| r.instance.as_str() == instance)
+            .find(|(_, r)| r.instance.is_hosted(instance))
             .map(|(s, r)| (*s, r))
     }
 
@@ -244,7 +245,7 @@ impl Fold {
         self.records
             .iter()
             .rev()
-            .find(|(_, r)| r.installation_id == id && r.instance.as_str() == instance)
+            .find(|(_, r)| r.installation_id == id && r.instance.is_hosted(instance))
             .map(|(s, r)| (*s, r))
     }
 
@@ -253,7 +254,7 @@ impl Fold {
         let mine = || {
             self.records
                 .iter()
-                .filter(move |(_, r)| r.instance.as_str() == instance)
+                .filter(move |(_, r)| r.instance.is_hosted(instance))
         };
         // the current installation has an active record of this instance, so its latest record is always found
         if let Some((seq, rec)) = current_installation(mine().map(|(_, r)| r), instance)
@@ -375,7 +376,7 @@ mod tests {
     fn rec(instance: &str, state: InstallationState) -> InstallationRecord {
         InstallationRecord {
             installation_id: InstallationId::from_bytes([7; 16]).unwrap(),
-            instance: instance.parse().unwrap(),
+            instance: irec::Instance::Hosted(instance.parse().unwrap()),
             artifact: [0x5e; 32],
             generation: 1,
             state,
@@ -745,8 +746,10 @@ mod tests {
         assert!(f.run_set(&hosted(&["cp-023"])).is_empty());
         assert_eq!(f.stop_set(), BTreeMap::from([("cp-023", 6)]));
         let shapes = |id: u8, generation: u64| {
+            // every state a provider record encodes: installed is a plugin's only (PluginState)
             let mut v: Vec<InstallationRecord> = InstallationState::ALL
                 .iter()
+                .filter(|s| **s != InstallationState::Installed)
                 .map(|s| inst(id, "cp-023", generation, *s))
                 .collect();
             v.push(disabled(inst(
@@ -818,6 +821,71 @@ mod tests {
         ] {
             assert_eq!(provider_socket_instance(unit), None, "{unit}");
         }
+        // a plugin record's key 2 is never a provider socket's instance
+        assert_eq!(
+            provider_socket_instance(&format!("nv-stx-provider@{}.socket", irec::PLUGIN_INSTANCE)),
+            None
+        );
+    }
+
+    /// A plugin installation's record (S2.7 3e B1; nv-stx3's ruling: key 2 `"plugin"`, versions 3, 4 and 5).
+    fn plugin_rec(state: InstallationState) -> InstallationRecord {
+        InstallationRecord {
+            installation_id: InstallationId::from_bytes([0x9a; 16]).unwrap(),
+            instance: irec::Instance::Plugin,
+            reason: (state == InstallationState::Revoked).then(|| "leaked".to_owned()),
+            ..rec("cp-023", state)
+        }
+    }
+
+    /// S2.7 3e B1. DENY: a plugin record never decides for a provider instance, whatever its state or version: a
+    /// journal holding only plugin records (installed, failed, revoked, removed) folds (A1 does not refuse it), and the
+    /// run set, the stop set and every instance's deciding record are what they are without them (node.toml's fallback
+    /// included), and no instance named `"plugin"` exists. PRESERVE: beside a provider's active record, the provider
+    /// still runs from its own record.
+    #[test]
+    fn a_plugin_record_never_decides_for_a_provider() {
+        let installed = plugin_rec(InstallationState::Installed);
+        let plugins = [
+            (2, installed.clone()),
+            (3, plugin_rec(InstallationState::Failed)),
+            (4, plugin_rec(InstallationState::Revoked)),
+            // the version-3 removal of the installed plugin (key 24 = 6)
+            (5, removed_from(&installed)),
+        ];
+        let v = versioned(&plugins);
+        assert_eq!(
+            v.iter().map(|(_, _, p, _)| *p).collect::<Vec<_>>(),
+            [5, 5, 4, 3]
+        );
+        let f = folded(&v).unwrap();
+        let none = hosted(&[]);
+        assert!(f.run_set(&none).is_empty());
+        assert!(f.stop_set().is_empty());
+        for i in HOSTABLE_PROVIDERS {
+            assert_eq!(f.deciding(i).map(|(s, _)| s), None, "{i}");
+            assert_eq!(f.latest(i).map(|(s, _)| s), None, "{i}");
+        }
+        assert_eq!(f.deciding(irec::PLUGIN_INSTANCE).map(|(s, _)| s), None);
+        assert_eq!(
+            current_installation(plugins.iter().map(|(_, r)| r), irec::PLUGIN_INSTANCE),
+            None
+        );
+        // node.toml still decides for an instance no provider record names
+        assert_eq!(
+            f.run_set(&hosted(&["cp-020"])).get("cp-020"),
+            Some(&RunSource::NodeToml)
+        );
+        assert!(plugins.iter().all(|(_, r)| !runs(r)));
+        // PRESERVE: a provider's own active record runs beside them
+        let mut mixed = plugins.to_vec();
+        mixed.push((9, rec("cp-023", InstallationState::Active)));
+        let f = folded(&versioned(&mixed)).unwrap();
+        assert_eq!(
+            f.run_set(&none).get("cp-023"),
+            Some(&RunSource::Journal { seq: 9 })
+        );
+        assert_eq!(f.deciding("cp-023").map(|(s, _)| s), Some(9));
     }
 
     /// The SEAM-17 owner's view-only ruling (16 November 2026): [`selection`] reads [`current_installation`]. A (gen 1)

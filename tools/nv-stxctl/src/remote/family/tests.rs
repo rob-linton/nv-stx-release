@@ -87,10 +87,7 @@ fn remote(port: u16, ca: &Path, tok: Option<&Path>, output: Output, word: &str) 
     if let Some(t) = tok {
         argv.extend(["--token-file", t.to_str().unwrap()]);
     }
-    let shown = match output {
-        Output::Table => "table",
-        Output::Json => "json",
-    };
+    let shown = output.as_str();
     argv.extend(["--output", shown, word, "status"]);
     parse_argv(&argv).unwrap()
 }
