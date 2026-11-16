@@ -13,8 +13,8 @@
 //! - **KMS relay.** Only a kms role offering exactly `kms-admin.v1`.
 //! - **Redaction.** `Debug` of `HelloAck`, `KmsAdmin` and `KmsAdminResult` prints no token or payload byte.
 //! - **Namespace metrics** (S4.22 slice 1b, ruling R9). Golden query and report packets; `ns_report` cases taken by
-//!   `NsMetricsAssembler` as a one-part fetch, an unknown metric name, label key or value tag and a non-canonical
-//!   namespace refused; a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
+//!   `NsMetricsAssembler` as a one-part fetch, an unknown metric name, label key or value tag, a non-canonical
+//!   namespace and a left-out count (ruling R22) refused; a report over 64 KiB refused before decoding; only an lb offering `ns-metrics.v1` is queried.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -246,6 +246,8 @@ fn report(last: bool) -> NamespaceMetricsReport {
                 }],
             }),
         }],
+        families_left_out: 0,
+        samples_left_out: 0,
     }
 }
 
@@ -256,6 +258,11 @@ fn expected_ns_refusal(name: &str) -> NsMetricsRefusal {
         "ns-report-undeclared-key" => NsMetricsRefusal::Family(BodyError::UndeclaredLabel),
         "ns-report-unknown-value-tag" => NsMetricsRefusal::Family(BodyError::WrongValue),
         "ns-report-not-canonical-ns" => NsMetricsRefusal::Namespace,
+        // ruling R22: a cut snapshot fails closed
+        "ns-report-left-out" => NsMetricsRefusal::Incomplete {
+            families: 1,
+            samples: 0,
+        },
         other => panic!("no expected refusal for ns_report case {other}"),
     }
 }
@@ -374,7 +381,7 @@ fn ct_mgt_64_golden_fixtures() {
     assert_eq!(count("hello_ack", true), 3);
     assert_eq!(count("hello_ack", false), 21);
     assert_eq!(count("ns_report", true), 1);
-    assert_eq!(count("ns_report", false), 4);
+    assert_eq!(count("ns_report", false), 5);
     let expected = expected_token();
     for c in &all {
         match (c.op.as_str(), c.ok) {

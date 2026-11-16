@@ -41,9 +41,9 @@ pub use faults::{
 };
 mod ns_metrics;
 pub use ns_metrics::{
-    MAX_REPORT_PARTS, MAX_REPORT_SAMPLES, NamespaceFamily, NamespaceMetricsQuery,
-    NamespaceMetricsReport, NsMetricsAssembler, NsMetricsError, NsMetricsRefusal,
-    NsMetricsSnapshot, PACK_TARGET_BYTES, Packed, pack_reports,
+    MAX_REPORT_FAMILIES, MAX_REPORT_PARTS, MAX_REPORT_SAMPLES, NamespaceFamily,
+    NamespaceMetricsQuery, NamespaceMetricsReport, NsMetricsAssembler, NsMetricsError,
+    NsMetricsRefusal, NsMetricsSnapshot, PACK_TARGET_BYTES, Packed, pack_reports,
 };
 mod product;
 pub use product::{

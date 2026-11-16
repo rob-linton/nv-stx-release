@@ -134,39 +134,70 @@ fn a_large_family_splits_across_parts_within_the_packet_bound() {
     assert_eq!(s.namespaces[&b], input[1].1);
 }
 
-/// The lb leaves out what passes the bounds and says so; the agent refuses a report set over them.
-#[test]
-fn the_bounds_are_kept_by_the_lb_and_refused_by_the_agent() {
-    // more than MAX_FAMILIES namespaces of one family each
-    let input: Vec<(NamespaceId, Vec<Family>)> = (1..=(MAX_FAMILIES as u128 + 3))
+/// `n` namespaces 1..=n, each with one family of one sample (`GetObject` ok, count 1).
+fn one_family_each(n: u128) -> Vec<(NamespaceId, Vec<Family>)> {
+    (1..=n)
         .map(|i| {
             (
                 ns(i),
                 vec![family(ns(i), vec![sample(ns(i), "GetObject", "ok", 1)])],
             )
         })
-        .collect();
+        .collect()
+}
+
+/// The samples the packed parts carry, counted from the parts themselves.
+fn packed_samples(packed: &Packed) -> usize {
+    packed
+        .parts
+        .iter()
+        .flat_map(|p| &p.families)
+        .map(|e| e.family.as_ref().unwrap().samples.len())
+        .sum()
+}
+
+/// The lb leaves out what passes the bounds and says so on every part; the agent refuses a report set over them, and
+/// any report set that says something was left out (ruling R22).
+#[test]
+fn the_bounds_are_kept_by_the_lb_and_refused_by_the_agent() {
+    // more than MAX_REPORT_FAMILIES namespaces of one family each (one sample each: the sample bound is reached too)
+    let input = one_family_each(MAX_REPORT_FAMILIES as u128 + 3);
     let packed = pack_reports(1, 1, 0, &input);
-    assert_eq!(packed.parts[0].total_families as usize, MAX_FAMILIES);
+    assert_eq!(packed.parts[0].total_families as usize, MAX_REPORT_FAMILIES);
     assert_eq!((packed.families_left_out, packed.samples_left_out), (3, 3));
+    assert_eq!(packed_samples(&packed), MAX_REPORT_SAMPLES);
+    for p in &packed.parts {
+        assert_eq!(
+            (p.families_left_out, p.samples_left_out),
+            (3, 3),
+            "part {}",
+            p.part
+        );
+    }
+    // DENY (ruling R22): the cut snapshot is refused whole
     assert_eq!(
-        assemble(&packed).unwrap().unwrap().namespaces.len(),
-        MAX_FAMILIES
+        assemble(&packed),
+        Err(NsMetricsRefusal::Incomplete {
+            families: 3,
+            samples: 3
+        })
     );
-    // one family over MAX_SAMPLES: the lb keeps MAX_SAMPLES of it
+    // one family over MAX_SAMPLES: the lb keeps MAX_SAMPLES of it, says 2 left out, and the agent refuses the cut
     let a = ns(1);
     let packed = pack_reports(1, 1, 0, &[(a, vec![many(a, MAX_SAMPLES + 2)])]);
-    assert_eq!(packed.samples_left_out, 2);
+    assert_eq!((packed.families_left_out, packed.samples_left_out), (0, 2));
+    assert_eq!(packed_samples(&packed), MAX_SAMPLES);
     assert_eq!(
-        assemble(&packed).unwrap().unwrap().namespaces[&a][0]
-            .samples
-            .len(),
-        MAX_SAMPLES
+        assemble(&packed),
+        Err(NsMetricsRefusal::Incomplete {
+            families: 0,
+            samples: 2
+        })
     );
-    // DENY: a report claiming more than MAX_FAMILIES
+    // DENY: a report claiming more than MAX_REPORT_FAMILIES
     let mut r = pack_reports(1, 1, 0, &[]).parts.remove(0);
     r.request_id = rid().to_vec();
-    r.total_families = MAX_FAMILIES as u32 + 1;
+    r.total_families = MAX_REPORT_FAMILIES as u32 + 1;
     assert_eq!(
         NsMetricsAssembler::new(rid()).push(r),
         Err(NsMetricsRefusal::TooManyFamilies)
@@ -202,8 +233,84 @@ fn the_bounds_are_kept_by_the_lb_and_refused_by_the_agent() {
     );
 }
 
-/// DENY: a part out of order, a changed snapshot (ID, epoch, drops, count), another request's report and part 0 with
-/// snapshot 0 abandon the fetch.
+/// ALLOW (XO MAJOR, #2669 review M1): 1025 namespaces of one family each, past the telemetry channel's 1,024, are
+/// packed with nothing left out and rebuilt whole by the agent, the highest namespace ID included, whose `_count`
+/// renders.
+#[test]
+fn s422_slice2_namespace_1025_is_served_not_cut() {
+    let input = one_family_each(1025);
+    let packed = pack_reports(3, 4, 0, &input);
+    assert_eq!((packed.families_left_out, packed.samples_left_out), (0, 0));
+    assert_eq!(packed.parts[0].total_families, 1025);
+    for p in &packed.parts {
+        assert_eq!(
+            (p.families_left_out, p.samples_left_out),
+            (0, 0),
+            "part {}",
+            p.part
+        );
+    }
+    let s = assemble(&packed).unwrap().unwrap();
+    assert_eq!(s.namespaces.len(), 1025);
+    for (id, fams) in &input {
+        assert_eq!(&s.namespaces[id], fams);
+    }
+    let top = ns(1025);
+    let text = render(&ExportScope::Namespace(top.to_text()), &s.namespaces[&top]).unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+}
+
+/// DENY (ruling R22): a report set whose part 0 says families or samples were left out is refused `Incomplete`, in
+/// the first part, before any family is held; ALLOW: the same set with nothing left out assembles.
+#[test]
+fn a_left_out_count_abandons_the_fetch_incomplete() {
+    let a = ns(1);
+    let packed = pack_reports(2, 1, 0, &[(a, vec![many(a, 3000)])]);
+    assert!(packed.parts.len() >= 2, "harness: several parts");
+    assert!(assemble(&packed).unwrap().is_some());
+    for (fam, smp) in [(1u64, 0u64), (0, 1)] {
+        let mut set = packed.clone();
+        for p in &mut set.parts {
+            p.families_left_out = fam;
+            p.samples_left_out = smp;
+        }
+        let mut x = NsMetricsAssembler::new(rid());
+        let mut r = set.parts[0].clone();
+        r.request_id = rid().to_vec();
+        assert_eq!(
+            x.push(r),
+            Err(NsMetricsRefusal::Incomplete {
+                families: fam,
+                samples: smp
+            })
+        );
+        assert!(x.namespaces.is_empty(), "nothing held");
+        assert_eq!(
+            assemble(&set),
+            Err(NsMetricsRefusal::Incomplete {
+                families: fam,
+                samples: smp
+            })
+        );
+    }
+    // the refusal's text gives the counts only
+    assert_eq!(
+        NsMetricsRefusal::Incomplete {
+            families: 2,
+            samples: 7
+        }
+        .to_string(),
+        "the lb left 2 families and 7 samples out of the snapshot"
+    );
+}
+
+/// DENY: a part out of order, a changed snapshot (ID, epoch, drops, count, left-out counts), another request's report
+/// and part 0 with snapshot 0 abandon the fetch.
 #[test]
 fn parts_out_of_order_or_a_changed_snapshot_abandon_the_fetch() {
     let a = ns(1);
@@ -232,6 +339,9 @@ fn parts_out_of_order_or_a_changed_snapshot_abandon_the_fetch() {
         |r: &mut NamespaceMetricsReport| r.epoch = 5,
         |r: &mut NamespaceMetricsReport| r.series_dropped = 1,
         |r: &mut NamespaceMetricsReport| r.total_families = 0,
+        // ruling R22: a later part's left-out counts differ from part 0's
+        |r: &mut NamespaceMetricsReport| r.families_left_out = 1,
+        |r: &mut NamespaceMetricsReport| r.samples_left_out = 1,
     ] {
         let mut r = at(1);
         change(&mut r);

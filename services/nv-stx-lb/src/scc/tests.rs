@@ -285,6 +285,40 @@ fn a_good_session_returns_the_namespace_families() {
     }
 }
 
+/// ALLOW (XO MAJOR, #2669 review M1; ruling R22): a recorder holding 1025 namespaces, past the telemetry channel's
+/// 1,024 families, each with one request recorded directly into the recorder (not served through the pipeline), crosses
+/// the lb's SCC session to the agent's session code whole: 1025 namespaces, and the highest one renders its `_count` 1.
+#[test]
+fn s422_slice2_namespace_1025_is_served_not_cut() {
+    let m = S3RequestMetrics::new();
+    for i in 1..=1025 {
+        m.record(
+            Some(ns(i)),
+            Some(S3OperationId::GetObject),
+            Outcome::Ok,
+            Duration::from_millis(1),
+        );
+    }
+    assert_eq!(m.snapshot().namespaces.len(), 1025, "harness");
+    let l = launch();
+    let mut bridge = Bridge::new(&l, &m);
+    let mut s = SccSession::open(&mut bridge, &token(), Role::Lb).unwrap();
+    let snap = s.namespace_metrics(rid()).unwrap();
+    assert_eq!(snap.namespaces.len(), 1025);
+    let top = ns(1025);
+    let text = render(
+        &ExportScope::Namespace(top.to_text()),
+        &snap.namespaces[&top],
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            "nvstx_s3_request_duration_seconds_count{op=\"GetObject\",outcome=\"ok\"} 1\n"
+        ),
+        "{text}"
+    );
+}
+
 /// DENY: an agent holding another launch's token does not manage this lb: the session never opens and no query is
 /// answered.
 #[test]
