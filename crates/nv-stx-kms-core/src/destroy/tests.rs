@@ -82,6 +82,7 @@ fn clearance_for(key: KeyRef) -> KeyRetentionClearanceView {
         namespace: *key.domain().scope(),
         key_version: key,
         checked_protection_generation_watermark: 17,
+        data_backups: crate::destroy::BackupDependencyRead::None,
     }
 }
 
@@ -264,6 +265,51 @@ fn guard_3_refuses_any_backup_dependency() {
                 }
             );
         }
+    }
+}
+
+/// SEAM-22 §3.20 guard 3, the clearance issuer's CP-019 read (SEAM-24 §3.12.1): deny when a `BackupKeyDependency` row
+/// names the version or the read is unknown, at every phase and on the approvals path too; allow when it found none.
+#[test]
+fn guard_3_deny_a_found_or_unknown_backup_read_allow_none() {
+    for phase in PHASES {
+        let with = |read| {
+            let mut f = allow(phase);
+            f.clearance = Some(KeyRetentionClearanceView {
+                data_backups: read,
+                ..clearance_for(key())
+            });
+            f
+        };
+        // deny: a dependency row exists, so destroy is refused (no override)
+        let found = with(BackupDependencyRead::Found);
+        assert_eq!(
+            refused(phase, &found, 3, "KMS_BACKUP_DEPENDENCY"),
+            DestroyRefusal::BackupDependency {
+                data_backups: 1,
+                kms_backups: 0
+            }
+        );
+        assert!(
+            evaluate_except_approvals(phase, &found).is_err(),
+            "{phase:?}"
+        );
+        // deny: the read is unknown (no coverage row, or a row that does not read): refused, never passed
+        let unknown = with(BackupDependencyRead::Unknown);
+        assert_eq!(
+            refused(phase, &unknown, 3, "KMS_BACKUP_DEPENDENCY"),
+            DestroyRefusal::BackupDependencyUnknown
+        );
+        assert!(
+            evaluate_except_approvals(phase, &unknown).is_err(),
+            "{phase:?}"
+        );
+        // allow: no row, so destroy is allowed
+        assert_eq!(
+            evaluate(phase, &with(BackupDependencyRead::None)),
+            Ok(()),
+            "{phase:?}"
+        );
     }
 }
 

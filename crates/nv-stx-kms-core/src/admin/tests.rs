@@ -419,6 +419,7 @@ impl Bed {
                 namespace: scope_a(),
                 key_version: kref(scope_a(), kid_a(), n),
                 checked_protection_generation_watermark: 17,
+                data_backups: crate::destroy::BackupDependencyRead::None,
             }),
             backup_key_dependencies: 0,
             retained_kms_backups: 0,
@@ -1331,6 +1332,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
             namespace: scope_b(),
             key_version: kref(scope_b(), kid_b(), 1),
             checked_protection_generation_watermark: 1,
+            data_backups: crate::destroy::BackupDependencyRead::None,
         });
         let f = bed.denied(&c, foreign, 1, "AUZ_NOT_FOUND");
         let m = bed.denied(&bed.ctx(requester(), 1, T0), missing, 1, "AUZ_NOT_FOUND");
@@ -1354,6 +1356,7 @@ fn deny_another_tenants_key_is_indistinguishable_from_an_unknown_key() {
         namespace: scope_b(),
         key_version: kref(scope_b(), kid_b(), 1),
         checked_protection_generation_watermark: 1,
+        data_backups: crate::destroy::BackupDependencyRead::None,
     });
     let op = DestroyOp::Request {
         key: target(kid_b(), 1),
