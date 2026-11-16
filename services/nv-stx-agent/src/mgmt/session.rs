@@ -2002,7 +2002,7 @@ async fn cluster_route<S: AsyncRead + Unpin>(
     }
     // S4.14: the key routes: storage's internal.auz.evaluate with kms_op first, CP-023 with the KMS hop only on its
     // ALLOW (never the generic cluster dispatch, which carries no hop)
-    if row.operation.0 == super::keys_dispatch::OPERATION {
+    if super::keys_dispatch::is_key_operation(row.operation.0) {
         // the key row is never a stream: no Last-Event-ID
         return racks_route(host, row, params, path, session, request, reverify, None).await;
     }
@@ -2098,8 +2098,8 @@ async fn racks_route(
         Routed(Routed),
         Stream(Box<super::racks_stream::RacksStream>),
     }
-    // S4.14: the key route shares this path, with its own dispatcher
-    let keys = row.operation.0 == super::keys_dispatch::OPERATION;
+    // S4.14: the key routes share this path, with their own dispatcher
+    let keys = super::keys_dispatch::is_key_operation(row.operation.0);
     let dispatcher = if keys {
         host.keys_dispatch.clone().map(NamespaceDispatch::Keys)
     } else {

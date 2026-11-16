@@ -149,6 +149,33 @@ fn s414_the_field_gate_refuses_every_hop_out_of_place() {
     assert!(!format!("{:?}", hop(kms::OP_GET_KEY)).contains("opaque"));
 }
 
+/// The key item route has its own gate row, op 0x0228: ALLOW the hop with that op; DENY it without a hop or with
+/// any other op.
+#[test]
+fn s414_the_field_gate_takes_the_key_get_route_with_its_op_only() {
+    assert_eq!(key_op_of(KEYS_GET_OPERATION), Some(kms::OP_GET_KEY));
+    assert!(matches!(
+        gate(&request(KEYS_GET_OPERATION, Some(hop(kms::OP_GET_KEY)))),
+        Ok(Some(h)) if h.kms_op == 0x0228
+    ));
+    assert_eq!(
+        gate(&request(KEYS_GET_OPERATION, None)).err(),
+        Some(auz::AUZ_DENIED)
+    );
+    for op in [
+        kms::OP_ROTATE_KEY,
+        kms::OP_REVOKE_KEY,
+        kms::OP_KEY_DESTRUCTION,
+        kms::OP_REGISTER_SECURITY_DOMAIN,
+    ] {
+        assert_eq!(
+            gate(&request(KEYS_GET_OPERATION, Some(hop(op)))).err(),
+            Some(auz::AUZ_DENIED),
+            "{op:#06x}"
+        );
+    }
+}
+
 /// The gate runs on the provider's route path: a hop on the security-profile route is refused before its handler
 /// (nothing forwarded), through `provider::route`.
 #[test]

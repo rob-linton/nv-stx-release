@@ -1049,7 +1049,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 13 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape
     // 14 with S4.14 keys-list's GET /v1/namespaces/{namespace_id}/keys (ProductDispatch to CP-023 with the KMS admin
     // hop), the same cluster-only shape (13 + 1)
-    assert_eq!(dispatch.len(), 14, "the ProductDispatch rows: {dispatch:?}");
+    // 15 with S4.14's item twin GET /v1/namespaces/{namespace_id}/keys/{key_id} (namespaces.keys.get), the same
+    // cluster-only shape (14 + 1)
+    assert_eq!(dispatch.len(), 15, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,

@@ -91,12 +91,13 @@ fn the_builtin_roles_equal_the_json_and_key_admin_holds_only_the_route() {
     let key_admin = catalogue::builtin_role(&RoleId::from_bytes(ROLE_NAMESPACE_KEY_ADMIN).unwrap())
         .expect("namespace.key-admin");
     assert_eq!(key_admin.name, "namespace.key-admin");
-    // the security-profile route and (S4.14) the namespace key list, nothing else
+    // the security-profile route and (S4.14) the namespace key list and item, nothing else
     assert_eq!(
         key_admin.actions,
         &[
             format!("mgmt:{ROUTE_OPERATION}").as_str(),
-            "mgmt:namespaces.keys.list"
+            "mgmt:namespaces.keys.list",
+            "mgmt:namespaces.keys.get"
         ]
     );
     assert!(!key_admin.system_only);
@@ -172,6 +173,40 @@ fn the_keys_list_row_is_held_by_key_admin_only() {
     assert_eq!(row["min_assurance"], 1);
     let rust = catalogue::action(KEYS).unwrap();
     assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_KEYS_LIST);
+    let holders: Vec<&str> = catalogue::BUILTIN_ROLES
+        .iter()
+        .filter(|r| r.allows(KEYS))
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(holders, ["namespace.key-admin"]);
+    let roles = load("roles-builtin.v1.json");
+    let json_holders: Vec<&str> = roles["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["actions"].as_array().unwrap().iter().any(|a| a == KEYS))
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(json_holders, ["namespace.key-admin"]);
+}
+
+/// (S4.14) the namespace key item: its row in both files; held by `namespace.key-admin` alone (ALLOW),
+/// never by `namespace.admin` (DENY: storage and key administrators stay separate, INV-AUZ-47).
+#[test]
+fn the_keys_get_row_is_held_by_key_admin_only() {
+    const KEYS: &str = "mgmt:namespaces.keys.get";
+    let actions = load("actions.v1.json");
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == KEYS)
+        .expect("the keys get is in actions.v1.json");
+    assert_eq!(row["plane"], "mgmt");
+    assert_eq!(row["scope_kind"], "namespace");
+    assert_eq!(row["min_assurance"], 1);
+    let rust = catalogue::action(KEYS).unwrap();
+    assert_eq!(rust.id, catalogue::ACTION_NAMESPACE_KEYS_GET);
     let holders: Vec<&str> = catalogue::BUILTIN_ROLES
         .iter()
         .filter(|r| r.allows(KEYS))

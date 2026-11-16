@@ -8,9 +8,9 @@
 //! KMS verifies the assertion itself; CP-023 adds no authority.
 //!
 //! - **Field gate** ([`gate`], R1b (3)), before any route runs: one table row per key route, each naming exactly one
-//!   op ([`KEY_ROUTES`]: `namespaces.keys.list` → `0x0228`). `kms_admin` on any other operation is refused
-//!   (`ERR_MALFORMED_MESSAGE`: the host never sends it there); a key route without it, or with an op that is not its
-//!   row's, is `AUZ_DENIED` (no authorization was carried for this op).
+//!   op ([`KEY_ROUTES`]: `namespaces.keys.list` and `namespaces.keys.get` → `0x0228`). `kms_admin` on any other
+//!   operation is refused (`ERR_MALFORMED_MESSAGE`: the host never sends it there); a key route without it, or with an
+//!   op that is not its row's, is `AUZ_DENIED` (no authorization was carried for this op).
 //! - **Bounds** (R1b (4)): the body at most `nv_stx_kms_proto::admin::MAX_OP_BODY` and the assertion at most
 //!   `MAX_ASSERTION` bytes, checked before either is copied into the request (`ERR_LIMIT_EXCEEDED`); neither is ever
 //!   parsed here. The assertion moves into the request and the request's encoding is a zeroizing buffer; both are
@@ -58,8 +58,14 @@ use zeroize::Zeroizing;
 /// The key-list route's operation (the registry row's).
 pub const KEYS_LIST_OPERATION: &str = "namespaces.keys.list";
 
+/// The key item route's operation (the registry row's).
+pub const KEYS_GET_OPERATION: &str = "namespaces.keys.get";
+
 /// R1b (3): one row per cluster key route, each naming exactly one SEAM-22 §3.19 op.
-pub const KEY_ROUTES: &[(&str, u32)] = &[(KEYS_LIST_OPERATION, kms::OP_GET_KEY)];
+pub const KEY_ROUTES: &[(&str, u32)] = &[
+    (KEYS_LIST_OPERATION, kms::OP_GET_KEY),
+    (KEYS_GET_OPERATION, kms::OP_GET_KEY),
+];
 
 /// The relay route on the KMS card's `agent.mgmt` (SEAM-17 §3.21.3; the agent's `kms_relay::ADMIN_REQUESTS_PATH`).
 pub const ADMIN_REQUESTS_PATH: &str = "/v1/system/kms/admin-requests";
