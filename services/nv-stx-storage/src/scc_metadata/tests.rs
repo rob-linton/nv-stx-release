@@ -1828,7 +1828,7 @@ fn s27c_a_binding_change_is_admitted() {
 }
 
 /// S2.7 task 3 slice 3, DENY: a chain other than `[tenant, namespace, bucket]` (shorter, or with a fourth scope of the
-/// retired kind 4), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
+/// kind 4, System under nv-stx3's R21), a request without its caller, an If-Match, an enable with a body, and a disable whose body is
 /// absent, unknown or names another teardown are refused before any grant; a field 6 that names no well-formed binding
 /// (missing, another name, another kind's ID, unparseable or non-canonical text, two entries) is the concealed
 /// not-found (nv-stx3's SEAM-17 ruling: storage re-parses it); a `cancel` teardown is S3.6's (`ERR_FEATURE_PLANNED`),

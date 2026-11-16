@@ -559,13 +559,14 @@ pub enum Target {
 /// # Errors
 /// - `MD_VALUE_MALFORMED`: `current`'s desired or effective state is unlisted, or its generation is exhausted.
 /// - `EXT_BINDING_SUSPENDED`: an enable of a `Suspended` binding; its reason is the host's to clear (S3.6 revives it),
-///   never the owner's enable. A disable of one is served.
+///   never the owner's enable. A disable of one is served and keeps it `Suspended` with its reason (desired
+///   `Disabled`), so a disable then an enable is refused the same way.
 pub fn next_binding(
     current: &PluginBinding,
     target: Target,
 ) -> Result<Option<PluginBinding>, MdError> {
     let (desired, effective) = (current.desired()?, current.effective()?);
-    let (want, mode, to, installation_generation) = match target {
+    let (want, mode, to, installation_generation, reason) = match target {
         Target::Enabled {
             effective: to,
             installation_generation,
@@ -586,17 +587,25 @@ pub fn next_binding(
             {
                 return Ok(None);
             }
-            (DesiredState::Enabled, 0, to, installation_generation)
+            (DesiredState::Enabled, 0, to, installation_generation, 0)
         }
         Target::Disabled => {
             if desired == DesiredState::Disabled {
                 return Ok(None);
             }
+            // Rule (SEAM-16 §3.7.3; #2685 L1, XO MAJOR): the owner's disable never clears the host's suspension, so a
+            // suspended binding stays Suspended with its reason and a later enable is still refused
+            let (to, reason) = if effective == EffectiveState::Suspended {
+                (EffectiveState::Suspended, current.reason)
+            } else {
+                (EffectiveState::Disabled, 0)
+            };
             (
                 DesiredState::Disabled,
                 DisableMode::Drain as i32,
-                EffectiveState::Disabled,
+                to,
                 current.installation_generation,
+                reason,
             )
         }
     };
@@ -610,7 +619,7 @@ pub fn next_binding(
         desired_state: want as i32,
         disable_mode: mode,
         effective_state: to as i32,
-        reason: 0,
+        reason,
         ..current.clone()
     }))
 }

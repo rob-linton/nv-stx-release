@@ -998,9 +998,9 @@ fn s27c_a_change_of_a_row_changed_under_it_conflicts() {
 }
 
 /// DENY (review MED of S2.7 task 3 slice 3): an owner's enable never clears the host's reason of a `Suspended` binding
-/// (every reason, at either effective target): `EXT_BINDING_SUSPENDED`, and nothing to write. ALLOW pair: a disable of
-/// the same suspended binding moves it (to `Disabled`, its reason gone), and the same enable of the binding before it
-/// was suspended is served.
+/// (every reason, at either effective target): `EXT_BINDING_SUSPENDED`, and nothing to write. A disable of the same
+/// suspended binding is served but keeps it `Suspended` with its reason (#2685 L1, XO MAJOR), so the enable after it is
+/// refused the same way. ALLOW: the same enable of the binding before it was suspended is served.
 #[test]
 fn s27c_an_enable_never_revives_a_suspended_binding() {
     use nv_stx_metadata::records::plugin_binding::StateReason;
@@ -1033,15 +1033,143 @@ fn s27c_an_enable_never_revives_a_suspended_binding() {
         }
         let off = next_binding(&suspended, Target::Disabled).unwrap().unwrap();
         assert_eq!(
-            (off.effective_state, off.reason),
-            (EffectiveState::Disabled as i32, 0),
+            (off.desired_state, off.effective_state, off.reason),
+            (
+                DesiredState::Disabled as i32,
+                EffectiveState::Suspended as i32,
+                reason as i32
+            ),
             "{reason:?}"
         );
+        for to in [EffectiveState::Active, EffectiveState::Pending] {
+            assert_eq!(
+                next_binding(&off, on(to)).unwrap_err().code(),
+                nv_stx_errors::ext::EXT_BINDING_SUSPENDED,
+                "disabled then enabled: {reason:?} {to:?}"
+            );
+        }
     }
     assert!(
         next_binding(&active, on(EffectiveState::Active))
             .unwrap()
             .is_some()
+    );
+}
+
+/// The bucket's live row of `binding`, rewritten in place as the host's suspension with `reason` (S3.6's writer does
+/// not exist yet).
+fn suspend(
+    mem: &Mem,
+    s: &MetadataScope,
+    binding: u8,
+    reason: nv_stx_metadata::records::plugin_binding::StateReason,
+) {
+    let live = bindings_of(mem)
+        .into_iter()
+        .find(|b| b.binding_id == vec![binding; 16])
+        .unwrap();
+    let key = PluginBindingKey::binding(
+        bucket(BK),
+        BindingId::from_bytes([binding; 16]).unwrap(),
+        live.generation,
+    )
+    .unwrap();
+    let cur = mem.get::<PluginBinding>(s, &key).unwrap();
+    let mut txn = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+    txn.put_if_revision(
+        &key,
+        &PluginBinding {
+            effective_state: EffectiveState::Suspended as i32,
+            reason: reason as i32,
+            ..cur.record
+        },
+        Some(cur.revision),
+    )
+    .unwrap();
+    block_on(txn.commit(None)).unwrap();
+}
+
+/// DENY (#2685 L1, XO MAJOR): through the owner's routes, a disable then an enable of a `Suspended` binding never
+/// revives it. The disable is served and keeps the suspension and its reason; the enable is `EXT_BINDING_SUSPENDED`
+/// and writes nothing. ALLOW: the same disable then enable of a binding that is not suspended ends `Active`.
+#[test]
+fn s27c_a_disable_then_enable_never_revives_a_suspended_binding() {
+    use nv_stx_metadata::records::plugin_binding::StateReason;
+    let mem = store();
+    let s = bscope([1; 16], OWNER);
+    let seen: Seen = Arc::default();
+    run(&mem, &s, &req(0xB1, &[1]), &idem(OWNER, 1, 0xD1), true).unwrap();
+    run(&mem, &s, &req(0xB2, &[1]), &idem(OWNER, 2, 0xD2), true).unwrap();
+    suspend(&mem, &s, 0xB1, StateReason::FeedGap);
+    let row = |id: u8| {
+        bindings_of(&mem)
+            .into_iter()
+            .find(|b| b.binding_id == vec![id; 16])
+            .unwrap()
+    };
+    // DENY: disable (served), then enable (refused, nothing written); still Suspended with its reason
+    let off = change(
+        &mem,
+        &s,
+        0xB1,
+        Change::Disable,
+        &idem(OWNER, 3, 0xD3),
+        true,
+        &seen,
+    )
+    .unwrap();
+    assert!(off.changed);
+    assert_eq!(
+        off.states,
+        Some((EffectiveState::Suspended, EffectiveState::Suspended))
+    );
+    let before = mem.snapshot();
+    assert_eq!(
+        code(change(
+            &mem,
+            &s,
+            0xB1,
+            Change::Enable,
+            &idem(OWNER, 4, 0xD4),
+            true,
+            &seen
+        )),
+        nv_stx_errors::ext::EXT_BINDING_SUSPENDED
+    );
+    assert_eq!(mem.snapshot(), before, "a refused enable writes nothing");
+    let b1 = row(0xB1);
+    assert_eq!(
+        (b1.desired_state, b1.effective_state, b1.reason),
+        (
+            DesiredState::Disabled as i32,
+            EffectiveState::Suspended as i32,
+            StateReason::FeedGap as i32
+        )
+    );
+    // ALLOW: the unsuspended binding's disable then enable ends Active
+    for (c, n) in [(Change::Disable, 5), (Change::Enable, 6)] {
+        assert!(
+            change(
+                &mem,
+                &s,
+                0xB2,
+                c,
+                &idem(OWNER, n, 0xD0 + n as u8),
+                true,
+                &seen
+            )
+            .unwrap()
+            .changed
+        );
+    }
+    let b2 = row(0xB2);
+    assert_eq!(
+        (b2.desired_state, b2.effective_state, b2.reason),
+        (
+            DesiredState::Enabled as i32,
+            EffectiveState::Active as i32,
+            0
+        )
     );
 }
 

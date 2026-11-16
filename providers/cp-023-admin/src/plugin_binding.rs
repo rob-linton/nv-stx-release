@@ -555,7 +555,7 @@ mod tests {
             let mut r = change_request(TENANT, TENANT, verb);
             r.target_chain.pop();
             assert_eq!(change(&r, &fwd, verb).status, 400);
-            // a fourth scope (the retired ScopeKind 4 form) is no chain this route takes
+            // a fourth scope (kind 4, System under nv-stx3's R21) is no chain this route takes
             let mut r = change_request(TENANT, TENANT, verb);
             r.target_chain.push(ScopeRef {
                 kind: 4,
