@@ -12,7 +12,7 @@
     "card_model": "BF3 B3220", "firmware": "32.50.1002", "bsp": "4.16.0", "doca": "3.5.0098",
     "kernel": "6.8.0-1030-bluefield", "glibc": "2.39", "page_size": 4096, "mode": "development"
   },
-  "dev_limitations": ["single-card", "doca-3.5.0098-dev-only"],
+  "dev_limitations": ["single-card", "doca-3.5.0098-dev-only", "development-mode"],
   "topology": [{ "card": "fsp01-bf3", "role": "combined", "fabric": null }],
   "health_pre": [
     { "name": "card-ssh", "result": { "status": "Healthy" } },

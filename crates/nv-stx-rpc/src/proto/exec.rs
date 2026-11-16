@@ -709,6 +709,25 @@ pub struct CompleteTarget {
     /// with feature bit 17 `exec.complete-continuation` enabled on the session.
     #[prost(bool, tag = "6")]
     pub continued: bool,
+    /// S4.7 folder ACL slice B: the oneof `expected_head` (fields 7 and 8), the selection nv-stx-lb's fresh Complete-time
+    /// folder decision was made on, held as `PutTarget.expected_head` is (SEAM-05 G3 `HeadIs`); absent: no pin. Sent
+    /// only on a session with feature bit 25 `exec.put-pin`.
+    #[prost(oneof = "complete_target::ExpectedHead", tags = "7, 8")]
+    pub expected_head: Option<complete_target::ExpectedHead>,
+}
+
+/// Nested types of [`CompleteTarget`].
+pub mod complete_target {
+    /// The oneof `expected_head`: what the key's head selected when nv-stx-lb decided the Complete.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum ExpectedHead {
+        /// The head selected this version: exactly 16 bytes, not all zero (`crate::exec` refuses any other).
+        #[prost(bytes = "vec", tag = "7")]
+        ExpectedGeneration(Vec<u8>),
+        /// The head selected nothing; only `true` is valid (`crate::exec` refuses `false`).
+        #[prost(bool, tag = "8")]
+        ExpectedNone(bool),
+    }
 }
 
 /// A continuation chunk of a CompleteMultipartUpload part list (`StreamEvent` member 8, §3.3).
@@ -855,6 +874,25 @@ pub struct PutTarget {
     /// two before anything opens the token.
     #[prost(bytes = "vec", tag = "8")]
     pub lock_token: Vec<u8>,
+    /// S4.7 folder ACL slice B: the oneof `expected_head` (fields 9 and 10), the selection nv-stx-lb's folder decision
+    /// was made on and storage's publication is held to (SEAM-05 G3 `HeadIs(Selection)`); `None` pins nothing (zero
+    /// wire bytes). Sent only on a session that negotiated feature bit 25 `exec.put-pin`.
+    #[prost(oneof = "put_target::ExpectedHead", tags = "9, 10")]
+    pub expected_head: Option<put_target::ExpectedHead>,
+}
+
+/// `PutTarget` oneofs.
+pub mod put_target {
+    /// The oneof `expected_head`: what the key's head selected when nv-stx-lb decided the PUT.
+    #[derive(Clone, PartialEq, Eq, ::prost::Oneof)]
+    pub enum ExpectedHead {
+        /// The head selected this version: exactly 16 bytes, not all zero (`crate::exec` refuses any other).
+        #[prost(bytes = "vec", tag = "9")]
+        ExpectedGeneration(Vec<u8>),
+        /// The head selected nothing; only `true` is valid (`crate::exec` refuses `false`).
+        #[prost(bool, tag = "10")]
+        ExpectedNone(bool),
+    }
 }
 
 impl core::fmt::Debug for PutTarget {
@@ -870,6 +908,15 @@ impl core::fmt::Debug for PutTarget {
             .field("user_metadata", &self.user_metadata)
             .field("tags", &self.tags)
             .field("lock_token_len", &self.lock_token.len())
+            // SEAM-18 INV-TEL-10: (S4.7 folder ACL slice B) which pin rides, never the generation it names
+            .field(
+                "expected_head",
+                &match &self.expected_head {
+                    None => "none",
+                    Some(put_target::ExpectedHead::ExpectedGeneration(_)) => "generation",
+                    Some(put_target::ExpectedHead::ExpectedNone(_)) => "no-version",
+                },
+            )
             .finish()
     }
 }

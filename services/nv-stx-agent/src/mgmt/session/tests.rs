@@ -1259,7 +1259,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             if method == "GET" {
                 let r = irec::InstallationRecord {
                     installation_id: id,
-                    instance: "cp-023".parse().unwrap(),
+                    instance: irec::Instance::Hosted("cp-023".parse().unwrap()),
                     artifact: [9; 32],
                     generation: 1,
                     state: irec::InstallationState::Active,
