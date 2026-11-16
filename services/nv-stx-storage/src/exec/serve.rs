@@ -107,6 +107,10 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
+// (S4.18 B3a) the SCC repository.get handler's read through this server's GET engine
+#[cfg(feature = "dev-gate")]
+mod repository_read;
+
 // S6.27: the default PUT write path on the drives' threads, and an object striped over two real CP-014 pools (its S4.12
 // six-pool bed is also the route test's in `exec::tests::put_tests`)
 #[cfg(test)]
@@ -764,6 +768,10 @@ pub(crate) struct ExecHost<S: ExecSource> {
     stamp: crate::stamp::StampClock,
     /// D36 (c): the HELLO's `max_early_windows` each session of this host holds ([`Knobs::early_cap`]).
     early_cap: u32,
+    /// S6.23 C1: the writer lease's settings ([`ExecHost::with_member_lease`]): this process's instance ID (the bed's
+    /// `holders[]` row; `None`: one is minted at the start), `membership.lease_ttl_ms` and `membership.lease_renew_ms`.
+    #[cfg(feature = "bed-config-source")]
+    member_lease: (Option<[u8; 16]>, u32, u32),
     /// S4.6 Object Lock slice 2, TEST BUILDS ONLY: the qualified time a retention write evaluates against. No product
     /// configuration reaches it (the field does not exist outside `cfg(test)`); a product build has no SEAM-06 trusted
     /// time yet (OD-LK-25), so every time-dependent retention change answers `LK_TIME_UNQUALIFIED` (503).
@@ -1033,6 +1041,12 @@ impl<S: ExecSource> ExecHost<S> {
             lock_seen: super::writer_lock::LockObservations::default(),
             stamp,
             early_cap: knobs.early_cap,
+            #[cfg(feature = "bed-config-source")]
+            member_lease: (
+                None,
+                super::writer_lease::DEFAULT_TTL_MS,
+                super::writer_lease::DEFAULT_RENEW_MS,
+            ),
             #[cfg(test)]
             test_now: None,
         }
@@ -1261,6 +1275,20 @@ impl<S: ExecSource> ExecHost<S> {
         self
     }
 
+    /// S6.23 C1: the writer lease's settings: this process's `instance` (the bed's `holders[]` row names it; `None`
+    /// mints one at the start) and the config's `membership.lease_ttl_ms` / `membership.lease_renew_ms` (checked at
+    /// load, `nv_stx_metadata::records::member_lease::check_timing`).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn with_member_lease(
+        mut self,
+        instance: Option<[u8; 16]>,
+        ttl_ms: u32,
+        renew_ms: u32,
+    ) -> Self {
+        self.member_lease = (instance, ttl_ms, renew_ms);
+        self
+    }
+
     /// S6.20 E3b-3: the namespace T1 audit reserve's budget in events (`one_sync_audit_reserve_events`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn with_audit_reserve_budget(self, events: u64) -> Self {
@@ -1375,7 +1403,7 @@ impl<S: ExecSource> ExecHost<S> {
             && let Some((holders, namespaces)) = window
             && super::bench_ack::starts_window(b, holders)
         {
-            self.start_window(b, namespaces);
+            self.start_window(b, holders, namespaces);
         }
         if let Some(b) = self.bench.as_ref() {
             b.mark_replayed();
@@ -1394,11 +1422,16 @@ impl<S: ExecSource> ExecHost<S> {
     fn start_window(
         &self,
         bench: &Arc<super::bench_ack::BenchAck>,
+        holders: usize,
         namespaces: Vec<NamespaceScope>,
     ) {
         use super::node_window::{MdWindow, NodeWindows, PendingPlaces, spawn_ticks};
-        let Ok(node) = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes())
-        else {
+        let node = nv_stx_types::id::NodeId::from_bytes(*self.service.issuer.node.as_bytes());
+        // S6.23 C1: the writer lease first, before the window and before any PUT is served (the exec server refuses
+        // every PUT until the replay gate opens, after this): with more than one storage node no one-sync write is
+        // admitted or acked until this process holds it
+        self.start_lease(bench, holders, node.as_ref().ok().copied());
+        let Ok(node) = node else {
             return;
         };
         let port = Arc::new(MdWindow {
@@ -1417,6 +1450,59 @@ impl<S: ExecSource> ExecHost<S> {
         if spawn_ticks(windows, pending, namespaces).is_err() {
             tracing::error!(
                 "q90: this node's window rows have no rewrite thread; their buckets keep waiting on other nodes"
+            );
+        }
+    }
+
+    /// S6.23 C1: this process's writer lease (`super::writer_lease`) on `bench`, required with more than one storage
+    /// node (`holders`), renewed by its own thread over the bed metadata. With no node identity, an instance ID that
+    /// cannot be minted or a thread that cannot start, the lease stays installed and never held: every one-sync write
+    /// of this process takes two-sync (fail closed), with one ERROR line.
+    #[cfg(feature = "bed-config-source")]
+    fn start_lease(
+        &self,
+        bench: &Arc<super::bench_ack::BenchAck>,
+        holders: usize,
+        node: Option<nv_stx_types::id::NodeId>,
+    ) {
+        use super::writer_lease::{MdLease, WriterLease, spawn_renewals};
+        let required = holders > 1;
+        let (instance, ttl_ms, renew_ms) = self.member_lease;
+        let instance = instance.or_else(|| {
+            use nv_stx_types::id::IdEntropy as _;
+            let mut i = [0u8; 16];
+            super::entropy::OsEntropy::new().fill(&mut i).ok()?;
+            // a non-zero ID (the record's rule), as the acceptor's own
+            i[0] |= 1;
+            Some(i)
+        });
+        let (Some(node), Some(instance)) = (node, instance) else {
+            // fail closed: a required lease that is never acquired
+            let anyone = nv_stx_types::id::NodeId::from_bytes([1; 16]);
+            if let Ok(n) = anyone {
+                bench.set_lease(Arc::new(WriterLease::new(
+                    required, n, [1; 16], ttl_ms, renew_ms,
+                )));
+            }
+            tracing::error!(
+                required,
+                "S6.23 C1: no node identity or instance ID for the writer lease; this process's one-sync PUTs take \
+                 two-sync"
+            );
+            return;
+        };
+        let lease = Arc::new(WriterLease::new(required, node, instance, ttl_ms, renew_ms));
+        bench.set_lease(Arc::clone(&lease));
+        if !required {
+            return;
+        }
+        let port = Arc::new(MdLease {
+            meta: self.meta.clone(),
+            rt: self.rt.clone(),
+        });
+        if spawn_renewals(lease, port).is_err() {
+            tracing::error!(
+                "S6.23 C1: the writer lease has no renewal thread; this process's one-sync PUTs take two-sync"
             );
         }
     }
@@ -1932,7 +2018,7 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
                 && let Some((holders, namespaces)) = self.source.window_source()
                 && super::bench_ack::starts_window(b, holders)
             {
-                self.start_window(b, namespaces);
+                self.start_window(b, holders, namespaces);
             }
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
@@ -4440,10 +4526,19 @@ impl<S: ExecSource> SessionExec<S> {
             });
         #[cfg(not(feature = "bed-config-source"))]
         let others: Option<Vec<nv_stx_types::id::NodeId>> = None;
+        // S6.23 J1b: with a bench (a bed start), every NodeWindow row but this node's own is scanned in the same
+        // transaction, so a joiner the bed's holders do not name is fenced too; this node is its service identity
+        #[cfg(feature = "bed-config-source")]
+        let own = self.host.bench.as_ref().and_then(|_| {
+            nv_stx_types::id::NodeId::from_bytes(*self.host.service.issuer.node.as_bytes()).ok()
+        });
+        #[cfg(not(feature = "bed-config-source"))]
+        let own: Option<nv_stx_types::id::NodeId> = None;
         match self.host.rt.block_on(delete_bucket_fenced(
             self.host.meta.authority(),
             &req,
             others.as_deref().unwrap_or(&[]),
+            own,
         )) {
             Ok(_) => {
                 tracing::info!("exec: DeleteBucket committed");
@@ -4876,7 +4971,8 @@ impl<S: ExecSource> SessionExec<S> {
     /// S4.6 slice 1: the unary PutBucketVersioning of the admitted bucket. The node's version-lifecycle provider decides
     /// (operator directive, 3 November 2026): none installed is `ERR_FEATURE_NOT_INSTALLED` (501) and an unavailable
     /// one `ERR_PROVIDER_UNAVAILABLE` (503), both before anything is read; otherwise CP-019's one guarded transaction
-    /// stores the state the provider admitted against the record read for update. No build installs one yet.
+    /// stores the state the provider admitted against the record read for update. `default` and `generic` install the
+    /// reference provider (S4.6, 15 November 2026).
     fn put_bucket_versioning(
         &self,
         md_scope: &MetadataScope,
@@ -5064,7 +5160,7 @@ impl<S: ExecSource> SessionExec<S> {
         let done = delete_commit(
             self.host.meta.authority(),
             &self.host.rt,
-            self.host.failpoints.at(&key),
+            self.host.failpoints.at(&a.ctx, bucket, &key),
             &self.host.reclaim,
             &self.host.sealer,
             cap,
@@ -6140,6 +6236,7 @@ impl<S: ExecSource> SessionExec<S> {
                 if let Some(c) = job.complete.as_mut() {
                     c.pending = Some(pending);
                 }
+                let commit_id = job.commit_id;
                 if let Err(unsent) = slot.send(job) {
                     // the thread is gone (a panic): publish here, before the answer, which then stays truthful
                     tracing::error!(
@@ -6153,6 +6250,19 @@ impl<S: ExecSource> SessionExec<S> {
                     if let Err(e) = published {
                         return Some(complete_answer(Err(e)));
                     }
+                    // published before the answer: a two-sync answer, which needs no lease
+                    return Some(complete_answer(Ok(outcome)));
+                }
+                // S6.23 C1 (check 2 of 2): the writer lease, immediately before the one-sync ack. Lapsed since the
+                // admission: the job was still handed to its publication above (the place stays held), and the answer
+                // is outcome unknown, never a definite failure and never Ok
+                if !ack.lease_held() {
+                    ack.note_ack_lapse();
+                    // SEAM-05 INV-IO-01: no one-sync ack without a held lease; SEAM-20 INV-ERR-13: unknown, reconciled
+                    // by the Complete's commit ID
+                    return Some(complete_answer(Err(super::route_put::lease_lapsed(
+                        commit_id,
+                    ))));
                 }
                 Some(complete_answer(Ok(outcome)))
             }

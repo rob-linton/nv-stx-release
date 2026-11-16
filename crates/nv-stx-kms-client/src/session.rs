@@ -19,6 +19,8 @@
 //!
 //! 5. (WP-M0-20 task 4c slice 2a) [`KmsSession::issue_dek_batch`] and [`KmsSession::unwrap_deks`]: pool-mode DEKs
 //!    (SEAM-15 §3.6 mode 2), landed in the caller's [`DekArena`] ([`crate::pool`]).
+//! 6. (S4.3) [`KmsSession::rewrap_envelopes`]: same-profile rewrap of record envelopes to a later key version inside
+//!    the KMS; the answer carries new WRAPPED_DEK values only, never a DEK, so it is never read as a secret frame.
 //!
 //! Frames go through `nv_stx_kms_proto::frame` (header checked before the body is read). A `SECRET_BODY` frame is
 //! refused before its body is read except as the answer to `IssueDekBatch` or `UnwrapDeks`, whose body is read into a
@@ -41,7 +43,7 @@ use nv_stx_kms_proto::envelope::KeyContext;
 use nv_stx_kms_proto::frame::{
     ALPN, DEFAULT_MAX_BODY, Flags, FrameError, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
-use nv_stx_kms_proto::keyref::KeyDomain;
+use nv_stx_kms_proto::keyref::{KeyDomain, KeyVersion};
 use nv_stx_kms_proto::lease_types::{AuthorityStamp, KeySelector, TransportMismatch};
 use nv_stx_kms_proto::messages::{
     self as wire, Message, Method, ProtocolVersion, TRACE_CONTEXT_LEN,
@@ -59,7 +61,7 @@ use rustls::{ClientConnection, StreamOwned};
 use crate::KeyError;
 use crate::filter::{ClientRoleFilter, FilterError, LbKeyPath};
 use crate::lease::{GrantFacts, Lease, LeaseRequest, MonoInstant};
-use crate::pool::{DekBatch, UnwrapRequest, Unwrapped};
+use crate::pool::{DekBatch, RewrapRequest, Rewrapped, UnwrapRequest, Unwrapped};
 use crate::secret::{Dek, DekArena, SecretArena};
 
 /// The name the colocated client dials (SEAM-12 `kms.local`). Never the KMS's identity: the pinned-URI verifier
@@ -525,6 +527,19 @@ impl KmsSession {
         trace_context: [u8; TRACE_CONTEXT_LEN],
         anchor: Option<(&mut LeaseRequest, &dyn MonotonicClock)>,
     ) -> Result<(wire::Response, Option<MonoInstant>), ClientError> {
+        self.call(method, request_id, body, trace_context, anchor, true)
+    }
+
+    /// [`Self::call_secret`], with a `SECRET_BODY` answer refused before its body is read unless `secret_ok`.
+    fn call(
+        &mut self,
+        method: Method,
+        request_id: Vec<u8>,
+        body: wire::request::Body,
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+        anchor: Option<(&mut LeaseRequest, &dyn MonotonicClock)>,
+        secret_ok: bool,
+    ) -> Result<(wire::Response, Option<MonoInstant>), ClientError> {
         let stream = self.next_stream;
         self.next_stream = stream
             .checked_add(2)
@@ -542,7 +557,7 @@ impl KmsSession {
         let anchor = anchor.map(|(req, clock)| req.mark_sent(MonoInstant::now(clock)));
         self.tls.write_all(frame.wire())?;
         self.tls.flush()?;
-        let resp = match self.recv_frame(true)? {
+        let resp = match self.recv_frame(secret_ok)? {
             (h, Message::Response(r)) if h.stream_id == stream => r,
             (_, Message::SessionError(e)) => return Err(ClientError::SessionClosed(e.status)),
             _ => return Err(ClientError::Unexpected("RESPONSE")),
@@ -741,6 +756,87 @@ impl KmsSession {
                 });
             }
             Ok(out)
+        })
+    }
+
+    /// `RewrapEnvelopes` (SEAM-15 §3.13; SEAM-22 §3.10 "Same-profile rewrap"): each record envelope's DEK moved by the
+    /// KMS to version `to` of its key; one outcome per item, in order: the new WRAPPED_DEK value (stored by the caller
+    /// as a SEAM-03 superseding envelope with the record's unchanged KEY_CONTEXT) or the KMS's refusal status. No DEK
+    /// reaches the client: a `SECRET_BODY` answer is refused before its body is read.
+    ///
+    /// # Errors
+    /// Before any frame: the role filter's refusal (`WRAP | UNWRAP`), [`ClientError::Frame`] for 0 or more than 64
+    /// items or an envelope out of bounds. After: a refusal ([`ClientError::Refused`]), an answer with another number
+    /// of outcomes ([`ClientError::Unexpected`]), or a failed session; each leaves the session unusable.
+    pub fn rewrap_envelopes(
+        &mut self,
+        domain: KeyDomain,
+        to: KeyVersion,
+        items: &[RewrapRequest],
+        trace_context: [u8; TRACE_CONTEXT_LEN],
+    ) -> Result<Vec<Rewrapped>, ClientError> {
+        let ops = KeyOps::WRAP.union(KeyOps::UNWRAP);
+        self.filter
+            .check(domain.purpose(), ops)
+            .map_err(filter_refusal)?;
+        let body = wire::RewrapEnvelopes {
+            domain: {
+                let mut w = nv_stx_types::canon::Writer::new();
+                nv_stx_types::canon::Cbe::encode(&domain, &mut w);
+                w.into_bytes()
+            },
+            to_version: to.get(),
+            items: items
+                .iter()
+                .map(|i| wire::RewrapItem {
+                    key_context: i.key_context.to_vec(),
+                    wrapped_dek_value: i.wrapped_dek_value.clone(),
+                })
+                .collect(),
+        };
+        wire::Body::check(&body)?;
+        // a fresh request ID from the OS generator (SEAM-15 INV-KEY-07); the call is safe to repeat
+        let request_id = LeaseRequest::new(
+            domain,
+            KeySelector::CurrentForWrite,
+            ops,
+            ReleaseMode::PrewrappedPool,
+            1,
+        )
+        .map_err(ClientError::Key)?
+        .request_id();
+        self.guarded(|s| {
+            // SEAM-15 INV-KEY-12: this answer never carries key material, so a secret frame is refused unread
+            let (resp, _) = s.call(
+                Method::RewrapEnvelopes,
+                request_id.as_bytes().to_vec(),
+                wire::request::Body::RewrapEnvelopes(body),
+                trace_context,
+                None,
+                false,
+            )?;
+            let result = resp
+                .rewrapped_envelopes()
+                .ok_or(ClientError::Unexpected("RewrapEnvelopesResult"))?;
+            if result.items.len() != items.len() {
+                return Err(ClientError::Unexpected("rewrapped.count"));
+            }
+            result
+                .items
+                .iter()
+                .map(|item| match &item.outcome {
+                    Some(wire::rewrapped_envelope::Outcome::WrappedDekValue(w)) => {
+                        Ok(Ok(w.clone()))
+                    }
+                    Some(wire::rewrapped_envelope::Outcome::Status(code)) => {
+                        Ok(Err(u8::try_from(*code)
+                            .ok()
+                            .and_then(KeyStatus::from_code)
+                            .ok_or(ClientError::Unexpected("rewrapped.status"))?))
+                    }
+                    None => Err(ClientError::Unexpected("rewrapped.outcome")),
+                })
+                .collect()
         })
     }
 

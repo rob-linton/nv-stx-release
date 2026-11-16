@@ -30,6 +30,8 @@ fn request(floor: u64) -> CreateRequest {
         expected_console_identity: "localhost".to_owned(),
         requested_actions: vec!["observe"],
         claim_ref: EnrollmentClaimId::from_bytes([0x42; 16]).unwrap(),
+        prior_binding: None,
+        recovery: false,
     }
 }
 

@@ -1588,6 +1588,7 @@ const K2N3: Genesis = Genesis {
     revoke_v1: false,
     software: false,
     pool: false,
+    rotated: false,
 };
 
 /// The canonical `nv-stx.effective-config.v1` envelope (role `kms`) around `values`, its digest computed by
@@ -1874,10 +1875,10 @@ fn config_start_is_sealed_sends_ready_and_refuses_key_operations() {
         b.svc().authority.get().is_none(),
         "no authority while sealed"
     );
-    // supervisor socket: <role>:<agent group> 0750 directory, 0660 socket (SEAM-19 §3.7)
+    // supervisor socket: <role>:<agent group> 2750 directory, 0660 socket (SEAM-19 §3.7)
     let sup = b.supervisor_socket();
     let d = fs::symlink_metadata(sup.parent().unwrap()).unwrap();
-    assert_eq!((d.mode() & 0o7777, d.gid()), (0o750, b.gid));
+    assert_eq!((d.mode() & 0o7777, d.gid()), (0o2750, b.gid));
     let s = fs::symlink_metadata(&sup).unwrap();
     assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
     assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, b.gid));
@@ -2124,7 +2125,20 @@ fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
     );
     assert!(!sup.join("kms").exists(), "no kms/ for a refused owner");
 
-    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 0750 kms/
+    // DENY: a kms/ of this process and the agent group without the setgid bit (the pre-fix 0750): the socket would be
+    // born with this process's group, and a role account outside the agent group gets EPERM on the Binder's chown
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(sup.join("kms"))
+        .unwrap();
+    std::os::unix::fs::lchown(sup.join("kms"), None, Some(gid)).unwrap();
+    mode(&sup.join("kms"), 0o750);
+    let e = bind(ids).unwrap_err();
+    assert!(e.contains("mode 2750"), "{e}");
+    assert!(!sock.exists(), "no socket in a kms/ without setgid");
+    fs::remove_dir(sup.join("kms")).unwrap();
+
+    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 2750 kms/
     let l = crate::supervisor::bind_supervisor(&sock, gid, ids).expect("a closed tree binds");
     let s = fs::symlink_metadata(&sock).unwrap();
     assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
@@ -2135,7 +2149,7 @@ fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
             .permissions()
             .mode()
             & 0o7777,
-        0o750
+        0o2750
     );
     drop(l);
 }
@@ -2664,4 +2678,27 @@ fn config_load_follows_the_installed_current_json_link_and_no_other() {
         let e = crate::config::load(&dir.0.join(n)).unwrap_err();
         assert!(e.contains("link") || e.contains("symlink"), "{n}: {e}");
     }
+}
+
+/// S1.6 part 3 (SEAM-17 §3.22 interim, SEAM-19 §3.10), the DONE-TEST chain's kms half: the agent applies
+/// `tests/fixtures/s16-kms-desired.json` and installs `tests/fixtures/s16-kms-current.json` as `services/kms/current.json`
+/// before it launches kms (the agent's `kms_launch` test `s16_applied_kms_document_is_installed_before_the_launch`
+/// asserts those bytes); here kms parses that same file and starts from it through an installed `current.json` link.
+/// The fixture was written by an independent canonicaliser (Python `json.dumps(sort_keys)` and `hashlib.sha256`), not by
+/// `effective::render`.
+#[test]
+fn s16_kms_parses_the_agent_installed_current_json_fixture() {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/s16-kms-current.json"
+    ));
+    let a = crate::config::parse(bytes).expect("kms parses the agent's file");
+    assert_eq!(a.state_dir, PathBuf::from("/var/lib/nv-stx/kms"));
+    assert_eq!(a.client_uids, vec![1001]);
+    assert_eq!(a.agent_uid, Some(990));
+    let dir = Scratch::new("s16-current");
+    nv_stx_runtime::effective_file::install(&dir.0, 1, bytes, 0o440, None).unwrap();
+    let loaded = crate::config::load(&dir.0.join(nv_stx_runtime::effective_file::CURRENT))
+        .expect("kms starts from the installed current.json");
+    assert_eq!(loaded, a);
 }

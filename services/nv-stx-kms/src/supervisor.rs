@@ -7,9 +7,11 @@
 //! - **Socket**: `<runtime>/supervisor/kms/supervisor.sock` (default `/run/nv-stx/supervisor/kms/supervisor.sock`),
 //!   `AF_UNIX` `SOCK_SEQPACKET`; the role binds, the agent connects. `<runtime>` and `supervisor/` (created 0755
 //!   if absent) must each be a real directory (not a symlink), owned by this process or root and writable by neither
-//!   group nor others; anything else refuses the start before anything is created under it. `kms/` is created 0750
+//!   group nor others; anything else refuses the start before anything is created under it. `kms/` is created 2750
 //!   with the agent group (`nvstx-agent` by default; the release's `tmpfiles.d` creates it in production) or must
-//!   already be exactly this process's, 0750, that group. The socket itself is bound through the SEAM-12 `Binder`
+//!   already be exactly this process's, 2750, that group. The setgid bit makes the socket born with the agent group,
+//!   so the `Binder`'s chown to it needs no membership: `nvstx-kms` is no member of `nvstx-agent` (a 0750 `kms/`
+//!   gave the socket `nvstx-kms`'s group and the chown `EPERM`). The socket itself is bound through the SEAM-12 `Binder`
 //!   (`nv_stx_net::bind::bind_unix_seqpacket`, registry row 0x0005, role `kms`): it re-checks every directory from
 //!   `<runtime>` down, removes only a stale socket of this process's, and makes the socket 0660 with the agent group,
 //!   verified by `lstat` and `SO_TYPE`, before `listen` (SEAM-12 INV-NET-05, INV-NET-40).
@@ -69,8 +71,9 @@ const SUPERVISOR_ROW: ListenerId = ListenerId(0x0005);
 const SOCKET_FILE: &str = "supervisor.sock";
 const ROLE_DIR: &str = "kms";
 const PARENT_DIR: &str = "supervisor";
-/// `<role account>:nvstx-agent 0750` (SEAM-19 §3.7).
-const DIR_MODE: u32 = 0o750;
+/// `<role account>:nvstx-agent 2750` (SEAM-19 §3.7; the release's `tmpfiles.d`): setgid, so that the socket is born
+/// with the agent group (module docs "Socket").
+const DIR_MODE: u32 = 0o2750;
 /// The receive slot: one packet (module docs "Packets").
 pub(crate) const RECV_SLOT: usize = 20 * 1024;
 /// Agent connections served at once (one receive slot each).
@@ -262,7 +265,7 @@ pub(crate) fn bind_supervisor(
     above(parent)?;
     match fs::DirBuilder::new().mode(0o700).create(role_dir) {
         Ok(()) => {
-            // <role account>:<agent group> 0750: the group first, then the mode, on a directory only we can reach
+            // <role account>:<agent group> 2750: the group first, then the mode, on a directory only we can reach
             std::os::unix::fs::lchown(role_dir, None, Some(gid))
                 .map_err(|e| format!("{}: group {gid}: {e}", role_dir.display()))?;
             fs::set_permissions(role_dir, fs::Permissions::from_mode(DIR_MODE))
@@ -278,7 +281,7 @@ pub(crate) fn bind_supervisor(
         || m.gid() != gid
     {
         return Err(format!(
-            "{}: must be this process's, mode 0750, group {gid}",
+            "{}: must be this process's, mode 2750, group {gid}",
             role_dir.display()
         ));
     }

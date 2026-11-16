@@ -301,6 +301,14 @@ pub(crate) fn check_profile_context(v: &[u8]) -> Result<(), FormatError> {
     Ok(())
 }
 
+/// AEAD_PARAMS value rules (§3.9): 32 bytes, reserved bytes 28..32 zero. Shared by record headers and the EC escrow.
+pub(crate) fn check_aead_params(v: &[u8]) -> Result<(), FormatError> {
+    if v.len() != 32 || !all_zero(v, 28, 32)? {
+        return Err(malformed("AEAD_PARAMS reserved bytes set"));
+    }
+    Ok(())
+}
+
 /// §3.9 table: every known TLV's flags, size and value rules, and the presence rules of §3.10.
 fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Result<(), FormatError> {
     if h.tlvs.len() > MAX_TLVS {
@@ -427,10 +435,8 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             ));
         }
     }
-    if let Some(a) = first(h, TLV_AEAD_PARAMS)
-        && !all_zero(&a.value, 28, 32)?
-    {
-        return Err(malformed("AEAD_PARAMS reserved bytes set"));
+    if let Some(a) = first(h, TLV_AEAD_PARAMS) {
+        check_aead_params(&a.value)?;
     }
     let mb = first(h, TLV_MANIFEST_BINDING);
     if mb.is_none() == (h.kind == RecordKind::ManifestPage) {

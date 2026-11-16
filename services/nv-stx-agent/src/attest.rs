@@ -41,7 +41,9 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use nv_stx_config::bootstrap::{Identity, IdentityInput};
 use nv_stx_identity::cert::dev_root::dev_cluster;
-use nv_stx_identity::decision::{DecisionKind, MemberKey, VerifyContext, verify_decision};
+use nv_stx_identity::decision::{
+    DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
+};
 use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
 use nv_stx_identity::evidence::wire::{ChallengeWire, decode_challenge};
 use nv_stx_identity::evidence::{ChallengePurpose, EvidenceFormat, EvidenceRequest, IdCode};
@@ -224,14 +226,13 @@ pub(crate) fn cluster_of(b: &VerifiedTrustBundle, node: &NodeId) -> Result<[u8; 
 }
 
 /// (S1.18 wiring) The agent's cluster from `[identity.store]`'s verified trust bundle at or above `floor` (the held
-/// `trust_bundle_generation`), by [`cluster_of`]: never from a request or a configuration literal.
+/// `trust_bundle_generation`), by [`login_cluster`]: never from a request or a configuration literal.
 ///
 /// # Errors
 /// The reason: no usable `[identity.store]`, no floor, a bundle that does not verify, or a zero cluster.
 pub(crate) fn agent_cluster(
     identity: &Identity,
     floor: Option<u64>,
-    node: &NodeId,
 ) -> Result<nv_stx_types::id::ClusterId, String> {
     let IdentityInput::Set(store) = &identity.store else {
         return Err("identity.store is absent or refused".to_owned());
@@ -239,8 +240,22 @@ pub(crate) fn agent_cluster(
     let floor = floor.ok_or("the trust_bundle_generation floor cannot be read")?;
     let (_, bundle) =
         source::load_trust(store, floor).map_err(|c| format!("{}: {}", c.key, c.reason))?;
-    let raw = cluster_of(&bundle, node)?;
-    nv_stx_types::id::ClusterId::from_bytes(raw)
+    login_cluster(&bundle)
+}
+
+/// (S1.18; the SEAM-13 owner's ruling, 16 November 2026) The cluster the cluster login's realm confirm compares
+/// storage's answer with: the cluster the VERIFIED trust bundle names, in every trust domain, exactly as a production
+/// agent's ([`cluster_of`]'s non-development branch). OD-ID-17 Q4's `dev_cluster(node)` is how the on-card development
+/// root mints its own leaves (`dev_svc_uri`); it never overrides a verified bundle that names a provisioned cluster
+/// (the t1 bed's `dev-t1`). Device decisions keep [`cluster_of`]. A bundle naming another cluster than storage's verified
+/// catalog is still refused by the confirm (`Refusal::OtherCluster`).
+///
+/// # Errors
+/// The bundle names the zero cluster.
+pub(crate) fn login_cluster(
+    bundle: &VerifiedTrustBundle,
+) -> Result<nv_stx_types::id::ClusterId, String> {
+    nv_stx_types::id::ClusterId::from_bytes(bundle.cluster_id())
         .map_err(|_| "the trust bundle names no cluster".to_owned())
 }
 
@@ -343,6 +358,8 @@ impl DecisionTrust {
             issued_at_ms: c.issued_at_ms,
             not_after_ms: c.not_after_ms,
             signer: v.signer,
+            key_epoch: c.key_epoch,
+            production: c.mode == DecisionMode::Production,
         })
     }
 }
@@ -362,6 +379,10 @@ pub(crate) struct DeviceDecision {
     pub(crate) not_after_ms: u64,
     /// The member whose key verified it.
     pub(crate) signer: [u8; 16],
+    /// The MK key epoch it was issued at (§3.10 key 8), checked at receipt against the floors' then.
+    pub(crate) key_epoch: u64,
+    /// A production decision (§3.10 key 20 `mode` = production); outside a `dev-*` domain every held one is.
+    pub(crate) production: bool,
 }
 
 impl fmt::Debug for DeviceDecision {

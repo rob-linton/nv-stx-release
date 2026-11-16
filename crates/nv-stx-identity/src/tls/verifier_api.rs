@@ -20,7 +20,7 @@
 //!   domain. The leaf has no DNS or IP name, so no host name is compared: the anchors and the URI are the identity.
 
 use core::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use rustls::client::ResolvesClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -108,14 +108,15 @@ struct AgentLeaves {
 /// associated nodes' `agent` leaves.
 #[derive(Clone)]
 pub struct MkPinnedClientVerifier {
-    associations: Arc<[MgmtPin]>,
+    /// Shared by every clone, so [`MkPinnedClientVerifier::set_associations`] reaches the TLS config's copy.
+    associations: Arc<RwLock<Arc<[MgmtPin]>>>,
     agents: Option<AgentLeaves>,
 }
 
 impl fmt::Debug for MkPinnedClientVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MkPinnedClientVerifier")
-            .field("associations", &self.associations.len())
+            .field("associations", &self.pins().map(|p| p.len()))
             .field("agent_root", &self.agents.is_some())
             .finish()
     }
@@ -125,9 +126,32 @@ impl MkPinnedClientVerifier {
     /// A verifier accepting exactly `associations`' `MK` certificates.
     pub fn new(associations: Vec<MgmtPin>) -> Self {
         Self {
-            associations: associations.into(),
+            associations: Arc::new(RwLock::new(associations.into())),
             agents: None,
         }
+    }
+
+    /// Replaces the associations for every later handshake (S5.5 slice 2: the security administrator's approval of a
+    /// rotated `MK`'s fingerprint, SEAM-13 §3.5). A session already established keeps the caller it authenticated;
+    /// the server re-checks an `MK` session's pin against [`Self::associations`] on each challenge and submission.
+    pub fn set_associations(&self, associations: Vec<MgmtPin>) {
+        // the value is replaced whole; a poisoned lock stays poisoned, so `pins` keeps refusing every caller
+        let mut g = self
+            .associations
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = associations.into();
+    }
+
+    /// The current associations (empty on a poisoned lock).
+    #[must_use]
+    pub fn associations(&self) -> Vec<MgmtPin> {
+        self.pins().map(|p| p.to_vec()).unwrap_or_default()
+    }
+
+    /// The current associations; `None` on a poisoned lock (every caller refused: fail closed).
+    fn pins(&self) -> Option<Arc<[MgmtPin]>> {
+        self.associations.read().ok().map(|g| Arc::clone(&g))
     }
 
     /// Also accept an associated node's `agent` leaf issued under `root` (the development root) in `trust_domain`.
@@ -157,7 +181,7 @@ impl MkPinnedClientVerifier {
         {
             // SEAM-13 INV-ID-44: only an administrator-associated MK, and the NodeId its association names.
             return self
-                .associations
+                .pins()?
                 .contains(&pin)
                 .then_some(VerifierCaller::Mk(pin));
         }
@@ -171,7 +195,7 @@ impl MkPinnedClientVerifier {
         // (XO ruling (i)) and the feed readers lb, storage and kms (FEED_READER_ROLES); every other role is refused
         if uri.trust_domain() != agents.trust_domain
             || uri.qualifier().is_some()
-            || !self.associations.iter().any(|p| p.node_id == node)
+            || !self.pins()?.iter().any(|p| p.node_id == node)
         {
             return None;
         }
