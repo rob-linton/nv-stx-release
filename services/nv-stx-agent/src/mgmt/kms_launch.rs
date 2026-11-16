@@ -10,6 +10,14 @@
 //!   an older token never stays up beside the new token (slice (a)'s review MED). The previous launch's token is
 //!   released before the request is queued, and the new one is held (`SupervisorScc::hold`) only after the helper's
 //!   result says `executed`; a refusal or no result holds none, and the relay answers 503 without a dial.
+//! - **Adopted at the agent's start, never restarted** (SEAM-19 §3.11 step 8; ruling R14). Each launch writes the
+//!   agent's own copy of its token and release (`super::launch_copy`) before its request is queued, and removes it
+//!   after a launch that did not run or whose outcome is unknown, and before the activation's stop. A token is read
+//!   back only from that copy, and only at the agent's start: when the reconciliation changed nothing, the copy is the
+//!   agent's and names the standing release, systemd reports the unit active, and the running role's `HelloAck`
+//!   returns the copy's token (`SupervisorScc::proves`), the role is adopted: its token is held and nothing is queued.
+//!   Anything else (no copy, an untrusted copy, another release, a unit not active, no answer or another token) is a
+//!   launch with a fresh token as above.
 //! - **Bound to the activation.** A launch's `journal_seq` is the seq of the role's current `active` `RoleActivation`
 //!   record (`0x0084`, `nv_stx_config::role_activation`; the co-owners' Q-a), and its `expected_release` that record's
 //!   artifact. The helper reads the record and `roles/kms/{active,generation}` itself and refuses any mismatch.
@@ -55,6 +63,7 @@ use nv_stx_types::id::{NodeId, OperationId};
 use nv_stx_types::topology::ServiceRole;
 
 use super::kms_relay::SupervisorScc;
+use super::launch_copy::{self, LaunchCopies};
 use super::listener::OsEntropy;
 use super::unit_requests::Answered;
 use crate::bootstrap_store::Journal;
@@ -184,6 +193,9 @@ impl UnitState for Systemd {
 pub(crate) enum Launched {
     /// The helper ran the launch; its token is held.
     Held,
+    /// At the agent's start, the running role proved it is the agent's earlier launch (its `HelloAck` returned the
+    /// token of the agent's copy): that token is held and nothing was queued (SEAM-19 §3.11 step 8).
+    Adopted,
     /// No launch ran, or its outcome is unknown: no token is held (the text names why).
     NotHeld(String),
 }
@@ -224,8 +236,13 @@ pub(crate) struct KmsLauncher {
     pub(crate) helper: Arc<dyn HelperPort>,
     pub(crate) disk: Arc<dyn RoleDisk>,
     pub(crate) units: Arc<dyn UnitState>,
+    /// The agent's copies of its launches' tokens (module doc, "Adopted at the agent's start").
+    pub(crate) copies: Arc<LaunchCopies>,
     pub(crate) node: NodeId,
     pub(crate) epoch: EpochSource,
+    /// S1.6 part 3: where the role's effective configuration is written before each launch
+    /// (`super::desired_config::RoleConfig::install`); `None` writes nothing (the launch as before S1.6 part 3).
+    pub(crate) config: Option<super::desired_config::RoleConfig>,
 }
 
 /// The kms role's fold: its last record and its standing `active` record.
@@ -250,7 +267,14 @@ impl KmsLauncher {
                 AtStart::NeverActivated
             }
             Ok(Decided::Row(row, standing)) => {
-                let launched = standing.map(|(seq, artifact)| self.launch(seq, artifact));
+                let launched = standing.map(|(seq, artifact)| {
+                    // only when the reconciliation changed nothing can the running role be the copy's launch
+                    if row == Reconcile::Nothing && self.adopt(artifact) {
+                        Launched::Adopted
+                    } else {
+                        self.launch(seq, artifact)
+                    }
+                });
                 AtStart::Reconciled(row, launched)
             }
             Err(why) => {
@@ -315,6 +339,13 @@ impl KmsLauncher {
     pub(crate) fn launch(&self, seq: u64, artifact: ArtifactDigest) -> Launched {
         // until the helper says this launch ran, no role is managed
         self.scc.release();
+        // S1.6 part 3 (SEAM-19 §3.10): the role's configuration for this release is in place before the launch; a
+        // role never starts on a configuration it was not given, so a failed write launches nothing
+        if let Some(c) = &self.config
+            && let Err(why) = c.install(KMS_ROLE, &artifact)
+        {
+            return self.not_held(why);
+        }
         let token = match InstanceToken::generate() {
             Ok(t) => t,
             Err(e) => return self.not_held(format!("no instance token: {e}")),
@@ -337,6 +368,12 @@ impl KmsLauncher {
             Ok(r) => r,
             Err(why) => return self.not_held(why),
         };
+        // the agent's copy, before the request is queued (module doc, "Adopted at the agent's start")
+        if let Err(why) = self.copies.write(launch_copy::KMS, &token, artifact) {
+            tracing::warn!(unit = KMS_UNIT, reason = %why,
+                "kms launch: the launch token's copy was not written; the next agent start launches kms again");
+            self.copies.remove(launch_copy::KMS);
+        }
         match self.helper.submit(&req) {
             Answered::Executed => {
                 // only the launch the helper ran is held, so only its process is managed (SEAM-19 §3.7)
@@ -346,11 +383,13 @@ impl KmsLauncher {
                 Launched::Held
             }
             Answered::Refused(code, detail) => {
+                self.copies.remove(launch_copy::KMS);
                 tracing::warn!(unit = KMS_UNIT, op = op.as_str(), f.journal_seq = seq, code = ?code, detail = %detail,
                     "kms launch: the helper refused the launch; no instance token is held");
                 Launched::NotHeld(format!("refused: {detail}"))
             }
             Answered::NoResult(why) => {
+                self.copies.remove(launch_copy::KMS);
                 tracing::error!(unit = KMS_UNIT, op = op.as_str(), f.journal_seq = seq, reason = %why,
                     "kms launch: no helper result; the launch's outcome is unknown and no instance token is held");
                 Launched::NotHeld(why)
@@ -359,8 +398,54 @@ impl KmsLauncher {
     }
 
     fn not_held(&self, why: String) -> Launched {
+        self.copies.remove(launch_copy::KMS);
         tracing::error!(unit = KMS_UNIT, reason = %why, "kms launch: not launched; no instance token is held");
         Launched::NotHeld(why)
+    }
+
+    /// Adopts the running role at the agent's start when it proves it is the launch of the agent's copy for the
+    /// standing release `artifact` (module doc, "Adopted at the agent's start"); `false` means launch it.
+    fn adopt(&self, artifact: ArtifactDigest) -> bool {
+        let (token, release) = match self.copies.read(launch_copy::KMS) {
+            Ok(Some(copy)) => copy,
+            Ok(None) => {
+                tracing::info!(
+                    unit = KMS_UNIT,
+                    "kms launch: no copy of an earlier launch's token; kms is launched"
+                );
+                return false;
+            }
+            Err(why) => {
+                tracing::warn!(unit = KMS_UNIT, reason = %why,
+                    "kms launch: the earlier launch's token copy is not the agent's; kms is launched with a fresh token");
+                return false;
+            }
+        };
+        if release != artifact {
+            tracing::info!(unit = KMS_UNIT, release = %artifact, f.copy_release = %release,
+                "kms launch: the earlier launch ran another release; the standing release is launched");
+            return false;
+        }
+        if self.units.active(KMS_UNIT) != Some(true) {
+            tracing::info!(
+                unit = KMS_UNIT,
+                "kms launch: the unit is not reported active; kms is launched"
+            );
+            return false;
+        }
+        match self.scc.proves(&token) {
+            Ok(()) => {
+                self.scc.hold(token);
+                tracing::info!(unit = KMS_UNIT, release = %artifact,
+                    "kms launch: the running kms proved the earlier launch's token; adopted, not restarted");
+                true
+            }
+            Err(why) => {
+                tracing::warn!(unit = KMS_UNIT, reason = %why,
+                    "kms launch: the running kms did not prove the earlier launch's token; it is restarted with a fresh token");
+                false
+            }
+        }
     }
 
     /// Activates the installed kms release `artifact` and launches it (module doc, "Activation, journal first").
@@ -374,8 +459,10 @@ impl KmsLauncher {
     )]
     pub(crate) fn activate(&self, artifact: ArtifactDigest) -> Activated {
         // stop first, under the journal's last seq (a role Stop binds no record): with the unit stopped and its token
-        // file gone, a crash restart can never run the new release under the old launch's token
+        // file gone, a crash restart can never run the new release under the old launch's token. The agent's copy goes
+        // first: a stopped role is never adopted
         self.scc.release();
+        self.copies.remove(launch_copy::KMS);
         let head = {
             let j = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
             j.frames().last().map(|f| f.seq)

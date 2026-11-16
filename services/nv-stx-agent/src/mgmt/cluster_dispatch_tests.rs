@@ -83,6 +83,7 @@ fn outer() -> DispatchRequest {
         &session(),
         &input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY),
         &rid(),
+        0,
     )
     .unwrap()
 }
@@ -153,15 +154,21 @@ struct Handler {
     answer: Result<DispatchResponse, fn() -> RouteFailure>,
     relayed: Mutex<Vec<NestedAnswer>>,
     calls: Mutex<usize>,
+    /// The role of each dispatch.
+    roles: Mutex<Vec<ProviderRole>>,
+    /// The host method each nested request names (S4.18 B3a: `0x0102` for the repository read tests).
+    method: u16,
 }
 
 impl RouteHandler for Handler {
     fn dispatch(
         &self,
+        role: ProviderRole,
         _request: &DispatchRequest,
         relay: &mut dyn FnMut(&[u8; 32], NestedRequest<'_>) -> NestedAnswer,
     ) -> Result<DispatchResponse, RouteFailure> {
         *self.calls.lock().unwrap() += 1;
+        self.roles.lock().unwrap().push(role);
         for body in &self.nested {
             let ids = DispatchIds::new(
                 nv_stx_errors::ReconcileRef::Operation { operation_id: 9 },
@@ -170,7 +177,7 @@ impl RouteHandler for Handler {
             .unwrap();
             let n = NestedRequest {
                 family: 0,
-                method: dispatch::METHOD_METADATA_DISPATCH,
+                method: self.method,
                 body,
                 deadline: Duration::from_secs(5),
                 ids,
@@ -252,6 +259,8 @@ fn run_with(
         answer: Ok(stored()),
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),
@@ -368,6 +377,8 @@ fn kms2e_ii_a2_the_answer_needs_its_audit_reference() {
                 answer,
                 relayed: Mutex::new(Vec::new()),
                 calls: Mutex::new(0),
+                roles: Mutex::new(Vec::new()),
+                method: dispatch::METHOD_METADATA_DISPATCH,
             }),
             Arc::new(Storage {
                 forwards: Mutex::new(Vec::new()),
@@ -410,7 +421,7 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
     system.principal_home = PrincipalHome::System;
     let ok_in = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
     assert_eq!(
-        outer_request(&system, &ok_in, &rid()).unwrap_err(),
+        outer_request(&system, &ok_in, &rid(), 0).unwrap_err(),
         Refused::Code(auz::AUZ_DENIED)
     );
     let big = vec![b' '; 4097];
@@ -453,11 +464,631 @@ fn kms2e_ii_a2_the_routes_own_refusals_send_nothing() {
     ];
     for (why, i, want) in cases {
         assert_eq!(
-            outer_request(&session(), &i, &rid()).unwrap_err(),
+            outer_request(&session(), &i, &rid(), 0).unwrap_err(),
             want,
             "{why}"
         );
     }
+}
+
+/// S4.18 B4: a row with no revision precondition (the backup-policy create) reads no If-Match. ALLOW: without the
+/// header it is dispatched with `if_match` absent; a stray header is neither forwarded nor bound, so the same request
+/// with and without it has one binding digest. DENY: it still needs its Idempotency-Key.
+#[test]
+fn s418_b4_a_create_row_needs_no_if_match_but_still_a_key() {
+    const CREATE: &str = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", CREATE).unwrap();
+    assert_eq!(row.revision, RevisionRule::None);
+    let body: &[u8] = br#"{"destination":{"kind":"development_loopback","bucket":"bak","prefix":""},"interval_s":300,"verify_every_s":1}"#;
+    let make = |if_match, key| RouteInput {
+        row,
+        path: CREATE,
+        params: &p,
+        if_match,
+        idempotency_key: key,
+        body,
+    };
+    let bare = outer_request(&session(), &make(Ok(None), Ok(Some(KEY))), &rid(), 0).unwrap();
+    assert_eq!(bare.operation, "namespaces.backup_policies.create");
+    assert_eq!(bare.if_match, None);
+    let stray = outer_request(
+        &session(),
+        &make(Ok(Some("\"r7\"")), Ok(Some(KEY))),
+        &rid(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(stray.if_match, None);
+    assert_eq!(stray.idempotency, bare.idempotency);
+    assert_eq!(
+        outer_request(&session(), &make(Ok(None), Ok(None)), &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_IDEMPOTENCY_KEY_REQUIRED)
+    );
+}
+
+/// S4.18 B4 step 7 (the plan's development-mode answer): field 13 is what the agent's own mode source says, never the
+/// request. ALLOW: a node in development (epoch 7) dispatches `development_epoch = 7`. DENY (stays production): a node
+/// in production dispatches 0, and a body naming a `development_epoch` changes nothing.
+#[test]
+fn s418_b4_field_13_is_the_agents_own_development_epoch() {
+    const CREATE: &str = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies";
+    let (row, p) = nv_stx_mgmt_api::route::resolve("POST", CREATE).unwrap();
+    let body: &[u8] = br#"{"destination":{"kind":"development_loopback","bucket":"bak","prefix":""},"development_epoch":"9"}"#;
+    let input = RouteInput {
+        row,
+        path: CREATE,
+        params: &p,
+        if_match: Ok(None),
+        idempotency_key: Ok(Some(KEY)),
+        body,
+    };
+    let dev = outer_request(&session(), &input, &rid(), 7).unwrap();
+    assert_eq!(dev.development_epoch, 7);
+    let prod = outer_request(&session(), &input, &rid(), 0).unwrap();
+    assert_eq!(prod.development_epoch, 0);
+    // the wire carries it as field 13 (tag byte 0x68 and the varint 7: two bytes); 0 is omitted, so a production
+    // dispatch is byte-identical to one from before the field existed
+    let enc = prost::Message::encode_to_vec(&dev);
+    let prod_enc = prost::Message::encode_to_vec(&prod);
+    assert_eq!(enc.len(), prod_enc.len() + 2);
+    assert_eq!(
+        <DispatchRequest as prost::Message>::decode(enc.as_slice())
+            .unwrap()
+            .development_epoch,
+        7
+    );
+}
+
+/// S4.18 B4: the row's role picks the provider. ALLOW: a `backup` row is dispatched with role `backup` and its nested
+/// request is relayed under origin `(0x0101, "cp-005", the session's digest)`; a `product_admin` row keeps `cp-023`.
+/// DENY: a row of a role no hosted provider serves here (`metadata`, `rack_telemetry`) is `ERR_FEATURE_PLANNED`
+/// before the handler is called or anything is relayed.
+#[test]
+fn s418_b4_the_rows_role_picks_the_provider_and_the_relay_origin() {
+    let with_role = |role: ProviderRole| -> &'static RouteSpec {
+        Box::leak(Box::new(RouteSpec {
+            class: RouteClass::ProductDispatch { role },
+            ..*row()
+        }))
+    };
+    let run_role = |role: ProviderRole| {
+        let inner = inner_of(&outer()).encode_to_vec();
+        let h = Arc::new(Handler {
+            nested: vec![inner],
+            answer: Ok(stored()),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_METADATA_DISPATCH,
+        });
+        let s = Arc::new(Storage {
+            forwards: Mutex::new(Vec::new()),
+            answer: Ok(stored()),
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            Arc::clone(&s) as Arc<dyn StorageScc>,
+        );
+        let p = params();
+        let mut i = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+        i.row = with_role(role);
+        (d.run(&session(), &i, &rid()), h, s)
+    };
+    for (role, instance) in [
+        (ProviderRole::Backup, "cp-005"),
+        (ProviderRole::ProductAdmin, "cp-023"),
+        // S4.21 (main): the racks route landed, so its role names CP-020
+        (ProviderRole::RackTelemetry, "cp-020"),
+    ] {
+        let (r, h, s) = run_role(role);
+        assert!(r.is_ok(), "{role:?}: {r:?}");
+        assert_eq!(*h.roles.lock().unwrap(), vec![role]);
+        let f = s.forwards.lock().unwrap();
+        let [(_, _, _, origin)] = f.as_slice() else {
+            panic!("{}", f.len())
+        };
+        assert_eq!(origin.provider, instance, "{role:?}");
+        assert_eq!(origin.provider_code, 0x0101);
+    }
+    {
+        let role = ProviderRole::Metadata;
+        let (r, h, s) = run_role(role);
+        assert_eq!(r, Err(Refused::Code(err::ERR_FEATURE_PLANNED)), "{role:?}");
+        assert_eq!(*h.calls.lock().unwrap(), 0);
+        assert!(s.forwards.lock().unwrap().is_empty());
+    }
+}
+
+/// A row like the test's, of class `ProductDispatch(role)` and operation `op`.
+fn row_as(role: ProviderRole, op: &'static str) -> &'static RouteSpec {
+    Box::leak(Box::new(RouteSpec {
+        class: RouteClass::ProductDispatch { role },
+        operation: nv_stx_mgmt_api::route::OperationName(op),
+        ..*row()
+    }))
+}
+
+/// CP-005's nested `repository.get` for `outer`: the open dispatch's caller fields and chain, op
+/// `backup.repository.get`, and `body`.
+fn repository_get_of(outer: &DispatchRequest, body: &str) -> DispatchRequest {
+    DispatchRequest {
+        request_id: outer.request_id.clone(),
+        operation: dispatch::OPERATION_REPOSITORY_GET.into(),
+        target_chain: outer.target_chain.clone(),
+        principal: outer.principal.clone(),
+        idempotency: outer.idempotency.clone(),
+        body: body.as_bytes().to_vec(),
+        deadline_unix_ms: outer.deadline_unix_ms,
+        principal_state_generation: outer.principal_state_generation,
+        ..DispatchRequest::default()
+    }
+}
+
+fn get_body(key: &str) -> String {
+    let repo = nv_stx_types::id::RepositoryId::from_bytes([0xB2; 16])
+        .unwrap()
+        .to_text();
+    format!(
+        r#"{{"dest_id":"{}","repository_id":"{repo}","key":"{key}"}}"#,
+        "d5".repeat(16)
+    )
+}
+
+/// Runs one dispatch of `row` whose handler sends `nested` as host method `method`; storage answers `answer`.
+fn run_nested(
+    row: &'static RouteSpec,
+    method: u16,
+    nested: Vec<u8>,
+    answer: DispatchResponse,
+) -> (Result<Routed, Refused>, Arc<Handler>, Arc<Storage>) {
+    let h = Arc::new(Handler {
+        nested: vec![nested],
+        answer: Ok(stored()),
+        relayed: Mutex::new(Vec::new()),
+        calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method,
+    });
+    let s = Arc::new(Storage {
+        forwards: Mutex::new(Vec::new()),
+        answer: Ok(answer),
+    });
+    let d = ClusterDispatch::new(
+        Arc::clone(&h) as Arc<dyn RouteHandler>,
+        Arc::clone(&s) as Arc<dyn StorageScc>,
+    );
+    with_input(row, |i| (d.run(&session(), i, &rid()), h, s))
+}
+
+/// The outer dispatch of `row` as `run` builds it.
+fn outer_for(row: &'static RouteSpec) -> DispatchRequest {
+    with_input(row, |i| outer_request(&session(), i, &rid(), 0).unwrap())
+}
+
+/// The verify route's path for the policy `[0xB1; 16]` in the test's namespace.
+fn verify_path() -> &'static str {
+    let p = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    Box::leak(
+        format!("/v1/namespaces/ns_01h00000000000000000000035/backup-policies/{p}/verify")
+            .into_boxed_str(),
+    )
+}
+
+/// The registry's verify row (S4.18 B3a, the interim route ruled 15 November 2026).
+fn verify_row() -> &'static RouteSpec {
+    nv_stx_mgmt_api::route::resolve("POST", verify_path())
+        .unwrap()
+        .0
+}
+
+/// A verify body: `seq` 1 and a stand-in anchor.
+const VERIFY_BODY: &[u8] = br#"{"seq":"1","trust_anchor":"AA=="}"#;
+
+/// Runs `f` on the request of `row` as a client sends it: the verify row with its two path parameters, no
+/// Idempotency-Key and no If-Match; any other row as the security-profile request.
+fn with_input<T>(row: &'static RouteSpec, f: impl FnOnce(&RouteInput<'_>) -> T) -> T {
+    if row.operation.0 == dispatch::OPERATION_BACKUP_POLICY_VERIFY {
+        let path = verify_path();
+        let p = nv_stx_mgmt_api::route::resolve("POST", path).unwrap().1;
+        f(&RouteInput {
+            row,
+            path,
+            params: &p,
+            if_match: Ok(None),
+            idempotency_key: Ok(None),
+            body: VERIFY_BODY,
+        })
+    } else {
+        let p = params();
+        let mut i = input(&p, Ok(Some("\"r1\"")), Ok(Some(KEY)), BODY);
+        i.row = row;
+        f(&i)
+    }
+}
+
+/// S4.18 B3a (plan item 2; nv-stx's verify-ids ruling, condition 3): `0x0102` is listed only on CP-005's session (role
+/// `backup`) inside a `namespaces.backup_policies.verify` dispatch, the registry row's own operation, beside `0x0101`
+/// for the policy read. DENY: the verify operation on another role, the retired draft name `namespaces.backups.verify`,
+/// and every other backup operation list `0x0101` only.
+#[test]
+fn s418_b3a_repository_get_is_listed_only_inside_cp005s_verify() {
+    use nv_stx_mgmt_api::dispatch::{METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET};
+    let verify = verify_row();
+    assert_eq!(
+        host_methods_for(ProviderRole::Backup, verify.operation.0),
+        &[METHOD_METADATA_DISPATCH, METHOD_REPOSITORY_GET]
+    );
+    for (role, op) in [
+        (
+            ProviderRole::ProductAdmin,
+            "namespaces.backup_policies.verify",
+        ),
+        (ProviderRole::Backup, "namespaces.backups.verify"),
+        (ProviderRole::Backup, "namespaces.backup_policies.create"),
+        (
+            ProviderRole::ProductAdmin,
+            "namespaces.security_profile.update",
+        ),
+    ] {
+        assert_eq!(
+            host_methods_for(role, op),
+            &[METHOD_METADATA_DISPATCH],
+            "{role:?} {op}"
+        );
+    }
+}
+
+/// S4.18 B3a (plan item 6 "0x0102 under a non-verify DISPATCH"; "target_chain changed"). ALLOW: inside CP-005's
+/// verify, a read carrying the open dispatch's caller and chain is relayed under origin `(0x0102, "cp-005", digest)`.
+/// DENY (protocol violation, nothing relayed): the same read under the backup-policy create, and inside the verify a
+/// read whose chain names another namespace, the chain reordered, or another operation.
+#[test]
+fn s418_b3a_repository_get_relays_only_the_open_verifys_own_target() {
+    let verify = verify_row();
+    let outer = outer_for(verify);
+    let good = repository_get_of(&outer, &get_body("ckpt/0000000000000001.mf"));
+    let (r, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        good.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &good.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0102);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    // under the create, never relayed
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    let under_create = repository_get_of(&outer_for(create), &get_body("repository"));
+    let (_, h, s) = run_nested(
+        create,
+        dispatch::METHOD_REPOSITORY_GET,
+        under_create.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+    // inside the verify: another namespace, the chain reordered, another operation
+    let mut other_ns = good.clone();
+    other_ns.target_chain[1].id = vec![0x99; 16];
+    let mut reordered = good.clone();
+    reordered.target_chain.reverse();
+    let mut other_op = good.clone();
+    other_op.operation = "metadata.backup_policy.create".into();
+    for (why, bad) in [
+        ("another namespace", other_ns),
+        ("reordered chain", reordered),
+        ("another operation", other_op),
+    ] {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_REPOSITORY_GET,
+            bad.encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{why}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{why}");
+    }
+}
+
+/// S4.18 B3a (plan item 6 "a bad key (agent)", "an over-bound reply"). DENY, nothing sent, `ERR_MALFORMED_MESSAGE`:
+/// keys outside §3.10.1's shape (empty, absolute, `..`, `.`, `//`, a trailing `/`, a backslash, a space, over 512
+/// bytes), a `dest_id` that is not 32 lowercase hex, a repository that is not a `RepositoryId`, an unknown field.
+/// DENY: storage's answer over the 256 KiB reply bound is `ERR_LIMIT_EXCEEDED`, never truncated. ALLOW: 512 bytes.
+#[test]
+fn s418_b3a_repository_get_refuses_bad_reads_before_the_scc() {
+    let verify = verify_row();
+    let outer = outer_for(verify);
+    let long = "a".repeat(513);
+    let mut bodies: Vec<String> = [
+        "",
+        "/repository",
+        "../x",
+        "ckpt/./x",
+        "a//b",
+        "ckpt/",
+        "a\\b",
+        "a b",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|k| get_body(k))
+    .collect();
+    bodies.push(get_body("repository").replace(&"d5".repeat(16), &"D5".repeat(16)));
+    bodies.push(get_body("repository").replace("br_", "bp_"));
+    bodies.push(get_body("repository").replace("\"key\"", "\"extra\":1,\"key\""));
+    for body in bodies {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_REPOSITORY_GET,
+            repository_get_of(&outer, &body).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Respond(Err("ERR_MALFORMED_MESSAGE"))]
+            ),
+            "{body}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{body}");
+    }
+    assert!(repository_key_ok(&"a".repeat(512)));
+    let over = DispatchResponse {
+        status: 200,
+        body: vec![0; dispatch::REPOSITORY_GET_MAX_REPLY_BYTES + 1],
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    let (_, h, _) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        repository_get_of(&outer, &get_body("repository")).encode_to_vec(),
+        over,
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Err("ERR_LIMIT_EXCEEDED"))]
+    ));
+}
+
+/// S4.18 B3a (the verify route ruled 15 November 2026, conditions 2 and 3). ALLOW: the verify row's dispatch carries
+/// the caller (fields 3, 4, 14) and the chain, `policy_id` as field 6, and no idempotency binding and no If-Match
+/// (non-mutating), even when the client sent both headers; a 2xx with no audit reference is the answer (nothing was
+/// committed). DENY: a `policy_id` that is not a BackupPolicyId is the concealed not-found before anything is sent; an
+/// unanswered verify is `ERR_DEPENDENCY_UNAVAILABLE`, as main's unanswered read (it wrote nothing: nothing to
+/// reconcile, never `ERR_OUTCOME_UNKNOWN`); a nested
+/// read that adds an idempotency binding the open verify does not carry is a violation, nothing relayed.
+#[test]
+fn s418_b3a_the_verify_dispatch_is_non_mutating_and_carries_the_policy() {
+    let verify = verify_row();
+    let o = outer_for(verify);
+    assert_eq!(o.operation, "namespaces.backup_policies.verify");
+    assert_eq!(o.idempotency, None);
+    assert_eq!(o.if_match, None);
+    assert_eq!(o.target_chain.len(), 2);
+    assert_eq!(o.principal_state_generation, PSG);
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    assert_eq!(o.path_param("policy_id"), Some(policy.as_str()));
+    assert_eq!(o.path_params.len(), 1);
+    assert!(dispatch::check_request(&o).is_ok());
+    // headers the row does not read are neither bound nor forwarded
+    let path = verify_path();
+    let p = nv_stx_mgmt_api::route::resolve("POST", path).unwrap().1;
+    let with_headers = RouteInput {
+        row: verify,
+        path,
+        params: &p,
+        if_match: Ok(Some("\"r1\"")),
+        idempotency_key: Ok(Some(KEY)),
+        body: VERIFY_BODY,
+    };
+    assert_eq!(
+        outer_request(&session(), &with_headers, &rid(), 0).unwrap(),
+        o
+    );
+    // a policy_id text that names no BackupPolicyId: concealed, nothing built
+    let bad_path = "/v1/namespaces/ns_01h00000000000000000000035/backup-policies/bp_NOPE/verify";
+    let bad_p = nv_stx_mgmt_api::route::resolve("POST", bad_path).unwrap().1;
+    let bad = RouteInput {
+        row: verify,
+        path: bad_path,
+        params: &bad_p,
+        if_match: Ok(None),
+        idempotency_key: Ok(None),
+        body: VERIFY_BODY,
+    };
+    assert_eq!(
+        outer_request(&session(), &bad, &rid(), 0).unwrap_err(),
+        Refused::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    // the answer: a 2xx without an audit reference passes; an unanswered dispatch is unavailability
+    let run_answer = |answer: Result<DispatchResponse, fn() -> RouteFailure>| {
+        let d = ClusterDispatch::new(
+            Arc::new(Handler {
+                nested: Vec::new(),
+                answer,
+                relayed: Mutex::new(Vec::new()),
+                calls: Mutex::new(0),
+                roles: Mutex::new(Vec::new()),
+                method: dispatch::METHOD_REPOSITORY_GET,
+            }),
+            Arc::new(Storage {
+                forwards: Mutex::new(Vec::new()),
+                answer: Ok(stored()),
+            }),
+        );
+        with_input(verify, |i| d.run(&session(), i, &rid()))
+    };
+    let result = DispatchResponse {
+        status: 200,
+        body: br#"{"verified":true}"#.to_vec(),
+        etag_revision: None,
+        audit_ref: Vec::new(),
+    };
+    assert_eq!(
+        run_answer(Ok(result)),
+        Ok(Routed::Ok(200, br#"{"verified":true}"#.to_vec(), None))
+    );
+    assert_eq!(
+        run_answer(Err(|| RouteFailure::Unknown)),
+        Err(Refused::Code(err::ERR_DEPENDENCY_UNAVAILABLE))
+    );
+    // a nested read adding a binding the open verify does not carry
+    let mut added = repository_get_of(&o, &get_body("repository"));
+    added.idempotency = Some(dispatch::IdempotencyBinding {
+        key_fingerprint: vec![1; 8],
+        binding_digest: vec![2; 32],
+        actor_key_digest: vec![3; 32],
+    });
+    let (_, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_REPOSITORY_GET,
+        added.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
+}
+
+/// S4.18 B3a (nv-stx7's R6, SEAM-14 §3.8 check 6): a restricted session's restriction never admits a product dispatch.
+/// DENY: a `HostMaintenance` session on the verify row is `AUZ_DENIED` and the handler is never called. ALLOW: the same
+/// request from the unrestricted session reaches it.
+#[test]
+fn s418_b3a_a_restricted_session_dispatches_nothing() {
+    let verify = verify_row();
+    let mk = || {
+        let h = Arc::new(Handler {
+            nested: Vec::new(),
+            answer: Ok(stored()),
+            relayed: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
+            roles: Mutex::new(Vec::new()),
+            method: dispatch::METHOD_REPOSITORY_GET,
+        });
+        let d = ClusterDispatch::new(
+            Arc::clone(&h) as Arc<dyn RouteHandler>,
+            Arc::new(Storage {
+                forwards: Mutex::new(Vec::new()),
+                answer: Ok(stored()),
+            }),
+        );
+        (d, h)
+    };
+    let mut restricted = session();
+    restricted.restriction = Restriction::HostMaintenance;
+    let (d, h) = mk();
+    assert_eq!(
+        with_input(verify, |i| d.run(&restricted, i, &rid())),
+        Err(Refused::Code(auz::AUZ_DENIED))
+    );
+    assert_eq!(*h.calls.lock().unwrap(), 0);
+    let (d, h) = mk();
+    assert!(with_input(verify, |i| d.run(&session(), i, &rid())).is_ok());
+    assert_eq!(*h.calls.lock().unwrap(), 1);
+}
+
+/// CP-005's nested `metadata.dispatch` of `op` for `outer`: the open dispatch's caller fields and chain.
+fn metadata_of(outer: &DispatchRequest, op: &str) -> DispatchRequest {
+    let policy = nv_stx_types::id::BackupPolicyId::from_bytes([0xB1; 16])
+        .unwrap()
+        .to_text();
+    DispatchRequest {
+        operation: op.into(),
+        body: format!(r#"{{"policy_id":"{policy}"}}"#).into_bytes(),
+        ..repository_get_of(outer, "")
+    }
+}
+
+/// S4.18 B3a (nv-stx's CP-005 verify-ids ruling, condition 3). ALLOW: inside CP-005's verify a nested `0x0101`
+/// `metadata.backup_policy.get` with the open dispatch's caller is relayed byte for byte under origin
+/// `(0x0101, "cp-005", digest)`. DENY (violation, nothing relayed): any other `0x0101` operation inside the verify
+/// (the policy create, the profile update, an unknown one), and the policy get outside a verify (under the create).
+#[test]
+fn s418_b3a_inside_verify_the_only_metadata_operation_is_the_policy_get() {
+    let verify = verify_row();
+    let outer = outer_for(verify);
+    let get = metadata_of(&outer, dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (r, h, s) = run_nested(
+        verify,
+        dispatch::METHOD_METADATA_DISPATCH,
+        get.encode_to_vec(),
+        stored(),
+    );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Respond(Ok(_))]
+    ));
+    let f = s.forwards.lock().unwrap();
+    let [(role, _, bytes, origin)] = f.as_slice() else {
+        panic!("{}", f.len())
+    };
+    assert_eq!(*role, HandlerRole::Metadata);
+    assert_eq!(bytes, &get.encode_to_vec());
+    assert_eq!(origin.provider_code, 0x0101);
+    assert_eq!(origin.provider, "cp-005");
+    drop(f);
+    for op in [
+        "metadata.backup_policy.create",
+        "metadata.namespace_security_profile.update",
+        "metadata.backup_policy.list",
+    ] {
+        let (_, h, s) = run_nested(
+            verify,
+            dispatch::METHOD_METADATA_DISPATCH,
+            metadata_of(&outer, op).encode_to_vec(),
+            stored(),
+        );
+        assert!(
+            matches!(
+                h.relayed.lock().unwrap().as_slice(),
+                [NestedAnswer::Violation(_)]
+            ),
+            "{op}"
+        );
+        assert!(s.forwards.lock().unwrap().is_empty(), "{op}");
+    }
+    // the policy get outside a verify
+    let create = row_as(ProviderRole::Backup, "namespaces.backup_policies.create");
+    let under_create = metadata_of(&outer_for(create), dispatch::OPERATION_BACKUP_POLICY_GET);
+    let (_, h, s) = run_nested(
+        create,
+        dispatch::METHOD_METADATA_DISPATCH,
+        under_create.encode_to_vec(),
+        stored(),
+    );
+    assert!(matches!(
+        h.relayed.lock().unwrap().as_slice(),
+        [NestedAnswer::Violation(_)]
+    ));
+    assert!(s.forwards.lock().unwrap().is_empty());
 }
 
 /// S4.7 slice 5: the `If-Match` rule is the row's. ALLOW: the role-binding create row (`revision: none`) dispatches
@@ -478,17 +1109,17 @@ fn s47_5_a_row_without_a_revision_rule_dispatches_without_if_match() {
         body,
     };
     for sent in [None, Some("\"r9\"")] {
-        let o = outer_request(&session(), &at(Ok(sent)), &rid()).unwrap();
+        let o = outer_request(&session(), &at(Ok(sent)), &rid(), 0).unwrap();
         assert_eq!(o.if_match, None, "{sent:?}");
         assert_eq!(o.operation, "namespaces.role_bindings.create");
         assert_eq!(o.target_chain.len(), 2);
     }
     // the binding digest does not depend on a tag the row ignores
-    let a = outer_request(&session(), &at(Ok(None)), &rid()).unwrap();
-    let b = outer_request(&session(), &at(Ok(Some("\"r9\""))), &rid()).unwrap();
+    let a = outer_request(&session(), &at(Ok(None)), &rid(), 0).unwrap();
+    let b = outer_request(&session(), &at(Ok(Some("\"r9\""))), &rid(), 0).unwrap();
     assert_eq!(a.idempotency, b.idempotency);
     assert_eq!(
-        outer_request(&session(), &at(Err(())), &rid()).unwrap_err(),
+        outer_request(&session(), &at(Err(())), &rid(), 0).unwrap_err(),
         Refused::Code(err::ERR_REVISION_CONFLICT)
     );
     let pp = params();
@@ -496,7 +1127,8 @@ fn s47_5_a_row_without_a_revision_rule_dispatches_without_if_match() {
         outer_request(
             &session(),
             &input(&pp, Ok(None), Ok(Some(KEY)), BODY),
-            &rid()
+            &rid(),
+            0
         )
         .unwrap_err(),
         Refused::Code(err::ERR_PRECONDITION_REQUIRED)
@@ -522,7 +1154,7 @@ fn limits_run(
         body: b"",
     };
     // CP-023's inner read: fields 4, 9 (none for a read) and 14 and the request ID of the open dispatch
-    let inner = outer_request(&session(), &input, &rid()).map(|o| {
+    let inner = outer_request(&session(), &input, &rid(), 0).map(|o| {
         let mut i = inner_of(&o);
         i.operation = "metadata.tenant_limits.get".into();
         i.encode_to_vec()
@@ -535,6 +1167,8 @@ fn limits_run(
         answer: Ok(answer.clone()),
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),
@@ -591,6 +1225,7 @@ fn s419b_a_tenant_read_acts_on_the_home_tenant_only_and_passes_its_200_through()
             body: b"",
         },
         &rid(),
+        0,
     )
     .unwrap();
     assert_eq!(o.target_chain.len(), 1);
@@ -645,6 +1280,8 @@ fn s419b_the_registry_decides_the_headers_and_the_audit_reference() {
         answer: Err(|| RouteFailure::Unknown),
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),
@@ -695,13 +1332,15 @@ fn s419b_an_audited_get_is_relayed_as_a_read_and_an_audited_mutation_needs_its_k
         idempotency_key: Ok(None),
         body: b"",
     };
-    let o = outer_request(&session(), &input, &rid()).unwrap();
+    let o = outer_request(&session(), &input, &rid(), 0).unwrap();
     assert!(o.idempotency.is_none(), "a read carries no field 9");
     let h = Arc::new(Handler {
         nested: Vec::new(),
         answer: Ok(view()),
         relayed: Mutex::new(Vec::new()),
         calls: Mutex::new(0),
+        roles: Mutex::new(Vec::new()),
+        method: dispatch::METHOD_METADATA_DISPATCH,
     });
     let s = Arc::new(Storage {
         forwards: Mutex::new(Vec::new()),

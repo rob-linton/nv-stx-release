@@ -274,7 +274,9 @@ impl<Md: MetadataAuthority> MdPublisher<'_, Md> {
         req: &PublishRequest<'_>,
         deadline: Option<nv_stx_errors::Deadline>,
     ) -> Result<PublishOutcome, NvStxError> {
-        let fp = self.2.and_then(|f| f.at(&req.put.key));
+        let fp = self
+            .2
+            .and_then(|f| f.at(req.ctx, req.put.bucket, &req.put.key));
         if let Some(p @ W6::BeforeCommit) = fp {
             return Err(failpoint::ambiguous(p, req.commit_id));
         }
@@ -957,9 +959,11 @@ where
         None
     };
     let write_scope = a.scope.clone();
-    // S4.12 slice 1: a whole-object PUT of n stripes within one page is cut into exactly n x k records (S4.12b A1,
-    // `super::ec::limits`); Rob
-    // q125: any other PUT under the EC layout is written as m + 1 copies, or refused with fewer pools
+    // S4.12 slice 1: a whole-object PUT of n stripes is cut into exactly n x k records (S4.12b A1, `super::ec::limits`;
+    // A2: over one page too, published in chunks); Rob q125: any other PUT under the EC layout is written as m + 1
+    // copies, or refused with fewer pools
+    // S4.12b C2b-2: the stripe descriptor authenticator, injected once the session takes its coded plan
+    let descriptor_auth = a.ec.as_ref().and_then(|w| w.auth.clone());
     let (ec_choice, limits) = super::ec::limits(a.ec, &a.admitted, a.limits);
     let ec_layout = ec_choice.copies.is_some();
     let mut put = PutExec::accept_with(
@@ -1025,7 +1029,12 @@ where
         .map(|plan| put.set_ec(plan))
     {
         None => (false, None),
-        Some(Ok(on)) => (on, None),
+        Some(Ok(on)) => {
+            if let (true, Some(auth)) = (on, descriptor_auth) {
+                put.set_descriptor_auth(auth);
+            }
+            (on, None)
+        }
         Some(Err(e)) => (false, Some(ec_refusal(&e))),
     };
     // Rob q125: a PUT under the EC layout that is not coded and writes any record is written as m + 1 full copies on

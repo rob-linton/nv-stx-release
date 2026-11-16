@@ -846,6 +846,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node services",
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
+        // ruling R24: node capabilities without an ID reads readiness first, then the item
+        (
+            "node capabilities",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node capabilities",
+            get(Command::NodeCapabilities(Some(ND.to_owned()))),
+        ),
         // node ownership list without --node reads readiness first, then the item
         (
             "node ownership list",
@@ -936,6 +945,7 @@ fn cli_calls_resolve_to_their_operations() {
             "config export",
             nv_stx_mgmt_api::config::export_request("h:1", None, "t").unwrap(),
         ),
+        ("config apply", client.config_apply_head(0, key, 2).unwrap()),
         ("accounts list", get(Command::AccountsList)),
         (
             "accounts create",
@@ -2111,7 +2121,7 @@ fn upgrades_plan_start_and_show_call_the_core_upgrade_routes() {
 /// Serves one `trust update` connection per answer, in order: each reads the head and its `Content-Length` body,
 /// hands the request bytes over, then answers `(status, body)`, or with `None` drops the connection without a byte of
 /// answer.
-fn serve_trust(
+pub(crate) fn serve_trust(
     cfg: Arc<ServerConfig>,
     answers: Vec<Option<(u16, String)>>,
 ) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
@@ -2179,7 +2189,12 @@ fn run_account(
         } => Command::AccountCreate {
             login,
             roles,
-            password_file: token_file(&d, "pw", "correct horse battery staple\n", 0o600),
+            password: crate::remote::login::PasswordSource::File(token_file(
+                &d,
+                "pw",
+                "correct horse battery staple\n",
+                0o600,
+            )),
             key,
         },
         c => c,
@@ -2199,7 +2214,7 @@ fn account_create(key: Option<&str>) -> Command {
     Command::AccountCreate {
         login: "ro".to_owned(),
         roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
-        password_file: PathBuf::new(),
+        password: crate::remote::login::PasswordSource::File(PathBuf::new()),
         key: key.map(str::to_owned),
     }
 }
@@ -3255,6 +3270,191 @@ fn config_export_runs_against_the_double() {
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 
+/// S1.6 part 3: `config apply --file <desired.json> --if-match <generation> [--idempotency-key <key>]`.
+/// - Parse ALLOW: --file with --if-match 0 (the first apply), and with a later generation and a key. DENY: no --file,
+///   no --if-match, a signed or non-decimal --if-match, a bad key, a stray word, --retry.
+/// - Run ALLOW: one `POST /v1/system/config/apply` carrying the file's exact bytes, `If-Match: "<g>"` and the given
+///   key (or a generated one); the answer prints unchanged. DENY: a 412 exits by its problem and names the key and the
+///   generation to replay with, never the file's path; an oversized file is refused before anything is sent.
+#[test]
+fn the_config_apply_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let apply = ["config", "apply"];
+    let key = "abcdefghijklmnop";
+    assert_eq!(
+        parse(&[&apply[..], &["--file", "/d.json", "--if-match", "0"]].concat()),
+        Ok(Command::ConfigApply {
+            file: PathBuf::from("/d.json"),
+            if_match: 0,
+            key: None,
+        })
+    );
+    assert_eq!(
+        parse(
+            &[
+                &apply[..],
+                &[
+                    "--file",
+                    "/d.json",
+                    "--if-match",
+                    "7",
+                    "--idempotency-key",
+                    key
+                ]
+            ]
+            .concat()
+        ),
+        Ok(Command::ConfigApply {
+            file: PathBuf::from("/d.json"),
+            if_match: 7,
+            key: Some(key.to_owned()),
+        })
+    );
+    assert!(USAGE.contains("config apply --file <desired.json> --if-match <generation>"));
+    assert_eq!(
+        get_target(&Command::ConfigApply {
+            file: PathBuf::from("/d.json"),
+            if_match: 0,
+            key: None,
+        }),
+        None,
+        "not a GET"
+    );
+    for bad in [
+        &apply[..],
+        &[&apply[..], &["--file", "/d.json"]].concat(),
+        &[&apply[..], &["--if-match", "0"]].concat(),
+        &[&apply[..], &["--file", "/d.json", "--if-match", "+1"]].concat(),
+        &[&apply[..], &["--file", "/d.json", "--if-match", "x"]].concat(),
+        &[
+            &apply[..],
+            &[
+                "--file",
+                "/d.json",
+                "--if-match",
+                "0",
+                "--idempotency-key",
+                "short",
+            ],
+        ]
+        .concat(),
+        &[&apply[..], &["--file", "/d.json", "--if-match", "0", "x"]].concat(),
+        &[
+            &apply[..],
+            &["--file", "/d.json", "--if-match", "0", "--retry"],
+        ]
+        .concat(),
+        &["config", "show", "--if-match", "0"],
+        &["config", "export", "--file", "/d.json"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("cfgapply");
+    std::fs::create_dir_all(&d).unwrap();
+    let doc = br#"{ "services":[{"service":"kms","values":{}}] }"#.to_vec();
+    let file = d.join("desired.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, command: Command| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        r.output = Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, String::from_utf8(err).unwrap(), req)
+    };
+    let split = |req: &[u8]| {
+        let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        (
+            std::str::from_utf8(&req[..at + 4]).unwrap().to_owned(),
+            req[at + 4..].to_vec(),
+        )
+    };
+    let answer = r#"{"generation":"1"}"#;
+
+    // ALLOW: the first apply names generation 0, the given key and the file's exact bytes
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ConfigApply {
+            file: file.clone(),
+            if_match: 0,
+            key: Some(key.to_owned()),
+        },
+    );
+    assert_eq!((code, out.as_slice()), (0, answer.as_bytes()));
+    let (head, body) = split(&req.expect("the request was sent"));
+    assert!(
+        head.starts_with("POST /v1/system/config/apply HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\nIf-Match: \"0\"\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("\r\nIdempotency-Key: {key}\r\n")),
+        "{head}"
+    );
+    assert_eq!(body, doc, "the file's exact bytes");
+
+    // ALLOW: a later generation; a generated key is sent when none is given
+    let (code, _, _, req) = run_once(
+        200,
+        answer,
+        Command::ConfigApply {
+            file: file.clone(),
+            if_match: 4,
+            key: None,
+        },
+    );
+    assert_eq!(code, 0);
+    let (head, _) = split(&req.unwrap());
+    assert!(head.contains("\r\nIf-Match: \"4\"\r\n"), "{head}");
+    assert!(head.contains("\r\nIdempotency-Key: "), "{head}");
+
+    // DENY: a stale generation exits by its problem and names the key and generation to replay with
+    let stale = "{\"type\":\"urn:nv-stx:problem:revision_conflict\",\"title\":\"Revision conflict\",\"status\":412,\
+\"code\":\"revision_conflict\",\"detail_code\":\"ERR_REVISION_CONFLICT\",\"detail\":\"Stale.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"refresh\"},\"effect\":\"none\"}";
+    let (code, _, err, req) = run_once(
+        412,
+        stale,
+        Command::ConfigApply {
+            file: file.clone(),
+            if_match: 2,
+            key: Some(key.to_owned()),
+        },
+    );
+    assert!(req.is_some());
+    assert_ne!(code, 0);
+    assert!(err.contains(&format!("idempotency key: {key}")), "{err}");
+    assert!(err.contains("config apply"), "{err}");
+    assert!(err.contains("--if-match 2"), "{err}");
+    assert!(!err.contains(&*file.to_string_lossy()), "{err}");
+
+    // DENY (usage): an oversized file is refused before anything is sent
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::config::MAX_APPLY_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, _, req) = run_once(
+        200,
+        answer,
+        Command::ConfigApply {
+            file: big,
+            if_match: 0,
+            key: None,
+        },
+    );
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
 /// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with
 /// `-` for null and `UNREADABLE` for an unreadable record; an extra member at any level still renders the same table.
@@ -3845,14 +4045,24 @@ fn node_show_reads_readiness_then_the_node() {
     assert_eq!(out, PROBLEM.as_bytes());
 }
 
-/// `--output table|json` (S6-R9), for every remote verb. ALLOW: `json` prints the response body bytes unchanged
-/// (byte-equal, no added newline) for `health show`, `readiness show` and `node show`, while `table`, the default, is
-/// the body and a newline. DENY: `yaml`, an unknown value, a missing value and a repeated flag are usage errors.
+/// `--output agent|table|json|raw` (S6-R9; S2.19 slice 2), for every remote verb. ALLOW: `json` prints the response
+/// body bytes unchanged (byte-equal, no added newline) for `health show`, `readiness show` and `node show`, while
+/// `table` is the body and a newline; `agent` is the default (D1: `main` prints the envelope, `crate::agent`'s tests).
+/// DENY: `yaml`, an unknown value, a missing value and a repeated flag are usage errors.
 #[test]
 fn the_output_flag_is_table_or_json() {
     let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
     let parse = |extra: &[&str]| parse_argv(&[&g[..], extra, &["health", "show"]].concat());
-    assert_eq!(parse(&[]).map(|r| r.output), Ok(Output::Table));
+    // S2.19 slice 2 (D1): the default is `agent`, with no TTY sniffing
+    assert_eq!(parse(&[]).map(|r| r.output), Ok(Output::Agent));
+    assert_eq!(
+        parse(&["--output", "agent"]).map(|r| r.output),
+        Ok(Output::Agent)
+    );
+    assert_eq!(
+        parse(&["--output", "raw"]).map(|r| r.output),
+        Ok(Output::Raw)
+    );
     assert_eq!(
         parse(&["--output", "table"]).map(|r| r.output),
         Ok(Output::Table)
@@ -3881,7 +4091,7 @@ fn the_output_flag_is_table_or_json() {
             .unwrap_err()
             .contains("not supported")
     );
-    assert!(USAGE.contains("[--output table|json]"));
+    assert!(USAGE.contains("[--output agent|table|json|raw]"));
 
     // bytes a re-encoding would change: member order, spacing, an exact number token and an escaped slash
     let body = r#"{ "z":1, "status" :"pass","n":12345678901234567890.000,"p":"\/v1"}"#.to_owned();
@@ -4004,6 +4214,81 @@ fn the_health_roles_and_services_verbs() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
     assert_eq!(out, body.as_bytes());
+}
+
+/// `node capabilities [<node_id>]` (ruling R24). ALLOW: the verb parses and builds `GET .../nodes/<id>/capabilities`;
+/// without an ID the readiness request goes first and the item uses the ID it names, on the same session; `--output
+/// json` prints the body byte-equal. DENY: a malformed ID, an extra word and `--node` are usage errors, and a refused
+/// readiness (exit 3, no second request) or a refused item (exit 3) stops the verb.
+#[test]
+fn the_node_capabilities_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "capabilities"]),
+        Ok(Command::NodeCapabilities(None))
+    );
+    assert_eq!(
+        parse(&["node", "capabilities", ND]),
+        Ok(Command::NodeCapabilities(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "capabilities", "cb_00000000000000000000000001"][..],
+        &["node", "capabilities", "../footprint"],
+        &["node", "capabilities", ND, "x"],
+        &["node", "capabilities", "--node", ND],
+        &["node", "capability"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node capabilities [<node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeCapabilities(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/capabilities"))
+    );
+    assert_eq!(get_target(&Command::NodeCapabilities(None)), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    // bytes a re-encoding would change: spacing and an escaped slash
+    let body = r#"{ "node_id" :"x","integrations":[],"p":"\/v1"}"#.to_owned();
+    let item = format!("GET /v1/system/nodes/{ND}/capabilities HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(None),
+        Output::Json,
+        vec![(200, ready.clone()), (200, body.clone())],
+        "nodecaps",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, body.as_bytes(), "json is the body unchanged");
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(Some(ND.to_owned())),
+        Output::Table,
+        vec![(200, body.clone())],
+        "nodecaps-id",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, format!("{body}\n").into_bytes());
+    // DENY: a refused readiness exits by its problem, with no second request
+    let (code, _, lines) = run_seq(
+        Command::NodeCapabilities(None),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned()), (200, body.clone())],
+        "nodecaps-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1), "{lines:?}");
+    // DENY: a refused item exits by its problem, the body printed
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(Some(ND.to_owned())),
+        Output::Json,
+        vec![(401, PROBLEM.to_owned())],
+        "nodecaps-item401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, PROBLEM.as_bytes());
 }
 
 /// `trust show` (S1.6 S6-R21). ALLOW: the verb parses and sends `GET /v1/system/trust` on the session; `--output json`
@@ -4715,7 +5000,7 @@ fn the_accounts_verbs() {
         Ok(Command::AccountCreate {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned(), "node.operator".to_owned()],
-            password_file: PathBuf::from("/p"),
+            password: crate::remote::login::PasswordSource::File(PathBuf::from("/p")),
             key: Some(key.to_owned()),
         })
     );
@@ -4748,7 +5033,7 @@ fn the_accounts_verbs() {
         Ok(Command::AccountCreate {
             login: "ro".to_owned(),
             roles: vec!["node.read-only".to_owned()],
-            password_file: PathBuf::from("/p"),
+            password: crate::remote::login::PasswordSource::File(PathBuf::from("/p")),
             key: None,
         })
     );

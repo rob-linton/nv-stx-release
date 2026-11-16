@@ -7,8 +7,9 @@
 //! writes. fds 3 and 4 come from the parent's stdin and stdout (std's `Command` passes no other descriptor without
 //! `unsafe`).
 //! - ALLOW: the binary adopts both, in either name order. The agent's account completes the exclusive management
-//!   handshake on `mgmt` (only `nv-stx.mgmt-handler.v1`) and gets `ERR_FEATURE_PLANNED` for a dispatch; the hosting
-//!   service's account (nv-stx-storage) completes the `nv-stx.recovery.v1` HELLO on `nvpv`.
+//!   handshake on `mgmt` (only `nv-stx.mgmt-handler.v1`) and gets `ERR_FEATURE_PLANNED` for an unserved method and
+//!   `ERR_MALFORMED_MESSAGE` for a route body that does not decode (S4.18 B4 step 7); the hosting service's account
+//!   (nv-stx-storage) completes the `nv-stx.recovery.v1` HELLO on `nvpv`.
 //! - DENY: the agent's account is refused on `nvpv` (CT-EXT-80) and the host's on `mgmt`; without activation, or with
 //!   only the `nvpv` listener, the binary serves nothing and exits 69 with `EXT_PROVIDER_UNAVAILABLE`; a malformed host
 //!   uid, and an agent uid equal to the host uid, exit 78 naming the variable, never the value.
@@ -153,10 +154,18 @@ fn the_activated_binary_serves_the_agent_on_mgmt_and_refuses_it_on_nvpv() {
         assert!(s.accepts(0), "the mgmt family is negotiated");
         let ids =
             DispatchIds::new(ReconcileRef::Operation { operation_id: 3 }, [0x3C; 32]).unwrap();
+        // a method other than the route (1) is not served
+        let reply = s
+            .dispatch(0, 2, b"{}", Duration::from_secs(5), &ids)
+            .expect("dispatch");
+        assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+        // S4.18 B4 step 7: the route (method 1) is served now, so a body that is no DispatchRequest is malformed
+        let ids =
+            DispatchIds::new(ReconcileRef::Operation { operation_id: 4 }, [0x3D; 32]).unwrap();
         let reply = s
             .dispatch(0, 1, b"{}", Duration::from_secs(5), &ids)
             .expect("dispatch");
-        assert_eq!(reply.status, "ERR_FEATURE_PLANNED");
+        assert_eq!(reply.status, "ERR_MALFORMED_MESSAGE");
         s.shutdown(Duration::from_secs(5)).expect("shutdown");
         // DENY: the agent's account on nvpv.sock is refused (no HELLO)
         if HostSession::connect(&nvpv, &expectation(RECOVERY, uid), Timeouts::default()).is_ok() {

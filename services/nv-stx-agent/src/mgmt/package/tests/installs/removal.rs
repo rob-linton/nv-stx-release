@@ -34,11 +34,16 @@ const RM_KEY: &str = "ik_install_remove_0001";
 
 /// A provider set whose statuses are fixed, in `HOSTED` order (CP-023, CP-020), and that no supervisor writes while
 /// the run set does not name the instance: the removals' "mapped" checks read it through the packages store. CP-006
-/// (S4.22 S2a) is always `not_installed` here.
+/// (S4.22 S2a) and CP-005 (S4.18 B4) are always `not_installed` here.
 fn fixed_providers(dir: &std::path::Path, statuses: [ProviderStatus; 2]) -> Arc<ProviderSet> {
     let dir = dir.to_path_buf();
     let [s23, s20] = statuses;
-    let statuses = [s23, s20, ProviderStatus::not_installed()];
+    let statuses = [
+        s23,
+        s20,
+        ProviderStatus::not_installed(),
+        ProviderStatus::not_installed(),
+    ];
     Arc::new(
         ProviderSet::new(
             Providers::default(),
@@ -912,7 +917,7 @@ fn a_removed_instance_is_not_in_the_supervisor_start_set() {
         Box::new(move |spec| SupervisorConfig::bed(&dir, 0, spec)),
     );
     set.reconcile(&p.journal);
-    let [s23, s20, _] = set.statuses();
+    let [s23, s20, _, _] = set.statuses();
     assert_eq!(
         (s23.get(), s20.get()),
         (
@@ -1140,4 +1145,70 @@ fn a_provider_running_from_the_release_pins_its_staged_artifact_after_the_instal
             .join(provider().to_string())
             .exists()
     );
+}
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the removal: the removal batch (the `removed` record and
+/// `ext.installation.removed`) lands whole and its `fdatasync` fails. DENY: no 200 and no definite failure; the answer
+/// is the outcome-unknown problem with the key's fingerprint as its reconcile reference. ALLOW, the reconcile (SEAM-18
+/// R31): after a restart the same key and teardown replay the 200 of the batch that did land and journal nothing: one
+/// `removed` record carrying the key and one `ext.installation.removed` event.
+#[test]
+fn a_removal_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-remove-sync");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let (id, _) = installed_with_op(&h, &admin);
+    // the create's UnitControl Start is taken before the helper goes (see the first test)
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    drop(helper);
+    let (s, _, r) = patch(
+        &h,
+        &admin,
+        Some("ik_install_disable_01"),
+        &id,
+        Some("\"r2\""),
+        &desired("disabled"),
+    );
+    assert_eq!(s, 202, "{r}");
+    drop(h);
+
+    // a restart, nothing running, as in the first test; then the removal's fdatasync fails
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let target = format!("{id}?teardown=cancel");
+    let (s, _, r) = with_sync_failing(|| delete(&h, Some(&admin), Some(RM_KEY), &target));
+    assert_outcome_unknown(s, &r, RM_KEY);
+    drop(h);
+
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    let removed = |h: &Arc<ClaimHost>| {
+        installs(h)
+            .into_iter()
+            .filter(|r| r.removal.as_ref().is_some_and(|m| m.key == RM_KEY))
+            .count()
+    };
+    assert_eq!(removed(&h), 1, "the unacknowledged batch is on disk");
+    let journalled = journal_frames(&h).len();
+    let (s, head, r) = delete(&h, Some(&admin), Some(RM_KEY), &target);
+    assert_eq!(s, 200, "{r}");
+    assert!(head.contains("idempotent-replayed: true"), "{head}");
+    let answer: InstallationRemoved = serde_json::from_str(&r).unwrap();
+    assert_eq!(
+        (
+            answer.installation_id.to_text(),
+            answer.state.as_str(),
+            answer.teardown.as_str()
+        ),
+        (id, "removed", "cancel")
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(removed(&h), 1);
+    assert_eq!(removed_audits(&h).len(), 1);
 }

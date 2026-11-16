@@ -197,6 +197,26 @@ pub struct Options {
     pub vars: BTreeMap<String, String>,
     /// The management endpoints `mgmt` steps go to, at most one per actor ([`check_mgmt`]).
     pub mgmt: Vec<MgmtBinding>,
+    /// `--probes <config.toml>` (WP-D3-01 task 5): the standard health probes, run before and after the scenario
+    /// beside its own endpoint probes; `None` runs only the scenario's own.
+    pub host_probes: Option<HostProbes>,
+}
+
+/// The future a [`HostProbes`] call returns: the probe records of one pass.
+pub type ProbeFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ProbeRecord>> + Send>>;
+
+/// The standard health probes of a run (WP-D3-01 task 5; `crate::probes::host_probes` builds it from a probes
+/// config: thermal guard, clock offset and the rest the config names). Each call is one pass. Its records join
+/// `health_pre` (before any step) and `health_post` (after the cleanup), so any that is not healthy makes the run
+/// NoData whatever the steps did (SEAM-01 §3.20, INV-WS-24).
+#[derive(Clone)]
+pub struct HostProbes(pub Arc<dyn Fn() -> ProbeFuture + Send + Sync>);
+
+impl std::fmt::Debug for HostProbes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostProbes")
+    }
 }
 
 /// A step's result.
@@ -943,7 +963,11 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
     #[allow(clippy::disallowed_methods)]
     // the driver clock of the record (per SEAM-01 §3.20 `driver_clock`)
     let started = SystemTime::now();
-    let health_pre = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_pre = probes(sc, &probed, opts.step_timeout).await;
+    // WP-D3-01 task 5: the standard probes join the scenario's own, before any step
+    if let Some(h) = &opts.host_probes {
+        health_pre.extend((h.0)().await);
+    }
     let pre_ok = health_pre
         .iter()
         .all(|p| matches!(p.result, ProbeResult::Healthy {}));
@@ -1130,7 +1154,11 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
         };
         cleanup.push(report);
     }
-    let health_post = probes(sc, &probed, opts.step_timeout).await;
+    let mut health_post = probes(sc, &probed, opts.step_timeout).await;
+    // WP-D3-01 task 5: and again after the cleanup
+    if let Some(h) = &opts.host_probes {
+        health_post.extend((h.0)().await);
+    }
     #[allow(clippy::disallowed_methods)] // the driver clock of the record
     let ended = SystemTime::now();
     let post_ok = health_post
@@ -1261,6 +1289,7 @@ async fn run_bound(sc: &Scenario, bound: &[(Option<&str>, Endpoint)], opts: &Opt
             card: "s3-endpoint".to_owned(),
             role: "s3-endpoint".to_owned(),
             fabric: None,
+            ..Default::default()
         }],
         health_pre,
         health_post,
