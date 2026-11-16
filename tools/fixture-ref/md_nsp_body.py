@@ -60,7 +60,28 @@ def none_v1():
     return field_varint(3, 1) + field_msg(12, field_msg(1, field_varint(1, 1)))
 
 
-FIXTURES = {"selected-v2.hex": selected(), "none-v1.hex": none_v1()}
+def field_present_varint(tag, v):
+    # proto3 `optional`: a present scalar is written even when it is zero
+    return varint(tag << 3) + varint(v)
+
+
+# S4.15 MV-b: field 16 metadata_value_protection (1 none, 2 sealed; 0 and others refused). "none-v1.hex" and
+# "selected-v2.hex" above are the pre-field bodies (absent: read as none) and stay byte-for-byte what they were.
+MVP_FIELD = 16
+
+
+def none_v1_mvp(code):
+    return none_v1() + field_present_varint(MVP_FIELD, code)
+
+
+FIXTURES = {
+    "selected-v2.hex": selected(),
+    "none-v1.hex": none_v1(),
+    "mvp-none-v1.hex": none_v1_mvp(0x01),
+    "mvp-sealed-v1.hex": none_v1_mvp(0x02),
+    "mvp-zero-v1.hex": none_v1_mvp(0x00),
+    "mvp-unknown-v1.hex": none_v1_mvp(0x03),
+}
 
 
 def main(argv):
