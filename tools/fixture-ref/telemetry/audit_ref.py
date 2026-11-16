@@ -731,7 +731,8 @@ def validate_member(name, m):
         need(m.get("prior_state", 0) == STATE_ACTIVE, "details.prior_state")
         need(m.get("revocation_floor", 0) >= 1, "details.revocation_floor")
         need(m.get("mode", 0) in (TEARDOWN_DRAIN, TEARDOWN_CANCEL), "details.mode")
-    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed"):
+    elif name in ("ext_installation_activating", "ext_installation_activated", "ext_installation_failed",
+                  "ext_installation_installed"):
         need(re.fullmatch(r"[a-z][a-z0-9-]{0,63}", m.get("instance", "")) is not None, "details.instance")
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
         need(m.get("generation", 0) >= 1, "details.generation")
@@ -1050,13 +1051,16 @@ BINDING = bytes.fromhex("41000000000000000000000000000062")
 # (ExtInstallationRemoved); action 76 = system.plugin_installations.delete; the target is the installation
 K_INST_REMOVED = 0x0008000A
 PLUGIN_INSTALLATIONS_DELETE = 76
-INSTALL_STATES = (1, 2, 3, 4, 5)  # InstallStateCode: the 0x8032 key 5 table
-STATE_ACTIVE, STATE_FAILED = 2, 3
+INSTALL_STATES = (1, 2, 3, 4, 5, 6)  # InstallStateCode: the 0x8032 key 5 table (6 installed: S2.7 3e B1)
+STATE_ACTIVE, STATE_FAILED, STATE_INSTALLED = 2, 3, 6
 TEARDOWN_DRAIN, TEARDOWN_CANCEL = 1, 2  # ExtTeardownMode
 # the revoke writer: POST /v1/system/plugin-installations/{installation_id}/revoke revoked an active installation
 # (ExtInstallationRevoked); action 77 = system.plugin_installations.revoke; the target is the installation
 K_INST_REVOKED = 0x0008000B
 PLUGIN_INSTALLATIONS_REVOKE = 77
+# S2.7 3e B1: the plugin form of POST /v1/system/plugin-installations journalled a plugin's version-5 installed record
+# (ExtInstallationChange: instance "plugin", generation 1, no code); action 73, the create row's
+K_INST_INSTALLED = 0x00080011
 INSTALLATION = bytes.fromhex("696e0000000000000000000000000017")
 ARTIFACT = bytes(range(0x40, 0x60))  # a 32-byte ArtifactDigest
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
@@ -1420,6 +1424,25 @@ def goldens():
                   "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_ACTIVE,
                   "revocation_floor": 6, "mode": TEARDOWN_CANCEL}})
     g["kind-ext-installation-revoked"] = ev
+    # S2.7 3e B1: a plugin create journalled the version-5 installed record, in its batch; the node.admin principal as
+    # the actor, the installation as the target, action 73, ExtInstallationChange as activating's with instance
+    # "plugin" and generation 1 (a plugin has no generation chain)
+    ev = base(70, K_INST_INSTALLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_installed": {"instance": "plugin", "artifact": ARTIFACT, "generation": 1}})
+    g["kind-ext-installation-installed"] = ev
+    # InstallStateCode 6 installed is a removal's prior state the codec accepts (the plugin removal itself is a later
+    # slice)
+    ev = base(71, K_INST_REMOVED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=PLUGIN_INSTALLATIONS_DELETE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "plugin_installation", "resource_id": INSTALLATION},
+              details={"ext_installation_removed": {
+                  "installation_id": INSTALLATION, "artifact_digest": ARTIFACT, "prior_state": STATE_INSTALLED,
+                  "teardown": TEARDOWN_DRAIN}})
+    g["installation-removed-prior-installed"] = ev
     # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
     # before the answer; the session's principal (with the session) as the actor, the session as the target, action
     # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
@@ -2237,6 +2260,8 @@ def refusals(g):
            lambda e: e["details"]["ext_installation_activating"].update(generation=0))
     mutate("refuse-installation-code-on-activating", act, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_activating"].update(code="DEP_HELPER_REFUSED"))
+    mutate("refuse-installation-code-on-installed", "kind-ext-installation-installed", "Invalid(details.code)",
+           lambda e: e["details"]["ext_installation_installed"].update(code="DEP_HELPER_REFUSED"))
     mutate("refuse-installation-failed-no-code", fail, "Invalid(details.code)",
            lambda e: e["details"]["ext_installation_failed"].pop("code"))
     mutate("refuse-installation-failed-lowercase-code", fail, "Invalid(details.code)",
@@ -2287,8 +2312,8 @@ def refusals(g):
            lambda e: e["details"][irn].update(artifact_digest=ARTIFACT[:31]))
     mutate("refuse-installation-removed-prior-unspecified", irm, "Invalid(details.prior_state)",
            lambda e: e["details"][irn].update(prior_state=0))
-    mutate("refuse-installation-removed-prior-6", irm, "Invalid(details.prior_state)",
-           lambda e: e["details"][irn].update(prior_state=6))
+    mutate("refuse-installation-removed-prior-7", irm, "Invalid(details.prior_state)",
+           lambda e: e["details"][irn].update(prior_state=7))
     mutate("refuse-installation-removed-teardown-unspecified", irm, "Invalid(details.teardown)",
            lambda e: e["details"][irn].update(teardown=0))
     mutate("refuse-installation-removed-teardown-3", irm, "Invalid(details.teardown)",

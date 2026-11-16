@@ -1217,7 +1217,8 @@ fn ct_s3_49_head_object_normalizes_and_a_ranged_head_is_501() {
 
 /// SEAM-07 §3.11 `If-Match` on GET and HEAD (RFC 9110 §13.1.1 grammar, plus bare tags leniently): carried in
 /// `conditions` for the lb to check. DENY: a value that cannot be read, a repeated header, the other three
-/// preconditions and any precondition on a PUT stay 501, so a precondition is never dropped.
+/// preconditions and a PUT's If-Match stay 501, so a precondition is never dropped (a PUT's `If-None-Match: *` is
+/// served: the next test).
 #[test]
 fn ct_s3_49_if_match_is_carried_on_get_and_head_and_never_dropped() {
     use nv_stx_s3::op::IfMatch;
@@ -1272,6 +1273,95 @@ fn ct_s3_49_if_match_is_carried_on_get_and_head_and_never_dropped() {
     }
     let e = norm("PUT", &[("Content-Length", "0"), ("If-Match", "\"a\"")]).unwrap_err();
     assert_eq!(code(&e), "S3_HEADER_UNSUPPORTED", "a PUT's If-Match");
+}
+
+/// SEAM-07 §3.11 `If-None-Match: *` on a whole PutObject and on CompleteMultipartUpload: carried in
+/// `conditions.if_none_match_any` for storage's G3 (an existing key is `412`, an absent one writes). DENY: an entity
+/// tag, a list, `*` beside another precondition, `*` on UploadPart or GET, and every other conditional form on a PUT
+/// or a Complete stay 501, never dropped. PRESERVE: the same PUT and Complete without it carry no condition.
+#[test]
+fn ct_s3_49_if_none_match_star_is_carried_on_put_and_complete() {
+    const UP: &str = "uploadId=up_0123456789abcdefghjkmnpqrs";
+    let a = adapter();
+    let conn = Conn::new("ep", "ep");
+    let norm = |method: &str, query: &str, extra: &[(&str, &str)]| {
+        let head = wire(&unverified(method, "ep", "/bk1/k", query, extra));
+        let p = a.parse_head(&conn.ctx(), &head).unwrap();
+        a.normalize(&p, &evidence(PayloadMode::Unsigned))
+    };
+    let len = ("Content-Length", "5");
+    let complete_len = ("Content-Length", "100");
+    // PRESERVE
+    for v in ["*", " * "] {
+        let op = norm("PUT", "", &[len, ("If-None-Match", v)]).unwrap();
+        assert!(matches!(op.args, OperationArgs::PutObject(_)), "{v:?}");
+        assert!(op.conditions.if_none_match_any, "PUT If-None-Match: {v:?}");
+        assert_eq!(op.conditions.if_match, None);
+    }
+    let op = norm("PUT", "", &[len, ("if-none-match", "*")]).unwrap();
+    assert!(
+        op.conditions.if_none_match_any,
+        "header names are case-insensitive"
+    );
+    assert!(
+        !norm("PUT", "", &[len])
+            .unwrap()
+            .conditions
+            .if_none_match_any
+    );
+    let op = norm("POST", UP, &[complete_len, ("If-None-Match", "*")]).unwrap();
+    assert_eq!(op.args, OperationArgs::CompleteMultipartUpload);
+    assert!(op.conditions.if_none_match_any, "Complete If-None-Match: *");
+    assert!(
+        !norm("POST", UP, &[complete_len])
+            .unwrap()
+            .conditions
+            .if_none_match_any
+    );
+    // DENY: every other form stays 501
+    let date = "Thu, 01 Dec 1994 16:00:00 GMT";
+    for (method, query, extra) in [
+        ("PUT", "", vec![len, ("If-None-Match", "\"a\"")]),
+        ("PUT", "", vec![len, ("If-None-Match", "*, \"a\"")]),
+        ("PUT", "", vec![len, ("If-None-Match", "\"*\"")]),
+        (
+            "PUT",
+            "",
+            vec![len, ("If-None-Match", "*"), ("If-Match", "\"a\"")],
+        ),
+        (
+            "PUT",
+            "",
+            vec![len, ("If-None-Match", "*"), ("If-Modified-Since", date)],
+        ),
+        ("PUT", "", vec![len, ("If-Unmodified-Since", date)]),
+        ("POST", UP, vec![complete_len, ("If-None-Match", "\"a\"")]),
+        ("POST", UP, vec![complete_len, ("If-Match", "\"a\"")]),
+        (
+            "POST",
+            UP,
+            vec![
+                complete_len,
+                ("If-None-Match", "*"),
+                ("If-Unmodified-Since", date),
+            ],
+        ),
+        ("GET", "", vec![("If-None-Match", "*")]),
+    ] {
+        let e = norm(method, query, &extra).unwrap_err();
+        assert_eq!(
+            code(&e),
+            "S3_HEADER_UNSUPPORTED",
+            "{method} {query} {extra:?}"
+        );
+    }
+    let part = format!("partNumber=1&{UP}");
+    let e = norm("PUT", &part, &[len, ("If-None-Match", "*")]).unwrap_err();
+    assert_eq!(
+        code(&e),
+        "S3_HEADER_UNSUPPORTED",
+        "UploadPart If-None-Match: *"
+    );
 }
 
 /// The OD-MD-33 interim (D7). DENY: each header alone, `Content-Encoding: gzip`, and `aws-chunked,gzip` are

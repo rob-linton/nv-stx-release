@@ -137,6 +137,19 @@ name = "bed_seed_time_policy_tool"
 path = "tests/bed_seed_time_policy_tool.rs"
 required-features = ["bed-config-source"]
 
+# S5.8 slice 1 part J: the bed's IngressGroup 0x0B and System RoleBinding 0x06 seed (bed_system_seed), test tooling
+# never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-seed-system"
+path = "examples/bed-seed-system/main.rs"
+required-features = ["bed-config-source"]
+
+# the system seed tool end to end over an in-memory writer: its arguments, group file and trust-domain gate
+[[test]]
+name = "bed_seed_system_tool"
+path = "tests/bed_seed_system_tool.rs"
+required-features = ["bed-config-source"]
+
 # the bed's TiKV readiness probe (a real write and read through PD; tools/bed/bed-meta.py `up`), test tooling never
 # packaged (SEAM-01 INV-WS-50)
 [[example]]

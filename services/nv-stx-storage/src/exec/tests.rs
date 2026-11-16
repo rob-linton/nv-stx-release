@@ -2025,6 +2025,93 @@ fn reserve_write(fx: &mut Fx, n: u8, attempt: u32) -> u64 {
     fx.reserve_class(n, attempt, 2, at).unwrap().grant_id
 }
 
+/// S4.7 folder ACL slice B: a PUT's `PutTarget` oneof `expected_head` (fields 9/10) is what admission hands the PUT path
+/// for the publication's G3 `HeadIs`. ALLOW: a pinned generation and "no version" each arrive as that pin; no pin
+/// arrives as none (the bucket with no folder, unchanged). DENY: a 15-byte or all-zero pinned generation and
+/// `expected_none = false` are refused before admission, as malformed, with nothing admitted.
+#[test]
+fn s47_folder_put_an_admitted_put_carries_its_head_pin() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use px::put_target::ExpectedHead as Wire;
+    let pinned_env = |fx: &mut Fx, pin: Option<Wire>| {
+        let g = reserve_write(fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.expected_head = pin;
+        env
+    };
+    let pinned = |pin: Option<Wire>| {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, pin);
+        let at = fx.at(1);
+        fx.admit(&env, at)
+    };
+    let head = |r: Result<Admission, Refused>| match admitted(r).target {
+        AdmittedTarget::Put { expected_head, .. } => expected_head,
+        other => panic!("a PUT target, got {other:?}"),
+    };
+    assert_eq!(
+        head(pinned(Some(Wire::ExpectedGeneration(vec![0x7E; 16])))),
+        Some(ExpectedHead::Version(
+            InternalGenerationId::from_bytes([0x7E; 16]).unwrap()
+        ))
+    );
+    assert_eq!(
+        head(pinned(Some(Wire::ExpectedNone(true)))),
+        Some(ExpectedHead::NoVersion)
+    );
+    assert_eq!(head(pinned(None)), None);
+    for (what, bad) in [
+        ("15 bytes", Wire::ExpectedGeneration(vec![0x7E; 15])),
+        ("all zeros", Wire::ExpectedGeneration(vec![0; 16])),
+        ("none = false", Wire::ExpectedNone(false)),
+    ] {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, Some(bad));
+        assert!(
+            validate_envelope(&env, negotiated_admit()).is_err(),
+            "DENY {what}: refused before admission"
+        );
+    }
+}
+
+/// S3 If-None-Match: `PutTarget.if_none_match_any` (field 11) reaches the admitted PUT target, which `put.rs` turns into
+/// the publication's `PutCondition::IfNoneMatchAny` (G3 in W6). ALLOW: set, it is carried. PRESERVE: unset, the target
+/// carries none, as before field 11.
+#[test]
+fn s3_inm_an_admitted_put_carries_if_none_match_any() {
+    let carried = |inm: bool| {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put() targets a PUT")
+        };
+        t.if_none_match_any = inm;
+        let at = fx.at(1);
+        match admitted(fx.admit(&env, at)).target {
+            AdmittedTarget::Put {
+                if_none_match_any, ..
+            } => if_none_match_any,
+            other => panic!("a PUT target, got {other:?}"),
+        }
+    };
+    assert!(carried(true));
+    assert!(!carried(false));
+}
+
 /// WP-D1-07 slice 2 part B, ALLOW: a PUT's `PutTarget` fields 5 and 6 (validated by `validate_envelope`) are what
 /// admission hands the PUT path to store, byte for byte and in wire order; a PUT without them hands on none (the
 /// PRESERVE half is `ct_rpc_53_b_put_generation_match_admitted`'s empty `PutMetadata`).
@@ -2097,6 +2184,8 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
             generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
             declared_len: 3,
             metadata: nv_stx_object_io::pipeline::engine::PutMetadata::default(),
+            expected_head: None,
+            if_none_match_any: false,
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);
@@ -2900,6 +2989,8 @@ fn complete_target() -> px::target_identity::Kind {
             ..Default::default()
         }],
         continued: false,
+        expected_head: None,
+        if_none_match_any: false,
     })
 }
 
@@ -2922,11 +3013,67 @@ fn pilot_complete_admitted_with_a_publish_token() {
         AdmittedTarget::Complete {
             generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
             upload_id: UploadId::from_bytes(raw(UPLOAD)).unwrap(),
+            expected_head: None,
         }
     );
     assert!(a.stage_pass.is_none());
     assert!(fx.reads() > reads, "W1 read the generation");
     assert_eq!(fx.s.dedupe_len(), 1);
+}
+
+/// S4.7 folder ACL slice B (SEAM-08 `CompleteTarget.expected_head`, fields 7/8): ALLOW: admission hands a validated pin
+/// (a 16-byte generation, or "no version") on to Complete's publication unchanged, and none as none. DENY: a pin that
+/// breaks PutTarget's decode rules (15 bytes, all zeros, `expected_none = false`) is refused before admission.
+#[test]
+fn s47_folder_put_an_admitted_complete_carries_its_head_pin() {
+    use nv_stx_object_io::pipeline::engine::ExpectedHead;
+    use px::complete_target::ExpectedHead as Wire;
+    let pinned_env = |fx: &mut Fx, pin: Option<Wire>| {
+        let g = reserve_write(fx, A, 1);
+        let mut env = complete_with(A, "token-complete-publish-a", g);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("complete_with() builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Complete(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("complete_with() targets a Complete")
+        };
+        t.expected_head = pin;
+        env
+    };
+    let head = |pin: Option<Wire>| {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, pin);
+        let at = fx.at(1);
+        match admitted(fx.admit(&env, at)).target {
+            AdmittedTarget::Complete { expected_head, .. } => expected_head,
+            other => panic!("a Complete target, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        head(Some(Wire::ExpectedGeneration(vec![0x7E; 16]))),
+        Some(ExpectedHead::Version(
+            InternalGenerationId::from_bytes([0x7E; 16]).unwrap()
+        ))
+    );
+    assert_eq!(
+        head(Some(Wire::ExpectedNone(true))),
+        Some(ExpectedHead::NoVersion)
+    );
+    assert_eq!(head(None), None);
+    for (what, bad) in [
+        ("15 bytes", Wire::ExpectedGeneration(vec![0x7E; 15])),
+        ("all zeros", Wire::ExpectedGeneration(vec![0; 16])),
+        ("none = false", Wire::ExpectedNone(false)),
+    ] {
+        let mut fx = Fx::std();
+        let env = pinned_env(&mut fx, Some(bad));
+        assert!(
+            validate_envelope(&env, negotiated_admit()).is_err(),
+            "DENY {what}: refused before admission"
+        );
+    }
 }
 
 /// DENY (the XO's required case, SEAM-14 INV-AUZ-31): a token or claim of another operation never admits a Complete:
@@ -3412,7 +3559,25 @@ mod bed_view {
 
     /// [`fixture`] with namespace A's read-audit policy `read_audit`.
     fn fixture_with(read_audit: ReadAudit) -> LbAdapterFixture {
-        LbAdapterFixture::for_test(FixtureParts {
+        LbAdapterFixture::for_test(parts(read_audit)).unwrap()
+    }
+
+    /// (SEAM-14 §3.16) [`fixture`] with namespace A's tenant mirror at generation 6, which a derived output's product
+    /// decision binds (the owner-only evaluator denies a decision without it), and A selecting `selection`.
+    #[cfg(feature = "dev-gate")]
+    pub(super) fn job_fixture(
+        selection: Selection<nv_stx_types::profile::ProviderRef>,
+    ) -> LbAdapterFixture {
+        let mut parts = parts(ReadAudit::NotRequired);
+        parts.tenant_mirrors = vec![(ns(A), 6)];
+        for (_, a) in &mut parts.namespace_authorities {
+            a.authz_selection = selection.clone();
+        }
+        LbAdapterFixture::for_test(parts).unwrap()
+    }
+
+    fn parts(read_audit: ReadAudit) -> FixtureParts {
+        FixtureParts {
             endpoints: vec![(endpoint().endpoint, endpoint().generation, ns(A))],
             assignments: vec![],
             credentials: vec![],
@@ -3439,8 +3604,7 @@ mod bed_view {
             token_root_active: None,
             cluster: ClusterId::from_bytes(raw(0xC1)).unwrap(),
             holders: vec![],
-        })
-        .unwrap()
+        }
     }
 
     /// A's NsPolicy stripe 0 at generation 4 and A's bucket `BUCKET` in `state`, as real encoded records.
@@ -4011,6 +4175,11 @@ mod identity_mapping_tests;
 #[path = "folder_security_tests.rs"]
 mod folder_security_tests;
 
+// S4.7 (SEAM-14 §3.16): a derived output's FILE_ADD_FILE decision for its invoking principal, over `bed_view`'s store
+#[cfg(feature = "dev-gate")]
+#[path = "derived_folder_tests.rs"]
+mod derived_folder_tests;
+
 /// A GET's dedupe terms in namespace `n` for `key`.
 fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
     DedupeTerms {
@@ -4488,6 +4657,8 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,
@@ -4529,7 +4700,28 @@ mod put_admit_gate {
             b
         };
         let parts_digest = [0x9A; 32];
+        // S4.7 folder ACL slice B (pilot review H1): DENY that the gated wiring drops a pin: a pinned request reaches
+        // the commit with exactly its pin (the unpinned one below stays unpinned)
+        {
+            use nv_stx_object_io::pipeline::engine::ExpectedHead;
+            let pinned = CompleteRequest {
+                expected_head: Some(ExpectedHead::NoVersion),
+                ..req
+            };
+            let seen = crate::exec::serve::complete_gated_with(&g, &pinned, |r, _| {
+                Ok(matches!(r.expected_head, Some(ExpectedHead::NoVersion)))
+            });
+            assert_eq!(
+                seen.map_err(|e| e.code()),
+                Ok(true),
+                "a gated Complete keeps its pin"
+            );
+        }
         let out = crate::exec::serve::complete_gated_with(&g, &req, |r, gate| {
+            assert!(
+                r.expected_head.is_none(),
+                "an unpinned Complete stays unpinned"
+            );
             let pg = r
                 .gate
                 .expect("a gated Complete carries its proposal gate into the commit");
@@ -4600,6 +4792,8 @@ mod put_admit_gate {
         let key = ObjectKey::from_wire_bytes(KEY).unwrap();
         let generation: InternalGenerationId = tid(BUCKET);
         let req = CompleteRequest {
+            expected_head: None,
+            if_none_match_any: false,
             versioning: None,
             retention_time: None,
             ctx: &ctx,

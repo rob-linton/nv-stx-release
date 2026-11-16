@@ -542,6 +542,7 @@ where
         conditional: PutCondition::IfNoneMatchAny,
         generation,
         metadata: PutMetadata::default(),
+        expected_head: None,
     };
     // SEAM-05 INV-IO-04: (condition 8) the derived-output ingest is inline only; a body past B4 writes no record
     let ready = ingest_derived(

@@ -1235,21 +1235,29 @@ async fn start_and_serve(
             }
         })?;
     // TrustedTime T2b-3: the time sampler beside the MVCC threads, certifying frontiers as this node's verified identity
+    // (S4.7) its handle is the qualified time a derived output's folder decision reads
     #[cfg(feature = "bed-config-source")]
-    if let Some(b) = &bed {
-        match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
-            Ok(n) => crate::time_sampler::spawn(
-                b.meta.clone(),
-                tokio::runtime::Handle::current(),
-                n,
-                node.development_epoch_active(),
-                Arc::clone(&time_status),
-            ),
-            Err(_) => tracing::error!(
-                "storage: no node identity for the time sampler; time stays unqualified"
-            ),
-        }
-    }
+    #[cfg_attr(
+        not(feature = "dev-gate"),
+        allow(unused_variables, reason = "read only by the dev-gate derived sink")
+    )]
+    let bed_time =
+        bed.as_ref()
+            .and_then(|b| match nv_stx_types::id::NodeId::from_bytes(b.own_node) {
+                Ok(n) => Some(crate::time_sampler::spawn(
+                    b.meta.clone(),
+                    tokio::runtime::Handle::current(),
+                    n,
+                    node.development_epoch_active(),
+                    Arc::clone(&time_status),
+                )),
+                Err(_) => {
+                    tracing::error!(
+                        "storage: no node identity for the time sampler; time stays unqualified"
+                    );
+                    None
+                }
+            });
     // q90 (pilot review HIGH): with one-sync off on a multi-node bed, a reader-only BenchAck, so this node's reads and
     // DeleteBucket still wait on the other nodes' windows (`exec::bench_ack::reader_only`)
     #[cfg(feature = "bed-config-source")]
@@ -1510,6 +1518,14 @@ async fn start_and_serve(
                     };
                     // WP-D2-05 slice 1: the feed publishes the observer's derived outputs, under the DestinationGrant
                     // `[dev_gate] output_grant` names (slice D)
+                    // (S4.7) a folder bucket's output is decided at the sampler's qualified time; none, unqualified
+                    let time = bed_time.clone();
+                    // SEAM-14 INV-AUZ-62: (§3.16) the invoking principal's product decision resolves the evaluator through
+                    // the release this storage admits for its broker search (`authz.cp018_provider`), and nothing else
+                    #[cfg(feature = "provider-cp-018")]
+                    let authz = cfg.cp018_provider.map(crate::meta_serve::cp018_providers);
+                    #[cfg(not(feature = "provider-cp-018"))]
+                    let authz = None;
                     let sink = host.derived_sink(
                         cfg.dev_gate_output_grant,
                         crate::exec::derived::ExtensionRef {
@@ -1517,6 +1533,11 @@ async fn start_and_serve(
                             provider_uid: g.provider_uid,
                             binding: [0u8; 16],
                         },
+                        Arc::new(move || {
+                            let (q, _) = time.as_ref()?.now().ok()?;
+                            Some(crate::exec::derived::window_of(&q))
+                        }),
+                        authz,
                     );
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d), Some(sink)),
