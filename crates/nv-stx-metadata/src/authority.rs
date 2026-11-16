@@ -358,9 +358,11 @@ pub enum ScopePurpose {
     /// transactions for one namespace (`backup_ticket`, `backup_accept`; the test constructor
     /// [`MetadataScope::for_test_backup_ticket`]; the kernel-minted product constructor arrives with T2-1c's storage
     /// methods): its own namespace's BackupRecord `0xB0` rows of kinds `0x01` (point get), `0x03` and `0x04` (point get,
-    /// insert-if-absent or compare-and-set) and `0x0C` (point get, compare-and-set), its Destination `0x0E` rows (point
-    /// get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other family, kind,
-    /// range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    /// insert-if-absent or compare-and-set), `0x0B` and `0x0C` (point get, insert-if-absent or compare-and-set; owner
+    /// ruling of 17 November 2026: the acceptance's key-dependency rows, SEAM-24 INV-BAK-28), its Destination `0x0E`
+    /// rows (point get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other
+    /// family, kind, range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    /// Self-marked.
     BackupTicket = 35,
 }
 
@@ -3483,6 +3485,9 @@ impl Record for crate::records::local_account::LocalCredentialBody {
 /// never-accepted row becomes `accepted_seq`. CP-019's commit refuses a `0x0B` put without that coverage put, so a
 /// writer that bypasses this function cannot commit either.
 ///
+/// Both rows are written by compare-and-set: the coverage at the revision this function reads, `dep` at
+/// `dep_revision`, the revision of `k` the caller read in this transaction (`None`: absent, so insert-if-absent).
+///
 /// # Errors
 /// The transaction's read and write errors.
 pub async fn upsert_key_dependency<T: GuardedTxn>(
@@ -3490,21 +3495,25 @@ pub async fn upsert_key_dependency<T: GuardedTxn>(
     namespace: nv_stx_types::id::NamespaceId,
     k: &BackupKeyDependencyKey,
     dep: &backup::BackupKeyDependency,
+    dep_revision: Option<u64>,
     accepted_seq: core::num::NonZeroU64,
 ) -> Result<(), MdError> {
     let ck = BackupCoverageKey { namespace };
-    let stored = txn
-        .get_for_update::<backup::BackupCoverage>(&ck)
-        .await?
-        .and_then(|v| v.record.first_accepted_seq);
-    let first = stored.unwrap_or(accepted_seq.get());
-    txn.put(
+    let held = txn.get_for_update::<backup::BackupCoverage>(&ck).await?;
+    let first = held
+        .as_ref()
+        .and_then(|v| v.record.first_accepted_seq)
+        .unwrap_or(accepted_seq.get());
+    // SEAM-03 INV-MD-02: a ticket scope writes a 0xB0 row only by insert-if-absent or compare-and-set at the revision
+    // this transaction read, never a plain put (owner ruling of 17 November 2026: 0x0B under the 0x0C rules)
+    txn.put_if_revision(
         &ck,
         &backup::BackupCoverage {
             first_accepted_seq: Some(first),
         },
+        held.map(|v| v.revision),
     )?;
-    txn.put(k, dep)
+    txn.put_if_revision(k, dep, dep_revision)
 }
 
 /// The DestinationGrant family tag (§3.4.4; SEAM-14 §3.16; WP-D2-05 task 2).

@@ -479,14 +479,17 @@ async fn cover<T: GuardedTxn>(
             key_id: k.key_id,
             key_version: k.key_version,
         };
-        let mut dep = match txn.get_for_update::<BackupKeyDependency>(&dk).await? {
-            Some(v) => v.record,
-            None => BackupKeyDependency {
-                security_domain: k.security_domain.to_vec(),
-                purpose: u32::from(k.purpose),
-                provider: provider.to_vec(),
-                repositories: Vec::new(),
-            },
+        let (mut dep, rev) = match txn.get_for_update::<BackupKeyDependency>(&dk).await? {
+            Some(v) => (v.record, Some(v.revision)),
+            None => (
+                BackupKeyDependency {
+                    security_domain: k.security_domain.to_vec(),
+                    purpose: u32::from(k.purpose),
+                    provider: provider.to_vec(),
+                    repositories: Vec::new(),
+                },
+                None,
+            ),
         };
         match dep
             .repositories
@@ -505,7 +508,8 @@ async fn cover<T: GuardedTxn>(
                     .sort_by(|a, b| a.repository_id.cmp(&b.repository_id));
             }
         }
-        upsert_key_dependency(txn, n, &dk, &dep, accepted).await?;
+        // SEAM-03 INV-MD-02: the 0x0B row by compare-and-set at the revision read above, or insert-if-absent
+        upsert_key_dependency(txn, n, &dk, &dep, rev, accepted).await?;
     }
     Ok(())
 }
