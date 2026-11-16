@@ -974,7 +974,8 @@ where
         Ok(stored_bytes(head.as_ref(), version))
     }
 
-    /// Module docs steps 3-6 for a checked `input` of the open `binding`: the encoded [`Receipt`].
+    /// Module docs steps 3-6 for a checked `input` of the open `binding`: the encoded [`Receipt`], and whether the key
+    /// already held these bytes (an idempotent replay, nothing published).
     ///
     /// # Errors
     /// The answer's registered code.
@@ -982,7 +983,7 @@ where
         &self,
         binding: &AttemptBinding,
         input: &PutInput,
-    ) -> Result<Receipt, ErrorCode> {
+    ) -> Result<(Receipt, bool), ErrorCode> {
         let scope = binding.ticket.scope;
         let Target {
             ctx,
@@ -1066,7 +1067,10 @@ where
             replayed = stored.replayed,
             "recovery: a repository object is stored"
         );
-        Ok(receipt(binding, view.repository, input, &stored))
+        Ok((
+            receipt(binding, view.repository, input, &stored),
+            stored.replayed,
+        ))
     }
 }
 

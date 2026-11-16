@@ -343,11 +343,11 @@ where
     fn inline_max(&self) -> u64 {
         self.writer.limits.inline_max
     }
-    fn put(
+    fn put_stored(
         &self,
         binding: &AttemptBinding,
         input: &PutInput,
-    ) -> Result<nv_stx_backup::wire::Receipt, ErrorCode> {
+    ) -> Result<(nv_stx_backup::wire::Receipt, bool), ErrorCode> {
         self.rt.block_on(self.writer.put(binding, input))
     }
 }

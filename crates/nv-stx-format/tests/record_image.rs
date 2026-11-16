@@ -91,3 +91,73 @@ fn the_image_is_the_stored_header_with_its_physical_fields_zero_then_the_payload
     assert!(record_image_v1(&d.header, &payload[..7]).is_err());
     assert!(record_image_v1(&d.header, &[payload.clone(), vec![0]].concat()).is_err());
 }
+
+/// The golden record's expected image, from the reference's bytes alone (the §3.8 ranges zeroed by hand).
+fn golden_image() -> (RecordHeaderV1, Vec<u8>, Vec<u8>) {
+    let (prefix, payload) = golden();
+    let d = decode_record_prefix(&prefix, &V1Codes, DecodeOptions::default()).unwrap();
+    let total = u32::from_le_bytes(prefix[12..16].try_into().unwrap()) as usize;
+    let mut want = prefix[..total].to_vec();
+    for (from, to) in [
+        (96, 112),
+        (112, 120),
+        (120, 128),
+        (160, 168),
+        (168, 184),
+        (184, 188),
+    ] {
+        want[from..to].fill(0);
+    }
+    want.extend_from_slice(&payload);
+    (d.header, payload, want)
+}
+
+/// The amended ruling (17 November 2026): the image is invariant under relocation into a recycled segment. ALLOW: the
+/// golden record written into recycled segment A, then relocated into recycled segment B (another `SEGMENT_BINDING`)
+/// and rewrapped (another `WRAPPED_DEK`), has the image of the golden record as the reference laid it out. DENY: a TLV
+/// relocation never changes (here `DEDUP_FINGERPRINT`) is part of the image.
+#[test]
+fn a_record_relocated_into_another_recycled_segment_has_a_byte_identical_image() {
+    let (h, payload, want) = golden_image();
+    // the golden record's own TLVs (kept in the image) are none of the relocation-variant ones
+    assert!(
+        h.tlvs
+            .iter()
+            .all(|t| !RELOCATION_VARIANT_TLVS.contains(&t.typ)),
+        "harness: the golden record already carries a relocation-variant TLV"
+    );
+    let tlv = |typ: u16, flags: u16, b: u8, n: usize| Tlv {
+        typ,
+        flags,
+        value: vec![b; n],
+    };
+    let mut in_a = h.clone();
+    in_a.allocation_id = [0x11; 16];
+    in_a.record_sequence = 7;
+    in_a.tlvs.extend([
+        tlv(TLV_SEGMENT_BINDING, TLV_CRITICAL, 0xA1, 16),
+        tlv(TLV_WRAPPED_DEK, TLV_CRITICAL, 0xD1, 40),
+    ]);
+    let mut in_b = h.clone();
+    in_b.allocation_id = [0x22; 16];
+    in_b.segment_generation = 5;
+    in_b.record_sequence = 99;
+    in_b.tlvs.extend([
+        tlv(TLV_WRAPPED_DEK, TLV_CRITICAL, 0xD2, 40),
+        tlv(TLV_SEGMENT_BINDING, TLV_CRITICAL, 0xB2, 16),
+    ]);
+    let a = record_image_v1(&in_a, &payload).unwrap();
+    assert_eq!(a, want);
+    assert_eq!(record_image_v1(&in_b, &payload).unwrap(), a);
+    assert_eq!(
+        RELOCATION_VARIANT_TLVS,
+        [TLV_SEGMENT_BINDING, TLV_WRAPPED_DEK]
+    );
+    // DENY: a relocation-invariant TLV stays in the image, so another value is another image
+    let mut fp = in_a.clone();
+    fp.tlvs.push(tlv(TLV_DEDUP_FINGERPRINT, 0, 0xF1, 32));
+    let with_fp = record_image_v1(&fp, &payload).unwrap();
+    assert_ne!(with_fp, want);
+    fp.tlvs.last_mut().unwrap().value[0] ^= 1;
+    assert_ne!(record_image_v1(&fp, &payload).unwrap(), with_fp);
+}

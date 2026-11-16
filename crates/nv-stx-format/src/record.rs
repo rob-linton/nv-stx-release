@@ -739,13 +739,19 @@ fn zero_physical(h: &mut RecordHeaderV1) {
     h.staging_lease_id = [0; 16];
 }
 
+/// The TLVs whose value relocation or segment recycling may change (§3.18), which [`record_image_v1`] leaves out:
+/// `SEGMENT_BINDING` names the recycled segment the copy was written into, and relocation may replace `WRAPPED_DEK`
+/// with the superseding envelope (INV-PF-19). Every other TLV is identical in every copy of a record.
+pub const RELOCATION_VARIANT_TLVS: [u16; 2] = [TLV_SEGMENT_BINDING, TLV_WRAPPED_DEK];
+
 /// S4.18 T2-1e (the SEAM-04 owner's ruling (b) of 17 November 2026): `record_image_v1`, the bytes a backup copies for
 /// one stored record (SEAM-24 kind 6 DataRecord): the record's fixed header with `allocation_id`,
 /// `allocation_generation`, `segment_generation`, `record_sequence` and `staging_lease_id` zero (and `prefix_crc32c`
-/// zero, as while it is computed), its TLV area as stored, then the stored payload, never decoded. `h` and `payload` are
-/// a record the store has read and verified (§3.17); the image is pure bytes, no I/O, and its SHA-256 is the record's
-/// backup digest. Two copies of one record (relocated or not) give one image; another record ID, representation,
-/// length, TLV or payload byte gives another.
+/// zero, as while it is computed), its TLV area as stored less the [`RELOCATION_VARIANT_TLVS`] (amended ruling of 17
+/// November 2026), then the stored payload, never decoded. `h` and `payload` are a record the store has read and
+/// verified (§3.17); the image is pure bytes, no I/O, and its SHA-256 is the record's backup digest. Two copies of one
+/// record (relocated, rewrapped, or written into a recycled segment, or not) give one image; another record ID,
+/// representation, length, kept TLV or payload byte gives another.
 ///
 /// # Errors
 /// `LengthOverflow` for a payload that is not `h.stored_length` long or a header area over 8192 bytes.
@@ -758,6 +764,8 @@ pub fn record_image_v1(h: &RecordHeaderV1, payload: &[u8]) -> Result<Vec<u8>, Fo
     }
     let mut z = h.clone();
     zero_physical(&mut z);
+    // SEAM-04 INV-PF-20: a TLV relocation or segment recycling may rewrite is no part of the record's backup identity
+    z.tlvs.retain(|t| !RELOCATION_VARIANT_TLVS.contains(&t.typ));
     let total_header = total_header_len(&z)?;
     let mut v = Vec::with_capacity(total_header.saturating_add(payload.len()));
     push_header(&z, total_header, &mut v)?;

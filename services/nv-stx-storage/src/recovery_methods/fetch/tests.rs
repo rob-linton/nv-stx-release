@@ -752,3 +752,16 @@ fn a13_deny_a_proposal_that_leaves_out_a_stored_part_or_a_part_never_stored_is_a
     assert_eq!(propose(&m, &p), Err(err::ERR_FAILED_PREREQUISITE));
     assert!(!m.writer.writes().contains(&"accept".to_owned()));
 }
+
+/// nv-stx7's S6: a `rec/` outcome is exactly one of `written`, `idempotent_identical` or `refused(<condition>)`.
+#[test]
+fn s6_a_rec_outcome_is_written_idempotent_identical_or_refused_with_its_condition() {
+    use crate::recovery_methods::RecOutcome;
+    assert_eq!(RecOutcome::Written.to_string(), "written");
+    assert_eq!(
+        RecOutcome::IdempotentIdentical.to_string(),
+        "idempotent_identical"
+    );
+    assert_eq!(RecOutcome::Refused("S2").to_string(), "refused(S2)");
+    assert_eq!(RecOutcome::Refused("V3'").to_string(), "refused(V3')");
+}
