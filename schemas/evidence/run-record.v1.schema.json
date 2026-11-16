@@ -101,7 +101,12 @@
       "type": "array",
       "items": { "type": "object", "additionalProperties": false, "required": ["card", "role"],
                  "properties": { "card": { "type": "string" }, "role": { "type": "string" },
-                                 "fabric": { "$ref": "#/$defs/opt_string" } } }
+                                 "fabric": { "$ref": "#/$defs/opt_string" },
+                                 "target": { "$ref": "#/properties/target" },
+                                 "topology_tags": { "type": "array", "items": { "type": "string" } },
+                                 "topology_generation": { "type": ["integer", "null"], "minimum": 0 },
+                                 "independence_ref": { "$ref": "#/$defs/opt_string" } },
+                 "description": "On a multi-card record every node states target (node_id, card_model, firmware, bsp, doca, mode; mode_epoch in development mode), topology_tags, topology_generation, independence_ref and fabric (WP-D4-02 task 1)." }
     },
     "health_pre": { "type": "array", "items": { "$ref": "#/$defs/probe" } },
     "health_post": { "type": "array", "items": { "$ref": "#/$defs/probe" } },
