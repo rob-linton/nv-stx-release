@@ -846,6 +846,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node services",
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
+        // ruling R24: node capabilities without an ID reads readiness first, then the item
+        (
+            "node capabilities",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node capabilities",
+            get(Command::NodeCapabilities(Some(ND.to_owned()))),
+        ),
         // node ownership list without --node reads readiness first, then the item
         (
             "node ownership list",
@@ -4190,6 +4199,81 @@ fn the_health_roles_and_services_verbs() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
     assert_eq!(out, body.as_bytes());
+}
+
+/// `node capabilities [<node_id>]` (ruling R24). ALLOW: the verb parses and builds `GET .../nodes/<id>/capabilities`;
+/// without an ID the readiness request goes first and the item uses the ID it names, on the same session; `--output
+/// json` prints the body byte-equal. DENY: a malformed ID, an extra word and `--node` are usage errors, and a refused
+/// readiness (exit 3, no second request) or a refused item (exit 3) stops the verb.
+#[test]
+fn the_node_capabilities_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "capabilities"]),
+        Ok(Command::NodeCapabilities(None))
+    );
+    assert_eq!(
+        parse(&["node", "capabilities", ND]),
+        Ok(Command::NodeCapabilities(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "capabilities", "cb_00000000000000000000000001"][..],
+        &["node", "capabilities", "../footprint"],
+        &["node", "capabilities", ND, "x"],
+        &["node", "capabilities", "--node", ND],
+        &["node", "capability"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node capabilities [<node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeCapabilities(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/capabilities"))
+    );
+    assert_eq!(get_target(&Command::NodeCapabilities(None)), None);
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    // bytes a re-encoding would change: spacing and an escaped slash
+    let body = r#"{ "node_id" :"x","integrations":[],"p":"\/v1"}"#.to_owned();
+    let item = format!("GET /v1/system/nodes/{ND}/capabilities HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(None),
+        Output::Json,
+        vec![(200, ready.clone()), (200, body.clone())],
+        "nodecaps",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, body.as_bytes(), "json is the body unchanged");
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(Some(ND.to_owned())),
+        Output::Table,
+        vec![(200, body.clone())],
+        "nodecaps-id",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, format!("{body}\n").into_bytes());
+    // DENY: a refused readiness exits by its problem, with no second request
+    let (code, _, lines) = run_seq(
+        Command::NodeCapabilities(None),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned()), (200, body.clone())],
+        "nodecaps-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1), "{lines:?}");
+    // DENY: a refused item exits by its problem, the body printed
+    let (code, out, lines) = run_seq(
+        Command::NodeCapabilities(Some(ND.to_owned())),
+        Output::Json,
+        vec![(401, PROBLEM.to_owned())],
+        "nodecaps-item401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, PROBLEM.as_bytes());
 }
 
 /// `trust show` (S1.6 S6-R21). ALLOW: the verb parses and sends `GET /v1/system/trust` on the session; `--output json`
