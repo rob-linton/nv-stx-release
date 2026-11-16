@@ -571,7 +571,7 @@ fn tag(t: nv_stx_types::repr::ReprTag) -> ReprTag {
 }
 
 /// `IO_PRECONDITION_FAILED` for guard G3: never retried, never a conflict (SEAM-05 §3.14).
-fn precondition_failed() -> NvStxError {
+pub(crate) fn precondition_failed() -> NvStxError {
     let b = NvStxError::builder(io::IO_PRECONDITION_FAILED).origin(ORIGIN);
     match GuardId::new("io.g3") {
         Some(g) => b.guard(g).build(),
@@ -1830,7 +1830,7 @@ pub(crate) fn version_rows(
 /// Guard G3 on the head read for update (SEAM-05 §3.14; MVP §9 L601). `IfNoneMatchAny` holds when there is no head or
 /// no current version; `IfMatch` holds only for a current object whose stored ETag equals the bytes exactly (an
 /// absent head or a delete marker never matches; how S3 renders that is SEAM-07's).
-fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
+pub(crate) fn g3_holds(cond: &PutCondition, head: Option<&Versioned<ObjectHead>>) -> bool {
     match cond {
         PutCondition::None => true,
         // S4.6 slice 3a (2a's M1): a key whose current version is a delete marker has no object, as S3 answers it, so

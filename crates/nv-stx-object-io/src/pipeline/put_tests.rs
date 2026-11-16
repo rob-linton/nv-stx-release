@@ -1400,6 +1400,7 @@ async fn preserve_complete_then_get_round_trip() {
         &md,
         &CompleteRequest {
             expected_head: None,
+            if_none_match_any: false,
             ctx: &ctx,
             bucket,
             key: &okey,
