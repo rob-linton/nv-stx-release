@@ -221,7 +221,7 @@ fn abandon(host: &dyn RecoveryCalls, attempt: &[u8], code: &'static str) {
     }
     let body = AbandonCheckpointRequest {
         attempt: attempt.to_vec(),
-        // SEAM-24 defines no AbandonReason values yet: the unset reason
+        // no AbandonReason value is defined yet (SEAM-24 §3.6): the unset reason
         reason: 0,
     }
     .encode_to_vec();

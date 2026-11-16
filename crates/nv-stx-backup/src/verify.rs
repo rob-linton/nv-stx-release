@@ -183,7 +183,7 @@ pub struct RepositoryScope {
 
 /// What a key under the repository root names: its kind, its checkpoint sequence and its checkpoint attempt's
 /// `CheckpointId` (each when the key names one).
-pub type KeyKind = (ObjectKind, Option<u64>, Option<CheckpointId>);
+pub type RepositoryKey = (ObjectKind, Option<u64>, Option<CheckpointId>);
 
 /// `s` when it is exactly `n` lowercase hex digits, as the writer formats them.
 fn lower_hex(s: &str, n: usize) -> Option<&str> {
@@ -251,7 +251,7 @@ pub fn inventory_part_key(seq: u64, checkpoint: &CheckpointId, part: u32) -> Str
 /// inventory keys; never the seal, which is per accepted sequence). `None` for a key outside the table, including the
 /// per-sequence `ckpt/<seq>.mf`, `snap/<seq>/` and `inv/<seq>/` forms an attempt never writes.
 #[must_use]
-pub fn key_kind(key: &str) -> Option<KeyKind> {
+pub fn key_kind(key: &str) -> Option<RepositoryKey> {
     let parts: Vec<&str> = key.split('/').collect();
     match parts.as_slice() {
         ["repository"] => Some((ObjectKind::Repository, None, None)),

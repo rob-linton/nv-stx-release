@@ -357,7 +357,11 @@ fn s418_t21d3b_m3_the_owners_create_opens_dispatches_builds_and_the_get_shows_it
         .read_stored(&binding, rm::SEAL)
         .unwrap()
         .expect("the seal");
-    let acc = <nv_stx_backup::wire::Acceptance as prost::Message>::decode(seal.as_slice()).unwrap();
+    // (T2-1d-3a) the seal is an NXBK kind-8 container whose body is the acceptance
+    let c = nv_stx_backup::container::decode(&seal, &crate::recovery_methods::sha256).unwrap();
+    assert_eq!(c.header.kind, nv_stx_backup::container::ObjectKind::Seal);
+    let acc =
+        <nv_stx_backup::wire::Acceptance as prost::Message>::decode(c.body.as_slice()).unwrap();
     assert_eq!(
         (acc.checkpoint_id.as_slice(), acc.seq),
         (rm::CK.as_slice(), 1)
