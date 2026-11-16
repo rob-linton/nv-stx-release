@@ -48,7 +48,7 @@ use super::{
 };
 use super::{CallerSidMapping, FolderAnswer, FolderDescriptor, FolderRead, SidRowState};
 use super::{EntryVersion, VersionListing, VersionMarker};
-use super::{LINEAGE_SOURCES_MAX, LineageSource};
+use super::{EvaluatedSelection, LINEAGE_SOURCES_MAX, LineageSource};
 use crate::records::folder_security::MAX_DESCRIPTOR_BYTES;
 use nv_stx_types::id::DescriptorId;
 
@@ -144,6 +144,12 @@ pub mod pb {
         /// S4.7 (ruling (B)): each ancestor's length in `folder_key`, shortest first (packed).
         #[prost(uint32, repeated, tag = "7")]
         pub folder_lengths: Vec<u32>,
+        /// S4.7 task 3: the read's explicit versionId, `PublicVersionId` DM-CBE; absent: the current version.
+        #[prost(bytes = "vec", optional, tag = "8")]
+        pub version_id: Option<Vec<u8>>,
+        /// S4.7 folder ACL slice C: `folder_key` is a listed prefix and the chain its own, the prefix included.
+        #[prost(bool, tag = "9")]
+        pub container: bool,
     }
 
     /// `FolderAnswer` (S4.7): one requested prefix's FolderSecurity row, positionally.
@@ -247,6 +253,40 @@ pub mod pb {
         /// S4.7 slice 3: the caller's active NamespaceRoleBinding bodies (schema 0x0E01), each verbatim.
         #[prost(bytes = "vec", repeated, tag = "11")]
         pub role_bindings: Vec<Vec<u8>>,
+        /// S4.7 task 3: whether the object's owner is the caller, compared only beside a present folder; absent: the
+        /// owner is unknown (explicit presence, so `false` is written and stays distinct from absent).
+        #[prost(bool, optional, tag = "12")]
+        pub caller_is_owner: Option<bool>,
+        /// S4.7 task 3 (the M1 pin): what the head selected for field 12's comparison, when it selected: the oneof of
+        /// field 13 `evaluated_generation` and field 14 `evaluated_none`.
+        #[prost(oneof = "Evaluated", tags = "13, 14")]
+        pub evaluated: Option<Evaluated>,
+        /// S4.7 folder ACL (the SEAM-14 owner's ruling): the version field 13 names is a delete marker; true only
+        /// beside field 13.
+        #[prost(bool, tag = "15")]
+        pub evaluated_delete_marker: bool,
+    }
+
+    /// S4.7 task 3 (the M1 pin): `PolicyStateAnswer`'s `oneof evaluated`. A generation is not secret; `Debug` shows it.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Evaluated {
+        /// The version selected, 16 bytes non-zero.
+        #[prost(bytes = "vec", tag = "13")]
+        EvaluatedGeneration(Vec<u8>),
+        /// The head selected nothing; `true` only.
+        #[prost(bool, tag = "14")]
+        EvaluatedNone(bool),
+    }
+
+    /// S4.7 task 3 (the M1 pin): `ResolveReadRequest`'s `oneof expected`, the same two shapes.
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Expected {
+        /// The version expected, 16 bytes non-zero.
+        #[prost(bytes = "vec", tag = "8")]
+        ExpectedGeneration(Vec<u8>),
+        /// Nothing expected; `true` only.
+        #[prost(bool, tag = "9")]
+        ExpectedNone(bool),
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -330,6 +370,10 @@ pub mod pb {
         pub window_pages: u32,
         #[prost(bool, tag = "7")]
         pub lineage_aware: bool,
+        /// S4.7 task 3 (the M1 pin): the selection the policy read evaluated, the oneof of field 8
+        /// `expected_generation` and field 9 `expected_none`.
+        #[prost(oneof = "Expected", tags = "8, 9")]
+        pub expected: Option<Expected>,
     }
 
     impl core::fmt::Debug for ResolveReadRequest {
@@ -820,6 +864,9 @@ pub mod pb {
         pub version_id: String,
         #[prost(bytes = "vec", tag = "4")]
         pub bucket_name: Vec<u8>,
+        /// S4.7 task 3 (the lineage pin): the source's InternalGenerationId, 16 bytes non-zero, always present.
+        #[prost(bytes = "vec", tag = "5")]
+        pub generation: Vec<u8>,
     }
 
     impl core::fmt::Debug for LineageSource {
@@ -830,6 +877,7 @@ pub mod pb {
                 .field("key_len", &self.key.len())
                 .field("version_id_len", &self.version_id.len())
                 .field("bucket_name_len", &self.bucket_name.len())
+                .field("generation_len", &self.generation.len())
                 .finish()
         }
     }
@@ -1087,6 +1135,8 @@ pub fn encode_read_policy_state(r: &ReadPolicyState) -> Result<Vec<u8>, ShapeRej
             .iter()
             .map(|l| u32::from(*l))
             .collect(),
+        version_id: r.version_id.as_ref().map(Cbe::to_cbe_vec),
+        container: r.folder_chain.is_container(),
     }))
 }
 
@@ -1100,9 +1150,22 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
     if w.guard_keys.len() > super::POLICY_GUARD_KEYS_MAX {
         return Err(reject(OP_POLICY, "more than 32 guard keys"));
     }
+    // SEAM-03 INV-MD-34: (S4.7 folder ACL slice C, the SEAM-03 owner's ruling) a container ask names no version: one
+    // that does is refused MD_KEY_MALFORMED first, whatever else it carries
+    if w.container && w.version_id.is_some() {
+        return Err(super::ShapeReject::key(
+            OP_POLICY,
+            "a container ask with a version_id",
+        ));
+    }
     // SEAM-03 INV-MD-34: (S4.7) the chain's rules hold before any guard key is decoded (`FolderChain::from_wire`:
-    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes)
-    let folder_chain = super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?;
+    // at most 128 lengths, strictly increasing, each ending at a '/' of a key of at most 1,024 bytes); (slice C) a
+    // container's chain is exactly its listed prefix's own, the prefix included
+    let folder_chain = if w.container {
+        super::FolderChain::container_from_wire(w.folder_key, &w.folder_lengths)?
+    } else {
+        super::FolderChain::from_wire(w.folder_key, &w.folder_lengths)?
+    };
     let r = ReadPolicyState {
         endpoint: id(
             &w.endpoint,
@@ -1128,6 +1191,12 @@ pub fn decode_read_policy_state(bytes: &[u8]) -> Result<ReadPolicyState, ShapeRe
             .collect::<Result<_, _>>()?,
         bucket: w.bucket,
         folder_chain,
+        // SEAM-03 INV-MD-34: (S4.7 task 3) exactly one PublicVersionId, consumed whole, or refused
+        version_id: w
+            .version_id
+            .as_ref()
+            .map(|b| cbe::<PublicVersionId>(b, OP_POLICY, "version_id is not a PublicVersionId"))
+            .transpose()?,
     };
     r.check_shape()?;
     Ok(r)
@@ -1284,6 +1353,14 @@ pub fn encode_policy_state_answer(
                     .map_err(|_| ShapeReject::shape(OP_POLICY, "a role binding breaks its rules"))
             })
             .collect::<Result<_, _>>()?,
+        caller_is_owner: a.caller_is_owner,
+        evaluated: a.evaluated_selection.map(|e| match e {
+            EvaluatedSelection::Version(g) => {
+                pb::Evaluated::EvaluatedGeneration(g.as_bytes().to_vec())
+            }
+            EvaluatedSelection::NoVersion => pb::Evaluated::EvaluatedNone(true),
+        }),
+        evaluated_delete_marker: a.evaluated_delete_marker,
     }))
 }
 
@@ -1467,6 +1544,26 @@ pub fn decode_policy_state_answer(
                 })
                 .collect::<Result<_, _>>()?
         },
+        // SEAM-03 INV-MD-34: (S4.7 task 3) explicit presence: absent is an unknown owner, never read as false
+        caller_is_owner: w.caller_is_owner,
+        // SEAM-03 INV-MD-38: (S4.7 task 3, the M1 pin) a generation of exactly 16 bytes, never all zero, or
+        // `evaluated_none = true`; any other length, and an explicit `false`, are refused
+        evaluated_selection: match w.evaluated {
+            None => None,
+            Some(pb::Evaluated::EvaluatedGeneration(b)) => Some(EvaluatedSelection::Version(id(
+                &b,
+                InternalGenerationId::from_bytes,
+                OP_POLICY,
+                "evaluated_generation is not a 16-byte non-zero id",
+            )?)),
+            Some(pb::Evaluated::EvaluatedNone(true)) => Some(EvaluatedSelection::NoVersion),
+            Some(pb::Evaluated::EvaluatedNone(false)) => {
+                return Err(reject(OP_POLICY, "evaluated_none is false"));
+            }
+        },
+        // SEAM-03 INV-MD-38: (S4.7 folder ACL, the SEAM-14 owner's ruling) true only beside field 13, which
+        // `check_against` holds; absent (an older broker) is false, an object version
+        evaluated_delete_marker: w.evaluated_delete_marker,
     };
     a.check_against(request)?;
     Ok(a)
@@ -1881,6 +1978,7 @@ pub fn decode_append_meter_checkpoint(bytes: &[u8]) -> Result<AppendMeterCheckpo
             op: OP_METER,
             why: "producer_kind is not LbRelay (1)",
             evidence: true,
+            key: false,
         })?;
     // SEAM-03 INV-MD-61: the bounds hold before any part is copied (one frame, OD-RPC-19 (a), bounds the bytes too)
     if w.parts.len() > super::METER_PARTS_MAX {
@@ -2253,6 +2351,12 @@ pub fn encode_resolve_read(r: &ResolveRead) -> Result<Vec<u8>, ShapeReject> {
         range: r.range.as_ref().map(Cbe::to_cbe_vec),
         window_pages: u32::from(r.window_pages),
         lineage_aware: r.lineage_aware,
+        expected: r.expected_selection.map(|e| match e {
+            EvaluatedSelection::Version(g) => {
+                pb::Expected::ExpectedGeneration(g.as_bytes().to_vec())
+            }
+            EvaluatedSelection::NoVersion => pb::Expected::ExpectedNone(true),
+        }),
     }))
 }
 
@@ -2288,6 +2392,21 @@ pub fn decode_resolve_read(bytes: &[u8]) -> Result<ResolveRead, ShapeReject> {
         window_pages: u16::try_from(w.window_pages)
             .map_err(|_| reject(OP_RESOLVE, "window_pages outside 1..=16"))?,
         lineage_aware: w.lineage_aware,
+        // SEAM-03 INV-MD-38: (S4.7 task 3, the M1 pin) a generation of exactly 16 bytes, never all zero, or
+        // `expected_none = true`; an explicit `false` is refused; absent is no pin
+        expected_selection: match w.expected {
+            None => None,
+            Some(pb::Expected::ExpectedGeneration(b)) => Some(EvaluatedSelection::Version(id(
+                &b,
+                InternalGenerationId::from_bytes,
+                OP_RESOLVE,
+                "expected_generation is not a 16-byte non-zero id",
+            )?)),
+            Some(pb::Expected::ExpectedNone(true)) => Some(EvaluatedSelection::NoVersion),
+            Some(pb::Expected::ExpectedNone(false)) => {
+                return Err(reject(OP_RESOLVE, "expected_none is false"));
+            }
+        },
     };
     r.check_shape()?;
     Ok(r)
@@ -2428,6 +2547,7 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
                     .map(ToString::to_string)
                     .unwrap_or_default(),
                 bucket_name: s.bucket_name.clone(),
+                generation: s.generation.as_bytes().to_vec(),
             })
             .collect(),
     }))
@@ -2435,7 +2555,8 @@ pub fn encode_lb_read_plan(p: &LbReadPlan, window_pages: u16) -> Result<Vec<u8>,
 
 /// One `LineageSource` from the wire (S3.5 slice 3b-i): a non-zero 16-byte bucket, a key and a bucket name in shape
 /// ([`LineageSource::check_shape`], run with the plan's), and a version ID that is empty (the current version) or the
-/// canonical SEAM-02 text of a public version ID, never read leniently.
+/// canonical SEAM-02 text of a public version ID, never read leniently. (S4.7 task 3, the lineage pin) The generation
+/// is required: a missing, wrong-length or zero one is refused, never read as "any version".
 fn lineage_source_from_pb(s: pb::LineageSource) -> Result<LineageSource, ShapeReject> {
     Ok(LineageSource {
         bucket: id(
@@ -2455,6 +2576,12 @@ fn lineage_source_from_pb(s: pb::LineageSource) -> Result<LineageSource, ShapeRe
                     .map_err(|_| reject(OP_RESOLVE, "a lineage source's version_id"))?,
             )
         },
+        generation: id(
+            &s.generation,
+            InternalGenerationId::from_bytes,
+            OP_RESOLVE,
+            "a lineage source's generation is not a 16-byte non-zero id",
+        )?,
     })
 }
 

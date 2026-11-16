@@ -294,12 +294,18 @@ pub(crate) struct Script {
     /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
+    /// (S4.7 task 3) With [`Script::policy_state`], storage also offers bit 24 `meta.resolve-pin`, as a META host
+    /// does; off, it is an older storage that would drop a ResolveRead pin as an unknown field.
+    pub(crate) resolve_pin: bool,
     /// (S4.6 slice 3c) Storage offers bit 22 `exec.delete-version`, as every storage of slice 3c does; off, it is an
     /// older storage that would run a version DELETE as a key DELETE.
     pub(crate) delete_version: bool,
     /// (S4.6 Object Lock slice 2) Storage offers bit 23 `exec.object-lock-config`, as every storage of slice 2 does;
     /// off, it is an older storage that would read a lock-enabled create as a plain one and refuse ops 8/9.
     pub(crate) object_lock: bool,
+    /// (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`, as every storage of slice B does; off, it is an
+    /// older storage that would drop a PutTarget pin as an unknown field and publish unpinned.
+    pub(crate) put_pin: bool,
     /// (S5.6-3a slice 1c) The `instance.id` HELLO_ACK asserts (normally [`STORAGE_INSTANCE`]).
     pub(crate) instance_id: [u8; 16],
     /// (S4.20) Storage offers feature bit 14 `meta.meter-checkpoint`, as a META host with meter ports does; off, it is
@@ -350,8 +356,10 @@ impl Script {
             reserve_inline: false,
             events: None,
             list_versions: true,
+            resolve_pin: true,
             delete_version: true,
             object_lock: true,
+            put_pin: true,
             instance_id: STORAGE_INSTANCE,
             meter_checkpoint: false,
         }
@@ -433,11 +441,17 @@ fn storage_hello(s: &Script) -> LocalHello {
     if s.policy_state && s.list_versions {
         supported = supported.with(Feature::META_LIST_VERSIONS);
     }
+    if s.policy_state && s.resolve_pin {
+        supported = supported.with(Feature::META_RESOLVE_PIN);
+    }
     if s.delete_version {
         supported = supported.with(Feature::EXEC_DELETE_VERSION);
     }
     if s.object_lock {
         supported = supported.with(Feature::EXEC_OBJECT_LOCK_CONFIG);
+    }
+    if s.put_pin {
+        supported = supported.with(Feature::EXEC_PUT_PIN);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
