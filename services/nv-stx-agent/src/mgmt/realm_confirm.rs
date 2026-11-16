@@ -3,8 +3,8 @@
 //! answers 503 until then and is issued after.
 //!
 //! - **Sources** (owner rulings of 14 November 2026). The cluster ID is the agent's own: its verified trust bundle's
-//!   (`crate::attest::agent_cluster`, the device decisions' rule; a development trust domain is the node's development
-//!   cluster). The realm ID is never the agent's: it asks storage's Authorization role `internal.auz.realm_confirm` with
+//!   (`crate::attest::agent_cluster` by `crate::attest::login_cluster`: the cluster the verified bundle names, in every
+//!   trust domain; S1.18, the SEAM-13 owner's ruling of 16 November 2026). The realm ID is never the agent's: it asks storage's Authorization role `internal.auz.realm_confirm` with
 //!   an empty body, and storage derives the realm from its own verified bootstrap statement and confirms its System
 //!   ProductRealm `0x03` row is present and Active under the account lookup's grant (nv-stx5's conditions 1-4). Neither
 //!   ID comes from a request, a configuration literal or an environment variable.

@@ -618,7 +618,7 @@ fn the_view_shows_the_installation_and_its_revision() {
     assert_eq!(v.installation_id.to_text(), id);
     assert_eq!(
         (
-            v.target_instance.as_str(),
+            v.target_instance.as_deref(),
             v.artifact_digest,
             v.generation.get(),
             v.state.as_str(),
@@ -627,7 +627,16 @@ fn the_view_shows_the_installation_and_its_revision() {
             v.dep_code,
             v.state_reason
         ),
-        ("cp-023", provider(), 1, "active", "enabled", 2, None, None)
+        (
+            Some("cp-023"),
+            provider(),
+            1,
+            "active",
+            "enabled",
+            2,
+            None,
+            None
+        )
     );
     let etag = head
         .lines()

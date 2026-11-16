@@ -45,6 +45,22 @@ struct Reading {
     get_ts_failed: u64,
     /// `type=count`, busiest first, at most [`TIKV_TYPES`] plus `other`.
     tikv: Vec<(String, u64)>,
+    /// S6.28 q126 M1: `pd_tso_site_total` (vendored patch 0009) as `site@thread` = count, busiest first. Per call;
+    /// `get_ts` counts per attempt, so `get_ts` minus their sum is the retries plus any path no site covers.
+    sites: Vec<(String, u64)>,
+}
+
+impl Reading {
+    /// The per-site counts' sum.
+    fn sites_sum(&self) -> u64 {
+        self.sites.iter().map(|s| s.1).sum()
+    }
+
+    /// `pd_request_total{get_timestamp}` minus the per-site sum: reported, never absorbed (negative if a site counted a
+    /// call that never reached PD).
+    fn unattributed(&self) -> i64 {
+        self.get_ts as i64 - self.sites_sum() as i64
+    }
 }
 
 fn label<'a>(m: &'a prometheus::proto::Metric, name: &str) -> Option<&'a str> {
@@ -73,6 +89,14 @@ fn read(families: &[prometheus::proto::MetricFamily]) -> Reading {
                 ("tikv_request_total", Some(t)) => {
                     tikv.push((t.to_owned(), m.get_counter().get_value() as u64))
                 }
+                ("pd_tso_site_total", _) => r.sites.push((
+                    format!(
+                        "{}@{}",
+                        label(m, "site").unwrap_or("?"),
+                        label(m, "thread").unwrap_or("?")
+                    ),
+                    m.get_counter().get_value() as u64,
+                )),
                 _ => {}
             }
         }
@@ -84,6 +108,8 @@ fn read(families: &[prometheus::proto::MetricFamily]) -> Reading {
         tikv.push(("other".to_owned(), other));
     }
     r.tikv = tikv;
+    r.sites
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     r
 }
 
@@ -95,6 +121,12 @@ fn emit() {
         .map(|(t, n)| format!("{t}={n}"))
         .collect::<Vec<_>>()
         .join(",");
+    let sites = r
+        .sites
+        .iter()
+        .map(|(s, n)| format!("{s}={n}"))
+        .collect::<Vec<_>>()
+        .join(",");
     tracing::info!(
         target: "nvstx.prof",
         prof = "storage.tso",
@@ -102,6 +134,9 @@ fn emit() {
         pd_get_ts_us = r.get_ts_us,
         pd_get_ts_failed = r.get_ts_failed,
         tikv = %tikv,
+        tso_sites = %sites,
+        tso_sites_sum = r.sites_sum(),
+        tso_unattributed = r.unattributed(),
         "storage: TSO call profile (cumulative)"
     );
 }
@@ -150,6 +185,45 @@ mod tests {
                 ("kv_prewrite".to_owned(), 10)
             ]
         );
+    }
+
+    #[test]
+    fn s628_m1_per_site_counts_and_the_unattributed_remainder() {
+        // the vendored client's pd_tso_site_total (patch 0009): label names site and thread, per call; the attempts
+        // counter is the independent total, so 2 retried attempts show as unattributed, never folded into a site
+        let reg = prometheus::Registry::new();
+        let pd = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("pd_request_total", "h"),
+            &["type"],
+        )
+        .unwrap();
+        let site = prometheus::IntCounterVec::new(
+            prometheus::Opts::new("pd_tso_site_total", "h"),
+            &["site", "thread"],
+        )
+        .unwrap();
+        reg.register(Box::new(pd.clone())).unwrap();
+        reg.register(Box::new(site.clone())).unwrap();
+        pd.with_label_values(&["get_timestamp"]).inc_by(12);
+        site.with_label_values(&["current_timestamp", "bench-publish"])
+            .inc_by(6);
+        site.with_label_values(&["current_timestamp", "audit-sealer"])
+            .inc_by(3);
+        site.with_label_values(&["lock_for_update", "bench-publish"])
+            .inc_by(1);
+        let r = read(&reg.gather());
+        assert_eq!(
+            r.sites,
+            vec![
+                ("current_timestamp@bench-publish".to_owned(), 6),
+                ("current_timestamp@audit-sealer".to_owned(), 3),
+                ("lock_for_update@bench-publish".to_owned(), 1)
+            ]
+        );
+        assert_eq!((r.sites_sum(), r.unattributed()), (10, 2));
+        // a site that counted a call PD never saw shows as a negative remainder, not a clamp to zero
+        site.with_label_values(&["commit_ts", "unnamed"]).inc_by(5);
+        assert_eq!(read(&reg.gather()).unattributed(), -3);
     }
 
     #[test]

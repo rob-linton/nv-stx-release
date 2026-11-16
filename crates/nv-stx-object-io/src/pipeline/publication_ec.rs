@@ -18,10 +18,11 @@
 use core::ops::Range;
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_format::stripe::decode_stripe_descriptor;
+use nv_stx_format::stripe::decode_stripe_descriptor_authenticated;
 use nv_stx_metadata::authority::StripeDescriptorKey;
 use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
 
+use super::super::put::RAW;
 use super::{PublishRequest, StagedManifest, directory_entry, owner_row, refuse};
 use nv_stx_metadata::authority::RecordDirectoryKey;
 
@@ -50,7 +51,7 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
     let scope = req.ctx.scope();
     let mut total = 0u64;
     for (j, (s, data)) in ec.stripes.iter().zip(req.receipts.chunks(k)).enumerate() {
-        let d = decode_stripe_descriptor(&s.descriptor).map_err(|_| bad())?;
+        let (d, tag) = decode_stripe_descriptor_authenticated(&s.descriptor).map_err(|_| bad())?;
         // SEAM-04 INV-PF-06: a stripe holds one namespace's data, this request's
         if d.k != ec.k
             || d.m != ec.m
@@ -66,7 +67,17 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         {
             return Err(bad());
         }
-        let group_ok = if n == 1 {
+        // S4.12b C1 (SEAM-04 owner's ruling on #2514): a sealed stripe, known from its own data members, has the digest
+        // of its stored ciphertext at any N, so the N > 1 rule; the plaintext equality holds for a raw one-stripe body
+        let sealed = data
+            .iter()
+            .any(|r| r.representation.encryption != RAW.encryption);
+        // S4.12b C2 (SEAM-04 owner's C2 ruling): a stripe whose data members are sealed publishes a tagged (v2)
+        // descriptor, a raw one an untagged (v1) descriptor; the tag itself was computed by this PUT's own authenticator
+        if tag.is_some() != sealed {
+            return Err(bad());
+        }
+        let group_ok = if n == 1 && !sealed {
             d.group_sha256 == *req.verdict.digest()
         } else {
             // owner ruling 1(c): the group is the stripe's data; a zero or whole-object digest is refused
@@ -86,6 +97,21 @@ pub(crate) fn check(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
         }
     }
     if total != req.put.len {
+        return Err(bad());
+    }
+    // S4.12b C1 (SEAM-04 owner's q125 condition 4): the data members carry one representation (the bucket's suite, or
+    // raw), and parity is always raw: it is computed over the members' stored bytes and needs no key (INV-PF-05)
+    let data_repr = req.receipts.first().map(|r| r.representation);
+    if req
+        .receipts
+        .iter()
+        .any(|r| Some(r.representation) != data_repr)
+        || ec
+            .stripes
+            .iter()
+            .flat_map(|s| &s.parity)
+            .any(|p| p.representation != RAW)
+    {
         return Err(bad());
     }
     Ok(())

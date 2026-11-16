@@ -439,6 +439,8 @@ pub(crate) fn exchange(
 ) -> Result<Answer, Failure> {
     let unsent = |msg: String| Failure { msg, sent: false };
     let lost = |msg: String| Failure { msg, sent: true };
+    // S2.19 slice 2: the envelope's endpoint (recorded only while an envelope is being built)
+    crate::agent::seen_request(|| format!("https://{host}:{port}"), Some(head));
     let name = ServerName::try_from(sni.to_owned()).map_err(|e| unsent(format!("{sni}: {e}")))?;
     let addr = (host, port)
         .to_socket_addrs()
@@ -476,7 +478,14 @@ pub(crate) fn exchange(
             Err(e) => return Err(lost(e.to_string())),
         }
     }
-    parse_response(&resp).ok_or_else(|| lost("no complete HTTP response".to_owned()))
+    let answer =
+        parse_response(&resp).ok_or_else(|| lost("no complete HTTP response".to_owned()))?;
+    let head_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(resp.len());
+    crate::agent::seen_response(answer.status, resp.get(..head_end).unwrap_or_default());
+    Ok(answer)
 }
 
 /// The status line, `x-nv-stx-error-code` and the body (cut to `Content-Length` when given) of a raw response.

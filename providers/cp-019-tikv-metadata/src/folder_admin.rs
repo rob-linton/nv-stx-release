@@ -16,6 +16,11 @@
 //!   - the `NsPolicy` bump (every one of the namespace's S stripes advanced, SEAM-14 §3.12), as the identity mappings'.
 //!
 //!   A put of the bytes already stored commits nothing and answers the stored rows.
+//!
+//!   (S4.7 folder ACL slice A) Each returns the change's commit timestamp (none for a put that commits nothing), so the
+//!   caller drains this broker's writers that started before it before answering, as a bucket-policy change does
+//!   (SEAM-05 G2, OD-IO-05 option 2: `TikvAuthority::drain_writers_before`): a guarded DELETE decided under the old
+//!   descriptor commits, or is refused, before the change is acknowledged.
 //! - [`get_folder_security`] is point reads at one snapshot: the bucket, the folder row, its descriptor row.
 //!
 //! An absent bucket, a bucket that is not `Active` and an absent record are all `ERR_CONCEALED_NOT_FOUND`. Every key
@@ -307,20 +312,21 @@ async fn stage_plan<T: GuardedTxn>(
     Ok(())
 }
 
+/// Commits the staged change (`Some(commit_ts)`) or rolls back one with nothing to write (`None`).
 async fn commit_or_rollback<A: MetadataAuthority>(
     txn: A::Txn<'_>,
     staged: Result<Option<PublicationMarker>, MdError>,
-) -> Result<bool, MdError> {
+) -> Result<Option<u64>, MdError> {
     match staged {
         // D37 K1: no object is published; the marker stays at `0x16 commit_id`
         Ok(Some(m)) => {
-            let CommitOutcome::Committed { .. } =
+            let CommitOutcome::Committed { commit_ts } =
                 commit_placed(txn, MarkerPut::standalone, m).await?;
-            Ok(true)
+            Ok(Some(commit_ts))
         }
         Ok(None) => {
             let _ = txn.rollback().await;
-            Ok(false)
+            Ok(None)
         }
         Err(e) => {
             let _ = txn.rollback().await;
@@ -330,7 +336,8 @@ async fn commit_or_rollback<A: MetadataAuthority>(
 }
 
 /// Creates or replaces one exact prefix's folder security in one guarded transaction (module doc). Returns the stored
-/// rows; a put of the bytes already stored commits nothing and returns the stored rows.
+/// rows and the commit timestamp; a put of the bytes already stored commits nothing and returns the stored rows with no
+/// timestamp.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a `FolderSecurityAdmin` scope with operation `PutFolderSecurity`; before anything is read.
@@ -342,7 +349,7 @@ async fn commit_or_rollback<A: MetadataAuthority>(
 pub async fn put_folder_security<A: MetadataAuthority>(
     authority: &A,
     req: &PutFolderSecurityRequest<'_>,
-) -> Result<StoredFolderSecurity, MdError> {
+) -> Result<(StoredFolderSecurity, Option<u64>), MdError> {
     check_scope(req.scope, OP_PUT_FOLDER_SECURITY)?;
     let cands = candidates(req.prefix)?;
     if req.canonical.is_empty() {
@@ -401,8 +408,8 @@ pub async fn put_folder_security<A: MetadataAuthority>(
     .await;
     match staged {
         Ok((m, stored)) => {
-            commit_or_rollback::<A>(txn, Ok(m)).await?;
-            Ok(stored)
+            let commit_ts = commit_or_rollback::<A>(txn, Ok(m)).await?;
+            Ok((stored, commit_ts))
         }
         Err(e) => {
             let _ = txn.rollback().await;
@@ -412,7 +419,7 @@ pub async fn put_folder_security<A: MetadataAuthority>(
 }
 
 /// Deletes one exact prefix's folder security in one guarded transaction: both rows go, with the (b2) bump and the
-/// `NsPolicy` bump.
+/// `NsPolicy` bump. Returns the commit timestamp.
 ///
 /// # Errors
 /// - `MD_SCOPE_VIOLATION`: not a `FolderSecurityAdmin` scope with operation `DeleteFolderSecurity`.
@@ -422,7 +429,7 @@ pub async fn put_folder_security<A: MetadataAuthority>(
 pub async fn delete_folder_security<A: MetadataAuthority>(
     authority: &A,
     req: &DeleteFolderSecurityRequest<'_>,
-) -> Result<(), MdError> {
+) -> Result<u64, MdError> {
     check_scope(req.scope, OP_DELETE_FOLDER_SECURITY)?;
     let cands = candidates(req.prefix)?;
     let mut txn = authority
@@ -452,7 +459,10 @@ pub async fn delete_folder_security<A: MetadataAuthority>(
         Ok(Some(marker(bucket_id, &id, req.commit_id)))
     }
     .await;
-    commit_or_rollback::<A>(txn, staged).await.map(|_| ())
+    // a delete always stages its rows, so it commits or fails
+    commit_or_rollback::<A>(txn, staged)
+        .await?
+        .ok_or_else(|| integrity("a delete committed nothing"))
 }
 
 /// One exact prefix's folder security, `None` when it has none (point reads at one snapshot; nothing is written).

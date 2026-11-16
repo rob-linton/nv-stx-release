@@ -321,6 +321,41 @@
       }
     },
     {
+      "operation": "system.config.apply",
+      "method": "POST",
+      "path_template": "/v1/system/config/apply",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.apply" },
+      "roles": ["node.admin"],
+      "body": { "kind": "json", "max_bytes": 61440 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 97,
+      "request_schema": "NodeDesiredDocument",
+      "response_schema": "NodeConfigApplied",
+      "openapi": {
+        "summary": "Apply this node's desired configuration document (SEAM-17 §3.22 interim, apply slice 1, S1.6 part 3): the services section only, each entry a role the helper launches (kms, storage, lb; each at most once) and its values (integers only, printable ASCII strings, SEAM-19 §3.10 keys: no mode, epoch, unsigned or debug key; no key naming a share, secret, password, token or private value and no PEM block), at most 61440 canonical bytes. Every other §3.22 section is 501 ERR_FEATURE_PLANNED naming it; an ill-formed field is 422 MGT_FIELD_INVALID naming its fixed path, never its value. Guard order: an unrestricted node.admin session (401, 403), Idempotency-Key (400), no query (422), at most one If-Match, the body at most 61440 bytes (413), a replay of the key (the first answer; another body is 409), If-Match on the current generation, \"<generation>\" and \"0\" before the first apply (missing 428, stale 412), the document, then one fdatasynced batch of the next generation's 0x8081 NodeDesiredConfig record and its J1 mgt.config.applied audit record (action 97). The agent writes each named role's effective configuration (services/<role>/current.json) before it next launches that role; nothing is converged at once",
+        "success": {
+          "status": 200,
+          "description": "The generation now in force and the roles the document names (or the replay of the same key and body, with Idempotent-Replayed: true)",
+          "headers": [
+            {
+              "name": "ETag",
+              "description": "the quoted decimal generation now in force, `\"<generation>\"`"
+            }
+          ]
+        },
+        "problems": [400, 401, 403, 409, 412, 413, 422, 428, 500, 501, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",
@@ -393,6 +428,31 @@
         "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route",
         "success": { "status": 200, "description": "The node's services" },
         "problems": [401, 403, 404, 500]
+      }
+    },
+    {
+      "operation": "system.nodes.capabilities.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/capabilities",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.capabilities.get" },
+      "roles": ["node.admin", "node.operator", "node.read-only"],
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeCapabilities",
+      "openapi": {
+        "summary": "This node's capabilities (SEAM-17 §3.12 node routes, self only, §3.18.3; SEAM-26 §3.26; ruling R24): the development mode and epoch, the production re-entry requirements (fresh_admission when the mode is production_ineligible, else none) and the NVIDIA integrations (none: no integration provider is hostable). Needs an unrestricted session of an account holding node.admin, node.operator or node.read-only; a node_id other than this node's is the concealed 404, as for an unknown route; no packages store is 503, never an empty list. No ETag",
+        "success": { "status": 200, "description": "The node's capabilities" },
+        "problems": [401, 403, 404, 503]
       }
     },
     {
@@ -1754,14 +1814,14 @@
       "request_schema": "InstallationCreate",
       "response_schema": "InstallationAccepted",
       "openapi": {
-        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A non-provider artifact is DEP_HELPER_REFUSED before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. Needs an unrestricted node.admin session",
+        "summary": "Install and activate a staged, verified provider release on a hosted instance (SEAM-17 §3.14.3; SEAM-19 §3.17 steps 1-4; WP-D0-07 S1.7 PR-2). v1 body: release.artifact_digest, target_instance (a hosted provider instance), expected_generation (the instance's current installation generation as a decimal string; a stale one is DEP_GENERATION_CONFLICT) and desired_state \"active\"; release.package_id, release.release_id, initial_config and resources are unsupported_feature (package registration is not served). A core, service, native-dependency or profile artifact is validation_failed naming release.artifact_digest before anything is queued. One host-journal batch (0x8032 activating, the operation, its ext.installation.activating audit record) before the 202; the helper's InstallRelease and ActivateGeneration then run, ending in 0x8032 active or failed with the operation succeeded or failed. S2.7 3e B1: target_instance is required exactly when the staged release is a provider; a plugin release takes none (present, or absent for a provider, is validation_failed naming target_instance) and expects generation \"0\". A plugin create journals one batch (0x8032 payload_version 5 installed, the operation, its ext.installation.installed audit record, kind 0x00080011) and answers 201 with state installed, no target_instance and Location the installation's path; the helper's InstallRelease alone then runs (never ActivateGeneration, never a provider unit), its release kept at releases/<hex>/, ending in the operation succeeded, or failed with a version-5 failed record; until the operation settles the view's state_reason is install_pending. Needs an unrestricted node.admin session",
         "success": {
           "status": 202,
-          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning",
+          "description": "Accepted (or the replay of the same key and body): the installation ID, its plugin_installation operation and the plugin-change warning. A plugin release's create answers 201 with the same body plus state installed (S2.7 3e B1)",
           "headers": [
             {
               "name": "Location",
-              "description": "the operation's URL, `/v1/operations/{operation_id}`"
+              "description": "the operation's URL, `/v1/operations/{operation_id}`; on a plugin create's 201, the installation's URL, `/v1/system/plugin-installations/{installation_id}`"
             }
           ]
         },
@@ -1823,7 +1883,7 @@
       "audit_code": null,
       "response_schema": "InstallationView",
       "openapi": {
-        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it, and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
+        "summary": "One plugin installation (SEAM-17 §3.14.3; S2.2 task 5b, code first): the instance, the pinned release and generation, the effective state (it follows the provider unit) beside the desired state the operator recorded, state_reason pending_unit_edge while the effective state has not followed it (release_kept_reclaim_pending once removed; install_pending while an installed plugin installation's create has not settled), and the revision, also the ETag \"r<n>\" the PATCH's If-Match takes. Needs an unrestricted node.admin session, or the console channel's observe group as the console delegate of the binding that created the installation: ownership is checked before the installation is read, and another binding's, an unknown or a malformed ID is the same concealed 404 (INV-MGT-09)",
         "success": {
           "status": 200,
           "description": "The installation",

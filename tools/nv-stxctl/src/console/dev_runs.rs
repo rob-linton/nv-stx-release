@@ -73,7 +73,7 @@ pub(crate) const FLAGS: [&str; 6] = [
     "--run-cap",
 ];
 
-const USAGE: &str = "console dev runs serves `submit <ds> --scenario <code/name> --seed <u64> [--run-card <nd_…>]… \
+pub(super) const USAGE: &str = "console dev runs serves `submit <ds> --scenario <code/name> --seed <u64> [--run-card <nd_…>]… \
                      [--heartbeat driver|session] [--heartbeat-timeout <1-1800>] [--run-cap <1-1800>]`, \
                      `list <ds>`, `show <ds> <seq>` and `cancel <ds> <seq>`";
 
