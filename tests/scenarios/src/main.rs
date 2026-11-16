@@ -643,7 +643,9 @@ const SCENARIO_USAGE: &str = "nv-stx-scenarios scenario run <scenario.toml> --en
      --creds or --bucket)\n       \
      mgmt steps add [--mgmt <https://host[:port]>,<0600 token file>] (no [[actor]]) or \
      [--mgmt-actor <name>=<https://host[:port]>,<0600 token file>]... (with [[actor]]), under the same --ca, and \
-     [--var <name>=<value>]...";
+     [--var <name>=<value>]...\n       \
+     [--probes <probes.toml>] runs the standard health probes (the `probes run` config: thermal guard, clock offset, \
+     ...) before and after the scenario; any that is not healthy makes the run NoData";
 
 /// `scenario run` (WP-D1-09 task 1): runs one `scenario.toml` against an S3 endpoint and writes its run record and
 /// `steps.json.raw` into `--out`. Exit 0 Pass, 1 ProductFailure, 2 usage, 3 NoData or HarnessFailure, 4 Unsupported;
@@ -851,6 +853,15 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
                 return Err(format!("--var `{name}` is given twice"));
             }
         }
+        // WP-D3-01 task 5: `--probes <config.toml>` runs the standard health probes before and after the scenario; a
+        // config that does not parse, or whose [mgmt] token file is not 0600, refuses the run before anything starts
+        let host_probes = match arg(args, "--probes") {
+            None => None,
+            Some(p) => {
+                let text = std::fs::read_to_string(&p).map_err(|e| format!("--probes {p}: {e}"))?;
+                Some(nv_stx_scenarios::probes::host_probes(text)?)
+            }
+        };
         let opts = run::Options {
             level,
             source_revision,
@@ -858,6 +869,7 @@ fn scenario_cmd(args: &[String]) -> ExitCode {
             step_timeout,
             vars,
             mgmt: mgmt_bound,
+            host_probes,
         };
         let out = PathBuf::from(arg(args, "--out").ok_or("--out is required")?);
         Ok((sc, bound, opts, out))

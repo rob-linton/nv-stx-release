@@ -525,7 +525,8 @@ impl TimeStore for Broker {
     }
 }
 
-/// Starts the sampler thread for the life of the process (the bed start).
+/// Starts the sampler thread for the life of the process (the bed start) and returns its time handle (S4.7: a derived
+/// output's folder decision reads it).
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn spawn(
     meta: crate::meta_serve::SharedAuthority,
@@ -533,8 +534,8 @@ pub(crate) fn spawn(
     node: NodeId,
     development: bool,
     status: Arc<TimeStatus>,
-) {
-    let _ = start(meta, rt, node, development, status);
+) -> TimeHandle {
+    start(meta, rt, node, development, status)
 }
 
 /// The product start's sampler (XO ruling TT-A1): the bed's, over the product's metadata store, certifying frontiers as

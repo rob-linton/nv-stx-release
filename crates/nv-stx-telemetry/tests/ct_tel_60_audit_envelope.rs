@@ -898,6 +898,13 @@ impl Flat {
                     f.b(&format!("{p}allowed_hooks"), &x.allowed_hooks);
                     f.u(&format!("{p}generation"), x.generation);
                 }
+                Some(Details::ExtInstallationInstalled(x)) => {
+                    let p = f.m("details.ext_installation_installed");
+                    f.s(&format!("{p}instance"), &x.instance);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}generation"), x.generation);
+                    f.s(&format!("{p}code"), &x.code);
+                }
                 Some(Details::ExtInstallationFailed(x)) => {
                     let p = f.m("details.ext_installation_failed");
                     f.s(&format!("{p}instance"), &x.instance);
