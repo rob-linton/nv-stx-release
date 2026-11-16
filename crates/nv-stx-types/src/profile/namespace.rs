@@ -219,6 +219,54 @@ pub enum KeyProfileSelection {
     },
 }
 
+/// Whether a namespace's metadata record bodies are sealed (S4.15 MV-b; SEAM-02 §3.9 `metadata_value_protection`,
+/// owner rulings of nv-stx and nv-stx5, 16 November 2026). Carried as a `u8`: `0x01` none, `0x02` sealed; `0x00` and
+/// every other byte are refused, never read as none. Fixed when the namespace's first profile is written and never
+/// changed afterwards (sealing every value again is not provided, SEAM-03 §3.22). A value's own header byte, not
+/// this selection, decides how that value is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MetadataValueProtection {
+    /// `0x01`: record bodies are stored in plaintext; no KMS call on any path.
+    None,
+    /// `0x02`: record bodies are sealed with the namespace's metadata-value key (SEAM-03 §3.22 `value_protection`).
+    Sealed,
+}
+
+impl MetadataValueProtection {
+    /// The wire byte.
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::None => 0x01,
+            Self::Sealed => 0x02,
+        }
+    }
+
+    /// The protection a byte names.
+    ///
+    /// # Errors
+    /// `MalformedEncoding` for `0x00` and every byte other than `0x01` and `0x02` (fail closed, never none).
+    pub const fn from_code(code: u8) -> Result<Self, DomainError> {
+        match code {
+            0x01 => Ok(Self::None),
+            0x02 => Ok(Self::Sealed),
+            _ => Err(DomainError::MalformedEncoding),
+        }
+    }
+
+    /// Whether `trust_class` admits this protection.
+    ///
+    /// # Errors
+    /// `ProfileNotAdmitted` for value-only sealing under `confidential-namespace`, whose metadata is protected by
+    /// running TiKV/CP-019 inside protected execution instead (SEAM-03 §3.22 row 6; CONF §5.3 L206-L208).
+    pub fn admitted_for(self, trust_class: TrustClass) -> Result<(), DomainError> {
+        // SEAM-02 INV-DM-11: value-only sealing is refused for the confidential class (SEAM-03 §3.22 row 6)
+        if self == Self::Sealed && trust_class == TrustClass::ConfidentialNamespace {
+            return Err(DomainError::ProfileNotAdmitted);
+        }
+        Ok(())
+    }
+}
+
 /// What a profile change is (SEAM-02 §3.9 change classes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChangeClass {
@@ -262,6 +310,9 @@ pub struct NamespaceSecurityProfile {
     pub required: BTreeSet<CapabilityRequirement>,
     /// Reserved authenticated extension context ([ARCH] CONF §1.3 L74).
     pub extensions: ExtensionContext,
+    /// Whether metadata record bodies are sealed (S4.15 MV-b). Immutable after creation; never `Sealed` for the
+    /// confidential class.
+    pub metadata_value_protection: MetadataValueProtection,
 }
 
 /// The fields SEAM-02 §3.9's table marks "Mutable after creation: No".
@@ -346,6 +397,13 @@ impl NamespaceSecurityProfile {
         {
             return Err(DomainError::ProfileDowngradeForbidden);
         }
+        // SEAM-02 INV-DM-12: (S4.15 MV-b, nv-stx's ruling of 16 November 2026) metadata-value protection is fixed at
+        // creation; no change class re-seals or un-seals a namespace's values
+        if next.metadata_value_protection != self.metadata_value_protection {
+            return Err(DomainError::ProfileDowngradeForbidden);
+        }
+        next.metadata_value_protection
+            .admitted_for(next.trust_class)?;
         if next.profile_version != self.profile_version.next()?
             || next.policy_generation < self.policy_generation
         {
