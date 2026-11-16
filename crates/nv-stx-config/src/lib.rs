@@ -19,6 +19,8 @@ pub mod bom;
 pub mod bootstrap;
 pub mod core_layout;
 pub mod core_update;
+/// The node's desired configuration document and its `0x8081` `NodeDesiredConfig` record (SEAM-17 §3.22 interim).
+pub mod desired_config;
 pub mod devmode;
 pub mod devmode_record;
 pub mod effective;

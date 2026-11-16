@@ -21,6 +21,12 @@ NotifyAccess=main
 User=nvstx-kms
 Group=nvstx-kms
 Slice=nvstx-kms.slice
+# The supervisor socket directory is setgid 2750 (the release's tmpfiles line, §3.7), and nv-stx-kms refuses any other
+# mode; tmpfiles applies that line at install and at boot only, so an in-place upgrade without a reboot would keep the
+# previous release's 0750 directory and kms would not start. Root sets the mode before each start: nvstx-kms cannot,
+# since chmod(2) clears S_ISGID for a caller outside the file's group. No "-": a failure stops the start. The parent
+# /run/nv-stx/supervisor is root's 0755, so no role can put a link at this name
+ExecStartPre=+/usr/bin/chmod 2750 /run/nv-stx/supervisor/kms
 ExecStart=/var/lib/nv-stx/roles/kms/active/bin/nv-stx-kms serve --config /var/lib/nv-stx/services/kms/current.json
 Restart=on-failure
 RestartSec=5s

@@ -709,6 +709,20 @@ details_schema = "none"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §16 L1091 (namespace security changes audited per namespace); SEAM-17 §3.6 Storage row (cluster authority: in the mutation's transaction with its audit)"
 
+# `config.applied` (S1.6 part 3, nv-stx3 as SEAM-17 owner and SEAM-18 owner): a node.admin session applied the node's
+# desired configuration document (`POST /v1/system/config/apply`, MGT audit_code 97), in the one journal batch of its
+# 0x8081 NodeDesiredConfig record. Never sampled. Actor the principal, target the node's `desired_config` (no resource
+# ID), `action` 97, origin http-node. No details message yet: the generation and the document's SHA-256 are in the
+# 0x8081 record of the same batch, never a value of the document.
+[[kind]]
+code           = 0x00070014
+name           = "mgt.config.applied"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); MVP §15 L1027 (desired-state changes keep an audit record); SEAM-17 §3.22"
+
 # WP-D3-19 task 2 (S4.19 slice (b); SEAM-18 owner ruling of 14 November 2026): a namespace's configured limits moved to
 # their next generation. Written by CP-019 as the `audit.required` outbox event of the generation's own transaction (T1,
 # outbox partition 0), as the security-profile kind above. Never sampled. Actor the dispatch's principal, target the
