@@ -1468,11 +1468,12 @@ fn a_failed_plugin_installation_is_removed_with_its_teardown_as_given() {
 }
 
 /// SEAM-17 INV-MGT-07, SEAM-18 INV-TEL-02 (S2.7 3e removal). DENY: when the removal batch's `fdatasync` fails, the
-/// answer is never the 200 (the outcome is unknown, SEAM-20 INV-ERR-13). The batch that failed its sync was the
-/// removal's: its frames reached the file whole, so a restart reads the installation `removed`.
+/// answer is never the 200: the outcome is unknown, so it is the 500 `ERR_OUTCOME_UNKNOWN` problem whose reconcile
+/// reference is the removal key's fingerprint (SEAM-20 INV-ERR-13, nv-stx's ruling (c)), and it passes
+/// `Problem::check`. The batch that failed its sync was the removal's: its frames reached the file whole, so a restart
+/// reads the installation `removed`.
 #[test]
 fn a_plugin_removal_is_answered_only_after_its_batch_is_durable() {
-    use crate::journal::store::failpoint::{self, Fault};
     let d = tmp("plugin-remove-sync");
     stage(&d.0);
     let h = install_host(&d.0, Duration::from_secs(10));
@@ -1481,18 +1482,10 @@ fn a_plugin_removal_is_answered_only_after_its_batch_is_durable() {
     let (id, op) = plugin_created(&h, &admin, "ik_plugin_create_0001");
     assert_eq!(settled_op(&h, &op).state, OperationState::Succeeded);
     drop(helper);
-    failpoint::inject(Some(Fault::AppendSyncFails));
-    let (s, head, r) = delete(&h, Some(&admin), Some(PLUGIN_RM_KEY), &id);
-    failpoint::inject(None);
-    // never a 200 before the batch is durable. KNOWN GAP (XO MINOR, 16 Nov; MINOR-LOG): the route answers the store's
-    // ERR_OUTCOME_UNKNOWN as a problem without a reconcile reference, which the SEAM-20 problem serializer refuses
-    // (INV-ERR-13), so today the connection closes with no answer at all (status 0) instead of a 500 problem. This
-    // pins today's behaviour; the reconcile-identity fix (SEAM-20/SEAM-18 ruling owed) changes it to the problem
-    assert_eq!(
-        s, 0,
-        "today the connection closes with no answer: {s} {head} {r}"
-    );
-    assert!(!head.starts_with("HTTP/1.1 2"), "{head}");
+    let (s, head, r) = with_sync_failing(|| delete(&h, Some(&admin), Some(PLUGIN_RM_KEY), &id));
+    // never a 200 before the batch is durable: the outcome-unknown problem with the key's reconcile reference
+    assert!(head.starts_with("HTTP/1.1 500"), "{head}");
+    assert_outcome_unknown(s, &r, PLUGIN_RM_KEY);
     drop(h);
     let h = install_host(&d.0, Duration::from_secs(10));
     let admin = login(&h);
