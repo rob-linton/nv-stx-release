@@ -512,6 +512,7 @@ async fn put_publish(
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             writer: None,
             quota: None,

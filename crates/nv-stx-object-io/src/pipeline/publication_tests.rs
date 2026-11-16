@@ -929,6 +929,7 @@ impl Case {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             retention: Default::default(),
             writer: None,
@@ -3840,3 +3841,7 @@ mod group_tests;
 #[cfg(feature = "ec-provisional")]
 #[path = "publication_ec_tests.rs"]
 mod publication_ec_tests;
+
+// S4.18 T2-1c-1: a backup writer's repository publication under its ticket rows
+#[path = "publication_backup_tests.rs"]
+pub(crate) mod publication_backup_tests;

@@ -527,6 +527,7 @@ impl DerivedSink {
             quota,
             gate: None,
             job: Some(&job),
+            backup: None,
             // S4.6 (merge of main): no version-lifecycle provider, so a derived output publishes only into an
             // Unversioned bucket and a versioned one fails closed (501), never as an unasked-for version
             versioning: None,
@@ -549,7 +550,8 @@ impl DerivedSink {
             self.index.as_deref(),
             nv_stx_kernel::resources::metering::Metering::Disabled,
         );
-        match publisher.publish(&req).await {
+        // the publication's future is large (clippy::large_futures): one heap frame per derived output
+        match Box::pin(publisher.publish(&req)).await {
             Ok(out) if out.generation == generation => Ok(PublishedVersion {
                 generation: *generation.as_bytes(),
                 length: len,

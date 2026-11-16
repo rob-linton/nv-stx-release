@@ -976,6 +976,11 @@ pub use backup_read::{
     mint_backup_read_context,
 };
 
+/// (S4.18 T2-1c-1) The backup write mint: the context storage's recovery host method 0x0219 publishes one repository
+/// object under, for one live checkpoint ticket (a sibling of [`mint_job_context`]).
+mod backup_write;
+pub use backup_write::{BackupTicketAuthority, mint_backup_write_context};
+
 #[cfg(test)]
 mod s3_input_tests;
 
@@ -1118,7 +1123,11 @@ pub fn revalidate(
     }
     // WP-D2-05 slice 1 (SEAM-14, nv-stx7): an extension job's principal is minted only by [`mint_job_context`], on the
     // node that publishes its output; it never crosses a hop, so a claim naming one is refused
-    if claim.principal.kind == PrincipalKind::ExtensionJob {
+    // (S4.18 T2-1c) so is a backup writer's, minted only by `mint_backup_write_context` (no code decodes to it)
+    if matches!(
+        claim.principal.kind,
+        PrincipalKind::ExtensionJob | PrincipalKind::BackupWriter
+    ) {
         return Err(DomainError::ScopeMismatch);
     }
     // SEAM-02 INV-DM-30: a tenant principal's home is the claim's own tenant
@@ -1957,6 +1966,64 @@ mod tests {
         assert_eq!(
             mint_job_context(&local(), &source, job(), fresh(3, 5, 4), rid, deadline).unwrap_err(),
             DomainError::ScopeMismatch
+        );
+    }
+
+    /// S4.18 T2-1c-1 (SEAM-02/05 rulings, nv-stx; SEAM-14, nv-stx7). ALLOW: a backup write context is the ticket's
+    /// tenant, namespace and epoch, the fresh read's bucket, the backup writer principal homed in the tenant, PutObject
+    /// and Write, no endpoint or object. DENY: a moved epoch, the loopback bucket of another namespace and a node
+    /// authority mint nothing.
+    #[test]
+    fn a_backup_write_context_is_the_tickets_namespace_and_epoch_only() {
+        use nv_stx_types::canon::Cbe as _;
+        let ticket = |epoch: u64, authority: AuthorityScope| BackupTicketAuthority {
+            scope: ns(2),
+            namespace_epoch: NamespaceEpoch::new(epoch).unwrap(),
+            authority,
+            principal: PrincipalId::from_bytes([0x6B; 16]).unwrap(),
+        };
+        let cluster = AuthorityScope::Cluster(ClusterId::from_bytes([18; 16]).unwrap());
+        let rid = RequestId::from_bytes([0x45; 16]).unwrap();
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(30));
+        let c =
+            mint_backup_write_context(&local(), ticket(5, cluster), fresh(2, 5, 4), rid, deadline)
+                .unwrap();
+        assert_eq!(*c.scope(), ns(2));
+        assert_eq!(c.fencing().namespace_epoch, NamespaceEpoch::new(5).unwrap());
+        assert_eq!(c.principal().kind, PrincipalKind::BackupWriter);
+        assert_eq!(c.principal().principal.as_bytes(), &[0x6B; 16]);
+        assert_eq!(c.principal().home, PrincipalHome::Tenant(ns(2).tenant));
+        assert_eq!(c.operation(), op::PUT_OBJECT);
+        assert_eq!(c.access(), AccessClass::Write);
+        assert!(c.endpoint().is_none() && c.object().is_none());
+        assert_eq!(
+            c.bucket().map(|b| b.bucket),
+            Some(owned_bucket(2, 4).context.bucket)
+        );
+        // DENY: a moved epoch publishes nothing (nothing is minted)
+        assert_eq!(
+            mint_backup_write_context(&local(), ticket(5, cluster), fresh(2, 6, 4), rid, deadline)
+                .unwrap_err(),
+            DomainError::StaleGeneration
+        );
+        // DENY: a loopback bucket another namespace owns
+        assert_eq!(
+            mint_backup_write_context(&local(), ticket(5, cluster), fresh(3, 5, 4), rid, deadline)
+                .unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // DENY: a node authority never acts at namespace scope
+        let node = AuthorityScope::Node(NodeId::from_bytes([7; 16]).unwrap());
+        assert_eq!(
+            mint_backup_write_context(&local(), ticket(5, node), fresh(2, 5, 4), rid, deadline)
+                .unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // DENY (SEAM-14 write-only): its context can never be carried to another hop
+        let claim = c.to_claim();
+        assert_eq!(
+            ContextClaim::from_cbe_slice(&claim.to_cbe_vec()).map(|_| ()),
+            Err(DomainError::MalformedEncoding)
         );
     }
 

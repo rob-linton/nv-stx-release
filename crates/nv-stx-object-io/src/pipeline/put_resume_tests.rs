@@ -64,6 +64,7 @@ fn req(c: &Case) -> PublishRequest<'_> {
         metering_event_id: None,
         gate: None,
         job: None,
+        backup: None,
         versioning: None,
         retention: Default::default(),
         writer: None,

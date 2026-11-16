@@ -844,6 +844,11 @@ pub async fn delete_current<Md: MetadataAuthority>(
     md: &Md,
     req: &DeleteRequest<'_>,
 ) -> Result<DeleteOutcome, NvStxError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T2-1c-1, nv-stx7's write-only condition) a backup writer's context never deletes: the
+    // concealed miss, before anything is read or written
+    if req.ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
+        return Err(refuse(err::ERR_CONCEALED_NOT_FOUND));
+    }
     // SEAM-05 INV-IO-14: the DELETE never leaves the context's bucket, so never its namespace
     match req.ctx.bucket() {
         Some(b) if b.bucket == req.bucket => {}

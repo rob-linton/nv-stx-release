@@ -176,6 +176,10 @@ pub struct PublishRequest<'a> {
     /// [`super::put::PutReady::kernel_verdict`] (`ERR_INTERNAL` otherwise, before any transaction); `None` for every
     /// client publication. It also marks the version's `object.committed` event as derived.
     pub job: Option<&'a dyn PublishJob>,
+    /// (S4.18 T2-1c-1) The backup ticket a backup writer's repository publication runs under ([`PublishBackup`]): its
+    /// rows join the attempt's lock request and are admitted before the first write. Like `job`, required exactly when
+    /// `verdict` is a kernel verdict, and never with a job, a gate or chunks (`ERR_INTERNAL` before any transaction).
+    pub backup: Option<&'a dyn PublishBackup>,
     /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
     /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
     pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
@@ -270,6 +274,42 @@ pub trait PublishJob: Send + Sync + core::fmt::Debug {
     fn lineage(&self) -> Option<nv_stx_metadata::records::derived_artifact::DerivedArtifact> {
         None
     }
+}
+
+/// (S4.18 T2-1c-1; SEAM-05 ruling of 16 November 2026, nv-stx, conditions 1-9) The rows a backup writer's repository
+/// publication (recovery host method 0x0219) re-reads locked in its own transaction, as one attempt read them (`None`
+/// when absent).
+#[derive(Clone, Copy, Debug)]
+pub struct BackupRows<'a> {
+    /// The policy's BackupState `0xB0` kind `0x03`: its `open` ticket must be the writer's.
+    pub state: Option<&'a nv_stx_metadata::records::backup_state::BackupState>,
+    /// The BackupPolicy `0xB0` kind `0x01` row.
+    pub policy: Option<&'a nv_stx_metadata::records::backup_policy::BackupPolicy>,
+    /// The Destination `0x0E` row the policy names.
+    pub destination: Option<&'a nv_stx_metadata::records::destination::Destination>,
+    /// The destination bucket's binding-set head row (PluginBinding `0x80`, R23): present means a binding set exists.
+    pub binding_head: Option<&'a nv_stx_metadata::records::plugin_binding::BindingSetHead>,
+    /// The attempt's start timestamp (PD TSO), for the ticket's expiry.
+    pub start_ts: u64,
+}
+
+/// (S4.18 T2-1c-1) The backup ticket a repository publication runs under (SEAM-24 §3.6; SEAM-14 YES, nv-stx7): the
+/// ticket, its policy and the policy's Destination are read with `get_for_update` in every attempt, beside the bucket's
+/// binding-set head row, and [`PublishBackup::admit`] decides on them before the first write. A ticket closed or
+/// expired before the read refuses; a close racing it conflicts (the rows are locked), and the retry re-reads it.
+/// Kernel code under SEAM-05 INV-IO-05: `admit` reads nothing and does bounded CPU work.
+pub trait PublishBackup: Send + Sync + core::fmt::Debug {
+    /// The policy's BackupState row key.
+    fn state(&self) -> nv_stx_metadata::authority::BackupStateKey;
+    /// The BackupPolicy row key.
+    fn policy(&self) -> nv_stx_metadata::authority::BackupPolicyKey;
+    /// The Destination row key.
+    fn destination(&self) -> nv_stx_metadata::authority::DestinationKey;
+    /// Admits this attempt on the rows it read.
+    ///
+    /// # Errors
+    /// The refusal; nothing is written and the publication ends with it (never `MD_CONFLICT`).
+    fn admit(&self, rows: &BackupRows<'_>) -> Result<(), NvStxError>;
 }
 
 /// (WP-D2-05 slice D) Why [`admit_grant_row`] refused an attempt.
@@ -762,11 +802,20 @@ fn precheck_with<'c>(
     }
     // WP-D2-05 slice 1: a kernel verdict (bytes no permit covered) publishes only under a job, and a job only with one,
     // so a client PUT can never skip its permit match, and a derived output never borrows a client's permit
-    if req.verdict.is_kernel() != req.job.is_some() {
+    // (S4.18 T2-1c-1) a backup writer's repository object is the other kernel-verdict publication: never with a job
+    if req.verdict.is_kernel() != (req.job.is_some() || req.backup.is_some())
+        || (req.job.is_some() && req.backup.is_some())
+    {
         return Err(refuse(err::ERR_INTERNAL));
     }
-    // a derived publication writes no chunk sub-manifest (its output is at most one inline page) and runs no gate
-    if req.job.is_some() && (!req.chunks.is_empty() || req.gate.is_some()) {
+    // a derived publication (or a repository object) writes no chunk sub-manifest (it is at most one inline page) and
+    // runs no gate
+    if (req.job.is_some() || req.backup.is_some()) && (!req.chunks.is_empty() || req.gate.is_some())
+    {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    // (S4.18 T2-1c-1) a repository object is never striped or copied (storage publishes it inline only, within B4)
+    if req.backup.is_some() && (req.ec.is_some() || req.copies.is_some()) {
         return Err(refuse(err::ERR_INTERNAL));
     }
     // SEAM-02 INV-DM-22: a generation is never 0
@@ -1978,6 +2027,22 @@ async fn attempt<T: GuardedTxn + Send>(
     if let Some(k) = &grant_key {
         ahead.push(k);
     }
+    // S4.18 T2-1c-1 (SEAM-05 ruling, condition 4): a repository object's ticket, policy, Destination and the bucket's
+    // binding-set head row join the same lock request
+    let backup_keys = req.backup.map(|b| {
+        (
+            b.state(),
+            b.policy(),
+            b.destination(),
+            nv_stx_metadata::authority::PluginBindingKey::head(req.put.bucket),
+        )
+    });
+    if let Some((s, p, d, h)) = &backup_keys {
+        ahead.push(s);
+        ahead.push(p);
+        ahead.push(d);
+        ahead.push(h);
+    }
     // SEAM-21 INV-ADM-03: (owner ruling R4) a limited bucket's shard (and its reservation) lock just before the outbox
     // head, which stays last
     let quota_keys = req
@@ -2084,6 +2149,31 @@ async fn attempt<T: GuardedTxn + Send>(
             )
             .map_err(gate_refused)?;
         txn.put_if_revision(k, &next, row.as_ref().map(|r| r.revision))?;
+    }
+    // SEAM-05 INV-IO-31: (S4.18 T2-1c-1) a repository object publishes only under the live ticket, re-read locked in this
+    // attempt with its policy, Destination and the bucket's binding-set head row: a ticket closed, expired or moved before
+    // the read refuses, and a close racing it conflicts (SEAM-14 YES, nv-stx7: the ticket is the revocation point)
+    if let (Some(b), Some((s, p, d, h))) = (req.backup, &backup_keys) {
+        let state = txn
+            .get_for_update::<nv_stx_metadata::records::backup_state::BackupState>(s)
+            .await?;
+        let policy = txn
+            .get_for_update::<nv_stx_metadata::records::backup_policy::BackupPolicy>(p)
+            .await?;
+        let destination = txn
+            .get_for_update::<nv_stx_metadata::records::destination::Destination>(d)
+            .await?;
+        let binding_head = txn
+            .get_for_update::<nv_stx_metadata::records::plugin_binding::BindingSetHead>(h)
+            .await?;
+        b.admit(&BackupRows {
+            state: state.as_ref().map(|r| &r.record),
+            policy: policy.as_ref().map(|r| &r.record),
+            destination: destination.as_ref().map(|r| &r.record),
+            binding_head: binding_head.as_ref().map(|r| &r.record),
+            start_ts: txn.start_ts(),
+        })
+        .map_err(gate_refused)?;
     }
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;

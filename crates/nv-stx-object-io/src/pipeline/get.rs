@@ -177,6 +177,11 @@ fn admit_and_bind(
     req: &GetRequest,
     scopes: &ReadScopes,
 ) -> Result<(), GetError> {
+    // SEAM-14 INV-AUZ-13: (S4.18 T2-1c-1, nv-stx7's write-only condition) a backup writer's context never reads: the
+    // concealed miss, before anything is read
+    if ctx.principal().kind == nv_stx_types::principal::PrincipalKind::BackupWriter {
+        return Err(GetError::NotFound);
+    }
     // SEAM-05 INV-IO-14: the request's bucket is the context's, so every key below is in its own namespace
     admit_get(ctx, req).map_err(|_| GetError::NotFound)?;
     for s in &scopes.scopes {

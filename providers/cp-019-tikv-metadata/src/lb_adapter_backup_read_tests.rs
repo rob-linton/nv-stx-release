@@ -295,3 +295,68 @@ fn a_bucket_the_root_does_not_own_is_an_owner_only_deny() {
     let v = read(&m, None, true, &ask(OWNER)).unwrap().unwrap();
     assert_ne!(v.decision.effect, DecisionEffect::Allow);
 }
+
+fn write_target(
+    m: &MemPolicyStore,
+    policy: u8,
+    name: &'static str,
+) -> Result<Option<BackupWriteView>, MdError> {
+    let fx = fixture(None, true);
+    run(read_backup_write_target(
+        m,
+        &&fx,
+        &ns_a(),
+        crate::test_doubles::backup_read::policy_id(policy),
+        |_| BucketName::new(name).ok(),
+    ))
+}
+
+/// S4.18 T2-1c-1 (SEAM-14 YES, nv-stx7: the Destination bucket is the namespace's own). ALLOW: the ticket's policy in A
+/// names its Destination and A's own `loopback` bucket. DENY, each the concealed `None`: a Destination profile naming a
+/// bucket only namespace B holds, a policy ID no row of A holds, and a profile the caller refuses. FAIL CLOSED: no
+/// stand-in for the namespace.
+#[test]
+fn a_backup_write_target_is_the_namespaces_own_loopback_bucket_only() {
+    let mut m = world();
+    let v = write_target(&m, POLICY, BUCKET_NAME).unwrap().unwrap();
+    assert_eq!(v.repository, repository());
+    assert_eq!(v.destination.dest_id, DEST.to_vec());
+    assert_eq!(
+        v.facts.bucket.map(|b| b.bucket),
+        Some(BucketId::from_bytes([BUCKET; 16]).unwrap())
+    );
+    assert!(v.facts.namespace.is_some());
+    // a bucket only namespace B holds: its name is not under A's key
+    crate::test_doubles::backup_read::seed_bucket(
+        &mut m,
+        &crate::test_doubles::backup_read::ns_b(),
+        "only-in-b",
+        0x45,
+        OWNER,
+    );
+    assert!(write_target(&m, POLICY, "only-in-b").unwrap().is_none());
+    assert!(write_target(&m, 0xB9, BUCKET_NAME).unwrap().is_none());
+    let fx = fixture(None, true);
+    let refused = run(read_backup_write_target(
+        &m,
+        &&fx,
+        &ns_a(),
+        crate::test_doubles::backup_read::policy_id(POLICY),
+        |_| None,
+    ));
+    assert!(refused.unwrap().is_none());
+    let none = crate::test_doubles::backup_read::fixture(None, true);
+    let other = NamespaceScope {
+        tenant: ns_a().tenant,
+        namespace: NamespaceId::from_bytes([0x77; 16]).unwrap(),
+    };
+    let e = run(read_backup_write_target(
+        &m,
+        &&none,
+        &other,
+        crate::test_doubles::backup_read::policy_id(POLICY),
+        |_| BucketName::new(BUCKET_NAME).ok(),
+    ))
+    .unwrap_err();
+    assert_eq!(e.code(), auz::AUZ_DEPENDENCY_UNAVAILABLE);
+}

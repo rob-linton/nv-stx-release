@@ -539,6 +539,7 @@ async fn s627_a_64_mib_put_lands_on_both_pools_and_its_get_reads_both() {
             metering_event_id: None,
             gate: None,
             job: None,
+            backup: None,
             versioning: None,
             writer: None,
             quota: None,

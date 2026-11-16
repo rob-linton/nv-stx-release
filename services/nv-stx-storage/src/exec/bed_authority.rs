@@ -309,6 +309,36 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
             .await
             .map_err(|e| read_failed(&e, scope))
     }
+
+    /// (S4.18 T2-1c-1) A backup writer's target: the ticket's `policy`, its Destination and that Destination's bucket
+    /// (named by `bucket_of`) in `scope`, in one snapshot (CP-019 `read_backup_write_target`); `Ok(None)` is concealed.
+    ///
+    /// # Errors
+    /// `ReadFailed` when the snapshot or a record read fails.
+    pub(crate) async fn backup_write_target<F>(
+        &self,
+        scope: &NamespaceScope,
+        policy: nv_stx_types::id::BackupPolicyId,
+        bucket_of: F,
+    ) -> Result<
+        Option<nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::BackupWriteView>,
+        ReadFailed,
+    >
+    where
+        F: FnOnce(
+            &nv_stx_metadata::records::destination::Destination,
+        ) -> Option<nv_stx_types::name::BucketName>,
+    {
+        nv_stx_cp_019_tikv_metadata::lb_adapter::backup_read::read_backup_write_target(
+            &self.store,
+            &self.stand_ins,
+            scope,
+            policy,
+            bucket_of,
+        )
+        .await
+        .map_err(|e| read_failed(&e, scope))
+    }
 }
 
 fn read_failed(e: &md_error::MdError, scope: &NamespaceScope) -> ReadFailed {
