@@ -74,6 +74,28 @@ c2c2c2c2c2
 # why: ProductDispatchResult part 1, last, a status-200 fragment
 321b0a104142434445464748494a4b4c4d4e4f5010011801220308c801
 
+# name: storage-discovery-query
+# op: packet
+# expect: ok
+# why: StorageDiscoveryQuery request_id 7 (tag 10)
+52020807
+
+# name: storage-discovery-report
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport (tag 11): one host-exported rdma entry, occupied, truncated, request_id 7
+5ac8010aba010a102f6d6e742f6b696e6773746f6e317462122430663165326433632d346235612d363937382d383739
+362d6135623463336432653166301a047564657622056e677569642a2030303131323233333434353536363737383839
+39616162626363646465656666320e5336584e4e5330543132333435363a0d686f73742d6578706f7274656442047264
+6d614880c0ed868e1d50808ca9c8891d5a046e766d6562046f75727368017210646576656c6f706d656e742d6f6e6c79
+100118fba0f1c2b1342007
+
+# name: storage-discovery-error
+# op: packet
+# expect: ok
+# why: StorageDiscoveryReport carrying only request_id 7 and error ERR_DEPENDENCY_UNAVAILABLE
+5a1e20072a1a4552525f444550454e44454e43595f554e415641494c41424c45
+
 # name: ns-metrics-query
 # op: packet
 # expect: ok

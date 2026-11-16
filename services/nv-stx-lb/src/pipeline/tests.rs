@@ -6360,6 +6360,8 @@ struct PutSeen {
     capability: Vec<u8>,
     /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
     expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
+    /// (S3 If-None-Match) `PutTarget.if_none_match_any` (field 11) as storage received it.
+    if_none_match_any: bool,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6382,6 +6384,7 @@ fn put_script(
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.put_pin = !d.no_put_pin;
+    sc.put_if_none_match = !d.no_put_inm;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6427,6 +6430,7 @@ fn put_script(
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
                         expected_head: t.expected_head.clone(),
+                        if_none_match_any: t.if_none_match_any,
                     });
                     {
                         let mut queued = d.overwrites.lock().unwrap();
