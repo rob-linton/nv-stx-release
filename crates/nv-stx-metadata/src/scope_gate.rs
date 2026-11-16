@@ -49,6 +49,11 @@
 //! (S4.7) It also gets and range-reads its own namespace's NamespaceRoleBinding `0x43` rows, read only, for a member's
 //! `namespace.key-admin` grant; no write or delete of them.
 //!
+//! (S4.18 B4; SEAM-03 owner nv-stx5) [`ScopePurpose::BackupPolicyAdmin`] has the same shape with other own rows: its
+//! namespace's BackupPolicy `0xB0` rows of kind `0x01` only and its Destination `0x0E` rows, point gets and
+//! insert-if-absent writes, no range read; never `0xC0`, never another `0xB0` kind (coverage and key-dependency rows are
+//! the kernel's acceptance's alone).
+//!
 //! (WP-D3-19 task 2, S4.19 slice (b)) [`ScopePurpose::LimitsAdmin`] is restricted to the LimitsConfig `0x09` documents
 //! under its tenant's administrative header `01 20 01 tenant`: point gets of the grant's target document and, for a
 //! namespace target, of its tenant's (the key codec builds no other), and a compare-and-set put of the target's only.
@@ -110,16 +115,17 @@ use crate::admin_audit::{
     is_admin_audit,
 };
 use crate::authority::{
-    FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP, FAMILY_CREDENTIAL_HASH_INDEX,
-    FAMILY_IDEMPOTENCY, FAMILY_JOB, FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX,
-    FAMILY_LIMITS_CONFIG, FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE,
-    FAMILY_OBJECT_VERSION, FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT,
-    FAMILY_OUTBOX_PARTITION_HEAD, FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL,
-    FAMILY_PRINCIPAL_BY_LOGIN_NAME, FAMILY_PRODUCT_REALM, FAMILY_PUBLICATION_MARKER,
-    FAMILY_RECORD_DIRECTORY, FAMILY_SESSION, FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD,
-    FAMILY_USAGE_COUNTER_SHARD, FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError,
-    MetadataScope, OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record,
-    RecordKey, STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
+    BACKUP_KIND_POLICY, FAMILY_BACKUP_RECORD, FAMILY_BUCKET_RECORD, FAMILY_CLUSTER_BOOTSTRAP,
+    FAMILY_CREDENTIAL_HASH_INDEX, FAMILY_DESTINATION, FAMILY_IDEMPOTENCY, FAMILY_JOB,
+    FAMILY_JOB_IDEMPOTENCY_INDEX, FAMILY_JOB_QUEUE_INDEX, FAMILY_LIMITS_CONFIG,
+    FAMILY_LOCAL_CREDENTIAL, FAMILY_NAMESPACE_SECURITY_PROFILE, FAMILY_OBJECT_VERSION,
+    FAMILY_OUTBOX_CONSUMER, FAMILY_OUTBOX_EVENT, FAMILY_OUTBOX_PARTITION_HEAD,
+    FAMILY_PLUGIN_BINDING, FAMILY_POLICY_STRIPE, FAMILY_PRINCIPAL, FAMILY_PRINCIPAL_BY_LOGIN_NAME,
+    FAMILY_PRODUCT_REALM, FAMILY_PUBLICATION_MARKER, FAMILY_RECORD_DIRECTORY, FAMILY_SESSION,
+    FAMILY_TENANT_NAME_INDEX, FAMILY_TENANT_RECORD, FAMILY_USAGE_COUNTER_SHARD,
+    FAMILY_USAGE_RECONCILIATION, LimitsConfigKey, MarkerPut, MdError, MetadataScope,
+    OutboxConsumerKey, PolicyStripeKey, PrincipalKey, PublicationMarkerKey, Record, RecordKey,
+    STRIPE_SCOPE_NAMESPACE, ScopePurpose, StripeScope, TenantRecordKey, Versioned,
 };
 use crate::key::{AdminScope, DomainClass, KeyRange, ScopeHeader, read_header};
 use crate::records::cluster_session::KIND_ACCESS_TOKEN;
@@ -128,12 +134,15 @@ use crate::records::role_binding::{
     FAMILY_NAMESPACE_ROLE_BINDING, NamespaceRoleBinding, RoleBindingState,
 };
 
-/// Whether `purpose` is one of the two namespace-admin purposes built from a `NamespaceProfileGrant`: they share the
-/// owner check's exact administrative reads, the actor's own `0x0B` rows and outbox partition 0.
+/// Whether `purpose` is one of the namespace-admin purposes built from a grant (`NamespaceProfileAdmin`,
+/// `RoleBindingAdmin`, and (S4.18 B4) `BackupPolicyAdmin`): they share the owner check's exact administrative reads,
+/// the actor's own `0x0B` rows and outbox partition 0.
 fn namespace_admin(purpose: ScopePurpose) -> bool {
     matches!(
         purpose,
-        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin
+        ScopePurpose::NamespaceProfileAdmin
+            | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::BackupPolicyAdmin
     )
 }
 
@@ -173,9 +182,19 @@ pub fn restricts(purpose: ScopePurpose) -> bool {
             | ScopePurpose::AdminAudit
             | ScopePurpose::AdminAuditSeal
             | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             | ScopePurpose::ParityScrub
+    )
+}
+
+/// The grant-scoped single-namespace mutators that write insert-if-absent: `NamespaceProfileAdmin` and (S4.18 B4)
+/// `BackupPolicyAdmin`. `RoleBindingAdmin` has its own put rule (revoke by compare-and-set), so it is not one.
+fn admin_mutator(purpose: ScopePurpose) -> bool {
+    matches!(
+        purpose,
+        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::BackupPolicyAdmin
     )
 }
 
@@ -388,6 +407,16 @@ pub fn family_admitted(
             Put => matches!(family, FAMILY_RECORD_DIRECTORY | FAMILY_PUBLICATION_MARKER),
             Delete => false,
         },
+        // SEAM-03 INV-MD-02: (S4.18 B4) the namespace's own BackupPolicy 0xB0 (kind 0x01 only, `ScopeGate` narrows)
+        // and Destination 0x0E rows, point get and insert-if-absent; no range read, no delete; plus the same
+        // idempotency record and outbox emit as NamespaceProfileAdmin
+        ScopePurpose::BackupPolicyAdmin => matches!(
+            (family, op),
+            (FAMILY_BACKUP_RECORD | FAMILY_DESTINATION, Get | Put)
+                | (FAMILY_IDEMPOTENCY, Get | Put)
+                | (FAMILY_OUTBOX_EVENT, Put)
+                | (FAMILY_OUTBOX_PARTITION_HEAD, Get | Put)
+        ),
         _ => true,
     }
 }
@@ -621,10 +650,15 @@ impl ScopeGate {
         let tail = key
             .get(self.header.len().saturating_add(1)..)
             .unwrap_or_default();
+        let backup = self.purpose == ScopePurpose::BackupPolicyAdmin;
         let ok = match family {
             FAMILY_NAMESPACE_SECURITY_PROFILE => {
                 self.purpose == ScopePurpose::NamespaceProfileAdmin
             }
+            // SEAM-03 INV-MD-02: (S4.18 B4) BackupRecord kind 0x01 (BackupPolicy) only: never coverage 0x0C or a
+            // key-dependency 0x0B row, which the kernel's acceptance alone writes (SEAM-24 INV-BAK-28)
+            FAMILY_BACKUP_RECORD => backup && tail.first() == Some(&BACKUP_KIND_POLICY),
+            FAMILY_DESTINATION => backup,
             FAMILY_LIMITS_CONFIG => self.purpose == ScopePurpose::LimitsAdmin,
             // SEAM-03 INV-MD-16: (S4.7 slice 5) the namespace's own NsPolicy stripes only, never a bucket's
             FAMILY_POLICY_STRIPE => {
@@ -890,7 +924,7 @@ impl ScopeGate {
         {
             return Err(violation());
         }
-        if self.purpose == ScopePurpose::NamespaceProfileAdmin {
+        if admin_mutator(self.purpose) {
             let cas = if R::FAMILY == FAMILY_OUTBOX_PARTITION_HEAD {
                 expected.is_some()
             } else {
@@ -1031,6 +1065,7 @@ impl ScopeGate {
             | ScopePurpose::ClusterAccountLookup
             | ScopePurpose::ClusterSessionIssue
             | ScopePurpose::RoleBindingAdmin
+            | ScopePurpose::BackupPolicyAdmin
             | ScopePurpose::LimitsAdmin
             | ScopePurpose::NamespaceAuthzRead
             // (S1.18 (C)) both audit scopes are self-marked: an Administrative scope has no marker row

@@ -134,6 +134,10 @@ pub(crate) struct ClaimHost {
     /// until attached or when its journal history did not fold, and both routes then answer
     /// `ERR_DEPENDENCY_UNAVAILABLE`.
     pub(crate) observability: Option<Arc<super::observability_store::ObservabilityHost>>,
+    /// The applied desired configuration behind `GET /v1/system/config`, its export and `POST /v1/system/config/apply`
+    /// (S1.6 part 3), opened over the journal with the host; `None` when its `0x8081` history did not fold, and the
+    /// three routes then answer `ERR_DEPENDENCY_UNAVAILABLE` (never generation "0").
+    pub(crate) desired: Option<Arc<super::desired_config::DesiredConfigHost>>,
     /// The start of each built-in alert's current state behind `GET /v1/system/observability/alerts` (S4.22 S6), in
     /// memory only.
     pub(crate) alert_clock: super::alerts::AlertClock,
@@ -285,6 +289,13 @@ impl ClaimHost {
             Arc::clone(&journal),
             node,
         ));
+        // S1.6 part 3: the applied desired configuration, folded from its 0x8081 records; a damaged history leaves it
+        // unopened (SEAM-17 INV-MGT-04: its routes answer 503, never generation "0")
+        let desired =
+            super::desired_config::DesiredConfigHost::open(Arc::clone(&journal), wall_origin_ms)
+                .map_err(|e| tracing::error!(error = e, "desired config: the store did not open"))
+                .ok()
+                .map(Arc::new);
         let store = JournalBootstrapStore::open(journal, node, realm, wall_origin_ms)
             .map_err(|_| HostError::Store)?;
         let bootstrap = Bootstrap::new(store.clone(), realm);
@@ -328,6 +339,7 @@ impl ClaimHost {
                 footprint: None,
                 metrics: None,
                 observability: None,
+                desired,
                 alert_clock: super::alerts::AlertClock::default(),
                 ownership: None,
                 topology: None,

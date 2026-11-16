@@ -130,6 +130,11 @@ struct Row {
     page_bounds: Option<Bounds>,
     dev_only: bool,
     audit_code: Option<u16>,
+    /// (S4.18 B3a; SEAM-17 owner nv-stx's ruling (a), 16 November 2026) A `POST` that changes nothing: no key, no
+    /// 201/202, no `Location`, no operation, no If-Match, and a `Cache-Control: no-store` success header. Absent is
+    /// `false`.
+    #[serde(default)]
+    non_mutating: bool,
     #[serde(default)]
     request_schema: Option<String>,
     #[serde(default)]
@@ -520,14 +525,65 @@ fn validate(r: &Registry, frame: &Frame) -> Vec<String> {
         // an audit_ref, so it needs idempotency required and an audit_code; a GET is a read, never keyed
         // (idempotency not_applicable), and may carry an audit_code (a read audit). Structural, no exemption list;
         // other route classes keep their declared idempotency (SEAM-17 §3.6)
+        // (S4.18 B3a; SEAM-17 owner nv-stx's ruling (a), 16 November 2026) a non_mutating row is a POST that changes
+        // nothing: never keyed, never 201/202, no Location and no operation link, no If-Match, and its success
+        // answer documents Cache-Control: no-store. Only a POST may say it
+        if row.non_mutating {
+            let nm = format!("non_mutating {} {}", row.method, row.path_template);
+            if row.method != "POST" {
+                err(format!("{nm}: only a POST row may be non_mutating"));
+            }
+            if row.idempotency != "not_applicable" {
+                err(format!(
+                    "{nm} with idempotency {}: a non_mutating row needs idempotency not_applicable",
+                    row.idempotency
+                ));
+            }
+            if matches!(row.openapi.success.status, 201 | 202) {
+                err(format!(
+                    "{nm} with success status {}: a non_mutating row never answers 201 or 202",
+                    row.openapi.success.status
+                ));
+            }
+            if row.async_kind.is_some() {
+                err(format!(
+                    "{nm} with async_kind {:?}: a non_mutating row links no operation",
+                    row.async_kind
+                ));
+            }
+            if row.revision != "none" {
+                err(format!(
+                    "{nm} with revision {}: a non_mutating row reads no If-Match",
+                    row.revision
+                ));
+            }
+            let headers = &row.openapi.success.headers;
+            if headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("location"))
+            {
+                err(format!(
+                    "{nm}: a non_mutating row's success answer carries no Location"
+                ));
+            }
+            if !headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("cache-control") && h.description.contains("no-store")
+            }) {
+                err(format!(
+                    "{nm}: a non_mutating row's success answer needs a Cache-Control header saying no-store"
+                ));
+            }
+        }
         if row.class.kind == "product_dispatch" {
-            let mutating = row.method != "GET";
+            // a non_mutating POST's key is judged above (not_applicable, never required or optional)
+            let non_mutating_post = row.non_mutating && row.method == "POST";
+            let mutating = row.method != "GET" && !non_mutating_post;
             let want = if mutating {
                 "required"
             } else {
                 "not_applicable"
             };
-            if row.idempotency != want {
+            if row.idempotency != want && !non_mutating_post {
                 err(format!(
                     "product_dispatch: {} {} with idempotency {}: a POST, PUT, PATCH or DELETE row needs \
                      idempotency required and a GET row not_applicable",
@@ -1697,6 +1753,118 @@ mod tests {
             rows.push(ok.clone());
             assert_eq!(errs(&rows), "", "{ok}");
         }
+    }
+
+    /// S4.18 B3a (SEAM-17 owner nv-stx's ruling (a), 16 November 2026, condition 3). DENY: a non_mutating POST keyed
+    /// (required or optional); one answering 202 (or 201); one with a Location header, an async_kind or an If-Match
+    /// rule; one without the no-store Cache-Control header; a non_mutating PUT; a POST with idempotency not_applicable
+    /// and no non_mutating (the method rule stays). Each refusal names the row. ALLOW: the non_mutating POST as the
+    /// verify row declares it, and the committed registry's verify row, which generates.
+    #[test]
+    fn s418_b3a_a_non_mutating_post_is_unkeyed_synchronous_and_no_store() {
+        let nm_rule = "non_mutating POST /v1/a";
+        let idem_rule = "a POST, PUT, PATCH or DELETE row needs idempotency required and a GET row not_applicable";
+        let nm = |method: &str, idem: &str| {
+            dispatch_row_raw("ns.a.verify", method, "/v1/a", r#","role":"backup""#)
+                .replacen(r#""audit_code":null"#, r#""audit_code":7,"non_mutating":true"#, 1)
+                .replacen(
+                    r#""idempotency":"not_applicable""#,
+                    &format!(r#""idempotency":"{idem}""#),
+                    1,
+                )
+                .replacen(
+                    r#""success":{"status":200,"description":"d"}"#,
+                    r#""success":{"status":200,"description":"d","headers":[{"name":"Cache-Control","description":"no-store"}]}"#,
+                    1,
+                )
+        };
+        let ok = nm("POST", "not_applicable");
+        let deny = |why: &str, r: String, want: &str| {
+            let mut rows = good();
+            rows.push(r);
+            let e = errs(&rows);
+            assert!(e.contains(want), "{why}: {e}");
+        };
+        for idem in ["required", "optional"] {
+            deny(
+                idem,
+                nm("POST", idem),
+                "a non_mutating row needs idempotency not_applicable",
+            );
+            deny(idem, nm("POST", idem), nm_rule);
+        }
+        for status in ["201", "202"] {
+            deny(
+                status,
+                ok.replacen(r#""status":200"#, &format!(r#""status":{status}"#), 1),
+                "a non_mutating row never answers 201 or 202",
+            );
+        }
+        deny(
+            "location",
+            ok.replacen(
+                r#""headers":[{"name":"Cache-Control""#,
+                r#""headers":[{"name":"Location","description":"l"},{"name":"Cache-Control""#,
+                1,
+            ),
+            "carries no Location",
+        );
+        deny(
+            "async",
+            ok.replacen(r#""async_kind":null"#, r#""async_kind":"verify""#, 1),
+            "links no operation",
+        );
+        deny(
+            "if-match",
+            ok.replacen(
+                r#""revision":"none""#,
+                r#""revision":"if_match_required""#,
+                1,
+            ),
+            "reads no If-Match",
+        );
+        deny(
+            "no-store missing",
+            ok.replacen(
+                r#""description":"no-store""#,
+                r#""description":"private""#,
+                1,
+            ),
+            "needs a Cache-Control header saying no-store",
+        );
+        deny(
+            "put",
+            nm("PUT", "required"),
+            "only a POST row may be non_mutating",
+        );
+        // main's rule stays: a POST not_applicable without non_mutating
+        deny(
+            "plain post",
+            ok.replacen(r#","non_mutating":true"#, "", 1),
+            idem_rule,
+        );
+        // ALLOW
+        let mut rows = good();
+        rows.push(ok.clone());
+        assert_eq!(errs(&rows), "", "{ok}");
+        let registry: Value =
+            serde_json::from_str(&std::fs::read_to_string(crate::root().join(SOURCE)).unwrap())
+                .unwrap();
+        let verify = registry["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["operation"] == "namespaces.backup_policies.verify")
+            .unwrap();
+        assert_eq!(
+            (
+                &verify["method"],
+                &verify["idempotency"],
+                &verify["non_mutating"]
+            ),
+            (&json!("POST"), &json!("not_applicable"), &json!(true))
+        );
+        generate(&crate::root()).unwrap();
     }
 
     /// PRESERVE (SEAM-17 owner nv-stx, 15 November 2026): the method rule binds `product_dispatch` rows only. Builtin,

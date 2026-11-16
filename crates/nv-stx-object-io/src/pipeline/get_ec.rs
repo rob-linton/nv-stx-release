@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use nv_stx_encoded_store::store::{EncodedStore, ReadRequest, Representation, StoreScope};
 use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::ec_fragment::{EcFragment, EscrowEntry, TLV_EC_ESCROW, decode_escrow};
 use nv_stx_format::locator::decode_locator;
-use nv_stx_format::record::{RecordHeaderV1, RecordKind, Tlv};
+use nv_stx_format::record::{RecordHeaderV1, RecordKind, TLV_EC_FRAGMENT, Tlv};
 use nv_stx_types::id::{BucketId, StagingLeaseId};
 use nv_stx_types::name::ObjectKey;
 
@@ -64,8 +65,10 @@ pub(super) struct EcStripe {
     fragment_length: usize,
     members: Vec<Member>,
     coder: Arc<dyn ParityCoder>,
+    /// S4.12b C1: the data members are sealed and the parity is kind 3 with their escrow (StorageFormatVersion 2).
+    sealed: bool,
     scopes: OnceLock<Vec<Option<Arc<StoreScope>>>>,
-    rebuilt: Mutex<Option<Arc<Vec<Vec<u8>>>>>,
+    rebuilt: Mutex<Option<Arc<Rebuilt>>>,
     /// S4.12b R1a: the object the stripe belongs to, and the host's repair queue (none: nothing is offered).
     bucket: BucketId,
     key: ObjectKey,
@@ -87,6 +90,13 @@ struct Sibling {
     tlvs: Vec<Tlv>,
 }
 
+/// A stripe's `k` data fragments as stored (unpadded; a sealed stripe's are ciphertext) and, for a sealed stripe, the
+/// escrow of its data members, from a parity record that checked out against the descriptor.
+struct Rebuilt {
+    frags: Vec<Vec<u8>>,
+    escrow: Option<Vec<EscrowEntry>>,
+}
+
 /// Why a stripe a record names is not used for this GET (logged at warn; the record is then read as a plain one).
 fn unusable(stripe: &[u8], why: &'static str) {
     tracing::warn!(
@@ -106,6 +116,10 @@ impl StripeCache {
     ///
     /// # Errors
     /// A metadata failure of the snapshot ([`md`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the plan's snapshot and request, the coder, the repair queue, the record's stripe and entry, sealed"
+    )]
     pub(super) async fn stripe_of<Sn: ReadSnapshot>(
         &mut self,
         snap: &mut Sn,
@@ -114,6 +128,7 @@ impl StripeCache {
         repair: Option<&Arc<RepairQueue>>,
         sref: &StripeRef,
         entry: &RecordDirectoryEntry,
+        sealed: bool,
     ) -> Result<Option<(Arc<EcStripe>, usize)>, GetError> {
         let Ok(raw) = <[u8; 16]>::try_from(sref.stripe_id.as_slice()) else {
             unusable(&sref.stripe_id, "stripe_id is not 16 bytes");
@@ -121,6 +136,10 @@ impl StripeCache {
         };
         let index = usize::try_from(sref.member_index).map_err(|_| GetError::Internal)?;
         let stripe = match self.0.iter().find(|s| *s.stripe_id.as_bytes() == raw) {
+            Some(s) if s.sealed != sealed => {
+                unusable(&raw, "the stripe's records are not all sealed or all raw");
+                return Ok(None);
+            }
             Some(s) => Some(Arc::clone(s)),
             None => {
                 let s = read_stripe(
@@ -130,6 +149,7 @@ impl StripeCache {
                     coder,
                     repair,
                     raw,
+                    Some(sealed),
                 )
                 .await?;
                 if let Some(s) = &s {
@@ -215,6 +235,7 @@ async fn read_stripe<Sn: StripeRows>(
     coder: &Arc<dyn ParityCoder>,
     repair: Option<&Arc<RepairQueue>>,
     raw: [u8; 16],
+    sealed: Option<bool>,
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
     let Ok(stripe_id) = EcGroupId::from_bytes(raw) else {
         unusable(&raw, "stripe_id is not an EcGroupId");
@@ -257,6 +278,16 @@ async fn read_stripe<Sn: StripeRows>(
     if entries.len() != keys.len() {
         return Err(GetError::Internal);
     }
+    // S4.12b R1 fold (R1e's scrub with C1's sealed stripes): a GET knows from its version whether the stripe is sealed; the
+    // scrub reads a stripe outside any version, so the first data member's own representation says it, and every
+    // member below is still checked against that (a stripe of mixed members stays unusable)
+    let sealed = sealed.unwrap_or_else(|| {
+        entries
+            .first()
+            .and_then(Option::as_ref)
+            .and_then(|v| super::expected_from_directory(&v.record, true).ok())
+            .is_some_and(|x| super::sealed_repr(&x.facts().repr))
+    });
     let mut members = Vec::with_capacity(keys.len());
     for (i, ((m, f), (key, e))) in d
         .members
@@ -273,11 +304,19 @@ async fn read_stripe<Sn: StripeRows>(
             s.stripe_id.as_slice() == raw.as_slice()
                 && usize::try_from(s.member_index).ok() == Some(i)
         });
-        // an erasure-coded member is raw (a sealed PUT is never coded), so no opener reads it
-        let Ok(expected) = expected_from_directory(&e, false) else {
+        // a plain stripe's members are raw; a sealed stripe's data members are sealed (S4.12b C1) and its parity raw
+        let data_sealed = sealed && i < usize::from(d.k);
+        let Ok(expected) = expected_from_directory(&e, data_sealed) else {
             unusable(&raw, "a member's directory entry is unusable");
             return Ok(None);
         };
+        if super::sealed_repr(&expected.facts().repr) != data_sealed {
+            unusable(
+                &raw,
+                "a member's representation is not its stripe's (sealed data, raw parity)",
+            );
+            return Ok(None);
+        }
         let span = u64::from(m.span);
         let placement = e.placements.first();
         let locator = placement.and_then(|p| decode_locator(&p.locator).ok());
@@ -320,6 +359,7 @@ async fn read_stripe<Sn: StripeRows>(
         fragment_length: usize::try_from(d.fragment_length).map_err(|_| GetError::Internal)?,
         members,
         coder: Arc::clone(coder),
+        sealed,
         scopes: OnceLock::new(),
         rebuilt: Mutex::new(None),
         bucket,
@@ -453,7 +493,7 @@ pub(super) async fn fetch_or_rebuild<S: EncodedStore>(
     let data = stripe
         .data(store, index, Some(&win.generation), &win.live)
         .await?;
-    let bytes = data.get(index).ok_or(GetError::Internal)?;
+    let bytes = data.frags.get(index).ok_or(GetError::Internal)?;
     if own_read_failed {
         stripe.offer_repair(index, bytes);
     }
@@ -475,7 +515,7 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
     key: &ObjectKey,
     raw: [u8; 16],
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
-    read_stripe(rows, bucket, key, coder, Some(queue), raw).await
+    read_stripe(rows, bucket, key, coder, Some(queue), raw, None).await
 }
 
 /// The scrub's second half, with no metadata transaction held: every PARITY member on a pool `scopes` (the kernel's
@@ -534,6 +574,59 @@ pub(super) async fn scrub_read<S: EncodedStore>(
     let data = stripe.data(store, first, None, &live).await?;
     stripe.offer_unreadable(&data, &bad);
     Ok(bad)
+/// S4.12b C1: the read of a sealed stripe's data record. Healthy, it is read and opened as any sealed record. When that
+/// read fails recoverably, or its pool is not open here, its ciphertext is rebuilt from the stripe (each member and the
+/// result checked against the descriptor's CRC32C, as for a raw stripe), framed with the header its seal bound (the
+/// raw data-record header with the escrowed suite and TLVs, from a parity record that checked out), and opened through
+/// the same checks and opener as a stored one: the directory's facts and `payload_crc32c`, then the tag over the AAD of
+/// that header. A tampered escrow fails the open, so nothing is released (SEAM-15 INV-KEY-28).
+pub(super) async fn fetch_sealed_or_rebuild<S: EncodedStore>(
+    store: &S,
+    pool: &HostPool,
+    win: Window,
+) -> Result<Served, GetError> {
+    let Some((stripe, index)) = win.ec.clone() else {
+        return super::fetch_sealed(store, pool, win).await;
+    };
+    if !win.degraded {
+        match super::fetch_sealed(store, pool, win.clone()).await {
+            Ok(s) => return Ok(s),
+            Err(e) if recoverable(&e) => tracing::warn!(
+                stripe = ?stripe.stripe_id,
+                member = index,
+                "io.get: a sealed erasure-coded record's read failed; it is rebuilt from its stripe"
+            ),
+            Err(e) => return Err(e),
+        }
+    }
+    let data = stripe
+        .data(store, index, &win.generation, &win.live)
+        .await?;
+    let escrow = data
+        .escrow
+        .as_ref()
+        .and_then(|e| e.get(index))
+        .ok_or_else(|| {
+            reported(
+                GetError::Integrity(Integrity::Stripe),
+                &win.generation,
+                Some(&win.expected.facts().record_id),
+            )
+        })?;
+    let mut bytes = data.frags.get(index).ok_or(GetError::Internal)?.clone();
+    let mut header = super::super::put::data_header(
+        stripe.tenant,
+        stripe.namespace,
+        win.expected.facts().security_domain,
+        escrow.record_id,
+        u64::try_from(bytes.len()).map_err(|_| GetError::Internal)?,
+        escrow.tlvs.clone(),
+    );
+    header.encryption_code = escrow.encryption_code;
+    header.encryption_version = escrow.encryption_version;
+    let out = super::open_sealed(pool, &win, &header, &mut bytes);
+    super::wipe(&mut bytes);
+    out
 }
 
 impl EcStripe {
@@ -545,6 +638,16 @@ impl EcStripe {
         let Some(queue) = &self.repair else {
             return;
         };
+        // S4.12b C1 merge: a sealed member's header is its own (its escrowed suite and TLVs), never a sibling's, so R1a
+        // repairs raw stripes only; a sealed stripe's member is not offered (logged) until sealed repair is built
+        if self.sealed {
+            tracing::warn!(
+                stripe = ?self.stripe_id,
+                member = index,
+                "io.get: a sealed stripe's lost data member is not offered for repair (raw stripes only)"
+            );
+            return;
+        }
         let (Some(member), Ok(member_index)) = (self.members.get(index), u32::try_from(index))
         else {
             return;
@@ -627,7 +730,7 @@ impl EcStripe {
         // the GET's pinned generation, for the integrity report only (`None`: the scrub, which reads no version)
         generation: Option<&InternalGenerationId>,
         live: &std::sync::atomic::AtomicBool,
-    ) -> Result<Arc<Vec<Vec<u8>>>, GetError> {
+    ) -> Result<Arc<Rebuilt>, GetError> {
         if let Some(d) = self.rebuilt.lock().map_err(|_| GetError::Internal)?.clone() {
             return Ok(d);
         }
@@ -656,6 +759,7 @@ impl EcStripe {
         // S4.12b R1b: the members whose own read failed here (bound on this node, not a pool absent: that is R1d's)
         let mut unreadable = Vec::new();
         let mut have = 0usize;
+        let mut escrow: Option<Vec<EscrowEntry>> = None;
         for (i, (member, scope)) in self.members.iter().zip(scopes).enumerate() {
             if have == k {
                 break;
@@ -671,9 +775,12 @@ impl EcStripe {
             if !live.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(GetError::Backpressure);
             }
-            match read_member(store, scope, member).await {
-                Some((mut b, h)) => {
+            match read_member(store, scope, member, self, i).await {
+                Some((mut b, h, e)) => {
                     self.keep_sibling(i, &h);
+                    if escrow.is_none() {
+                        escrow = e;
+                    }
                     // a data fragment is zero-padded to the fragment length for the computation (SEAM-04 §3.12)
                     b.resize(self.fragment_length, 0);
                     if let Some(slot) = frags.get_mut(i) {
@@ -687,7 +794,8 @@ impl EcStripe {
                 }
             }
         }
-        if have < k || n > 64 {
+        // a sealed stripe's member opens only with its escrow: rebuilding a data member reads at least one parity record
+        if have < k || n > 64 || (self.sealed && escrow.is_none()) {
             return Err(fail(&missing));
         }
         // the members read are lent to the coder (S4.12 slice 2: no staging copy, SEAM-16 §3.19.4), named by `present`
@@ -728,7 +836,7 @@ impl EcStripe {
             "io.get: an erasure-coded record rebuilt from its stripe"
         );
         self.offer_unreadable(&out, &unreadable);
-        let out = Arc::new(out);
+        let out = Arc::new(Rebuilt { frags: out, escrow });
         *self.rebuilt.lock().map_err(|_| GetError::Internal)? = Some(Arc::clone(&out));
         Ok(out)
     }
@@ -798,42 +906,78 @@ impl EcStripe {
     }
 }
 
-/// Whether a member read is the member its descriptor names: a kind-1 record (never kind-3 parity, S4.12b C0) with
-/// the member's record ID, span and descriptor CRC32C.
+/// Whether a member read is the member its descriptor names: a record of the member's `kind` (kind 1, or a sealed
+/// stripe's kind-3 parity; a raw stripe never holds kind 3, S4.12b C0) with the member's record ID, span and descriptor
+/// CRC32C.
 fn member_matches(
-    h: &nv_stx_format::record::RecordHeaderV1,
+    h: &RecordHeaderV1,
+    kind: RecordKind,
     record_id: &[u8; 16],
     span: usize,
     crc: u32,
     payload: &[u8],
 ) -> bool {
-    h.kind != RecordKind::EcFragment
-        && h.record_id == *record_id
-        && payload.len() == span
-        && crc32c(payload) == crc
+    h.kind == kind && h.record_id == *record_id && payload.len() == span && crc32c(payload) == crc
 }
 
-/// One member read whole under its own scope, checked against its identity, span and descriptor CRC32C; `None`
-/// (logged) when it is unusable.
+/// S4.12b C1: a sealed stripe's parity record `index`, checked against its stripe: its EC_FRAGMENT names this stripe,
+/// shape and index, and its EC_ESCROW holds exactly the stripe's data members, in member order. Returns the escrow;
+/// `None` when the record does not check out (it is then not used).
+fn parity_escrow(h: &RecordHeaderV1, stripe: &EcStripe, index: usize) -> Option<Vec<EscrowEntry>> {
+    let value = |typ| {
+        h.tlvs
+            .iter()
+            .find(|t| t.typ == typ)
+            .map(|t| t.value.as_slice())
+    };
+    let f = EcFragment::decode(value(TLV_EC_FRAGMENT)?).ok()?;
+    let fragment_length = u64::try_from(stripe.fragment_length).ok()?;
+    if f.stripe_id != *stripe.stripe_id.as_bytes()
+        || f.k != stripe.k
+        || f.m != stripe.m
+        || usize::from(f.fragment_index) != index
+        || f.fragment_length != fragment_length
+        || h.tenant != stripe.tenant
+        || h.namespace != stripe.namespace
+    {
+        return None;
+    }
+    let escrow = decode_escrow(value(TLV_EC_ESCROW)?).ok()?;
+    let k = usize::from(stripe.k);
+    // the escrow is the stripe's own data members, in order (the open still authenticates every escrowed byte)
+    (escrow.len() == k
+        && escrow
+            .iter()
+            .zip(&stripe.members)
+            .all(|(e, m)| e.record_id == *m.req.record_id.as_bytes()))
+    .then_some(escrow)
+}
+
+/// One member read whole under its own scope, checked against its identity, kind, span and descriptor CRC32C, with a
+/// sealed stripe's parity also checked against its stripe ([`parity_escrow`]); `None` (logged) when it is unusable.
+/// Returns its stored bytes and, for a sealed stripe's parity, the escrow it carries.
 async fn read_member<S: EncodedStore>(
     store: &S,
     scope: &StoreScope,
     member: &Member,
-) -> Option<(Vec<u8>, RecordHeaderV1)> {
+    stripe: &EcStripe,
+    index: usize,
+) -> Option<(Vec<u8>, RecordHeaderV1, Option<Vec<EscrowEntry>>)> {
     let mut buf = vec![0u8; member.span];
+    // S4.12b C1: a sealed stripe's parity is kind 3 (StorageFormatVersion 2); every other member is kind 1
+    let parity3 = stripe.sealed && index >= usize::from(stripe.k);
+    let kind = if parity3 {
+        RecordKind::EcFragment
+    } else {
+        RecordKind::DataChunk
+    };
     match store.read_record(scope, member.req, &mut buf).await {
         Ok(rec) => {
-            // S4.12b C0: a kind-3 parity record (a sealed stripe's, StorageFormatVersion 2) is read only by the sealed-EC
-            // path (C1); this build refuses it as a member, so a stripe holding one is rebuilt from the others or fails
-            if rec.header.kind == RecordKind::EcFragment {
-                tracing::warn!(
-                    record = ?member.req.record_id,
-                    "io.get: a stripe member is a kind-3 parity record, read only by the sealed-EC path; it is not used"
-                );
-                return None;
-            }
+            // S4.12b C0: a kind-3 record is a member only as a sealed stripe's parity; anywhere else it is not used, so
+            // the stripe is rebuilt from the others or fails
             if !member_matches(
                 &rec.header,
+                kind,
                 member.req.record_id.as_bytes(),
                 member.span,
                 member.crc,
@@ -841,11 +985,24 @@ async fn read_member<S: EncodedStore>(
             ) {
                 tracing::warn!(
                     record = ?member.req.record_id,
-                    "io.get: a stripe member failed its descriptor check; it is not used"
+                    kind = ?rec.header.kind,
+                    "io.get: a stripe member failed its descriptor check (identity, kind, span or CRC); it is not used"
                 );
                 return None;
             }
-            Some((rec.payload.to_vec(), rec.header))
+            let escrow = if parity3 {
+                let Some(e) = parity_escrow(&rec.header, stripe, index) else {
+                    tracing::warn!(
+                        record = ?member.req.record_id,
+                        "io.get: a sealed stripe's parity record does not name its stripe or its data members; it is not used"
+                    );
+                    return None;
+                };
+                Some(e)
+            } else {
+                None
+            };
+            Some((rec.payload.to_vec(), rec.header, escrow))
         }
         Err(e) => {
             tracing::warn!(
@@ -1021,43 +1178,31 @@ mod tests {
         }
     }
 
-    /// S4.12b C0. ALLOW: a kind-1 member with its descriptor's record ID, span and CRC is used. DENY: the same bytes in
-    /// a kind-3 parity record are never used as a member by this build (the sealed-EC path, C1, reads those), nor is a
+    /// S4.12b C0/C1. ALLOW: a member of the expected kind with its descriptor's record ID, span and CRC is used: kind 1
+    /// for data (and a raw stripe's parity), kind 3 for a sealed stripe's parity. DENY: a kind-3 record where kind 1 is
+    /// expected (a raw stripe never uses one), a kind-1 record where a sealed stripe's kind-3 parity is expected, and a
     /// member whose ID, span or CRC differs.
     #[test]
-    fn a_kind_3_parity_record_is_never_a_member_here() {
+    fn a_member_is_used_only_with_its_kind_identity_span_and_crc() {
         let p = [7u8; 8];
         let crc = crc32c(&p);
+        let (data, parity) = (RecordKind::DataChunk, RecordKind::EcFragment);
+        assert!(member_matches(&header(data), data, &[4; 16], 8, crc, &p));
         assert!(member_matches(
-            &header(RecordKind::DataChunk),
+            &header(parity),
+            parity,
             &[4; 16],
             8,
             crc,
             &p
         ));
+        assert!(!member_matches(&header(parity), data, &[4; 16], 8, crc, &p));
+        assert!(!member_matches(&header(data), parity, &[4; 16], 8, crc, &p));
+        assert!(!member_matches(&header(data), data, &[9; 16], 8, crc, &p));
+        assert!(!member_matches(&header(data), data, &[4; 16], 9, crc, &p));
         assert!(!member_matches(
-            &header(RecordKind::EcFragment),
-            &[4; 16],
-            8,
-            crc,
-            &p
-        ));
-        assert!(!member_matches(
-            &header(RecordKind::DataChunk),
-            &[9; 16],
-            8,
-            crc,
-            &p
-        ));
-        assert!(!member_matches(
-            &header(RecordKind::DataChunk),
-            &[4; 16],
-            9,
-            crc,
-            &p
-        ));
-        assert!(!member_matches(
-            &header(RecordKind::DataChunk),
+            &header(data),
+            data,
             &[4; 16],
             8,
             crc ^ 1,

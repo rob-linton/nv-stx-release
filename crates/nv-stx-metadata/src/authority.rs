@@ -16,7 +16,7 @@ use core::future::Future;
 
 use nv_stx_errors::{Deadline, NvStxError, md};
 use nv_stx_types::context::{
-    ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
+    BackupPolicyGrant, ClusterAccountLookupGrant, ClusterBootstrapGrant, ClusterSessionIssueGrant,
     ClusterSessionReadGrant, LimitsAdminGrant, NamespaceAdminOp, NamespaceAuthzReadGrant,
     NamespaceProfileGrant, OperationCode, OutboxScanGrant, OutboxScanPass, RequestContext,
 };
@@ -291,6 +291,13 @@ pub enum ScopePurpose {
     /// scope) rows only; every range read, write, delete, other family, namespace or staging key is
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
     ClusterSessionRead = 18,
+    /// (S4.18 B4; SEAM-03 owner nv-stx5, one purpose per mutator, numbers 19-22 held by nv-stx6 and nv-stx3) One
+    /// relayed `metadata.backup_policy.create` under a kernel-minted [`BackupPolicyGrant`]
+    /// ([`MetadataScope::for_backup_policy`]): its own namespace's BackupPolicy `0xB0` kind `0x01` and Destination
+    /// `0x0E` rows, point gets and insert-if-absent writes only, plus the mutation's own idempotency record, its outbox
+    /// partition 0 emit and the owner check's two exact administrative point gets, as `NamespaceProfileAdmin`; every
+    /// other family, kind, overwrite, delete and range read is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]).
+    BackupPolicyAdmin = 23,
     // 19 is held for nv-stx7's purpose (nv-stx5's numbering, 13 November 2026); never take it here
     /// (S1.18 cluster session issuer; nv-stx5's SEAM-03 ruling Q2 of 13 November 2026: a new purpose, never a widened
     /// `ClusterSessionRead`) One `internal.auz.account_lookup` dispatch's read-only lookup under a kernel-minted
@@ -1109,6 +1116,52 @@ impl MetadataScope {
         scope.self_marked = Some(commit);
         scope.profile_actor = Some(actor);
         scope
+    }
+
+    /// (S4.18 B4) The `BackupPolicyAdmin` scope of a kernel-minted [`BackupPolicyGrant`] (consumed: one grant, one
+    /// scope), built as [`MetadataScope::for_namespace_profile`] builds its own: the grant's tenant, namespace, epoch
+    /// and deadline, no principal, `commit` its reconcile identity (self-marked), and `actor` (the dispatch's
+    /// principal, which the agent derived from the authenticated session) narrowing only which `0x0B` rows and which
+    /// administrative `0x04` row the scope reaches. The store admits under it only what
+    /// [`ScopePurpose::BackupPolicyAdmin`] names ([`crate::scope_gate`]).
+    // SEAM-03 INV-MD-02: built only from verified authority (the kernel's grant), never from a request field
+    pub fn for_backup_policy(
+        grant: BackupPolicyGrant,
+        commit: CommitId,
+        actor: PrincipalId,
+    ) -> Self {
+        let s = grant.scope();
+        let mut scope = Self::build(
+            ScopeParts {
+                tenant: s.tenant,
+                namespace: s.namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: grant.namespace_epoch(),
+                deadline: grant.deadline(),
+            },
+            ScopePurpose::BackupPolicyAdmin,
+            None,
+        );
+        scope.self_marked = Some(commit);
+        scope.profile_actor = Some(actor);
+        scope
+    }
+
+    /// (S4.18 B4) A test `BackupPolicyAdmin` scope that no kernel minted, as [`MetadataScope::for_backup_policy`]
+    /// builds one from a grant. `test-doubles` only, like [`MetadataScope::for_test`].
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_backup_policy_as(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: PrincipalId,
+    ) -> Self {
+        let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
+        s.purpose = ScopePurpose::BackupPolicyAdmin;
+        s
     }
 
     /// (S4.7 slice 5; nv-stx5's SEAM-03 ruling of 14 November 2026) The `RoleBindingAdmin` scope (purpose 26) of a
@@ -2559,7 +2612,65 @@ impl ReadSetKey for BackupKeyDependencyKey {
     }
 }
 
-read_set_key!(BackupCoverageKey, BackupKeyDependencyKey);
+/// BackupRecord kind `0x01` BackupPolicy (SEAM-24 §3.3, §3.5.1; S4.18 B4).
+pub const BACKUP_KIND_POLICY: u8 = 0x01;
+
+/// BackupPolicy key (SEAM-24 §3.3): `(kind 0x01, id = policy_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupPolicyKey {
+    pub policy: nv_stx_types::id::BackupPolicyId,
+}
+
+impl ReadSetKey for BackupPolicyKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_POLICY).id(self.policy.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey);
+
+impl Record for crate::records::backup_policy::BackupPolicy {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::backup_policy::BACKUP_POLICY_SCHEMA_VERSION;
+    type Key = BackupPolicyKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::backup_policy::BACKUP_POLICY_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<BackupPolicyKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the policy it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::backup_policy::BackupPolicy {
+    fn own_key(&self) -> Result<BackupPolicyKey, MdError> {
+        let id: [u8; 16] = self
+            .policy_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("policy_id is not 16 bytes"))?;
+        Ok(BackupPolicyKey {
+            policy: nv_stx_types::id::BackupPolicyId::from_bytes(id)
+                .map_err(|_| MdCodecError::ValueMalformed("policy_id is not a BackupPolicyId"))?,
+        })
+    }
+}
 
 impl Record for backup::BackupCoverage {
     const DOMAIN: DomainClass = DomainClass::Namespace;
@@ -2679,10 +2790,13 @@ pub const FAMILY_TENANT_RECORD: u8 = 0x01;
 /// Whether `scope` is a `NamespaceProfileAdmin` scope of `tenant` (KMS 2e (ii-a2); nv-stx5's grant widening of 14
 /// November 2026): the scopes that read their own tenant's TenantRecord `0x01` and their own actor's Principal `0x04`.
 /// (S4.7 slice 5) A `RoleBindingAdmin` scope is the same kind of namespace-admin scope and reads the same rows, plus
-/// its subject's `0x04`. (WP-D3-19 task 2) A `LimitsAdmin` scope of either target runs the same owner check.
+/// its subject's `0x04`. (S4.18 B4) A `BackupPolicyAdmin` scope makes the same owner check, so it builds the same two
+/// keys. (WP-D3-19 task 2) A `LimitsAdmin` scope of either target runs the same owner check.
 fn profile_admin_of(scope: &MetadataScope, tenant: &TenantId) -> bool {
     let shape = match scope.purpose {
-        ScopePurpose::NamespaceProfileAdmin | ScopePurpose::RoleBindingAdmin => {
+        ScopePurpose::NamespaceProfileAdmin
+        | ScopePurpose::RoleBindingAdmin
+        | ScopePurpose::BackupPolicyAdmin => {
             scope.domain == DomainClass::Namespace && scope.namespace.is_some()
         }
         // (WP-D3-19 task 2, XO ruling of 14 November 2026) either target: a namespace's scope, or the tenant's own
@@ -3309,6 +3423,64 @@ impl crate::records::destination_grant::DestinationGrant {
                 MdCodecError::ValueMalformed("grant_id is not a DestinationGrantId")
             })?,
         })
+    }
+}
+
+/// The Destination family tag (§3.4.4 `0x0E`; SEAM-16 §3.8, §3.24; S4.18 B3a).
+pub const FAMILY_DESTINATION: u8 = 0x0E;
+
+/// Destination `0x0E` key (§3.4.4): `(dest_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestinationKey {
+    /// The destination ID (`id128`).
+    pub dest_id: [u8; 16],
+}
+
+impl ReadSetKey for DestinationKey {
+    const FAMILY: u8 = FAMILY_DESTINATION;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(&self.dest_id)?;
+        Ok(())
+    }
+}
+
+read_set_key!(DestinationKey);
+
+impl Record for crate::records::destination::Destination {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_DESTINATION;
+    const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::destination::DESTINATION_SCHEMA_VERSION;
+    type Key = DestinationKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::destination::DESTINATION_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<DestinationKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the destination it is stored under; a row naming another is refused
+        Ok(Some(self.own_key()?))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+        Ok(Some(self.own_key()?.encode_in(ns)?))
+    }
+}
+
+impl crate::records::destination::Destination {
+    fn own_key(&self) -> Result<DestinationKey, MdError> {
+        let dest_id: [u8; 16] = self
+            .dest_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| MdCodecError::ValueMalformed("dest_id is not 16 bytes"))?;
+        Ok(DestinationKey { dest_id })
     }
 }
 
