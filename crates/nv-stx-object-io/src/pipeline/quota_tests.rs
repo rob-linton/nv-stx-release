@@ -387,6 +387,149 @@ fn f7_an_abandoned_reservation_carries_an_expiry_past_its_puts_deadline() {
     );
 }
 
+/// The stored reservation `id` of `bucket`.
+fn reservation_record(
+    md: &Mem,
+    ctx: &RequestContext,
+    bucket: BucketId,
+    id: [u8; 16],
+) -> QuotaReservation {
+    read::<QuotaReservation>(
+        md,
+        ctx,
+        &QuotaReservationKey {
+            bucket,
+            reservation: ReservationId::from_bytes(id).unwrap(),
+        },
+    )
+    .unwrap()
+    .record
+}
+
+/// Sets the double's TSO to `ms` physical milliseconds.
+fn at_tso(md: &Mem, ms: u64) {
+    md.0.lock().unwrap().tso_ms = ms;
+}
+
+/// One storage sweep pass over `ctx`'s namespace, under the reclaimer's maintenance scope, each release's marker a
+/// fresh CommitId.
+fn sweep(md: &Mem, ctx: &RequestContext) -> Swept {
+    let mut n = 0u8;
+    block_on(sweep_expired(
+        md,
+        &MetadataScope::for_maintenance(ctx, ctx.deadline()),
+        move || {
+            n += 1;
+            Ok(txn_commit([0x5A; 16], n))
+        },
+    ))
+    .unwrap()
+}
+
+/// S3.4 / SEAM-21 F7, the fix of the red test above: the abandoned reservation (its PUT killed after W1, the process
+/// restarted: only the store remains) is kept while it could still be live, and the first sweep at or past its expiry
+/// releases it: the shard's `reserved` back to 0, the record deleted. Were its PUT somehow still publishing, G10 refuses
+/// it `ADM_RESERVATION_FENCED` with nothing published, so its bytes are never counted twice; and the freed room is
+/// usable: a 100-byte PUT now fits the `Max(100)` bucket.
+#[test]
+fn f7_an_abandoned_reservation_is_released_once_expired_and_its_put_is_fenced() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 1_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let r = reservation_record(&md, &ctx, b, RES);
+    assert_eq!(
+        r.created_tso_ms, 1_000_000,
+        "the reserving transaction's TSO"
+    );
+    assert!(r.expires_tso_ms >= r.created_tso_ms + RESERVATION_GRACE_MS);
+    // the PUT dies; a restart keeps only the store. Before the expiry nothing is released
+    at_tso(&md, r.expires_tso_ms - 1);
+    assert_eq!(sweep(&md, &ctx).released, 0);
+    assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    at_tso(&md, r.expires_tso_ms);
+    let s = sweep(&md, &ctx);
+    assert_eq!((s.scanned, s.released, s.bytes), (1, 1, 60));
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((0, 0)),
+        "the abandoned bytes no longer count"
+    );
+    assert!(!reservation(&md, &ctx, b, RES));
+    assert_eq!(
+        sweep(&md, &ctx),
+        Swept::default(),
+        "nothing left to release"
+    );
+    // never counted twice: the swept PUT cannot publish on the released reservation
+    assert_eq!(
+        publish(&md, &ctx, &c, q).unwrap_err().code(),
+        adm::ADM_RESERVATION_FENCED
+    );
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_none());
+    assert_eq!(shard(&md, &ctx, b), Some((0, 0)));
+    // the room is usable again, with no operator
+    put(&md, &ctx, &case_at(0x12, b"other", 100), [0x52; 16]);
+    assert_eq!(shard(&md, &ctx, b), Some((100, 0)));
+}
+
+/// F7: a live long PUT keeps its reservation. While it streams (its expiry is past its deadline by the grace), every
+/// sweep leaves it; it publishes on it (committed 60, reserved 0, the record deleted by E8), and a sweep after the expiry
+/// finds nothing to release, so the committed bytes are never freed.
+#[test]
+fn f7_a_live_long_put_keeps_its_reservation_until_it_publishes() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 5_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    let q = w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let r = reservation_record(&md, &ctx, b, RES);
+    for t in [
+        r.created_tso_ms,
+        r.created_tso_ms + RESERVATION_GRACE_MS / 2,
+        r.expires_tso_ms - 1,
+    ] {
+        at_tso(&md, t);
+        assert_eq!(sweep(&md, &ctx).released, 0, "kept at TSO {t}");
+        assert!(reservation(&md, &ctx, b, RES));
+        assert_eq!(shard(&md, &ctx, b), Some((0, 60)));
+    }
+    publish(&md, &ctx, &c, q).unwrap();
+    assert_eq!(shard(&md, &ctx, b), Some((60, 0)));
+    assert!(!reservation(&md, &ctx, b, RES));
+    at_tso(&md, r.expires_tso_ms + 1);
+    assert_eq!(sweep(&md, &ctx), Swept::default());
+    assert_eq!(
+        shard(&md, &ctx, b),
+        Some((60, 0)),
+        "committed bytes are never freed"
+    );
+}
+
+/// F7: a reservation written before expiries (`created_tso_ms` and `expires_tso_ms` 0, as main wrote every one) is
+/// released by the first sweep, so the stale reservations already stored clear with no operator.
+#[test]
+fn f7_a_reservation_written_before_expiries_is_released() {
+    let (md, ctx, b) = limited(100);
+    at_tso(&md, 7_000_000);
+    let c = Case::new(0x11, 0x61, &[60]);
+    w1(&md, &ctx, &c, RES, 0, false).unwrap();
+    let mut r = reservation_record(&md, &ctx, b, RES);
+    r.created_tso_ms = 0;
+    r.expires_tso_ms = 0;
+    let mut body = Vec::new();
+    r.encode_body(&mut body).unwrap();
+    let k = QuotaReservationKey {
+        bucket: b,
+        reservation: ReservationId::from_bytes(RES).unwrap(),
+    }
+    .encode(&scope(&ctx))
+    .unwrap();
+    md.0.lock().unwrap().rows.insert(k, (body, 9));
+    assert_eq!(sweep(&md, &ctx).released, 1);
+    assert_eq!(shard(&md, &ctx, b), Some((0, 0)));
+    assert!(!reservation(&md, &ctx, b, RES));
+}
+
 /// Crash + replay counts once: an in-process admission published (committed = L); the replay of the same commit is
 /// refused before E8 (its version exists) and the shard stays at L. Under the limit, local and durable admissions both
 /// commit and Σ committed = Σ lengths.
