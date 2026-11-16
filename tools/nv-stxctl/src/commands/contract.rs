@@ -264,21 +264,6 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
-        "namespaces.observability.racks.read",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
-         slice 1)",
-    ),
-    allow(
-        Registry,
-        "namespaces.observability.racks.stream",
-        ApiCallOnly,
-        Some("a later slice"),
-        "reachable through `api call` only; an SSE stream, its nv-stxctl command comes in a later slice",
-    ),
-    allow(
-        Registry,
         "namespaces.observability.racks.sessions.create",
         ApiCallOnly,
         Some("a later slice"),
