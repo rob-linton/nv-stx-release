@@ -2034,14 +2034,14 @@ impl XfsStore {
         scope.ops.check(StoreOps::RECLAIM)?;
         let owner = self.recovery_owner(scope, segment_id)?;
         let id = self.ids.segment_id()?;
-        Ok(crate::lane::seal_torn_segment(
+        crate::lane::seal_torn_segment(
             self.root.as_fd(),
             segment_id,
             &owner,
             cut,
             self.reg.as_ref(),
             id,
-        )?)
+        )
     }
 
     /// (S4.3, WP-D3-03 task 2) [`EncodedStore::relocate`], synchronously.
