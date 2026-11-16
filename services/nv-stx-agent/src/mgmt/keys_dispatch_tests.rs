@@ -151,6 +151,7 @@ fn run(
         if_match: Ok(None),
         idempotency_key: Ok(None),
         body: &[],
+        query: None,
     };
     let rid = RequestId::from_bytes([0x16; 16]).unwrap();
     let out = d.run(

@@ -222,6 +222,7 @@ impl RacksDispatch {
             // the agent has no wall clock (XO ruling TT-A1): CP-020's session deadline bounds it
             deadline_unix_ms: DEADLINE_NO_WALL_CLOCK,
             principal_state_generation: permit.principal_state_generation(),
+            query: Vec::new(),
             // field 13 (S4.18 B4 step 7) states a development epoch for CP-005's dev-only destinations; CP-020 reads none
             development_epoch: 0,
             kms_admin: None,

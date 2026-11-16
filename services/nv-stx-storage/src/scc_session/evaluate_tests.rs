@@ -624,3 +624,7 @@ mod s414 {
         assert_ne!(resp.status, 200);
     }
 }
+// S5.8 slice 1 part J: a bed-seeded system principal logs in and is decided here (the seed is bed-only)
+#[cfg(feature = "bed-config-source")]
+#[path = "bed_login_tests.rs"]
+mod bed_login_tests;

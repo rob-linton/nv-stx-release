@@ -13,6 +13,18 @@
 //! - **The agent's check.** [`decode_result`] refuses anything it cannot read whole; [`Answer::checked`] compares the
 //!   echo with the request it sent, and any mismatch is [`EchoMismatch`] (the caller answers `ERR_INTERNAL`, never an
 //!   allow). Only [`Answer::Allow`] permits anything.
+//! - **The System target** (S5.8 slice 1, SEAM-14 part I; nv-stx7's owner ruling of 15 November 2026). Additive:
+//!   `AuthzTarget` field 3 carries the cluster ID of a `[System]` target ([`SystemEvaluateRequest`],
+//!   [`encode_system_request`]). A target with both a namespace field and the system field set, or neither, is
+//!   [`Malformed`]: [`decode_request`] (namespace only) refuses a system field, and [`decode_any_request`] reads either
+//!   kind. The result echoes the request (echo field 7, the cluster ID); a System `ALLOW` carries the decision's
+//!   generation token, the read's snapshot TSO (echo field 8) and the facts digest (field 9), never a policy generation:
+//!   no System policy stripe exists yet (nv-stx5's SEAM-03 STALE ruling), so a System decision is valid for its
+//!   snapshot, and a cached one is STALE past the evaluate cache bound or when a newer digest is presented.
+//!   [`decode_system_result`] and [`SystemDecoded::checked`] are the agent's side; [`decode_result`] refuses any echo
+//!   carrying a System field, so neither answer ever reads as the other. On the System target `CONCEALED` is every
+//!   "no" (the agent renders it 403 `AUZ_DENIED`: the cluster's system scope always exists, so nothing is concealed);
+//!   `DENIED` stays reserved.
 //!
 //! Nothing here logs.
 
@@ -20,7 +32,7 @@ use core::fmt;
 
 use nv_stx_types::action::ActionId;
 use nv_stx_types::generation::PrincipalStateGeneration;
-use nv_stx_types::id::{CredentialId, NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{ClusterId, CredentialId, NamespaceId, PrincipalId, TenantId};
 use prost::Message as _;
 
 /// The dispatch operation.
@@ -76,6 +88,9 @@ pub struct AuthzTargetWire {
     pub tenant_id: Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
     pub namespace_id: Vec<u8>,
+    /// (S5.8 slice 1) The `[System]` target's cluster ID, 16 B; empty on a namespace target.
+    #[prost(bytes = "vec", tag = "3")]
+    pub system_cluster_id: Vec<u8>,
 }
 
 /// `AuthzEvaluateOutcome`.
@@ -121,6 +136,15 @@ pub struct AuthzEvaluateEcho {
     pub namespace_id: Vec<u8>,
     #[prost(uint64, tag = "6")]
     pub policy_generation: u64,
+    /// (S5.8 slice 1) The `[System]` target's cluster ID echoed; empty on a namespace answer.
+    #[prost(bytes = "vec", tag = "7")]
+    pub system_cluster_id: Vec<u8>,
+    /// (S5.8 slice 1) A System `ALLOW`'s snapshot TSO (>= 1); 0 otherwise.
+    #[prost(uint64, tag = "8")]
+    pub snapshot_ts: u64,
+    /// (S5.8 slice 1) A System `ALLOW`'s facts digest, 32 B; empty otherwise.
+    #[prost(bytes = "vec", tag = "9")]
+    pub facts_digest: Vec<u8>,
 }
 
 /// One evaluate request, typed. The agent builds it from the verified session and the matched path only.
@@ -195,6 +219,7 @@ pub fn encode_request(r: &EvaluateRequest) -> Vec<u8> {
         target: Some(AuthzTargetWire {
             tenant_id: r.tenant.as_bytes().to_vec(),
             namespace_id: r.namespace.as_bytes().to_vec(),
+            system_cluster_id: Vec::new(),
         }),
         kms_op: r.kms_op.map(|k| AuthzKmsOp {
             op: u32::from(k.op),
@@ -209,14 +234,24 @@ pub fn encode_request(r: &EvaluateRequest) -> Vec<u8> {
 ///
 /// # Errors
 /// [`Malformed`]: over [`MAX_BODY`], not a protobuf `AuthzEvaluateRequest`, a missing principal or target, an ID that
-/// is not 16 bytes or not of its kind, a zero `state_generation`, or an action that is not an `ActionId`.
+/// is not 16 bytes or not of its kind, a zero `state_generation`, an action that is not an `ActionId`, or (S5.8 slice
+/// 1) a target that also carries the system field.
 pub fn decode_request(body: &[u8]) -> Result<EvaluateRequest, Malformed> {
     if body.len() > MAX_BODY {
         return Err(Malformed);
     }
     let r = AuthzEvaluateRequest::decode(body).map_err(|_| Malformed)?;
+    namespace_request(r)
+}
+
+/// The namespace request `r` carries (its target has no system field).
+fn namespace_request(r: AuthzEvaluateRequest) -> Result<EvaluateRequest, Malformed> {
     let p = r.principal.ok_or(Malformed)?;
     let t = r.target.ok_or(Malformed)?;
+    // (S5.8 slice 1, nv-stx7's ruling) a target naming a namespace and the system scope is malformed
+    if !t.system_cluster_id.is_empty() {
+        return Err(Malformed);
+    }
     let request_id = id16(&r.request_id)?;
     if request_id == [0; 16] {
         return Err(Malformed);
@@ -244,6 +279,89 @@ fn decode_kms_op(k: &AuthzKmsOp) -> Result<KmsOp, Malformed> {
         op_digest: <[u8; 32]>::try_from(k.op_body_digest.as_slice()).map_err(|_| Malformed)?,
         session_id: CredentialId::from_bytes(id16(&k.session_id)?).map_err(|_| Malformed)?,
     })
+}
+
+/// (S5.8 slice 1, SEAM-14 part I) One evaluate request over the cluster's `[System]` target, typed. The agent builds it
+/// from the verified cluster session (`Audience::ClusterMgmt`'s cluster) only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemEvaluateRequest {
+    /// The dispatch's request ID (never zero).
+    pub request_id: [u8; 16],
+    /// The verified session's principal.
+    pub principal: PrincipalId,
+    /// The `state_generation` the session was verified at.
+    pub principal_state_generation: PrincipalStateGeneration,
+    /// The action asked.
+    pub action: ActionId,
+    /// The `[System]` target's cluster: the accepting listener's cluster authority.
+    pub cluster: ClusterId,
+}
+
+/// (S5.8 slice 1) One decoded request, either target kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnyRequest {
+    /// `[tenant, namespace]`.
+    Namespace(EvaluateRequest),
+    /// `[System(cluster)]`.
+    System(SystemEvaluateRequest),
+}
+
+/// (S5.8 slice 1) The System request's body bytes: target field 3 only.
+#[must_use]
+pub fn encode_system_request(r: &SystemEvaluateRequest) -> Vec<u8> {
+    AuthzEvaluateRequest {
+        request_id: r.request_id.to_vec(),
+        principal: Some(AuthzPrincipal {
+            principal_id: r.principal.as_bytes().to_vec(),
+            principal_state_generation: r.principal_state_generation.get(),
+        }),
+        action: r.action.as_str().to_owned(),
+        target: Some(AuthzTargetWire {
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            system_cluster_id: r.cluster.as_bytes().to_vec(),
+        }),
+        // a System target never asks for a KMS admin assertion (S4.14: the namespace key routes only)
+        kms_op: None,
+    }
+    .encode_to_vec()
+}
+
+/// (S5.8 slice 1) Storage's reading of a request body of either target kind: a target with the system field and no
+/// namespace field is [`AnyRequest::System`]; one without the system field is read by [`decode_request`]'s rules.
+///
+/// # Errors
+/// [`Malformed`]: as [`decode_request`], plus both a namespace field and the system field set, or neither, and a system
+/// cluster ID that is not 16 bytes or not a `ClusterId`.
+pub fn decode_any_request(body: &[u8]) -> Result<AnyRequest, Malformed> {
+    if body.len() > MAX_BODY {
+        return Err(Malformed);
+    }
+    let r = AuthzEvaluateRequest::decode(body).map_err(|_| Malformed)?;
+    let Some(t) = r.target.as_ref() else {
+        return Err(Malformed);
+    };
+    if t.system_cluster_id.is_empty() {
+        return namespace_request(r).map(AnyRequest::Namespace);
+    }
+    // SEAM-14 INV-AUZ-15: (nv-stx7's ruling) both target kinds at once is malformed, never one of them
+    if !t.tenant_id.is_empty() || !t.namespace_id.is_empty() {
+        return Err(Malformed);
+    }
+    let cluster = ClusterId::from_bytes(id16(&t.system_cluster_id)?).map_err(|_| Malformed)?;
+    let p = r.principal.ok_or(Malformed)?;
+    let request_id = id16(&r.request_id)?;
+    if request_id == [0; 16] {
+        return Err(Malformed);
+    }
+    Ok(AnyRequest::System(SystemEvaluateRequest {
+        request_id,
+        principal: PrincipalId::from_bytes(id16(&p.principal_id)?).map_err(|_| Malformed)?,
+        principal_state_generation: PrincipalStateGeneration::new(p.principal_state_generation)
+            .ok_or(Malformed)?,
+        action: r.action.parse().map_err(|_| Malformed)?,
+        cluster,
+    }))
 }
 
 /// Why storage answers `UNAVAILABLE` (the code it names).
@@ -333,6 +451,9 @@ pub fn encode_result_minted(
             tenant_id: request.tenant.as_bytes().to_vec(),
             namespace_id: request.namespace.as_bytes().to_vec(),
             policy_generation,
+            system_cluster_id: Vec::new(),
+            snapshot_ts: 0,
+            facts_digest: Vec::new(),
         }),
         unavailable_code,
         kms_admin_assertion,
@@ -463,6 +584,11 @@ pub fn decode_result(body: &[u8]) -> Result<Decoded, Malformed> {
         return Err(Malformed);
     }
     let echo = r.echo.ok_or(Malformed)?;
+    // (S5.8 slice 1) a System answer never reads as a namespace one
+    if !echo.system_cluster_id.is_empty() || echo.snapshot_ts != 0 || !echo.facts_digest.is_empty()
+    {
+        return Err(Malformed);
+    }
     let outcome = AuthzEvaluateOutcome::try_from(r.outcome).map_err(|_| Malformed)?;
     let unavailable = (!r.unavailable_code.is_empty()).then_some(r.unavailable_code.as_str());
     let answer = match (outcome, echo.policy_generation, unavailable) {
@@ -483,6 +609,137 @@ pub fn decode_result(body: &[u8]) -> Result<Decoded, Malformed> {
     })
 }
 
+/// (S5.8 slice 1, SEAM-14 part I) One answer over the `[System]` target, typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemAnswer {
+    /// Allowed, valid for the snapshot it was decided on (module docs, "The System target").
+    Allow {
+        /// The read's snapshot TSO (>= 1).
+        snapshot_ts: u64,
+        /// CP-019's facts digest over the rows the decision read.
+        facts_digest: [u8; 32],
+    },
+    /// Every "no" (the agent renders 403 `AUZ_DENIED` on the System target).
+    Concealed,
+    /// The principal's state generation moved, or it is not `Active`: re-resolve once, ask once more.
+    Stale,
+    /// 503, retryable.
+    Unavailable(Unavailable),
+}
+
+/// (S5.8 slice 1) Storage's result body for `answer` to the System `request` (echoed whole; the snapshot TSO and the
+/// digest only with `Allow`).
+#[must_use]
+pub fn encode_system_result(request: &SystemEvaluateRequest, answer: SystemAnswer) -> Vec<u8> {
+    let (outcome, snapshot_ts, facts_digest, unavailable_code) = match answer {
+        SystemAnswer::Allow {
+            snapshot_ts,
+            facts_digest,
+        } => (
+            AuthzEvaluateOutcome::Allow,
+            snapshot_ts,
+            facts_digest.to_vec(),
+            String::new(),
+        ),
+        SystemAnswer::Concealed => (
+            AuthzEvaluateOutcome::Concealed,
+            0,
+            Vec::new(),
+            String::new(),
+        ),
+        SystemAnswer::Stale => (AuthzEvaluateOutcome::Stale, 0, Vec::new(), String::new()),
+        SystemAnswer::Unavailable(u) => (
+            AuthzEvaluateOutcome::Unavailable,
+            0,
+            Vec::new(),
+            u.code_name().to_owned(),
+        ),
+    };
+    AuthzEvaluateResult {
+        outcome: outcome as i32,
+        echo: Some(AuthzEvaluateEcho {
+            request_id: request.request_id.to_vec(),
+            principal_id: request.principal.as_bytes().to_vec(),
+            action: request.action.as_str().to_owned(),
+            tenant_id: Vec::new(),
+            namespace_id: Vec::new(),
+            policy_generation: 0,
+            system_cluster_id: request.cluster.as_bytes().to_vec(),
+            snapshot_ts,
+            facts_digest,
+        }),
+        unavailable_code,
+        // a System decision never carries a KMS admin assertion (S4.14: minted for namespace key routes only)
+        kms_admin_assertion: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+/// (S5.8 slice 1) A decoded System result: the answer and its echo, not yet checked against the request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemDecoded {
+    answer: SystemAnswer,
+    echo: AuthzEvaluateEcho,
+}
+
+impl SystemDecoded {
+    /// The answer, only when the echo repeats the System `request` field for field.
+    ///
+    /// # Errors
+    /// [`EchoMismatch`] on any difference.
+    pub fn checked(self, request: &SystemEvaluateRequest) -> Result<SystemAnswer, EchoMismatch> {
+        let e = &self.echo;
+        // SEAM-14 INV-AUZ-15: (nv-stx7's ruling) an answer is only for the request it echoes; anything else fails closed
+        let same = e.request_id.as_slice() == request.request_id.as_slice()
+            && e.principal_id.as_slice() == request.principal.as_bytes().as_slice()
+            && e.action == request.action.as_str()
+            && e.system_cluster_id.as_slice() == request.cluster.as_bytes().as_slice();
+        if same {
+            Ok(self.answer)
+        } else {
+            Err(EchoMismatch)
+        }
+    }
+}
+
+/// (S5.8 slice 1) The agent's reading of a System result body.
+///
+/// # Errors
+/// [`Malformed`]: not a protobuf `AuthzEvaluateResult`; an unset, unknown or reserved (`DENIED`) outcome; no echo; an
+/// echo naming a namespace, a policy generation or no 16-byte cluster; an `ALLOW` without a snapshot TSO or a 32-byte
+/// digest; either on any other outcome; an `UNAVAILABLE` without a known code, or a code on any other outcome.
+pub fn decode_system_result(body: &[u8]) -> Result<SystemDecoded, Malformed> {
+    let r = AuthzEvaluateResult::decode(body).map_err(|_| Malformed)?;
+    let echo = r.echo.ok_or(Malformed)?;
+    if !echo.tenant_id.is_empty()
+        || !echo.namespace_id.is_empty()
+        || echo.policy_generation != 0
+        || echo.system_cluster_id.len() != 16
+    {
+        return Err(Malformed);
+    }
+    let outcome = AuthzEvaluateOutcome::try_from(r.outcome).map_err(|_| Malformed)?;
+    let unavailable = (!r.unavailable_code.is_empty()).then_some(r.unavailable_code.as_str());
+    let digest = (!echo.facts_digest.is_empty()).then_some(echo.facts_digest.as_slice());
+    let answer = match (outcome, echo.snapshot_ts, digest, unavailable) {
+        (AuthzEvaluateOutcome::Allow, ts, Some(d), None) if ts != 0 => SystemAnswer::Allow {
+            snapshot_ts: ts,
+            facts_digest: <[u8; 32]>::try_from(d).map_err(|_| Malformed)?,
+        },
+        (AuthzEvaluateOutcome::Concealed, 0, None, None) => SystemAnswer::Concealed,
+        (AuthzEvaluateOutcome::Stale, 0, None, None) => SystemAnswer::Stale,
+        (AuthzEvaluateOutcome::Unavailable, 0, None, Some(c)) => {
+            SystemAnswer::Unavailable(Unavailable::of_name(c).ok_or(Malformed)?)
+        }
+        _ => return Err(Malformed),
+    };
+    Ok(SystemDecoded { answer, echo })
+}
+
 #[cfg(test)]
 #[path = "authz_evaluate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "authz_evaluate_system_tests.rs"]
+mod system_tests;

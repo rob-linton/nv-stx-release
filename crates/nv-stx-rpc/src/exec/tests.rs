@@ -877,6 +877,7 @@ fn s47_folder_put_complete_pin_fields_both_halves() {
         }],
         continued: false,
         expected_head: None,
+        if_none_match_any: false,
     };
     let with = |pin: Option<ExpectedHead>| {
         with_target(target_identity::Kind::Complete(CompleteTarget {
@@ -1604,6 +1605,7 @@ fn complete_target_both_halves() {
             parts,
             continued: false,
             expected_head: None,
+            if_none_match_any: false,
         }))
     };
     let ok = vec![cp(1, b"\"a\""), cp(2, b"\"b\""), cp(10_000, b"\"c\"")];
@@ -1723,6 +1725,7 @@ fn a_continued_complete_needs_bit_17_and_an_ordered_list() {
         parts: vec![cp(1), cp(2)],
         continued: true,
         expected_head: None,
+        if_none_match_any: false,
     }));
     let with_17 = negotiated().with(Feature::EXEC_COMPLETE_CONTINUATION);
     let mut e = continued.clone();
