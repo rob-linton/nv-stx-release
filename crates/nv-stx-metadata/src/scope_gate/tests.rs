@@ -1224,7 +1224,7 @@ fn s42_8a_metering_reconcile_reads_only_its_usage_families() {
 }
 
 /// Every purpose there is. The match makes a new purpose a compile error here until it is listed.
-const EVERY_PURPOSE: [ScopePurpose; 27] = [
+const EVERY_PURPOSE: [ScopePurpose; 28] = [
     ScopePurpose::ObjectIo,
     ScopePurpose::LbAdapter,
     ScopePurpose::Catalog,
@@ -1252,6 +1252,7 @@ const EVERY_PURPOSE: [ScopePurpose; 27] = [
     ScopePurpose::LimitsAdmin,
     ScopePurpose::NamespaceAuthzRead,
     ScopePurpose::ParityScrub,
+    ScopePurpose::BackupTicket,
 ];
 const fn listed(p: ScopePurpose) -> bool {
     match p {
@@ -1281,7 +1282,8 @@ const fn listed(p: ScopePurpose) -> bool {
         | ScopePurpose::BackupPolicyAdmin
         | ScopePurpose::LimitsAdmin
         | ScopePurpose::NamespaceAuthzRead
-        | ScopePurpose::ParityScrub => true,
+        | ScopePurpose::ParityScrub
+        | ScopePurpose::BackupTicket => true,
     }
 }
 
@@ -1313,8 +1315,8 @@ fn kms2e_scan_of_0xc0_answers_as_unchecked_did_for_every_existing_purpose() {
     // WP-D3-19 task 2's LimitsAdmin, which refuses both too; 21 since the S1.18 issuer: ClusterAccountLookup and
     // ClusterSessionIssue refuse both operations too; 22 since S4.21: NamespaceAuthzRead refuses both too; 24 since
     // S1.18 (C): AdminAudit and AdminAuditSeal refuse both too; 25 since S4.18 B4: BackupPolicyAdmin refuses both as
-    // well
-    assert_eq!(same, 25);
+    // well; 26 since S4.18 T2-1b: BackupTicket refuses both too
+    assert_eq!(same, 26);
     let bucket_admin = ScopeGate::new(&scope(ScopePurpose::BucketAdmin, 2)).unwrap();
     assert!(bucket_admin.unchecked().is_ok() && bucket_admin.scan(fam).is_ok());
     let outbox = ScopeGate::new(&scope(ScopePurpose::OutboxScan, 2)).unwrap();
@@ -1753,3 +1755,7 @@ mod admin_audit;
 // (S4.21 evaluate) the NamespaceAuthzRead scope (purpose 28)
 #[path = "tests_namespace_authz.rs"]
 mod namespace_authz;
+
+// (S4.18 T2-1b) the BackupTicket scope (purpose 33)
+#[path = "tests_backup_ticket.rs"]
+mod backup_ticket;

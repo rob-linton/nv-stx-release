@@ -353,6 +353,14 @@ pub enum ScopePurpose {
     /// `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]), and the reclaimer's retire, sweep, compaction and outbox trim refuse
     /// it outright.
     ParityScrub = 31,
+    /// (S4.18 T2-1b; SEAM-03 owner nv-stx5's ledger, 32 held, so 33) CP-019's backup ticket and acceptance
+    /// transactions for one namespace (`backup_ticket`, `backup_accept`; the test constructor
+    /// [`MetadataScope::for_test_backup_ticket`]; the kernel-minted product constructor arrives with T2-1c's storage
+    /// methods): its own namespace's BackupRecord `0xB0` rows of kinds `0x01` (point get), `0x03` and `0x04` (point get,
+    /// insert-if-absent or compare-and-set) and `0x0C` (point get, compare-and-set), its Destination `0x0E` rows (point
+    /// get), its actor's Idempotency `0x0B` rows and outbox partition 0 as `emit` writes it; every other family, kind,
+    /// range read, plain overwrite, delete and marker is `MD_SCOPE_VIOLATION` ([`crate::scope_gate`]). Self-marked.
+    BackupTicket = 33,
 }
 
 /// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
@@ -1161,6 +1169,36 @@ impl MetadataScope {
     ) -> Self {
         let mut s = Self::for_test_namespace_profile_as(tenant, namespace, commit, deadline, actor);
         s.purpose = ScopePurpose::BackupPolicyAdmin;
+        s
+    }
+
+    /// (S4.18 T2-1b) A test `BackupTicket` scope that no kernel minted: `tenant`/`namespace`, self-marked with `commit`,
+    /// acting as `actor` (the `POST N/backups` caller whose `0x0B` rows a ticket open writes; `None` for an acceptance,
+    /// which writes none). `test-doubles` only, like [`MetadataScope::for_test`]; the product constructor arrives with
+    /// T2-1c's storage methods, from a kernel-minted grant.
+    // SEAM-01 INV-WS-40: `test-doubles` is sealed by layers.toml [mint.dev-only] (CP-019's [dev-dependencies] only)
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub fn for_test_backup_ticket(
+        tenant: TenantId,
+        namespace: NamespaceId,
+        commit: CommitId,
+        deadline: Deadline,
+        actor: Option<PrincipalId>,
+    ) -> Self {
+        let mut s = Self::build(
+            ScopeParts {
+                tenant,
+                namespace,
+                principal: None,
+                policy_generation: PolicyGeneration::FIRST,
+                namespace_epoch: NamespaceEpoch::FIRST,
+                deadline,
+            },
+            ScopePurpose::BackupTicket,
+            None,
+        );
+        s.self_marked = Some(commit);
+        s.profile_actor = actor;
         s
     }
 
@@ -2629,7 +2667,111 @@ impl ReadSetKey for BackupPolicyKey {
     }
 }
 
-read_set_key!(BackupCoverageKey, BackupKeyDependencyKey, BackupPolicyKey);
+/// BackupRecord kind `0x03` BackupState (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_STATE: u8 = 0x03;
+/// BackupRecord kind `0x04` Checkpoint (SEAM-24 §3.3; S4.18 T2-1b).
+pub const BACKUP_KIND_CHECKPOINT: u8 = 0x04;
+
+/// BackupState key (SEAM-24 §3.3): `(kind 0x03, id = policy_id)`, one row per policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackupStateKey {
+    pub policy: nv_stx_types::id::BackupPolicyId,
+}
+
+impl ReadSetKey for BackupStateKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_STATE).id(self.policy.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// Checkpoint key (SEAM-24 §3.3): `(kind 0x04, id = checkpoint_id)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointKey {
+    pub checkpoint: nv_stx_types::id::CheckpointId,
+}
+
+impl ReadSetKey for CheckpointKey {
+    const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.u8(BACKUP_KIND_CHECKPOINT)
+            .id(self.checkpoint.as_bytes())?;
+        Ok(())
+    }
+}
+
+read_set_key!(
+    BackupCoverageKey,
+    BackupKeyDependencyKey,
+    BackupPolicyKey,
+    BackupStateKey,
+    CheckpointKey
+);
+
+/// The 16-byte id field `b` of a body as a typed id, refused `MD_VALUE_MALFORMED` (SEAM-03 INV-MD-38's self-key reads).
+fn body_id<K: nv_stx_types::id::IdKind>(
+    b: &[u8],
+    what: &'static str,
+) -> Result<nv_stx_types::id::TypedId<K>, MdError> {
+    let id: [u8; 16] = b
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed(what))?;
+    Ok(nv_stx_types::id::TypedId::<K>::from_bytes(id)
+        .map_err(|_| MdCodecError::ValueMalformed(what))?)
+}
+
+macro_rules! backup_state_record {
+    ($body:ty, $key:ident, $field:ident, $kind:ty, $what:literal, $make:expr) => {
+        impl Record for $body {
+            const DOMAIN: DomainClass = DomainClass::Namespace;
+            const FAMILY: u8 = FAMILY_BACKUP_RECORD;
+            const SCHEMA_ID: u16 = <Self as Body>::SCHEMA_ID;
+            const SCHEMA_VERSION: u16 = crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION;
+            type Key = $key;
+            fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+                out.extend_from_slice(&bodies::encode_body(self)?);
+                Ok(())
+            }
+            fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+                check_schema_version(
+                    schema_version,
+                    crate::records::backup_state::BACKUP_STATE_SCHEMA_VERSION,
+                )?;
+                Ok(bodies::decode_body(body)?)
+            }
+            fn self_key(&self) -> Result<Option<$key>, MdError> {
+                // SEAM-03 INV-MD-38: the body names the id it is stored under; a row naming another is refused
+                let make: fn(nv_stx_types::id::TypedId<$kind>) -> $key = $make;
+                Ok(Some(make(body_id::<$kind>(&self.$field, $what)?)))
+            }
+            fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+                // SEAM-03 INV-MD-38: the same check for a scope-free reader (OD-MD-30)
+                match self.self_key()? {
+                    Some(k) => Ok(Some(k.encode_in(ns)?)),
+                    None => Ok(None),
+                }
+            }
+        }
+    };
+}
+
+backup_state_record!(
+    crate::records::backup_state::BackupState,
+    BackupStateKey,
+    policy_id,
+    nv_stx_types::id::BackupPolicyKind,
+    "state policy_id is not a BackupPolicyId",
+    |policy| BackupStateKey { policy }
+);
+backup_state_record!(
+    crate::records::backup_state::Checkpoint,
+    CheckpointKey,
+    checkpoint_id,
+    nv_stx_types::id::CheckpointKind,
+    "checkpoint_id is not a CheckpointId",
+    |checkpoint| CheckpointKey { checkpoint }
+);
 
 impl Record for crate::records::backup_policy::BackupPolicy {
     const DOMAIN: DomainClass = DomainClass::Namespace;

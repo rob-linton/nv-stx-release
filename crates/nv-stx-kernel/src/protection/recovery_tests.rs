@@ -1,0 +1,296 @@
+//! S4.18 T2-1b: the kernel's checkpoint half. IDs: ck and bt are drawn under the storage marker, distinct, with their
+//! prefixes; a zero source is refused. ALLOW: the all-good T2-1 `Full` is accepted and answers the manifest commitment,
+//! independent of the advisory `created_tso`. DENY: a closed ticket, another attempt (a stale ck/bt), a lost lease and a
+//! recount gap are refused with their codes, and the session's facts are not taken from the proposal.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use nv_stx_backup::barrier::BarrierVector;
+use nv_stx_backup::destination::{DurabilityClass, ObjectLockMode};
+use nv_stx_backup::manifest;
+use nv_stx_backup::proposal::{
+    AcceptedRef, BackupEncryption, BackupState, BakCode, Check, CheckpointKind as Kind,
+    CheckpointProposal, CheckpointTicket, InventoryCommitment, KeyDependency, ManifestRead,
+    ManifestReadback, MdReads, PolicyView, ProtectionCommitment, ReceiptCommitment, Recount,
+    SyncScope, key_dependencies_digest,
+};
+use nv_stx_backup::receipt::{ObjectReceipt, ReceiptMac, ReceiptScope, mac_input};
+use nv_stx_types::DomainError;
+use nv_stx_types::artifact::ArtifactDigest;
+use nv_stx_types::id::{IdEntropy, IdKind, TypedId};
+
+use super::*;
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+struct KeyedMac;
+
+impl ReceiptMac for KeyedMac {
+    fn mac(&self, input: &[u8]) -> [u8; 32] {
+        sha(&[[0x4B; 32].as_slice(), input].concat())
+    }
+}
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    TypedId::from_bytes([n; 16]).unwrap()
+}
+
+fn barrier(ts: u64, orders: &[u64]) -> BarrierVector {
+    BarrierVector {
+        barrier_ts: ts,
+        partitions: u16::try_from(orders.len()).unwrap(),
+        last_order: orders.to_vec(),
+    }
+}
+
+fn receipt(key: &str, fill: u8) -> ObjectReceipt {
+    ObjectReceipt {
+        key: key.to_owned(),
+        size: 100 + u64::from(fill),
+        sha256: [fill; 32],
+        dest_version_id: Some(format!("v{fill}")),
+        etag: format!("\"e{fill}\""),
+        retain_until_ms: None,
+        lock_mode: Some(ObjectLockMode::Compliance),
+        durability: DurabilityClass::DestinationCommitted,
+        binding_mac: [0; 32],
+    }
+}
+
+const KEY: KeyDependency = KeyDependency {
+    security_domain: [7; 16],
+    purpose: 6,
+    key_id: [8; 16],
+    key_version: 3,
+};
+
+/// The all-good T2-1 `Full` seq 2 over an accepted seq 1, sealed, and the kernel's readback of its manifest (stored
+/// with `created_tso`).
+fn fx(created_tso: u64) -> (CheckpointProposal, MdReads, ManifestRead) {
+    let prev = AcceptedRef {
+        seq: 1,
+        barrier: barrier(1_000, &[3, 0, 9]),
+        manifest_digest: [0xAA; 32],
+    };
+    let t = CheckpointTicket {
+        attempt: tid(10),
+        checkpoint_id: tid(11),
+        tenant: tid(1),
+        namespace: tid(2),
+        policy: tid(3),
+        policy_generation: 6,
+        repository: tid(4),
+        seq: 2,
+        kind: Kind::Full,
+        base_seq: 2,
+        barrier: barrier(2_000, &[5, 0, 9]),
+        prev: Some(prev.clone()),
+        snapshot_lease: tid(12),
+        builder_fence: 7,
+        encryption: BackupEncryption::None,
+        expires_at_tso_ms: 60_000,
+        profile_version: 4,
+        provider_profile_generation: 5,
+    };
+    let mut p = CheckpointProposal {
+        attempt: t.attempt,
+        checkpoint_id: t.checkpoint_id,
+        namespace: t.namespace,
+        policy: t.policy,
+        policy_generation: 6,
+        repository: t.repository,
+        builder_fence: 7,
+        provider_release: ArtifactDigest([0xCC; 32]),
+        seq: 2,
+        kind: Kind::Full,
+        base_seq: 2,
+        barrier_digest: t.barrier.digest(&sha),
+        prev_manifest_digest: Some(prev.manifest_digest),
+        manifest: receipt("ckpt/0000000000000002.mf", 1),
+        manifest_readback: ManifestReadback {
+            key: "ckpt/0000000000000002.mf".into(),
+            sha256: [1; 32],
+            size: 101,
+            dest_version_id: Some("v1".into()),
+            read_after_receipt_index: 1,
+            binding_mac: [0; 32],
+        },
+        segments: vec![],
+        snapshot_parts: vec![receipt("snap/0000000000000002/00000000.sp", 2)],
+        inventory: InventoryCommitment {
+            merkle_root: [3; 32],
+            records: 40,
+            stored_bytes: 4_096,
+            added: 0,
+            removed: 0,
+            parts: vec![receipt("inv/0000000000000002/00000000.iv", 3)],
+        },
+        data: ReceiptCommitment {
+            merkle_root: [4; 32],
+            objects: 0,
+            bytes: 0,
+        },
+        protection: ProtectionCommitment {
+            generation_watermark: 0,
+            state_digest: [5; 32],
+            ledger_frontier: None,
+        },
+        key_dependencies_digest: key_dependencies_digest(&[KEY], &sha).unwrap(),
+        key_dependencies: vec![KEY],
+        extension_state_digest: [6; 32],
+        encryption: BackupEncryption::None,
+    };
+    let scope = ReceiptScope {
+        namespace: p.namespace,
+        repository: p.repository,
+        attempt: p.attempt,
+        seq: p.seq,
+    };
+    let fix = |r: &mut ObjectReceipt| r.binding_mac = KeyedMac.mac(&r.mac_input(&scope));
+    fix(&mut p.manifest);
+    p.snapshot_parts.iter_mut().for_each(fix);
+    p.inventory.parts.iter_mut().for_each(fix);
+    let rb = &mut p.manifest_readback;
+    rb.binding_mac = KeyedMac.mac(&mac_input(
+        &scope,
+        &rb.key,
+        rb.size,
+        &rb.sha256,
+        rb.dest_version_id.as_deref(),
+    ));
+    let read = ManifestRead {
+        sha256: p.manifest.sha256,
+        body: manifest::body(&t, &p, created_tso),
+    };
+    let md = MdReads {
+        state: BackupState {
+            builder_fence: 7,
+            accepted: Some(prev),
+            open: Some(t),
+        },
+        policy: PolicyView {
+            policy: tid(3),
+            generation: 6,
+            repository: tid(4),
+            repository_namespace: tid(2),
+            active: true,
+            sync_scope: SyncScope::None,
+            encryption: BackupEncryption::None,
+            durability: DurabilityClass::DestinationCommitted,
+        },
+        profile_version: 4,
+        provider_profile_generation: 5,
+        lease_active: true,
+        recount: Recount {
+            records: 40,
+            stored_bytes: 4_096,
+        },
+        needed_keys: vec![KEY],
+    };
+    (p, md, read)
+}
+
+fn session(read: Option<&ManifestRead>) -> SessionFacts<'_> {
+    SessionFacts {
+        admitted_session: true,
+        admitted_release: ArtifactDigest([0xCC; 32]),
+        tenant: tid(1),
+        namespace: tid(2),
+        manifest: read,
+        mac: &KeyedMac,
+        sha256: &sha,
+    }
+}
+
+struct Counter(u8);
+
+impl IdEntropy for Counter {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> {
+        self.0 = self.0.wrapping_add(1);
+        *o = [self.0; 16];
+        Ok(())
+    }
+}
+
+struct Zeros;
+
+impl IdEntropy for Zeros {
+    fn fill(&mut self, o: &mut [u8; 16]) -> Result<(), DomainError> {
+        *o = [0; 16];
+        Ok(())
+    }
+}
+
+#[test]
+fn t21b_ticket_ids_are_storage_minted_ck_and_bt() {
+    let (ck, bt) = mint_ticket_ids(&mut Counter(0)).unwrap();
+    assert!(ck.to_text().starts_with("ck_"), "{}", ck.to_text());
+    assert!(bt.to_text().starts_with("bt_"), "{}", bt.to_text());
+    assert_ne!(ck.as_bytes(), bt.as_bytes());
+    // DENY: a source of zeros never yields an all-zero ID
+    assert_eq!(
+        mint_ticket_ids(&mut Zeros).unwrap_err(),
+        DomainError::InvalidId
+    );
+}
+
+#[test]
+fn t21b_allow_the_all_good_full_is_accepted_and_answers_the_commitment() {
+    let (p, md, read) = fx(0x5EED);
+    let digest = accept_checkpoint(&p, &session(Some(&read)), &md).unwrap();
+    // the body with created_tso cleared, rebuilt from the ticket and the proposal (not from the read)
+    let rebuilt = manifest::body(md.state.open.as_ref().unwrap(), &p, 0);
+    assert_eq!(digest, manifest::commitment(&rebuilt, &sha));
+    assert_ne!(digest, read.sha256);
+    // the advisory created_tso is not committed to
+    let (p2, md2, read2) = fx(0x7777);
+    assert_eq!(
+        accept_checkpoint(&p2, &session(Some(&read2)), &md2).unwrap(),
+        digest
+    );
+}
+
+#[test]
+fn t21b_deny_a_closed_or_stale_ticket_a_lost_lease_or_a_gap() {
+    let (p, md, read) = fx(1);
+    let code = |p: &CheckpointProposal, md: &MdReads, read: Option<&ManifestRead>| {
+        let r = accept_checkpoint(p, &session(read), md).expect_err("refused");
+        (r.check, r.code)
+    };
+    // the ticket was closed (accepted, rejected or abandoned): nothing open to accept
+    let mut closed = md.clone();
+    closed.state.open = None;
+    assert_eq!(
+        code(&p, &closed, Some(&read)),
+        (Check::A4, BakCode::ProposalStale)
+    );
+    // a stale ck: the proposal names a checkpoint the open ticket does not
+    let mut stale = p.clone();
+    stale.checkpoint_id = tid(21);
+    assert_eq!(code(&stale, &md, Some(&read)).0, Check::A4);
+    let mut lease = md.clone();
+    lease.lease_active = false;
+    assert_eq!(
+        code(&p, &lease, Some(&read)),
+        (Check::A4, BakCode::SnapshotFenced)
+    );
+    let mut gap = md.clone();
+    gap.recount.records = 41;
+    assert_eq!(
+        code(&p, &gap, Some(&read)),
+        (Check::A13, BakCode::ProposalGap)
+    );
+    // nothing read back: never accepted
+    assert_eq!(code(&p, &md, None).0, Check::A9);
+    // the session's namespace, not the proposal's, is A2's scope
+    let mut other = session(Some(&read));
+    other.namespace = tid(9);
+    assert_eq!(
+        accept_checkpoint(&p, &other, &md).unwrap_err().check,
+        Check::A2
+    );
+}

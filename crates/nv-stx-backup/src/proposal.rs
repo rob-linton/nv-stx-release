@@ -332,6 +332,26 @@ pub struct AcceptanceInputs<'a> {
     pub sha256: &'a dyn Fn(&[u8]) -> [u8; 32],
 }
 
+/// (S4.18 T2-1b) The [`AcceptanceInputs`] CP-019 reads from MD inside the acceptance transaction and hands to the
+/// kernel's `accept_checkpoint`: everything but the session's facts (A1, A2's scope, A8's MAC and A9's readback).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MdReads {
+    /// The `BackupState` row (read for update).
+    pub state: BackupState,
+    /// The policy row and its destination.
+    pub policy: PolicyView,
+    /// A3: the current namespace profile version.
+    pub profile_version: u64,
+    /// A3: the current provider-profile generation.
+    pub provider_profile_generation: u64,
+    /// A4: the ticket's snapshot lease is `Active` and unexpired at the transaction's timestamp.
+    pub lease_active: bool,
+    /// A13: the recount at `barrier_ts`.
+    pub recount: Recount,
+    /// A13: every key version a counted record needs (none in T2-1: inline, unencrypted namespaces only).
+    pub needed_keys: Vec<KeyDependency>,
+}
+
 /// The §3.8 acceptance check that refused (the table's numbers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
