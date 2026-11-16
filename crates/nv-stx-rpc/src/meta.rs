@@ -46,7 +46,8 @@ pub const MAX_LOOKUP_CREDENTIAL: usize = 512;
 /// bytes), 3,334 in all; it was 2,048. The request stays within `exec::FRAME_BODY_MAX`.
 pub const MAX_READ_POLICY_STATE: usize = 4_096;
 /// `LbReadPlan` carriage bound: 126 KiB since S3.5 slice 3b-i, whose field 18 (a derived version's 64 lineage sources,
-/// up to 73,152 wire bytes) takes the largest valid plan to 102,503 bytes (CT-MD-65's count), inside the
+/// up to 74,304 wire bytes with S4.7's per-source generation) takes the largest valid plan to 103,655 bytes (CT-MD-65's
+/// count), inside the
 /// `exec::RESOLVE_READ_BODY_MAX` frame with its envelope, as `MAX_POLICY_STATE_ANSWER` sits in its own. It was 32,768
 /// since S4.6 (field 16's tag set; 29,351 bytes) and 16,384 before. The SEAM-08 §3.20 row is owed in the daily docs PR.
 pub const MAX_LB_READ_PLAN: usize = 126 * 1_024;

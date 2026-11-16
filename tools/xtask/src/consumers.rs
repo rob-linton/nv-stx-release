@@ -288,6 +288,40 @@ pub fn for_changes(
 /// the merge base of `REV` and `HEAD` (committed changes only).
 #[allow(clippy::print_stdout)] // CLI output
 pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
+    let s = since(root, rev)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "since": rev,
+            "command": format!("cargo xtask consumers --since {rev}"),
+            "changed_files": s.files.len(),
+            "changed_packages": s.changed,
+            "files_outside_packages": s.unowned,
+            "regression_consumers": s.consumers,
+        }))?
+    );
+    Ok(true)
+}
+
+/// What `consumers --since REV` finds: the changed files, the packages owning them, the files no package owns and the
+/// registered regression consumers they reach (as [`for_changes`] reports them).
+pub struct Since {
+    /// Files changed between the merge base of `REV` and `HEAD`.
+    pub files: Vec<String>,
+    /// Their deepest owning packages.
+    pub changed: BTreeSet<String>,
+    /// Changed files no package owns.
+    pub unowned: Vec<String>,
+    /// The regression consumers reached, each `{id, kind, path, rerun, because}`.
+    pub consumers: Vec<serde_json::Value>,
+}
+
+/// The regression consumers a branch must rerun since `rev` (the computation behind `consumers --since`, shared with
+/// `evidence validate --since`, WP-D3-01).
+///
+/// # Errors
+/// `rev` is not a revision (or starts with `-`), git fails, or the workspace or registry does not load.
+pub fn since(root: &Path, rev: &str) -> Result<Since> {
     if rev.starts_with('-') {
         bail!("consumers --since: {rev:?} is not a revision");
     }
@@ -307,18 +341,13 @@ pub fn run_since(root: &Path, rev: &str) -> Result<bool> {
     let ws = Workspace::load(root)?;
     let registry = load_registry(&ws, root)?;
     let (changed, unowned) = packages_of(&ws, root, &files);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "since": rev,
-            "command": format!("cargo xtask consumers --since {rev}"),
-            "changed_files": files.len(),
-            "changed_packages": changed,
-            "files_outside_packages": unowned,
-            "regression_consumers": for_changes(&ws, root, &registry, &changed, &files),
-        }))?
-    );
-    Ok(true)
+    let consumers = for_changes(&ws, root, &registry, &changed, &files);
+    Ok(Since {
+        files,
+        changed,
+        unowned,
+        consumers,
+    })
 }
 
 /// Whether a recorded run's `test` text names the registered `rerun` command: every token of the command, other than
