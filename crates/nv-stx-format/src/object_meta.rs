@@ -465,6 +465,9 @@ pub struct ObjectMetaV1 {
     pub commit_id: [u8; 16],
     pub manifest_id: [u8; 16],
     pub policy_generation: u64,
+    /// The namespace placement-policy generation the version was placed under (SEAM-05 INV-IO-35 reading of 16
+    /// November 2026): fixed at commit, and never bumped by relocation, compaction or repair, which change only a
+    /// copy's physical fields.
     pub placement_generation: u64,
     pub committed_at_ns: i64,
     pub logical_length: u64,

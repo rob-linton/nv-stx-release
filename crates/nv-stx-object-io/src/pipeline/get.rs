@@ -761,6 +761,11 @@ async fn fetch_copy<S: EncodedStore>(
     win: Window,
 ) -> Result<Served, GetError> {
     if win.opener.is_some() {
+        // S4.12b C1: a sealed stripe's member is read as any sealed record; when that fails, rebuilt and opened
+        #[cfg(feature = "ec-provisional")]
+        if win.ec.is_some() {
+            return ec::fetch_sealed_or_rebuild(store, pool, win).await;
+        }
         return fetch_sealed(store, pool, win).await;
     }
     #[cfg(feature = "ec-provisional")]
@@ -794,6 +799,46 @@ async fn fetch_sealed<S: EncodedStore>(
     if !win.live.load(Ordering::Acquire) {
         return Err(GetError::Backpressure);
     }
+    let stored = win.expected.facts.stored_length;
+    let n = usize::try_from(stored).map_err(|_| GetError::Internal)?;
+    let mut buf = vec![0u8; n];
+    let out = async {
+        let rec = store
+            .read_record(&win.store_scope, win.req, &mut buf)
+            .await
+            .map_err(GetError::Store)?;
+        // SEAM-05 INV-IO-12: the store returned the whole record, before it is opened
+        if rec.verified
+            != (StoredRange {
+                start: 0,
+                len: stored,
+            })
+        {
+            return Err(reported(
+                GetError::Integrity(Integrity::WindowMismatch),
+                &win.generation,
+                Some(&win.expected.facts.record_id),
+            ));
+        }
+        open_sealed(pool, &win, &rec.header, rec.payload)
+    }
+    .await;
+    wipe(&mut buf);
+    out
+}
+
+/// A sealed record's whole stored bytes and header, read (or, S4.12b C1, rebuilt from its stripe and framed with its
+/// escrowed header), checked and opened in place, then the window's part served: the header must name the directory's
+/// record, security domain, length and representation, and the bytes must have the directory's `payload_crc32c`; then
+/// the opener unwraps the record's DEK and opens it, verifying the tag over the SEAM-04 §3.11 AAD of that header before
+/// any byte is used. Only then is the window's part copied into a lease of this request, which the sealed verifier checks
+/// against the CRC-32C of exactly those plaintext bytes, and narrowed. The caller wipes `payload`.
+fn open_sealed(
+    pool: &HostPool,
+    win: &Window,
+    header: &RecordHeaderV1,
+    payload: &mut [u8],
+) -> Result<Served, GetError> {
     let opener = win.opener.clone().ok_or(GetError::Internal)?;
     let report = |k: Integrity| {
         reported(
@@ -803,76 +848,59 @@ async fn fetch_sealed<S: EncodedStore>(
         )
     };
     let stored = win.expected.facts.stored_length;
-    let n = usize::try_from(stored).map_err(|_| GetError::Internal)?;
-    let mut buf = vec![0u8; n];
-    let out = async {
-        let rec = store
-            .read_record(&win.store_scope, win.req, &mut buf)
-            .await
-            .map_err(GetError::Store)?;
-        // SEAM-05 INV-IO-12: the store returned the whole record the directory names, before it is opened
-        if header_facts(&rec.header) != win.expected.facts
-            || rec.verified
-                != (StoredRange {
-                    start: 0,
-                    len: stored,
-                })
-            || u64::try_from(rec.payload.len()).ok() != Some(stored)
-        {
-            return Err(report(Integrity::WindowMismatch));
-        }
-        let actual = nv_stx_format::crc32c::crc32c(rec.payload);
-        if actual != win.expected.payload_crc32c {
-            return Err(report(Integrity::Record(VerifyError::Crc {
-                block: None,
-                expected: win.expected.payload_crc32c,
-                actual,
-            })));
-        }
-        let header = rec.header;
-        // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
-        opener
-            .open(&win.ctx, &header, rec.payload)
-            .map_err(|e| match e {
-                OpenError::Authentication => report(Integrity::Sealed),
-                OpenError::Key(e) => GetError::Key(e),
-            })?;
-        let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
-        let end = start
-            .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
-            .ok_or(GetError::Internal)?;
-        let part = rec.payload.get(start..end).ok_or(GetError::Internal)?;
-        // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
-        let mut lease = match &win.slot {
-            Some((slots, index)) => grant_granted_slot(slots, *index, &win)?,
-            None => pool
-                .grant(&win.ctx, win.exec)
-                .map_err(|_| GetError::Backpressure)?,
-        };
-        lease
-            .write(part)
-            .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
-        let len = u64::try_from(part.len()).map_err(|_| GetError::Internal)?;
-        let facts = RecordFacts {
-            record_id: win.expected.facts.record_id,
-            security_domain: win.expected.facts.security_domain,
-            stored_length: len,
-            repr: RecordRepr::NONE,
-        };
-        let check = RecordCheck {
-            directory: facts,
-            payload_crc32c: nv_stx_format::crc32c::crc32c(part),
-            range: CheckRange::Whole,
-        };
-        // SEAM-05 INV-IO-12: the opened bytes go on only as the verifier's output
-        let lease = lease
-            .into_verified(&facts, &check)
-            .map_err(|(_l, e)| report(Integrity::Record(e)))?;
-        Ok(Served { lease, wire: None })
+    // SEAM-05 INV-IO-12: the bytes are the whole record the directory names, before it is opened
+    if header_facts(header) != win.expected.facts
+        || u64::try_from(payload.len()).ok() != Some(stored)
+    {
+        return Err(report(Integrity::WindowMismatch));
     }
-    .await;
-    wipe(&mut buf);
-    out
+    let actual = nv_stx_format::crc32c::crc32c(payload);
+    if actual != win.expected.payload_crc32c {
+        return Err(report(Integrity::Record(VerifyError::Crc {
+            block: None,
+            expected: win.expected.payload_crc32c,
+            actual,
+        })));
+    }
+    // SEAM-15 INV-KEY-28: plaintext exists only once the tag verified; a refusal leaves zeros, never bytes
+    opener
+        .open(&win.ctx, header, payload)
+        .map_err(|e| match e {
+            OpenError::Authentication => report(Integrity::Sealed),
+            OpenError::Key(e) => GetError::Key(e),
+        })?;
+    let start = usize::try_from(win.start).map_err(|_| GetError::Internal)?;
+    let end = start
+        .checked_add(usize::try_from(win.len).map_err(|_| GetError::Internal)?)
+        .ok_or(GetError::Internal)?;
+    let part = payload.get(start..end).ok_or(GetError::Internal)?;
+    // SEAM-09 INV-TR-01: the lease's owner scope is this window's request
+    let mut lease = match &win.slot {
+        Some((slots, index)) => grant_granted_slot(slots, *index, win)?,
+        None => pool
+            .grant(&win.ctx, win.exec)
+            .map_err(|_| GetError::Backpressure)?,
+    };
+    lease
+        .write(part)
+        .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+    let len = u64::try_from(part.len()).map_err(|_| GetError::Internal)?;
+    let facts = RecordFacts {
+        record_id: win.expected.facts.record_id,
+        security_domain: win.expected.facts.security_domain,
+        stored_length: len,
+        repr: RecordRepr::NONE,
+    };
+    let check = RecordCheck {
+        directory: facts,
+        payload_crc32c: nv_stx_format::crc32c::crc32c(part),
+        range: CheckRange::Whole,
+    };
+    // SEAM-05 INV-IO-12: the opened bytes go on only as the verifier's output
+    let lease = lease
+        .into_verified(&facts, &check)
+        .map_err(|(_l, e)| report(Integrity::Record(e)))?;
+    Ok(Served { lease, wire: None })
 }
 
 /// A record read into a lease, not yet verified.
@@ -2344,10 +2372,13 @@ impl<M: SnapshotSource> GetEngine<M> {
             self.plan_record(leaf, record, &entry, a, b, reads)
                 .map_err(at_leaf)?;
             // S4.12 slice 1: with a parity coder, the record's reads carry its stripe (read in this same snapshot)
+            // S4.12b C1: a sealed record's stripe is a sealed stripe (sealed data members, kind-3 parity with escrow)
+            #[cfg(feature = "ec-provisional")]
+            let sealed = reads.get(first).is_some_and(|r| r.sealed);
             #[cfg(feature = "ec-provisional")]
             if let (Some(coder), Some(sref)) = (self.coder.get(), entry.stripe.as_ref())
                 && let Some((stripe, index)) = stripes
-                    .stripe_of(snap, req, coder, sref, &entry)
+                    .stripe_of(snap, req, coder, sref, &entry, sealed)
                     .await
                     .map_err(at_leaf)?
             {
