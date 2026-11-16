@@ -17,6 +17,9 @@
 //! Each then shows the operation's explicit outcome, a later create accepted and the DELETE served. DENY: a restart
 //! with nothing in flight queues nothing and journals nothing; a restart with no helper answer decides nothing (and
 //! withdraws a stale queued request of the record, which never runs); the restart never asks `ActivateGeneration`.
+//!
+//! A plugin create left unsettled (S2.7 3e B1: its `installed` record journalled, its `InstallRelease` never answered)
+//! is settled the same way, by its `InstallRelease` alone, and then no longer blocks the node.
 
 use std::os::unix::fs::PermissionsExt;
 
@@ -697,4 +700,84 @@ fn no_helper_answer_decides_nothing_and_a_stale_activation_is_withdrawn() {
         InstallationState::Failed
     );
     assert_eq!(helper.verbs(), ["install_release"]);
+}
+
+/// M2 (nv-stx3's review of #2639): a plugin create whose `InstallRelease` never answered (the helper took it and the
+/// agent stopped) leaves its `installed` record and its operation `awaiting_reconciliation`. After a restart it still
+/// blocks a new create on the node (`installations::in_flight`) and the view says `install_pending`, until the
+/// start-time reconciliation asks `InstallRelease` again: the operation then succeeds, the record stays the one
+/// `installed` record (DENY: no `ActivateGeneration`, no provider unit, nothing else journalled for it), the view drops
+/// the reason, and ALLOW: a new create on the node is accepted and settles.
+#[test]
+fn a_plugin_create_left_unsettled_is_settled_at_start_and_unblocks_the_node() {
+    let d = bed("rr-plugin");
+    stage(&d.0);
+    let (id, op) = {
+        let h = install_host(&d.0, Duration::from_millis(300));
+        let (_, admin) = tokens(&h);
+        // the helper takes the request and is gone: no answer, ever
+        let helper = Crashy::start(&d.0, Box::new(|_: &HelperRequest| None));
+        let (s, _, r) = create(&h, &admin, KEY, &plugin_body(&plugin(), "0"));
+        assert_eq!(s, 201, "{r}");
+        let op = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            settled_op(&h, &op).state,
+            OperationState::AwaitingReconciliation
+        );
+        drop(helper);
+        (json(&r)["installation_id"].as_str().unwrap().to_owned(), op)
+    };
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    // before the reconciliation: in flight, and the view says the release is pending
+    let journalled = journal_frames(&h).len();
+    let (_, _, r) = create(
+        &h,
+        &admin,
+        "ik_rr_later_0000001",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(detail(&r), "ERR_FAILED_PREREQUISITE", "{r}");
+    assert_eq!(journal_frames(&h).len(), journalled);
+    let (s, _, r) = super::updates::view(&h, &admin, &id);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(
+        (&json(&r)["state"], &json(&r)["state_reason"]),
+        (
+            &serde_json::json!("installed"),
+            &serde_json::json!("install_pending")
+        ),
+        "{r}"
+    );
+    let helper = FakeHelper::start(&d.0, executes);
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 1);
+    let rec = settled_op(&h, &op);
+    assert_eq!(
+        (rec.state, rec.error_detail_code),
+        (OperationState::Succeeded, None)
+    );
+    assert_eq!(history(&h, &id), [(InstallationState::Installed, 1, None)]);
+    // the restart asked InstallRelease again, of this release, and nothing else
+    assert_eq!(helper.verbs_after(1), ["install_release"]);
+    assert_eq!(
+        helper.seen.lock().unwrap()[0].action,
+        HelperAction::InstallRelease { artifact: plugin() }
+    );
+    let (s, _, r) = super::updates::view(&h, &admin, &id);
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(json(&r)["state"], "installed", "{r}");
+    assert!(json(&r).get("state_reason").is_none(), "{r}");
+    // ALLOW: the node takes a new create again
+    let (s, _, r) = create(
+        &h,
+        &admin,
+        "ik_rr_later_0000002",
+        &body(&provider(), "cp-023", "0"),
+    );
+    assert_eq!(s, 202, "a later install is accepted: {r}");
+    let later = json(&r)["operation"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(settled_op(&h, &later).state, OperationState::Succeeded);
+    drop(helper);
+    // a second start finds nothing left to reconcile
+    assert_eq!(reconcile_pending(h.packages.as_ref().unwrap()), 0);
 }

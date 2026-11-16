@@ -478,8 +478,11 @@ fn plugin_spec(req: &CreateBody, action: &str) -> Result<PluginSpec, ErrorCode> 
             {
                 return Err(mgt::MGT_FIELD_INVALID);
             }
+            // a console install or update job names its hosted instance: the card's plugin form (no target_instance,
+            // S2.7 3e B1) is not a job this console builds, so it stays refused as before
+            let target_instance = create.target_instance.ok_or(mgt::MGT_FIELD_INVALID)?;
             Ok(PluginSpec {
-                target_instance: Some(create.target_instance),
+                target_instance: Some(target_instance),
                 expected_generation: Some(n),
                 ..PluginSpec::default()
             })

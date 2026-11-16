@@ -1376,3 +1376,6 @@ fn kms2e_ii_a2_the_scc_queue_is_bounded() {
 // S4.21: the racks snapshot route through the real listeners
 #[path = "racks.rs"]
 mod racks;
+// S4.21: the racks SSE stream route through the real listeners (beside racks.rs, reusing its doubles)
+#[path = "racks_stream.rs"]
+mod racks_stream;
