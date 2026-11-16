@@ -2856,9 +2856,24 @@ fn stamp_stripe(
     data: RecordId,
     parity: RecordId,
 ) {
+    stamp_stripe_with(md, ctx, record, stripe, data, parity, false);
+}
+
+/// [`stamp_stripe`], its descriptor (S4.12b C2b-2) a sealed stripe's tagged v2 one when `tagged`.
+#[cfg(feature = "ec-provisional")]
+fn stamp_stripe_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    record: RecordId,
+    stripe: [u8; 16],
+    data: RecordId,
+    parity: RecordId,
+    tagged: bool,
+) {
     use nv_stx_format::stripe::{
-        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, StripeDescriptorV1,
-        StripeFragment, StripeMember, encode_stripe_descriptor,
+        CODING_MATRIX_VERSION_1, CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL, STRIPE_AUTH_TAG_LEN,
+        StripeAuthKey, StripeDescriptorV1, StripeFragment, StripeMember, encode_stripe_descriptor,
+        encode_stripe_descriptor_v2,
     };
     use nv_stx_metadata::authority::StripeDescriptorKey;
     use nv_stx_metadata::records::record_directory::{StripeDescriptorBody, StripeRef};
@@ -2882,7 +2897,7 @@ fn stamp_stripe(
         group_offset: u64::from(i) * 5,
         span: 5,
     };
-    let descriptor = encode_stripe_descriptor(&StripeDescriptorV1 {
+    let d = StripeDescriptorV1 {
         k: 1,
         m: 1,
         coding_scheme: CODING_SCHEME_SOFTWARE_CAUCHY_PROVISIONAL,
@@ -2907,8 +2922,18 @@ fn stamp_stripe(
             },
         ],
         group_sha256: [9; 32],
-    })
-    .unwrap();
+    };
+    let descriptor = if tagged {
+        let key = StripeAuthKey {
+            key_id: [0x4b; 16],
+            key_version: 1,
+        };
+        encode_stripe_descriptor_v2(&d, key, |_| Ok::<_, ()>([0x7a; STRIPE_AUTH_TAG_LEN]))
+            .unwrap()
+            .unwrap()
+    } else {
+        encode_stripe_descriptor(&d).unwrap()
+    };
     raw_put(
         md,
         ctx,
@@ -2977,6 +3002,67 @@ fn m3_a_retired_versions_parity_retires_only_with_a_stripe_it_owns() {
     assert_eq!(
         state(&md, &ctx, record_of(0x43)),
         ProtectionState::Protected
+    );
+}
+
+/// S4.12b C2b-2 (cargo feature `ec-provisional`): a sealed stripe's descriptor is a tagged v2 one, and its parity
+/// retires with the version that owns it as a raw stripe's does. ALLOW: version 0x44's record is the data member of a
+/// stripe with a v2 descriptor, so retiring 0x44 flips its record and the parity (2 rows). DENY: version 0x45's record
+/// names a v2 stripe whose data member is 0x44's: the parity stays `Protected`. Before C2b-2 the v2 descriptor did not
+/// decode for reclamation and the owned parity was never freed.
+#[cfg(feature = "ec-provisional")]
+#[test]
+fn c2b2_a_sealed_stripes_tagged_descriptor_frees_its_parity_with_its_owner() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    for g in [0x44, 0x45, 0x46] {
+        put(&md, &ctx, g);
+    }
+    let (owned, foreign) = (
+        RecordId::from_bytes([0xD4; 16]).unwrap(),
+        RecordId::from_bytes([0xD5; 16]).unwrap(),
+    );
+    stamp_stripe_with(
+        &md,
+        &ctx,
+        record_of(0x44),
+        [0xEE; 16],
+        record_of(0x44),
+        owned,
+        true,
+    );
+    stamp_stripe_with(
+        &md,
+        &ctx,
+        record_of(0x45),
+        [0xEF; 16],
+        record_of(0x44),
+        foreign,
+        true,
+    );
+    let scope = maintenance(&ctx);
+    let retire_g = |g| {
+        block_on(retire(
+            &md,
+            &scope,
+            &superseded(g, None),
+            RETIRED_AT,
+            mint(),
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        retire_g(0x44),
+        2,
+        "0x44's record and its sealed stripe's parity"
+    );
+    assert_eq!(state(&md, &ctx, owned), ProtectionState::Retiring);
+    assert_eq!(retire_g(0x45), 1, "0x45's own record only");
+    assert_eq!(
+        state(&md, &ctx, foreign),
+        ProtectionState::Protected,
+        "a sealed stripe the version does not own keeps its parity"
     );
 }
 
@@ -3275,6 +3361,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             None,
             true,
             floor,
+            0,
         ))
         .unwrap()
     };
@@ -3312,6 +3399,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             Some(o),
             true,
             floor,
+            0,
         ))
         .unwrap()
         .dead
@@ -3728,4 +3816,47 @@ fn c8b_a_withdrawn_given_up_part_hands_its_leaves_over_in_the_withdrawal() {
             .all(|r| state(&md, &ctx, r.record_id) == ProtectionState::Retiring),
         "withdrawn: the leaves retire"
     );
+}
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026). Consecutive passes take consecutive scrub windows of an allocation's
+/// scanned records, each SCRUB_RECORDS_PER_PASS long, wrapping at the end, so 20 records are all sampled within
+/// ceil(20 / 8) = 3 passes; an allocation of fewer records is sampled whole every pass, and an empty one not at all.
+#[test]
+fn s412b_r1e_consecutive_passes_scrub_consecutive_windows() {
+    let records: Vec<RecordId> = (1..=20u8)
+        .map(|i| RecordId::from_bytes([i; 16]).unwrap())
+        .collect();
+    let mut cursor = 0;
+    let mut seen = Vec::new();
+    let mut windows = Vec::new();
+    for _ in 0..3 {
+        let (w, next) = scrub_window(&records, cursor);
+        assert_eq!(w.len(), SCRUB_RECORDS_PER_PASS);
+        windows.push(w.clone());
+        seen.extend(w);
+        cursor = next;
+    }
+    assert_eq!(windows[0], records[0..8].to_vec(), "pass 1: records 0..8");
+    assert_eq!(windows[1], records[8..16].to_vec(), "pass 2: the next 8");
+    assert_eq!(
+        windows[2],
+        [&records[16..20], &records[0..4]].concat(),
+        "pass 3: the last 4, then wrapping"
+    );
+    assert_eq!(cursor, 4, "pass 4 starts after the wrap");
+    seen.sort_by_key(|r| *r.as_bytes());
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        records.len(),
+        "every record sampled in 3 passes"
+    );
+
+    let few = &records[..5];
+    assert_eq!(
+        scrub_window(few, 3),
+        ([&few[3..], &few[..3]].concat(), 3),
+        "fewer than 8: all of them, every pass"
+    );
+    assert_eq!(scrub_window(&[], 7), (Vec::new(), 0), "none: nothing");
 }

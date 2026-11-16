@@ -237,6 +237,7 @@ fn put_req(len: u64) -> PutRequest {
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
         metadata: PutMetadata::default(),
+        expected_head: None,
     }
 }
 
@@ -1441,6 +1442,7 @@ async fn preserve_complete_then_get_round_trip() {
     let out = complete_upload(
         &md,
         &CompleteRequest {
+            expected_head: None,
             ctx: &ctx,
             bucket,
             key: &okey,

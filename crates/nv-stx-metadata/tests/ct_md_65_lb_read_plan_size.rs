@@ -51,6 +51,7 @@ fn worst_sources() -> Vec<LineageSource> {
                 bucket_name: vec![b'b'; 63],
                 key,
                 version_id: Some(PublicVersionId::Versioned(VersionToken::of(generation))),
+                generation,
             }
         })
         .collect()
@@ -152,9 +153,10 @@ fn ct_md_65_lb_read_plan_worst_case_fits_the_meta_1_bound() {
     //   tags (S4.6, field 16: a 2-byte tag) 10 x (2+2+(key 1+2+512, value 1+2+1,024)) = 10 x 1,546 = 15,460
     //   lineage_ref (S3.5 slice 3a, field 17: a 2-byte tag) 2+1+16 = 19
     //   lineage_sources (S3.5 slice 3b-i, field 18: a 2-byte tag) 64 x (2+2+(bucket_id 1+1+16, key 1+2+1,024,
-    //   version_id 1+1+27, bucket_name 1+1+63 = 1,139)) = 64 x 1,143 = 73,152
-    // = 102,503. A drift here means a field, a tag width or a bound moved; recount before changing the number.
-    assert_eq!(bytes.len(), 102_503);
+    //   version_id 1+1+27, bucket_name 1+1+63, generation (S4.7 task 3, the lineage pin) 1+1+16 = 1,157)) =
+    //   64 x 1,161 = 74,304
+    // = 103,655. A drift here means a field, a tag width or a bound moved; recount before changing the number.
+    assert_eq!(bytes.len(), 103_655);
 }
 
 /// S3.5 slice 3b-i: the lineage sources alone, at their bound, on an otherwise ordinary-sized plan, fit; one source more

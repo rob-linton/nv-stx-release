@@ -302,6 +302,8 @@ fn script(s: &StorageId, d: &Arc<Double>) -> Script {
     sc.policy_state = true;
     // S4.6 slice 3b: a storage before slice 3b offers no bit 21
     sc.list_versions = !d.no_list_versions;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     sc.responder = Some(Arc::new(
         move |seen: &crate::session::tests::acceptor::MetaSeen, _| {
             d.record_envelope(&seen.request_id, &seen.trace);
@@ -6356,6 +6358,8 @@ struct PutSeen {
     /// S4.6 slice 3: `PutTarget.lock_token` and the `Dispatch` capability's bytes, as storage received them.
     lock_token: Vec<u8>,
     capability: Vec<u8>,
+    /// (S4.7 folder ACL slice B) `PutTarget.expected_head` (fields 9/10) as storage received it.
+    expected_head: Option<nv_stx_rpc::proto::exec::put_target::ExpectedHead>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -6363,7 +6367,9 @@ struct PutSeen {
 /// `n`th PutObject `Dispatch` gets the `n`th of `refusals` (status, code) as its RESPONSE before `Accepted`; past the end
 /// of `refusals`, `ERR_UNSUPPORTED`. A refusal other than step 6's stands for "storage admitted the decision and ended
 /// the request" (this harness cannot stream `Accepted`, so a served PUT is the bed bench's evidence). Each Dispatch is
-/// recorded in `seen`. META requests go to the double.
+/// recorded in `seen`. META requests go to the double. (S4.7 folder ACL slice B) Storage offers bit 25 `exec.put-pin`
+/// unless the double says otherwise (`Double::no_put_pin`), and each PutObject `Dispatch` first lands the next queued
+/// overwrite (`Double::overwrites`: another writer's PUT landing while this one is in flight).
 fn put_script(
     s: &StorageId,
     d: &Arc<Double>,
@@ -6375,6 +6381,7 @@ fn put_script(
     let d = Arc::clone(d);
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
+    sc.put_pin = !d.no_put_pin;
     sc.responder = Some(Arc::new(
         move |m: &crate::session::tests::acceptor::MetaSeen, _| {
             let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
@@ -6419,7 +6426,16 @@ fn put_script(
                             .collect(),
                         lock_token: t.lock_token.clone(),
                         capability: x.capability.clone(),
+                        expected_head: t.expected_head.clone(),
                     });
+                    {
+                        let mut queued = d.overwrites.lock().unwrap();
+                        if !queued.is_empty() {
+                            let (g, by) = queued.remove(0);
+                            *d.head.lock().unwrap() = (Some(g), Some(by));
+                            *d.missing.lock().unwrap() = false;
+                        }
+                    }
                     let (status, code) = refusals
                         .get(n)
                         .copied()
@@ -6580,6 +6596,7 @@ fn ais_l1_the_probe_and_the_alternate_reserve_explicitly_and_a_second_decline_is
                         5,
                         [0x11; 16],
                         super::exec::PutMetadata::default(),
+                        None,
                     )
                     .await;
                 begun.err()
@@ -11506,6 +11523,8 @@ fn get_serving_script_moving(s: &StorageId, d: &Arc<Double>, moved: Option<usize
     let mut sc = Script::meta(s, Vec::new());
     sc.policy_state = true;
     sc.reserve_inline = true;
+    // S4.7 task 3: a storage before the ResolveRead pin offers no bit 24
+    sc.resolve_pin = !d.no_resolve_pin;
     let read_of = |m: &crate::session::tests::acceptor::MetaSeen| {
         let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
         let target = match &e.body {
@@ -13157,18 +13176,30 @@ const THEIRS: &[u8] = b"theirs";
 /// The denied source's key: never in any answer.
 const SECRET_SOURCE_KEY: &str = "hidden/src-raw.tif";
 
-/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`.
+/// One lineage source in bucket `name` of namespace A (its id the double's), at `key`, current or `version`; its
+/// generation (S4.7 task 3, the lineage pin) is the named version's own, else [`current_source_generation`].
 fn lineage_source(
     name: &[u8],
     key: &str,
     version: Option<nv_stx_types::version::PublicVersionId>,
 ) -> nv_stx_metadata::lb_adapter::LineageSource {
+    let generation = match version {
+        Some(nv_stx_types::version::PublicVersionId::Versioned(t)) => t.generation(),
+        _ => current_source_generation(),
+    };
     nv_stx_metadata::lb_adapter::LineageSource {
         bucket: nv_stx_types::id::BucketId::from_bytes(double::bucket_id(&A, name)).unwrap(),
         bucket_name: name.to_vec(),
         key: key.as_bytes().to_vec(),
         version_id: version,
+        generation,
     }
+}
+
+/// (S4.7 task 3, the lineage pin) The generation a current (or `null`) lineage source carries: the version the plan's
+/// snapshot found Released.
+fn current_source_generation() -> nv_stx_types::id::InternalGenerationId {
+    nv_stx_types::id::InternalGenerationId::from_bytes([0x44; 16]).unwrap()
 }
 
 /// A named version of a source (its generation's `Versioned` id).

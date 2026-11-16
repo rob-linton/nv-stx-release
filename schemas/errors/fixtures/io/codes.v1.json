@@ -1,5 +1,5 @@
 {
-  "description": "Hand-written golden values for the IO domain (SEAM-20 §3.4 layout: domain 0x05 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0). Copied from the SEAM-05 §6 table (0.4; IO_NOT_RELEASED un-held in 0.5), never from schemas/errors/io.v1.toml or the generator. `codes` lists the ten registered codes as \"<u32 hex> <kind> <default retry> <default effect>\" (Kind and Retry columns; effect = the kind's SEAM-20 §3.3 default). `positions` pins every §6 table position to its name and its Registered state (registered, held or reserved), keyed by the u32 value of its ordinal: a held or reserved position is never given to another code (SEAM-20 0.21 §3.6 held rule). Its keys start with 0x, so the shared `<PREFIX>_` fixture loops skip them. crates/nv-stx-errors tests compare the generated registry and the SEAM-05 §6 text with this file; editing `positions` is a change to the held rule and needs the owner's review.",
+  "description": "Hand-written golden values for the IO domain (SEAM-20 §3.4 layout: domain 0x05 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0). Copied from the SEAM-05 §6 table (0.4; IO_NOT_RELEASED un-held in 0.5; IO_SELECTION_MOVED appended as row 31 by S4.7 folder ACL slice B, Registered 1.0), never from schemas/errors/io.v1.toml or the generator. `codes` lists the eleven registered codes as \"<u32 hex> <kind> <default retry> <default effect>\" (Kind and Retry columns; effect = the kind's SEAM-20 §3.3 default). `positions` pins every §6 table position to its name and its Registered state (registered, held or reserved), keyed by the u32 value of its ordinal: a held or reserved position is never given to another code (SEAM-20 0.21 §3.6 held rule). Its keys start with 0x, so the shared `<PREFIX>_` fixture loops skip them. crates/nv-stx-errors tests compare the generated registry and the SEAM-05 §6 text with this file; editing `positions` is a change to the held rule and needs the owner's review.",
   "domain": "0x05",
   "codes": {
     "IO_ADMISSION_REJECTED": "0x05000001 overloaded backoff none",
@@ -11,7 +11,8 @@
     "IO_NOT_FOUND": "0x05000016 not_found no none",
     "IO_NOT_RELEASED": "0x05000017 not_released after_change none",
     "IO_INTEGRITY_FAILURE": "0x05000018 integrity_failure after_change none",
-    "IO_STREAM_TERMINATED": "0x0500001A transport_failure client_restart none"
+    "IO_STREAM_TERMINATED": "0x0500001A transport_failure client_restart none",
+    "IO_SELECTION_MOVED": "0x0500001F stale_generation refresh none"
   },
   "positions": {
     "0x05000001": "IO_ADMISSION_REJECTED registered",
@@ -43,6 +44,7 @@
     "0x0500001B": "IO_CROSS_NAMESPACE held",
     "0x0500001C": "IO_LIMIT_EXCEEDED held",
     "0x0500001D": "IO_CAPABILITY_INVALID held",
-    "0x0500001E": "IO_MAINTENANCE_REJECTED held"
+    "0x0500001E": "IO_MAINTENANCE_REJECTED held",
+    "0x0500001F": "IO_SELECTION_MOVED registered"
   }
 }

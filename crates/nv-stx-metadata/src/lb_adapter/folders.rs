@@ -20,6 +20,28 @@
 //! - **Caller** (field 10, `caller_mapping`): the verified principal's IdentityMapping subject row (`0x07`) and its SID
 //!   lookup row (`0xFF`), read only when at least one prefix is `Present`; no request field names a principal or SID.
 //!   Groups are not held.
+//! - **Owner** (S4.7 task 3, "owner-at-GET"; request field 8 `version_id`, answer field 12 `caller_is_owner`, the
+//!   SEAM-14 owner's ruling "compare principals, not SIDs", which replaced the owner's mapping rows the SEAM-03 owner
+//!   refused): whether the `owner_principal` of the version `version_id` names (absent: the current version) is the
+//!   caller's principal, compared under the caller mapping's conditions (a `Present` folder, the same snapshot and
+//!   namespace). No identity row of the owner is read. A request names a version only beside a non-empty chain.
+//!   (The SEAM-14 rule, the existence-oracle fix) No object (no head, the selector finds no version, a token naming
+//!   none) is `false`, "Other", so a missing key decides as another's key does; a delete marker compares its own owner.
+//!   Absent is the read-error fallback only, and it is never `false`: the owner is then unknown, never guessed.
+//! - **Container** (S4.7 folder ACL slice C, request field 9 `container`, the SEAM-03 owner's ruling of 16 November
+//!   2026): a delimiter listing of prefix `P` (ending in `/`) asks `P`'s own chain, every prefix of `P` ending in `/`
+//!   INCLUDING `P` ([`FolderChain::container_of`]), with the same one-batch point reads and the nearest present
+//!   folder's descriptor and the caller's mapping. No owner and no version is read: fields 12-14 are never answered.
+//!   A container with a `version_id`, or a `P` not ending in `/` (or a chain that is not exactly `P`'s), is refused
+//!   `MD_KEY_MALFORMED` before any read ([`ShapeReject::is_key_malformed`]).
+//! - **Pin** (S4.7 task 3, the answer oneof of field 13 `evaluated_generation` and field 14 `evaluated_none`, the
+//!   orchestrator's MAJOR M1 fix, shape agreed with the SEAM-03 owner): what the head selected for the owner
+//!   comparison, present exactly when field 12 is and the version was selected through the head (no `version_id`: the
+//!   head's current version; `Null`: its null version or the unversioned-current rule). Field 13 is that version's
+//!   `InternalGenerationId` (an object or a delete marker); field 14 (`true` only) says the head selected nothing, beside
+//!   `false` only. Absent for a `Versioned` token, which already names its generation. Gated like field 12. nv-stx-lb
+//!   pins it into `ResolveRead` (request oneof field 8 `expected_generation` / field 9 `expected_none`), so what it
+//!   serves is what the owner was compared on, or nothing.
 use core::num::NonZeroU64;
 
 use nv_stx_types::FolderPrefix;
@@ -49,10 +71,17 @@ pub struct ChainTooLong;
 /// the length of each ancestor, shortest first; ancestor `i` is `key[..lengths[i]]`. The fields are private, so every
 /// value holds the module's request rules: it is built only by [`FolderChain::of`] (nv-stx-lb) or
 /// [`FolderChain::from_wire`] (the broker's decode). The default is the empty chain (nothing asked).
+///
+/// (S4.7 folder ACL slice C, request field 9 `container`, the SEAM-03 owner's ruling of 16 November 2026) A container
+/// chain ([`FolderChain::container_of`], [`FolderChain::container_from_wire`]) is a listed prefix `P` ending in `/`
+/// and every prefix of it ending in `/`, `P` itself INCLUDED (the self-exclusion of [`FolderChain::of`] is lifted on
+/// this path only): the nearest present one is `P`'s own folder or its nearest explicit ancestor. It reads no owner
+/// and no version.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FolderChain {
     key: Vec<u8>,
     lengths: Vec<u16>,
+    container: bool,
 }
 
 impl core::fmt::Debug for FolderChain {
@@ -61,14 +90,76 @@ impl core::fmt::Debug for FolderChain {
         f.debug_struct("FolderChain")
             .field("key_len", &self.key.len())
             .field("count", &self.lengths.len())
+            .field("container", &self.container)
             .finish()
     }
 }
 
 impl FolderChain {
+    /// (S4.7 folder ACL slice C) The container chain of listed prefix `prefix`: every prefix of it that ends in
+    /// [`FOLDER_SEPARATOR`], shortest first, `prefix` itself last (`a/b/` has `a/` and `a/b/`).
+    ///
+    /// # Errors
+    /// [`ChainTooLong`] for a prefix that is no container (empty, or not ending in `/`), one over [`FOLDER_KEY_MAX`]
+    /// bytes or not UTF-8, and one with more than [`FOLDER_PREFIXES_MAX`] separators: refused, never truncated.
+    pub fn container_of(prefix: &[u8]) -> Result<Self, ChainTooLong> {
+        if prefix.last() != Some(&FOLDER_SEPARATOR)
+            || prefix.len() > FOLDER_KEY_MAX
+            || core::str::from_utf8(prefix).is_err()
+        {
+            return Err(ChainTooLong);
+        }
+        let mut lengths = Vec::new();
+        for (i, b) in prefix.iter().enumerate() {
+            if *b == FOLDER_SEPARATOR {
+                // (SEAM-14 §3.14) the decision never rests on a partial ancestor set
+                if lengths.len() == FOLDER_PREFIXES_MAX {
+                    return Err(ChainTooLong);
+                }
+                lengths.push(u16::try_from(i.saturating_add(1)).map_err(|_| ChainTooLong)?);
+            }
+        }
+        Ok(Self {
+            key: prefix.to_vec(),
+            lengths,
+            container: true,
+        })
+    }
+
+    /// (S4.7 folder ACL slice C) The container chain a request carries with field 9 set: the chain rules of
+    /// [`FolderChain::from_wire`], and then the container's own (the SEAM-03 owner's ruling): `folder_key` is a listed
+    /// prefix ending in `/`, and the lengths are exactly [`FolderChain::container_of`]'s, the prefix itself included.
+    ///
+    /// # Errors
+    /// A `ShapeReject`, [`ShapeReject::is_key_malformed`] for the container's own rules (`MD_KEY_MALFORMED`).
+    pub fn container_from_wire(key: Vec<u8>, lengths: &[u32]) -> Result<Self, ShapeReject> {
+        // SEAM-03 INV-MD-34: (the SEAM-03 owner's ruling) a container is a prefix ending in '/': else nothing is read
+        if key.last() != Some(&FOLDER_SEPARATOR) {
+            return Err(ShapeReject::key(OP, "a container prefix not ending in '/'"));
+        }
+        let chain = Self::from_wire(key, lengths)?;
+        // SEAM-03 INV-MD-34: the listed prefix and each of its own prefixes, once: the nearest present is never chosen
+        // from a partial set
+        match Self::container_of(&chain.key) {
+            Ok(whole) if whole.lengths == chain.lengths => Ok(whole),
+            _ => Err(ShapeReject::key(
+                OP,
+                "a container chain that is not the listed prefix's own prefixes",
+            )),
+        }
+    }
+
+    /// (S4.7 folder ACL slice C, request field 9) Whether this is a listed prefix's container chain (the prefix itself
+    /// included, no owner read) rather than an object key's ancestors.
+    #[must_use]
+    pub fn is_container(&self) -> bool {
+        self.container
+    }
+
     /// The candidate explicit ancestors of object `key`: every strict prefix of the key that ends in
     /// [`FOLDER_SEPARATOR`], shortest first (`a/b/c` has `a/` and `a/b/`; `a` has none, and `a/` has none, the key
-    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept).
+    /// itself never being its own ancestor). A key with none is the empty chain (the key is not kept). The object path
+    /// keeps this exclusion; only a listing's [`FolderChain::container_of`] includes the prefix itself (S4.7 slice C).
     ///
     /// # Errors
     /// [`ChainTooLong`] for a key with more than [`FOLDER_PREFIXES_MAX`] candidates, refused and never truncated, and
@@ -95,6 +186,7 @@ impl FolderChain {
         Ok(Self {
             key: key.to_vec(),
             lengths,
+            container: false,
         })
     }
 
@@ -137,7 +229,11 @@ impl FolderChain {
             out.push(u16::try_from(len).map_err(|_| reject("a folder length past the key"))?);
             previous = len;
         }
-        Ok(Self { key, lengths: out })
+        Ok(Self {
+            key,
+            lengths: out,
+            container: false,
+        })
     }
 
     /// The number of ancestors.
@@ -303,6 +399,71 @@ impl CallerSidMapping {
         }
         Ok(())
     }
+}
+
+/// (S4.7 task 3) The owner comparison's rules against its answer: like the caller's mapping, answered only behind an
+/// open gate and beside a `Present` folder, `true` and `false` alike. [`check_folders`] has already held the folder
+/// rules.
+pub(crate) fn check_caller_is_owner(
+    bucket_has_folders: bool,
+    folders: &[FolderAnswer],
+    caller_is_owner: Option<bool>,
+) -> Result<(), ShapeReject> {
+    if caller_is_owner.is_none() {
+        return Ok(());
+    }
+    // SEAM-03 INV-MD-34: the owner is read only when a folder applies, as the caller's rows are
+    if !bucket_has_folders {
+        return Err(reject("caller_is_owner behind a closed gate"));
+    }
+    if !folders
+        .iter()
+        .any(|f| matches!(f.read, FolderRead::Present { .. }))
+    {
+        return Err(reject("caller_is_owner with no present folder"));
+    }
+    Ok(())
+}
+
+/// (S4.7 task 3, the M1 pin) The rules of the answer's oneof (field 13 `evaluated_generation`, field 14
+/// `evaluated_none`; the reasons name the oneof by field 13) against its answer and request: gated exactly like field 12
+/// (an open gate and a `Present` folder), only beside a field 12, and never for a request naming a `Versioned` token
+/// (whose generation is already pinned); `NoVersion` only beside `caller_is_owner = false` (no object has no owner).
+/// [`check_caller_is_owner`] has already held field 12's rules.
+pub(crate) fn check_evaluated_generation(
+    bucket_has_folders: bool,
+    folders: &[FolderAnswer],
+    caller_is_owner: Option<bool>,
+    evaluated: Option<super::EvaluatedSelection>,
+    version_id: Option<nv_stx_types::PublicVersionId>,
+) -> Result<(), ShapeReject> {
+    let Some(evaluated) = evaluated else {
+        return Ok(());
+    };
+    // SEAM-03 INV-MD-34: the pin travels only with the owner comparison it records
+    if !bucket_has_folders {
+        return Err(reject("evaluated_generation behind a closed gate"));
+    }
+    if !folders
+        .iter()
+        .any(|f| matches!(f.read, FolderRead::Present { .. }))
+    {
+        return Err(reject("evaluated_generation with no present folder"));
+    }
+    if caller_is_owner.is_none() {
+        return Err(reject("evaluated_generation without caller_is_owner"));
+    }
+    if matches!(
+        version_id,
+        Some(nv_stx_types::PublicVersionId::Versioned(_))
+    ) {
+        return Err(reject("evaluated_generation for a named version"));
+    }
+    // SEAM-03 INV-MD-34: (the SEAM-14 "no object is Other" rule) nothing selected has no owner, never the caller
+    if evaluated == super::EvaluatedSelection::NoVersion && caller_is_owner == Some(true) {
+        return Err(reject("evaluated_none beside caller_is_owner true"));
+    }
+    Ok(())
 }
 
 /// The folder rules of an answer against its request (module docs): the gate, one answer per requested prefix in
