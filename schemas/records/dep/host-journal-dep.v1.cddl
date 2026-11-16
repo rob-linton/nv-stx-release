@@ -101,10 +101,34 @@ installation-record-v2 = {
   8 => 2,                         ; desired: disabled
 }
 
+; record_type 0x8032 InstallationRecord, payload_version 5 (S2.7 3e B1; nv-stx3's SEAM-19 co-owner ruling of
+; 15 November 2026; code first, the SEAM-19 rows in the daily docs PR): a plugin installation's installed or failed
+; record. Version 2's key set with key 2 = "plugin" (a plugin is no hosted provider instance) and key 5 = 6
+; (installed: its release staged by the helper's InstallRelease, never activated) or 3 (failed); key 6 is present iff
+; key 5 is 3, and key 8 is refused (a plugin record carries no desired state). A version-5 frame whose key 2 is not
+; "plugin", whose key 5 is 4 or 5, or that carries key 8 is VersionShape, checked before every field rule; a plugin
+; record whose state is 1 or 2, in any version, is PluginState. A plugin's removal and revocation are payload_versions
+; 3 and 4 (not stated here, as for a provider's): there key 2 may be "plugin", and key 24 (the removal's prior state)
+; may be 6 only when key 2 is "plugin"; a provider's prior 6 is RemovalShape, and every earlier v3/v4 encoding stays
+; valid. Versions 1 and 2 never carry "plugin" (key 2 is hosted-instance). An older reader refuses a plugin record
+; as an unknown instance (v3/v4) or as UnknownPayloadVersion(5), so the store opens ReadOnly until compaction drops it.
+; Same golden-vector file (accept-v5 / refuse-v5 / refuse-reader-v5 lines).
+installation-record-v5 = {
+  1 => bstr .size 16,             ; installation_id
+  2 => "plugin",                  ; instance: the plugin marker, never a hosted provider instance
+  3 => digest,                    ; artifact: the plugin release's ArtifactDigest
+  4 => 1..9007199254740991,       ; generation: 1 (a plugin has no generation chain; its create expects 0)
+  5 => plugin-installation-state, ; state
+  ? 6 => tstr,                    ; dep_code: the helper's code name; present iff state is 3
+}
+
 hosted-instance = "cp-023" / "cp-020"
 
-; installation states (append-only, never 0): 1 activating, 2 active, 3 failed, 4 removed, 5 revoked
+; installation states (append-only, never 0): 1 activating, 2 active, 3 failed, 4 removed, 5 revoked, 6 installed.
+; 6 is a plugin's only (refused for a provider in every version, PluginState); a plugin never takes 1 or 2. Versions
+; 1 and 2 carry a provider's states only (1..5).
 installation-state = 1..5
+plugin-installation-state = 6 / 3
 
 ; record_type 0x0031 UploadProgress, payload_version 1 (SEAM-19 §3.20 registry row 0x0031; WP-D0-07 S1.7 PR-2a, the
 ; payload text a seam note): one record per durable change of a package upload session, written by nv-stx-agent's

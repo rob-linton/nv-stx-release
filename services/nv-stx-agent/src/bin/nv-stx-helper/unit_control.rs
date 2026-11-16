@@ -1019,7 +1019,8 @@ pub(crate) fn authorize(
             "journal_seq {seq} names no 0x8032 installation record (missing, or a record of another type)"
         )));
     };
-    if rec.instance != instance {
+    // a plugin installation's record (key 2 "plugin") is never a provider unit's: it never names this instance
+    if rec.instance.hosted() != Some(instance) {
         return Err(Refusal::refused(format!(
             "unit instance {i} is not the instance {} of the 0x8032 record at journal_seq {seq}",
             rec.instance.as_str()

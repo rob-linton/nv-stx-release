@@ -248,6 +248,7 @@ impl Client {
     /// # });
     /// ```
     pub async fn current_timestamp(&self) -> Result<Timestamp> {
+        crate::stats::tso_site("current_timestamp"); // nv-stx patch 0009: begin_* and direct callers
         self.pd.clone().get_timestamp().await
     }
 

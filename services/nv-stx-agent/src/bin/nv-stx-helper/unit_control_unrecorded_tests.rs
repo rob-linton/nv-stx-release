@@ -1322,7 +1322,7 @@ fn ct_dep_40_the_template_and_each_drop_in_compose_into_one_identity() {
 fn active_record(seq: u64, instance: &str) -> Vec<u8> {
     let r = InstallationRecord {
         installation_id: InstallationId::from_bytes([0x17; 16]).unwrap(),
-        instance: instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(instance.parse().unwrap()),
         artifact: [0x5e; 32],
         generation: 1,
         state: InstallationState::Active,

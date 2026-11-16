@@ -110,7 +110,7 @@ impl RacksDispatch {
         let (mut outer, tenant, namespace) =
             self.authorize_scope(session, reresolve, input, request)?;
         if op != SESSIONS_OPERATION {
-            return self.send(&outer);
+            return self.send(&outer, input.row.path_template);
         }
         // S4.21: the sessions row's body, checked only after the ALLOW; the snapshot reads none
         let req = parse_sessions_body(input.body)?;
@@ -120,7 +120,7 @@ impl RacksDispatch {
         outer.body = serde_json::json!({"issuer_key": super::racks_ticket::hex(&key.public())})
             .to_string()
             .into_bytes();
-        match self.send(&outer)? {
+        match self.send(&outer, input.row.path_template)? {
             Routed::Ok(_, body, _) => {
                 let grant = Ticketing {
                     principal: session.principal_id,
@@ -161,34 +161,64 @@ impl RacksDispatch {
         request: &RequestId,
     ) -> Result<(DispatchRequest, nv_stx_types::id::TenantId, NamespaceId), Refused> {
         let row = input.row;
+        // S1.18 rerun 7 triage: every refusal before the evaluate is named (the agent's sink is fixed at INFO, so a
+        // debug line never shows); no token, principal ID or object key, only the reason and the route template
+        let early = |reason: &'static str, code: ErrorCode| {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.reason = reason,
+                f.code = code.name().unwrap_or("unregistered"),
+                "racks route: refused before the evaluate"
+            );
+            Refused::Code(code)
+        };
         // SEAM-17 INV-MGT-34: the snapshot, the stream and the fast-session ticket are the racks rows served; another
         // is planned (501), never a no-op
         if row.operation.0 != OPERATION
             && row.operation.0 != STREAM_OPERATION
             && row.operation.0 != SESSIONS_OPERATION
         {
-            return Err(Refused::Code(err::ERR_FEATURE_PLANNED));
+            return Err(early("operation_not_served", err::ERR_FEATURE_PLANNED));
         }
         let Audience::ClusterMgmt(cluster) = session.audience else {
-            return Err(Refused::Code(auz::AUZ_DENIED));
+            return Err(early("audience_not_cluster", auz::AUZ_DENIED));
         };
         // the target chain: a system principal has no tenant to act in (never inferred from the target)
         let PrincipalHome::Tenant(tenant) = session.principal_home else {
             tracing::info!("racks route: a system principal on a namespace route; refused");
-            return Err(Refused::Code(auz::AUZ_DENIED));
+            return Err(early("system_principal", auz::AUZ_DENIED));
         };
         // SEAM-14 INV-AUZ-15: the namespace is the matched path's; nothing of the query or body is read
         let namespace = match input.params {
-            [("namespace_id", ns)] => NamespaceId::parse_text(ns)
-                .map_err(|_| Refused::Code(err::ERR_CONCEALED_NOT_FOUND))?,
-            _ => return Err(Refused::Code(err::ERR_FEATURE_PLANNED)),
+            [("namespace_id", ns)] => NamespaceId::parse_text(ns).map_err(|_| {
+                early(
+                    "namespace_id_unparsable (concealed 404)",
+                    err::ERR_CONCEALED_NOT_FOUND,
+                )
+            })?,
+            _ => return Err(early("path_params_unexpected", err::ERR_FEATURE_PLANNED)),
         };
         let ActionSelector::Fixed(action) = row.action;
         let action: ActionId = action
             .0
             .parse()
-            .map_err(|_| Refused::Code(err::ERR_INTERNAL))?;
+            .map_err(|_| early("action_unparsable", err::ERR_INTERNAL))?;
         let target = PathTarget { tenant, namespace };
+        // S1.18 rerun 7 triage: the evaluate's decision, its inputs (the principal's kind, never its ID) and the answer
+        // it leads to; a concealed 404 here is a deny (or an unknown namespace) concealed, never a missing route
+        let decided = |decision: &'static str, code: Option<ErrorCode>, status: u16| {
+            tracing::warn!(
+                f.route = row.path_template,
+                f.action = action.as_str(),
+                f.decision = decision,
+                f.code = code.and_then(ErrorCode::name).unwrap_or(""),
+                f.status = status,
+                f.caller_kind = ?session.principal_kind,
+                f.home_tenant = %tenant.to_text(),
+                f.namespace_id = %namespace.to_text(),
+                "racks route: evaluate decided"
+            );
+        };
         // SEAM-14 INV-AUZ-22: only storage's explicit ALLOW, its echo checked, is permission (nv-stx's SEAM-17 ruling,
         // item 3); every other answer is refused here, before CP-020 is asked anything
         let permit =
@@ -196,13 +226,27 @@ impl RacksDispatch {
             {
                 Ok(p) => p,
                 Err(evaluate::Refused::Concealed) => {
+                    decided(
+                        "concealed (deny or unknown namespace; rendered as the concealed 404)",
+                        Some(err::ERR_CONCEALED_NOT_FOUND),
+                        404,
+                    );
                     return Err(Refused::Code(err::ERR_CONCEALED_NOT_FOUND));
                 }
-                Err(evaluate::Refused::Code(code)) => return Err(Refused::Code(code)),
+                Err(evaluate::Refused::Code(code)) => {
+                    decided("refused", Some(code), 0);
+                    return Err(Refused::Code(code));
+                }
             };
-        tracing::debug!(
-            policy_generation = permit.policy_generation(),
-            "racks route: storage allowed; dispatching to CP-020"
+        tracing::info!(
+            f.route = row.path_template,
+            f.action = action.as_str(),
+            f.decision = "allow",
+            f.policy_generation = permit.policy_generation(),
+            f.caller_kind = ?session.principal_kind,
+            f.home_tenant = %tenant.to_text(),
+            f.namespace_id = %namespace.to_text(),
+            "racks route: evaluate decided; dispatching to CP-020"
         );
         let authority = AuthorityScope::Cluster(cluster);
         let generation = CredentialGeneration::new(CLUSTER_SESSION_CREDENTIAL_GENERATION)
@@ -249,7 +293,7 @@ impl RacksDispatch {
     ///
     /// # Errors
     /// `EXT_PROVIDER_UNAVAILABLE` when no answer came; CP-020's refusal code.
-    pub(crate) fn send(&self, outer: &DispatchRequest) -> Result<Routed, Refused> {
+    pub(crate) fn send(&self, outer: &DispatchRequest, route: &str) -> Result<Routed, Refused> {
         // CP-020 has no host methods (SEAM-16 §3.19.5): a nested request is a protocol violation, nothing is relayed
         let mut no_relay = |_: &[u8; 32], _: NestedRequest<'_>| {
             tracing::warn!("racks route: CP-020 sent a nested request; session closed");
@@ -260,13 +304,44 @@ impl RacksDispatch {
             outer,
             &mut no_relay,
         ) {
-            Ok(r) if r.status == 200 => Ok(Routed::Ok(200, r.body, None)),
-            Ok(r) => Ok(Routed::Problem(
-                u16::try_from(r.status).unwrap_or(500),
-                r.body,
-            )),
+            Ok(r) if r.status == 200 => {
+                tracing::info!(
+                    f.route = route,
+                    f.status = r.status,
+                    f.body_len = r.body.len(),
+                    "racks route: CP-020 answered"
+                );
+                Ok(Routed::Ok(200, r.body, None))
+            }
+            Ok(r) => {
+                // S1.18 rerun 7 triage: CP-020's own non-200 (a 404 here is CP-020's not-found, after an ALLOW, never
+                // a concealed deny), with the problem codes its body names
+                let (code, detail_code) = problem_codes(&r.body);
+                tracing::warn!(
+                    f.route = route,
+                    f.status = r.status,
+                    f.problem_code = code.as_str(),
+                    f.detail_code = detail_code.as_str(),
+                    f.body_len = r.body.len(),
+                    "racks route: CP-020 answered non-200 (after an ALLOW; not a concealed deny)"
+                );
+                Ok(Routed::Problem(
+                    u16::try_from(r.status).unwrap_or(500),
+                    r.body,
+                ))
+            }
             // a read changes nothing: an answer that never came is the provider being unavailable
-            Err(RouteFailure::NotSent | RouteFailure::Unknown) => {
+            Err(failure @ (RouteFailure::NotSent | RouteFailure::Unknown)) => {
+                tracing::warn!(
+                    f.route = route,
+                    f.failure = if matches!(failure, RouteFailure::NotSent) {
+                        "not_sent (no CP-020 management session, or the send failed)"
+                    } else {
+                        "unknown (sent, no answer)"
+                    },
+                    f.status = 503,
+                    "racks route: CP-020 dispatch failed; 503 EXT_PROVIDER_UNAVAILABLE"
+                );
                 Err(Refused::Code(ext::EXT_PROVIDER_UNAVAILABLE))
             }
             Err(RouteFailure::Refused(code)) => {
@@ -411,6 +486,23 @@ impl Ticketing {
     }
 }
 
+/// The `code` and `detail_code` members of a problem body, for the diagnostic line only: each kept when it is a short
+/// code name (ASCII letters, digits and `_`, at most 64 bytes), else `""`; a body that is not a JSON object gives
+/// `("", "")`. Nothing else of the body is read.
+fn problem_codes(body: &[u8]) -> (String, String) {
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (String::new(), String::new());
+    };
+    let pick = |name: &str| {
+        o.get(name)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+    (pick("code"), pick("detail_code"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +567,21 @@ mod tests {
             code(parse_sessions_body(big.as_bytes())),
             Some(err::ERR_LIMIT_EXCEEDED)
         );
+    }
+
+    #[test]
+    fn problem_codes_keeps_only_short_code_names() {
+        let body = br#"{"code":"not_found","detail_code":"TEL_X_1","detail":"free text"}"#;
+        assert_eq!(
+            problem_codes(body),
+            ("not_found".to_owned(), "TEL_X_1".to_owned())
+        );
+        // free text, an over-long value, a non-string or a body that is not an object is never logged
+        let odd = br#"{"code":"has space","detail_code":7}"#;
+        assert_eq!(problem_codes(odd), (String::new(), String::new()));
+        let long = format!(r#"{{"code":"{}"}}"#, "a".repeat(65));
+        assert_eq!(problem_codes(long.as_bytes()).0, "");
+        assert_eq!(problem_codes(b"[1]"), (String::new(), String::new()));
+        assert_eq!(problem_codes(b""), (String::new(), String::new()));
     }
 }

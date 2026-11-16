@@ -828,7 +828,9 @@ fn cp020_installed_journal(d: &Path) -> (Arc<Mutex<dyn Journal>>, u64) {
     };
     let rec = InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([0x20; 16]).unwrap(),
-        instance: CP020_SPEC.instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(
+            CP020_SPEC.instance.parse().unwrap(),
+        ),
         artifact: CP020_DIGEST,
         generation: 1,
         state: InstallationState::Active,
