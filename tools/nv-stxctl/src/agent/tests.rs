@@ -606,6 +606,117 @@ fn the_wait_cap_is_17_with_the_state_in_the_error() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// S2.19 slice 3 (plan §2 rule 10, D5): `operations show <id> --wait` on the envelope, against a real server and paced
+/// by the injectable `Pace` (milliseconds; a zero limit for the cap, so no test waits on the clock). Succeeded exits 0
+/// with the last view as `result`; cancelled exits 13 with kind `cancelled` (not a transport failure) and the state;
+/// still `awaiting_reconciliation` (or `running`) at the limit exits 17, the state in `error.state` and the last view
+/// in `result`. `--wait=3601` is a usage error (2) before anything is sent.
+#[test]
+fn operations_show_wait_on_the_envelope() {
+    use std::sync::Arc;
+    const OP: &str = "op_00000000000000000000000001";
+    let body = |state: &str| {
+        format!(
+            r#"{{"id":"{OP}","kind":"upload_complete","state":"{state}","origin":"http_node","cancellable":false,"development_epoch":"1","accepted_at":"2026-11-08T00:00:00.000Z","result_links":[]}}"#
+        )
+    };
+    let fast = crate::remote::Pace {
+        first: Duration::from_millis(1),
+        cap: Duration::from_millis(4),
+    };
+    let d = tmp("wait");
+    let (cfg, ca) = card(&d);
+    let tok = d.join("tok");
+    std::fs::write(&tok, "nvx1a_agentfake\n").unwrap();
+    std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ca, tok) = (ca.to_str().unwrap(), tok.to_str().unwrap());
+    let wait_run = |states: &[&str], limit: Duration| -> (u8, String, usize) {
+        let answers = states.iter().map(|s| Some((200, body(s)))).collect();
+        let (port, rx) = serve_trust(Arc::clone(&cfg), answers);
+        let ep = format!("https://127.0.0.1:{port}");
+        let argv = [
+            "--endpoint",
+            &ep,
+            "--ca-file",
+            ca,
+            "--token-file",
+            tok,
+            "operations",
+            "show",
+            OP,
+            "--wait=1",
+        ];
+        let mut r = crate::remote::parse_argv(&argv).unwrap();
+        // the limit is set below the CLI's 1 s floor, so the cap is reached without a real wait
+        r.wait = Some(limit);
+        // main runs a remote verb as json under agent
+        r.output = crate::remote::Output::Json;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            crate::remote::Output::Agent,
+            &argv,
+            identify(&argv, false),
+            |mut o, mut e| {
+                crate::remote::run_paced(&r, &crate::remote::process_owns, fast, &mut o, &mut e)
+            },
+            &mut out,
+            &mut err,
+        );
+        let mut sent = 0;
+        while rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+            sent += 1;
+        }
+        (code, String::from_utf8(out).unwrap(), sent)
+    };
+
+    let (code, out, sent) = wait_run(&["running", "succeeded"], Duration::from_secs(10));
+    assert_eq!((code, sent), (0, 2), "{out}");
+    let v = envelope_of(&out);
+    assert_eq!(v["schema"], "nv-stxctl.v1/operations.show");
+    assert_eq!(v["result"]["state"], "succeeded");
+    assert!(v["error"].is_null());
+
+    let (code, out, sent) = wait_run(&["cancelling", "cancelled"], Duration::from_secs(10));
+    assert_eq!((code, sent), (13, 2), "{out}");
+    let e = &envelope_of(&out)["error"];
+    assert_eq!(e["kind"], "cancelled");
+    assert_eq!(e["state"], "cancelled");
+    assert_eq!(e["retryable"], false);
+
+    for state in ["awaiting_reconciliation", "running"] {
+        let (code, out, sent) = wait_run(&[state, "succeeded"], Duration::ZERO);
+        assert_eq!((code, sent), (17, 1), "{state}: {out}");
+        let v = envelope_of(&out);
+        assert_eq!(v["result"]["state"], state);
+        let e = &v["error"];
+        assert_eq!(e["kind"], "accepted");
+        assert_eq!(e["state"], state, "D5: the state is in the error object");
+        assert_eq!(e["operation_id"], OP);
+        assert_eq!(e["hint"], hint(17));
+    }
+
+    // the cap: above 3600 s is a usage error, nothing sent (a closed port: a connection would fail with 13)
+    let ep = format!("https://127.0.0.1:{}", closed_port());
+    let (code, out, _) = main_with(
+        &[
+            "--endpoint",
+            &ep,
+            "--ca-file",
+            ca,
+            "operations",
+            "show",
+            OP,
+            "--wait=3601",
+        ],
+        &no_env,
+    );
+    assert_eq!(code, 2, "{out}");
+    let v = envelope_of(&out);
+    assert_eq!(v["error"]["kind"], "invalid_argument");
+    assert_eq!(v["schema"], "nv-stxctl.v1/operations.show");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // exit codes
 // ---------------------------------------------------------------------------------------------------------------

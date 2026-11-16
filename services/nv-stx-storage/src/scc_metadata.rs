@@ -137,6 +137,13 @@ pub(crate) fn allowed(origin: &Origin, operation: &str) -> bool {
             CP_023,
             limits::OP_TENANT_USAGE_GET,
         ),
+        // S5.8 slice 1 part E: one ingress group's read (nv-stx5's SEAM-03 ruling of 15 November 2026, item 3; the
+        // kernel mints its grant for CP-023 only)
+        (
+            HOST_METHOD_METADATA_DISPATCH,
+            CP_023,
+            ingress_groups::OP_INGRESS_GROUP_GET,
+        ),
     ];
     const HOST: &[&str] = &[];
     match origin {
@@ -381,6 +388,22 @@ impl<'a, H: MetadataHandler + ?Sized> Session<'a, H> {
         let request = match dispatch::decode_request(&a.encoded) {
             Ok(r) => r,
             Err(e) => {
+                // SEAM-17 INV-MGT-42: (nv-stx3's ruling) a Param bound breached at this inner hop is an agent defect:
+                // the field and the bound's name, never a value, and the malformed answer (no 422 here)
+                if matches!(e, DispatchRefusal::PathParams)
+                    && let Ok(raw) =
+                        <DispatchRequest as prost::Message>::decode(a.encoded.as_slice())
+                    && let Err(b) = dispatch::params_breach(&raw.path_params, &raw.query)
+                {
+                    tracing::warn!(
+                        field = b.field.path(),
+                        bound = b.bound,
+                        origin_code = code,
+                        provider,
+                        "dispatch Param bounds breached (an agent defect); refused as malformed"
+                    );
+                    return self.refuse(&a.request_id, err::ERR_MALFORMED_MESSAGE);
+                }
                 tracing::warn!(refusal = %e, origin_code = code, provider, "SCC dispatch body refused");
                 let c = match e {
                     DispatchRefusal::Oversize { .. } | DispatchRefusal::BodyTooLarge => {
@@ -1439,6 +1462,10 @@ impl MetadataHandler for ProductHandler {
             limits::OP_NAMESPACE_LIMITS_UPDATE => self.limits_update(&id, request),
             limits::OP_NAMESPACE_USAGE_GET => self.usage_get(&id, request),
             limits::OP_TENANT_USAGE_GET => self.tenant_usage_get(&id, request),
+            // S5.8 slice 1 part E: admitted for CP-023 only (`allowed`, then the kernel's mint)
+            ingress_groups::OP_INGRESS_GROUP_GET => {
+                ingress_groups::answer(self, origin, &id, request, nv_stx_kernel_clock::read())
+            }
             // (S1.18 step 4) admitted only under the Authorization role for the host origin (`scc_session::allowed`)
             crate::scc_session::OP_SESSION_RESOLVE => {
                 crate::scc_session::answer(self, origin, &id, request)
@@ -1553,6 +1580,8 @@ pub(crate) mod repository_get;
 mod role_binding;
 // WP-D3-19 task 2: the tenant and namespace limits operations
 mod limits;
+// S5.8 slice 1 part E: the ingress-group read
+mod ingress_groups;
 
 #[cfg(test)]
 mod tests;

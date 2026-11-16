@@ -81,7 +81,7 @@ fn delete_removing(
     delete_full(md, ctx, g, None, None, removed, &[])
 }
 
-fn delete_with(
+pub(crate) fn delete_with(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
