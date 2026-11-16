@@ -34,6 +34,12 @@ nv-stx-metadata = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# S5.8 slice 1 part F: the ingress-group routes. SEAM-12's pure IngressGroupNet, FrontendModel mapping, render and lint
+# (L5 -> L2, no I/O on this path); aws-lc-rs (already in this crate's graph through nv-stx-runtime; SEAM-01 INV-WS-52,
+# the one crypto API first-party code calls) for the opaque backend names' HMAC-SHA256 (INV-NET-27) and the rendered
+# text's SHA-256 digest
+nv-stx-net = { workspace = true }
+aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
 # tests/main_activation.rs: the host end (`HostSession`) of a HELLO with the real binary under socket activation. An
@@ -54,7 +60,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-03", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-25"]
+seams-consumed = ["SEAM-03", "SEAM-12", "SEAM-16", "SEAM-17", "SEAM-19", "SEAM-20", "SEAM-25"]
 layer          = "provider"
 role           = "provider"
 unsafe-policy  = "forbid"
