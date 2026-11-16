@@ -137,10 +137,10 @@ pub async fn serve(endpoint: quinn::Endpoint, hub: Arc<FastHub>) {
         })
     };
     while let Some(incoming) = endpoint.accept().await {
-        // SEAM-12 INV-NET-18 (XO ruling, 15 November 2026: pre-auth exhaustion is MAJOR once reachable): an Initial
-        // whose source address is not validated costs no pre-authentication slot. It is answered with a stateless
-        // QUIC Retry, so a spoofed or half-open Initial holds nothing; only a peer that echoes the Retry token (and so
-        // receives at its address) reaches the cap below
+        // SEAM-12 INV-NET-18: an Initial whose source address is not validated costs no pre-authentication slot. It is
+        // answered with a stateless QUIC Retry, so a spoofed or half-open Initial holds nothing; only a peer that
+        // echoes the Retry token (and so receives at its address) reaches the cap below (XO ruling, 15 November 2026:
+        // pre-auth exhaustion is MAJOR once reachable)
         if !incoming.remote_address_validated() {
             if let Err(e) = incoming.retry() {
                 // unreachable by quinn's contract (an unvalidated address may always be retried); refuse, hold nothing
