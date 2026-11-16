@@ -1697,7 +1697,7 @@ fn inproc_retire_a_complete_campaign_retires_the_decrypt_only_version() {
         Some(STOP),
         "the rotation's stop time"
     );
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
         AdminOutcome::Retired
@@ -1727,22 +1727,22 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     bed.rotate(&ctx, kid_a(), &fresh_software).unwrap();
     let before = bed.rec(3);
 
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     let err = bed.retire(&ctx, kid_a(), 3, None).unwrap_err();
     assert_eq!(err, AdminRefusal::ApprovalRequired);
     assert_eq!(err.code(), Some("KMS_APPROVAL_REQUIRED"));
     assert_eq!(bed.rec(3), before, "an incomplete campaign changes nothing");
 
-    let mut read_only = bed.ctx(requester(), 3, QUIET);
+    let mut read_only = bed.ctx(requester(), 3, RETIRE_AT);
     read_only.roles = [AdminRole::ReadOnly].into_iter().collect();
     assert_eq!(
         bed.retire(&read_only, kid_a(), 3, quiet_census()),
         Err(AdminRefusal::Denied)
     );
 
-    let ctx = bed.ctx(requester(), 2, QUIET);
+    let ctx = bed.ctx(requester(), 2, RETIRE_AT);
     let foreign = bed.retire(&ctx, kid_b(), 2, quiet_census()).unwrap_err();
-    let ctx = bed.ctx(requester(), 2, QUIET);
+    let ctx = bed.ctx(requester(), 2, RETIRE_AT);
     let unknown = bed
         .retire(
             &ctx,
@@ -1759,7 +1759,7 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     );
 
     for n in [4, 1, 2] {
-        let ctx = bed.ctx(requester(), n, QUIET);
+        let ctx = bed.ctx(requester(), n, RETIRE_AT);
         let err = bed.retire(&ctx, kid_a(), n, quiet_census()).unwrap_err();
         assert_eq!(err.code(), Some("KMS_STATE_CONFLICT"), "v{n}: {err:?}");
     }
@@ -1767,7 +1767,7 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
     assert_eq!(bed.rec(3), before);
 
     // PRESERVE: the legitimate retire on the same bed
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, quiet_census()).unwrap(),
         AdminOutcome::Retired
@@ -1779,6 +1779,9 @@ fn inproc_retire_deny_incomplete_campaign_role_foreign_and_state_then_preserve()
 const STOP: u64 = (T0 + WIDTH) as u64;
 /// `STOP` + `RETIRE_QUIET_AFTER_MS`: the first time a census may prove the version quiet.
 const QUIET: i64 = T0 + WIDTH + RETIRE_QUIET_AFTER_MS as i64;
+/// A census read at `QUIET` takes effect once every snapshot opened before it has ended (R-S43C1-e): the KMS's time for
+/// the allowed retires.
+const RETIRE_AT: i64 = QUIET + (RETIRE_SNAPSHOT_HOLD_MS + CLOCK_RATE_SLACK_MS) as i64;
 
 /// A complete census read at `at` (Unix ms), with the oldest open staging lease created at `staging`.
 fn census_at(at: i64, staging: Option<i64>) -> Option<CompleteCensus> {
@@ -1798,6 +1801,7 @@ fn quiet_census() -> Option<CompleteCensus> {
 /// - read 1 s before the quiet bound (with the KMS's own time past it);
 /// - read at the quiet bound, but with a staging lease created at stop + 10 s still open;
 /// - read at the quiet bound, the KMS's own time still 1 s short of it;
+/// - read at the quiet bound, the KMS's own time 1 s short of the snapshot hold after the census (R-S43C1-e);
 /// - stamped after the KMS's own time (a census from the future).
 ///
 /// Then ALLOW at the quiet bound (stop + 900 + 3600 + 30 + 61 + 1 s) with every staging lease closed, or open ones
@@ -1811,19 +1815,24 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
     let stop = i64::try_from(STOP).unwrap();
     for (now, census, why) in [
         (
-            QUIET,
+            RETIRE_AT,
             census_at(QUIET - 1_000, None),
             "census 1 s before the bound",
         ),
         (
-            QUIET,
+            RETIRE_AT,
             census_at(QUIET, Some(stop + 10_000)),
             "staging lease from stop + 10 s still open",
         ),
         (QUIET - 1_000, census_at(QUIET, None), "KMS time 1 s short"),
         (
-            QUIET,
-            census_at(QUIET + 60_000, None),
+            RETIRE_AT - 1_000,
+            census_at(QUIET, None),
+            "KMS time 1 s short of the snapshot hold after the census",
+        ),
+        (
+            RETIRE_AT,
+            census_at(RETIRE_AT + 60_000, None),
             "census in the KMS's future",
         ),
     ] {
@@ -1834,7 +1843,7 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
         assert_eq!(bed.rec(3), before, "{why}: nothing changes");
     }
     // ALLOW: an open staging lease created at stop + 900 s cannot hold a DEK under the version
-    let ctx = bed.ctx(requester(), 3, QUIET);
+    let ctx = bed.ctx(requester(), 3, RETIRE_AT);
     assert_eq!(
         bed.retire(&ctx, kid_a(), 3, census_at(QUIET, Some(stop + 900_000)))
             .unwrap(),
@@ -1848,7 +1857,7 @@ fn inproc_retire_deny_a_census_before_the_version_went_quiet_then_allow() {
 #[test]
 fn retire_issuance_stopped_needs_a_recorded_stop() {
     let census = quiet_census().unwrap();
-    let at = now(QUIET);
+    let at = now(RETIRE_AT);
     assert!(!issuance_stopped(None, &census, &at));
     assert!(issuance_stopped(Some(STOP), &census, &at));
     assert!(

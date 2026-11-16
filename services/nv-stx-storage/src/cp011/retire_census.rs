@@ -53,6 +53,13 @@ use nv_stx_types::id::RecordId;
 /// (a format change) exists.
 pub(crate) const CENSUS_MAX_ROWS: u64 = 1_000_000;
 
+// R-S43C1-e: the KMS waits out the same snapshot hold that CP-019's census pin check grants a live broker's lease, so
+// the two constants are one number
+const _: () = assert!(
+    nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD.as_millis()
+        == nv_stx_kms_client::retire::RETIRE_SNAPSHOT_HOLD_MS as u128
+);
+
 /// nv-stx5's ruling R-S43C1-b: before any key version may retire, a publication guard must refuse, inside the
 /// publication transaction, a record sealed under a DEK lease past its deadline, on PUT, UploadPart,
 /// CompleteMultipartUpload, CopyObject and UploadPartCopy; and the census must be refused while the node's pending

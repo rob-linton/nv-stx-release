@@ -316,6 +316,14 @@ pub(crate) fn decode_lease_rows(
 ///   lease exists today).
 ///
 /// Active, Expired and Fenced leases all block: only Released ends a lease for the census.
+///
+/// One exception (R-S43C1-e): a live broker's own self-renewed lease (`BrokerInstance`, Active, not past its
+/// `expires_at_tso_ms` at the census) protects only that broker's read snapshots, and SEAM-03 INV-MD-62 kills each of
+/// those [`MAX_SNAPSHOT_HOLD`] after it opens (`nv_stx_metadata::authority::snapshot_scope` clamps the scope deadline
+/// to open + hold; every snapshot read refuses past it, `MD_DEADLINE`). So it blocks only when its `protected_ts` is
+/// below `census_ts - MAX_SNAPSHOT_HOLD` (TSO milliseconds). A snapshot inside that window can still read after the
+/// census; the KMS waits it out (`nv_stx_kms_proto::retire::RETIRE_SNAPSHOT_HOLD_MS`, asserted equal to
+/// [`MAX_SNAPSHOT_HOLD`] by storage). A fenced or expired broker lease keeps blocking until the sweep deletes it.
 #[must_use]
 pub(crate) fn lease_blocks_census(
     l: &ProtectedTimestampLease,
@@ -323,6 +331,14 @@ pub(crate) fn lease_blocks_census(
     namespace: &[u8; 16],
     census_ts: u64,
 ) -> bool {
+    if l.kind == LeaseKind::BrokerInstance as i32
+        && l.state == LeaseState::Active as i32
+        && l.expires_at_tso_ms >= physical_ms(census_ts)
+    {
+        let hold_ms = u64::try_from(MAX_SNAPSHOT_HOLD.as_millis()).unwrap_or(u64::MAX);
+        let floor = ts_at_ms(physical_ms(census_ts).saturating_sub(hold_ms));
+        return l.protected_ts < floor;
+    }
     // SEAM-03 INV-MD-20: what the census cannot classify could be protecting the namespace
     if !matches!(LeaseKind::try_from(l.kind), Ok(k) if k != LeaseKind::Unspecified) {
         return true;

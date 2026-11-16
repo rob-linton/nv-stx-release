@@ -28,6 +28,11 @@ pub const CLOCK_RATE_SLACK_MS: u64 = 1_000;
 /// `S` (R-S43C1-c): a local deadline can trail the KMS's issuance by up to one call, plus the clock-rate allowance.
 pub const ISSUANCE_SLACK_MS: u64 = KMS_CALL_DEADLINE_MAX_MS + CLOCK_RATE_SLACK_MS;
 
+/// SEAM-03's `MAX_SNAPSHOT_HOLD` (INV-MD-62, 300 s): a read snapshot opened just before the census can still read
+/// for this long after it, so a retirement takes effect only this long after the census (R-S43C1-e). Storage asserts
+/// it equals `nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD`, which CP-019's census pin check uses.
+pub const RETIRE_SNAPSHOT_HOLD_MS: u64 = 300_000;
+
 /// The drift margin on top of the rest.
 pub const RETIRE_DRIFT_MARGIN_MS: u64 = 1_000;
 

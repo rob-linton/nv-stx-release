@@ -491,17 +491,55 @@ fn s43c2_pin_namespace_lease_older_than_the_census_blocks() {
     )]));
 }
 
-/// DENY: a Deployment-scope lease covers every namespace: a live broker instance lease older than the census blocks.
+/// DENY: a Deployment-scope lease covers every namespace: a fenced or expired broker instance lease older than the
+/// census blocks (R-S43C1-e: only a live broker's own lease gets the hold window, `s43c2_pin_broker_lease_*`).
 #[test]
 fn s43c2_pin_deployment_lease_blocks() {
-    assert!(blocks(&[pin(
-        2,
-        OwnerScopeKind::Deployment,
-        None,
-        None,
-        LeaseState::Active,
-        CENSUS_TS - 1,
-    )]));
+    for state in [LeaseState::Fenced, LeaseState::Expired] {
+        assert!(
+            blocks(&[pin(
+                2,
+                OwnerScopeKind::Deployment,
+                None,
+                None,
+                state,
+                CENSUS_TS - 1,
+            )]),
+            "{state:?}"
+        );
+    }
+}
+
+/// R-S43C1-e at realistic TSO values (PD milliseconds `<< 18`): a live broker's own lease (Active, not past its
+/// expiry) blocks only when it protects below `census_ts - MAX_SNAPSHOT_HOLD`.
+/// - ALLOW: protecting 1 s or exactly the hold before the census does not block.
+/// - DENY: protecting 1 ms more than the hold before the census blocks.
+/// - DENY: the same lease Fenced, Expired, or Active but past its `expires_at_tso_ms`, blocks at any age.
+/// - DENY: a SnapshotInventory lease of the namespace 1 s old still blocks (the window is the broker's only).
+#[test]
+fn s43c2_pin_broker_lease_blocks_only_past_the_snapshot_hold() {
+    use crate::gc_safepoint::{lease_blocks_census, ts_at_ms};
+    let now_ms: u64 = 1_800_000_000_000;
+    let census_ts = ts_at_ms(now_ms) | 7;
+    let hold_ms = u64::try_from(nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD.as_millis()).unwrap();
+    let (t, n) = ([T; 16], [NS_A; 16]);
+    let at = |l: &ProtectedTimestampLease| lease_blocks_census(l, &t, &n, census_ts);
+    let broker = |state: LeaseState, protected_ms: u64, expires_ms: u64| {
+        let ts = ts_at_ms(protected_ms);
+        let mut l = pin(3, OwnerScopeKind::Deployment, None, None, state, ts);
+        l.expires_at_tso_ms = expires_ms;
+        l
+    };
+    let live = now_ms + 60_000;
+    assert!(!at(&broker(LeaseState::Active, now_ms - 1_000, live)));
+    assert!(!at(&broker(LeaseState::Active, now_ms - hold_ms, live)));
+    assert!(at(&broker(LeaseState::Active, now_ms - hold_ms - 1, live)));
+    for state in [LeaseState::Fenced, LeaseState::Expired] {
+        assert!(at(&broker(state, now_ms - 1_000, live)), "{state:?}");
+    }
+    assert!(at(&broker(LeaseState::Active, now_ms - 1_000, now_ms - 1)));
+    let inventory = ns_pin(4, NS_A, LeaseState::Active, ts_at_ms(now_ms - 1_000));
+    assert!(at(&inventory));
 }
 
 /// DENY: a tenant-scope (Administrative) lease of the namespace's tenant blocks, as does one of the whole
