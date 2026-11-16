@@ -20,6 +20,9 @@ pub mod config;
 pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
+/// The node's diagnostics, one bounded list of facts the agent already reports (SEAM-17 §3.12; S1.6 task 5):
+/// `GET /v1/system/diagnostics`.
+pub mod diagnostics;
 /// Discovery bodies (SEAM-17 §3.11, §3.25): capabilities, readiness and the served OpenAPI document.
 pub mod discovery;
 /// The `nv-stx.mgmt-handler.v1` dispatch bodies (SEAM-17 §3.2.1): `DispatchRequest` and `DispatchResponse`.
@@ -63,6 +66,9 @@ pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's platform baseline as the admitted preset states it (SEAM-17 §3.12 node routes; SEAM-26 §3.10, §3.26):
+/// `GET /v1/system/nodes/{node_id}/platform-baseline`.
+pub mod platform_baseline;
 /// The node's package staging reservations (SEAM-17 §3.12 node routes):
 /// `GET /v1/system/nodes/{node_id}/reservations`.
 pub mod reservations;
@@ -81,6 +87,9 @@ pub mod search;
 /// Role and provider upgrades, served for `native-dependency` only (SEAM-17 §3.12; SEAM-19 §3.19; S2.2 task 7b):
 /// `/v1/system/service-upgrades`.
 pub mod service_upgrade;
+/// The node's storage discoveries (SEAM-17 §3.12 node routes; SEAM-04 §3.2 `StorageDiscovery`):
+/// `GET /v1/system/nodes/{node_id}/storage-discoveries`.
+pub mod storage_discoveries;
 /// The node-local support bundle (SEAM-17 §3.12 Evidence row; SEAM-18 §3.21): `POST /v1/system/support-bundles`.
 pub mod support_bundle;
 /// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
