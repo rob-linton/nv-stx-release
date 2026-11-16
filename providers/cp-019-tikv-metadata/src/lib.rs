@@ -94,6 +94,8 @@ pub mod time_state;
 mod time_state_guard;
 /// The scoped-token envelope's sealing and opening (SEAM-03 §3.10, 0.19; D36 D12 part 4a).
 pub mod token_seal;
+/// S4.15 MV-c: metadata-value sealing of a namespace that selected it (SEAM-03 §3.22; OD-KEY-14 interim construction).
+pub mod value_seal;
 
 /// S6.28 step 2: where ObjectHead rows are stored (in their object group under metadata layout 4).
 pub mod head_place;
