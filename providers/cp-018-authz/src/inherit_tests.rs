@@ -6,7 +6,7 @@ use nv_stx_auth::windows::{
     Ace, Acl, SecurityDescriptor, Sid, ace_flags, ace_type, control, rights, well_known,
 };
 
-use super::{InheritFault, object_descriptor};
+use super::{InheritFault, container_descriptor, object_descriptor};
 use crate::access::{AccessOutcome, SidToken, access_check};
 
 const READ: u32 = rights::FILE_READ_DATA;
@@ -167,4 +167,76 @@ fn a_deny_whose_subject_cannot_be_resolved_refuses_the_descriptor() {
         object_descriptor(&f, 0, Some(&owner), None),
         Err(InheritFault::UnresolvedDeny)
     );
+}
+
+/// (S4.7 folder ACL slice A) The parent container's descriptor, read with `READ` on the container: level 0 is the
+/// folder's own non-inherit-only ACEs; below it, `CONTAINER_INHERIT` ACEs (inherit-only included), a no-propagate one at
+/// level 1 only; an `OBJECT_INHERIT`-only one never. A container's owner is unknown: no owner, a `CREATOR OWNER` allow
+/// left out, a `CREATOR OWNER` or `OWNER RIGHTS` deny refused; a null DACL stays null.
+#[test]
+fn s47_folder_delete_the_container_descriptor_by_level() {
+    let t = token(1001, &[]);
+    let at = |f: &SecurityDescriptor, level| {
+        let sd = container_descriptor(f, level).unwrap();
+        assert!(sd.owner().is_none(), "a container has no known owner");
+        access_check(&sd, &t, READ).unwrap()
+    };
+    // level 0: the folder's own effective ACEs
+    for (flags, want) in [
+        (0, true),
+        (CI, true),
+        (OI, true),
+        (CI | IO, false),
+        (OI | IO, false),
+    ] {
+        let f = folder(Some(vec![allow(flags, acct(1001))]));
+        assert_eq!(
+            at(&f, 0) == AccessOutcome::Allowed,
+            want,
+            "level 0 {flags:#x}"
+        );
+    }
+    // level 1 and 2: CONTAINER_INHERIT only, NO_PROPAGATE to level 1 only
+    for (flags, l1, l2) in [
+        (CI, true, true),
+        (CI | IO, true, true),
+        (CI | NP, true, false),
+        (OI, false, false),
+        (OI | IO, false, false),
+        (0, false, false),
+    ] {
+        let f = folder(Some(vec![allow(flags, acct(1001))]));
+        assert_eq!(
+            at(&f, 1) == AccessOutcome::Allowed,
+            l1,
+            "level 1 {flags:#x}"
+        );
+        assert_eq!(
+            at(&f, 2) == AccessOutcome::Allowed,
+            l2,
+            "level 2 {flags:#x}"
+        );
+    }
+    // the owner is unknown: CREATOR OWNER grants nobody, and a deny naming it or OWNER RIGHTS refuses
+    let co = folder(Some(vec![allow(CI, well_known::CREATOR_OWNER)]));
+    assert_eq!(at(&co, 1), DENIED);
+    for sid in [
+        well_known::CREATOR_OWNER,
+        well_known::CREATOR_GROUP,
+        well_known::OWNER_RIGHTS,
+    ] {
+        let f = folder(Some(vec![deny(CI, sid), allow(CI, acct(1001))]));
+        assert_eq!(
+            container_descriptor(&f, 1).unwrap_err(),
+            InheritFault::UnresolvedDeny
+        );
+    }
+    // a null DACL stays null (this layer restricts nothing); an empty DACL grants nothing
+    assert!(
+        container_descriptor(&folder(None), 3)
+            .unwrap()
+            .dacl()
+            .is_none()
+    );
+    assert_eq!(at(&folder(Some(Vec::new())), 0), DENIED);
 }

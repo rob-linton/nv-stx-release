@@ -24,7 +24,7 @@ use nv_stx_types::id::{BucketId, StagingLeaseId};
 use nv_stx_types::name::ObjectKey;
 
 use super::super::repair::{RepairIntent, RepairQueue};
-use nv_stx_format::stripe::decode_stripe_descriptor;
+use nv_stx_format::stripe::{StripeDescriptorV1, decode_stripe_descriptor_authenticated};
 use nv_stx_kernel::resources::buffers::HostPool;
 use nv_stx_metadata::authority::{
     GuardedTxn, MdError, ReadSnapshot, RecordDirectoryKey, StripeDescriptorKey, Versioned,
@@ -37,6 +37,7 @@ use nv_stx_types::id::{EcGroupId, InternalGenerationId, RecordId, SecurityDomain
 
 use super::super::ec::{CoderBufs, ParityCoder};
 use super::super::engine::GetRequest;
+use super::super::stripe_auth::{DescriptorAuth, DescriptorRefusal, check_descriptor};
 use super::{
     CheckRange, GetError, Integrity, MAX_READ_WINDOW, PlannedRead, RecordCheck, Served,
     Unsupported, VerifyError, Window, expected_from_directory, fetch, md, record_check, reported,
@@ -107,10 +108,18 @@ fn unusable(stripe: &[u8], why: &'static str) {
 }
 
 /// The stripes one plan has read, so the records of one stripe share it.
-#[derive(Default)]
-pub(super) struct StripeCache(Vec<Arc<EcStripe>>);
+pub(super) struct StripeCache(
+    Vec<Arc<EcStripe>>,
+    /// S4.12b C2: the engine's manifest-auth authenticator, a sealed stripe's descriptor tag is checked with.
+    Option<Arc<dyn DescriptorAuth>>,
+);
 
 impl StripeCache {
+    /// An empty cache whose sealed stripes' descriptors are checked with `auth`.
+    pub(super) fn new(auth: Option<Arc<dyn DescriptorAuth>>) -> Self {
+        Self(Vec::new(), auth)
+    }
+
     /// The stripe `sref` names, for the record of `entry`, read once per plan from `snap`, and that record's member
     /// index; `None` when the stripe does not check out (warned), so the record is read without it.
     ///
@@ -150,6 +159,7 @@ impl StripeCache {
                     repair,
                     raw,
                     Some(sealed),
+                    self.1.as_deref(),
                 )
                 .await?;
                 if let Some(s) = &s {
@@ -226,8 +236,38 @@ impl<T: GuardedTxn> StripeRows for TxnRows<'_, T> {
     }
 }
 
+/// S4.12b C2 (SEAM-04 §3.12 [ARCH], the SEAM-04 owner's C2 ruling): a sealed stripe's descriptor is v2 with a tag that
+/// verifies under the domain's manifest-auth key, a raw one's v1; a strip, injection or bad tag is an integrity failure
+/// before any byte, never a read of the record without its stripe. `Ok(None)` is an unusable (undecodable) descriptor.
+fn authenticated_descriptor(
+    raw: &[u8; 16],
+    bytes: &[u8],
+    sealed: bool,
+    auth: Option<&dyn DescriptorAuth>,
+) -> Result<Option<StripeDescriptorV1>, GetError> {
+    match check_descriptor(bytes, sealed, auth) {
+        Ok(d) => Ok(Some(d)),
+        Err(DescriptorRefusal::Malformed) => {
+            unusable(raw, "the descriptor does not decode");
+            Ok(None)
+        }
+        Err(DescriptorRefusal::Integrity(why)) => {
+            tracing::warn!(
+                stripe = ?raw,
+                why,
+                "io.get: an erasure-coded record's stripe descriptor failed its authentication; refused before any byte"
+            );
+            Err(GetError::Integrity(Integrity::Stripe))
+        }
+        Err(DescriptorRefusal::Key(e)) => Err(GetError::Key(e)),
+    }
+}
+
 /// Reads and cross-checks one stripe of the object `(bucket, key)`: its descriptor and every member's directory entry,
-/// in the GET's snapshot (or the scrub's transaction).
+/// in the GET's snapshot (or the scrub's transaction). A GET knows `sealed` from its version and authenticates the
+/// descriptor first; the scrub (`sealed` `None`) learns it from the members' own entries and authenticates the
+/// descriptor with that before it returns, so before any record byte is read (S4.12b C2 with the R1 fold).
+#[allow(clippy::too_many_arguments)]
 async fn read_stripe<Sn: StripeRows>(
     snap: &mut Sn,
     bucket: BucketId,
@@ -236,6 +276,7 @@ async fn read_stripe<Sn: StripeRows>(
     repair: Option<&Arc<RepairQueue>>,
     raw: [u8; 16],
     sealed: Option<bool>,
+    auth: Option<&dyn DescriptorAuth>,
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
     let Ok(stripe_id) = EcGroupId::from_bytes(raw) else {
         unusable(&raw, "stripe_id is not an EcGroupId");
@@ -249,9 +290,21 @@ async fn read_stripe<Sn: StripeRows>(
         unusable(&raw, "no StripeDescriptor row");
         return Ok(None);
     };
-    let Ok(d) = decode_stripe_descriptor(body.record.as_bytes()) else {
-        unusable(&raw, "the descriptor does not decode");
-        return Ok(None);
+    let bytes = body.record.as_bytes();
+    // a GET authenticates the descriptor before it reads anything else; the scrub decodes it only to name the members
+    // whose entries say whether the stripe is sealed, and authenticates it below, before it returns
+    let d = match sealed {
+        Some(s) => match authenticated_descriptor(&raw, bytes, s, auth)? {
+            Some(d) => d,
+            None => return Ok(None),
+        },
+        None => match decode_stripe_descriptor_authenticated(bytes) {
+            Ok((d, _)) => d,
+            Err(_) => {
+                unusable(&raw, "the descriptor does not decode");
+                return Ok(None);
+            }
+        },
     };
     if d.stripe_id != raw {
         unusable(&raw, "the descriptor names another stripe");
@@ -281,13 +334,22 @@ async fn read_stripe<Sn: StripeRows>(
     // S4.12b R1 fold (R1e's scrub with C1's sealed stripes): a GET knows from its version whether the stripe is sealed; the
     // scrub reads a stripe outside any version, so the first data member's own representation says it, and every
     // member below is still checked against that (a stripe of mixed members stays unusable)
-    let sealed = sealed.unwrap_or_else(|| {
-        entries
-            .first()
-            .and_then(Option::as_ref)
-            .and_then(|v| super::expected_from_directory(&v.record, true).ok())
-            .is_some_and(|x| super::sealed_repr(&x.facts().repr))
-    });
+    let sealed = match sealed {
+        Some(s) => s,
+        None => {
+            let s = entries
+                .first()
+                .and_then(Option::as_ref)
+                .and_then(|v| super::expected_from_directory(&v.record, true).ok())
+                .is_some_and(|x| super::sealed_repr(&x.facts().repr));
+            // S4.12b C2: the scrub's descriptor is authenticated as its members say the stripe is (a stripped tag on a
+            // sealed stripe, or an injected one on a raw stripe, is the same integrity failure a GET gets)
+            if authenticated_descriptor(&raw, bytes, s, auth)?.is_none() {
+                return Ok(None);
+            }
+            s
+        }
+    };
     let mut members = Vec::with_capacity(keys.len());
     for (i, ((m, f), (key, e))) in d
         .members
@@ -514,8 +576,9 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
     bucket: BucketId,
     key: &ObjectKey,
     raw: [u8; 16],
+    auth: Option<&dyn DescriptorAuth>,
 ) -> Result<Option<Arc<EcStripe>>, GetError> {
-    read_stripe(rows, bucket, key, coder, Some(queue), raw, None).await
+    read_stripe(rows, bucket, key, coder, Some(queue), raw, None, auth).await
 }
 
 /// The scrub's second half, with no metadata transaction held: every PARITY member on a pool `scopes` (the kernel's

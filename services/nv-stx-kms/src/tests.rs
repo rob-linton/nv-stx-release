@@ -1588,6 +1588,7 @@ const K2N3: Genesis = Genesis {
     revoke_v1: false,
     software: false,
     pool: false,
+    manifest_auth: false,
     rotated: false,
 };
 
