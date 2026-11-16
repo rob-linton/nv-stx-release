@@ -3275,6 +3275,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             None,
             true,
             floor,
+            0,
         ))
         .unwrap()
     };
@@ -3312,6 +3313,7 @@ fn s44_a_reclaim_floor_stops_compaction_and_keeps_moved_copies() {
             Some(o),
             true,
             floor,
+            0,
         ))
         .unwrap()
         .dead
@@ -3728,4 +3730,47 @@ fn c8b_a_withdrawn_given_up_part_hands_its_leaves_over_in_the_withdrawal() {
             .all(|r| state(&md, &ctx, r.record_id) == ProtectionState::Retiring),
         "withdrawn: the leaves retire"
     );
+}
+
+/// S4.12b R1e (XO MAJOR M1, 16 November 2026). Consecutive passes take consecutive scrub windows of an allocation's
+/// scanned records, each SCRUB_RECORDS_PER_PASS long, wrapping at the end, so 20 records are all sampled within
+/// ceil(20 / 8) = 3 passes; an allocation of fewer records is sampled whole every pass, and an empty one not at all.
+#[test]
+fn s412b_r1e_consecutive_passes_scrub_consecutive_windows() {
+    let records: Vec<RecordId> = (1..=20u8)
+        .map(|i| RecordId::from_bytes([i; 16]).unwrap())
+        .collect();
+    let mut cursor = 0;
+    let mut seen = Vec::new();
+    let mut windows = Vec::new();
+    for _ in 0..3 {
+        let (w, next) = scrub_window(&records, cursor);
+        assert_eq!(w.len(), SCRUB_RECORDS_PER_PASS);
+        windows.push(w.clone());
+        seen.extend(w);
+        cursor = next;
+    }
+    assert_eq!(windows[0], records[0..8].to_vec(), "pass 1: records 0..8");
+    assert_eq!(windows[1], records[8..16].to_vec(), "pass 2: the next 8");
+    assert_eq!(
+        windows[2],
+        [&records[16..20], &records[0..4]].concat(),
+        "pass 3: the last 4, then wrapping"
+    );
+    assert_eq!(cursor, 4, "pass 4 starts after the wrap");
+    seen.sort_by_key(|r| *r.as_bytes());
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        records.len(),
+        "every record sampled in 3 passes"
+    );
+
+    let few = &records[..5];
+    assert_eq!(
+        scrub_window(few, 3),
+        ([&few[3..], &few[..3]].concat(), 3),
+        "fewer than 8: all of them, every pass"
+    );
+    assert_eq!(scrub_window(&[], 7), (Vec::new(), 0), "none: nothing");
 }

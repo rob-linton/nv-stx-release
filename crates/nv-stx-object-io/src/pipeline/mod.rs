@@ -53,6 +53,9 @@ pub mod read;
 pub mod reclaim;
 pub mod reconcile;
 pub mod removed_event;
+// S4.12b R1a: the on-demand repair of a lost erasure-coded data member
+#[cfg(feature = "ec-provisional")]
+pub mod repair;
 pub mod retention;
 // S4.12b C2: the stripe descriptor's authentication tag (SEAM-15 manifest-auth), checked both ways
 #[cfg(feature = "ec-provisional")]
