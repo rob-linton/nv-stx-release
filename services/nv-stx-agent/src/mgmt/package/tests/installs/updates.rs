@@ -672,3 +672,125 @@ fn the_view_shows_the_installation_and_its_revision() {
     }
     assert_eq!(bodies[0], bodies[1]);
 }
+
+/// SEAM-20 INV-ERR-13, nv-stx's ruling (c), on the update: the desired-state batch (record, operation, audit) lands
+/// whole and its `fdatasync` fails. DENY: no 202 and no definite failure; the answer is the outcome-unknown problem
+/// with the key's fingerprint as its reconcile reference. ALLOW, the reconcile (SEAM-18 R31): after a restart the same
+/// key and `If-Match` replay the 202 of the batch that did land (revision 3) and journal nothing: one disabled record and
+/// one `ext.installation.disabled` event.
+#[test]
+fn an_update_whose_fdatasync_fails_is_outcome_unknown_and_its_key_reconciles_it() {
+    let d = tmp("install-update-sync");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = installed(&h, &admin);
+    // the create's UnitControl Start is taken before the helper goes, so no worker holds the store at the restart
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    drop(helper);
+    let disable = desired("disabled");
+    let (s, _, r) =
+        with_sync_failing(|| patch(&h, &admin, Some(PATCH_KEY), &id, Some("\"r2\""), &disable));
+    assert_outcome_unknown(s, &r, PATCH_KEY);
+    drop(h);
+
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let admin = login(&h);
+    assert_eq!(
+        states(&h),
+        [
+            (InstallationState::Activating, DesiredState::Enabled),
+            (InstallationState::Active, DesiredState::Enabled),
+            (InstallationState::Active, DesiredState::Disabled),
+        ],
+        "the unacknowledged batch is on disk"
+    );
+    let journalled = journal_frames(&h).len();
+    let (s, head, r) = patch(&h, &admin, Some(PATCH_KEY), &id, Some("\"r2\""), &disable);
+    assert_eq!(s, 202, "{r}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("idempotent-replayed: true"),
+        "{head}"
+    );
+    let v = json(&r);
+    assert_eq!(
+        (v["installation_id"].as_str(), v["revision"].as_str()),
+        (Some(id.as_str()), Some("3"))
+    );
+    assert_eq!(
+        journal_frames(&h).len(),
+        journalled,
+        "the replay journals nothing"
+    );
+    assert_eq!(installs(&h).len(), 3);
+    assert_eq!(
+        desired_audits(&h),
+        [(
+            kinds::EXT_INSTALLATION_DISABLED,
+            2,
+            3,
+            ExtDesiredState::Disabled as i32
+        )]
+    );
+}
+
+/// nv-stx's ruling (c), condition 2: a read never raises `ERR_OUTCOME_UNKNOWN`. The view journals nothing, so with every
+/// append's `fdatasync` failing it still answers 200 and writes no frame. Once a mutation's failed `fdatasync` has left
+/// the journal read-only (that PATCH is the outcome-unknown problem), the session check's store write (the idle
+/// extension, in the host journal) fails, and the view is the retryable refusal: 503 `dependency_unavailable`, retry
+/// `backoff`, effect `none`, no reconcile reference, nothing journalled.
+#[test]
+fn the_view_never_raises_outcome_unknown_when_the_journal_cannot_sync() {
+    let d = tmp("install-view-sync");
+    stage(&d.0);
+    let h = install_host(&d.0, Duration::from_secs(10));
+    let (_, admin) = tokens(&h);
+    let helper = FakeHelper::start(&d.0, executes);
+    let id = installed(&h, &admin);
+    assert_eq!(helper.verbs_after(3).len(), 3);
+    drop(helper);
+    let before = journal_frames(&h).len();
+    let (s, head, r) = with_sync_failing(|| view(&h, &admin, &id));
+    assert_eq!(s, 200, "{r}");
+    assert!(head.to_ascii_lowercase().contains("etag: \"r2\""), "{head}");
+    assert_eq!(json(&r)["installation_id"], id.as_str());
+    assert_eq!(
+        journal_frames(&h).len(),
+        before,
+        "the view journals nothing"
+    );
+    // the journal read-only after a mutation's failed fdatasync
+    let (s, _, r) = with_sync_failing(|| {
+        patch(
+            &h,
+            &admin,
+            Some(PATCH_KEY),
+            &id,
+            Some("\"r2\""),
+            &desired("disabled"),
+        )
+    });
+    assert_outcome_unknown(s, &r, PATCH_KEY);
+    let (s, _, r) = view(&h, &admin, &id);
+    let v = json(&r);
+    assert_eq!(
+        (
+            s,
+            v["code"].as_str(),
+            v["retry"]["class"].as_str(),
+            v["effect"].as_str()
+        ),
+        (
+            503,
+            Some("dependency_unavailable"),
+            Some("backoff"),
+            Some("none")
+        ),
+        "{r}"
+    );
+    assert_ne!(v["detail_code"], "ERR_OUTCOME_UNKNOWN", "{r}");
+    assert!(v.get("reconcile").is_none(), "{r}");
+    assert_eq!(journal_frames(&h).len(), before);
+}

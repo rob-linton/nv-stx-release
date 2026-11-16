@@ -1049,6 +1049,29 @@ pub fn cli(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     }
 }
 
+/// `scenario run --probes <file>` (WP-D3-01 task 5): the probes a `probes run` config names, as the run's
+/// [`HostProbes`](crate::scenario::run::HostProbes). Each call is one [`run_config`] pass with [`LocalCommands`], the
+/// config's `[mgmt]` client and the system clock. A probe the config does not configure is `Unreachable`, and a config
+/// the pass cannot parse records one `Unreachable` probe (`probes-config`), so the run is NoData, never Pass (SEAM-01
+/// §3.20).
+///
+/// # Errors
+/// The config is not TOML, or its `[mgmt]` is malformed or names a token file that is not 0600: nothing ran.
+pub fn host_probes(text: String) -> Result<crate::scenario::run::HostProbes, String> {
+    let client = mgmt_client(&text)?.map(Arc::new);
+    let text: Arc<str> = text.into();
+    Ok(crate::scenario::run::HostProbes(Arc::new(move || {
+        let text = Arc::clone(&text);
+        let client = client.clone();
+        Box::pin(async move {
+            match run_config(&text, &LocalCommands, client.as_deref(), SystemClock).await {
+                Ok(r) => r.records,
+                Err(e) => vec![record("probes-config", unreachable(e))],
+            }
+        })
+    })))
+}
+
 /// The `[mgmt]` client of a config, when it has one. The token file must be 0600.
 fn mgmt_client(text: &str) -> Result<Option<HttpsClient>, String> {
     let top: Table = toml::from_str(text).map_err(|e| format!("config: {e}"))?;

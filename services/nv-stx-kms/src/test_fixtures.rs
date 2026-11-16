@@ -244,6 +244,9 @@ pub(crate) struct Genesis {
     /// version 1 becomes `DecryptOnly`) in [`ROTATED_ENTRIES`] more entry, and keep version 1's KEK bytes in
     /// [`PoolFixture::v1_kek`].
     pub(crate) rotated: bool,
+    /// The domain's namespace scope, (tenant, namespace), when a caller pins it (S4.12b C2b-2: storage's route test
+    /// admits one fixed namespace); `None`, every other caller: a fresh random scope.
+    pub(crate) scope: Option<([u8; 16], [u8; 16])>,
 }
 
 /// The entries a [`Genesis::rotated`] genesis adds after the pool's: the rotation to version 2.
@@ -260,7 +263,16 @@ pub(crate) const DEV: Genesis = Genesis {
     pool: false,
     manifest_auth: false,
     rotated: false,
+    scope: None,
 };
+
+impl Genesis {
+    /// The genesis a test starts from ([`DEV`]); a test names only the fields it is about, with
+    /// `..Genesis::test_default()`, so a new field is added in [`DEV`] alone. Const, as the tests' genesis consts need.
+    pub(crate) const fn test_default() -> Self {
+        DEV
+    }
+}
 
 /// The entries a `manifest_auth` genesis adds: the domain's policy, the KEK lineage and version, the working-key
 /// lineage and version, and with `revoke_v1` the working key's revocation.
@@ -371,9 +383,10 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         &manifest.to_cbe_bytes().unwrap(),
         0o600,
     );
+    let (tenant, namespace) = g.scope.unwrap_or_else(|| (random16(), random16()));
     let scope = NamespaceScope {
-        tenant: TenantId::from_bytes(random16()).unwrap(),
-        namespace: NamespaceId::from_bytes(random16()).unwrap(),
+        tenant: TenantId::from_bytes(tenant).unwrap(),
+        namespace: NamespaceId::from_bytes(namespace).unwrap(),
     };
     let mut f = Fixture {
         authority: authority_id.0,
