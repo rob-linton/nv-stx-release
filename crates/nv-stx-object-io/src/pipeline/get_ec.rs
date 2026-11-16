@@ -581,12 +581,15 @@ pub(super) async fn scrub_stripe_of<R: StripeRows>(
     read_stripe(rows, bucket, key, coder, Some(queue), raw, None, auth).await
 }
 
-/// The scrub's second half, with no metadata transaction held: every PARITY member on a pool `scopes` (the kernel's
-/// READ scopes of the context `ctx`, lent for its namespace only) reaches is read whole and checked against its
-/// descriptor (identity, span, CRC32C). When one is unreadable, the stripe's `k` data fragments are read (rebuilt when
-/// a data member is unreadable too) and every unreadable member is offered for repair as a GET's rebuild offers it
-/// (R1b: parity re-encoded by the stripe's coder and checked against its CRC32C). Returns the parity member indexes
-/// found unreadable.
+/// The scrub's second half, with no metadata transaction held: EVERY member, data and parity, on a pool `scopes` (the
+/// kernel's READ scopes of the context `ctx`, lent for its namespace only) reaches is read whole and checked against its
+/// descriptor (identity, span, CRC32C). When one is unreadable, the stripe's `k` data fragments are read (rebuilt
+/// without it) and every unreadable member is offered for repair as a GET's rebuild offers it (R1a: a data member with
+/// its rebuilt bytes; R1b: parity re-encoded by the stripe's coder and checked against its CRC32C; R1g: a sealed
+/// stripe's data member only by its own verified open, never here). Returns the member indexes found unreadable.
+///
+/// S4.12b R1e-2 (XO MAJOR, 16 November 2026): the scrub read parity only, so a lost DATA member of a record no GET
+/// reads stayed one member short until a second fault (MVP §11 L812: scrub and repair before redundancy is exhausted).
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` ([`Integrity::Stripe`]) for a stripe of another tenant or namespace than `ctx`'s, or one with
@@ -615,9 +618,8 @@ pub(super) async fn scrub_read<S: EncodedStore>(
             })
             .collect()
     });
-    let k = usize::from(stripe.k);
     let mut bad = Vec::new();
-    for (i, (member, scope)) in stripe.members.iter().zip(bound).enumerate().skip(k) {
+    for (i, (member, scope)) in stripe.members.iter().zip(bound).enumerate() {
         let Some(scope) = scope else {
             continue;
         };
@@ -630,8 +632,9 @@ pub(super) async fn scrub_read<S: EncodedStore>(
     };
     tracing::warn!(
         stripe = ?stripe.stripe_id,
-        parity = ?bad,
-        "io.scrub: a parity member of an erasure-coded stripe is unreadable; the stripe's data is read to re-encode it"
+        members = ?bad,
+        k = stripe.k,
+        "io.scrub: a member of an erasure-coded stripe is unreadable; the stripe's data is read (rebuilt without it) to repair it"
     );
     let live = std::sync::atomic::AtomicBool::new(true);
     let data = stripe.data(store, first, None, &live).await?;

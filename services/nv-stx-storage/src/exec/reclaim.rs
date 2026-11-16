@@ -230,7 +230,8 @@ pub(crate) struct ReclaimRun {
     /// S4.12b R1a: lost erasure-coded data members (R1b: and parity members; R1c: and copies of copied records)
     /// rewritten and switched to their new copies.
     pub(crate) repaired_members: usize,
-    /// S4.12b R1e: parity members the scrub found unreadable (each offered for repair, repaired by a later pass).
+    /// S4.12b R1e: stripe members, data and parity (R1e-2), the scrub found unreadable (each offered for repair,
+    /// repaired by a later pass).
     pub(crate) scrub_bad: usize,
     /// S4.12b R1d: queued lost members whose pool is not open (a lost pool, no spare): reported under-protected
     /// (`nvstx_storage_underprotected_stripes`), never repaired onto another member's pool.
