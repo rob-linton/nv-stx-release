@@ -350,7 +350,7 @@ pub struct Envelope {
     /// The request body.
     #[prost(
         oneof = "envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28"
     )]
     pub body: Option<envelope::Body>,
 }
@@ -401,6 +401,10 @@ pub mod envelope {
         /// EXEC 5 (operator q44 R-E, feature bit 19).
         #[prost(message, tag = "27")]
         BindRelayPool(super::exec::BindRelayPool),
+        /// META 7 (S4.20 slice 1; feature bit 14 `meta.meter-checkpoint`): `nvstx.md.lb.v1.AppendMeterCheckpointRequest`,
+        /// encoded; one frame (OD-RPC-19 (a)).
+        #[prost(bytes = "vec", tag = "28")]
+        AppendMeterCheckpoint(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -419,6 +423,9 @@ pub mod envelope {
                 Body::ListUploads(b) => write!(f, "ListUploads({} bytes)", b.len()),
                 Body::ListParts(b) => write!(f, "ListParts({} bytes)", b.len()),
                 Body::BindRelayPool(b) => f.debug_tuple("BindRelayPool").field(b).finish(),
+                Body::AppendMeterCheckpoint(b) => {
+                    write!(f, "AppendMeterCheckpoint({} bytes)", b.len())
+                }
             }
         }
     }
@@ -439,7 +446,7 @@ pub struct ResponseEnvelope {
     /// The result body.
     #[prost(
         oneof = "response_envelope::Body",
-        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25"
+        tags = "16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26"
     )]
     pub body: Option<response_envelope::Body>,
 }
@@ -481,6 +488,9 @@ pub mod response_envelope {
         /// META 13 (pilot multipart listing): `nvstx.md.lb.v1.ListPartsAnswer`, encoded.
         #[prost(bytes = "vec", tag = "25")]
         ListPartsAnswer(Vec<u8>),
+        /// META 7 (S4.20 slice 1; feature bit 14): `nvstx.md.lb.v1.AppendMeterCheckpointAnswer`, encoded.
+        #[prost(bytes = "vec", tag = "26")]
+        AppendMeterCheckpointAnswer(Vec<u8>),
     }
 
     impl core::fmt::Debug for Body {
@@ -497,6 +507,9 @@ pub mod response_envelope {
                 Body::ListBucketsAnswer(b) => write!(f, "ListBucketsAnswer({} bytes)", b.len()),
                 Body::ListUploadsAnswer(b) => write!(f, "ListUploadsAnswer({} bytes)", b.len()),
                 Body::ListPartsAnswer(b) => write!(f, "ListPartsAnswer({} bytes)", b.len()),
+                Body::AppendMeterCheckpointAnswer(b) => {
+                    write!(f, "AppendMeterCheckpointAnswer({} bytes)", b.len())
+                }
             }
         }
     }

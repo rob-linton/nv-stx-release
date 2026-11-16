@@ -5671,6 +5671,36 @@ fn version_counts_answer_503_without_a_broker_or_for_an_answer_of_the_wrong_kind
     assert_eq!(status, 503, "{body}");
 }
 
+/// S4.2 (XO MAJOR, 17 November 2026): storage down. The agent's real broker client, attached as the product start
+/// attaches it (`UnixBrokerClient::under(runtime_dir)`), finds no `mdbroker/broker.sock` under the runtime directory:
+/// the version count is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never a zero count (fail closed). Storage's side of the
+/// socket, served by the product META host, is `storage`'s `the_product_meta_host_serves_a_version_count_over_the_broker_socket`.
+#[test]
+fn version_counts_answer_503_when_storage_is_down() {
+    let d = tmp("counts-storage-down");
+    let run = tmp("counts-storage-down-run");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(64).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(64), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_broker(Some(Arc::new(
+                crate::mgmt::search::UnixBrokerClient::under(&run.0),
+            ))),
+    );
+    assert!(!run.0.join("mdbroker/broker.sock").exists());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &counts_target(), Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("ERR_DEPENDENCY_UNAVAILABLE"), "{body}");
+}
+
 /// S4.22 step 2: an `smaps_rollup` with both readings.
 const SMAPS_BOTH: &str = "Rss:   1234 kB\nPss:   1000 kB\nShared_Clean: 8 kB\n";
 
