@@ -27,11 +27,11 @@ use crate::mgmt::providers::{
 use crate::mgmt::racks_dispatch::RacksDispatch;
 
 /// The caller's namespace (storage allows it).
-const NS_A: &str = "ns_01h00000000000000000000035";
+pub(super) const NS_A: &str = "ns_01h00000000000000000000035";
 /// A namespace storage conceals from this caller (another tenant's, another namespace without a binding, or none).
-const NS_B: &str = "ns_01h00000000000000000000036";
+pub(super) const NS_B: &str = "ns_01h00000000000000000000036";
 /// CP-020's admitted digest in these tests.
-const CP020_DIGEST: [u8; 32] = [0xC2; 32];
+pub(super) const CP020_DIGEST: [u8; 32] = [0xC2; 32];
 
 fn racks(ns: &str) -> String {
     format!("/v1/namespaces/{ns}/observability/racks/snapshot")
@@ -117,7 +117,7 @@ impl RouteHandler for Cp020 {
 
 /// Storage: the resolve for `tok`'s session (standing 3), and each evaluate answered ALLOW (policy 9) for the caller's
 /// home tenant and [`NS_A`], CONCEALED for anything else, echoing the request.
-fn racks_storage(tok: &IssuedToken) -> Answer {
+pub(super) fn racks_storage(tok: &IssuedToken) -> Answer {
     let resolve = storage_with(tok, record(tok, 9), 3);
     let ns_a = NamespaceId::parse_text(NS_A).unwrap();
     let home = TenantId::from_bytes(HOME_TENANT).unwrap();
@@ -183,7 +183,7 @@ fn racks_host_with(
 }
 
 /// The evaluate requests storage received, decoded.
-fn evaluated(seen: &Seen) -> Vec<authz_evaluate::EvaluateRequest> {
+pub(super) fn evaluated(seen: &Seen) -> Vec<authz_evaluate::EvaluateRequest> {
     seen.dispatches
         .lock()
         .unwrap()
@@ -601,7 +601,9 @@ fn cp020_installed_journal(d: &Path) -> (Arc<Mutex<dyn Journal>>, u64) {
     };
     let rec = InstallationRecord {
         installation_id: nv_stx_types::id::InstallationId::from_bytes([0x20; 16]).unwrap(),
-        instance: CP020_SPEC.instance.parse().unwrap(),
+        instance: nv_stx_config::installation_record::Instance::Hosted(
+            CP020_SPEC.instance.parse().unwrap(),
+        ),
         artifact: CP020_DIGEST,
         generation: 1,
         state: InstallationState::Active,

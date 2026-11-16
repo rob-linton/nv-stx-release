@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use nv_stx_kms_proto::keyref::KeyRef;
+use nv_stx_kms_proto::registry::KeyPurpose;
 use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::PrincipalId;
 use nv_stx_types::scope::NamespaceScope;
@@ -86,6 +87,10 @@ pub struct DestroyFacts {
     pub data_backup_dependencies: u32,
     /// Retained KMS backups that must stay restorable and hold the version (guard 3, §3.21).
     pub retained_kms_backups: u32,
+    /// For a `manifest-auth` version: the v2 stripe descriptors whose tag it keys (S4.12b C2b; SEAM-04 0.13 condition
+    /// 3, "no destroy while v2 descriptors reference the key"), `None` when no count is available (guard 3). Ignored
+    /// for every other purpose.
+    pub tagged_descriptor_refs: Option<u64>,
     /// The latest instant up to which a lease on this version is possibly live (guard 4, §3.10): the largest
     /// `issued_at.upper + ttl` over its lease records, raised by the caller to at least the new leader's election plus
     /// `max_ttl` after a leader change. `None` when no lease record names the version.
@@ -126,6 +131,9 @@ pub enum DestroyRefusal {
         /// Retained KMS backups.
         kms_backups: u32,
     },
+    /// Guard 3: a `manifest-auth` version still keys the tag of stored v2 stripe descriptors (`Some(n)`, n > 0), or
+    /// no count is available (`None`): a destroyed key would make every such stripe unreadable.
+    DescriptorReferences(Option<u64>),
     /// Guard 4: a lease on the version is possibly live, or the KMS has no trusted time to tell.
     LiveLeases,
     /// Guard 5: too few distinct approvers other than the requester (or a policy that requires none).
@@ -156,7 +164,7 @@ impl DestroyRefusal {
         match self {
             DestroyRefusal::VersionState(_) => 1,
             DestroyRefusal::NoClearance | DestroyRefusal::ClearanceMismatch => 2,
-            DestroyRefusal::BackupDependency { .. } => 3,
+            DestroyRefusal::BackupDependency { .. } | DestroyRefusal::DescriptorReferences(_) => 3,
             DestroyRefusal::LiveLeases => 4,
             DestroyRefusal::ApprovalRequired { .. } => 5,
             DestroyRefusal::RetentionStrict => 6,
@@ -175,6 +183,8 @@ impl DestroyRefusal {
             | DestroyRefusal::ClearanceMismatch
             | DestroyRefusal::RetentionStrict => "KMS_RETENTION_BLOCKED",
             DestroyRefusal::BackupDependency { .. } => "KMS_BACKUP_DEPENDENCY",
+            // [PROPOSED] stored data still depends on the version, as for a retention block
+            DestroyRefusal::DescriptorReferences(_) => "KMS_RETENTION_BLOCKED",
             DestroyRefusal::LiveLeases => "KMS_LIVE_LEASES",
             DestroyRefusal::ApprovalRequired { .. } => "KMS_APPROVAL_REQUIRED",
             // [PROPOSED] §3.20 gives guard 7 no code. KMS_STATE_CONFLICT ("illegal version/domain transition") is the
@@ -197,6 +207,7 @@ pub fn evaluate(phase: DestroyPhase, f: &DestroyFacts) -> Result<(), DestroyRefu
     version_state(phase, f.state)?;
     clearance(f)?;
     backups(f)?;
+    descriptors(f)?;
     leases(f)?;
     approvals(f)?;
     if f.retention_strict {
@@ -221,6 +232,7 @@ pub fn evaluate_except_approvals(
     version_state(phase, f.state)?;
     clearance(f)?;
     backups(f)?;
+    descriptors(f)?;
     leases(f)?;
     if f.retention_strict {
         return Err(DestroyRefusal::RetentionStrict);
@@ -268,6 +280,20 @@ fn backups(f: &DestroyFacts) -> Result<(), DestroyRefusal> {
             data_backups: f.data_backup_dependencies,
             kms_backups: f.retained_kms_backups,
         })
+    }
+}
+
+/// Guard 3, stored descriptors: a `manifest-auth` version is destroyed only when it provably keys no v2 stripe
+/// descriptor's tag; an unknown count refuses, never passes.
+fn descriptors(f: &DestroyFacts) -> Result<(), DestroyRefusal> {
+    if f.key.domain().purpose() != KeyPurpose::ManifestAuth {
+        return Ok(());
+    }
+    // S4.12b C2b (SEAM-04 0.13 condition 3): a destroyed manifest-auth key would leave every v2 descriptor it tagged
+    // unverifiable, so those stripes could never be read again
+    match f.tagged_descriptor_refs {
+        Some(0) => Ok(()),
+        refs => Err(DestroyRefusal::DescriptorReferences(refs)),
     }
 }
 

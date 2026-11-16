@@ -146,7 +146,7 @@ use Source::Registry;
 /// The operations with no command, each with its reason. A later slice that adds a command removes its entry: the
 /// contract fails while both exist.
 pub(super) const ALLOWLIST: &[Allow] = &[
-    // the route registry: 22
+    // the route registry: 24
     allow(
         Registry,
         "system.plugin_packages.staged.delete",
@@ -272,6 +272,13 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     ),
     allow(
         Registry,
+        "namespaces.observability.racks.stream",
+        ApiCallOnly,
+        Some("a later slice"),
+        "reachable through `api call` only; an SSE stream, its nv-stxctl command comes in a later slice",
+    ),
+    allow(
+        Registry,
         "namespaces.usage.get",
         ApiCallOnly,
         Some("a later slice"),
@@ -301,6 +308,20 @@ pub(super) const ALLOWLIST: &[Allow] = &[
         Some("a later slice"),
         "reachable through `api call` only; its nv-stxctl command comes in a later slice (main added the route after \
          slice 1)",
+    ),
+    allow(
+        Registry,
+        "system.ingress_groups.get",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
+    ),
+    allow(
+        Registry,
+        "system.ingress_groups.frontend_config",
+        ClusterNotServed,
+        Some("slice 11"),
+        "cluster authority only, refused by this nv-stxctl before any connection; slice 11 adds --authority cluster",
     ),
     allow(
         Registry,
@@ -350,6 +371,15 @@ pub(super) const ALLOWLIST: &[Allow] = &[
     dev("dev.sessions.traces.query", "slice 7"),
     dev("dev.sessions.logs.query", "slice 7"),
     dev("dev.sessions.events.query", "slice 7"),
+    // the agent's local paths: 1
+    allow(
+        Source::Local,
+        "/local/v1/readiness",
+        ServiceOnly,
+        None,
+        "the supervision profile's readiness probe (SEAM-19 §3.7 core.readiness), read by supervision tooling as root; \
+         an operator reads readiness with `readiness show`",
+    ),
     // S3-served admin and configuration: 22
     s3_admin("ListBuckets", "slice 4"),
     s3_admin("CreateBucket", "slice 4"),

@@ -995,7 +995,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // 63 = S4.2 C2's GET B/version-counts (62 + 1)
     // 64 = S5.5 slice 2's LocalOnly POST /v1/system/console-bindings/{binding_id}/credentials/renew (63 + 1)
     // 65 = S1.6 part 3's POST /v1/system/config/apply (64 + 1)
-    assert_eq!(ops.len(), 65, "the routes this host serves: {ops:?}");
+    // 66 = S1.6 task 5's GET /v1/system/nodes/{node_id}/capabilities (65 + 1, ruling R24)
+    assert_eq!(ops.len(), 66, "the routes this host serves: {ops:?}");
     // 3 Reserved = GET /v1/system/upgrades and the /v1/system/service-upgrades list and cancel (S2.2 task 7 reserved
     // five; task 7b serves three)
     assert_eq!(reserved.len(), 3, "the Reserved rows: {reserved:?}");
@@ -1045,7 +1046,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // B4: POST /v1/namespaces/{namespace_id}/backup-policies (ProductDispatch(Backup), CP-005), the same expectations
     // 14 with S4.18 B3a's POST /v1/namespaces/{namespace_id}/backup-policies/{policy_id}/verify (the interim verify route,
     // ruled 15 November 2026: 421 MGT_AUTHORITY_MISMATCH on the node listener before any handler), the same (13 + 1)
-    assert_eq!(dispatch.len(), 14, "the ProductDispatch rows: {dispatch:?}");
+    // 15 with S4.21's SSE twin GET N/observability/racks/stream (RackTelemetry), the same cluster-only shape; 17 since
+    // S5.8 slice 1: GET S/ingress-groups/{ingress_group_id} and its /frontend-config, ProductDispatch(ProductAdmin), the
+    // same cluster-only shape
+    assert_eq!(dispatch.len(), 17, "the ProductDispatch rows: {dispatch:?}");
     for (method, path, authorities) in &dispatch {
         assert!(
             authorities.cluster && !authorities.node,
@@ -1259,7 +1263,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             if method == "GET" {
                 let r = irec::InstallationRecord {
                     installation_id: id,
-                    instance: "cp-023".parse().unwrap(),
+                    instance: irec::Instance::Hosted("cp-023".parse().unwrap()),
                     artifact: [9; 32],
                     generation: 1,
                     state: irec::InstallationState::Active,
@@ -2644,6 +2648,202 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
     );
 }
 
+/// Ruling R24: `GET /v1/system/nodes/{node_id}/capabilities` is self only and needs a node role. DENY: no session is
+/// 401; the claim's restricted session (no node role) is 403 `AUZ_DENIED` with no body; another node's ID and a
+/// malformed one are the concealed 404 an unknown route gets, for every session. ALLOW: node.admin, node.operator and
+/// node.read-only each get 200 with no ETag: the node's ID, `production`/`1` (no development state machine), no
+/// re-entry requirement and no integration.
+#[test]
+fn the_node_capabilities_are_self_only_and_need_a_node_role() {
+    use nv_stx_mgmt_api::node::{NodeCapabilities, capabilities_path};
+    let d = tmp("nodecaps");
+    let h = host_with_packages(&d.0, 44);
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let (_, read_only) = new_account_session(&h, &admin, 910, "ro", r#"["node.read-only"]"#);
+    let (_, operator) = new_account_session(&h, &admin, 911, "op", r#"["node.operator"]"#);
+    let get = |path: &str, auth: Option<&str>| ask(&h, &with_auth("GET", path, auth));
+    let (unknown_status, _, unknown_body) = get("/v1/system/no-such-route", Some(&admin));
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(44).to_text();
+    let path = capabilities_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = get(&path, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned()),
+        "{body}"
+    );
+    // DENY: the restricted claim session holds no node role
+    let (status, _, body) = get(&path, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("\"integrations\""), "no body: {body}");
+    // DENY: another node's ID and a malformed one are the concealed 404
+    for other in [node(45).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&admin, &operator, &read_only, &restricted] {
+            let (status, _, body) = get(&capabilities_path(&other), Some(t));
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: each of the row's roles on its own ID
+    for (who, t) in [
+        ("node.admin", &admin),
+        ("node.operator", &operator),
+        ("node.read-only", &read_only),
+    ] {
+        let (status, head, body) = get(&path, Some(t));
+        assert_eq!(status, 200, "{who}: {body}");
+        assert!(head.contains("content-type: application/json"), "{head}");
+        assert!(!head.to_ascii_lowercase().contains("etag"), "{head}");
+        assert_eq!(
+            json(&body),
+            serde_json::json!({
+                "node_id": own,
+                "development": {"mode": "production", "development_epoch": "1"},
+                "production_reentry": [],
+                "integrations": []
+            }),
+            "{who}"
+        );
+        let caps: NodeCapabilities = serde_json::from_str(&body).unwrap();
+        assert_eq!(caps.node_id, own);
+    }
+}
+
+/// Ruling R24 (amended): the capabilities' development projection is the state machine's, and its re-entry list is
+/// exactly the local development view's `reentry_requirements` (one source, `reentry_states`; SEAM-17 §3.18.3).
+/// ALLOW: before the enable `production` with none; in development all four requirements owed (`pending`), the same as
+/// the local view; after the disable `production_ineligible` at the disable's epoch with the local view's list; each
+/// `development` equals readiness's.
+#[test]
+fn the_node_capabilities_reentry_is_the_local_views() {
+    use nv_stx_mgmt_api::node::capabilities_path;
+    let d = tmp("nodecaps-dev");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), true);
+    let h = host_with_packages_and_devmode(&d.0.join("a"), 46, Some(Arc::clone(&card.dev)));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let path = capabilities_path(&node(46).to_text());
+    let caps = || {
+        let (status, _, body) = ask(&h, &with_auth("GET", &path, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let (_, _, ready) = ask(&h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        let v = json(&body);
+        assert_eq!(v["development"], json(&ready)["development"]);
+        v
+    };
+    // the local development view's re-entry list, as the capabilities body carries it
+    let local = || {
+        let view = card.dev.view().unwrap();
+        serde_json::Value::Array(
+            view.reentry_requirements
+                .iter()
+                .map(|r| serde_json::json!({"requirement": r.requirement, "state": r.state}))
+                .collect(),
+        )
+    };
+    let v = caps();
+    assert_eq!(v["development"]["mode"], "production");
+    assert_eq!(v["production_reentry"], serde_json::json!([]));
+    assert_eq!(v["production_reentry"], local());
+
+    card.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let v = caps();
+    assert_eq!(v["development"]["mode"], "development");
+    // a development node owes all four, remotely as locally (never `[]`)
+    assert_eq!(
+        v["production_reentry"],
+        serde_json::json!([
+            {"requirement": "verified_core_restored", "state": "pending"},
+            {"requirement": "unsigned_artifacts_removed", "state": "pending"},
+            {"requirement": "credentials_rotated", "state": "pending"},
+            {"requirement": "fresh_admission", "state": "pending"}
+        ])
+    );
+    assert_eq!(v["production_reentry"], local());
+
+    let after = card
+        .dev
+        .disable(crate::devmode::tests::ROOT, "done")
+        .unwrap();
+    assert_eq!(
+        after.mode,
+        nv_stx_config::devmode::NodeMode::ProductionIneligible
+    );
+    let v = caps();
+    assert_eq!(
+        v["development"],
+        serde_json::json!({
+            "mode": "production_ineligible",
+            "development_epoch": after.epoch.get().to_string()
+        })
+    );
+    assert_eq!(v["production_reentry"], local());
+    assert_eq!(
+        v["production_reentry"].as_array().map(Vec::len),
+        Some(4),
+        "{v}"
+    );
+    assert_eq!(v["integrations"], serde_json::json!([]));
+}
+
+/// Ruling R24: without a packages store the integration list is unavailable, never empty (SEAM-17 INV-MGT-04), and
+/// the guards run first. DENY: no session 401; the restricted session 403, never 503; another node's or a malformed ID
+/// the concealed 404 for every session, never 503. Then node.admin on its own ID gets 503
+/// `ERR_DEPENDENCY_UNAVAILABLE` with no body member.
+#[test]
+fn the_node_capabilities_without_a_packages_store_are_503_after_the_guards() {
+    use nv_stx_mgmt_api::node::capabilities_path;
+    let d = tmp("nodecaps-bare");
+    let h = host(&d.0, 47);
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let get = |path: &str, auth: Option<&str>| ask(&h, &with_auth("GET", path, auth));
+    let path = capabilities_path(&node(47).to_text());
+    let (status, _, body) = get(&path, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned()),
+        "{body}"
+    );
+    let (status, _, body) = get(&path, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "never 503 before the role check: {body}"
+    );
+    for other in [node(48).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&admin, &restricted] {
+            let (status, _, body) = get(&capabilities_path(&other), Some(t));
+            assert_eq!(status, 404, "never 503 for a foreign ID: {other}: {body}");
+        }
+    }
+    let (status, _, body) = get(&path, Some(&admin));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("integrations"), "{body}");
+}
+
 /// S1.18 slice 1 (R4): the CP-023 entry of `/services` and `/v1/system/health` follows the supervisor's state, from
 /// the one list both routes use. ALLOW: a session up is `running` and the health component passes. DENY: hosted
 /// without a session is `unavailable`, never `running`, and its health component fails; the built-in routes keep
@@ -3177,6 +3377,15 @@ fn capabilities_reports_the_compiled_features() {
 
 /// A host for node `last` under `d` with a packages store (S1.7 PR-1), journalled in its own journal.
 fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
+    host_with_packages_and_devmode(d, last, None)
+}
+
+/// [`host_with_packages`] with the development-mode state machine `dev`.
+fn host_with_packages_and_devmode(
+    d: &Path,
+    last: u8,
+    dev: Option<Arc<crate::devmode::DevMode>>,
+) -> Arc<ClaimHost> {
     let packages = d.join("packages");
     std::fs::create_dir_all(&packages).unwrap();
     let facts = nv_stx_package::PlatformFacts {
@@ -3209,7 +3418,8 @@ fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
         ClaimHost::open(j, node(last), 1_762_400_000_000)
             .unwrap()
             .0
-            .with_packages(Some(Arc::new(store))),
+            .with_packages(Some(Arc::new(store)))
+            .with_devmode(dev),
     )
 }
 
