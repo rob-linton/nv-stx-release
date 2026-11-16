@@ -5064,3 +5064,122 @@ async fn s412b_r1b_a_corrupt_parity_member_found_by_a_rebuild_is_re_encoded_and_
     let get = engine(&bed, copy(&md));
     reads_exact(&get, &req, &body, &bed.pools, &[0, 2]).await;
 }
+
+/// S4.12b R1g (XO, 16 November 2026: the lost member's header comes from the parity's escrow, never from a sibling). A
+/// sealed 4+2 stripe (StorageFormatVersion 2, encrypt then code): sealed data member 1 and parity member 4 are corrupt
+/// on disk. A GET reads the object back exact (member 1 rebuilt as ciphertext, framed from the escrow and opened), and
+/// queues member 1 only. DENY: the sealed parity member is never offered (its header is not escrowed); before the repair,
+/// pool 0 lost as well is refused (three losses). ALLOW: the reclaimer's pass rewrites member 1 on its own pool under the
+/// same record ID with its escrowed suite and TLVs; the object then reads back exact with pool 0 lost, member 1 read
+/// healthy and opened from its rewritten header by the AAD-checking opener (the independent check that the header is the
+/// one its seal bound).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s412b_r1g_a_sealed_data_member_is_repaired_with_its_escrowed_header() {
+    use crate::exec::audit_sealer::run_tests::{ctx_for_format, tid};
+    use crate::exec::reclaim::Reclaimer;
+    use nv_stx_format::locator::decode_locator;
+    use nv_stx_object_io::pipeline::repair::RepairQueue;
+    use nv_stx_types::context::{BucketEncryptionSummary, EncryptionSummary};
+    let bed = ec_plain_sealed_bed("r1g-sealed");
+    let enc = ctx_for_format(
+        *ctx().scope(),
+        BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::encrypted(nv_stx_types::ReprTag {
+                code: 0x0202,
+                version: 1,
+            })
+            .unwrap(),
+            security_domain: tid(0x0F),
+        },
+        nv_stx_format::ec_fragment::STORAGE_FORMAT_V2,
+    );
+    let body = body();
+    let key = b"r1g-sealed";
+    let req = put_req(LEN as u64, key);
+    let limits = ec_limits(LEN as u64, 4, &EngineLimits::DEFAULT).unwrap();
+    let scopes = write_scopes(&bed.pools, &enc, CAP).unwrap();
+    let w = ec_wiring(&bed, &enc, &scopes, 0, 1, None);
+    let mut s = PutSession::begin_sealed(
+        &enc,
+        &*bed.set,
+        scopes[0].1.clone(),
+        &req,
+        &limits,
+        StagingLeaseId::from_bytes([0x42; 16]).unwrap(),
+        Box::new(AadXorSealer),
+    )
+    .unwrap();
+    assert!(s.set_ec(&enc, w.coded.unwrap()).unwrap());
+    let mut rids = EcIds(Ids(0xC8, 0));
+    for w in body.chunks(1 << 20) {
+        s.write(w, &mut rids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    let md = publish_ready(&enc, &req, &ready).await;
+    let member = |md: &Mem, i: u32| {
+        md.rows_of::<RecordDirectoryEntry>()
+            .into_iter()
+            .find(|e| e.stripe.as_ref().is_some_and(|s| s.member_index == i))
+            .expect("the stripe's member")
+    };
+    let copy = |md: &Mem| {
+        let m = Mem::default();
+        *m.rows.lock().unwrap() = md.rows.lock().unwrap().clone();
+        m
+    };
+    let before = member(&md, 1);
+    corrupt(&bed.roots[1]);
+    corrupt(&bed.roots[4]);
+
+    let queue = Arc::new(RepairQueue::new());
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    assert!(get.set_repair_queue(Arc::clone(&queue)));
+    reads_exact(&get, &req, &body, &bed.pools, &[]).await;
+    assert_eq!(
+        queue.len(),
+        1,
+        "member 1 queued; the sealed parity member 4 never is"
+    );
+    for range in [None, Some((RS - 3000, RS + 5000))] {
+        let (got, e) = read(&get, &req, range, scopes_without(&bed.pools, &[0])).await;
+        refused(
+            &format!("before the repair, [0] + corrupt 1 and 4, {range:?}"),
+            &got,
+            e,
+        );
+    }
+
+    let reclaim = Reclaimer::new(Duration::ZERO, crate::stamp::tests::ANY);
+    assert!(reclaim.set_repair_queue(Arc::clone(&queue)));
+    let run = reclaim
+        .run_once(&md, &*bed.set, |ctx, cap| {
+            bed.pools
+                .iter()
+                .filter_map(|p| {
+                    Some((
+                        super::super::store_scope(&p.allocations, ctx, cap, StoreOps::READ)?,
+                        super::super::reclaim_scope(&p.allocations, ctx, cap)?,
+                    ))
+                })
+                .collect()
+        })
+        .await;
+    assert_eq!(run.repaired_members, 1, "{run:?}");
+    let after = member(&md, 1);
+    let (old, new) = (
+        decode_locator(&before.placements[0].locator).unwrap(),
+        decode_locator(&after.placements[0].locator).unwrap(),
+    );
+    assert_eq!(after.record_id, before.record_id, "the same record");
+    assert_eq!(new.pool_id, old.pool_id, "on its own pool");
+    assert_ne!(new.segment_id, old.segment_id, "in another segment");
+    assert_eq!(
+        after.representation, before.representation,
+        "the same sealed representation"
+    );
+    let get = engine(&bed, copy(&md));
+    assert!(get.set_record_opener(Arc::new(AadXorOpener)));
+    reads_exact(&get, &req, &body, &bed.pools, &[0]).await;
+}
