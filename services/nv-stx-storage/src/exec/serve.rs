@@ -2137,6 +2137,8 @@ impl<S: ExecSource> DataSink for ExecHost<S> {
         // an authenticator a sealed stripe is refused before any byte
         if let Some(auth) = &self.descriptor_auth {
             engine.set_descriptor_auth(Arc::clone(auth));
+            // the R1e parity scrub reads the same stripes, so it checks their descriptors with the same authenticator
+            self.reclaim.set_descriptor_auth(Arc::clone(auth));
         }
         // WP-M0-20 4c slice 2b: with CP-011 linked and a data-KMS configured, the GET engine opens an encrypted
         // bucket's records; without a provider it holds no opener and refuses them (never read as raw)
